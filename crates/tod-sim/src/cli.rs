@@ -134,11 +134,17 @@ fn plan(cases: &[Case], args: &[String]) -> Result<(Vec<u64>, Vec<&'static str>)
 /// Each error includes `path` and the cause: an I/O failure, input exceeding `SEED_FILE_BOUND`, invalid UTF-8,
 /// or a `parse_seeds` error.
 pub fn read_seeds(path: &str) -> Result<Vec<u64>, String> {
+    let file = std::fs::File::open(path).map_err(|error| format!("--seeds {path}: {error}"))?;
+    read_seeds_from(path, file)
+}
+
+/// `read_seeds_from` reads at most `SEED_FILE_BOUND + 1` bytes from `input`. `path` labels `input` in `--seeds`
+/// diagnostics.
+pub fn read_seeds_from(path: &str, input: impl Read) -> Result<Vec<u64>, String> {
     let refused = |reason: &dyn std::fmt::Display| format!("--seeds {path}: {reason}");
-    let file = std::fs::File::open(path).map_err(|error| refused(&error))?;
     let mut bytes = Vec::with_capacity(SEED_FILE_BOUND + 1);
     let limit = SEED_FILE_BOUND as u64 + 1;
-    let read = file.take(limit).read_to_end(&mut bytes);
+    let read = input.take(limit).read_to_end(&mut bytes);
     read.map_err(|error| refused(&error))?;
     if bytes.len() > SEED_FILE_BOUND {
         let reason = format!("the file holds more than {SEED_FILE_BOUND} bytes, its bound");

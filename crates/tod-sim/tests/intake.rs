@@ -594,6 +594,56 @@ mod binary {
         assert_eq!(out, format!("{line}\n{}\n", tod_sim::cli::USAGE));
     }
 
+    /// `asked` counts requested bytes, including buffer space left unfilled at EOF.
+    struct Asked<'a> {
+        text: &'a [u8],
+        asked: usize,
+    }
+
+    impl std::io::Read for Asked<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.asked += buf.len();
+            let n = buf.len().min(self.text.len());
+            buf[..n].copy_from_slice(&self.text[..n]);
+            self.text = &self.text[n..];
+            Ok(n)
+        }
+    }
+
+    /// `read_seeds_from` accepts the 64 KiB input and rejects both oversized inputs after requesting a total of
+    /// 65,537 bytes from each reader.
+    #[test]
+    fn the_seed_read_asks_its_reader_for_the_bound_and_one_byte() {
+        const BOUND: usize = 64 * 1024;
+        let head = "0 # the one seed of a text at the byte bound\n";
+        let at = format!("{head}{}\n", "#".repeat(BOUND - head.len() - 1));
+        let mut input = Asked {
+            text: at.as_bytes(),
+            asked: 0,
+        };
+        assert_eq!(tod_sim::cli::read_seeds_from("at", &mut input), Ok(vec![0]));
+        assert!(input.text.is_empty(), "the text at the bound is read whole");
+        for (name, text) in [("past", format!("{at}\n")), ("far", at.repeat(4))] {
+            let mut input = Asked {
+                text: text.as_bytes(),
+                asked: 0,
+            };
+            let read = tod_sim::cli::read_seeds_from(name, &mut input);
+            let line = format!("--seeds {name}: the file holds more than {BOUND} bytes, its bound");
+            assert_eq!(read, Err(line));
+            assert_eq!(
+                input.asked,
+                BOUND + 1,
+                "{name}: the bytes asked of the reader"
+            );
+            assert_eq!(
+                input.text.len(),
+                text.len() - BOUND - 1,
+                "{name}: the bytes left unread"
+            );
+        }
+    }
+
     /// The seed file is read after the flags and the case list are checked: a bad case name or flag beside an
     /// absent file is refused for itself.
     #[test]
