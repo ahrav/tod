@@ -3,12 +3,13 @@
 
 mod child;
 mod pump;
+mod reaper;
 #[cfg(test)]
 mod roles;
 pub mod wire;
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Instant;
 
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -18,6 +19,7 @@ use tod_core::run::RunReply;
 
 pub use child::{END_BOUND, Launch, MAX_GRACE, REAP_BOUND};
 use pump::Run;
+use reaper::Handed;
 
 /// `submit` holds the launch's lock from the check of the id through the record of its run, so overlapping
 /// submissions of one free id start one child; `poll`, `answer` and `stop` take the lock of the runs alone. Each
@@ -39,8 +41,14 @@ use pump::Run;
 /// stays for the poll after a later reap; a failed start and the drop end their children as far as the system lets
 /// them.
 pub struct ChildRunner {
-    launch: Mutex<Launch>,
+    starts: Mutex<Starts>,
     runs: Mutex<BTreeMap<CorrelationId, Arc<Run>>>,
+}
+
+/// What a start reads: the launch, and the sender of the reaper thread from the first start that began it.
+struct Starts {
+    launch: Launch,
+    reaper: Option<mpsc::Sender<Handed>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -51,14 +59,17 @@ impl ChildRunner {
     #[must_use]
     pub fn new(launch: Launch) -> Self {
         Self {
-            launch: Mutex::new(launch),
+            starts: Mutex::new(Starts {
+                launch,
+                reaper: None,
+            }),
             runs: Mutex::new(BTreeMap::new()),
         }
     }
 
     /// Later starts use `launch`; a live run keeps its child.
     pub fn set_launch(&self, launch: Launch) {
-        *lock(&self.launch) = launch;
+        lock(&self.starts).launch = launch;
     }
 
     fn run(&self, correlation: CorrelationId) -> Result<Arc<Run>, PortError> {
@@ -80,11 +91,15 @@ impl std::fmt::Debug for ChildRunner {
 
 impl Runner for ChildRunner {
     fn submit(&self, correlation: CorrelationId, _task: TaskId) -> Result<Submitted, PortError> {
-        let launch = lock(&self.launch);
+        let mut starts = lock(&self.starts);
         if lock(&self.runs).contains_key(&correlation) {
             return Ok(Submitted::Duplicate);
         }
-        let run = Run::start(&launch)?;
+        let reaper = match &starts.reaper {
+            Some(reaper) => reaper.clone(),
+            None => starts.reaper.insert(reaper::start()?).clone(),
+        };
+        let run = Run::start(&starts.launch, reaper)?;
         lock(&self.runs).insert(correlation, run);
         Ok(Submitted::New)
     }
@@ -122,6 +137,108 @@ impl Drop for ChildRunner {
                 grace_end.saturating_duration_since(now),
                 (grace_end + REAP_BOUND).saturating_duration_since(now.max(grace_end)),
             );
+            run.abandon();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tod_core::port_error::PortErrorKind;
+    use tod_core::ports::runner::{RunEnd, RunPoll, Runner, Submitted};
+    use tod_core::records::{CorrelationId, TaskId, Timestamp};
+
+    use super::{ChildRunner, Launch, reaper, roles};
+
+    fn run_id(draw: u128) -> CorrelationId {
+        CorrelationId::mint(Timestamp::from_millis(9), draw).expect("a time inside the id range")
+    }
+
+    fn task() -> TaskId {
+        TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range")
+    }
+
+    /// Runs `call` with every start of a reaper thread on the calling thread refused.
+    fn refusing<T>(call: impl FnOnce() -> T) -> T {
+        reaper::REFUSED.with(|refused| refused.set(true));
+        let result = call();
+        reaper::REFUSED.with(|refused| refused.set(false));
+        result
+    }
+
+    fn reaper_refused<T: std::fmt::Debug>(
+        result: &Result<T, tod_core::port_error::PortError>,
+    ) -> bool {
+        matches!(result, Err(error) if error.kind() == PortErrorKind::Unavailable
+            && error.detail().starts_with("the reaper thread failed to start (os error "))
+    }
+
+    #[test]
+    fn a_hand_over_reaches_the_reaper_that_submit_started() {
+        let runner = ChildRunner::new(roles::launch("sleep", Duration::ZERO));
+        let id = run_id(1);
+        assert_eq!(runner.submit(id, task()), Ok(Submitted::New));
+        let run = runner.run(id).expect("the accepted run");
+        let pid = run.pid().expect("the run holds its child");
+        let ended = roles::guarded("the attempt", move || {
+            refusing(|| {
+                run.close(RunEnd::Stopped);
+                run.finish(run.grace(), Duration::ZERO)
+            })
+        });
+        assert!(
+            matches!(&ended, Err(error) if error.kind() == PortErrorKind::Unavailable
+                && error.detail()
+                    == "the killed child outlasted the end bound; the adapter finishes its reap"),
+            "a hand-over starts no thread, so a refused thread start leaves it whole: {ended:?}"
+        );
+        roles::await_gone(
+            pid,
+            "the reaper collects the killed child with no further port call",
+        );
+        assert_eq!(
+            runner.poll(id),
+            Ok(RunPoll::Ended(RunEnd::Stopped)),
+            "a poll behind the reap reads the run's end"
+        );
+    }
+
+    #[test]
+    fn a_reaper_that_cannot_start_refuses_the_submit_and_starts_no_child() {
+        let runner = ChildRunner::new(Launch::new("/nonexistent/tod-runner-child-program"));
+        let id = run_id(1);
+        let refused = refusing(|| runner.submit(id, task()));
+        assert!(
+            reaper_refused(&refused),
+            "the reaper's refused start answers ahead of the start of a program that names no file: {refused:?}"
+        );
+        runner.set_launch(roles::launch("sleep", Duration::ZERO));
+        let refused = refusing(|| runner.submit(id, task()));
+        assert!(
+            reaper_refused(&refused),
+            "a launch that would start answers the reaper's refusal: {refused:?}"
+        );
+        assert!(
+            matches!(runner.poll(id), Err(error) if error.kind() == PortErrorKind::Refused),
+            "the refused submit leaves the id free"
+        );
+        assert!(
+            format!("{runner:?}").contains("runs: 0"),
+            "the refused submits record no run"
+        );
+        assert_eq!(
+            runner.submit(id, task()),
+            Ok(Submitted::New),
+            "with the reaper's start free, the id is new"
+        );
+        let pid = runner
+            .run(id)
+            .expect("the accepted run")
+            .pid()
+            .expect("the run holds its child");
+        assert_eq!(runner.stop(id), Ok(()), "stop on the live run is Ok");
+        assert!(roles::gone(pid), "the stop reaps the child");
     }
 }

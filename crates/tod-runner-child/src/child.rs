@@ -175,15 +175,6 @@ pub(crate) fn end(
     }
 }
 
-/// `wait` blocks until the child exits and collects it; a status wait that reports no such child is `Ok`.
-pub(crate) fn wait(child: &mut Child) -> io::Result<()> {
-    match child.wait() {
-        Ok(exited) => terminal(exited),
-        Err(error) if error.raw_os_error() == Some(ECHILD) => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 /// `Ok` for an exit code or a terminating signal; a stop or continue status of a traced child is an error, since
 /// std keeps that status and sends the child no later signal.
 fn terminal(exited: ExitStatus) -> io::Result<()> {
@@ -195,7 +186,7 @@ fn terminal(exited: ExitStatus) -> io::Result<()> {
 }
 
 /// `Some` where the child has exited and is collected, or where no such child stands.
-fn status(child: &mut Child) -> io::Result<Option<()>> {
+pub(crate) fn status(child: &mut Child) -> io::Result<Option<()>> {
     match child.try_wait() {
         Ok(Some(exited)) => terminal(exited).map(|()| Some(())),
         Ok(None) => Ok(None),

@@ -48,3 +48,39 @@ fn play() {
     }
     std::process::exit(0);
 }
+
+/// The cases' hang guard: a call on a helper thread that outlasts it fails the case.
+pub(crate) const HANG_GUARD: Duration = Duration::from_secs(20);
+/// `BOUND` paced waits span `HANG_GUARD`.
+pub(crate) const BOUND: u32 = 20_000;
+
+pub(crate) fn guarded<T: Send + 'static>(
+    what: &str,
+    call: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (done, result) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(call());
+    });
+    result
+        .recv_timeout(HANG_GUARD)
+        .unwrap_or_else(|error| panic!("{what} returns inside the hang guard: {error}"))
+}
+
+pub(crate) fn gone(pid: u32) -> bool {
+    !Path::new(&format!("/proc/{pid}"))
+        .try_exists()
+        .expect("the lookup in /proc succeeds")
+}
+
+/// Paces until no process stands under `pid`, at most `BOUND` paces.
+#[track_caller]
+pub(crate) fn await_gone(pid: u32, what: &str) {
+    for _ in 0..BOUND {
+        if gone(pid) {
+            return;
+        }
+        thread::sleep(PACE);
+    }
+    panic!("{what}: a process stands under {pid} behind {BOUND} paces");
+}

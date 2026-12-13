@@ -9,6 +9,7 @@ use tod_core::ports::runner::{RunEnd, RunPoll};
 use tod_core::run::{RunReply, RunRequest};
 
 use crate::child::{self, Launch, Outcome, REAP_BOUND};
+use crate::reaper::Handed;
 use crate::wire;
 
 /// The reader and the writer share one run's `State` with the port calls.
@@ -16,6 +17,7 @@ pub(crate) struct Run {
     state: Mutex<State>,
     changed: Condvar,
     grace: Duration,
+    reaper: mpsc::Sender<Handed>,
 }
 
 #[derive(Default)]
@@ -32,7 +34,7 @@ struct State {
     /// The frame that `answer` accepted.
     reply: Option<Vec<u8>>,
     input: Option<ChildStdin>,
-    /// The child while the run holds it. An end attempt at work or the reaper thread holds it in its place.
+    /// The child while the run holds it. An end attempt at work or the adapter's reaper thread holds it in its place.
     child: Option<Child>,
     /// The deadline of the end attempt at work.
     ending: Option<Instant>,
@@ -74,7 +76,10 @@ fn refusal_after_cleanup(reason: &str, cleanup: Result<(), PortError>) -> PortEr
 }
 
 impl Run {
-    pub(crate) fn start(launch: &Launch) -> Result<Arc<Self>, PortError> {
+    pub(crate) fn start(
+        launch: &Launch,
+        reaper: mpsc::Sender<Handed>,
+    ) -> Result<Arc<Self>, PortError> {
         let (process, input, output) = launch.start()?;
         let run = Arc::new(Self {
             state: Mutex::new(State {
@@ -84,6 +89,7 @@ impl Run {
             }),
             changed: Condvar::new(),
             grace: launch.grace_of(),
+            reaper,
         });
         let reader = Arc::clone(&run);
         let writer = Arc::clone(&run);
@@ -100,6 +106,7 @@ impl Run {
             Err(error) => {
                 run.close(RunEnd::Broken);
                 let _ = run.finish(Duration::ZERO, REAP_BOUND);
+                run.abandon();
                 Err(child::unavailable("a pipe thread failed to start", &error))
             }
         }
@@ -107,6 +114,11 @@ impl Run {
 
     pub(crate) fn grace(&self) -> Duration {
         self.grace
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.lock().child.as_ref().map(Child::id)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -277,47 +289,46 @@ impl Run {
         ))
     }
 
-    /// The reaper thread takes the killed child and waits for its exit. Where the thread fails to start, the child
-    /// stays with the run for a later call's status read.
+    /// The adapter's reaper thread takes the killed child and reads its status until its exit. Where the reaper
+    /// thread has ended, the child stays with the run for a later call's status read.
     fn hand_over(self: &Arc<Self>, state: &mut State, process: Child) -> PortError {
-        let (hand, taken) = mpsc::channel();
-        let reaper = Arc::clone(self);
-        let started = thread::Builder::new()
-            .name("tod-runner-child-reaper".into())
-            .spawn(move || {
-                if let Ok(process) = taken.recv() {
-                    reaper.collect(process);
-                }
-            });
-        match started {
-            Ok(_) => {
-                if let Err(mpsc::SendError(process)) = hand.send(process) {
-                    state.child = Some(process);
-                }
-                overrun()
-            }
-            Err(error) => {
-                state.child = Some(process);
-                child::unavailable(
-                    "the killed child outlasted the end bound and the reaper thread failed to start",
-                    &error,
+        let handed = Handed {
+            run: Arc::clone(self),
+            child: process,
+            kill: false,
+        };
+        match self.reaper.send(handed) {
+            Ok(()) => overrun(),
+            Err(mpsc::SendError(handed)) => {
+                state.child = Some(handed.child);
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "the killed child outlasted the end bound and the reaper thread has ended",
                 )
             }
         }
     }
 
-    /// The reaper thread's wait: a collected child ends the run's reap, and a failed wait returns the child to
-    /// the run.
-    fn collect(&self, mut process: Child) {
-        let waited = child::wait(&mut process);
+    /// The drop and a failed start call `abandon` behind their end attempt, since no later call reaches their
+    /// run: a child that the run still holds goes to the reaper thread, with the kill where no attempt sent one.
+    pub(crate) fn abandon(self: &Arc<Self>) {
         let mut state = self.lock();
-        match waited {
-            Ok(()) => state.reaped = true,
-            Err(error) => {
-                state.child = Some(process);
-                state.unended = Some(child::unavailable("the child could not be ended", &error));
+        let kill = state.kills == 0;
+        if let Some(child) = state.child.take() {
+            let handed = Handed {
+                run: Arc::clone(self),
+                child,
+                kill,
+            };
+            if let Err(mpsc::SendError(handed)) = self.reaper.send(handed) {
+                state.child = Some(handed.child);
             }
         }
+    }
+
+    /// The reaper thread collected the run's child.
+    pub(crate) fn collected(&self) {
+        self.lock().reaped = true;
         self.changed.notify_all();
     }
 
@@ -395,7 +406,7 @@ mod tests {
 
     /// A run whose child outlives its input's end: the test binary's `sleep` role, which reads no input.
     fn lingering(grace: Duration) -> (Arc<Run>, u32) {
-        let run = Run::start(&roles::launch("sleep", grace)).expect("the shell starts");
+        let run = Run::start(&roles::launch("sleep", grace), reaper()).expect("the shell starts");
         let pid = run
             .lock()
             .child
@@ -403,6 +414,10 @@ mod tests {
             .expect("the run holds its child")
             .id();
         (run, pid)
+    }
+
+    fn reaper() -> std::sync::mpsc::Sender<crate::reaper::Handed> {
+        crate::reaper::start().expect("the reaper thread starts")
     }
 
     /// The count of end attempts and the count of kills the run made.
@@ -517,7 +532,7 @@ mod tests {
             let launch = Launch::new("/bin/sh")
                 .grace(grace)
                 .expect("a grace inside the bound");
-            let run = Run::start(&launch).expect("the shell starts");
+            let run = Run::start(&launch, reaper()).expect("the shell starts");
             assert_eq!(run.grace(), grace, "the run keeps its launch's grace");
             let _ = done.send(run.end(RunEnd::Stopped));
         });
