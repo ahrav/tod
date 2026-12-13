@@ -218,6 +218,8 @@ struct Core {
     round: (u64, Option<bool>),
     /// `local` counts `Clock::now` and `Entropy::next_u128` calls through wrappers for both live and dead slots.
     local: u32,
+    /// `probed_failures` counts `IntakeHealth` completions whose source cursor still holds a `last_failure` at completion.
+    probed_failures: u64,
 }
 
 impl Core {
@@ -428,6 +430,7 @@ pub(crate) fn execute(
         changes: 0,
         round: (0, None),
         local: 0,
+        probed_failures: 0,
     };
     for (kind, value) in decisions {
         core.record(None, kind, value);
@@ -511,6 +514,10 @@ impl Run {
 
     pub(crate) fn applied(&self) -> u64 {
         self.applied.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn probed_failures(&self) -> u64 {
+        self.core().probed_failures
     }
 
     pub(crate) fn fail(&self, failure: Failure) {
@@ -1535,6 +1542,7 @@ impl Engine for Run {
             let mut core = self.core();
             if probed_failure {
                 core.changed();
+                core.probed_failures = core.probed_failures.wrapping_add(1);
             }
             core.flights.remove(&slot);
             core.acks.ended(slot);

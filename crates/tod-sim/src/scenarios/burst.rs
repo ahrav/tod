@@ -349,6 +349,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn liveness_revisits_stopped_pumps_after_the_probe_slot_observes_the_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::engine::{Hooks, execute};
+        use crate::faults::KIND_STOP;
+        use crate::ports::{Grant, Method};
+        use crate::roles::{Did, Role};
+        use crate::slot::{Phase, SlotContext};
+
+        struct LivenessProbe(Box<dyn Role>);
+        impl Role for LivenessProbe {
+            fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, crate::report::Failure> {
+                if ctx.phase() == Phase::Liveness {
+                    self.0.step(ctx)
+                } else {
+                    Ok(Did::Idle)
+                }
+            }
+        }
+
+        let mut plan = burst(&stream(I5, 0, Stream::Params), Shape::Stopped, false);
+        for arrival in &mut plan.arrivals {
+            arrival.hold = crate::plan::Hold::Free;
+        }
+        let mut scenario = super::scenario(plan, I5_PROFILE);
+        let probe = scenario.slots[2].pop().expect("the probe role");
+        scenario.slots[2].push(Box::new(LivenessProbe(probe)));
+        let failed = AtomicBool::new(false);
+        let hooks = Hooks {
+            forced: Some(Box::new(move |_, call| {
+                (call.method == Method::Read && !failed.swap(true, Ordering::Relaxed))
+                    .then_some(Grant::FailBefore)
+            })),
+            ..Hooks::default()
+        };
+        let (run, _) = execute(scenario, I5, 0, Oracle::On, hooks);
+        let live = &run.trace.records()[first(run.trace.records(), KIND_STOP)..];
+        assert!(live.iter().any(|decision| decision.kind == PROBE));
+        assert!(
+            live.iter().any(|decision| decision.kind == PUMP),
+            "the released pumps get another turn"
+        );
+        assert!(run.failure.is_none(), "{:?}", run.failure_text());
+    }
+
     /// Case I5's scenario at the eight seeds of cohort 0, which injects no fault, with the first source read
     /// failed: the probe slot is picked ahead of the pump's retry and its probe of the failed source is judged
     /// inside the bound, so the run counts `PROBE_FAILURE_STORED` once; and the pumps take the source up again

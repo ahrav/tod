@@ -68,6 +68,7 @@ fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
 /// closing sweep included, starts another round. Where none was made and a task that is neither `Done` nor
 /// `Cancelled` stores a lease expiry, or an `Open` wait a deadline, that the store's time has not passed, the
 /// store clock moves one millisecond past the nearest, which also starts another round; else the phase ends.
+/// A round in which `engine.probed_failures()` moved starts another round ahead of the push sweep, because a pump's hold may wait on that probe.
 /// `fail_at_bound` checks the phase's spend against its bound at every port call that reaches the engine and
 /// after every step. A phase that ends at quiescence with a planned arrival unpushed fails as `arrival-held`
 /// ahead of the verdict, so a workload that stood short of its plan never passes on the end conditions; with the
@@ -84,6 +85,7 @@ pub(crate) fn run(engine: &Run) {
     let mut last = None;
     loop {
         let (applied, pushed) = (engine.applied(), engine.world().pushed());
+        let probed = engine.probed_failures();
         engine.begin_round(applied, last);
         for at in 0..engine.slots() {
             loop {
@@ -99,7 +101,7 @@ pub(crate) fn run(engine: &Run) {
         }
         let changed = engine.applied() != applied;
         last = Some(changed);
-        if changed {
+        if changed || engine.probed_failures() != probed {
             continue;
         }
         engine.push_ready();
