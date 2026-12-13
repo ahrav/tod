@@ -18,7 +18,7 @@ use tod_core::records::{
     DeliveryKey, DestinationId, EffectKind, EventId, EventKind, EventStatus, FencingToken, Key,
     LinkId, LinkKind, Note, NoteId, OperationId, OperationState, Origin, Receipt, RunId, Scope,
     ScopeId, Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task,
-    TaskId, TaskState, TraceId, WaitState, WorkerId,
+    TaskId, TaskState, Timestamp, TraceId, WaitState, WorkerId,
 };
 use tod_core::verbs::{
     ChangeRequest, EffectRequest, LEASE_TERM_MS, Lease, Question, SettleOutcome, Settlement, Step,
@@ -615,11 +615,31 @@ mod acceptance {
                     );
                 };
                 let renewed = kernel.claim(world.clean_task()).unwrap();
-                let attempts = world.store.commit_attempts().len();
-                raced("renew", renewed.task, key, &|| {
-                    assert!(kernel.renew(&renewed).is_ok());
+                let later = Timestamp::from_millis(renewed.expires_at.as_millis() + 1);
+                let fired = Arc::new(AtomicBool::new(false));
+                let read = read_in_hook(rig.other_worker(), renewed.task, key.clone(), &fired);
+                let clock = rig.worker_store();
+                world.store.before_commit(move || {
+                    read();
+                    clock.advance(1);
                 });
+                let attempts = world.store.commit_attempts().len();
+                assert_eq!(
+                    kernel.renew(&renewed),
+                    Ok(Lease::new(renewed.task, renewed.token, later)),
+                    "renew's retry returns the expiry of the store time behind the peer's read"
+                );
+                assert!(
+                    fired.load(Ordering::SeqCst),
+                    "renew: the fact commit landed inside the call"
+                );
                 retried("renew", renewed.task, attempts);
+                let (row, _) = rig.task(renewed.task);
+                assert_eq!(
+                    (row.lease_expires_at, row.fencing_token),
+                    (Some(later), renewed.token),
+                    "renew's retry stores the later expiry under the claim's token"
+                );
                 let intending = kernel.claim(world.clean_task()).unwrap();
                 let effect = world.effect("raced", &tracker());
                 let attempts = world.store.commit_attempts().len();
