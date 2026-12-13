@@ -25,6 +25,9 @@ const CASE: &str = "engine::tests::case";
 
 mod oracle_regressions;
 
+#[path = "../../tests/support/nested_panic.rs"]
+mod nested;
+
 type Stepped = Result<Did, crate::report::Failure>;
 
 /// A role step of a test's own.
@@ -761,7 +764,7 @@ fn nesting(
 
 #[test]
 fn nested_panic_fixture() {
-    let case = crate::cli::NESTED_PANIC;
+    let case = nested::NESTED_PANIC;
     if let Err(text) = crate::report::run_case(
         &[case],
         case.name,
@@ -774,9 +777,9 @@ fn nested_panic_fixture() {
 
 #[test]
 fn the_nested_panic_fixture_replays_its_seed_and_digest() {
-    let case = crate::cli::NESTED_PANIC;
+    let case = nested::NESTED_PANIC;
     let (report, weak) = execute(
-        crate::cli::nested_panic(),
+        nested::nested_panic(),
         case.name,
         1,
         Oracle::On,

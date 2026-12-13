@@ -1,75 +1,41 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+//! `tod-sim --seed <n> --case <name>` selects one case by name and runs it at seed `<n>`.
 
-use tod_core::predicates::ExpectedWork;
-use tod_core::records::SourceId;
+use std::ffi::OsString;
+use std::io::Write;
 
-use crate::faults::Profile;
-use crate::ports::Verb;
-use crate::report::{Case, Failure};
-use crate::roles::{Did, Role};
-use crate::scenarios::Scenario;
-use crate::slot::SlotContext;
-use crate::world::{Fixture, FixtureSource};
+use crate::report::{Case, run_case};
+use crate::seed::parse_seed;
 
-pub const NESTED_PANIC: Case = Case {
-    name: "engine::tests::nested_panic_fixture",
-    invariant: 0,
-    run: |seed, oracle| crate::engine::run(nested_panic(), NESTED_PANIC.name, seed, oracle),
-};
+const USAGE: &str = "usage: tod-sim --seed n --case name";
 
-enum PanicRole {
-    Poll(SourceId, Arc<AtomicBool>),
-    Observe(Arc<AtomicBool>),
-}
-
-impl Role for PanicRole {
-    fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
-        match self {
-            Self::Poll(source, inside) => {
-                inside.store(true, Ordering::Relaxed);
-                let result = ctx.call(Verb::Intake(source.clone()), None, |kernel| {
-                    kernel.intake(source, 1)
-                });
-                inside.store(false, Ordering::Relaxed);
-                Ok(if result.is_ok() {
-                    Did::Acted
-                } else {
-                    Did::Idle
-                })
-            }
-            Self::Observe(inside) => {
-                if inside.load(Ordering::Relaxed) {
-                    std::panic::panic_any(String::from("the nested step's own panic"));
-                }
-                Ok(Did::Idle)
-            }
-        }
+/// `run` expects `args` in the form `--seed <n> --case <name>`. It returns 2 for invalid arguments or an unknown
+/// case name, 0 when `run_case` succeeds and 1 when it returns an error. `run` sends diagnostics to `err` and
+/// ignores diagnostic write errors.
+pub fn run(cases: &[Case], args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let mut note = |text: &str| {
+        let _ = writeln!(err, "{text}");
+    };
+    let [flag, seed, select, name] = args else {
+        note(USAGE);
+        return 2;
+    };
+    let parsed = seed.to_str().and_then(|s| parse_seed(Some(s)).ok());
+    let (Some(seed), Some(name)) = (
+        parsed.filter(|_| flag == "--seed" && select == "--case"),
+        name.to_str(),
+    ) else {
+        note(USAGE);
+        return 2;
+    };
+    if !cases.iter().any(|case| case.name == name) {
+        note(&format!("tod-sim: unknown case {name}"));
+        return 2;
     }
-}
-
-pub(crate) fn nested_panic() -> Scenario {
-    let source = SourceId::new("alpha").expect("a valid source");
-    let inside = Arc::new(AtomicBool::new(false));
-    Scenario {
-        slots: vec![
-            vec![Box::new(PanicRole::Poll(source.clone(), inside.clone()))],
-            vec![Box::new(PanicRole::Observe(inside))],
-        ],
-        fixture: Fixture {
-            sources: vec![FixtureSource {
-                source,
-                stale_after_ms: 60_000,
-            }],
-            destinations: vec![],
-            subjects: 1,
-        },
-        arrivals: vec![],
-        expected: ExpectedWork::new(vec![]),
-        profile: Profile {
-            episodes: &[],
-            drawn_crashes: true,
-            all_words: false,
-        },
+    match run_case(cases, name, Ok(seed), out) {
+        Ok(_) => 0,
+        Err(text) => {
+            note(text.trim_end());
+            1
+        }
     }
 }
