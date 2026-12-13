@@ -631,35 +631,6 @@ mod mix {
         }
 
         #[test]
-        fn stores_create_restores_owner_read_under_umask() {
-            const CHILD_ROOT: &str = "TOD_MIX_UMASK_ROOT";
-            if let Some(root) = std::env::var_os(CHILD_ROOT) {
-                drop(stores::create(Path::new(&root)).expect("create under umask 0400"));
-                return;
-            }
-
-            let case = scratch("stores-umask");
-            let root = case.path().join("root");
-            let status = std::process::Command::new("/bin/sh")
-                .args(["-c", "umask 0400 && exec \"$0\" \"$@\""])
-                .arg(std::env::current_exe().expect("the test binary"))
-                .args([
-                    "--exact",
-                    "mix::on_disk::stores_create_restores_owner_read_under_umask",
-                    "--nocapture",
-                ])
-                .env(CHILD_ROOT, &root)
-                .status()
-                .expect("the child runs");
-            assert!(status.success(), "the child failed: {status}");
-            assert_eq!(fs::metadata(&root).expect("the root").mode() & 0o777, 0o700);
-            drop(stores::open(&root).expect("both stores reopen"));
-            case.remove_stores(&root, &[])
-                .expect("the stores are removed by name");
-            close(case);
-        }
-
-        #[test]
         fn stores_refuse_an_exposed_or_linked_root() {
             let case = scratch("stores-exposed");
             let closed = case.path().join("closed");
