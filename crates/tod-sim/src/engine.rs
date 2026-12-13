@@ -1163,7 +1163,7 @@ impl Engine for Run {
         });
         let carries_step_work = match verb {
             Some(Verb::CommitStep { waits, destinations, .. }) if first => puts.iter().any(|key| match key {
-                Key::Wait(id) => waits.contains(id),
+                Key::Wait(id) if waits.contains(id) => matches!(self.world.read(key), Some(Record::Wait(wait)) if Some(wait.task) == lease_task),
                 Key::Operation(_) if !destinations.is_empty() => matches!(self.world.read(key), Some(Record::Operation(op)) if Some(op.task) == lease_task && destinations.contains(&op.destination)),
                 _ => false,
             }),

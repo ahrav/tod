@@ -1692,6 +1692,64 @@ fn witness_plan(seed: u64) -> crate::faults::FaultPlan {
     )
 }
 
+/// When `foreign_task` is true, the mark names a different task from the one that owns the stored wait.
+fn continuing(foreign_task: bool) -> Scenario {
+    let mut done = false;
+    let role = holder(move |ctx, event, lease| {
+        if std::mem::replace(&mut done, true) {
+            return None;
+        }
+        let step = Step::new(
+            vec![event],
+            vec![wait_request(ctx)],
+            Vec::new(),
+            StepEnd::Continue,
+        );
+        let verb = Verb::CommitStep {
+            then: StepEnd::Continue,
+            handled: vec![event],
+            waits: vec![correlation()],
+            destinations: Vec::new(),
+        };
+        let mut marked = lease.clone();
+        if foreign_task {
+            marked.task = tod_core::records::TaskId::mint(super::STORE_START, 741).unwrap();
+            assert_ne!(marked.task, lease.task);
+        }
+        let result = ctx.call(verb, Some(&marked), |kernel| {
+            kernel.commit_step(&lease, step)
+        });
+        Some(taken(result))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    scenario
+}
+
+#[test]
+fn witness_wait_must_be_stored_under_the_lease_task() {
+    for (foreign_task, oracle, count) in [
+        (false, Oracle::On, Some(&1)),
+        (false, Oracle::Off, Some(&1)),
+        (true, Oracle::Off, None),
+    ] {
+        let report = run(continuing(foreign_task), CASE, 0, oracle);
+        passed(&report);
+        let stored = report.premises.get("commit_step").copied().unwrap_or(0);
+        assert_eq!(
+            stored,
+            u64::from(oracle == Oracle::On),
+            "{foreign_task} {oracle:?}"
+        );
+        assert_eq!(
+            report.witnesses.get(witness::ROW_2),
+            count,
+            "{foreign_task} {oracle:?}: {}",
+            report.line()
+        );
+    }
+}
+
 #[test]
 fn witness_operation_must_match_the_marked_destination_and_task() {
     for (destination, foreign_task, count) in
