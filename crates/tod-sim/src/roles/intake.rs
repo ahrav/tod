@@ -3,13 +3,15 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
+use tod_core::ports::intake::COMMIT_BOUND;
 use tod_core::ports::record_store::{Record, RecordStore};
-use tod_core::records::{Key, SourceId, Timestamp, WorkerId};
+use tod_core::records::{Key, SourceCursor, SourceId, Timestamp, WorkerId};
 
 use crate::ports::Verb;
 use crate::report::{Failure, Word};
 use crate::roles::{Did, Role, attempt, classify};
 use crate::slot::{Attempt, SlotContext};
+use crate::world::World;
 
 /// The decision kind of the pump's pick: the candidate count and the chosen source's fixture ordinal.
 pub const PUMP: u16 = 0x0201;
@@ -18,6 +20,8 @@ pub const BATCH: u16 = 0x0202;
 /// The decision kind of the probe's pick: the candidate count and the chosen source's fixture ordinal.
 pub const PROBE: u16 = 0x0400;
 
+/// An `intake` that consumed more deliveries than one intake commit holds, so the kernel cut its read.
+pub const SPLIT_READ: &str = "workload.split_read";
 /// Row 8's witness: a judged probe with the store's time at the source's staleness bound and no failure stored.
 pub const ROW_8_AT_BOUND: &str = "row8.at_bound";
 /// Row 8's witness: a judged probe one millisecond past the source's staleness bound with no failure stored.
@@ -62,6 +66,9 @@ impl Role for Pump {
                 Ok(taken) => {
                     if taken.duplicates > 0 {
                         ctx.changed(Word::Duplicate);
+                    }
+                    if taken.stored.len() + taken.duplicates > COMMIT_BOUND {
+                        ctx.count(SPLIT_READ);
                     }
                     Ok(None)
                 }
@@ -126,24 +133,35 @@ impl Role for Probe {
     }
 }
 
+/// The cursor of `source` as the store holds it, read through the world's host handle.
+#[must_use]
+pub fn cursor(world: &World, source: &SourceId) -> Option<SourceCursor> {
+    let row = world
+        .host()
+        .record_store()
+        .get(&Key::SourceCursor(source.clone()));
+    let row = row.expect("the in-memory store answers every read");
+    match row.map(|row| row.record().clone()) {
+        Some(Record::SourceCursor(cursor)) => Some(cursor),
+        _ => None,
+    }
+}
+
 /// Counts row 8's witnesses for a judged probe of `source`, from its cursor as the store holds it after the
 /// probe, which moved neither the store nor its time.
 fn count_bound(ctx: &mut SlotContext, source: &SourceId) {
-    let key = Key::SourceCursor(source.clone());
-    let row = ctx.world().host().record_store().get(&key);
-    let row = row.expect("the in-memory store answers every read");
-    let Some(Record::SourceCursor(cursor)) = row.map(|row| row.record().clone()) else {
+    let Some(cursor) = cursor(ctx.world(), source).filter(|cursor| cursor.last_failure.is_none())
+    else {
         return;
     };
-    if cursor.last_failure.is_some() {
-        return;
-    }
     let since = cursor.checked_at.unwrap_or(cursor.created_at).as_millis();
-    let bound = since.checked_add(cursor.stale_after_ms);
+    let Some(bound) = since.checked_add(cursor.stale_after_ms) else {
+        return;
+    };
     let at = ctx.world().store_time().as_millis();
-    if bound == Some(at) {
+    if at == bound {
         ctx.count(ROW_8_AT_BOUND);
-    } else if bound.and_then(|bound| bound.checked_add(1)) == Some(at) {
+    } else if bound.checked_add(1) == Some(at) {
         ctx.count(ROW_8_PAST_BOUND);
     }
 }
@@ -570,6 +588,33 @@ mod tests {
         assert_eq!(probe.step(&mut slot), Ok(Did::Acted));
         let count = |name| slot.counters().get(name).copied().unwrap_or(0);
         (count(ROW_8_AT_BOUND), count(ROW_8_PAST_BOUND))
+    }
+
+    /// After a good read at `read_at`, the bound runs from the cursor's check time and no longer from its
+    /// creation.
+    #[test]
+    fn row_8_counts_from_the_good_check_once_a_read_stored_one() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let stale = rig.shared.world.fixture().sources[0].stale_after_ms;
+        let created = rig.shared.world.store_time().as_millis();
+        let read_at = created + 500;
+        rig.shared.world.move_store(Timestamp::from_millis(read_at));
+        rig.shared.world.push(0, arrival("k1"));
+        assert_eq!(always().step(&mut slot), Ok(Did::Acted), "a good read");
+        let mut probe = Probe::new(vec![0]);
+        let count =
+            |slot: &crate::slot::SlotContext, name| slot.counters().get(name).copied().unwrap_or(0);
+        for (at, witnesses) in [
+            (created + stale, (0, 0)),
+            (read_at + stale, (1, 0)),
+            (read_at + stale + 1, (1, 1)),
+        ] {
+            rig.shared.world.move_store(Timestamp::from_millis(at));
+            assert_eq!(probe.step(&mut slot), Ok(Did::Acted));
+            let counted = (count(&slot, ROW_8_AT_BOUND), count(&slot, ROW_8_PAST_BOUND));
+            assert_eq!(counted, witnesses, "at {at}");
+        }
     }
 
     #[test]

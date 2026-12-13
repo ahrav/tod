@@ -51,8 +51,10 @@ fn slot_id(at: usize) -> SlotId {
 /// condition holds; where none is pushed and a task that is neither `Done` nor `Cancelled` stores a lease expiry,
 /// or an `Open` wait a deadline, that the store's time has not passed, the store clock moves one millisecond past
 /// the nearest; else the phase ends. A run whose port calls reach `bound` fails with `liveness-bound`, with the
-/// end conditions' violations and whether its last round changed a record version. A run that ends with an
-/// attempt answered `Contended` at its last opportunity fails as `not-live`.
+/// end conditions' violations and whether its last round changed a record version. A run that ends with a
+/// planned arrival unpushed fails as `arrival-held`, so an end condition never reads a workload that stood
+/// short of its plan. A run that ends with an attempt answered `Contended` at its last opportunity fails as
+/// `not-live`.
 pub(crate) fn run(engine: &Run) {
     if engine.failed() {
         return;
@@ -90,6 +92,18 @@ pub(crate) fn run(engine: &Run) {
         };
         engine.record(KIND_LIVENESS_CLOCK, next);
         engine.move_store(tod_core::records::Timestamp::from_millis(next));
+    }
+    let held = engine.held_arrivals();
+    if !held.is_empty() {
+        let detail = format!(
+            "the run ended with {} planned arrival(s) unpushed, their conditions never holding: ordinals {held:?}",
+            held.len()
+        );
+        engine.fail(Failure {
+            id: FailureId::ArrivalHeld,
+            detail,
+        });
+        return;
     }
     if let Some((slot, attempt)) = engine.held_contended().into_iter().next() {
         let detail = format!(

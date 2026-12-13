@@ -1046,3 +1046,47 @@ fn one_seeds_digest_is_the_same_in_every_profile() {
         report.line()
     );
 }
+
+#[test]
+fn a_scenario_s_decisions_lead_the_trace_and_enter_the_digest() {
+    let planned = |decisions: Vec<(u16, u64)>| Scenario {
+        decisions,
+        ..pumps(2)
+    };
+    let one = run(planned(vec![(0x0410, 7), (0x0411, 9)]), CASE, 3, Oracle::On);
+    passed(&one);
+    let head: Vec<(u16, u16, u64)> = one.trace.records()[..2]
+        .iter()
+        .map(|d| (d.kind, d.slot, d.value))
+        .collect();
+    let whole = crate::report::Decision::NO_SLOT;
+    assert_eq!(head, [(0x0410, whole, 7), (0x0411, whole, 9)]);
+    let other = run(planned(vec![(0x0410, 7), (0x0411, 8)]), CASE, 3, Oracle::On);
+    assert_ne!(one.digest(), other.digest(), "one changed value");
+    let none = run(planned(Vec::new()), CASE, 3, Oracle::On);
+    assert_eq!(
+        none.trace.records(),
+        &one.trace.records()[2..],
+        "the rest of the trace is the run's own"
+    );
+}
+
+#[test]
+fn a_run_that_ends_with_an_arrival_held_fails_as_arrival_held_with_either_oracle() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let mut pushes = arrivals(4);
+        pushes.push(Push {
+            source: 0,
+            ready: Box::new(|_| false),
+            content: Box::new(|_| arrival("never")),
+        });
+        let report = run(scenario(vec![vec![pump()]], pushes), CASE, 0, oracle);
+        let failure = report.failure.expect("the held arrival fails the run");
+        assert_eq!(failure.id, FailureId::ArrivalHeld, "{oracle:?}");
+        assert!(
+            failure.detail.contains("ordinals [4]"),
+            "{}",
+            failure.detail
+        );
+    }
+}

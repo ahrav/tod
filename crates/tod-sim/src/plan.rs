@@ -39,7 +39,9 @@ pub const SECOND_STALE_AFTER_MS: u64 = 30_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     /// The pumps run from the start. A source's later arrivals wait until it has stored a share of its earlier
-    /// ones, so pushes fall inside running verbs. Both sources receive arrivals.
+    /// ones, so pushes fall inside running verbs. In half the plans both sources receive arrivals, and a source's
+    /// first half goes at once; in the other half every arrival goes to the first source and its first three
+    /// quarters go at once, so a read of a large plan finds more deliveries than one intake commit holds.
     Interleaved,
     /// The burst is pushed while the first probe is in flight and the pumps rest; the pumps start after the
     /// burst's last push. The second source receives arrivals in half the plans and stays unread in the other
@@ -55,8 +57,8 @@ pub enum Hold {
     Probe,
     /// The source's stored length is at least this many deliveries.
     Stored(usize),
-    /// The store holds an event of this key ordinal's delivery.
-    Event(usize),
+    /// The store holds an event of the push's own delivery, which its original stored.
+    Event,
 }
 
 /// One planned push: the fixture ordinal of its source, its key ordinal and its hold. A repeat shares its
@@ -77,8 +79,6 @@ pub struct BurstPlan {
     pub batch: RangeInclusive<usize>,
     /// The pumps rest while fewer than this many pushes stand.
     pub rest: usize,
-    /// The fixture ordinals of the sources the probe checks.
-    pub probed: Vec<usize>,
     pub expected: ExpectedWork,
     /// The plan's decisions, each a trace kind and its value.
     pub decisions: Vec<(u16, u64)>,
@@ -121,41 +121,68 @@ pub fn fixture() -> Fixture {
 pub fn burst(params: &InMemoryEntropy, shape: Shape, repeats: bool) -> BurstPlan {
     let (low, high) = (*PUSHES.start(), *PUSHES.end());
     let pushes = index(low + below(params, high - low + 1));
-    let inside = index(1 + below(params, MAX_REPEATS));
-    let across = index(1 + below(params, MAX_REPEATS));
+    let drawn_inside = index(1 + below(params, MAX_REPEATS));
+    let drawn_across = index(1 + below(params, MAX_REPEATS));
     let shared = below(params, 2) == 1;
-    let (inside, across) = if repeats { (inside, across) } else { (0, 0) };
-    let split = shape == Shape::Interleaved || shared;
+    let (inside, across) = if repeats {
+        (drawn_inside, drawn_across)
+    } else {
+        (0, 0)
+    };
+    let split = shared;
+    let lump = shape == Shape::Interleaved && !shared;
     let distinct = pushes - inside - across;
+    let source_draws: [u64; 50] = std::array::from_fn(|_| below(params, 2));
+    let width = u64::try_from(distinct).expect("a count fits in u64");
+    let original_draws: [u64; 6] = std::array::from_fn(|_| below(params, width));
+    let start = 2 + index(below(params, 4));
+    let end = COMMIT_BOUND + 1 + index(below(params, 30));
+    let sources: Vec<usize> = source_draws[..distinct]
+        .iter()
+        .map(|&drawn| if split { index(drawn) } else { 0 })
+        .collect();
+    let originals: Vec<usize> = original_draws[..inside + across]
+        .iter()
+        .map(|&drawn| index(drawn))
+        .collect();
     let mut decisions = vec![
         (KIND_PUSHES, packed(0, pushes)),
         (KIND_REPEATS, packed(inside, across)),
         (KIND_SPLIT, u64::from(split)),
     ];
-    let mut sources = Vec::with_capacity(distinct);
-    for key in 0..index(high) {
-        let drawn = index(below(params, 2));
-        if key < distinct {
-            let source = if split { drawn } else { 0 };
-            decisions.push((KIND_SOURCE, packed(key, source)));
-            sources.push(source);
-        }
-    }
-    let width = u64::try_from(distinct).expect("a count fits in u64");
-    let mut originals = Vec::with_capacity(inside + across);
-    for repeat in 0..index(2 * MAX_REPEATS) {
-        let drawn = index(below(params, width));
-        if repeat < inside + across {
-            decisions.push((KIND_ORIGINAL, packed(repeat, drawn)));
-            originals.push(drawn);
-        }
-    }
-    let start = 2 + index(below(params, 4));
-    let end = COMMIT_BOUND + 1 + index(below(params, 10));
+    decisions.extend(
+        sources
+            .iter()
+            .enumerate()
+            .map(|(key, &source)| (KIND_SOURCE, packed(key, source))),
+    );
+    decisions.extend(
+        originals
+            .iter()
+            .enumerate()
+            .map(|(repeat, &key)| (KIND_ORIGINAL, packed(repeat, key))),
+    );
     decisions.push((KIND_BATCH, packed(start, end)));
-    let holds = holds(shape, &sources);
-    let mut arrivals = Vec::with_capacity(pushes);
-    for (key, (&source, &hold)) in sources.iter().zip(&holds).enumerate() {
+    let arrivals = arrivals(&sources, &holds(shape, &sources, lump), &originals, inside);
+    let rest = arrivals
+        .iter()
+        .filter(|planned| planned.hold == Hold::Probe)
+        .count();
+    BurstPlan {
+        fixture: fixture(),
+        arrivals,
+        batch: start..=end,
+        rest,
+        expected: ExpectedWork::new(Vec::new()),
+        decisions,
+    }
+}
+
+/// The pushes in the scenario's order: each distinct key with its hold, and right behind it each repeat inside
+/// a read whose original it is, the first `inside` of `originals`; then each repeat across reads.
+fn arrivals(sources: &[usize], holds: &[Hold], originals: &[usize], inside: usize) -> Vec<Planned> {
+    let mut arrivals = Vec::new();
+    for (key, (&source, &hold)) in sources.iter().zip(holds).enumerate() {
         let planned = Planned {
             source,
             key,
@@ -174,28 +201,20 @@ pub fn burst(params: &InMemoryEntropy, shape: Shape, repeats: bool) -> BurstPlan
     arrivals.extend(originals[inside..].iter().map(|&key| Planned {
         source: sources[key],
         key,
-        hold: Hold::Event(key),
+        hold: Hold::Event,
         repeat: true,
     }));
-    let rest = match shape {
-        Shape::Interleaved => 0,
-        Shape::Stopped => distinct + inside,
-    };
-    BurstPlan {
-        fixture: fixture(),
-        arrivals,
-        batch: start..=end,
-        rest,
-        probed: vec![0, 1],
-        expected: ExpectedWork::new(Vec::new()),
-        decisions,
-    }
+    arrivals
 }
 
-/// The hold of each distinct key: `Probe` for a stopped burst. Interleaved, a source's first half of keys, by
-/// their order among the source's keys and rounded up, go at once, and its key at index `i` of the later half
-/// waits until the source has stored `i / 2` deliveries, which the first half reaches.
-fn holds(shape: Shape, sources: &[usize]) -> Vec<Hold> {
+/// The hold of each distinct key. A stopped burst waits for a probe. Interleaved, a source's first half of keys,
+/// by their order among the source's keys and rounded up, go at once, or its first three quarters where `lump`
+/// holds; its key at index `i` of the later part waits until the source has stored `i / 2` deliveries, which
+/// the part that goes at once reaches.
+fn holds(shape: Shape, sources: &[usize], lump: bool) -> Vec<Hold> {
+    if shape == Shape::Stopped {
+        return vec![Hold::Probe; sources.len()];
+    }
     let mut counts = [0_usize; 2];
     for &source in sources {
         counts[source] += 1;
@@ -205,10 +224,15 @@ fn holds(shape: Shape, sources: &[usize]) -> Vec<Hold> {
     for &source in sources {
         let at = seen[source];
         seen[source] += 1;
-        holds.push(match shape {
-            Shape::Stopped => Hold::Probe,
-            Shape::Interleaved if at < counts[source].div_ceil(2) => Hold::Free,
-            Shape::Interleaved => Hold::Stored(at / 2),
+        let free = if lump {
+            (3 * counts[source]).div_ceil(4)
+        } else {
+            counts[source].div_ceil(2)
+        };
+        holds.push(if at < free {
+            Hold::Free
+        } else {
+            Hold::Stored(at / 2)
         });
     }
     holds
@@ -241,7 +265,6 @@ mod tests {
             assert!(*plan.batch.start() <= 5 && *plan.batch.start() >= 2);
             assert!(*plan.batch.end() > COMMIT_BOUND, "seed {seed}");
             assert!(plan.expected.tasks.is_empty());
-            assert_eq!(plan.probed, [0, 1]);
             assert_eq!(plan.decisions[0], (KIND_PUSHES, pushes), "seed {seed}");
             assert_eq!(plan.decisions.last().map(|d| d.0), Some(KIND_BATCH));
         }
@@ -260,13 +283,10 @@ mod tests {
                 let original = plan.arrivals.iter().position(|a| a.key == arrival.key);
                 let original = &plan.arrivals[original.expect("an original")];
                 assert!(!original.repeat && original.source == arrival.source);
-                if arrival.hold == Hold::Event(arrival.key) {
+                if arrival.hold == Hold::Event {
                     across += 1;
                     let later = &plan.arrivals[at..];
-                    assert!(
-                        later.iter().all(|a| a.hold == Hold::Event(a.key)),
-                        "seed {seed}"
-                    );
+                    assert!(later.iter().all(|a| a.hold == Hold::Event), "seed {seed}");
                 } else {
                     inside += 1;
                     let ahead = &plan.arrivals[at - 1];
@@ -328,6 +348,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_most_pushes_keep_the_liveness_bound_at_or_under_600_port_calls() {
+        let most = usize::try_from(*PUSHES.end()).expect("a count");
+        let bound =
+            crate::liveness::bound(&tod_core::predicates::ExpectedWork::new(Vec::new()), most);
+        assert!(bound <= 600, "{bound}");
     }
 
     #[test]

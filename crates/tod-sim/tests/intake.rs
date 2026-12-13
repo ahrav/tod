@@ -120,15 +120,17 @@ mod acceptance {
 
 mod witness {
     use tod_sim::engine::witness::{
-        ACK_AGAIN, FAILED_ACK, FAILED_INTAKE_STORE_READ, FAILED_SOURCE_READ, ROW_1_ACKED,
-        ROW_1_STORED, ROW_7,
+        ACK_AGAIN, CRASH_AFTER_COMMIT, FAILED_ACK, FAILED_INTAKE_STORE_READ, FAILED_SOURCE_READ,
+        ROW_1_ACKED, ROW_1_STORED, ROW_7,
     };
-    use tod_sim::roles::intake::{ROW_8_AT_BOUND, ROW_8_PAST_BOUND};
+    use tod_sim::roles::intake::{ROW_8_AT_BOUND, ROW_8_PAST_BOUND, SPLIT_READ};
 
     /// A9's list for this file: rows 1 and 8 of decision 12 with two counters each, row 7, a failed store read
     /// inside `intake`, a failed source read, a failed acknowledgement, and an acknowledgement lost after its
-    /// commit that a later `intake` makes again. Each may occur in any case of the file.
-    const WITNESSES: [(&str, Option<&str>); 9] = [
+    /// commit that a later `intake` makes again; beside them, two profile items of the first case: a crash
+    /// between a commit and the port call after it, and a read the kernel cut at the commit bound. Each may
+    /// occur in any case of the file.
+    const WITNESSES: [(&str, Option<&str>); 11] = [
         (ROW_1_STORED, None),
         (ROW_1_ACKED, None),
         (ROW_7, None),
@@ -138,6 +140,8 @@ mod witness {
         (FAILED_SOURCE_READ, None),
         (FAILED_ACK, None),
         (ACK_AGAIN, None),
+        (CRASH_AFTER_COMMIT, None),
+        (SPLIT_READ, None),
     ];
 
     /// The sweep over seeds 0 to 63 with the oracle off, and at seed 0 the oracle-on run beside the oracle-off
@@ -256,18 +260,75 @@ mod binary {
             out.contains("failure: panic: the test's own panic\n"),
             "{out}"
         );
-        assert!(out.contains("--seed 4 --case binary::panicking\n"), "{out}");
+        assert!(
+            out.ends_with(&tod_sim::report::replay("binary::panicking", 4)),
+            "{out}"
+        );
     }
 
+    /// A scratch directory named by its test and this process, made new and removed by name; a leftover of an
+    /// interrupted earlier run under the same name is removed first.
+    fn scratch(test: &str, text: &str, run: impl FnOnce(&str) -> (u8, String)) -> (u8, String) {
+        let dir = format!(
+            "{}/tod-sim-intake-{test}-{}",
+            env!("CARGO_TARGET_TMPDIR"),
+            std::process::id()
+        );
+        let file = format!("{dir}/seeds.txt");
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
+        std::fs::create_dir(&dir).expect("a new scratch directory");
+        let ran = std::fs::write(&file, text).map(|()| run(&file));
+        let removed = std::fs::remove_file(&file).and_then(|()| std::fs::remove_dir(&dir));
+        let ran = ran.expect("the scratch seed file is written");
+        removed.expect("the scratch file and directory are removed");
+        ran
+    }
+
+    /// A failing case ahead of a passing one, at two seeds of a seed file: all four runs go, in the file's
+    /// order, and the status is the failure's, not the last run's.
     #[test]
     fn every_case_runs_at_every_seed_also_after_a_failure() {
-        let (status, out) = driven(&list()[..2], &["--seed", "5"]);
+        let cases = [list()[1], list()[0]];
+        let (status, out) = scratch("order", "5 # first\n6 # second\n", |file| {
+            driven(&cases, &["--seeds", file])
+        });
         assert_eq!(status, FAILED);
-        let lines: Vec<&str> = out
+        let field = |line: &str, name: &str| {
+            let found = line.split(' ').find(|field| field.starts_with(name));
+            found.expect("a report field").to_owned()
+        };
+        let runs: Vec<(String, String)> = out
             .lines()
-            .filter(|l| l.starts_with("tod-sim case="))
+            .filter(|line| line.starts_with("tod-sim case="))
+            .map(|line| (field(line, "case="), field(line, "seed=")))
             .collect();
-        assert_eq!(lines.len(), 2, "{out}");
+        let expected = [
+            ("case=binary::failing", "seed=5"),
+            ("case=binary::passing", "seed=5"),
+            ("case=binary::failing", "seed=6"),
+            ("case=binary::passing", "seed=6"),
+        ];
+        let expected: Vec<(String, String)> = expected
+            .iter()
+            .map(|&(case, seed)| (case.to_owned(), seed.to_owned()))
+            .collect();
+        assert_eq!(runs, expected, "{out}");
+    }
+
+    /// The built binary passes the command line's status on: an argument that does not parse exits with 2.
+    #[test]
+    fn the_binary_exits_with_the_command_line_status() {
+        let output = Command::new(env!("CARGO_BIN_EXE_tod-sim"))
+            .args(["--seed", "x"])
+            .output()
+            .expect("the binary runs");
+        assert_eq!(output.status.code(), Some(i32::from(REFUSED)), "{output:?}");
+        let out = String::from_utf8(output.stdout).expect("the output is text");
+        assert!(
+            out.ends_with(&format!("{}\n", tod_sim::cli::USAGE)),
+            "{out}"
+        );
     }
 
     #[test]
@@ -281,6 +342,14 @@ mod binary {
             &[],
             &["--seed", "1", "--seed", "2"],
             &["--seed", "1", "--case", "binary::absent"],
+            &[
+                "--seed",
+                "1",
+                "--case",
+                "binary::passing",
+                "--case",
+                "binary::passing",
+            ],
             &["--seeds", "an/absent/seed/file"],
         ];
         for args in refused {
@@ -292,21 +361,23 @@ mod binary {
             );
             assert!(!out.contains("tod-sim case="), "nothing ran for {args:?}");
         }
-        let (status, _) = driven(&[], &["--seed", "1"]);
+        let (status, out) = driven(&[], &["--seed", "1"]);
         assert_eq!(status, REFUSED, "an empty case list");
+        assert!(
+            out.starts_with("tod-sim: the case list is empty\n"),
+            "{out}"
+        );
+        let twice = [list()[0], list()[0]];
+        let (status, out) = driven(&twice, &["--seed", "1"]);
+        assert_eq!(status, REFUSED, "two cases of one name");
+        assert!(out.contains("two cases named binary::passing"), "{out}");
     }
 
     #[test]
     fn a_seed_file_that_does_not_parse_returns_2_and_names_its_line() {
-        let dir = concat!(env!("CARGO_TARGET_TMPDIR"), "/tod-sim-intake-seed-file");
-        let file = format!("{dir}/seeds.txt");
-        std::fs::create_dir(dir).expect("a new scratch directory");
-        let written = std::fs::write(&file, "# a list\n7 # found: a seed\n8\n");
-        let ran =
-            written.map(|()| driven(&list(), &["--seeds", &file, "--case", "binary::passing"]));
-        let removed = std::fs::remove_file(&file).and_then(|()| std::fs::remove_dir(dir));
-        let (status, out) = ran.expect("the scratch seed file is written");
-        removed.expect("the scratch file and directory are removed");
+        let (status, out) = scratch("refused", "# a list\n7 # found: a seed\n8\n", |file| {
+            driven(&list(), &["--seeds", file, "--case", "binary::passing"])
+        });
         assert_eq!(status, REFUSED);
         assert!(
             out.contains("line 3: a seed needs a comment after #: 8"),

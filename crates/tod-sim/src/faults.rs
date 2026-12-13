@@ -172,6 +172,18 @@ pub struct Profile {
     pub all_words: bool,
 }
 
+impl Profile {
+    /// The words a run at `seed` enables: all five under `all_words`, else the cohort's.
+    #[must_use]
+    pub fn words(&self, seed: u64) -> &'static [Word] {
+        if self.all_words {
+            &ALL_WORDS
+        } else {
+            COHORTS[usize::from(cohort(seed))]
+        }
+    }
+}
+
 /// The lease of the verb in flight, with the stored values of its task as the engine read them before the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Holder<'a> {
@@ -328,11 +340,7 @@ impl FaultPlan {
         let listed = profile.episodes.iter().all(|n| (1..=4).contains(n));
         assert!(listed, "a profile lists episodes 1 to 4 alone");
         let cohort = cohort(seed);
-        let words = if profile.all_words {
-            &ALL_WORDS[..]
-        } else {
-            COHORTS[usize::from(cohort)]
-        };
+        let words = profile.words(seed);
         let episode = Episode::of_digit(episode_digit(seed))
             .filter(|episode| cohort != 0 && profile.episodes.contains(&episode.number()));
         let rate = RATE_DENOMINATORS[index(below(&fault, width(RATE_DENOMINATORS.len())))];

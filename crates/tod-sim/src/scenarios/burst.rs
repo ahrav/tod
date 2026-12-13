@@ -1,19 +1,18 @@
 //! The `burst` scenario: two pump slots and one probe slot on two sources.
 
 use tod_core::ports::intake::Arrival;
-use tod_core::ports::record_store::{Record, RecordStore};
-use tod_core::records::{DeliveryId, DeliveryKey, EventKind, Key};
+use tod_core::ports::record_store::RecordStore;
+use tod_core::records::{DeliveryId, DeliveryKey, EventKind};
 
 use crate::engine;
-use crate::faults::{COHORTS, Profile};
+use crate::faults::Profile;
 use crate::plan::{BurstPlan, Hold, Planned, Shape, burst};
 use crate::ports::Verb;
 use crate::report::{Case, Oracle, Report, Word};
 use crate::roles::Role;
-use crate::roles::intake::{Probe, Pump};
+use crate::roles::intake::{Probe, Pump, cursor};
 use crate::scenarios::{Push, Scenario, View};
-use crate::seed::{Stream, cohort, stream};
-use crate::world::World;
+use crate::seed::{Stream, stream};
 
 /// Case I1: 20 to 50 arrivals on both sources with the pumps running, repeats inside a read and across reads,
 /// batch sizes on both sides of the intake commit bound, crashes between a commit and its `ack`, and failed
@@ -65,14 +64,13 @@ pub fn cases() -> Vec<Case> {
 }
 
 fn play(case: &'static str, shape: Shape, profile: Profile, seed: u64, oracle: Oracle) -> Report {
-    let words = COHORTS[usize::from(cohort(seed))];
-    let repeats = profile.all_words || words.contains(&Word::Duplicate);
+    let repeats = profile.words(seed).contains(&Word::Duplicate);
     let plan = burst(&stream(case, seed, Stream::Params), shape, repeats);
     engine::run(scenario(plan, profile), case, seed, oracle)
 }
 
 /// The scenario of `plan`: slots 0 and 1 pump every source and rest while fewer than `plan.rest` pushes stand,
-/// and slot 2 probes the sources `plan.probed` names.
+/// and slot 2 probes both sources.
 #[must_use]
 pub fn scenario(plan: BurstPlan, profile: Profile) -> Scenario {
     let BurstPlan {
@@ -80,7 +78,6 @@ pub fn scenario(plan: BurstPlan, profile: Profile) -> Scenario {
         arrivals,
         batch,
         rest,
-        probed,
         expected,
         decisions,
     } = plan;
@@ -90,7 +87,7 @@ pub fn scenario(plan: BurstPlan, profile: Profile) -> Scenario {
             hold: Box::new(move |ctx| ctx.world().pushed() < rest),
         })
     };
-    let probe: Box<dyn Role> = Box::new(Probe::new(probed));
+    let probe: Box<dyn Role> = Box::new(Probe::new(vec![0, 1]));
     Scenario {
         slots: vec![vec![pump()], vec![pump()], vec![probe]],
         decisions,
@@ -105,12 +102,6 @@ fn key(planned: &Planned) -> DeliveryKey {
     DeliveryKey::new(&format!("k{}", planned.key)).expect("a valid key")
 }
 
-fn stored(world: &World, key: &Key) -> Option<Record> {
-    let row = world.host().record_store().get(key);
-    let row = row.expect("the in-memory store answers every read");
-    row.map(|row| row.record().clone())
-}
-
 fn push(planned: Planned) -> Push {
     let ready = move |view: &View<'_>| {
         let source = &view.world.fixture().sources[planned.source].source;
@@ -121,14 +112,10 @@ fn push(planned: Planned) -> Push {
                 .iter()
                 .any(|mark| matches!(mark.verb, Verb::IntakeHealth(_))),
             Hold::Stored(length) => {
-                let cursor = stored(view.world, &Key::SourceCursor(source.clone()));
-                let position = match cursor {
-                    Some(Record::SourceCursor(cursor)) => cursor.position.get(),
-                    _ => 0,
-                };
+                let position = cursor(view.world, source).map_or(0, |cursor| cursor.position.get());
                 usize::try_from(position).is_ok_and(|position| position >= length)
             }
-            Hold::Event(_) => {
+            Hold::Event => {
                 let delivery = DeliveryId::new(source.clone(), key(&planned));
                 let event = view
                     .world
@@ -150,5 +137,25 @@ fn push(planned: Planned) -> Push {
         source: planned.source,
         ready: Box::new(ready),
         content: Box::new(content),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DIGEST, I1, cases};
+    use crate::report::Oracle;
+
+    /// Seed 0 is cohort 0, which enables no word: the digest case's report lists words there, and case I1's
+    /// lists none.
+    #[test]
+    fn the_digest_case_enables_the_five_words_at_seed_0() {
+        let report = |name| {
+            let case = cases().into_iter().find(|case| case.name == name);
+            (case.expect("the case").run)(0, Oracle::On)
+        };
+        let digest = report(DIGEST);
+        assert!(digest.failure.is_none(), "{:?}", digest.failure_text());
+        assert!(!digest.words.is_empty(), "{}", digest.line());
+        assert!(report(I1).words.is_empty());
     }
 }

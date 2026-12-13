@@ -4,18 +4,20 @@
 //! or every case of the list, at each seed and writes one report line for each run. A failed run's failure text
 //! follows its line.
 
-use std::fmt::Write as _;
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::report::{Case, run_case};
+use crate::engine::text;
+use crate::report::{Case, replay, run_case};
 use crate::seed::parse_seed;
 
 /// Every run passed.
 pub const PASSED: u8 = 0;
 /// A run failed, its case panicked, or a line could not be written.
 pub const FAILED: u8 = 1;
-/// The arguments or the seed file do not parse, the case list is empty, or the named case is absent from it.
+/// The arguments or the seed file do not parse, the case list is empty or holds two cases of one name, or the
+/// named case is absent from it.
 pub const REFUSED: u8 = 2;
 
 pub const USAGE: &str = "usage: tod-sim (--seeds <file> | --seed <n>) [--case <name>]";
@@ -43,27 +45,19 @@ pub fn run(cases: &[Case], args: &[String], out: &mut dyn Write) -> u8 {
     status
 }
 
-/// Runs one case at one seed; `true` where it passed and its line was written.
+/// Runs one case at one seed; `true` where it passed and its line was written. A panic outside the engine's
+/// own catch leaves no report, so its text names the case, the seed, the payload and the replay commands.
 fn one(cases: &[Case], name: &str, seed: u64, out: &mut dyn Write) -> bool {
     let ran = catch_unwind(AssertUnwindSafe(|| run_case(cases, name, Ok(seed), out)));
     let text = match ran {
         Ok(Ok(_)) => return true,
         Ok(Err(text)) => text,
-        Err(payload) => {
-            let payload = payload
-                .downcast_ref::<&str>()
-                .map(|text| (*text).to_owned())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "a panic payload that is not text".to_owned());
-            let mut text =
-                format!("tod-sim: case {name} failed at seed {seed}\nfailure: panic: {payload}\n");
-            let _ = write!(
-                text,
-                "replay: TOD_SEED={seed} cargo test -p tod-sim -- {name} --exact\n\
-                 replay: cargo run --release --locked --bin tod-sim -- --seed {seed} --case {name}\n"
-            );
-            text
-        }
+        Err(payload) => format!(
+            "tod-sim: case {name} failed at seed {seed}\nfailure: panic: {}\n\
+             words, digest and decisions: the panic ended the run ahead of its report\n{}",
+            text(payload.as_ref()),
+            replay(name, seed)
+        ),
     };
     let _ = out.write_all(text.as_bytes());
     if !text.ends_with('\n') {
@@ -78,6 +72,7 @@ fn plan(cases: &[Case], args: &[String]) -> Result<(Vec<u64>, Vec<&'static str>)
     let mut case: Option<&str> = None;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
+        // Each flag takes the next argument as its value; an unknown flag is refused before its value is read.
         let value = args.next().ok_or_else(|| format!("{flag} takes a value"));
         match flag.as_str() {
             "--seed" | "--seeds" if seeds.is_some() => {
@@ -104,6 +99,10 @@ fn plan(cases: &[Case], args: &[String]) -> Result<(Vec<u64>, Vec<&'static str>)
     let seeds = seeds.ok_or_else(|| "give --seed or --seeds".to_owned())?;
     if cases.is_empty() {
         return Err("the case list is empty".to_owned());
+    }
+    let mut names = BTreeSet::new();
+    if let Some(twice) = cases.iter().find(|case| !names.insert(case.name)) {
+        return Err(format!("the list holds two cases named {}", twice.name));
     }
     let chosen = match case {
         None => cases.iter().map(|case| case.name).collect(),

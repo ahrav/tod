@@ -23,17 +23,20 @@ of package 10 runs the first case's workload with all five words, since seed 0 i
 sequence whatever the shape and the words: the count of pushes, 20 to 50 with repeats included; one to three
 repeats inside a read and one to three across reads; whether the second source receives arrivals; a source for
 each of the 50 key ordinals a plan can hold; an original for each of the six repeats a plan can hold; and the
-pumps' batch range, a start of 2 to 5 and an end of 31 to 40, on both sides of the intake commit bound of 30.
+pumps' batch range, a start of 2 to 5 and an end of 31 to 60, on both sides of the intake commit bound of 30.
 Repeats enter where the run enables `duplicate`, as the fault table's form "a delivery key pushed again inside
 one read and across reads". A repeat inside a read stands right behind its original with the original's hold,
 so both go in one push; a repeat across reads waits until the store holds its original's event. The pump
 reports `duplicate` where its `intake` counted a repeated delivery, which is where the repeat changed an event.
-At most 50 pushes keep the liveness bound, twelve port calls for each arrival, at or under 600.
+The case's words come from `faults::Profile::words`, the one rule the fault plan reads too. At most 50 pushes
+keep the liveness bound, twelve port calls for each arrival, at or under 600.
 
-- *Interleaved.* The pumps run from the start and both sources receive arrivals. Of a source's keys, the first
-  half by their order, rounded up, go at once, and the key at index `i` of the later half waits until the
-  source has stored `i / 2` deliveries. The first half alone reaches every such length, so each push becomes
-  ready, and the later pushes fall inside running verbs.
+- *Interleaved.* The pumps run from the start. In half the plans, by the plan's draw, both sources receive
+  arrivals, and of a source's keys the first half by their order, rounded up, go at once. In the other half
+  every arrival goes to the first source and its first three quarters go at once, so a plan of 41 keys or more
+  stands a read past the commit bound, which the kernel cuts into chunks. A later key at index `i` waits until
+  the source has stored `i / 2` deliveries. The part that goes at once reaches every such length, so each push
+  becomes ready, and the later pushes fall inside running verbs.
 - *Stopped.* The burst is pushed while the first probe is in flight, and the pumps rest while fewer pushes
   stand than the burst holds; then they pump. The resting pumps are workload and run in every cohort. The
   second source receives arrivals in half the plans, by the plan's draw, and stays unread in the other half.
@@ -54,7 +57,25 @@ cursor holds no failure it counts row 8's two witnesses of decision 12: `row8.at
 equals the staleness bound (the good check, or the cursor's creation, plus `stale_after_ms`), and
 `row8.past_bound` one millisecond past it.
 
-**The engine's added counter.** `fault.failed_store_read.intake` counts a fail-before grant on a store read while
-the slot's verb in flight is `intake`, beside `fault.failed_store_read`, which counts such a grant in any verb.
-A9's list names a failed store read inside `intake`, and the probe's reads would meet the wider counter alone.
-This adds one row to the table of `28-the-engine-s-witness-counters.md`.
+**The pump's counter.** `workload.split_read` counts an `intake` that consumed more deliveries than one intake
+commit holds, the profile's batch past the commit bound at work.
+
+**The engine's counters.** Two changes to the table of `28-the-engine-s-witness-counters.md`, each so that a
+witness of A9's list counts only where its wrong kernel would stand:
+
+- `fault.failed_store_read.intake` counts a fail-before grant on a store read while the slot's verb in flight
+  is `intake`, beside `fault.failed_store_read`, which counts such a grant in any verb. A9's list names a failed
+  store read inside `intake`, and the probe's reads would meet the wider counter alone.
+- `fault.ack_again` counts an acknowledgement that moves a source's position, after an earlier one of that
+  source was lost, only where the acknowledged position stays at or below the stored position the `intake`
+  found at its start mark: the later `intake` acknowledges what was already stored, also where its read
+  returned nothing new. An earlier acknowledgement is lost where a grant failed it, a crash grant cut it, or
+  the `intake`'s commit applied under an apply-and-fail grant, so the verb returned before its `ack`. Where a
+  later read returns new deliveries, its acknowledgement covers the lost one too, and a kernel that
+  acknowledges only after a chunk that consumed something passes there; that schedule no longer counts.
+
+**An arrival that is never pushed.** A run whose liveness phase ends with a planned arrival unpushed fails as
+`arrival-held`, a failure id this unit adds to the closed list of
+`25-a-run-is-named-by-commit-case-and-seed-and-its-digest-covers.md`, with the oracle on and off. The end
+conditions read the pushes that happened, so without it a stopped burst that no probe released, because the
+kernel's `intake_health` made no port call, would pass with nothing taken in.

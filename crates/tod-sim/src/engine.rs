@@ -79,6 +79,8 @@ struct Flight {
     stale: bool,
     /// For a claim, the task's stored holder at the start mark.
     prior: Option<WorkerId>,
+    /// For an `intake`, its source's stored position at the start mark.
+    stored: Option<u64>,
 }
 
 /// Episode 2's watch over the stale holder's verb, from the other slot's claim to the verb's end.
@@ -218,7 +220,9 @@ fn slot_index(slot: SlotId) -> usize {
     usize::from(slot.0)
 }
 
-fn text(payload: &(dyn Any + Send)) -> String {
+/// The text of a panic's payload: a `&str` or `String` payload as it is, else a fixed sentence.
+#[must_use]
+pub fn text(payload: &(dyn Any + Send)) -> String {
     payload.downcast_ref::<&str>().map_or_else(
         || {
             payload
@@ -482,6 +486,16 @@ impl Run {
         drop(core);
         self.put(slot, seat);
         did
+    }
+
+    /// The ordinals of the scenario's arrivals that the engine has not pushed, in the scenario's order.
+    pub(crate) fn held_arrivals(&self) -> Vec<usize> {
+        let arrivals = hold(&self.arrivals, ARRIVALS);
+        let held = arrivals
+            .iter()
+            .enumerate()
+            .filter(|(_, push)| push.is_some());
+        held.map(|(ordinal, _)| ordinal).collect()
     }
 
     /// Pushes each held arrival whose condition holds, in the scenario's order, and returns how many it
@@ -1025,6 +1039,9 @@ impl Engine for Run {
             }
             if applied && core.grants[at] == Grant::ApplyAndFail {
                 core.count(witness::APPLIED_UNAVAILABLE);
+                if let Some(Verb::Intake(source)) = verb {
+                    core.lost_acks.insert(source.clone());
+                }
             }
             core.committed[at] = applied;
             let earlier = std::mem::take(&mut core.positions[at]);
@@ -1037,7 +1054,9 @@ impl Engine for Run {
                 }
                 if call.method == Method::Ack {
                     core.count(witness::ROW_1_ACKED);
-                    if core.lost_acks.remove(&source) {
+                    let flight = core.flights.get(&slot);
+                    let held = flight.and_then(|flight| flight.stored);
+                    if core.lost_acks.remove(&source) && held.is_some_and(|held| now <= held) {
                         core.count(witness::ACK_AGAIN);
                     }
                 } else {
@@ -1124,6 +1143,13 @@ impl Engine for Run {
             Verb::Claim(task) => stored(*task).and_then(|task| task.lease_holder),
             _ => None,
         };
+        let position = match verb {
+            Verb::Intake(source) => match self.read(&Key::SourceCursor(source.clone())) {
+                Some(Record::SourceCursor(cursor)) => Some(cursor.position.get()),
+                _ => Some(0),
+            },
+            _ => None,
+        };
         let mut core = self.core();
         let flight = Flight {
             mark: Mark {
@@ -1135,6 +1161,7 @@ impl Engine for Run {
             applied: 0,
             stale,
             prior,
+            stored: position,
         };
         core.flights.insert(slot, flight);
     }

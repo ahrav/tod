@@ -9,10 +9,12 @@ standard output. Every seed and case runs, also after a failure. The statuses:
 
 - 0: every run passed.
 - 1: a run failed, or panicked outside the engine's own catch, or its line could not be written. A caught panic
-  writes the case, the seed, `failure: panic:` with its payload and both replay commands.
+  writes the case, the seed, `failure: panic:` with its payload, a line that says the panic ended the run ahead
+  of its report, and both replay commands of `report::replay`, the text a failed report prints too.
 - 2: the arguments do not parse (an unknown flag, a flag with no value, `--seed` and `--seeds` together or
-  twice, neither of them, a seed that is not a decimal `u64`), the seed file cannot be read or does not parse,
-  the case list is empty, or no case of the list holds the name `--case` gives. An empty list counts, since it
+  twice, `--case` twice, neither seed flag, a seed that is not a decimal `u64`, an argument that is not
+  Unicode), the seed file cannot be read or does not parse, the case list is empty or holds two cases of one
+  name, or no case of the list holds the name `--case` gives. An empty list counts, since it
   would otherwise pass the gate with nothing run. The writer holds the reason and the usage line, and no case
   runs.
 
