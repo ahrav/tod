@@ -27,6 +27,7 @@ line of this file that opens with `- ` is an area:
 - Formal evidence
 - Simulation rig
 - Benchmarks
+- File destination
 - Worker loop
 
 An area is added as one line of this list, in the commit that adds its first decision; the test `decisions` of
