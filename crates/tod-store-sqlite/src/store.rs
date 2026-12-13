@@ -5,7 +5,7 @@
 //! of a commit, a transaction-control statement that leaves the transaction state as it was, or damage a read
 //! meets, makes the handle refuse every later commit. A last clock reading above `i64::MAX` makes every later
 //! valid commit on the handle return `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/decisions/` records the rules
-//! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate". commentlint: allow(JUDGE)
+//! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate".
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, named_params, params};
@@ -237,11 +237,11 @@ impl Inner {
         }
     }
 
-    /// Ends an open transaction. Where `ROLLBACK` leaves it open, the handle closes its connection, which ends the commentlint: allow(JUDGE)
-    /// transaction and frees the write lock in this call, and holds none from then on, whatever the close commentlint: allow(JUDGE)
-    /// returns; every later call then refuses. Where a caller broke one of `from_connection`'s duties for the commentlint: allow(JUDGE)
-    /// connection (no unfinalized statement, no unfinished backup with it as the source) and the native close commentlint: allow(JUDGE)
-    /// fails, the engine's writer lock can stay held until the process ends. commentlint: allow(JUDGE)
+    /// Ends an open transaction. Where `ROLLBACK` leaves it open, the handle closes its connection, which ends the
+    /// transaction and frees the write lock in this call, and holds none from then on, whatever the close
+    /// returns; every later call then refuses. Where a caller broke one of `from_connection`'s duties for the
+    /// connection (no unfinalized statement, no unfinished backup with it as the source) and the native close
+    /// fails, the engine's writer lock can stay held until the process ends.
     fn roll_back(&mut self) -> Result<(), Fault> {
         let Some(connection) = &self.connection else {
             return Ok(());
@@ -260,7 +260,7 @@ impl Inner {
         Err(found)
     }
 
-    /// A read through a connection whose transaction stays open would see that transaction's own writes. commentlint: allow(JUDGE)
+    /// A read through a connection whose transaction stays open would see that transaction's own writes.
     fn idle(&self) -> Result<&Connection, PortError> {
         let detail = match &self.connection {
             Some(connection) if connection.is_autocommit() => return Ok(connection),
@@ -311,8 +311,8 @@ impl Inner {
         judged.map_err(|stop| self.stop(stop))
     }
 
-    /// Rolls back an open transaction, keeps the first fault, and returns the caller's result. A refusal stands commentlint: allow(JUDGE)
-    /// once the transaction has ended. commentlint: allow(JUDGE)
+    /// Rolls back an open transaction, keeps the first fault, and returns the caller's result. A refusal stands
+    /// once the transaction has ended.
     fn stop(&mut self, stop: Stop) -> CommitError {
         let rolled = self.roll_back();
         match (stop, rolled) {
@@ -459,10 +459,10 @@ fn version_of(connection: &Connection, key: &Key, phase: Phase) -> Result<Option
     }
 }
 
-/// Reads the `meta` row and compares the schema's rows, requiring what the handle's checks found and a clock commentlint: allow(JUDGE)
-/// mark of 0 or more, then judges the guards in list order and runs the puts in list order. A fence counts a commentlint: allow(JUDGE)
-/// task row that `checked` refuses as damage, also a body above the binary's level, since the `meta` row read commentlint: allow(JUDGE)
-/// in this transaction holds the binary's level. commentlint: allow(JUDGE)
+/// Reads the `meta` row and compares the schema's rows, requiring what the handle's checks found and a clock
+/// mark of 0 or more, then judges the guards in list order and runs the puts in list order. A fence counts a
+/// task row that `checked` refuses as damage, also a body above the binary's level, since the `meta` row read
+/// in this transaction holds the binary's level.
 fn judge(
     connection: &Connection,
     guards: &[Guard],
@@ -518,11 +518,11 @@ fn judge(
     puts.iter().try_for_each(|put| put_row(connection, put))
 }
 
-/// Under `Absent` an insert that changes no row on a held key conflicts. Under `Version(n)` an update of the commentlint: allow(JUDGE)
-/// row at version `n` stores `n + 1`; an expected version of 0 or one above `i64::MAX` matches no stored row, commentlint: allow(JUDGE)
-/// and conflicts. The layout's exception to the port's successor rule: a matching put on a row whose stored commentlint: allow(JUDGE)
-/// version is `i64::MAX`, the largest the layout's signed column holds, answers `Conflict`, though the port's commentlint: allow(JUDGE)
-/// unsigned range has a successor. A held row whose version is damaged is damage at the put. commentlint: allow(JUDGE)
+/// Under `Absent` an insert that changes no row on a held key conflicts. Under `Version(n)` an update of the
+/// row at version `n` stores `n + 1`; an expected version of 0 or one above `i64::MAX` matches no stored row,
+/// and conflicts. The layout's exception to the port's successor rule: a matching put on a row whose stored
+/// version is `i64::MAX`, the largest the layout's signed column holds, answers `Conflict`, though the port's
+/// unsigned range has a successor. A held row whose version is damaged is damage at the put.
 fn put_row(connection: &Connection, put: &Encoded) -> Result<(), Stop> {
     let conflict = || Stop::Refused(CommitError::Conflict(put.key.clone()));
     let (kind, columns) = (put.key.kind().code(), &put.columns);
@@ -555,14 +555,14 @@ fn put_row(connection: &Connection, put: &Encoded) -> Result<(), Stop> {
     }
     .map_err(engine_stop(Phase::Put))?;
     if changed == 0 {
-        // A held row whose version cell is damaged is damage, never a conflict. commentlint: allow(JUDGE)
+        // A held row whose version cell is damaged is damage, never a conflict.
         version_of(connection, &put.key, Phase::Put)?;
         return Err(conflict());
     }
     Ok(())
 }
 
-/// The `after` bound of a paged read: the key's bytes, or a zero-length value, since a null matches no row. commentlint: allow(JUDGE)
+/// The `after` bound of a paged read: the key's bytes, or a zero-length value, since a null matches no row.
 fn after_bytes(after: Option<Key>) -> Vec<u8> {
     after.map(|key| key.to_bytes()).unwrap_or_default()
 }
@@ -709,10 +709,10 @@ impl RecordStore for SqliteStore {
     }
 
     /// `CommitError::Unavailable` takes precedence over transaction validation when the handle is quarantined.
-    /// An invalid transaction or a put that `encode` refuses yields `CommitError::Invalid`, which takes commentlint: allow(JUDGE)
-    /// precedence over an out-of-range last reading. commentlint: allow(JUDGE)
-    /// A last reading above `i64::MAX` makes every later valid commit on the handle `Unavailable` with no fault, since commentlint: allow(JUDGE)
-    /// the handle's readings never decrease. commentlint: allow(JUDGE)
+    /// An invalid transaction or a put that `encode` refuses yields `CommitError::Invalid`, which takes
+    /// precedence over an out-of-range last reading.
+    /// A last reading above `i64::MAX` makes every later valid commit on the handle `Unavailable` with no fault, since
+    /// the handle's readings never decrease.
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         let mut inner = self.raw();
         if inner.fault.is_none() {
