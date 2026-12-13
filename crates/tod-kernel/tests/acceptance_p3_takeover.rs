@@ -119,10 +119,18 @@ struct Killable {
     stopped: bool,
 }
 
+/// `held` records whether a successor inherited a `Dispatched` operation whose write the destination held;
+/// `absent` records whether a successor inherited one whose write the destination lacked.
+#[derive(Clone, Copy, Default)]
+struct Inherited {
+    held: bool,
+    absent: bool,
+}
+
 struct Swept {
     first: Killable,
     second: Option<Killable>,
-    held: bool,
+    inherited: Inherited,
     /// The state of each marked operation that a replaced holder asked for again after a takeover claim.
     stale: Vec<OperationState>,
 }
@@ -155,11 +163,12 @@ fn sweep(judge: Judge, seed: u64) {
         "{clean}: the clean run refused a commit"
     );
     assert!(swept.second.is_none(), "{clean}: a successor ran");
-    let (mut held, mut stale) = (false, Vec::new());
+    let (mut inherited, mut stale) = (Inherited::default(), Vec::new());
     for after in 0..swept.first.commits {
         cuts(after, |first| {
             let (run, swept) = body([Some(first), None]);
-            held |= swept.held;
+            inherited.held |= swept.inherited.held;
+            inherited.absent |= swept.inherited.absent;
             stale.extend(swept.stale);
             assert!(swept.first.killed, "{run}: the kill refused no commit");
             let Some(second) = swept.second else {
@@ -188,8 +197,12 @@ fn sweep(judge: Judge, seed: u64) {
     }
     let effects = script.iter().any(|planned| planned.shape != Shape::Wait);
     assert!(
-        held || !effects,
+        inherited.held || !effects,
         "{clean}: no successor starts from a Dispatched operation whose write is held"
+    );
+    assert!(
+        inherited.absent || !effects,
+        "{clean}: no successor starts from a Dispatched operation whose write is absent"
     );
     for marked in [OperationState::Dispatched, OperationState::Confirmed] {
         assert!(
@@ -555,6 +568,7 @@ struct Tally {
     stale: Vec<OperationState>,
     reconciles: Vec<CorrelationId>,
     dispatched_at: Option<u64>,
+    carried: Vec<OperationId>,
 }
 
 /// `Crash` stops the worker before a destination call when `cut.sends` is `false`: when the commit count
@@ -967,6 +981,13 @@ impl Worker<'_> {
         }
     }
 
+    fn calls_since(&self, from: usize) -> Vec<(&'static str, OperationId)> {
+        let calls = self.destination.calls().into_iter().skip(from);
+        calls
+            .map(|(verb, operation, _)| (verb, operation))
+            .collect()
+    }
+
     /// `answered` returns `None` for any result if the worker's kill has fired; an error before the kill
     /// fails the run.
     #[track_caller]
@@ -1113,7 +1134,21 @@ impl Worker<'_> {
                 self.fx.stale_refused(&stale, &lease);
             }
         }
+        let open = self.fx.operations().into_iter().filter(|operation| {
+            matches!(
+                operation.state,
+                OperationState::Dispatched | OperationState::Unknown
+            )
+        });
+        let looked: Vec<(&str, OperationId)> =
+            open.map(|operation| ("lookup", operation.id)).collect();
+        let from = self.destination.calls().len();
         self.answered("reconcile_task", self.kernel.reconcile_task(task))?;
+        assert_eq!(
+            self.calls_since(from),
+            looked,
+            "{run}: the {label} worker's reconcile looks up each Dispatched or Unknown operation and sends nothing"
+        );
         self.fx.reconciled(label);
         Some(lease)
     }
@@ -1225,12 +1260,32 @@ impl Worker<'_> {
     }
 
     fn dispatched(&self, lease: &Lease, context: &WakeContext) -> Option<bool> {
+        let (run, label) = (self.fx.run, self.label);
+        let to = self.fx.rig.ports.destination();
         let mut stuck = false;
         for operation in &context.operations {
-            let state = match operation.state {
+            let (id, found) = (operation.id, operation.state);
+            let state = match found {
                 OperationState::Intended | OperationState::Dispatched => {
-                    let sent = self.kernel.dispatch(lease, operation.id);
-                    self.answered("dispatch", sent)?
+                    let written = to.writes(&operation.destination);
+                    let held = written.iter().any(|write| write.operation_id() == id);
+                    let from = self.destination.calls().len();
+                    let sent = self.kernel.dispatch(lease, id);
+                    let calls = self.calls_since(from);
+                    let sends = calls.iter().filter(|&&(verb, _)| verb == "deliver");
+                    let carried = sends.map(|&(_, operation)| operation);
+                    self.fx.tally.borrow_mut().carried.extend(carried);
+                    let state = self.answered("dispatch", sent)?;
+                    let want = match (found, held) {
+                        (OperationState::Intended, _) => vec![("deliver", id)],
+                        (_, true) => vec![("lookup", id)],
+                        (_, false) => vec![("lookup", id), ("deliver", id)],
+                    };
+                    assert_eq!(
+                        calls, want,
+                        "{run}: the destination calls of the {label} worker's dispatch of the {found:?} {id:?}"
+                    );
+                    state
                 }
                 state => state,
             };
@@ -1265,19 +1320,27 @@ impl Worker<'_> {
 }
 
 impl Fx {
-    fn take_over(&self, label: &'static str, kill: Option<Cut>) -> (Killable, bool) {
+    fn take_over(&self, label: &'static str, kill: Option<Cut>) -> (Killable, Inherited) {
         let run = self.run;
         let pending = self.pending();
         self.watch
             .check(&format!("at the kill point before the {label} worker"));
         let to = self.rig.ports.destination();
-        let held = self.operations().iter().any(|operation| {
+        let mut inherited = Inherited::default();
+        for operation in self.operations() {
+            if operation.state != OperationState::Dispatched {
+                continue;
+            }
             let written = to.writes(&operation.destination);
-            operation.state == OperationState::Dispatched
-                && written
-                    .iter()
-                    .any(|write| write.operation_id() == operation.id)
-        });
+            if written
+                .iter()
+                .any(|write| write.operation_id() == operation.id)
+            {
+                inherited.held = true;
+            } else {
+                inherited.absent = true;
+            }
+        }
         let worker = self.successor(label, kill);
         let done = worker.drive().is_some();
         let swept = worker.swept();
@@ -1306,7 +1369,7 @@ impl Fx {
                 assert_eq!(stepped, pending, "{run}: the {label} worker {rule}");
             }
         }
-        (swept, held)
+        (swept, inherited)
     }
 
     fn ended(&self) {
@@ -1324,6 +1387,7 @@ impl Fx {
             assert_eq!(got, want, "{run}: event {n} ends Handled on the task");
         }
         self.settled_as_planned();
+        self.sends_follow_dispatch();
         let tally = self.tally.borrow();
         let (refused, contended) = (tally.refused_offers, tally.contended);
         drop(tally);
@@ -1357,6 +1421,18 @@ impl Fx {
             }
             Judge::Parks | Judge::Takes => {}
         }
+    }
+
+    fn sends_follow_dispatch(&self) {
+        let log = self.rig.destination.log().into_iter();
+        let sends = log.filter(|call| call.verb == "deliver");
+        let sends: Vec<OperationId> = sends.map(|call| call.operation).collect();
+        assert_eq!(
+            sends,
+            self.tally.borrow().carried,
+            "{}: each send of the call log is made inside a dispatch of its operation",
+            self.run
+        );
     }
 
     fn settled_as_planned(&self) {
@@ -1512,11 +1588,11 @@ fn played(script: &[Planned], run: Run) -> Swept {
         return Swept {
             first,
             second: None,
-            held: false,
+            inherited: Inherited::default(),
             stale: vec![],
         };
     }
-    let (second, held) = fx.take_over("second", run.kills[1]);
+    let (second, inherited) = fx.take_over("second", run.kills[1]);
     if second.killed {
         fx.take_over("third", None);
     }
@@ -1525,7 +1601,7 @@ fn played(script: &[Planned], run: Run) -> Swept {
     Swept {
         first,
         second: Some(second),
-        held,
+        inherited,
         stale,
     }
 }
@@ -1897,6 +1973,7 @@ fn unsettled_work(seed: u64, fault: PortErrorKind, want: OperationState, cut: Op
         vec![want],
         "{run}: the replaced holder asks again for the {want:?} operation"
     );
+    fx.sends_follow_dispatch();
     dispatched_at
 }
 
