@@ -421,21 +421,24 @@ fn hold_row(row: &Row, stream: &mut Stream) {
 /// Row 5: a task with no row is not found, and a peer's commit lands inside a pass of the read. Each answer
 /// the rows of one such pass give is false at every instant of the store, so the read reaches the expected
 /// answer by confirming the versions it read and running the pass again. Scope `low` grants `asked` and scope
-/// `high`, nearer the root, lacks it, until the peer moves the grant from `low` to `high`.
+/// `high`, nearer the root, lacks it, until the peer moves the grant from `low` to `high`. Every scope grants
+/// the same 17 to 32 destinations beside `asked`, and each expected list holds them all.
 fn moved_row(row: &Row, stream: &mut Stream) {
     let Names { asked, listed, .. } = Names::draw(stream);
+    let many = (0..15 + stream.index(16)).map(|n| destination(&format!("many-{n}")));
+    let listed: Vec<DestinationId> = listed.into_iter().chain(many).collect();
     let len = row.chain.len();
     let low = 1 + stream.index(len - 2);
     let high = low + 1 + stream.index(len - low - 1);
     let scope_with = |index: usize, granted: bool| {
-        let mut grants = listed.to_vec();
+        let mut grants = listed.clone();
         grants.extend(granted.then(|| asked.clone()));
         Record::Scope(row.scope(index, &grants))
     };
     for index in 0..len {
         row.rig.put(scope_with(index, index != high));
     }
-    let mut allowed = listed.to_vec();
+    let mut allowed = listed.clone();
     allowed.sort();
     let task = row.mint_task();
     let key = Key::Task(task);
