@@ -1,0 +1,430 @@
+use std::sync::Arc;
+
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::clock::InMemoryClock;
+use tod_core::ports::record_store::{InMemoryRecordStore, Record, RecordStore};
+use tod_core::records::{
+    Alert, CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind,
+    EventStatus, IntakeFailure, Key, Position, Scope, ScopeId, SourceCursor, SourceId, Timestamp,
+    WorkerId,
+};
+use tod_core::verbs::HealthState;
+use tod_kernel::{FleetStatus, Kernel, SourceState, SourceStatus, StandingAlert};
+
+mod support;
+
+use support::*;
+
+struct World {
+    rig: Rig,
+    store: Arc<NoScan>,
+}
+
+impl World {
+    /// `NoScan::scan` panics, so a kernel scan fails the test.
+    fn new(ahead: u64) -> Self {
+        let (rig, store) = Rig::over(NoScan::over);
+        let world = Self { rig, store };
+        world.observer().advance(ahead);
+        let source = world.rig.source.clone();
+        world.edit(&source, |cursor| cursor.checked_at = Some(world.now()));
+        world
+    }
+
+    fn observer(&self) -> &InMemoryRecordStore {
+        self.rig.observer()
+    }
+
+    fn now(&self) -> Timestamp {
+        self.observer().now().unwrap()
+    }
+
+    fn ago(&self, millis: u64) -> Timestamp {
+        Timestamp::from_millis(self.now().as_millis() - millis)
+    }
+
+    fn status(&self) -> FleetStatus {
+        self.rig.kernel.status().unwrap()
+    }
+
+    fn commits(&self) -> u64 {
+        self.store.records().commits()
+    }
+
+    fn source(&self, name: &str, scope: ScopeId) -> SourceId {
+        let source = SourceId::new(name).unwrap();
+        let compartment = CompartmentId::of(scope);
+        let now = self.now();
+        let mut cursor = SourceCursor::new(source.clone(), STALE_AFTER_MS, scope, compartment, now);
+        cursor.checked_at = Some(now);
+        self.rig.put(Record::SourceCursor(cursor));
+        source
+    }
+
+    fn cursor(&self, source: &SourceId) -> SourceCursor {
+        match self
+            .rig
+            .row(&Key::SourceCursor(source.clone()))
+            .into_record()
+        {
+            Record::SourceCursor(cursor) => cursor,
+            other => panic!("{other:?} under a cursor key"),
+        }
+    }
+
+    fn edit(&self, source: &SourceId, edit: impl FnOnce(&mut SourceCursor)) {
+        let mut cursor = self.cursor(source);
+        edit(&mut cursor);
+        self.rig.put(Record::SourceCursor(cursor));
+    }
+
+    fn pending(&self, source: &SourceId, key: &str, at: Timestamp) -> EventId {
+        let id = EventId::mint(self.rig.at(), self.rig.draw()).unwrap();
+        let delivery = DeliveryId::new(source.clone(), DeliveryKey::new(key).unwrap());
+        let kind = EventKind::new("build").unwrap();
+        let compartment = CompartmentId::of(self.rig.scope);
+        let hash = ContentHash::of(key.as_bytes());
+        let event = Event::new(id, delivery, kind, hash, self.rig.scope, compartment, at);
+        self.rig.put(Record::Event(event));
+        id
+    }
+
+    fn handle(&self, id: EventId) {
+        let Record::Event(mut event) = self.rig.row(&Key::Event(id)).into_record() else {
+            panic!("no event at {id:?}")
+        };
+        event.status = EventStatus::Handled;
+        self.rig.put(Record::Event(event));
+    }
+}
+
+fn find<'a>(status: &'a FleetStatus, source: &SourceId) -> &'a SourceStatus {
+    let mut found = status.sources.iter().filter(|one| one.source == *source);
+    let one = found.next().expect("the read lists the source");
+    assert!(found.next().is_none(), "the read lists the source once");
+    one
+}
+
+const KINDS: [PortErrorKind; 3] = [
+    PortErrorKind::Unavailable,
+    PortErrorKind::Refused,
+    PortErrorKind::OutcomeUnknown,
+];
+
+mod acceptance {
+    mod p8 {
+        use super::super::*;
+
+        #[test]
+        fn failed_reads_never_read_as_idle() {
+            let mut stream = Stream::new(tod_seed(), "failed_reads_never_read_as_idle");
+            let pending = stream.between(1, 4);
+            let position = stream.between(1, 1 << 40);
+            let checked = stream.between(0, STALE_AFTER_MS / 2);
+            let failed = stream.between(0, STALE_AFTER_MS / 2);
+            let kind = KINDS[stream.index(KINDS.len())];
+            let world = World::new(STALE_AFTER_MS);
+            let scope = world.rig.scope;
+            for (count, idle) in [(0, HealthState::Quiet), (pending, HealthState::Busy)] {
+                let [good, bad] =
+                    ["good", "bad"].map(|name| world.source(&format!("{name}-{count}"), scope));
+                for source in [&good, &bad] {
+                    world.edit(source, |cursor| {
+                        cursor.position = Position::new(position).unwrap();
+                        cursor.checked_at = Some(world.ago(checked));
+                    });
+                    for n in 0..count {
+                        world.pending(source, &format!("{count}-{n}"), world.ago(n));
+                    }
+                }
+                let reason = PortError::new(kind, "the read failed");
+                let failure = IntakeFailure::new(world.ago(failed), reason);
+                world.edit(&bad, |cursor| cursor.last_failure = Some(failure.clone()));
+                let status = world.status();
+                let (good, bad) = (find(&status, &good), find(&status, &bad));
+                assert_ne!(
+                    good.state, bad.state,
+                    "a failing source never reads as an idle one"
+                );
+                assert_eq!(bad.state, SourceState::Unreadable);
+                assert_eq!(good.health.state, idle);
+                assert_eq!(bad.health.last_failure, Some(failure));
+                let mut same = bad.health.clone();
+                (same.state, same.last_failure) = (idle, None);
+                assert_eq!(
+                    same, good.health,
+                    "every other field of the health answers is equal"
+                );
+            }
+        }
+
+        #[test]
+        fn pause_never_hides_a_broken_source() {
+            let mut stream = Stream::new(tod_seed(), "pause_never_hides_a_broken_source");
+            let late = stream.between(1, 5 * STALE_AFTER_MS);
+            let failed = stream.between(0, STALE_AFTER_MS);
+            let kind = KINDS[stream.index(KINDS.len())];
+            let world = World::new(10 * STALE_AFTER_MS);
+            let scope = world.rig.scope;
+            let [healthy, failing, stale] =
+                ["healthy", "failing", "stale"].map(|name| world.source(name, scope));
+            for n in 0..2 {
+                world.pending(&healthy, &format!("held {n}"), world.ago(n));
+            }
+            let failure = IntakeFailure::new(world.ago(failed), PortError::new(kind, "down"));
+            world.edit(&failing, |cursor| cursor.last_failure = Some(failure));
+            let last = world.ago(STALE_AFTER_MS + late);
+            world.edit(&stale, |cursor| cursor.checked_at = Some(last));
+            let mut store = Scope::store(world.now());
+            store.paused_at = Some(world.now());
+            world.rig.put(Record::Scope(store.clone()));
+            let status = world.status();
+            assert_eq!(status.paused_at, Some(world.now()));
+            assert_eq!(find(&status, &healthy).state, SourceState::Paused);
+            assert_eq!(find(&status, &healthy).health.pending, 2);
+            assert_eq!(find(&status, &failing).state, SourceState::Unreadable);
+            assert_eq!(find(&status, &stale).state, SourceState::Stale);
+            let pause = |expected| Alert::Pause {
+                scope: ScopeId::STORE,
+                onset: world.now(),
+                expected,
+            };
+            let late = Alert::StaleIntake {
+                source: stale.clone(),
+                onset: Timestamp::from_millis(last.as_millis() + STALE_AFTER_MS),
+            };
+            let alerts = vec![
+                StandingAlert::new(pause(0), false),
+                StandingAlert::new(late.clone(), false),
+            ];
+            assert_eq!(status.alerts, alerts, "the pause's alert stands first");
+            world.rig.put(Record::Scope(Scope::store(world.now())));
+            world.rig.put(Record::Scope(store));
+            let alerts = vec![
+                StandingAlert::new(pause(2), false),
+                StandingAlert::new(late, false),
+            ];
+            let rule = "the pause's alert takes the stored version less one";
+            assert_eq!(world.status().alerts, alerts, "{rule}");
+
+            let world = World::new(STALE_AFTER_MS);
+            let child = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let mut record = world
+                .rig
+                .scope_record(child, Some(world.rig.scope), &[child]);
+            record.paused_at = Some(world.now());
+            world.rig.put(Record::Scope(record));
+            let leaf = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let below = world.rig.scope_record(leaf, Some(child), &[leaf]);
+            world.rig.put(Record::Scope(below));
+            let [inside, below, outside] = [
+                ("inside", child),
+                ("below", leaf),
+                ("outside", world.rig.scope),
+            ]
+            .map(|(name, scope)| world.source(name, scope));
+            let status = world.status();
+            assert_eq!(status.paused_at, None, "a chain's pause is no store pause");
+            for source in [&inside, &below] {
+                let rule = "a pause on the cursor's scope or an ancestor reads paused";
+                assert_eq!(find(&status, source).state, SourceState::Paused, "{rule}");
+            }
+            for source in [&outside, &world.rig.source] {
+                assert_eq!(find(&status, source).state, SourceState::Quiet);
+            }
+            let (stale, unreadable, busy, quiet) = (
+                HealthState::Stale,
+                HealthState::Unreadable,
+                HealthState::Busy,
+                HealthState::Quiet,
+            );
+            let pairs = [
+                (stale, false, SourceState::Stale),
+                (stale, true, SourceState::Stale),
+                (unreadable, false, SourceState::Unreadable),
+                (unreadable, true, SourceState::Unreadable),
+                (busy, false, SourceState::Busy),
+                (busy, true, SourceState::Paused),
+                (quiet, false, SourceState::Quiet),
+                (quiet, true, SourceState::Paused),
+            ];
+            for (health, paused, state) in pairs {
+                assert_eq!(
+                    SourceState::of(health, paused),
+                    Some(state),
+                    "{health:?} {paused}"
+                );
+            }
+        }
+
+        #[test]
+        fn status_reads_by_the_stores_clock() {
+            let mut stream = Stream::new(tod_seed(), "status_reads_by_the_stores_clock");
+            let skew = stream.between(STALE_AFTER_MS + 1, 1_000 * STALE_AFTER_MS);
+            let fresh_age = stream.between(0, STALE_AFTER_MS);
+            let late = stream.between(1, STALE_AFTER_MS);
+            let over = stream.between(1, STALE_AFTER_MS);
+            let world = World::new(10_000 * STALE_AFTER_MS);
+            let scope = world.rig.scope;
+            let [fresh, stale] = ["fresh", "stale"].map(|name| world.source(name, scope));
+            world.edit(&fresh, |cursor| {
+                cursor.checked_at = Some(world.ago(fresh_age))
+            });
+            let checked = world.ago(STALE_AFTER_MS + late);
+            world.edit(&stale, |cursor| cursor.checked_at = Some(checked));
+            let threshold = world.cursor(&fresh).pending_after_ms;
+            let created = world.ago(threshold + over);
+            world.pending(&fresh, "old", created);
+            let at = world.now();
+            let reads = [at.as_millis() + skew, at.as_millis() - skew].map(|millis| {
+                let (mut ports, _) = world.rig.worker_ports();
+                ports.clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(millis)));
+                let worker = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+                Kernel::new(ports, worker).status().unwrap()
+            });
+            let millis =
+                |base: Timestamp, bound: u64| Timestamp::from_millis(base.as_millis() + bound);
+            for status in reads {
+                assert_eq!(status.at, at, "the read takes the store's time");
+                assert_eq!(find(&status, &fresh).state, SourceState::Busy);
+                assert_eq!(find(&status, &stale).state, SourceState::Stale);
+                assert_eq!(find(&status, &world.rig.source).state, SourceState::Quiet);
+                let alerts = vec![
+                    StandingAlert::new(
+                        Alert::OldWork {
+                            source: fresh.clone(),
+                            onset: millis(created, threshold),
+                        },
+                        false,
+                    ),
+                    StandingAlert::new(
+                        Alert::StaleIntake {
+                            source: stale.clone(),
+                            onset: millis(checked, STALE_AFTER_MS),
+                        },
+                        false,
+                    ),
+                ];
+                assert_eq!(
+                    status.alerts, alerts,
+                    "each condition follows the store's time"
+                );
+            }
+        }
+
+        #[test]
+        fn status_commits_nothing() {
+            let mut stream = Stream::new(tod_seed(), "status_commits_nothing");
+            let late = stream.between(1, STALE_AFTER_MS);
+            let over = stream.between(1, STALE_AFTER_MS);
+            let gap = stream.between(1, STALE_AFTER_MS);
+            let threshold = stream.between(STALE_AFTER_MS, 10 * STALE_AFTER_MS);
+            let world = World::new(100 * STALE_AFTER_MS);
+            let source = world.source("held", world.rig.scope);
+            world.edit(&source, |cursor| {
+                cursor.checked_at = Some(world.ago(STALE_AFTER_MS + late));
+                cursor.pending_after_ms = threshold;
+            });
+            world.pending(&source, "old", world.ago(threshold + over));
+            let commits = world.commits();
+            let status = world.status();
+            let kinds: Vec<(bool, bool)> = status
+                .alerts
+                .iter()
+                .map(|one| (matches!(one.alert, Alert::OldWork { .. }), one.recorded))
+                .collect();
+            assert_eq!(
+                kinds,
+                vec![(false, false), (true, false)],
+                "both hold, neither recorded"
+            );
+            assert_eq!(world.commits(), commits, "the read commits nothing");
+
+            let world = World::new(STALE_AFTER_MS);
+            let source = world.source("draining", world.rig.scope);
+            for one in [&source, &world.rig.source] {
+                world.edit(one, |cursor| {
+                    cursor.stale_after_ms = u64::MAX;
+                    cursor.pending_after_ms = threshold;
+                });
+            }
+            let first = world.pending(&source, "first", world.now());
+            let onset = Timestamp::from_millis(world.now().as_millis() + threshold);
+            world.observer().advance(gap);
+            world.pending(&source, "second", world.now());
+            world.observer().advance(threshold + 1);
+            let raised = world.rig.kernel.raise_alerts(&source).unwrap();
+            let note = Alert::OldWork {
+                source: source.clone(),
+                onset,
+            };
+            assert_eq!(raised, vec![note.id().unwrap()]);
+            world.handle(first);
+            let commits = world.commits();
+            let status = world.status();
+            let standing = vec![StandingAlert::new(note, true)];
+            assert_eq!(
+                status.alerts, standing,
+                "the onset stored on the cursor, as recorded"
+            );
+            assert_eq!(world.commits(), commits, "the read commits nothing");
+
+            let world = World::new(STALE_AFTER_MS);
+            let source = world.source("unrecorded", world.rig.scope);
+            let stored = world.ago(1);
+            world.edit(&source, |cursor| {
+                cursor.stale_after_ms = u64::MAX;
+                cursor.pending_after_ms = threshold;
+                cursor.pending_alert_at = Some(stored);
+            });
+            world.pending(&source, "old", world.ago(threshold + over));
+            let onset = stored;
+            let alert = Alert::OldWork { source, onset };
+            let rule = "an onset on the cursor with no note reads as not recorded";
+            let standing = vec![StandingAlert::new(alert, false)];
+            assert_eq!(world.status().alerts, standing, "{rule}");
+
+            let world = World::new((1 << 48) + 2 * STALE_AFTER_MS);
+            let source = world.source("far", world.rig.scope);
+            let checked = world.ago(STALE_AFTER_MS + late);
+            world.edit(&source, |cursor| cursor.checked_at = Some(checked));
+            let onset = Timestamp::from_millis(checked.as_millis() + STALE_AFTER_MS);
+            let alert = Alert::StaleIntake { source, onset };
+            assert_eq!(alert.id(), None, "the onset lies past the range of an id");
+            let rule = "a condition whose id is out of range reads as not recorded";
+            let standing = vec![StandingAlert::new(alert, false)];
+            assert_eq!(world.status().alerts, standing, "{rule}");
+        }
+
+        #[test]
+        fn status_lists_every_source() {
+            let mut stream = Stream::new(tod_seed(), "status_lists_every_source");
+            let letters = ['a', 'Z', '0', '~', ' ', '\u{e9}', '\u{10ffff}', '\\'];
+            let mut names: Vec<String> = (0..64)
+                .map(|n| {
+                    let len = stream.between(1, 12);
+                    let head: String = (0..len)
+                        .map(|_| letters[stream.index(letters.len())])
+                        .collect();
+                    format!("{head}-{n}")
+                })
+                .collect();
+            let world = World::new(0);
+            let mut order = names.clone();
+            stream.shuffle(&mut order);
+            for name in &order {
+                world.source(name, world.rig.scope);
+            }
+            names.push(world.rig.source.as_str().to_owned());
+            names.sort();
+            let listed: Vec<String> = world
+                .status()
+                .sources
+                .iter()
+                .map(|one| one.source.as_str().to_owned())
+                .collect();
+            assert_eq!(listed.len(), 65, "one more source than a page");
+            assert_eq!(listed, names, "each source once, in name order");
+        }
+    }
+}

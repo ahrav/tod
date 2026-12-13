@@ -1233,6 +1233,121 @@ mod acceptance {
                 let ports = InMemoryPorts::new(seed);
                 scenario(seed, &mut || ports.ports());
             }
+
+            #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+            #[test]
+            fn on_disk() {
+                use std::fs::{DirBuilder, Permissions};
+                use std::io::ErrorKind;
+                use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+                use std::path::Path;
+
+                use tod::stores;
+                use tod_blob_fs::{Durability, FsBlobStore};
+                use tod_store_sqlite::SqliteStore;
+
+                type Pair = (Arc<SqliteStore>, Arc<FsBlobStore>);
+
+                fn last_references((records, blobs): Pair) -> Pair {
+                    assert_eq!(
+                        Arc::strong_count(&records),
+                        1,
+                        "a record store reference is alive"
+                    );
+                    assert_eq!(
+                        Arc::strong_count(&blobs),
+                        1,
+                        "a blob store reference is alive"
+                    );
+                    (records, blobs)
+                }
+
+                let seed = seed();
+                let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+                let case = format!("prompt-rebuilt-exactly-on-disk-{seed}");
+                let root = scratch.join(case);
+                let _lock = stores::claim(&root).expect("no other run holds the case and seed");
+                let fresh = root.join("fresh");
+                let compartments = [context(1).compartment, context(2).compartment];
+                let remove = || {
+                    match std::fs::symlink_metadata(&root) {
+                        Ok(metadata) => {
+                            assert!(metadata.is_dir(), "the case's root is a directory");
+                            assert_eq!(metadata.mode() & 0o022, 0, "the case's root is private");
+                        }
+                        Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound),
+                    }
+                    stores::remove(&fresh, &compartments)
+                        .expect("the new blob store is removed by name");
+                    stores::remove(&root, &compartments).expect("the stores are removed by name");
+                };
+                remove();
+
+                let memory = InMemoryPorts::new(seed);
+                let mut held: Option<Pair> = None;
+                let mut reopened = 0;
+                scenario(seed, &mut || {
+                    let opened = match held.take() {
+                        None => stores::create(&root).expect("both stores are made"),
+                        Some(pair) => {
+                            drop(last_references(pair));
+                            reopened += 1;
+                            stores::open(&root).expect("both stores open again")
+                        }
+                    };
+                    let records = Arc::new(opened.records);
+                    let blobs = Arc::new(opened.blobs);
+                    held = Some((Arc::clone(&records), Arc::clone(&blobs)));
+                    Ports {
+                        record_store: records,
+                        blob_store: blobs,
+                        ..memory.ports()
+                    }
+                });
+                assert_eq!(
+                    reopened, 1,
+                    "the scenario dropped and reopened the stores once"
+                );
+                let (records, blobs) =
+                    last_references(held.take().expect("the scenario opened the stores"));
+                drop(blobs);
+
+                DirBuilder::new()
+                    .mode(0o700)
+                    .create(&fresh)
+                    .expect("a directory for the new blob store");
+                std::fs::set_permissions(&fresh, Permissions::from_mode(0o700))
+                    .expect("the new blob store's directory is private");
+                let blobs = FsBlobStore::create(&fresh.join(stores::BLOBS), Durability::Full)
+                    .expect("a new blob store");
+                let ports = Ports {
+                    record_store: records,
+                    blob_store: Arc::new(blobs),
+                    ..memory.ports()
+                };
+                let requests: Vec<TraceId> = ports
+                    .record_store
+                    .scan(RecordKind::TraceEntry)
+                    .expect("the entries scan")
+                    .into_iter()
+                    .filter_map(|row| match row.into_record() {
+                        Record::TraceEntry(entry)
+                            if entry.kind == TraceLabel::Request.kind()
+                                && matches!(entry.payload_ref, PayloadRef::Stored(_)) =>
+                        {
+                            Some(entry.id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert!(requests.len() >= 16, "the session's requests are stored");
+                for id in requests {
+                    let rebuilt = kernel(ports.clone()).rebuild_prompt(id);
+                    assert_eq!(trace_error(rebuilt), TraceError::MissingManifest);
+                }
+                drop(ports);
+                remove();
+            }
         }
     }
 }

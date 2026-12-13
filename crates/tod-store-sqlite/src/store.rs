@@ -67,6 +67,8 @@ const ENTRY_PARAMS: [&str; 12] = [
     ":claimable_from",
     ":open_wait_deadline",
 ];
+const SOURCES: &str = "SELECT key, version, body FROM main.record WHERE kind = ?2 AND ?3 <= ?2 AND key > ?4 \
+    ORDER BY key LIMIT ?5";
 const RAISE_MARK: &str = "UPDATE main.meta SET clock_mark = ?1 WHERE id = 1 AND clock_mark < ?1";
 const MARK: &str = "SELECT clock_mark FROM main.meta WHERE id = 1";
 
@@ -79,8 +81,8 @@ struct Columns {
 
 /// The named parameter of `entry`'s column and the value it stores. A time column holds the 8 big-endian bytes
 /// of its milliseconds, so byte order is time order.
-fn column(entry: &IndexEntry) -> (&'static str, Vec<u8>) {
-    match entry {
+fn column(entry: &IndexEntry) -> Option<(&'static str, Vec<u8>)> {
+    Some(match entry {
         IndexEntry::Delivery(delivery) => (":delivery", delivery.to_bytes()),
         IndexEntry::PendingSource(source) => {
             (":pending_source", source.as_str().as_bytes().to_vec())
@@ -95,7 +97,8 @@ fn column(entry: &IndexEntry) -> (&'static str, Vec<u8>) {
         IndexEntry::WaitTask(task) => (":wait_task", task.to_bytes().into()),
         IndexEntry::ClaimableFrom(at) => (DUE_CLAIMABLE, time(*at)),
         IndexEntry::OpenWaitDeadline(at) => (DUE_DEADLINE, time(*at)),
-    }
+        IndexEntry::Source => return None,
+    })
 }
 
 const DUE_CLAIMABLE: &str = ":claimable_from";
@@ -149,7 +152,7 @@ impl Encoded {
             if let (IndexEntry::PendingSource(_), Record::Event(event)) = (&entry, record) {
                 pending_since = Some(event.created_at.as_millis().cast_signed());
             }
-            held.push(column(&entry));
+            held.extend(column(&entry));
         }
         let entries = ENTRY_PARAMS.map(|param| {
             let at = held.iter().position(|(name, _)| *name == param)?;
@@ -650,12 +653,17 @@ impl RecordStore for SqliteStore {
         page: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         let kind = entry.kind();
-        let (param, value) = column(entry);
-        let name = column_name(param);
-        let sql = format!(
-            "SELECT key, version, body FROM main.record INDEXED BY record_{name} WHERE {name} = ?1 \
-             AND kind = ?2 AND ?3 <= ?2 AND key > ?4 ORDER BY key LIMIT ?5"
-        );
+        let (sql, value) = match column(entry) {
+            Some((param, value)) => {
+                let name = column_name(param);
+                let sql = format!(
+                    "SELECT key, version, body FROM main.record INDEXED BY record_{name} WHERE {name} = ?1 \
+                     AND kind = ?2 AND ?3 <= ?2 AND key > ?4 ORDER BY key LIMIT ?5"
+                );
+                (sql, Some(value))
+            }
+            None => (SOURCES.to_owned(), None),
+        };
         let (after_kind, after_key) = match after {
             Some(key) if key.kind() == kind => (kind.code(), key.to_bytes()),
             Some(key) => (key.kind().code(), Vec::new()),
