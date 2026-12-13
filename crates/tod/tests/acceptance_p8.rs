@@ -27,7 +27,7 @@ use tod_core::records::{
     IntakeFailure, Key, Note, Operation, OperationId, Position, Receipt, Scope, ScopeId, Serves,
     SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
-use tod_kernel::Kernel;
+use tod_kernel::{Kernel, KernelError};
 
 fn seed() -> u64 {
     match std::env::var("TOD_SEED") {
@@ -317,8 +317,8 @@ fn paused_scope(at: Timestamp) -> Scope {
 }
 
 /// `contend` makes `handle` lose its next `left` commit attempts to `peer`. Before each attempt `peer` puts the
-/// store's scope with its `budget` capped at `left` billionths, preserving the scope's `paused_at`. `met` counts
-/// these attempts.
+/// store's scope with its `created_at` at `left` milliseconds, preserving the scope's `paused_at`, so the row keeps
+/// the store scope's shape. `met` counts these attempts.
 fn contend(handle: &Arc<NoScan>, peer: InMemoryRecordStore, left: usize, met: Arc<AtomicUsize>) {
     if left == 0 {
         return;
@@ -331,7 +331,7 @@ fn contend(handle: &Arc<NoScan>, peer: InMemoryRecordStore, left: usize, met: Ar
             Some(row) => as_scope(row.into_record()).expect("a scope at the store's scope key"),
             None => Scope::store(peer.now().unwrap()),
         };
-        scope.budget = Budget::capped_at(Cost::from_billionths(left as u64));
+        scope.created_at = Timestamp::from_millis(left as u64);
         put(&peer, vec![Record::Scope(scope)]);
         contend(&armed, peer, left - 1, met);
     });
@@ -1047,7 +1047,7 @@ mod acceptance {
                 assert!(operator::pause(&peer).is_ok(), "the peer pauses again");
                 let store = &*peer.record_store;
                 let (mut newer, _) = record(store, Key::Scope(ScopeId::STORE), as_scope);
-                newer.budget = Budget::capped_at(Cost::from_billionths(7));
+                newer.created_at = later(at, step);
                 put(store, vec![Record::Scope(newer)]);
             });
             let rule = "a resume that loses to another writer reads again, lifts the newer pause and keeps \
@@ -1058,16 +1058,14 @@ mod acceptance {
                 "{rule}"
             );
             let (store, version) = record(&raced.records, Key::Scope(ScopeId::STORE), as_scope);
-            let budget = Budget::capped_at(Cost::from_billionths(7));
             assert_eq!(
-                (store.paused_at, store.budget, version),
-                (None, budget, 5),
+                (store.paused_at, store.created_at, version),
+                (None, later(at, step), 5),
                 "{rule}"
             );
 
             let kept = Memory::new(at);
-            let mut scope = Scope::store(at);
-            scope.budget = budget;
+            let mut scope = Scope::store(later(at, step));
             put(&kept.records, vec![Record::Scope(scope.clone())]);
             let handle = Arc::new(NoScan::over(kept.records.worker()));
             let rule = "a pause of a stored scope keeps every other field as stored";
@@ -1133,41 +1131,66 @@ mod acceptance {
             );
             assert_eq!(every_record(&taken.records), before, "{rule}");
 
-            for malformed in 0..2 {
+            let other = ScopeId::mint(at, 9).unwrap();
+            for shape in ["parent", "scope", "compartment", "authority", "budget"] {
                 let odd = Memory::new(at);
                 let mut scope = Scope::store(at);
-                if malformed == 0 {
-                    scope.parent = Some(ScopeId::mint(at, 9).unwrap());
-                } else {
-                    scope.scope = ScopeId::mint(at, 9).unwrap();
+                match shape {
+                    "parent" => scope.parent = Some(other),
+                    "scope" => scope.scope = other,
+                    "compartment" => scope.compartment = CompartmentId::of(other),
+                    "authority" => {
+                        scope.authority = Authority::empty().with_read(CompartmentId::of(other));
+                    }
+                    _ => scope.budget = Budget::capped_at(Cost::from_billionths(7)),
                 }
-                put(&odd.records, vec![Record::Scope(scope.clone())]);
-                let before = every_record(&odd.records);
                 let handle = odd.over(&Arc::new(NoScan::over(odd.records.worker())));
-                let rule = "a pause on a record at the store's scope key that is no store scope";
-                let refused = operator::pause(&handle).unwrap_err();
-                let reason = "the record at the store's scope is no store scope";
-                assert_eq!(refused.to_string(), reason, "{rule}");
-                assert_eq!(
-                    every_record(&odd.records),
-                    before,
-                    "{rule}: nothing is written"
-                );
-                scope.paused_at = Some(at);
-                put(&odd.records, vec![Record::Scope(scope.clone())]);
-                let before = every_record(&odd.records);
-                let rule = "a pause refuses the record where it holds a pause time as well";
-                let refused = operator::pause(&handle).unwrap_err();
-                assert_eq!(refused.to_string(), reason, "{rule}");
-                assert_eq!(every_record(&odd.records), before, "{rule}");
-                let rule = "a resume lifts every pause the kernel honours at the store's scope";
-                assert_eq!(operator::resume(&handle), Ok(resumed), "{rule}");
-                let (held, _) = record(&odd.records, Key::Scope(ScopeId::STORE), as_scope);
-                scope.paused_at = None;
-                assert_eq!(held, scope, "{rule}, with every other field as stored");
                 let worker = WorkerId::mint(at, 1).unwrap();
-                let status = Kernel::new(odd.ports(odd.records.worker()), worker).status();
-                assert_eq!(status.unwrap().paused_at, None, "{rule}");
+                let kernel = Kernel::new(handle.clone(), worker);
+                for paused_at in [None, Some(at)] {
+                    scope.paused_at = paused_at;
+                    put(&odd.records, vec![Record::Scope(scope.clone())]);
+                    let before = every_record(&odd.records);
+                    let rule = format!(
+                        "the kernel honours no pause on a store scope row whose {shape} is another's, \
+                         paused at {paused_at:?}, so a resume that lifts every pause the kernel honours \
+                         refuses it as pause and status do, with nothing written"
+                    );
+                    let unavailable = "a store is unavailable";
+                    let refused = operator::pause(&handle).unwrap_err();
+                    assert_eq!(refused.to_string(), unavailable, "{rule}: pause");
+                    assert_eq!(every_record(&odd.records), before, "{rule}: pause");
+                    let refused = operator::resume(&handle).unwrap_err();
+                    assert_eq!(refused.to_string(), unavailable, "{rule}: resume");
+                    assert_eq!(every_record(&odd.records), before, "{rule}: resume");
+                    let status = kernel.status();
+                    assert_eq!(status, Err(KernelError::Unavailable), "{rule}: status");
+                    assert_eq!(every_record(&odd.records), before, "{rule}: status");
+                    let root = unused_root;
+                    let commands = [
+                        (Command::Pause { root: root() }, unavailable),
+                        (Command::Resume { root: root() }, unavailable),
+                        (Command::Status { root: root() }, "the status read failed"),
+                    ];
+                    for (command, reason) in commands {
+                        let line = format!("tod {}: {reason}\n", command.word());
+                        let (exit, out, err) = run(&handle, &command);
+                        assert_eq!(
+                            (exit, out, err),
+                            (Exit::Failed, String::new(), line),
+                            "{rule}"
+                        );
+                        assert_eq!(every_record(&odd.records), before, "{rule}");
+                    }
+                    for compartment in [scope.compartment, CompartmentId::of(ScopeId::STORE)] {
+                        for expected in 0..3 {
+                            let text = alert(expected).text();
+                            let hash = ContentHash::of(text.as_bytes());
+                            let blob = odd.blobs.get(compartment, &hash).unwrap();
+                            assert_eq!(blob, None, "{rule}: no alert's text is put");
+                        }
+                    }
+                }
             }
 
             let far = Timestamp::from_millis(1 << 48);
