@@ -1524,7 +1524,7 @@ mod acceptance {
         #[test]
         fn unlabelled_owner_message_passes_no_mark() {
             let mut stream = Stream::new(tod_seed(), "unlabelled_owner_message_passes_no_mark");
-            let (rig, store) = Rig::over(NoScan::over);
+            let (rig, store, counted) = counted_rig(NoScan::over);
             let name = name_of(&mut stream, "ops");
             amend_scope(&rig, rig.scope, |scope| scope.name = name.clone());
             grant(&rig, &[rig.scope], &owner());
@@ -1572,12 +1572,20 @@ mod acceptance {
                         );
                         let dispatch = || rig.kernel.dispatch(&lease, id);
                         let caller = store.records();
+                        let puts_from = locked(&counted.puts).len();
                         assert_refused(
                             rig.observer(),
                             caller,
                             &rig.destination,
                             denied.clone(),
                             dispatch,
+                        );
+                        let rule = "a mark refused for its header puts no blob";
+                        let puts = counted.puts_since(puts_from);
+                        assert_eq!(
+                            puts,
+                            Vec::<CompartmentId>::new(),
+                            "{rule}: the compartment of each blob put of the call, {row}, {state:?}"
                         );
                     };
                     refuse(row);
@@ -2318,7 +2326,7 @@ mod owner_controls {
     #[test]
     fn a_replacement_on_the_other_side_of_owner_is_refused() {
         let mut stream = Stream::new(tod_seed(), "a_replacement_on_the_other_side_of_owner");
-        let (rig, store) = Rig::over(Hooked::over);
+        let (rig, store, counted) = counted_rig(Hooked::over);
         let name = name_of(&mut stream, "ops");
         amend_scope(&rig, rig.scope, |scope| scope.name = name.clone());
         let (task, lease) = planted(&rig, &mut stream, rig.scope);
@@ -2356,6 +2364,7 @@ mod owner_controls {
                  row: {row}"
             );
             let reads = scope_reads();
+            let puts_from = locked(&counted.puts).len();
             let unavailable = KernelError::Unavailable;
             let ask = || rig.kernel.request_effect(&lease, request(&body));
             assert_refused(
@@ -2375,6 +2384,12 @@ mod owner_controls {
             );
             let rule = "a refused replacement reads no scope row and puts neither the run's bytes nor an envelope";
             assert_eq!(scope_reads(), reads, "{rule}: {row}");
+            let puts = counted.puts_since(puts_from);
+            assert_eq!(
+                puts,
+                Vec::<CompartmentId>::new(),
+                "a refused replacement puts no blob: the compartment of each blob put of the two calls, {row}"
+            );
             let envelope = by_hand(task.id, task.scope, name.as_str().as_bytes(), &body);
             for bytes in [&body, &envelope] {
                 let put = blobs
