@@ -918,7 +918,9 @@ fn a_cancel_refuses_an_absent_root_and_a_live_task_at_the_last_token() {
 
 /// A parent cycle that stored rows hold, a task that is its own parent and two tasks that are each other's
 /// parent, ends the cancel walk with every reached task `Cancelled`. The second read of a root's row panics, so
-/// a walk that comes back to a node fails the case at once.
+/// a walk that comes back to a node fails the case at once, and so does a seventh indexed read: each of the three
+/// tasks has its children listed once and its open waits read once, so a walk that lists the children of a
+/// task it met again fails the case where it would otherwise run on.
 #[test]
 fn a_cancel_ends_on_a_stored_parent_cycle() {
     let (rig, store) = Rig::over(Hooked::over);
@@ -934,6 +936,10 @@ fn a_cancel_ends_on_a_stored_parent_cycle() {
     rig.put(task(own, own));
     rig.put(task(first, second));
     rig.put(task(second, first));
+    store.before_read(|| panic!("the walks make a seventh indexed read"));
+    for _ in 0..6 {
+        store.before_read(|| {});
+    }
     for root in [own, first] {
         let key = Key::Task(root);
         store.before_get(key.clone(), || {});
@@ -943,6 +949,11 @@ fn a_cancel_ends_on_a_stored_parent_cycle() {
     for id in [own, first, second] {
         assert_eq!(rig.task(id).0.state, TaskState::Cancelled, "{id}");
     }
+    assert_eq!(
+        store.ran().before_read,
+        6,
+        "six indexed reads in the two walks"
+    );
 }
 
 #[test]
