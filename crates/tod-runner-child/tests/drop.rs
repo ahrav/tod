@@ -35,6 +35,7 @@ fn roles(role: &str, seed: u64) -> Part {
                 }
                 thread::sleep(PACE);
             }
+            peer.stall();
         })),
         _ => panic!("unknown role {role}"),
     }
@@ -72,14 +73,20 @@ fn drop_honors_each_runs_grace() {
             "the {which} peer runs as a live child of the host at the drop's start"
         );
     }
-    let seen = peer::guarded("drop and witness", move || {
+    let (behind, seen) = peer::guarded("drop and witness", move || {
         drop(host);
+        let behind = peers.map(|(pid, _)| peer::stat(pid));
         let mut seen = String::new();
         witness
             .read_to_string(&mut seen)
             .expect("the witness pipe closes");
-        seen
+        (behind, seen)
     });
+    assert_eq!(
+        behind,
+        [None, None],
+        "the drop returns with both peers collected: no entry stands under either id at the drop's return, zombies counted, ahead of the witness read"
+    );
     assert_eq!(
         seen, "reaped",
         "the shorter grace expires while the observer lives"
