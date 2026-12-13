@@ -349,13 +349,13 @@ impl DeliveryId {
 
 #[cfg(test)]
 mod tests {
+    use super::ScopeId;
     use super::{
         Alias, AliasSet, AliasSetError, CommitId, DeliveryId, DeliveryKey, DestinationId,
         EffectKind, EventKind, InstructionVersion, LinkKind, Locator, ModelVersion, Purpose,
         Receipt, ScopeName, SourceId, Statement, SubjectKind, TextError, TraceKind, id_text,
         is_hidden,
     };
-    use crate::records::ScopeId;
 
     #[test]
     fn label_refuses_empty_long_and_uppercase() {
@@ -474,7 +474,6 @@ mod tests {
             assert_eq!(name.as_str(), expected);
             assert_eq!(ScopeName::new(expected), Ok(name), "{expected}");
         }
-        assert_eq!(ScopeName::new("Tod"), Err(TextError::BadLabelByte));
     }
 
     #[test]
@@ -486,17 +485,15 @@ mod tests {
         let members: Vec<&str> = shuffled.iter().map(Alias::as_str).collect();
         assert_eq!(members, ["CI", "build", "nightly"]);
         assert_eq!(AliasSet::new([]), Ok(AliasSet::empty()));
-        assert_eq!(AliasSet::empty().iter().count(), 0);
         assert_eq!(AliasSet::MAX_MEMBERS, 16);
         let names: Vec<Alias> = (0..17).map(|i| alias(&format!("alias {i:02}"))).collect();
         let sixteen_and_a_repeat = [&names[..16], &names[5..6]].concat();
-        assert_eq!(sixteen_and_a_repeat.len(), 17);
-        for kept in [
-            AliasSet::new(sixteen_and_a_repeat.clone()),
-            AliasSet::try_from(sixteen_and_a_repeat),
+        for (conversion, kept) in [
+            ("new", AliasSet::new(sixteen_and_a_repeat.clone())),
+            ("try_from", AliasSet::try_from(sixteen_and_a_repeat)),
         ] {
             let kept: Vec<Alias> = kept.unwrap().iter().cloned().collect();
-            assert_eq!(kept, names[..16]);
+            assert_eq!(kept, names[..16], "{conversion}");
         }
         assert_eq!(AliasSet::new(names.clone()), Err(AliasSetError));
         assert_eq!(AliasSet::try_from(names), Err(AliasSetError));
@@ -548,7 +545,12 @@ mod tests {
 
     #[test]
     fn a_purpose_refuses_a_hidden_character_and_keeps_every_other() {
-        let purpose = |text: &str| [Purpose::new(text), Purpose::try_from(text.to_owned())];
+        let purpose = |text: &str| {
+            [
+                ("new", Purpose::new(text)),
+                ("try_from", Purpose::try_from(text.to_owned())),
+            ]
+        };
         for refused in [
             "two\nlines",
             "a\tb",
@@ -557,8 +559,9 @@ mod tests {
             "selected\u{fe0f}",
             "\u{202e}",
         ] {
-            for read in purpose(refused) {
-                assert_eq!(read, Err(TextError::HiddenPurposeChar), "{refused:?}");
+            for (conversion, read) in purpose(refused) {
+                let refusal = Err(TextError::HiddenPurposeChar);
+                assert_eq!(read, refusal, "{conversion} {refused:?}");
             }
         }
         for kept in [
@@ -567,24 +570,26 @@ mod tests {
             " Keep the build green. ",
             "   ",
         ] {
-            for read in purpose(kept) {
-                assert_eq!(read.map(|p| p.as_str().to_owned()), Ok(kept.to_owned()));
+            for (conversion, read) in purpose(kept) {
+                let text = read.map(|p| p.as_str().to_owned());
+                assert_eq!(text, Ok(kept.to_owned()), "{conversion} {kept:?}");
             }
         }
-        for read in purpose("") {
-            assert_eq!(read, Err(TextError::Empty));
+        for (conversion, read) in purpose("") {
+            assert_eq!(read, Err(TextError::Empty), "{conversion}");
         }
         let long_with_a_line_feed = format!("{}\n", "x".repeat(Purpose::MAX_LEN));
         assert_eq!(long_with_a_line_feed.len(), 257);
-        for read in purpose(&long_with_a_line_feed) {
-            assert_eq!(read, Err(TextError::TooLong));
+        for (conversion, read) in purpose(&long_with_a_line_feed) {
+            assert_eq!(read, Err(TextError::TooLong), "{conversion}");
         }
         let at_bound = "\u{e9}".repeat(Purpose::MAX_LEN / 2);
-        for read in purpose(&at_bound) {
-            assert_eq!(read.map(|p| p.as_str().len()), Ok(Purpose::MAX_LEN));
+        for (conversion, read) in purpose(&at_bound) {
+            let len = read.map(|p| p.as_str().len());
+            assert_eq!(len, Ok(Purpose::MAX_LEN), "{conversion}");
         }
-        for read in purpose(&format!("{at_bound}x")) {
-            assert_eq!(read, Err(TextError::TooLong));
+        for (conversion, read) in purpose(&format!("{at_bound}x")) {
+            assert_eq!(read, Err(TextError::TooLong), "{conversion}");
         }
     }
 

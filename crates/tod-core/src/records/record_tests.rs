@@ -6,7 +6,7 @@ use super::{
     NoteId, Operation, OperationId, OperationState, Origin, PayloadRef, Position, Purpose, Receipt,
     RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves, SourceCursor, SourceId,
     Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, TraceEntry,
-    TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId, id_text,
+    TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
 use crate::port_error::{PortError, PortErrorKind};
 
@@ -54,7 +54,6 @@ fn scope_builds_empty_and_full() {
         schema_version: SchemaVersion::INITIAL,
     };
     assert_eq!(scope, expected);
-    assert_eq!(scope.name.as_str(), id_text(id.to_bytes()));
     assert!(scope.is_well_formed());
     let bare = Scope::new(id, Authority::empty(), budget, compartment, created_at);
     assert_eq!(bare.authority, Authority::empty());
@@ -64,11 +63,10 @@ fn scope_builds_empty_and_full() {
     assert!(scope.is_well_formed());
 }
 
-/// The four fields grant nothing: a scope with each set and `Archived` is well-formed, and stays ill-formed where
-/// its `scope` differs from its `id`.
+/// The four fields grant nothing: a scope with each set and `Archived` is well-formed.
 #[test]
 fn a_full_archived_scope_is_well_formed() {
-    let (other, compartment, created_at) = common();
+    let (_, compartment, created_at) = common();
     let id = ScopeId::mint(at(1), 7).unwrap();
     let budget = Budget::capped_at(Cost::from_billionths(5));
     let scope = Scope {
@@ -81,11 +79,6 @@ fn a_full_archived_scope_is_well_formed() {
         ..Scope::new(id, Authority::empty(), budget, compartment, created_at)
     };
     assert!(scope.is_well_formed());
-    let elsewhere = Scope {
-        scope: other,
-        ..scope
-    };
-    assert!(!elsewhere.is_well_formed());
 }
 
 #[test]

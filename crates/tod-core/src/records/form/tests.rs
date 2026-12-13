@@ -849,6 +849,25 @@ impl Draws {
         max: usize,
         make: impl FnOnce(&str) -> Result<T, crate::records::TextError>,
     ) -> T {
+        let drawn = self.chars(
+            max,
+            &['a', 'Z', ' ', '\n', '\0', '\u{e9}', '\u{20ac}', '\u{1f600}'],
+        );
+        text(make, &drawn)
+    }
+
+    /// A purpose drawn as `text` draws, from characters that `Purpose` keeps, a right-to-left letter and a
+    /// combining mark among them, since the shared text draw yields a line feed and a NUL.
+    fn purpose(&mut self) -> Purpose {
+        let drawn = self.chars(
+            Purpose::MAX_LEN,
+            &['a', 'Z', ' ', '\u{5d0}', '\u{301}', '\u{20ac}', '\u{1f600}'],
+        );
+        text(Purpose::new, &drawn)
+    }
+
+    /// Up to `max` bytes of characters from `alphabet`, at times past 127 bytes.
+    fn chars(&mut self, max: usize, alphabet: &[char]) -> String {
         let goal = if self.below(4) == 0 {
             100 + self.below(200)
         } else {
@@ -856,31 +875,12 @@ impl Draws {
         };
         let mut out = String::new();
         while (out.len() as u64) < goal {
-            out.push(self.pick(&['a', 'Z', ' ', '\n', '\0', '\u{e9}', '\u{20ac}', '\u{1f600}']));
+            out.push(self.pick(alphabet));
         }
         while out.len() > max {
             out.pop();
         }
-        text(make, &out)
-    }
-
-    /// A purpose of up to `Purpose::MAX_LEN` bytes, at times past 127 so its length takes two bytes. It draws
-    /// from characters of one to four bytes that `Purpose` keeps, a right-to-left letter and a combining mark
-    /// among them, since the shared text draw yields a line feed and a NUL.
-    fn purpose(&mut self) -> Purpose {
-        let goal = if self.below(4) == 0 {
-            100 + self.below(200)
-        } else {
-            1 + self.below(12)
-        };
-        let mut out = String::new();
-        while (out.len() as u64) < goal {
-            out.push(self.pick(&['a', 'Z', ' ', '\u{5d0}', '\u{301}', '\u{20ac}', '\u{1f600}']));
-        }
-        while out.len() > Purpose::MAX_LEN {
-            out.pop();
-        }
-        text(Purpose::new, &out)
+        out
     }
 
     fn list<T>(&mut self, mut draw: impl FnMut(&mut Self) -> T) -> Vec<T> {
@@ -929,19 +929,15 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
                 authority =
                     authority.with_publish(d.text(DestinationId::MAX_LEN, DestinationId::new));
             }
-            let parent = set(0).then(|| d.id());
-            let goal_version = GoalVersion::new(d.number().max(1)).unwrap();
-            let budget = Budget::capped_at(Cost::from_billionths(d.number()));
-            let name = d.label(ScopeName::new);
-            let aliases = d.list(|d| d.text(Alias::MAX_LEN, Alias::new));
             Record::Scope(Scope {
                 id: scope,
-                parent,
-                goal_version,
+                parent: set(0).then(|| d.id()),
+                goal_version: GoalVersion::new(d.number().max(1)).unwrap(),
                 authority,
-                budget,
-                name,
-                aliases: AliasSet::new(aliases).expect("at most three aliases"),
+                budget: Budget::capped_at(Cost::from_billionths(d.number())),
+                name: d.label(ScopeName::new),
+                aliases: AliasSet::new(d.list(|d| d.text(Alias::MAX_LEN, Alias::new)))
+                    .expect("at most three aliases"),
                 purpose: set(1).then(|| d.purpose()),
                 state: d.pick(&[ScopeState::Active, ScopeState::Archived]),
                 scope,
@@ -2111,22 +2107,17 @@ fn a_body_other_than_the_record_s_own_is_not_canonical() {
     );
 }
 
-/// The bytes of the default name in the plain scope's body: its length, then the 32 digits of its id's text.
-/// Its empty alias set, its absent purpose and its state follow, each as one byte 0.
-fn plain_name() -> Vec<u8> {
+/// The plain scope's body with its empty alias set and its absent purpose, each one byte 0 behind the default
+/// name, replaced by `aliases` and `purpose`.
+fn plain_scope_with(aliases: &[u8], purpose: &[u8]) -> Vec<u8> {
     let name = ScopeName::of(scope_id());
-    [&[32][..], name.as_str().as_bytes()].concat()
-}
-
-/// The plain scope's body with its empty alias set replaced by the stored list of `names`.
-fn scope_with_aliases(names: &[String]) -> Vec<u8> {
-    let name = plain_name();
-    let old = [&name[..], &[0]].concat();
+    let name = [&[32][..], name.as_str().as_bytes()].concat();
+    let old = [&name[..], &[0, 0]].concat();
     edited(
         RecordKind::Scope,
         plain,
         &old,
-        &[name, stored(names)].concat(),
+        &[&name[..], aliases, purpose].concat(),
     )
 }
 
@@ -2145,7 +2136,10 @@ fn a_stored_alias_set_is_bounded_sorted_and_free_of_repeats() {
     };
     sixteen.aliases = AliasSet::new(names[..16].iter().map(|name| alias(name))).unwrap();
     assert_eq!(
-        decode(RecordKind::Scope, &scope_with_aliases(&names[..16])),
+        decode(
+            RecordKind::Scope,
+            &plain_scope_with(&stored(&names[..16]), &[0])
+        ),
         Ok(Record::Scope(sixteen))
     );
     let mut repeated_at_its_place = names[..16].to_vec();
@@ -2162,19 +2156,14 @@ fn a_stored_alias_set_is_bounded_sorted_and_free_of_repeats() {
         ("out of order", &out_of_order, FormError::NotCanonical),
         ("a repeat", &repeated, FormError::NotCanonical),
     ] {
-        let body = scope_with_aliases(list);
+        let body = plain_scope_with(&stored(list), &[0]);
         assert_eq!(decode(RecordKind::Scope, &body), Err(refusal), "{case}");
     }
 }
 
 #[test]
 fn a_stored_purpose_reads_as_its_type_judges_it() {
-    let name = plain_name();
-    let with = |purpose: &[u8]| {
-        let old = [&name[..], &[0, 0]].concat();
-        let new = [&name[..], &[0], purpose].concat();
-        edited(RecordKind::Scope, plain, &old, &new)
-    };
+    let with = |purpose: &[u8]| plain_scope_with(&[0], purpose);
     let empty = with(&[1, 0]);
     assert_eq!(
         decode(RecordKind::Scope, &empty),

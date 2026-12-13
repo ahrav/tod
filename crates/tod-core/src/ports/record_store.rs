@@ -1090,7 +1090,7 @@ impl Mint {
                     record.name = Self::long("conformance-", ScopeName::MAX_LEN, ScopeName::new);
                     let short = Self::label(" Alias \u{c9}\n ", Alias::new);
                     let long = Self::long(" Alias\n ", Alias::MAX_LEN, Alias::new);
-                    record.aliases = AliasSet::new([long, short]).expect("two aliases");
+                    record.aliases = AliasSet::new([short, long]).expect("two aliases");
                     let purpose = Self::long(" Purpose \u{c9} ", Purpose::MAX_LEN, Purpose::new);
                     record.purpose = Some(purpose);
                     record.state = ScopeState::Archived;
