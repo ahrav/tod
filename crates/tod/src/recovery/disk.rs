@@ -392,12 +392,15 @@ mod tests {
     #[test]
     fn a_standing_store_name_keeps_its_files() {
         let case = scratch("foreign");
+        let names = [FILE_NAME.to_owned(), format!("{FILE_NAME}-wal")];
         let mut ran = PathBuf::new();
         let error = run_in(&case, |run| {
             ran = run.to_path_buf();
             made(&run.join(STORE));
-            written(&run.join(STORE).join(FILE_NAME), b"sentinel");
-            (None, Err("create the store: PathExists".into()))
+            for name in &names {
+                written(&run.join(STORE).join(name), b"sentinel");
+            }
+            super::store_in(run)
         });
         let error = error.expect_err("a standing store name");
         assert!(
@@ -405,12 +408,16 @@ mod tests {
             "{error}"
         );
         let store = ran.join(STORE);
-        assert_eq!(
-            fs::read(store.join(FILE_NAME)).expect("read the sentinel"),
-            b"sentinel"
-        );
+        for name in &names {
+            assert_eq!(
+                fs::read(store.join(name)).expect("read a sentinel"),
+                b"sentinel"
+            );
+        }
 
-        fs::remove_file(store.join(FILE_NAME)).expect("remove the sentinel");
+        for name in &names {
+            fs::remove_file(store.join(name)).expect("remove a sentinel");
+        }
         fs::remove_dir(&store).expect("remove the store directory");
         fs::remove_dir(&ran).expect("remove the run directory");
         fs::remove_dir(&case).expect("remove the case's directory");
