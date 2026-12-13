@@ -78,14 +78,15 @@ takes, and `Above` for a directory between a name the call takes and the run's d
 directory under no name of its list; `remove_stores` passes `Above` through as `remove` gives it, so a directory
 between the run's directory and the one `remove_stores` takes reads `Above` and no store's label. The bench fails
 with the line "the bench failed to remove the run's directory after the run" followed by that value, and leaves the
-directory. The case
-`a_run_beneath_a_group_writable_directory_removes_nothing` runs the bench's call under a scratch root of mode 0770
-with a distinctive name and requires the line "the bench failed to remove the run's directory after the run:
-Unremoved(Root, PermissionDenied)", with no `/` and no part of that name, and the run's stores in place; it then
+directory. The case `a_run_beneath_a_group_writable_directory_removes_nothing` runs the bench's call under a
+scratch root of mode 0770 with a distinctive name and requires the line "the bench failed to remove the run's
+directory after the run: Unremoved(Root, PermissionDenied)", with no `/` and no part of that name, and each file of
+the run's stores, the compartments' files among them, with the bytes its step read at the take-in's end; it then
 reads `Above`, with every file of the stores and every byte in place, from `remove_stores` on the run beneath that
 0770 directory, which stands between the case's directory and the run's, and from `remove` on a file beside the
 run, `Compartment(2)` for a directory planted at a compartment's log name and `Run` for a run's directory that
-holds an entry. A directory absent at the read holds nothing to remove.
+holds an entry, each kind read from a failing probe on the same directory. A directory absent at the read holds
+nothing to remove.
 
 What is left: a process of the same user can change a path between this read and an unlink, and such a process
 can unlink the files itself. The read covers each directory as it stands at the read, and each unlink resolves its

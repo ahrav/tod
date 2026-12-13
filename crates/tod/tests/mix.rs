@@ -626,30 +626,43 @@ mod mix {
 
             let root = case.path().join("blobs-only");
             private_dir(&root);
-            drop(FsBlobStore::create(&root.join("blobs"), Durability::Full).expect("a blob store"));
-            let marker = store_bytes(&root).1;
-            assert_eq!(stores::create(&root).err(), Some(Error::OneOfTwo));
-            assert_eq!(stores::open(&root).err(), Some(Error::OneOfTwo));
+            let compartment = compartments()[0];
+            let blobs =
+                FsBlobStore::create(&root.join(BLOBS), Durability::Full).expect("a blob store");
+            blobs
+                .put(compartment, b"a payload the refusals keep")
+                .expect("a payload goes in");
+            drop(blobs);
+            let held = file_bytes(&root.join(BLOBS));
             assert!(
-                !root.join(RECORDS).exists(),
-                "a refusal makes no record store"
+                held.iter().any(|(name, _)| name == "LAYOUT") && held.len() >= 2,
+                "the lone blob store holds its marker and a compartment's file: {held:?}"
             );
+            let kept = |call: &str| {
+                assert!(
+                    file_bytes(&root.join(BLOBS)) == held,
+                    "{call}: the refusal keeps the blob store's files and bytes: {:?}",
+                    names(&root.join(BLOBS))
+                );
+                assert!(
+                    !root.join(RECORDS).exists(),
+                    "{call}: the refusal makes no record store"
+                );
+            };
+            assert_eq!(stores::create(&root).err(), Some(Error::OneOfTwo));
+            kept("create");
+            assert_eq!(stores::open(&root).err(), Some(Error::OneOfTwo));
+            kept("open");
             assert_eq!(
                 footprint::footprint(&root, 30).err(),
                 Some(FootprintError::Dir(ErrorKind::AlreadyExists)),
                 "the footprint refuses a root that holds a store"
             );
-            assert!(
-                !root.join(RECORDS).exists(),
-                "the footprint's refusal makes no record store"
-            );
-            assert_eq!(
-                store_bytes(&root).1,
-                marker,
-                "the blob store stays as it was"
-            );
+            kept("the footprint");
             assert_eq!(stores::open(&root).err(), Some(Error::OneOfTwo));
-            case.remove_stores(&root, &[]).expect("the root is removed");
+            kept("the last open");
+            case.remove_stores(&root, &[compartment])
+                .expect("the root is removed");
 
             let root = case.path().join("nosync");
             private_dir(&root);
@@ -903,8 +916,13 @@ mod mix {
             let open = case.path().join("open-root-tod-marker");
             private_dir(&open);
             fs::set_permissions(&open, Permissions::from_mode(0o770)).expect("the mode is set");
-            let refused =
-                footprint::run("hot_bytes", &open, short).expect_err("a group-writable root");
+            let mut held = Vec::new();
+            let refused = footprint::run("hot_bytes", &open, |dir| {
+                let taken = short(dir);
+                held = pair_bytes(dir);
+                taken
+            })
+            .expect_err("a group-writable root");
             let left = names(&open);
             assert_eq!(left.len(), 1, "the run leaves its directory: {left:?}");
             let prefix = format!("hot_bytes-0-{}-", std::process::id());
@@ -919,12 +937,15 @@ mod mix {
                 "the line names no path: {refused}"
             );
             let run = open.join(&left[0]);
+            let made = |name: &str| held.iter().any(|(held, _)| held == name);
             assert!(
-                run.join(RECORDS).join("store.db").is_file(),
-                "the store stays"
+                made("records/store.db") && made("blobs/LAYOUT") && held.len() >= 6,
+                "the take-in made both stores and the compartments' files: {held:?}"
             );
-            assert!(run.join(BLOBS).join("LAYOUT").is_file(), "the marker stays");
-            let held = pair_bytes(&run);
+            assert!(
+                pair_bytes(&run) == held,
+                "the refused removal keeps every file of the stores and every byte"
+            );
             assert_eq!(
                 case.remove_stores(&run, &compartments),
                 Err(Unremoved(Place::Above, ErrorKind::PermissionDenied)),

@@ -40,7 +40,10 @@ directory that holds the root closes behind its sync, before either store is mad
 lowest free descriptor number, and requires the record store's file to hold that descriptor's number after
 `create`. `create` makes the blob store with `Full` and
 passes the record store the system clock that its crate exports. A root that holds exactly one of the two stores
-is refused by both functions with `OneOfTwo`, so the wiring never starts one store empty beside the other's data.
+is refused by both functions with `OneOfTwo`, so the wiring never starts one store empty beside the other's data;
+the case `stores_create_and_open_both_and_refuse_one_of_two` reads every file of the lone store with its bytes, a
+blob store's marker and a compartment's file or a record store's files, and requires the same behind each refused
+call, the footprint's refusal and a last `open` included.
 `open` creates neither store, runs no sync of its own and refuses a blob store whose marker names a mode other
 than `Full` with `NotFull`; for a root it installed, moved, renamed or restored, the caller makes the root's entry,
 the `records` and `blobs` entries and every higher directory it changed durable before it calls `open`, as the
