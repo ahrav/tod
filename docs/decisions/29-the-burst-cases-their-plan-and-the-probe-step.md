@@ -104,10 +104,15 @@ witness of A9's list counts only where its wrong kernel would stand:
   position retires every lost position at or below its own, and counts once where it retired one, its position
   stays at or below the stored position the `intake` found at its start mark, and no other slot's `intake` of
   the source holds a pending position at or past the highest retired one, which that slot's own `ack` covers.
+  A slot whose `ack` in flight was granted a fail-before or a crash stands outside that peer check from the
+  grant until the engine applies it, since that `ack` covers nothing: an `intake` nested inside it that
+  acknowledges the lost position counts. The engine marks the slot once the call's grant is final, which in a
+  test is behind a forced grant, and ahead of any nested step; it clears the mark where it applies the grant
+  and at the verb's end mark.
   So the later `intake` acknowledges what was already stored, also where its read returned nothing new. An
   acknowledgement of new deliveries, an older acknowledgement below a later loss, and an `intake` nested ahead
-  of a peer's pending `ack` count nothing, and in those schedules a kernel that acknowledges only after a chunk
-  that consumed something passes.
+  of a peer's pending `ack` that proceeds count nothing, and in those schedules a kernel that acknowledges only
+  after a chunk that consumed something passes.
 - `fault.crash_before_ack` counts a crash grant on the `ack` right behind the same slot's applied commit where
   the crash loses that commit's pending position, the cut between an `intake` commit and its `ack`, beside
   `fault.crash_after_commit`, which counts a crash on the port call after any applied commit. Within seeds 0 to

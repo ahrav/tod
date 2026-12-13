@@ -3389,6 +3389,126 @@ fn crash_before_ack_counts_a_crash_at_the_ack_behind_an_intake_commit_alone() {
     );
 }
 
+fn nesting_plan(seed: u64) -> crate::faults::FaultPlan {
+    let streams = crate::seed::Streams::new(CASE, seed, 2);
+    let profile = Profile {
+        drawn_crashes: false,
+        ..profile(&[])
+    };
+    crate::faults::FaultPlan::new(seed, 2, &profile, streams.fault, streams.clock)
+}
+
+fn nested_retry(nest: u64, outer: crate::ports::Grant) -> (Report, bool) {
+    use crate::ports::Grant;
+    use std::sync::atomic::AtomicUsize;
+
+    let pushes = keys(3).into_iter().enumerate();
+    let pushes = pushes.map(|(at, key)| Push {
+        source: 0,
+        ready: Box::new(move |view| at < 2 || events(view) >= 2),
+        content: Box::new(move |_| arrival(&key)),
+    });
+    let in_ack = Arc::new(AtomicBool::new(false));
+    let (enter, leave, open) = (
+        Arc::clone(&in_ack),
+        Arc::clone(&in_ack),
+        Arc::clone(&in_ack),
+    );
+    let first: Box<dyn Role> = Box::new(Pump {
+        batch: 2..=2,
+        hold: Box::new(|_| false),
+    });
+    let second: Box<dyn Role> = Box::new(Pump {
+        batch: 2..=2,
+        hold: Box::new(move |_| !open.load(Ordering::Relaxed)),
+    });
+    let (mut hooks, cell) = run_handle();
+    let (commits, acks) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    hooks.forced = Some(Box::new(move |slot, call: &Call| {
+        if slot != SlotId(0) {
+            return None;
+        }
+        match call.method {
+            Method::Commit if commits.fetch_add(1, Ordering::Relaxed) == 1 => {
+                let run = hold(&cell, "run").upgrade().expect("the run stands");
+                run.core().plan = nesting_plan(nest);
+                None
+            }
+            Method::Ack => match acks.fetch_add(1, Ordering::Relaxed) {
+                0 => Some(Grant::FailBefore),
+                1 => {
+                    enter.store(true, Ordering::Relaxed);
+                    Some(outer)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }));
+    hooks.grant = Some(Box::new(move |slot, _: &Call, _| {
+        if slot == SlotId(0) {
+            leave.store(false, Ordering::Relaxed);
+        }
+    }));
+    let nested = Arc::new(AtomicBool::new(false));
+    let inside = Arc::clone(&nested);
+    hooks.watch = Some(Box::new(move |slot, call: &Call, outcome, stack| {
+        let acked = call.method == Method::Ack && *outcome == Outcome::Done;
+        if slot == SlotId(1) && acked && stack == [SlotId(0), SlotId(1)] {
+            inside.store(true, Ordering::Relaxed);
+        }
+    }));
+    let slots = vec![vec![first], vec![second]];
+    let (report, _) = execute(
+        scenario(slots, pushes.collect()),
+        CASE,
+        0,
+        Oracle::On,
+        hooks,
+    );
+    passed(&report);
+    (report, nested.load(Ordering::Relaxed))
+}
+
+#[test]
+fn ack_again_counts_a_retry_nested_in_a_peer_s_ack_that_is_refused_or_crashed() {
+    use super::witness::{ACK_AGAIN, CRASH_AFTER_COMMIT, CRASH_BEFORE_ACK, FAILED_ACK};
+    use crate::ports::Grant;
+
+    for (outer, again) in [
+        (Grant::FailBefore, 1),
+        (Grant::Crash, 1),
+        (Grant::Proceed, 0),
+    ] {
+        let (report, nested) = nested_retry(177, outer);
+        let line = report.line();
+        assert!(
+            nested,
+            "{outer:?}: the plan of seed 177 orders slot 1's step at slot 0's ack of 3, and slot 1's empty \
+             intake acknowledges inside that call: {line}"
+        );
+        assert_eq!(
+            counted(&report, ACK_AGAIN),
+            again,
+            "{outer:?}: the nested ack retires the lost 2, and counts where slot 0's own ack is refused or \
+             crashed: {line}"
+        );
+        let refused = 1 + u64::from(outer == Grant::FailBefore);
+        assert_eq!(counted(&report, FAILED_ACK), refused, "{outer:?}: {line}");
+        let crashed = u64::from(outer == Grant::Crash);
+        assert_eq!(
+            counted(&report, CRASH_AFTER_COMMIT),
+            crashed,
+            "{outer:?}: {line}"
+        );
+        assert_eq!(
+            counted(&report, CRASH_BEFORE_ACK),
+            0,
+            "{outer:?}: the nested ack covered slot 0's position ahead of the cut: {line}"
+        );
+    }
+}
+
 /// The pump and the probe share a scenario over seeds 0 to 63: every failed store read inside `intake` is a
 /// failed store read, and a failed store read of the probe's `intake_health` counts under the general counter
 /// alone. The probe alone on slot 0, the pump's slot in the other runs, counts no intake read.
@@ -3565,6 +3685,31 @@ mod acks {
         let mut ended = lost_beside_a_peer();
         ended.ended(C);
         assert!(ended.answered(B, &source(0), Some(4), Some(4)));
+    }
+
+    #[test]
+    fn a_peer_whose_ack_is_refused_covers_no_loss_until_its_verb_ends() {
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 2, 0);
+        assert!(acks.cut(A, 0));
+        acks.committed(C, source(0), 5, 0);
+        acks.refused.insert(C);
+        assert!(
+            acks.answered(B, &source(0), Some(5), Some(5)),
+            "the nested ack through 5 retires the loss at 2 beside a peer whose ack is refused"
+        );
+        assert!(
+            !acks.cut(C, 5),
+            "the nested ack covered the peer's position"
+        );
+        acks.ended(C);
+        acks.committed(A, source(0), 7, 5);
+        assert!(acks.cut(A, 5));
+        acks.committed(C, source(0), 7, 5);
+        assert!(
+            !acks.answered(B, &source(0), Some(7), Some(7)),
+            "the mark ended with the peer's verb, so its next pending position covers a loss"
+        );
     }
 
     /// Two pumps on one source: the outer ack of 2 waits while a nested pump loses its ack of 4. The outer ack

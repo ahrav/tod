@@ -105,11 +105,13 @@ struct Flight {
 /// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
 /// position whose acknowledgement a fault lost and that no later acknowledgement has covered; `pending` holds,
 /// per slot, the source and the position that its `intake` committed past the adapter's acknowledged position
-/// and has yet to acknowledge.
+/// and has yet to acknowledge; `refused` holds each slot whose `ack` in flight was granted `FailBefore` or
+/// `Crash`, from that grant until the engine applies it.
 #[derive(Default)]
 struct Acks {
     lost: BTreeMap<SourceId, BTreeSet<u64>>,
     pending: BTreeMap<SlotId, (SourceId, u64)>,
+    refused: BTreeSet<SlotId>,
 }
 
 impl Acks {
@@ -139,7 +141,8 @@ impl Acks {
     /// `answered` retires the lost positions of `source` through the new position, and returns `true` where it
     /// retired at least one, the new position is at or below the position stored at the `intake`'s start mark
     /// (`held`), and no other slot's `intake` of the source holds a pending position at or past the highest
-    /// retired one.
+    /// retired one. A `FailBefore` or `Crash` grant disqualifies a peer's pending position from the coverage
+    /// check.
     fn answered(
         &mut self,
         slot: SlotId,
@@ -156,16 +159,17 @@ impl Acks {
         let Some(highest) = retired else {
             return false;
         };
-        let peer = self
-            .pending
-            .values()
-            .any(|(pending, at)| pending == source && *at >= highest);
+        let peer = self.pending.iter().any(|(peer, (pending, at))| {
+            !self.refused.contains(peer) && pending == source && *at >= highest
+        });
         held.is_some_and(|held| now <= held) && !peer
     }
 
-    /// `ended` clears `slot`'s pending position when its verb ends.
+    /// `ended` runs at the end mark of `slot`'s verb: the slot's next verb starts with an empty pending position
+    /// and outside `refused`.
     fn ended(&mut self, slot: SlotId) {
         self.pending.remove(&slot);
+        self.refused.remove(&slot);
     }
 }
 
@@ -1079,6 +1083,7 @@ impl Run {
         let at = slot_index(slot);
         let after_commit = std::mem::replace(&mut core.committed[at], false);
         core.grants[at] = grant;
+        core.acks.refused.remove(&slot);
         core.plan.use_grant(slot, call.method, grant);
         if call.method == Method::Commit
             && let Some(flight) = core.flights.get_mut(&slot)
@@ -1476,6 +1481,10 @@ impl Engine for Run {
             Some(grant) => Answer { grant, ..answer },
             None => answer,
         };
+        // A nested step's `ack` reads `refused`, so the mark stands before `answer.order` runs.
+        if call.method == Method::Ack && matches!(answer.grant, Grant::FailBefore | Grant::Crash) {
+            self.core().acks.refused.insert(slot);
+        }
         if let Some(at) = answer.clock {
             self.move_store(at);
         }
