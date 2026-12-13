@@ -160,7 +160,7 @@ fn push(planned: Planned) -> Push {
 
 #[cfg(test)]
 mod tests {
-    use super::{DIGEST, DIGEST_PROFILE, I1, I5, I5_PROFILE, cases};
+    use super::{DIGEST, DIGEST_PROFILE, I1, I1_PROFILE, I5, I5_PROFILE, cases};
     use crate::engine::witness::ROW_1_STORED;
     use crate::engine::{KIND_PICK, KIND_PUSH};
     use crate::plan::{Hold, Shape, burst};
@@ -338,6 +338,58 @@ mod tests {
                 "arrival {ordinal} pushed after the first pump's pick"
             );
         }
+    }
+
+    #[test]
+    fn a_held_arrival_of_an_interleaved_plan_is_pushed_inside_a_running_intake() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::engine::{Hooks, execute};
+        use crate::ports::{Verb, hold};
+        use crate::scenarios::Push;
+
+        let plan = burst(&stream(I1, 0, Stream::Params), Shape::Interleaved, false);
+        let holds: Vec<Hold> = plan.arrivals.iter().map(|planned| planned.hold).collect();
+        let mut scenario = super::scenario(plan, I1_PROFILE);
+        let seen: Arc<Mutex<Vec<(usize, Vec<Verb>)>>> = Arc::default();
+        let arrivals = std::mem::take(&mut scenario.arrivals);
+        let noted = |(ordinal, push): (usize, Push)| {
+            let (sink, content) = (Arc::clone(&seen), push.content);
+            Push {
+                content: Box::new(move |view| {
+                    let verbs = view.in_flight.iter().map(|mark| mark.verb.clone());
+                    hold(&sink, "the pushes").push((ordinal, verbs.collect()));
+                    content(view)
+                }),
+                ..push
+            }
+        };
+        scenario.arrivals = arrivals.into_iter().enumerate().map(noted).collect();
+        let (run, _) = execute(scenario, I1, 0, Oracle::On, Hooks::default());
+        assert!(run.failure.is_none(), "{:?}", run.failure_text());
+        assert_eq!(
+            run.digest(),
+            report(I1, 0).digest(),
+            "the run is the registered case's run at seed 0"
+        );
+        let seen = hold(&seen, "the pushes").clone();
+        assert_eq!(seen.len(), holds.len(), "each arrival is pushed once");
+        let mut held = 0;
+        for (ordinal, verbs) in &seen {
+            if holds[*ordinal] == Hold::Free {
+                assert!(
+                    verbs.is_empty(),
+                    "free arrival {ordinal} is pushed ahead of the first verb: {verbs:?}"
+                );
+                continue;
+            }
+            held += 1;
+            assert!(
+                verbs.iter().any(|verb| matches!(verb, Verb::Intake(_))),
+                "held arrival {ordinal} is pushed between two port calls of an intake: {verbs:?}"
+            );
+        }
+        assert!(held > 0, "the plan of seed 0 holds an arrival");
     }
 
     /// Case I5 over seeds 0 to 63: the probe slot picks each of the two sources in every run, also in the plans
