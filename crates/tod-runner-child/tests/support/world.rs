@@ -669,6 +669,16 @@ impl World {
     }
 }
 
+/// The host calls that the `tod-overhead` line names in each arm.
+pub const HOST_CALLS: [&str; 6] = [
+    "claim",
+    "reconcile_task",
+    "wake_context",
+    "dispatch",
+    "renew",
+    "take_in",
+];
+
 /// The counts of one arm of the comparison, each a function of the seed.
 #[derive(Debug, Default)]
 pub struct Tally {
@@ -724,6 +734,10 @@ impl Tally {
             let fields: Vec<String> = counts.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
             format!("{{{}}}", fields.join(","))
         };
+        let mut host = self.host.clone();
+        for call in HOST_CALLS {
+            host.entry(call).or_default();
+        }
         let tasks: Vec<String> = world
             .tasks
             .iter()
@@ -737,7 +751,7 @@ impl Tally {
         format!(
             "{{\"requests\":{},\"host\":{},\"commits\":{},\"indexed_reads\":{},\"model_calls\":{},\"tasks\":[{}]}}",
             map(&self.requests),
-            map(&self.host),
+            map(&host),
             world.store.commits(),
             world.store.indexed_reads(),
             world.ports.model_access().calls().len(),
@@ -758,6 +772,9 @@ pub struct Wired {
     /// The count of runs the runner accepted.
     pub starts: u64,
 }
+
+/// A world fails its case once its runs pass this many for each wake of each task.
+pub const RUNS_PER_WAKE: u64 = 8;
 
 pub fn limits() -> RunLimits {
     let page = PageLimit::new(16).expect("a page inside the bound");
@@ -803,6 +820,13 @@ impl Wired {
             }
             PassKind::Started => {
                 self.starts += 1;
+                let bound = RUNS_PER_WAKE
+                    * self.world.tasks.len() as u64
+                    * u64::from(self.world.shape.wakes);
+                assert!(
+                    self.starts <= bound,
+                    "the world's runs pass {bound}, {RUNS_PER_WAKE} for each wake of each task"
+                );
                 self.tally.host("reconcile_task");
                 self.tally.host("wake_context");
                 let label = self.current.map(|task| self.world.label(task).to_owned());

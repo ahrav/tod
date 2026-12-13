@@ -131,6 +131,7 @@ mod acceptance {
                 "the unarmed script finishes its task"
             );
             let mut starts = unarmed.starts;
+            let mut most = unarmed.starts;
             let planned: u64 = runs.iter().map(|run| run.answers() + 1).sum();
             let (mut reached, mut healed) = (0_u64, 0_u64);
             for (at, unarmed_run) in runs.iter().enumerate() {
@@ -138,7 +139,8 @@ mod acceptance {
                     let mut wired = Wired::new(World::new(seed, &labels), plain.clone());
                     let armed = launch(SWEEP, &world::kill_role(site), seed);
                     let seen = play(&mut wired, Some((at, armed)), &plain);
-                    starts = starts.max(wired.starts);
+                    starts += wired.starts;
+                    most = most.max(wired.starts);
                     assert_eq!(
                         seen[..at],
                         runs[..at],
@@ -166,10 +168,10 @@ mod acceptance {
                     healed += 1;
                 }
             }
-            let directed = directed_leg(seed, &labels, &plain);
+            let (directed, leg_starts) = directed_leg(seed, &labels, &plain);
+            starts += leg_starts;
             eprintln!(
-                "tod-wired-sweep {{\"seed\":{seed},\"planned\":{planned},\"reached\":{reached},\"recovered\":{healed},\"most_starts\":{},\"directed_end\":\"{directed:?}\"}}",
-                starts
+                "tod-wired-sweep {{\"seed\":{seed},\"planned\":{planned},\"reached\":{reached},\"recovered\":{healed},\"child_starts\":{starts},\"most_in_one_world\":{most},\"directed_end\":\"{directed:?}\"}}"
             );
             assert_eq!(
                 (reached, healed),
@@ -180,7 +182,7 @@ mod acceptance {
 
         /// A peer writes the script's effect and exits before it reads the reply. The effect's commit stands
         /// once whichever end the run meets, and a fresh peer finishes the task.
-        fn directed_leg(seed: u64, labels: &[String], plain: &Launch) -> EndCause {
+        fn directed_leg(seed: u64, labels: &[String], plain: &Launch) -> (EndCause, u64) {
             let exits = launch(SWEEP, EFFECT_THEN_EXIT, seed);
             let mut wired = Wired::new(World::new(seed, labels), exits);
             let end = wired.drive(|_, did| matches!(did, PassKind::Ended(_)));
@@ -209,7 +211,7 @@ mod acceptance {
                 recovered(&wired.world),
                 "a fresh peer finishes the task with the effect's one write"
             );
-            end
+            (end, wired.starts)
         }
 
         #[test]
@@ -223,6 +225,10 @@ mod acceptance {
             let plain = launch(COMPARE, TASK_ROLE, seed);
             let mut wrapped = Wired::new(World::new(seed, &labels), plain);
             wrapped.finish_all();
+            eprintln!(
+                "tod-wired-compare {{\"seed\":{seed},\"child_starts\":{}}}",
+                wrapped.starts
+            );
             eprintln!(
                 "tod-overhead {{\"seed\":{seed},\"tasks\":{count},\"bare\":{},\"wrapped\":{}}}",
                 bare.tally.json(&bare.world),
