@@ -1308,6 +1308,12 @@ mod acceptance {
             assert_eq!(compared(&open), compared(&paused));
             let source = &open.rig.source;
             assert_eq!(open.cursor(source).position, paused.cursor(source).position);
+            let cursor = Key::SourceCursor(source.clone());
+            assert_eq!(
+                paused.rig.row(&cursor),
+                open.rig.row(&cursor),
+                "the paused store's cursor row is the open store's, each field and the version"
+            );
             let acked = |world: &World| world.rig.ports.intake().acked(source);
             assert_eq!(acked(&open), acked(&paused));
         }
