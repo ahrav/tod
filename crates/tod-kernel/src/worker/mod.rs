@@ -273,12 +273,17 @@ impl Worker {
         lease: Lease,
         retry: Option<(CorrelationId, u8)>,
     ) -> Result<(Phase, PassKind), EndCause> {
+        let first = retry.is_none();
         let (run, unknown) = match retry {
             Some(retry) => retry,
             None => (self.prepare(&lease).map_err(|_| EndCause::NotStarted)?, 0),
         };
         self.held.set(Some(run));
         match self.runner.submit(run, lease.task).map_err(|e| e.kind()) {
+            Ok(Submitted::Duplicate) if first => {
+                self.held.set(None);
+                Err(EndCause::NotStarted)
+            }
             Ok(Submitted::New | Submitted::Duplicate) => {
                 let deadline = now.as_millis().saturating_add(self.limits.deadline_ms);
                 let running = Phase::Running {

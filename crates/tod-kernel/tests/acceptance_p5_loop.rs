@@ -3152,5 +3152,77 @@ mod acceptance {
                 turn(fx.did(), RequestKind::Read);
             }
         }
+
+        #[test]
+        fn duplicate_first_submit_ends_the_wake() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "duplicate_first_submit_ends_the_wake");
+            let page = stream.between(4, 16);
+            let asker = |_| Role::looping(vec![Step::Ask(RunRequest::WakeContext)]);
+            // A fixture of the same seed that makes the same calls mints the same run id.
+            let minted = {
+                let mut twin = Fixture::new(limits(200, LONG, page), 0, &[]);
+                twin.task("collide");
+                twin.play(seed, asker);
+                twin.start();
+                twin.run()
+            };
+            for dropped in [true, false] {
+                let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                let task = fx.task("collide");
+                fx.play(seed, asker);
+                let other = TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+                assert_eq!(fx.runner.submit(minted, other), Ok(Submitted::New));
+                assert_eq!(fx.did(), PassKind::Claimed);
+                let expiry = fx.expiry(task);
+                let before = Arc::new(Mutex::new(None));
+                let (seen, observer) = (before.clone(), fx.rig.worker_store());
+                *locked(&fx.logged.on_submit) = Some(Box::new(move || {
+                    *locked(&seen) = Some(snapshot(&observer));
+                }));
+                assert_eq!(
+                    fx.did(),
+                    PassKind::Ended(EndCause::NotStarted),
+                    "a first submit answered Duplicate starts no run"
+                );
+                assert_eq!(
+                    fx.submits(),
+                    [(minted, task)],
+                    "the wake submits the seeded id once"
+                );
+                assert_eq!(
+                    *locked(&before),
+                    Some(snapshot(fx.rig.observer())),
+                    "the end writes nothing after submit"
+                );
+                assert_eq!(fx.expiry(task), expiry, "the end keeps the expiry");
+                let polls = if dropped {
+                    drop(fx.worker);
+                    0
+                } else {
+                    fx.listed_past_expiry(task);
+                    fx.start();
+                    assert_ne!(fx.run(), minted, "the next wake mints another id");
+                    turn(fx.did(), RequestKind::WakeContext);
+                    1
+                };
+                assert_eq!(fx.runner.runs()[0], minted);
+                assert_eq!(
+                    fx.runner.log(minted),
+                    [],
+                    "the seeded run takes no poll, no answer and no stop: {dropped}"
+                );
+                assert_eq!(
+                    fx.logged.polls.load(Ordering::SeqCst),
+                    polls,
+                    "each poll names the worker's own run"
+                );
+                assert_eq!(
+                    *locked(&fx.logged.stops),
+                    [],
+                    "the worker stops no run: {dropped}"
+                );
+            }
+        }
     }
 }
