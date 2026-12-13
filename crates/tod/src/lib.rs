@@ -110,6 +110,33 @@ mod tests {
         }
     }
 
+    fn table<'a>(lines: &[&'a str], at: usize) -> Vec<&'a str> {
+        lines[at + 1..]
+            .iter()
+            .copied()
+            .take_while(|line| !line.starts_with('['))
+            .collect()
+    }
+
+    fn value<'a>(table: &[&'a str], key: &str) -> Option<&'a str> {
+        table.iter().find_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            (name.trim().trim_matches('"') == key).then_some(value.trim())
+        })
+    }
+
+    fn list(value: &str) -> BTreeSet<&str> {
+        let inner = value
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or_else(|| panic!("a feature list stands on one line: {value}"));
+        inner
+            .split(',')
+            .map(|feature| feature.trim().trim_matches('"'))
+            .filter(|feature| !feature.is_empty())
+            .collect()
+    }
+
     /// The manifest's `[[bench]]` tables name exactly the measures in `BUDGETS` and `MEASURED`, each with
     /// `harness = false`, and `autobenches = false` makes those tables the whole set of bench targets.
     #[test]
@@ -120,9 +147,19 @@ mod tests {
             .map(|line| line.split('#').next().unwrap_or_default().trim())
             .filter(|line| !line.is_empty())
             .collect();
-        assert!(
-            lines.contains(&"autobenches = false"),
+        let header = |name: &str| lines.iter().position(|line| *line == name);
+        let package = table(&lines, header("[package]").expect("a package table"));
+        assert_eq!(
+            value(&package, "autobenches"),
+            Some("false"),
             "automatic bench discovery is on"
+        );
+        let features = table(&lines, header("[features]").expect("a features table"));
+        let defaults = list(value(&features, "default").expect("the default features"));
+        let both: BTreeSet<&str> = ["store-sqlite", "blob-fs"].into();
+        assert!(
+            defaults.is_superset(&both),
+            "the default features hold both stores: {defaults:?}"
         );
         let mut benches = Vec::new();
         for (at, _) in lines
@@ -130,54 +167,29 @@ mod tests {
             .enumerate()
             .filter(|(_, line)| **line == "[[bench]]")
         {
-            let table: Vec<&str> = lines[at + 1..]
-                .iter()
-                .copied()
-                .take_while(|line| !line.starts_with('['))
-                .collect();
-            assert!(
-                table.contains(&"harness = false"),
+            let table = table(&lines, at);
+            assert_eq!(
+                value(&table, "harness"),
+                Some("false"),
                 "a bench target keeps the default harness: {table:?}"
             );
-            let name = table.iter().find_map(|line| line.strip_prefix("name = "));
-            let name = name
+            let name = value(&table, "name")
                 .expect("each bench target has a name")
                 .trim_matches('"');
-            let measured = MEASURED.contains(&name);
-            let required: BTreeSet<&str> = table
-                .iter()
-                .find_map(|line| {
-                    let (key, value) = line.split_once('=')?;
-                    (key.trim() == "required-features").then_some(value)
-                })
-                .map(|value| {
-                    value
-                        .trim()
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .split(',')
-                        .map(|feature| feature.trim().trim_matches('"'))
-                        .filter(|feature| !feature.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let both: BTreeSet<&str> = ["store-sqlite", "blob-fs"].into();
-            let expected = if measured { both } else { BTreeSet::new() };
-            assert_eq!(
-                required, expected,
-                "a measured bench target needs both store features, and a budget target needs none: {name}"
-            );
+            let required = value(&table, "required-features");
+            if MEASURED.contains(&name) {
+                let required = list(required.expect("a measured bench target needs features"));
+                assert_eq!(
+                    required, both,
+                    "a measured bench target needs both store features: {name}"
+                );
+            } else {
+                assert_eq!(
+                    required, None,
+                    "a budget bench target needs no feature: {name}"
+                );
+            }
             benches.push(name);
-        }
-        let defaults = lines
-            .iter()
-            .find_map(|line| line.strip_prefix("default = "))
-            .expect("the manifest names its default features");
-        for feature in ["store-sqlite", "blob-fs"] {
-            assert!(
-                defaults.contains(&format!("\"{feature}\"")),
-                "the default features hold {feature}"
-            );
         }
         let mut expected: Vec<&str> = BUDGETS.map(|(name, _)| name).to_vec();
         expected.extend(MEASURED);
