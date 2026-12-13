@@ -201,8 +201,9 @@ mod tests {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
-    use std::sync::Arc;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use tod_core::ports::record_store::{RecordKind, RecordStore};
     use tod_core::records::Timestamp;
@@ -318,8 +319,10 @@ mod tests {
         let case = scratch("measure");
         let mut seen = None;
         let run = run_in(&case, |run| {
+            let before = Instant::now();
             let (made, drained) = super::store_in(run);
-            seen = drained.as_ref().ok().copied();
+            let call = before.elapsed();
+            seen = drained.as_ref().ok().map(|drained| (*drained, call));
             (made, drained)
         });
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -329,7 +332,7 @@ mod tests {
         let out = String::from_utf8(out).expect("the line in UTF-8");
         let line = out.strip_suffix('\n').filter(|line| !line.contains('\n'));
         let line = line.expect(&out);
-        let drained = seen.expect("the drain passed its checks");
+        let (drained, call) = seen.expect("the drain passed its checks");
         let value = drained.items as f64 / drained.elapsed.as_secs_f64();
         assert_eq!(
             line,
@@ -339,7 +342,67 @@ mod tests {
             drained.elapsed
         );
         assert!(value.is_finite() && value > 0.0, "{line}");
+        assert!(
+            drained.elapsed <= call,
+            "the drain reports a span of {:?} inside a call that took {call:?}",
+            drained.elapsed
+        );
         fs::remove_dir(&case).expect("the run left its case's directory empty");
+    }
+
+    /// Each `Instant` helps bound `drained.elapsed`; the store time distinguishes reads before and after the
+    /// move.
+    type Reads = Arc<Mutex<Vec<(Instant, u64)>>>;
+
+    #[test]
+    fn the_drain_on_disk_reports_a_span_that_its_stores_clock_reads_bound() {
+        let case = scratch("span");
+        let dir = case.join(STORE);
+        let now = Arc::new(AtomicU64::new(super::START));
+        let reads: [Reads; 2] = Default::default();
+        let clock = |reads: &Reads| -> HostClock {
+            let (reads, now) = (Arc::clone(reads), Arc::clone(&now));
+            Arc::new(move || {
+                let at = now.load(Ordering::Relaxed);
+                let mut reads = reads.lock().expect("lock the reads");
+                reads.push((Instant::now(), at));
+                Timestamp::from_millis(at)
+            })
+        };
+        let first = SqliteStore::create(&dir, clock(&reads[0])).expect("create the store");
+        let drained = super::drive(&dir, first, clock(&reads[1]), &now);
+        let returned = Instant::now();
+        let drained = drained.expect("the drain passes its checks");
+
+        let [first, successor] = reads.map(|reads| reads.lock().expect("lock the reads").clone());
+        let moved = first.iter().filter(|read| read.1 != super::START).count();
+        assert_eq!(moved, 0, "the first worker read its clock after the move");
+        let stopped = first.last().expect("the first worker read its clock").0;
+        let mut span = successor.iter().filter(|read| read.1 != super::START);
+        let opened = span.next().expect("the successor read its clock").0;
+        let closed = span.next_back().map_or(opened, |read| read.0);
+        assert!(
+            drained.elapsed >= closed.duration_since(opened),
+            "the successor's first and last clock reads lie {:?} apart, inside a span of {:?}",
+            closed.duration_since(opened),
+            drained.elapsed
+        );
+        assert!(
+            drained.elapsed <= returned.duration_since(stopped),
+            "the span of {:?} lies inside the {:?} from the first worker's last clock read to the return",
+            drained.elapsed,
+            returned.duration_since(stopped)
+        );
+
+        for suffix in std::iter::once("").chain(ENGINE_SUFFIXES) {
+            let file = dir.join(format!("{FILE_NAME}{suffix}"));
+            match fs::remove_file(&file) {
+                Err(error) if error.kind() != ErrorKind::NotFound => panic!("{file:?}: {error}"),
+                _ => {}
+            }
+        }
+        fs::remove_dir(&dir).expect("remove the store directory");
+        fs::remove_dir(&case).expect("remove the case's directory");
     }
 
     #[test]
@@ -711,6 +774,11 @@ mod tests {
         assert!(
             error.contains("remove the run directory") && error.contains(refused),
             "{error}"
+        );
+        assert_eq!(
+            error,
+            format!("remove the run directory {ran:?}: {refused}"),
+            "the removal's error names the run directory"
         );
         let store = ran.join(STORE);
         assert_eq!(
