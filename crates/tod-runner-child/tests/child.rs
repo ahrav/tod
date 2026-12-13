@@ -161,6 +161,49 @@ fn a_failed_start_leaves_the_id_free() {
     assert_eq!(peer::children(), Vec::new(), "the kill reaps the child");
     stop_lets_a_peer_exit_at_its_inputs_end(&host);
     assert_eq!(peer::children(), Vec::new(), "the stop reaps the child");
+    a_duplicate_starts_no_process(&host);
+}
+
+fn census() -> Vec<u32> {
+    peer::children().into_iter().map(|(pid, _)| pid).collect()
+}
+
+fn a_duplicate_starts_no_process(host: &Host) {
+    host.0
+        .set_launch(peer::launch(CASE, "report-then-ask", 0, GRACE));
+    let run = run_id(9);
+    let report = host.started(run);
+    let asked = host.awaited(run);
+    assert!(
+        matches!(asked, RunPoll::Asked { seq: 2, .. }),
+        "request 2 is outstanding"
+    );
+    assert_eq!(
+        census(),
+        vec![report.pid],
+        "the run's peer is the host's one child before the repeated submit, zombies counted"
+    );
+    assert_eq!(
+        host.submit(run),
+        Ok(Submitted::Duplicate),
+        "a repeated submit of an outstanding run is Duplicate"
+    );
+    assert_eq!(
+        census(),
+        vec![report.pid],
+        "the duplicate starts no process: the run's peer stays the host's one child, zombies counted"
+    );
+    assert_eq!(
+        host.poll(run),
+        Ok(asked),
+        "request 2 stays outstanding behind the duplicate"
+    );
+    assert_eq!(host.stop(run), Ok(()), "stop on the run is Ok");
+    assert_eq!(
+        census(),
+        Vec::new(),
+        "the stop of the run leaves no child of the host, zombies counted"
+    );
 }
 
 /// The answer that first observes an end, the answer that refuses a reply and the poll behind a failed write each
