@@ -153,6 +153,9 @@ fn restore_private(
         if made.mode() & 0o777 == 0o700 {
             return Ok(made);
         }
+        if refused(dir, dir.parent().unwrap_or(dir), made.uid()).is_some() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         set(dir, Permissions::from_mode(0o700))?;
         let now = fs::symlink_metadata(dir)?;
         if same(&now) {
@@ -222,11 +225,15 @@ impl Scratch {
     /// `DirBuilder::create`, which fails where the name exists; the count rises by one with each call in the
     /// process. The process's user owns the new directory. `remove` checks ancestor directories for the same
     /// owner. Where the process's umask masks an owner permission bit, `new` restores mode 0700.
+    /// That change of mode goes by path and follows a link at the name, so `root` must stay in place and
+    /// writable by its owner alone until `new` returns.
     ///
     /// # Errors
     ///
     /// `new` returns `InvalidInput` where the name with its suffix is more than one plain path component, and
     /// the error of the clock reading, of resolving `root` or of making the directory.
+    /// Ahead of a change of mode, `new` returns `PermissionDenied` where `root` or a directory above it fails
+    /// the check `remove` runs.
     pub fn new(root: &Path, name: &str) -> io::Result<Self> {
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         let nanos = since.map_err(io::Error::other)?.as_nanos();
@@ -432,6 +439,56 @@ mod tests {
             "a directory whose owner bits a mask took takes mode 0700 by one change"
         );
         case.remove(&[], &[made, other, masked, case.path().to_path_buf()])
+            .expect("the case's directories are removed");
+    }
+
+    #[test]
+    fn a_correction_beneath_a_group_writable_parent_changes_no_mode() {
+        let case = scratch("open-parent");
+        let (open, other) = (case.path().join("open"), case.path().join("other"));
+        let (masked, aside) = (open.join("masked"), open.join("aside"));
+        for (dir, at) in [(&open, 0o770), (&masked, 0o600), (&other, 0o750)] {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("a directory");
+            fs::set_permissions(dir, Permissions::from_mode(at)).expect("the mode is set");
+        }
+        let mut calls = 0;
+        let refused = restore_private(&masked, |dir, mode| {
+            calls += 1;
+            fs::rename(dir, &aside)?;
+            symlink(&other, dir)?;
+            set(dir, mode)
+        });
+        assert_eq!(
+            mode(&other),
+            0o750,
+            "a link planted behind the first read keeps its target's mode"
+        );
+        assert_eq!(
+            refused.err().map(|error| error.kind()),
+            Some(ErrorKind::PermissionDenied),
+            "a parent of mode 0770 is refused"
+        );
+        assert_eq!(
+            (calls, mode(&masked)),
+            (0, 0o600),
+            "the refusal precedes the change of mode"
+        );
+        fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
+        let mut calls = 0;
+        let changed = restore_private(&masked, |dir, mode| {
+            calls += 1;
+            set(dir, mode)
+        });
+        assert!(changed.is_ok(), "{changed:?}");
+        assert_eq!(
+            (calls, mode(&masked)),
+            (1, 0o700),
+            "beneath the same parent at mode 0700 the directory takes mode 0700 by one change"
+        );
+        case.remove(&[], &[masked, open, other, case.path().to_path_buf()])
             .expect("the case's directories are removed");
     }
 

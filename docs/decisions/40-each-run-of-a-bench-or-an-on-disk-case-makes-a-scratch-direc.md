@@ -19,11 +19,22 @@ which follows a link at the name, and reads the name again for the same device a
 owner-only whatever the process's umask. For that one step, the change of mode by path, the scratch root stays in
 place and writable by its owner alone, the duty the wiring's decision states for the parent of a root that
 `create` makes; `footprint::footprint` takes the same step for a `dir` it makes, under the same duty on the parent
-of `dir`. The comparison reads the permission bits, so a set-group-id bit that a new directory takes from its
-parent stays. The unit case `stores::tests::a_directory_made_at_0700_takes_no_change_of_mode` passes the step a
+of `dir`, and the rustdoc of `Scratch::new` and of `footprint::footprint` states the duty. Ahead of the change of
+mode the step reads the chain: each directory from the filesystem root down to the new directory's parent passes
+the rule the removal reads, stated below, with the parent in the scratch root's place and the new directory's
+owner as the run's user. Where one fails, the step returns `PermissionDenied`, changes no mode and leaves the new
+directory at the mode the umask gave it. A directory that the first read shows at mode 0700 takes no read of the
+chain, so a run beneath a scratch root of mode 0770 is made as before, and its removal refuses. The comparison
+reads the permission bits, so on the path that keeps the directory as it stands, a set-group-id bit that the new
+directory took from its parent stays; a correction sets mode 0700, which clears that bit. The unit case
+`stores::tests::a_directory_made_at_0700_takes_no_change_of_mode` passes the step a
 change of mode that moves the directory aside and plants a link to another directory at its name behind the read:
 for a directory of mode 0700 it requires no call of that change and the other directory's mode 0750 unchanged, and
-for a directory of mode 0600 one call that ends at mode 0700. The case
+for a directory of mode 0600 one call that ends at mode 0700. The unit case
+`stores::tests::a_correction_beneath_a_group_writable_parent_changes_no_mode` passes the step the same change of
+mode for a directory of mode 0600 beneath a parent of mode 0770: it requires the other directory's mode 0750
+unchanged, `PermissionDenied`, no call of the change and the directory still at mode 0600, and then, with the
+parent at mode 0700, one call that ends at mode 0700. The case
 `a_new_directory_is_owner_only_whatever_the_umask` runs the test binary as a child under the masks 0100 and 0400
 and reads 700 on both directories. `new` refuses with `InvalidInput` a name that, with its
 suffix, is more than one plain path component, so no name places the directory outside the scratch root.
@@ -186,6 +197,8 @@ at the moved place. The same step added the read of the directories above the sc
 on finding 1 of the second review of this ticket's pull request: until then the chain check stopped at the
 scratch root, so an account that could rename a directory above it could turn the removal to another tree. The
 step `40-removal-last` made the last changes of the removal, behind the decision panel's ruling on its course
-after findings C3 and C8 of the third delta round of this ticket's pull request: until then a run's directory
-renamed behind the run read as removed while its files stood at the moved name, and the read went from a path's
-parent upward and gave a file high in the chain the label of the store beneath it.
+after findings C3, C7, C8 and C11 of the third delta round of this ticket's pull request: until then a run's
+directory renamed behind the run read as removed while its files stood at the moved name, the read went from a
+path's parent upward and gave a file high in the chain the label of the store beneath it, the change of mode ran
+ahead of any read of the chain, and this entry said that a set-group-id bit stays without the limit to the path
+that keeps the directory as it stands.
