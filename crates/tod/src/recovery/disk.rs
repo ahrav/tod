@@ -80,20 +80,32 @@ fn run_in(
         .mode(0o700)
         .create(run)
         .map_err(|error| format!("make the run directory {run:?}: {error}"))?;
-    let held = match hold(run) {
-        Ok(held) => held,
+    let named = fs::symlink_metadata(run).map_err(|error| {
+        format!("inspect the new run directory {run:?}: {error}; identity unknown, cleanup skipped")
+    })?;
+    if !named.is_dir() {
+        return Err(format!("the new run directory {run:?} holds another entry"));
+    }
+    let id = (named.dev(), named.ino());
+    // The owner must control the parent so chmod and hold resolve the same directory.
+    // The umask can clear the owner's read bit, which hold needs to open the directory.
+    let opened = fs::set_permissions(run, Permissions::from_mode(0o700))
+        .map_err(|error| format!("set the run directory's mode: {error}"))
+        .and_then(|()| {
+            hold(run).map_err(|error| format!("open the run directory {run:?}: {error}"))
+        });
+    let held = match opened {
+        Ok(held) if held.1 == id => held,
+        Ok(_) => return Err(format!("the new run directory {run:?} holds another entry")),
         Err(error) => {
-            let removal = fs::remove_dir(run)
+            let removal = remove(run, id, None)
                 .err()
                 .map(|removal| format!("; remove it: {removal}"));
             let removal = removal.unwrap_or_default();
-            return Err(format!("open the run directory {run:?}: {error}{removal}"));
+            return Err(format!("{error}{removal}"));
         }
     };
-    let (made, drained) = match held.0.set_permissions(Permissions::from_mode(0o700)) {
-        Ok(()) => drain(run),
-        Err(error) => (None, Err(format!("set the run directory's mode: {error}"))),
-    };
+    let (made, drained) = drain(run);
     let made_id = made.as_ref().map(|made| made.1);
     let removed = remove(run, held.1, made_id)
         .map_err(|error| format!("remove the run directory {run:?}: {error}"));
@@ -191,7 +203,7 @@ fn remove(run: &Path, held: (u64, u64), made: Option<(u64, u64)>) -> io::Result<
 mod tests {
     use std::fs::{self, DirBuilder, OpenOptions};
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, symlink};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -218,6 +230,7 @@ mod tests {
             .mode(0o700)
             .create(dir)
             .expect("make a new directory");
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("allow fixture access");
     }
 
     fn written(path: &Path, bytes: &[u8]) {
@@ -266,6 +279,43 @@ mod tests {
         assert_ne!(run_name(7, 1), run_name(7, 2));
         assert_ne!(run_name(7, 1), run_name(8, 1));
         assert!(run_name(7, 1).starts_with("recovery_throughput-7-"));
+    }
+
+    #[test]
+    fn a_restrictive_umask_allows_the_sqlite_drain() {
+        const CHILD: &str = "TOD_RECOVERY_UMASK_CHILD";
+        if std::env::var_os(CHILD).as_deref() == Some("1".as_ref()) {
+            let line = run_in(Path::new("run"), |run| {
+                let mode = fs::metadata(run).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700);
+                super::store_in(run)
+            })
+            .expect("run the SQLite drain under umask 0777");
+            println!("{line}");
+            return;
+        }
+
+        let case = scratch("umask");
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", "umask 0777 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "recovery::disk::tests::a_restrictive_umask_allows_the_sqlite_drain",
+                "--nocapture",
+            ])
+            .current_dir(&case)
+            .env(CHILD, "1")
+            .output()
+            .expect("start the test under its own umask");
+        let removed = fs::remove_dir(&case);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("tod-measure"));
+        removed.expect("the SQLite drain leaves the case empty");
     }
 
     #[test]

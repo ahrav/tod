@@ -26,10 +26,10 @@ The bench target `recovery_throughput` now runs the recovery driver, the public 
    lease holder, no expiry, the initial fencing token and no wait. Each event stays bound to its task, each
    claimed task's stored expiry and fencing token equal the grant its claim returned, and each wait matches the
    correlation id and deadline its step asked for.
-5. The store's clock moves to one millisecond past the greatest stored expiry of the 128 `Running` tasks, each
-   still live at the stop. A clock that already stands past that point, a lease already expired at the stop, or
-   a deadline or a takeover point past the clock's range, is an error. The first worker's ports serve the clock
-   reads around the move and drop before the timed span.
+5. The driver drops the first worker and its ports, then moves the store clock to one millisecond past the
+   greatest stored expiry of the 128 `Running` tasks. A lease already expired at the stop or a deadline or
+   takeover point past the clock's range is an error. On entry to the timed drain, the successor reads its
+   store clock and rejects any reading other than the takeover point before claiming work.
 6. The timed drain: a successor with fresh ports and a new worker id loops over `next_work` with a page of 64,
    and a page that lists more than 64 tasks, a task outside the backlog or one task twice is an error before any
    claim from it. For each listed task it calls `claim`, whose grant holds the successor of the token of the
@@ -51,8 +51,10 @@ over the elapsed host time of the drain. The timed span starts at the successor'
 after its last parking step, so the lease term of 30 seconds of store time and the first worker's work stand
 outside it. A wait's correlation id is minted from the item's ordinal, and each worker takes its own ports from
 one family of in-memory ports with the record store replaced by a handle of its own, so the two workers mint
-different ids. The row checks read the end state, so they show each wait stored and each event handled, and the
-commit that holds both is the kernel's parking step. The store's clock stands still through the timed drain, so
+different ids. The driver reads each successor event before and after the drain. It credits the item only if the
+event changes from `Pending` to `Handled` in one version increment and the requested wait is present. A test also
+checks each parking transaction submitted to the store: it writes the handled event, the new open wait and the
+waiting task together. The store's clock stands still through the timed drain, so
 the successor's first commit raises the store's clock mark and the later ones leave it as it stands; a store on a
 moving clock raises it in more of its commits. When the span starts, the first worker's handle has closed and the
 successor's handle is open over the store the first worker wrote; the page cache is left as the first worker's
@@ -63,8 +65,9 @@ The bench target's main is one call of `recovery::bench` with the target's tempo
 on standard error, nothing on standard output and a failure status. Both compile with the feature
 `store-sqlite`. `on_disk` names a run directory there by the measure, the process
 id and the host time in nanoseconds, and makes it by a call that fails where the name exists; on that failure it
-returns the error and leaves the name as it stands. It opens the run directory, holds the handle to the end, sets
-mode 0700 on it, and makes the store inside it, in `store`, through the adapter's own `create`; where `create`
+returns the error and leaves the name as it stands. It reads the new directory's device and inode, restores mode
+0700 before opening it so a restrictive umask cannot prevent access, and checks the opened handle against that
+identity. It holds the handle through cleanup and makes `store` inside the directory with the adapter's `create`; where `create`
 answers `PathExists`, the standing entry stays out of the removal. The successor's handle comes from the
 adapter's `open` on that directory before the driver runs. The store's clock is a host-clock function over a
 counter that starts at a fixed time and moves only by the driver's `advance`. After the run, whatever its
@@ -121,11 +124,5 @@ the order of the closure calls and the one clock move of the lease term and one 
 that `bench` writes the line alone or fails with no line, and that the removal takes the store file and its
 three engine files.
 
-| Measure | Budget it replaces | First five readings on the aarch64 build host (items/s) | Median | Least | Greatest |
-|---|---|---|---|---|---|
-| `recovery_throughput` | 32, never measured | 370.80, 357.60, 360.03, 359.30, 359.13 | 359.30 | 357.60 | 370.80 |
-
-The five readings are five calls of `cargo bench -p tod --bench recovery_throughput` at commit 03386ba, with
-`CARGO_TARGET_TMPDIR` on a local NVMe volume under an XFS filesystem. They are a sample of that revision and set
-no tolerance for the measure gate. The first reading stands above its budget, so the stop of C10 of #52 did not
-apply. A budget still only tightens, and every other line of the two replaced entries stands.
+The measure gate compares the median of five runs against the budget of 32 items per second. The pull request
+records the host, readings and range. The other measures keep their budgets.

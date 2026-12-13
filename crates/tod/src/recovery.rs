@@ -77,14 +77,20 @@ pub fn drain_after_stop(
     advance: &dyn Fn(u64),
     push: &dyn Fn(&SourceId, Arrival),
 ) -> Result<Drained, String> {
-    let mut stop = stop_first(worker, advance, push)?;
+    let (mut stop, target) = stop_first(worker, advance, push)?;
 
     let started = Instant::now();
     let ports = worker();
+    let now = store_now(&ports)?.as_millis();
+    if now != target {
+        return Err(format!(
+            "the successor's store clock stands at {now}, expected {target} (one millisecond past the leases)"
+        ));
+    }
     let successor_id = worker_id(&ports)?;
     let successor = Kernel::new(ports.clone(), successor_id);
     let mut drained = Drained::default();
-    while drained.items < ITEMS {
+    while drained.steps < ITEMS {
         let work = successor.next_work(LIMIT).map_err(failed("next_work"))?;
         drained.polls += 1;
         if !work.due.is_empty() {
@@ -130,29 +136,43 @@ pub fn drain_after_stop(
                     "{task:?} woke with {event:?}, which an earlier step handled"
                 ));
             }
-            let ordinal = PARKED as u64 + drained.items;
+            let ordinal = PARKED as u64 + drained.steps;
             let wait = park(&successor, &ports, &lease, event, ordinal)
                 .map_err(|error| format!("the successor's park of {task:?}: {error}"))?;
             stop.waits.insert(task, wait);
             drained.steps += 1;
-            drained.items += 1;
         }
     }
     drained.elapsed = started.elapsed();
 
-    if drained.items != ITEMS {
+    if drained.steps != ITEMS {
         return Err(format!(
             "the successor drained {} items of {ITEMS}",
-            drained.items
+            drained.steps
         ));
     }
     if successor_id == stop.first {
         return Err("the successor minted the first worker's id".into());
     }
-    rows(&ports, &stop, "after the drain", |n| {
+    let versions = rows(&ports, &stop, "after the drain", |n| {
         let holder = if n < PARKED { stop.first } else { successor_id };
         (TaskState::Waiting, EventStatus::Handled, Some(holder), 1)
     })?;
+    // The parking transaction puts the named event with its wait. Any separate event put costs another version.
+    for (n, (before, after)) in stop
+        .event_versions
+        .iter()
+        .zip(versions)
+        .enumerate()
+        .skip(PARKED)
+    {
+        if before.checked_add(1) != Some(after) {
+            return Err(format!(
+                "task {n} moved its event version from {before} to {after} across the drain"
+            ));
+        }
+        drained.items += 1;
+    }
     Ok(drained)
 }
 
@@ -160,6 +180,7 @@ pub fn drain_after_stop(
 /// maps each claimed task to the fencing token of its latest grant.
 struct Stopped {
     tasks: Vec<TaskId>,
+    event_versions: Vec<u64>,
     event_of: BTreeMap<TaskId, EventId>,
     handled: BTreeSet<EventId>,
     waits: BTreeMap<TaskId, (CorrelationId, Timestamp)>,
@@ -197,12 +218,12 @@ fn admit(stop: &Stopped, page: &[TaskId]) -> Result<(), String> {
     Ok(())
 }
 
-/// `stop_first` leaves the first worker's leases expired so the successor can claim those tasks.
+/// Releases the first worker before advancing time and returns the clock reading its successor must see.
 fn stop_first(
     worker: &dyn Fn() -> Ports,
     advance: &dyn Fn(u64),
     push: &dyn Fn(&SourceId, Arrival),
-) -> Result<Stopped, String> {
+) -> Result<(Stopped, u64), String> {
     let ports = worker();
     let first = worker_id(&ports)?;
     let kernel = Kernel::new(ports.clone(), first);
@@ -231,6 +252,7 @@ fn stop_first(
     }
     let mut stop = Stopped {
         tasks: Vec::with_capacity(TASKS),
+        event_versions: Vec::new(),
         event_of: BTreeMap::new(),
         handled: BTreeSet::new(),
         waits: BTreeMap::new(),
@@ -238,7 +260,7 @@ fn stop_first(
         first,
     };
     for &event in &taken.stored {
-        let Record::Event(stored) = load(&ports, Key::Event(event))? else {
+        let Record::Event(stored) = load(&ports, Key::Event(event))?.into_record() else {
             return Err(format!("{event:?} holds another record after intake"));
         };
         if !pushed.remove(&stored.delivery_id) {
@@ -271,7 +293,7 @@ fn stop_first(
             continue;
         }
         let event = stop.event_of[&task];
-        let Record::Event(stored) = load(&ports, Key::Event(event))? else {
+        let Record::Event(stored) = load(&ports, Key::Event(event))?.into_record() else {
             return Err(format!(
                 "the event of task {n} holds another record before its park"
             ));
@@ -289,25 +311,22 @@ fn stop_first(
             return Err(format!("the first worker handled {event:?} twice"));
         }
     }
-    rows(&ports, &stop, "after the stop", |n| match n {
+    stop.event_versions = rows(&ports, &stop, "after the stop", |n| match n {
         n if n < PARKED => (TaskState::Waiting, EventStatus::Handled, Some(first), 1),
         n if n < CLAIMED => (TaskState::Running, EventStatus::Pending, Some(first), 0),
         _ => (TaskState::Pending, EventStatus::Pending, None, 0),
     })?;
-    take_over(&ports, &stop, &grants, advance)?;
-    Ok(stop)
+    let (step, target) = takeover_point(&ports, &stop, &grants)?;
+    drop((kernel, ports));
+    advance(step);
+    Ok((stop, target))
 }
 
-fn take_over(
-    ports: &Ports,
-    stop: &Stopped,
-    grants: &[Lease],
-    advance: &dyn Fn(u64),
-) -> Result<(), String> {
+fn takeover_point(ports: &Ports, stop: &Stopped, grants: &[Lease]) -> Result<(u64, u64), String> {
     let now = store_now(ports)?.as_millis();
     let mut expiry = 0;
     for (n, task) in stop.tasks.iter().enumerate() {
-        let Record::Task(stored) = load(ports, Key::Task(*task))? else {
+        let Record::Task(stored) = load(ports, Key::Task(*task))?.into_record() else {
             return Err(format!("task {n} holds another record at the takeover"));
         };
         let granted = grants
@@ -335,29 +354,27 @@ fn take_over(
     let step = target.checked_sub(now).ok_or_else(|| {
         format!("the store's clock stands at {now}, past the takeover point {target}")
     })?;
-    advance(step);
-    if store_now(ports)?.as_millis() != target {
-        return Err(
-            "the store's clock stands elsewhere than one millisecond past the leases".into(),
-        );
-    }
-    Ok(())
+    Ok((step, target))
 }
 
 /// For bind-order index `n`, `expect(n)` specifies the task state, event status, lease holder and wait count.
 /// `rows` requires the event to remain bound to the task and each indexed wait to be `Open` and owned by the
-/// task. `lease_expires_at` must be present if and only if `lease_holder` is present.
+/// task. `lease_expires_at` must be present if and only if `lease_holder` is present. The returned event
+/// versions follow task bind order so both checks compare the same event at each index.
 fn rows(
     ports: &Ports,
     stop: &Stopped,
     when: &str,
     expect: impl Fn(usize) -> (TaskState, EventStatus, Option<WorkerId>, usize),
-) -> Result<(), String> {
+) -> Result<Vec<u64>, String> {
+    let mut versions = Vec::with_capacity(stop.tasks.len());
     for (n, task) in stop.tasks.iter().enumerate() {
-        let Record::Task(stored) = load(ports, Key::Task(*task))? else {
+        let Record::Task(stored) = load(ports, Key::Task(*task))?.into_record() else {
             return Err(format!("task {n} holds another record {when}"));
         };
-        let Record::Event(event) = load(ports, Key::Event(stop.event_of[task]))? else {
+        let row = load(ports, Key::Event(stop.event_of[task]))?;
+        versions.push(row.version());
+        let Record::Event(event) = row.into_record() else {
             return Err(format!("the event of task {n} holds another record {when}"));
         };
         if event.task != Some(*task) {
@@ -390,7 +407,7 @@ fn rows(
             return Err(format!("task {n} stands at {found:?} {when}"));
         }
     }
-    Ok(())
+    Ok(versions)
 }
 
 fn park(
@@ -457,13 +474,12 @@ fn store_now(ports: &Ports) -> Result<Timestamp, String> {
         .map_err(failed("read the store's clock"))
 }
 
-fn load(ports: &Ports, key: Key) -> Result<Record, String> {
+fn load(ports: &Ports, key: Key) -> Result<Versioned, String> {
     let row = ports
         .record_store
         .get(&key)
         .map_err(failed("read a record"))?;
-    row.map(Versioned::into_record)
-        .ok_or_else(|| format!("no record at {key:?}"))
+    row.ok_or_else(|| format!("no record at {key:?}"))
 }
 
 fn failed<E: Debug>(step: &str) -> impl FnOnce(E) -> String + '_ {

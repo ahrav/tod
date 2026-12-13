@@ -65,6 +65,31 @@ mod recovery {
         );
     }
 
+    #[test]
+    fn first_worker_releases_its_store_before_the_clock_moves() {
+        let family = InMemoryPorts::new(0);
+        let first = std::cell::OnceCell::new();
+        let drained = drain_after_stop(
+            &|| {
+                let ports = family.worker().ports();
+                first.get_or_init(|| Arc::downgrade(&ports.record_store));
+                ports
+            },
+            &|millis| {
+                let handle = first.get().expect("the first worker took its ports");
+                assert!(handle.upgrade().is_none(), "the first store is still held");
+                family.record_store().advance(millis);
+            },
+            &|source, arrival| {
+                family.intake().push(source, arrival);
+            },
+        );
+        assert_eq!(
+            drained.expect("the successor drains the backlog").items,
+            ITEMS
+        );
+    }
+
     fn run_with(family: &InMemoryPorts, advance: &dyn Fn(u64)) -> String {
         let drained = drain_after_stop(&|| family.worker().ports(), advance, &|source, arrival| {
             family.intake().push(source, arrival);
@@ -163,13 +188,16 @@ mod recovery {
                     other.worker().ports()
                 }
             },
-            &|millis| family.record_store().advance(millis),
+            &|millis| {
+                family.record_store().advance(millis);
+                other.record_store().advance(millis);
+            },
             &|source, arrival| {
                 family.intake().push(source, arrival);
             },
         );
         let error = drained.expect_err("the driver refuses the run");
-        assert!(error.contains("drained 0 items of 384"), "{error}");
+        assert_eq!(error, "the successor drained 0 items of 384");
     }
 
     #[test]
@@ -429,6 +457,64 @@ mod recovery {
         let (drained, ran, _) = faulty(at, fault);
         assert!(ran > 0, "the fault never ran: {drained:?}");
         drained.expect_err("the driver refuses the run")
+    }
+
+    #[test]
+    fn an_event_handled_between_context_and_park_is_not_a_drained_item() {
+        let once = AtomicUsize::new(0);
+        let (drained, ran, _) = faulty(
+            2,
+            Box::new(move |call, store, rows| {
+                if !matches!(call, Call::With(IndexEntry::PendingEventTask(_)))
+                    || once.fetch_add(1, Ordering::Relaxed) != 0
+                {
+                    return false;
+                }
+                let [row] = rows.as_slice() else {
+                    panic!("one pending event in the context");
+                };
+                let Record::Event(mut event) = row.record().clone() else {
+                    panic!("the pending-event index lists events");
+                };
+                assert_eq!(event.status, EventStatus::Pending);
+                event.status = EventStatus::Handled;
+                let put =
+                    Transaction::new().put(Record::Event(event), Expect::Version(row.version()));
+                store
+                    .commit(put)
+                    .expect("handle the event before returning the pending page");
+                true
+            }),
+        );
+        assert_eq!(ran, 1);
+        let error = drained.expect_err("handling and parking must share one commit");
+        assert!(error.contains("event version"), "{error}");
+    }
+
+    #[test]
+    fn each_successor_park_commits_its_handled_event_and_new_wait_together() {
+        let (drained, parks, _) = faulty(
+            2,
+            Box::new(|call, _, _| {
+                let Call::Committed(tx) = call else {
+                    return false;
+                };
+                let puts = tx.puts();
+                let Some(task) = puts.iter().find_map(|put| match put.record() {
+                    Record::Task(task) if task.state == TaskState::Waiting => Some(task.id),
+                    _ => None,
+                }) else {
+                    return false;
+                };
+                assert!(puts.iter().any(|p| matches!(p.record(), Record::Event(e)
+                if e.task == Some(task) && e.status == EventStatus::Handled)));
+                assert!(puts.iter().any(|p| matches!(p.record(), Record::Wait(w)
+                if w.task == task && w.state == WaitState::Open && p.expect() == Expect::Absent)));
+                true
+            }),
+        );
+        assert_eq!(drained.expect("all items drained").items, ITEMS);
+        assert_eq!(parks as u64, ITEMS);
     }
 
     fn one(
