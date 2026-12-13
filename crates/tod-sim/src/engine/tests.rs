@@ -3208,9 +3208,7 @@ fn wrappers(
     crate::ports::slot_ports(slot, adapters, engine).0
 }
 
-/// One slot whose one step commits source 0's cursor at `position` through the slot's wrapped record store,
-/// inside an `intake` mark, with one arrival pushed on source 0 ahead of it.
-fn cursor_at(position: u64) -> (Scenario, Hooks, Arc<Mutex<Option<bool>>>) {
+fn cursor_at(position: u64, store_first: bool) -> (Scenario, Hooks, Arc<Mutex<Option<bool>>>) {
     use tod_core::ports::record_store::{Expect, Record, Transaction};
     let (hooks, cell) = run_handle();
     let applied = Arc::new(Mutex::new(None));
@@ -3218,6 +3216,12 @@ fn cursor_at(position: u64) -> (Scenario, Hooks, Arc<Mutex<Option<bool>>>) {
     let role = script(move |ctx| {
         if hold(&seen, "applied").is_some() {
             return Ok(Did::Idle);
+        }
+        if store_first {
+            let first = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+                kernel.intake(&source(0), 1)
+            });
+            assert_eq!(first.expect("the first intake succeeds").stored.len(), 1);
         }
         let ports = wrappers(&cell, ctx, SlotId(0));
         let key = tod_core::records::Key::SourceCursor(source(0));
@@ -3251,7 +3255,7 @@ fn cursor_at(position: u64) -> (Scenario, Hooks, Arc<Mutex<Option<bool>>>) {
 #[test]
 fn a_commit_that_moves_the_stored_position_past_the_last_push_counts_no_row_1() {
     for (position, counted) in [(1, Some(&1)), (2, None)] {
-        let (scenario, hooks, applied) = cursor_at(position);
+        let (scenario, hooks, applied) = cursor_at(position, false);
         assert_eq!(crate::seed::cohort(0), 0, "seed 0 draws no fault");
         let (report, _) = execute(scenario, CASE, 0, Oracle::Off, hooks);
         passed(&report);
@@ -3263,6 +3267,41 @@ fn a_commit_that_moves_the_stored_position_past_the_last_push_counts_no_row_1() 
             report.line()
         );
     }
+}
+
+#[test]
+fn repeat_credit_requires_a_covered_range_of_stored_deliveries() {
+    use crate::report::Word;
+
+    let observed = [
+        (2, false, false),
+        (2, true, false),
+        (3, true, false),
+        (3, true, true),
+    ]
+    .map(|(position, store_first, extra_key)| {
+        let (mut scenario, hooks, applied) = cursor_at(position, store_first);
+        scenario.arrivals.extend(one_arrival());
+        if extra_key {
+            scenario.arrivals.push(Push {
+                source: 0,
+                ready: Box::new(|_| true),
+                content: Box::new(|_| arrival("unstored")),
+            });
+        }
+        let (report, _) = execute(scenario, CASE, 0, Oracle::Off, hooks);
+        passed(&report);
+        assert_eq!(*hold(&applied, "applied"), Some(true));
+        (
+            counted(&report, witness::REPEAT_INSIDE),
+            counted(&report, witness::REPEAT_ACROSS),
+            report.words.contains(&Word::Duplicate),
+        )
+    });
+    assert_eq!(
+        observed,
+        [(0, 0, false), (0, 1, true), (0, 0, false), (0, 0, false)]
+    );
 }
 
 /// A role step that calls slot 0's wrapped clock, or its wrapped entropy port, 100,000 times inside an `intake`

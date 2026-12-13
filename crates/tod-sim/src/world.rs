@@ -10,8 +10,8 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DeliveryKey, DestinationId, Position, Scope, ScopeId,
-    SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Timestamp, WorkerId,
+    Authority, Budget, CompartmentId, Cost, DeliveryId, DeliveryKey, DestinationId, Position,
+    Scope, ScopeId, SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Timestamp, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
@@ -233,20 +233,30 @@ impl World {
         pushes.get(source).map_or(0, Vec::len)
     }
 
-    /// For the pushes logged on `source` at the 0-based ordinals `from..to`: whether one of them repeats the key of
-    /// an earlier push in that range, and whether one repeats the key of a push ahead of `from`.
-    pub(crate) fn repeats(&self, source: &SourceId, from: usize, to: usize) -> (bool, bool) {
+    /// Reports repeats within the slice and against its prefix only when every delivery in the slice has a stored event.
+    pub(crate) fn repeats(&self, source: &SourceId, from: u64, to: u64) -> (bool, bool) {
         let pushes = hold(&self.pushes, "the world's pushes");
         let log = pushes.get(source).map_or(&[][..], Vec::as_slice);
-        let to = to.min(log.len());
-        let from = from.min(to);
-        let before: std::collections::BTreeSet<_> = log[..from].iter().collect();
-        let mut seen = std::collections::BTreeSet::new();
-        let (mut inside, mut across) = (false, false);
-        for key in &log[from..to] {
-            across |= before.contains(key);
-            inside |= !seen.insert(key);
+        let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+            return (false, false);
+        };
+        let Some(chunk) = log.get(from..to) else {
+            return (false, false);
+        };
+        let store = self.host.record_store();
+        let mut seen = BTreeSet::new();
+        let mut inside = false;
+        for key in chunk {
+            if !seen.insert(key) {
+                inside = true;
+                continue;
+            }
+            let id = DeliveryId::new(source.clone(), key.clone());
+            if stored(store.event_by_delivery(&id)).is_none() {
+                return (false, false);
+            }
         }
+        let across = log[..from].iter().any(|key| seen.contains(key));
         (inside, across)
     }
 

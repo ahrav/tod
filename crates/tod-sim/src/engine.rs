@@ -1349,27 +1349,19 @@ impl Engine for Run {
             && self.scan(RecordKind::Task).is_empty();
         let positions = self.positions(call);
         let intake_host = self.world.host().intake();
-        let facts: Vec<(u64, bool)> = positions
+        let earlier = std::mem::take(&mut self.core().positions[at]);
+        let facts: Vec<_> = positions
             .iter()
             .map(|(source, now)| {
                 let delivered = call.method != Method::Ack && self.delivered(source, *now);
-                (intake_host.acked(source).get(), delivered)
-            })
-            .collect();
-        let earlier = if intake {
-            self.core().positions[at].clone()
-        } else {
-            Vec::new()
-        };
-        let repeats: Vec<(bool, bool)> = positions
-            .iter()
-            .map(|(source, now)| {
                 let then = earlier.iter().find(|(seen, _)| seen == source);
-                let Some(&(_, then)) = then.filter(|(_, then)| then < now) else {
-                    return (false, false);
+                let advance = then.map_or(0, |(_, then)| now.saturating_sub(*then));
+                let repeats = if intake && usize::try_from(advance).is_ok_and(|n| n >= puts.len()) {
+                    self.world.repeats(source, now - advance, *now)
+                } else {
+                    (false, false)
                 };
-                let ordinal = |at: u64| usize::try_from(at).unwrap_or(usize::MAX);
-                self.world.repeats(source, ordinal(then), ordinal(*now))
+                (intake_host.acked(source).get(), delivered, advance, repeats)
             })
             .collect();
         let (fence, rules) = {
@@ -1389,16 +1381,10 @@ impl Engine for Run {
                 core.count(witness::APPLIED_UNAVAILABLE);
             }
             core.committed[at] = applied;
-            let earlier = std::mem::take(&mut core.positions[at]);
-            for (((source, now), (adapter_acked, delivered)), repeats) in
-                positions.into_iter().zip(facts).zip(repeats)
+            for ((source, now), (adapter_acked, delivered, advance, repeats)) in
+                positions.into_iter().zip(facts)
             {
-                let then = earlier
-                    .iter()
-                    .find(|(seen, _)| *seen == source)
-                    .map(|(_, then)| *then);
-                let succeeded = matches!(outcome, Outcome::Done);
-                let moved = succeeded && then.is_some_and(|then| then < now);
+                let moved = *outcome == Outcome::Done && advance > 0;
                 if call.method == Method::Ack {
                     let held = core.flights.get(&slot).and_then(|flight| flight.stored);
                     let again = core
@@ -1418,8 +1404,7 @@ impl Engine for Run {
                     if core.grants[at] == Grant::ApplyAndFail {
                         let _ = core.acks.cut(slot, adapter_acked);
                     }
-                    let consumed = now.saturating_sub(then.unwrap_or(now));
-                    Self::consumed(&mut core, slot, consumed, repeats);
+                    Self::consumed(&mut core, slot, advance, repeats);
                 }
                 if moved && delivered {
                     core.count(witness::ROW_1_STORED);

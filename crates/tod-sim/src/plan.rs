@@ -17,10 +17,9 @@ pub const KIND_PUSHES: u16 = 0x0410;
 pub const KIND_REPEATS: u16 = 0x0411;
 /// The trace kind of the second source's share: 1 where it receives arrivals, 0 where it stays unread.
 pub const KIND_SPLIT: u16 = 0x0412;
-/// The trace kind of one distinct delivery's source: the key ordinal in the high 32 bits, the source's fixture
-/// ordinal in the low.
+/// One record per distinct delivery, in original push order: key in the high 32 bits, source in the low.
 pub const KIND_SOURCE: u16 = 0x0413;
-/// The trace kind of one repeat's original: the repeat's ordinal in the high 32 bits, the key ordinal in the low.
+/// The repeat's ordinal in the high 32 bits and its original's index among `KIND_SOURCE` records in the low.
 pub const KIND_ORIGINAL: u16 = 0x0414;
 /// The trace kind of the pumps' batch range: its start in the high 32 bits, its end in the low.
 pub const KIND_BATCH: u16 = 0x0415;
@@ -30,7 +29,7 @@ pub const KIND_BATCH: u16 = 0x0415;
 pub const PUSHES: RangeInclusive<u64> = 20..=50;
 /// The most repeats of each of the two kinds, inside a read and across reads.
 pub const MAX_REPEATS: u64 = 3;
-/// The source draws of a plan, one for each key ordinal the most pushes can hold.
+/// One source draw per distinct delivery at maximum plan capacity.
 const SOURCE_DRAWS: usize = *PUSHES.end() as usize;
 /// The original draws of a plan, one for each repeat of the two kinds.
 const ORIGINAL_DRAWS: usize = 2 * MAX_REPEATS as usize;
@@ -39,7 +38,7 @@ const _: () = {
     assert!(SOURCE_DRAWS as u64 == *PUSHES.end() && ORIGINAL_DRAWS as u64 == 2 * MAX_REPEATS);
     assert!(
         *PUSHES.start() >= 2 * MAX_REPEATS + 2,
-        "the fewest pushes leave two distinct keys, one for each source of a shared plan"
+        "the fewest pushes leave two distinct deliveries, one for each source of a shared plan"
     );
 };
 /// The staleness bound of the first source, which receives arrivals in every plan.
@@ -125,16 +124,10 @@ pub fn fixture() -> Fixture {
     }
 }
 
-/// Draws the plan of one `burst` run from `params`. The draws are the same whatever the shape and whether
-/// `repeats` holds, so the params stream takes one sequence: the count of pushes, the two counts of repeats, the
-/// second source's share, a source for each of the `SOURCE_DRAWS` key ordinals a plan can hold, an original for
-/// each of the `ORIGINAL_DRAWS` repeats a plan can hold, and the two ends of the batch range. The trace records
-/// the values the plan uses. Where the share holds, the distinct keys draw their sources, and where every key
-/// drew one source, the last key takes the other, so both sources receive arrivals. Repeats enter where
-/// `repeats` holds, which the case sets where the run enables `duplicate`. A repeat inside a read stands right
-/// behind its original with the original's hold, and the first such repeat's original is key 0, the first push
-/// of its source, so a read from the source's start, at least two deliveries, takes both. A repeat across
-/// reads waits for its original's event.
+/// All shapes and repeat modes consume the same number of entropy draws. In shared plans the first delivery
+/// on each source uses key 0; every other original uses its ordinal as its key.
+/// With `duplicate` enabled, inside-read repeats follow their originals with the same hold. The first original
+/// has a repeat so a read of at least two can take both. Across-read repeats wait for their original's event.
 #[must_use]
 pub fn burst(params: &InMemoryEntropy, shape: Shape, repeats: bool) -> BurstPlan {
     let (low, high) = (*PUSHES.start(), *PUSHES.end());
@@ -155,6 +148,22 @@ pub fn burst(params: &InMemoryEntropy, shape: Shape, repeats: bool) -> BurstPlan
     let start = 2 + index(below(params, 4));
     let end = COMMIT_BOUND + 1 + index(below(params, 30));
     let sources = assign(&source_draws[..distinct], shared);
+    let other_first = sources.iter().position(|&source| source != sources[0]);
+    let deliveries: Vec<_> = sources
+        .iter()
+        .zip(holds(shape, &sources, lump))
+        .enumerate()
+        .map(|(ordinal, (&source, hold))| Planned {
+            source,
+            key: if Some(ordinal) == other_first {
+                0
+            } else {
+                ordinal
+            },
+            hold,
+            repeat: false,
+        })
+        .collect();
     let mut originals: Vec<usize> = original_draws[..inside + across]
         .iter()
         .map(|&drawn| index(drawn))
@@ -168,19 +177,18 @@ pub fn burst(params: &InMemoryEntropy, shape: Shape, repeats: bool) -> BurstPlan
         (KIND_SPLIT, u64::from(shared)),
     ];
     decisions.extend(
-        sources
+        deliveries
             .iter()
-            .enumerate()
-            .map(|(key, &source)| (KIND_SOURCE, packed(key, source))),
+            .map(|a| (KIND_SOURCE, packed(a.key, a.source))),
     );
     decisions.extend(
         originals
             .iter()
             .enumerate()
-            .map(|(repeat, &key)| (KIND_ORIGINAL, packed(repeat, key))),
+            .map(|(repeat, &original)| (KIND_ORIGINAL, packed(repeat, original))),
     );
     decisions.push((KIND_BATCH, packed(start, end)));
-    let arrivals = arrivals(&sources, &holds(shape, &sources, lump), &originals, inside);
+    let arrivals = arrivals(&deliveries, &originals, inside);
     let rest = arrivals
         .iter()
         .filter(|planned| planned.hold == Hold::Probe)
@@ -195,9 +203,7 @@ pub fn burst(params: &InMemoryEntropy, shape: Shape, repeats: bool) -> BurstPlan
     }
 }
 
-/// The source of each distinct key from its draw: the first source where the plan is not shared, else the drawn
-/// one, and where every key of a shared plan drew one source, the last key takes the other, so both sources
-/// receive keys.
+/// Unshared plans use source 0. Shared plans use the draws unless all agree, when the last delivery switches sources.
 fn assign(draws: &[u64], shared: bool) -> Vec<usize> {
     let mut sources: Vec<usize> = draws
         .iter()
@@ -213,31 +219,23 @@ fn assign(draws: &[u64], shared: bool) -> Vec<usize> {
     sources
 }
 
-/// The pushes in the scenario's order: each distinct key with its hold, and right behind it each repeat inside
-/// a read whose original it is, the first `inside` of `originals`; then each repeat across reads.
-fn arrivals(sources: &[usize], holds: &[Hold], originals: &[usize], inside: usize) -> Vec<Planned> {
+/// Inside-read repeats follow their original delivery. Across-read repeats follow all originals.
+fn arrivals(deliveries: &[Planned], originals: &[usize], inside: usize) -> Vec<Planned> {
     let mut arrivals = Vec::new();
-    for (key, (&source, &hold)) in sources.iter().zip(holds).enumerate() {
-        let planned = Planned {
-            source,
-            key,
-            hold,
-            repeat: false,
-        };
+    for (ordinal, &planned) in deliveries.iter().enumerate() {
         arrivals.push(planned);
         let twins = originals[..inside]
             .iter()
-            .filter(|&&original| original == key);
+            .filter(|&&original| original == ordinal);
         arrivals.extend(twins.map(|_| Planned {
             repeat: true,
             ..planned
         }));
     }
-    arrivals.extend(originals[inside..].iter().map(|&key| Planned {
-        source: sources[key],
-        key,
+    arrivals.extend(originals[inside..].iter().map(|&original| Planned {
         hold: Hold::Event,
         repeat: true,
+        ..deliveries[original]
     }));
     arrivals
 }
@@ -320,9 +318,11 @@ mod tests {
                 if !arrival.repeat {
                     continue;
                 }
-                let original = plan.arrivals.iter().position(|a| a.key == arrival.key);
-                let original = &plan.arrivals[original.expect("an original")];
-                assert!(!original.repeat && original.source == arrival.source);
+                assert!(
+                    plan.arrivals[..at].iter().any(|a| {
+                        !a.repeat && a.source == arrival.source && a.key == arrival.key
+                    })
+                );
                 if arrival.hold == Hold::Event {
                     across += 1;
                     let later = &plan.arrivals[at..];
@@ -330,7 +330,10 @@ mod tests {
                 } else {
                     inside += 1;
                     let ahead = &plan.arrivals[at - 1];
-                    assert!(ahead.key == arrival.key && ahead.hold == arrival.hold);
+                    assert_eq!(
+                        (ahead.source, ahead.key, ahead.hold),
+                        (arrival.source, arrival.key, arrival.hold)
+                    );
                 }
             }
             let expected = if repeats { plan.decisions[1].1 } else { 0 };
@@ -390,8 +393,6 @@ mod tests {
         }
     }
 
-    /// The decisions name every push: one `KIND_SOURCE` for each distinct key with the source it goes to, and
-    /// one `KIND_ORIGINAL` for each repeat with its key, so the trace covers the whole plan.
     #[test]
     fn the_decisions_name_the_source_of_every_key_and_the_original_of_every_repeat() {
         let low = |value: u64| usize::try_from(value & u64::from(u32::MAX)).expect("32 bits fit");
@@ -408,12 +409,23 @@ mod tests {
                 .collect();
             let named: Vec<(usize, usize)> = of(KIND_SOURCE).map(|v| (high(v), low(v))).collect();
             assert_eq!(named, sources, "seed {seed} {shape:?}");
-            let pushes = plan.arrivals.iter();
-            let mut repeats: Vec<usize> = pushes.filter(|a| a.repeat).map(|a| a.key).collect();
-            repeats.sort_unstable();
-            let mut originals: Vec<usize> = of(KIND_ORIGINAL).map(low).collect();
-            originals.sort_unstable();
-            assert_eq!(originals, repeats, "seed {seed} {shape:?}");
+            let inside = high(plan.decisions[1].1);
+            let mut originals: Vec<_> = of(KIND_ORIGINAL)
+                .enumerate()
+                .map(|(repeat, v)| {
+                    assert_eq!(high(v), repeat);
+                    low(v)
+                })
+                .collect();
+            originals[..inside].sort_unstable();
+            let traced: Vec<_> = originals.iter().map(|&i| named[i]).collect();
+            let repeats: Vec<_> = plan
+                .arrivals
+                .iter()
+                .filter(|a| a.repeat)
+                .map(|a| (a.key, a.source))
+                .collect();
+            assert_eq!(traced, repeats, "seed {seed} {shape:?}");
         }
     }
 
@@ -442,6 +454,24 @@ mod tests {
             assert_eq!(next[0], next[1], "seed {seed}");
         }
     }
+    #[test]
+    fn shared_plans_put_the_same_key_on_two_distinct_deliveries() {
+        for (seed, shape, repeats, plan) in plans() {
+            let mut deliveries = std::collections::BTreeSet::new();
+            for a in plan.arrivals.iter().filter(|a| !a.repeat) {
+                assert!(deliveries.insert((a.source, a.key)), "seed {seed}: {a:?}");
+            }
+            let shared_key = deliveries
+                .iter()
+                .any(|&(source, key)| source == 0 && deliveries.contains(&(1, key)));
+            assert_eq!(
+                shared_key,
+                plan.decisions[2] == (KIND_SPLIT, 1),
+                "seed {seed} {shape:?} repeats={repeats}"
+            );
+        }
+    }
+
     #[test]
     fn a_shared_plan_puts_keys_on_both_sources() {
         for drawn in [0, 1] {
