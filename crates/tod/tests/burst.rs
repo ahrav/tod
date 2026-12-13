@@ -1364,6 +1364,42 @@ mod burst {
         }
 
         #[test]
+        fn on_disk_refuses_a_shared_run_directory_or_a_file() {
+            let mut prefix = workload();
+            prefix.deliveries.truncate(64);
+            let case = scratch("burst-shared-run");
+            let mut dirs = Vec::new();
+            for (name, mode) in [("group", 0o770), ("other", 0o702)] {
+                let dir = case.path().join(name);
+                private(&dir);
+                fs::set_permissions(&dir, Permissions::from_mode(mode)).expect("the mode is set");
+                let refused = Error::Run(ErrorKind::PermissionDenied);
+                assert_eq!(burst::on_disk(&dir, &prefix), Err(refused), "{mode:o}");
+                assert!(
+                    names(&dir).is_empty(),
+                    "{mode:o}: the directory holds no spool and no stores"
+                );
+                fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("the mode is set");
+                dirs.push(dir);
+            }
+            let file = case.path().join("file");
+            plant(&file);
+            let refused = Error::Run(ErrorKind::NotADirectory);
+            assert_eq!(burst::on_disk(&file, &prefix), Err(refused));
+            assert!(planted(&file), "the file keeps its bytes");
+            let mut found = names(case.path());
+            found.sort();
+            assert_eq!(
+                found,
+                ["file", "group", "other"],
+                "nothing is made beside the file"
+            );
+            case.remove(&[file], &dirs)
+                .expect("the file and the directories are removed");
+            close(&case);
+        }
+
+        #[test]
         fn a_bench_refuses_a_name_outside_the_burst() {
             let case = scratch("burst-refusal");
             let root = case.path().join("scratch");
