@@ -50,19 +50,26 @@ scratch root spelled with a `..` (a relative `CARGO_TARGET_DIR` such as `../t` g
 the chain check reads each directory of the root's chain as the system resolves it. The case
 `a_scratch_root_spelled_with_dotdot_removes_what_its_run_made` makes a run under `<case>/sub/../tmp`, takes one
 chunk in there and removes the run's stores and its directory, with nothing left under the root, and a `..` below
-the run's directory is refused. Where a read fails, `remove` removes nothing
-and returns `Unremoved { path, kind }` with that directory's path; the bench fails with the line "the bench failed
-to remove the run's directory after the run" followed by that value, and leaves the directory. The case
-`a_run_beneath_a_group_writable_directory_removes_nothing` runs the bench's call under a scratch root of mode
-0770 and requires that line, with the root's path, and the run's stores in place. A directory absent at the read
-holds nothing to remove.
+the run's directory is refused. Where a read fails, `remove` removes nothing and returns
+`Unremoved(Place, ErrorKind)`, a tuple struct whose first field is a label of the refused place, as constraint C7
+of issue 19 asks of every error value and log line: `Root` for the scratch root, `Run` for the run's directory,
+`Records` and `Blobs` for a store's directory or one of its files, `Compartment(i)` for a file of the compartment
+at index `i` of the list `remove_stores` takes, `Stores` for the directory `remove_stores` takes where it differs
+from the run's directory, and `Named(i)` for the name at index `i` of the files and then the directories `remove`
+takes, or for a directory between that name and the run's directory. The bench fails with the line "the bench
+failed to remove the run's directory after the run" followed by that value, and leaves the directory. The case
+`a_run_beneath_a_group_writable_directory_removes_nothing` runs the bench's call under a scratch root of mode 0770
+with a distinctive name and requires the line "the bench failed to remove the run's directory after the run:
+Unremoved(Root, PermissionDenied)", with no `/` and no part of that name, and the run's stores in place; it then
+reads `Compartment(2)` for a directory planted at a compartment's log name and `Run` for a run's directory that
+holds an entry. A directory absent at the read holds nothing to remove.
 
 What is left: a process of the same user can change a path between this read and an unlink, and such a process
 can unlink the files itself. The read covers each directory as it stands at the read, and each unlink resolves its
 path again. No case reaches the owner comparison, since making a directory that another user owns takes a
 privilege the tests do not hold.
 
-A removal that cannot finish fails the run with the path it could not remove, and leaves it. A failed or killed
+A removal that cannot finish fails the run with the label of the place it could not remove, and leaves it. A failed or killed
 run leaves its directory under the build's scratch root, where the build's own clean (`cargo clean`) removes it,
 and a later run meets no leftover, since its name is new. The same holds after a failing case under a mutation
 run, so a red case no longer turns the cases behind it red.
@@ -75,4 +82,6 @@ in part `40-the-footprint-takes-the-mix-in-as-intake-will-and-its-counti.md` (th
 before the take-in and its measure allowlist), `40-the-package-tod-wires-the-two-stores-behind-two-features.md`
 (`stores::remove` and `stores::claim`) and the last sentence of
 `40-the-wiring-refuses-a-quarantined-record-store-handle.md` (its case now removes its directory through
-`Scratch::remove_stores`).
+`Scratch::remove_stores`). The step `40-scratch-new` had the removal's error and the bench's line carry the
+refused path; by the lead's ruling in the step `40-refused-pair`, constraint C7 of issue 19 holds for the wiring
+too, and both carry the label.

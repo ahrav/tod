@@ -193,9 +193,26 @@ fn one_of_two(root: &Path) -> Result<bool, Error> {
     }
 }
 
-/// `Unremoved` identifies the path where a `Scratch` removal stopped and the `ErrorKind` that stopped it.
+/// `Place` identifies where a `Scratch` removal stopped by filesystem role or argument index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Root,
+    Run,
+    /// The record store's directory or one of its files.
+    Records,
+    /// The blob store's directory, its `LAYOUT` or its `.new-LAYOUT`.
+    Blobs,
+    /// A file of the compartment at this index of the list `remove_stores` takes.
+    Compartment(usize),
+    /// The directory `remove_stores` takes, where it differs from the run's directory.
+    Stores,
+    /// The name at this index of the files and then the directories `remove` takes.
+    Named(usize),
+}
+
+/// `Unremoved` names the place where a `Scratch` removal stopped and the `ErrorKind` that stopped it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unremoved(pub PathBuf, pub ErrorKind);
+pub struct Unremoved(pub Place, pub ErrorKind);
 
 static MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -238,14 +255,28 @@ impl Scratch {
     }
 
     pub fn remove(&self, files: &[PathBuf], dirs: &[PathBuf]) -> Result<(), Unremoved> {
-        for path in files.iter().chain(dirs) {
-            self.check_above(path)?;
+        let names: Vec<&PathBuf> = files.iter().chain(dirs).collect();
+        let place = |at, path: &Path| match names.iter().position(|name| *name == path) {
+            _ if path == self.dir => Place::Run,
+            Some(named) => Place::Named(named),
+            None if path.starts_with(&self.dir) => Place::Named(at),
+            None => Place::Root,
+        };
+        let gone = |at, path: &Path, removed: io::Result<()>| match removed {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                Err(Unremoved(place(at, path), error.kind()))
+            }
+            _ => Ok(()),
+        };
+        for (at, path) in names.iter().enumerate() {
+            self.check_above(path)
+                .map_err(|(dir, kind)| Unremoved(place(at, dir), kind))?;
         }
-        for file in files {
-            absent_is_removed(file, fs::remove_file(file))?;
+        for (at, file) in files.iter().enumerate() {
+            gone(at, file, fs::remove_file(file))?;
         }
-        for dir in dirs {
-            absent_is_removed(dir, fs::remove_dir(dir))?;
+        for (at, dir) in (files.len()..).zip(dirs) {
+            gone(at, dir, fs::remove_dir(dir))?;
         }
         Ok(())
     }
@@ -254,28 +285,37 @@ impl Scratch {
         let (records, blobs) = (dir.join(RECORDS), dir.join(BLOBS));
         let mut files = vec![blobs.join("LAYOUT"), blobs.join(".new-LAYOUT")];
         files.extend(engine_files(&records, tod_store_sqlite::FILE_NAME));
-        for compartment in scopes {
+        let mut places = vec![Place::Blobs; 2];
+        places.resize(files.len(), Place::Records);
+        for (at, compartment) in scopes.iter().enumerate() {
             let bytes = compartment.scope().to_bytes();
             let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
             files.extend(engine_files(&blobs, &(hex + ".db")));
+            places.resize(files.len(), Place::Compartment(at));
         }
-        self.remove(&files, &[records, blobs, dir.to_path_buf()])
+        places.extend([Place::Records, Place::Blobs, Place::Stores]);
+        let removed = self.remove(&files, &[records, blobs, dir.to_path_buf()]);
+        removed.map_err(|Unremoved(place, kind)| match place {
+            Place::Named(at) => Unremoved(places[at], kind),
+            place => Unremoved(place, kind),
+        })
     }
 
-    fn check_above(&self, path: &Path) -> Result<(), Unremoved> {
+    fn check_above<'a>(&self, path: &'a Path) -> Result<(), (&'a Path, ErrorKind)> {
         let confined = path.strip_prefix(&self.dir);
         if !confined.is_ok_and(|below| below.iter().all(|part| part != "..")) {
-            return Err(Unremoved(path.to_path_buf(), ErrorKind::InvalidInput));
+            return Err((path, ErrorKind::InvalidInput));
         }
         let above = path.ancestors().skip(1);
         for dir in above.take_while(|dir| dir.starts_with(&self.root)) {
-            let refused = match check_private_root(dir) {
-                Ok(metadata) if metadata.uid() != self.uid => Some(ErrorKind::PermissionDenied),
-                Err(error) if error.kind() != ErrorKind::NotFound => Some(error.kind()),
-                _ => None,
-            };
-            if let Some(kind) = refused {
-                return Err(Unremoved(dir.to_path_buf(), kind));
+            match check_private_root(dir) {
+                Ok(found) if found.uid() != self.uid => {
+                    return Err((dir, ErrorKind::PermissionDenied));
+                }
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err((dir, error.kind()));
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -292,15 +332,6 @@ fn engine_files(dir: &Path, base: &str) -> Vec<PathBuf> {
             .map(|suffix| dir.join(format!("{base}{suffix}"))),
     );
     files
-}
-
-fn absent_is_removed(path: &Path, result: io::Result<()>) -> Result<(), Unremoved> {
-    match result {
-        Err(error) if error.kind() != ErrorKind::NotFound => {
-            Err(Unremoved(path.to_path_buf(), error.kind()))
-        }
-        _ => Ok(()),
-    }
 }
 
 #[cfg(test)]

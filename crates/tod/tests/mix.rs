@@ -388,7 +388,7 @@ mod mix {
         use tod::Footprint;
         pub(super) use tod::footprint::{self, Error as FootprintError};
         use tod::mix::{self, Stream, payload};
-        pub(super) use tod::stores::{self, BLOBS, Error, RECORDS, Scratch, Unremoved};
+        pub(super) use tod::stores::{self, BLOBS, Error, Place, RECORDS, Scratch, Unremoved};
         use tod_blob_fs::{Durability, FsBlobStore};
         use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
@@ -670,17 +670,17 @@ mod mix {
             fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("the mode is set");
             drop(stores::create(&root).expect("both stores are made"));
             let held = store_bytes(&root);
-            for (dir, mode) in [
-                (root.clone(), 0o770),
-                (root.clone(), 0o757),
-                (root.join(RECORDS), 0o770),
-                (root.join(BLOBS), 0o757),
-                (case.path().to_path_buf(), 0o770),
+            for (dir, mode, place) in [
+                (root.clone(), 0o770, Place::Stores),
+                (root.clone(), 0o757, Place::Stores),
+                (root.join(RECORDS), 0o770, Place::Records),
+                (root.join(BLOBS), 0o757, Place::Blobs),
+                (case.path().to_path_buf(), 0o770, Place::Run),
             ] {
                 fs::set_permissions(&dir, Permissions::from_mode(mode)).expect("the mode is set");
                 assert_eq!(
                     case.remove_stores(&root, &[]),
-                    Err(Unremoved(dir.clone(), ErrorKind::PermissionDenied)),
+                    Err(Unremoved(place, ErrorKind::PermissionDenied)),
                     "{dir:?} {mode:o}"
                 );
                 assert_eq!(
@@ -714,7 +714,7 @@ mod mix {
             for path in [link.clone(), link.join("")] {
                 assert_eq!(
                     case.remove_stores(&path, &[]),
-                    Err(Unremoved(link.clone(), ErrorKind::NotADirectory)),
+                    Err(Unremoved(Place::Stores, ErrorKind::NotADirectory)),
                     "{path:?}"
                 );
                 assert_eq!(
@@ -748,15 +748,17 @@ mod mix {
             drop(stores::create(&outside).expect("a sentinel pair of stores"));
             let held = store_bytes(&outside);
             let root = case.path().join("linked");
-            for (name, sibling, file) in [(RECORDS, BLOBS, "LAYOUT"), (BLOBS, RECORDS, "store.db")]
-            {
+            for (name, sibling, file, place) in [
+                (RECORDS, BLOBS, "LAYOUT", Place::Records),
+                (BLOBS, RECORDS, "store.db", Place::Blobs),
+            ] {
                 private_dir(&root);
                 symlink(outside.join(name), root.join(name)).expect("a linked store");
                 private_dir(&root.join(sibling));
                 plant(&root.join(sibling).join(file), b"sibling");
                 assert_eq!(
                     case.remove_stores(&root, &[]),
-                    Err(Unremoved(root.join(name), ErrorKind::NotADirectory)),
+                    Err(Unremoved(place, ErrorKind::NotADirectory)),
                     "{name}"
                 );
                 assert_eq!(
@@ -777,13 +779,13 @@ mod mix {
             drop(stores::create(&root).expect("both stores are made"));
             let planted = root.join(RECORDS).join("planted");
             plant(&planted, b"kept");
-            let nonempty = case
+            let Unremoved(named, nonempty) = case
                 .remove(&[], &[root.join(RECORDS)])
-                .expect_err("the record store's directory holds files")
-                .1;
+                .expect_err("the record store's directory holds files");
+            assert_eq!(named, Place::Named(0), "the one name given");
             assert_eq!(
                 case.remove_stores(&root, &[]),
-                Err(Unremoved(root.join(RECORDS), nonempty)),
+                Err(Unremoved(Place::Records, nonempty)),
                 "a name outside the list stops it"
             );
             assert_eq!(fs::read(&planted).ok(), Some(b"kept".to_vec()));
@@ -802,7 +804,7 @@ mod mix {
             for path in [outside.join("..").join(".."), case.path().join(".."), root] {
                 assert_eq!(
                     case.remove(&[], std::slice::from_ref(&path)),
-                    Err(Unremoved(path.clone(), ErrorKind::InvalidInput)),
+                    Err(Unremoved(Place::Named(0), ErrorKind::InvalidInput)),
                     "{path:?}"
                 );
             }
@@ -862,7 +864,7 @@ mod mix {
         fn a_run_beneath_a_group_writable_directory_removes_nothing() {
             let compartments = compartments();
             let case = scratch("bench-exposed");
-            let open = case.path().join("open");
+            let open = case.path().join("open-root-tod-marker");
             private_dir(&open);
             fs::set_permissions(&open, Permissions::from_mode(0o770)).expect("the mode is set");
             let refused =
@@ -871,12 +873,14 @@ mod mix {
             assert_eq!(left.len(), 1, "the run leaves its directory: {left:?}");
             let prefix = format!("hot_bytes-0-{}-", std::process::id());
             assert!(left[0].starts_with(&prefix), "{left:?}");
-            let unremoved = Unremoved(open.clone(), ErrorKind::PermissionDenied);
             assert_eq!(
                 refused,
-                format!(
-                    "the bench failed to remove the run's directory after the run: {unremoved:?}"
-                )
+                "the bench failed to remove the run's directory after the run: \
+                 Unremoved(Root, PermissionDenied)"
+            );
+            assert!(
+                !refused.contains('/') && !refused.contains("tod-marker"),
+                "the line names no path: {refused}"
             );
             let run = open.join(&left[0]);
             assert!(
@@ -885,8 +889,22 @@ mod mix {
             );
             assert!(run.join(BLOBS).join("LAYOUT").is_file(), "the marker stays");
             fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
+            let blocked = file_of(&run, compartments[2]).with_extension("db-wal");
+            private_dir(&blocked);
+            assert_eq!(
+                case.remove_stores(&run, &compartments),
+                Err(Unremoved(Place::Compartment(2), ErrorKind::IsADirectory)),
+                "a compartment's file is named by its index"
+            );
+            case.remove(&[], &[blocked])
+                .expect("the planted directory is removed");
             case.remove_stores(&run, &compartments)
                 .expect("the run's stores are removed by name");
+            assert_eq!(
+                case.remove(&[], &[case.path().to_path_buf()]),
+                Err(Unremoved(Place::Run, ErrorKind::DirectoryNotEmpty)),
+                "the run's directory holds the root of the run"
+            );
             case.remove(&[], &[open])
                 .expect("the root of the run is removed");
             close(case);
@@ -1030,7 +1048,7 @@ mod mix {
             let below = run.path().join("..");
             assert_eq!(
                 run.remove(&[], std::slice::from_ref(&below)),
-                Err(Unremoved(below.clone(), ErrorKind::InvalidInput)),
+                Err(Unremoved(Place::Named(0), ErrorKind::InvalidInput)),
                 "a `..` below the run's directory is refused"
             );
             run.remove_stores(run.path(), &compartments)
