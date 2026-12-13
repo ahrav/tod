@@ -17,7 +17,7 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - `cargo nextest run --workspace`
 - `cargo test --doc --workspace`
-- the deterministic simulation's seed runs
+- the deterministic simulation's seed run, `cargo run --release --locked --bin tod-sim -- --seeds sim/seeds.txt`
 
 The local gate also runs three checks whose rules stand in the campaign's kit, outside this repository: a layer
 check, `cargo deny check` (advisories, licenses, bans and sources) and `cargo machete` (a declared dependency
