@@ -7,10 +7,8 @@ sequence; the key rule now binds overlapping calls through two handles, and a se
 refusals to this package; both are fixed below. "A goal-serving task's operation id takes the task's id" set the
 id's five inputs; the rule below holds them at every commit. It also adds the host verb `reconcile_task` to the
 verbs of "Fifteen verbs on one handle, split between the run and the host": it stands in `ledger/`, takes a
-`TaskId`, returns `()`, takes no lease and reads no task row. With it the kernel holds twenty verbs, seventeen of
-them with bodies, which amends the count of "Lease renewal, the work queue, the wake context and a cancel that
-reaches the task tree". It settles the sentence of "The reference kernel's verb bodies" that left an `Unknown`
-operation's settlement to package 4.
+`TaskId`, returns `()`, takes no lease and reads no task row. It settles the sentence of "The reference kernel's
+verb bodies" that left an `Unknown` operation's settlement to package 4.
 
 **The destination enforces the operation id as its key.** Within one destination store, for as long as it holds
 the write, every `deliver` under one id leaves that one held write, and every successful `deliver` under the id
@@ -84,28 +82,26 @@ write is sent again only after a lookup that finds none, under
 a current lease and where the publish check admits it. `Failed` is stored only for a definite refusal of a first
 send whose mark's version still stands, and has no edge out. "Never sent again" is a rule over calls: a
 `deliver` whose mark committed while the operation was `Dispatched` can still arrive after another handle stored
-`Unknown` or `Confirmed`, and the key absorbs it. A state-only answer, `OutcomeUnknown` included, needs no
-version budget and holds at the largest version. Nothing but evidence ends an `Unknown` operation: the task
+`Unknown` or `Confirmed`, and the key absorbs it. Nothing but evidence ends an `Unknown` operation: the task
 continues other work, parks behind a wait due at its next reconcile, and ends by `cancel_task`; a late write
 confirms on the next reconcile. The reason is the sealed case `i2::kill_around_accept_never_duplicates`, which
 forbids any send from `Unknown`. This is the working answer to OQ3 of the specification of tasks, ledger and
 gate, which stays open with the lead for the first real destination.
 
 `dispatch` keeps its body and answers in this order: `NotFound` for an absent task; `TaskCancelled`; the fence
-(`NotLeased`, `LeaseLost`); `NotFound` for an absent operation; `WrongTask`; the state-only answer, which holds
-only while the task's version stands, where `Unknown` gives `OutcomeUnknown` and `Confirmed` and `Failed` return
-the state; `Denied(Publish)` from the publish check, where a denial and the lookup of a send again rest on rows
-whose versions held when read again, and a granted first send rests its grant on the mark's version checks of the
-task, each scope of the chain and the operation; for a send again, the lookup, where a held write's confirmation
-takes one store version and answers `OutOfRange` at the largest; `OutOfRange` for a send with fewer than three
-store versions left; `PayloadMissing`; the mark, the send and the outcome commit. A send again's lookup thus comes
-before its mark, a held write found by that lookup is confirmed with no mark and no send, and every `deliver`
-follows a committed fenced mark of its own call. The rustdoc of `dispatch` and the crate's summary of the verbs
-state the mark before "the destination call"; that call is `deliver`. When `deliver` returns `Unavailable`,
-`dispatch` returns that error without an outcome commit. The mark stays `Dispatched` unless another writer changed
-it. A peer's confirmation stands. `delivery_outcome` classifies the destination's answer: `Unavailable` becomes the
-call's error with no outcome commit, `Refused` is a definite refusal of this delivery, and every other kind, one
-the core adds later included, leaves this delivery's outcome unknown.
+(`NotLeased`, `LeaseLost`); `NotFound` for an absent operation; `WrongTask`; `OutOfRange`; the operation's state,
+where `Unknown` gives `OutcomeUnknown` and `Confirmed` and `Failed` return the state; the publish check, where a
+denial and the lookup of a send again rest on rows whose versions held when read again, and a granted first send
+rests its grant on the mark's version checks of the task, each scope of the chain and the operation; for a send
+again, the lookup; `PayloadMissing`; the mark; the
+send; the outcome commit. A send again's lookup thus comes before its mark, a held write found by that lookup
+is confirmed with no mark and no send, and every `deliver` follows a committed fenced mark of its own call. The
+rustdoc of `dispatch` and the crate's summary of the verbs state the mark before "the destination call"; that
+call is `deliver`. When `deliver` returns `Unavailable`, `dispatch` returns that error without an
+outcome commit. The mark stays `Dispatched` unless another writer changed it. A peer's confirmation stands.
+`delivery_outcome` classifies the destination's answer: `Unavailable` becomes the call's error with no outcome
+commit, `Refused` is a definite refusal of this delivery, and every other kind, one the core adds later
+included, leaves this delivery's outcome unknown.
 
 `reconcile_task(task)` pages `records_with` over `OperationTask` of the task to the end, retaining only the ids
 it reads as `Dispatched` or `Unknown`. This bounds temporary storage to one page plus the open ids even when a
