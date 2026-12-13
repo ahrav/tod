@@ -711,12 +711,24 @@ impl Wrong {
         }
     }
 
+    /// The inner ids of `Seen::runs`, in the order of submission.
+    fn inner_ids(&self) -> Vec<CorrelationId> {
+        self.seen().runs.iter().map(|(_, inner)| *inner).collect()
+    }
+
+    fn last_event(&self, inner: CorrelationId) -> Option<RunEvent> {
+        self.inner.log(inner).last().cloned()
+    }
+
+    fn asks(&self, inner: CorrelationId) -> bool {
+        matches!(self.last_event(inner), Some(RunEvent::Asked(_)))
+    }
+
     /// Under `AnswersTheLatestAsker`, `AnswersTheOldestAsker` and `AnswersEveryAsker`, when the inner run `own`
     /// has request `seq` outstanding, `askers` returns the inner ids that have it outstanding, in `Seen::runs`
     /// order.
     fn askers(&self, own: CorrelationId, seq: u64) -> Vec<CorrelationId> {
-        let asks =
-            |inner: CorrelationId| self.inner.log(inner).last() == Some(&RunEvent::Asked(seq));
+        let asks = |inner: CorrelationId| self.last_event(inner) == Some(RunEvent::Asked(seq));
         let strays = matches!(
             self.fault,
             Some(
@@ -728,21 +740,26 @@ impl Wrong {
         if !strays || !asks(own) {
             return Vec::new();
         }
-        let inner_ids: Vec<_> = self.seen().runs.iter().map(|(_, inner)| *inner).collect();
-        inner_ids.into_iter().filter(|inner| asks(*inner)).collect()
+        self.inner_ids()
+            .into_iter()
+            .filter(|inner| asks(*inner))
+            .collect()
     }
 
     /// The first run in `Seen::runs`, or the first one submitted before `own` where `older` holds, whose log
     /// ends with `Asked`.
     fn another_asker(&self, own: CorrelationId, older: bool) -> Option<CorrelationId> {
-        let asks =
-            |inner: CorrelationId| matches!(self.inner.log(inner).last(), Some(RunEvent::Asked(_)));
-        let inner_ids: Vec<_> = self.seen().runs.iter().map(|(_, inner)| *inner).collect();
-        let place = |id: CorrelationId| inner_ids.iter().position(|inner| *inner == id);
-        inner_ids
+        let inner_ids = self.inner_ids();
+        let before_own = inner_ids.iter().take_while(|inner| **inner != own).count();
+        let candidates = if older {
+            &inner_ids[..before_own]
+        } else {
+            &inner_ids[..]
+        };
+        candidates
             .iter()
             .copied()
-            .find(|inner| *inner != own && asks(*inner) && (!older || place(*inner) < place(own)))
+            .find(|inner| *inner != own && self.asks(*inner))
     }
 
     /// Whether `later` was submitted after `earlier`, both outer ids.
@@ -754,10 +771,9 @@ impl Wrong {
 
     /// The inner runs whose logs end with an accepted answer: the idle live runs.
     fn idle_runs(&self) -> Vec<CorrelationId> {
-        let inner_ids: Vec<_> = self.seen().runs.iter().map(|(_, inner)| *inner).collect();
-        inner_ids
+        self.inner_ids()
             .into_iter()
-            .filter(|inner| matches!(self.inner.log(*inner).last(), Some(RunEvent::Answered(..))))
+            .filter(|inner| matches!(self.last_event(*inner), Some(RunEvent::Answered(..))))
             .collect()
     }
 
@@ -773,7 +789,7 @@ impl Wrong {
         let inner = self.target(run, false);
         let log = self.inner.log(inner);
         let in_state = match state {
-            Repeated::Asking => matches!(log.last(), Some(RunEvent::Asked(_))),
+            Repeated::Asking => self.asks(inner),
             Repeated::Exited => log.contains(&RunEvent::Ended(RunEnd::Exited)),
             Repeated::Stopped => log.contains(&RunEvent::Ended(RunEnd::Stopped)),
         };
@@ -784,23 +800,27 @@ impl Wrong {
 
 impl Runner for Wrong {
     fn submit(&self, correlation: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
-        let harms = self.repeat_harms(correlation);
-        if harms == Some(Harms::TheIdleRun) {
-            for idle in self.idle_runs() {
-                let _ = self.inner.stop(idle);
+        let harmed_restart = match self.repeat_harms(correlation) {
+            Some(Harms::TheIdleRun) => {
+                for idle in self.idle_runs() {
+                    let _ = self.inner.stop(idle);
+                }
+                false
             }
-        }
-        let repeated = self.target(correlation, false);
-        let asking = matches!(self.inner.log(repeated).last(), Some(RunEvent::Asked(_)));
-        if harms == Some(Harms::TheRepeatedRun) && asking {
-            let _ = self.inner.stop(repeated);
-        }
+            Some(Harms::TheRepeatedRun) => {
+                let repeated = self.target(correlation, false);
+                let asking = self.asks(repeated);
+                if asking {
+                    let _ = self.inner.stop(repeated);
+                }
+                !asking
+            }
+            None => false,
+        };
         let mut seen = self.seen();
         seen.idle_poll = None;
         let known = seen.runs.iter().any(|(outer, _)| *outer == correlation);
-        let restarts = known
-            && (self.fault == Some(Fault::DuplicateRestarts)
-                || (harms == Some(Harms::TheRepeatedRun) && !asking));
+        let restarts = known && (self.fault == Some(Fault::DuplicateRestarts) || harmed_restart);
         let inner = if restarts {
             seen.restarts += 1;
             id(7, seen.restarts)
@@ -810,13 +830,10 @@ impl Runner for Wrong {
         if restarts || !known {
             seen.runs.push((correlation, inner));
         }
-        let earlier: Vec<_> = seen.runs.iter().map(|(_, inner)| *inner).collect();
         drop(seen);
         if !known && self.fault == Some(Fault::FreshSubmitEndsIdleRuns) {
-            for idle in earlier {
-                if let Some(RunEvent::Answered(..)) = self.inner.log(idle).last() {
-                    let _ = self.inner.stop(idle);
-                }
+            for idle in self.idle_runs() {
+                let _ = self.inner.stop(idle);
             }
         }
         let answer = self.inner.submit(inner, task)?;
@@ -830,7 +847,19 @@ impl Runner for Wrong {
         self.free_id(Call::Poll, run)?;
         let target = self.target(run, true);
         let polled = self.inner.poll(target)?;
-        match (self.fault, &polled) {
+        let hides = match self.fault {
+            Some(Fault::IdlePollOfAnotherIdHidesARequest) => switched,
+            Some(Fault::IdlePollOfANewerIdHidesARequest) => {
+                idle_before.is_some_and(|idle| self.submitted_after(idle, run))
+            }
+            _ => false,
+        };
+        let shown = if hides && matches!(polled, RunPoll::Asked { .. }) {
+            RunPoll::Idle
+        } else {
+            polled
+        };
+        match (self.fault, &shown) {
             (Some(Fault::HandOverAnswers), RunPoll::Asked { seq, .. }) => {
                 let _ = self.inner.answer(target, *seq, RunReply::Correlation(run));
             }
@@ -855,22 +884,12 @@ impl Runner for Wrong {
                     return self.inner.poll(asker);
                 }
             }
-            (Some(Fault::IdlePollOfAnotherIdHidesARequest), RunPoll::Asked { .. }) if switched => {
-                self.seen().idle_poll = Some(run);
-                return Ok(RunPoll::Idle);
-            }
-            (Some(Fault::IdlePollOfANewerIdHidesARequest), RunPoll::Asked { .. })
-                if idle_before.is_some_and(|idle| self.submitted_after(idle, run)) =>
-            {
-                self.seen().idle_poll = Some(run);
-                return Ok(RunPoll::Idle);
-            }
             _ => {}
         }
-        if polled == RunPoll::Idle {
+        if shown == RunPoll::Idle {
             self.seen().idle_poll = Some(run);
         }
-        Ok(polled)
+        Ok(shown)
     }
 
     fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError> {
@@ -940,9 +959,7 @@ impl Runner for Wrong {
                 let ended = |event: &RunEvent| matches!(event, RunEvent::Ended(_));
                 !self.inner.log(target).iter().any(ended)
             }
-            Some(Fault::StopOfAnAskingRunStopsEveryRun) => {
-                matches!(self.inner.log(target).last(), Some(RunEvent::Asked(_)))
-            }
+            Some(Fault::StopOfAnAskingRunStopsEveryRun) => self.asks(target),
             Some(Fault::SecondStopStopsEveryRun) => repeated,
             _ => false,
         };
@@ -1213,6 +1230,11 @@ fn the_poll_suite_fails_a_repeated_submit_that_harms_a_run_beside_an_idle_run() 
             Repeated::Stopped,
             Harms::TheIdleRun,
             "a stop of an asking run and the repeated submits behind it leave an idle live run Idle",
+        ),
+        (
+            Repeated::Stopped,
+            Harms::TheRepeatedRun,
+            "the repeat restarts nothing and the first cause stays",
         ),
     ];
     for (state, harms, rule) in cases {
