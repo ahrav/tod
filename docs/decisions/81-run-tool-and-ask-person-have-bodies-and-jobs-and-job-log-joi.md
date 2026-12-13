@@ -3,7 +3,9 @@ Area: Kernel verbs
 
 This entry closes "The reference kernel's verb bodies"
 (`docs/decisions/11-the-reference-kernel-s-verb-bodies.md`) where it keeps `run_tool` and `ask_person` at
-`NotBuilt`, and the paragraph of "Fifteen verbs on one handle" on the unit test of the M0 contract's A6; its words
+`NotBuilt`, the sentence of "`propose_change` refuses every target"
+(`docs/decisions/63-propose-change-refuses-every-target.md`) that the two verbs alone stay `NotBuilt`, and the
+paragraph of "Fifteen verbs on one handle" on the unit test of the M0 contract's A6; its words
 on the two verbs staying `NotBuilt`, and the verb counts of earlier entries such as
 `docs/decisions/57-lease-renewal-the-work-queue-the-wake-context-and-a-cancel-t.md`, no longer hold: that test leaves,
 the two stubs leave `tasks/` and `ledger/`, and `KernelError::NotBuilt` stays with no verb that returns it. The
@@ -25,9 +27,9 @@ then refuse a task that is not `Running` with `IllegalTransition`; `job_log` has
 
 **`run_tool`**, in order: the lease check, then `Refused` for an input that is empty or not of version 1; the
 store's clock, read once as `now`, with `OutOfRange` where `now + SANDBOX_TERM_MS` or a note id at `now` passes
-its range; `Compute::held` of the task, where an instance is usable while `now` is before its limit and the
-greatest limit, then the greatest handle, wins; with none listed, one `provision` for one sandbox term, and with
-one listed and none usable, `Unavailable` with no provision, as "A call at the limit" below says; the input
+its range; `Compute::held` of the task, where an instance is usable while `now` is before its limit: with one
+listed at or past its limit, `Unavailable` with no provision, as "A call at the limit" below says; else the
+greatest limit, then the greatest handle, wins, and with none listed, one `provision` for one sandbox term; the input
 into the blob store of the task's compartment; a correlation id minted in the call; one commit whose one guard is
 the fence, putting the task row with `exposed` true under the version read, the `Open` wait under absent, whose
 deadline is the instance's limit, and the tool-call note under absent; then one `submit`. Every failure of a held
@@ -46,9 +48,12 @@ trace entry and retries nothing.
 **A call at the limit.** The backend ends an instance on its own clock, and a tool wait times out on the
 store's. A timed-out wait therefore shows that the store's clock reached the instance's limit and leaves open
 whether the backend has ended the instance: the job of the timed-out call may still run in it. So while
-`Compute::held` lists an instance of the task and none is usable, `run_tool` provisions nothing and answers
-`Unavailable`, with no blob, no wait, no note and no submit. Once the backend has ended the instance and `held`
-lists none, the next call provisions anew. The kernel still releases no sandbox. The in-memory compute reads no
+`Compute::held` lists an instance of the task at or past its limit, `run_tool` answers `Unavailable` ahead of
+its choice among the instances, whether or not `held` lists a usable instance beside it: it provisions nothing,
+with no blob, no wait, no note and no submit, so a call made again behind a timeout runs in no other instance
+while the first call's instance stands. Once the backend has ended that instance, the next call takes the usable
+instance with the greatest limit, then the greatest handle, and provisions anew where `held` lists none. The
+kernel still releases no sandbox. The in-memory compute reads no
 clock and ends an instance by `release` or by its control `reap` alone, so over that adapter a task's calls stay
 refused past the limit until one of the two runs; the binary wires that adapter and calls neither verb in this
 increment. This amends the issue's limit
@@ -96,7 +101,8 @@ was cancelled may be made again, as a new call with a new id; behind a timeout t
 `Unavailable` until the backend has ended the instance of the first, as "A call at the limit" says. **`job_log`**
 commits nothing: after the lease check it answers `NotFound` for an absent wait, `WrongTask` for another task's
 wait and `NotFound` for a wait with no tool-call note, each naming the key found absent but for a wait whose
-creation time gives no note id, which names the wait's key; then it reads the sandbox's log, also of a settled
+creation time gives no note id, which names the wait's key; then, under the grant and the recheck that
+`81-job-log-authority-and-waking-a-parked-tool-caller.md` states, it reads the sandbox's log, also of a settled
 wait.
 
 **A job's log carries its source.** By the lead's ruling on the tool-result rule, until the addition that settles
@@ -109,6 +115,10 @@ record shows it passed, and the approver or the checking system fills that recor
 
 **Causes the verbs add to existing variants.** `NotFound` from `job_log` names a wait that stands where the
 wait's creation time gives no call note id. `WrongTask` also answers `job_log` for another task's wait, and
-`run_tool`'s cancel for a wait that another task holds. `OutOfRange` also answers `run_tool` and `ask_person`
+`run_tool`'s cancel for a wait that another task holds. `Denied(Read)` also answers `job_log` where the task, the
+wait and the note do not share a compartment or the task's chain does not grant that compartment's read, and
+`Contended` where each of its attempts found a changed version and a fresh lease check finds the lease held.
+`Unavailable` also answers `run_tool` where `held` lists an instance at or past its limit. `OutOfRange` also
+answers `run_tool` and `ask_person`
 where the store time passes a call note id's range or the store time plus the call's term passes the largest
 time, and the mint where the worker's clock passes an id's range.

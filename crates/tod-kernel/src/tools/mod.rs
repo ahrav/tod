@@ -133,8 +133,6 @@ impl Kernel {
         }
     }
 
-    /// A latest instance at or past its limit blocks `sandbox_of` from provisioning a replacement while
-    /// `held(task)` still lists the instance.
     fn sandbox_of(
         &self,
         task: TaskId,
@@ -142,12 +140,14 @@ impl Kernel {
         limit: Timestamp,
     ) -> Result<LiveInstance, KernelError> {
         let held = self.ports.compute.held(task).map_err(unavailable)?;
+        if held.iter().any(|live| live.until <= now) {
+            return Err(KernelError::Unavailable);
+        }
         let latest = held
             .into_iter()
             .max_by_key(|live| (live.until, live.instance));
         match latest {
-            Some(live) if now < live.until => Ok(live),
-            Some(_) => Err(KernelError::Unavailable),
+            Some(live) => Ok(live),
             None => {
                 let instance = self
                     .ports
@@ -257,7 +257,7 @@ impl Kernel {
         from: u64,
         max: usize,
     ) -> Result<JobOutput, KernelError> {
-        self.attempt(|| {
+        let read = self.attempt(|| {
             let (task, task_version) = self.lease_held(lease)?;
             let key = Key::Wait(job);
             let (wait, wait_version) = self.fetch::<Wait>(key.clone())?;
@@ -288,6 +288,7 @@ impl Kernel {
                 return Ok(Plan::Retry);
             }
             Ok(Plan::Done(JobOutput::new(job, log.bytes, log.next)))
-        })
+        });
+        self.after_contention(lease, read)
     }
 }
