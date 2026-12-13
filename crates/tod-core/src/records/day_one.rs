@@ -8,11 +8,12 @@
 //! stand before the common fields at level 1, which "The rules that keep stored bytes stable" in
 //! `docs/decisions/` allows until the first store that outlives a test run. Discard stores whose `Task` layout
 //! predates `exposed` and `read_private`: if the first two `scope` bytes are each 0 or 1, the decoder can read
-//! them as those flags and shift the remaining fields. The four fields of `Scope` behind `budget` joined its
-//! level 1 shape before the first deployment, as "`Scope` gains four fields in its level 1 shape" there has it,
-//! and `Scope`'s `paused_at` stands behind them at level 1 by the same rule, so a store whose `Scope` layout
-//! predates it is discarded too. A field added at a later level stands after `schema_version`. Each `new`
-//! follows the rule under "What a record's constructor takes" in `docs/decisions/`.
+//! them as those flags and shift the remaining fields. A field added at a later level stands after
+//! `schema_version`, as "The rules that keep stored bytes stable" in `docs/decisions/` has it; the four fields of
+//! `Scope` behind `budget` joined its level 1 shape before the first deployment, as "`Scope` gains four fields in
+//! its level 1 shape" there has it. `Scope`'s `paused_at` stands behind those four at level 1 by the same rule,
+//! so a store whose `Scope` layout predates it is discarded too. Each `new` follows the rule under "What a
+//! record's constructor takes" in `docs/decisions/`.
 
 use super::{
     Alias, AliasSet, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,

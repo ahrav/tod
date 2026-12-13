@@ -2,7 +2,9 @@
 
 use tod_core::port_error::PortError;
 use tod_core::ports::record_store::Record;
-use tod_core::records::{CorrelationId, IntakeFailure, Key, OperationState, TaskId, Wait};
+use tod_core::records::{
+    CorrelationId, IntakeFailure, Key, Operation, OperationState, TaskId, Wait,
+};
 use tod_core::run::{MAX_RESULT_STORED_LEN, RunRefusal, RunReply, RunRequest, render_tool_result};
 use tod_core::verbs::{EffectRequest, Lease, StepEnd, WaitRequest};
 
@@ -136,7 +138,7 @@ fn effect_request(
     turn: &mut Turn,
 ) -> Result<RunReply, Refused> {
     let id = verb(kernel.request_effect(lease, effect))?;
-    let Some((operation, _)) = verb(kernel.stored_operation(id))? else {
+    let Some((operation, _)) = verb(kernel.load::<Operation>(&Key::Operation(id)))? else {
         return Err(Refused::ByRelay(RunRefusal::OutcomeUnknown));
     };
     match operation.state {

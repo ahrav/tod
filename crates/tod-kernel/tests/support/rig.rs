@@ -208,6 +208,7 @@ impl Rig {
         let store = NoScan::over(self.worker_store());
         let mut ports: Ports = self.ports.worker().ports();
         ports.record_store = store.clone();
+        ports.destination = self.destination.sharing("worker", vec![]);
         (ports, store)
     }
 
@@ -242,6 +243,7 @@ pub fn kernel_with(
 pub fn kernel_on(rig: &Rig, store: Arc<Hooked>) -> Kernel {
     let mut ports: Ports = rig.ports.worker().ports();
     ports.record_store = store;
+    ports.destination = rig.destination.sharing("worker", vec![]);
     Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap())
 }
 
