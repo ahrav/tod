@@ -2575,6 +2575,133 @@ mod owner_controls {
         assert_eq!(puts, [task.compartment], "{rule}, once: {id:?}");
     }
 
+    #[test]
+    fn an_intent_to_owner_across_its_scope_row_s_compartment_is_refused() {
+        let mut stream = Stream::new(tod_seed(), "an_intent_to_owner_across_its_scope_row_s");
+        let rig = Rig::new();
+        let (kernel, store, counted) = counted_kernel(&rig);
+        let name = name_of(&mut stream, "ops");
+        let foreign = CompartmentId::of(seeded_scope(&rig, stream.draw()));
+        amend_scope(&rig, rig.scope, |scope| {
+            (scope.name, scope.compartment) = (name.clone(), foreign);
+        });
+        let lease = rig.leased_task(&format!("opened-{:04x}", stream.draw() % 0x1_0000));
+        let (task, _) = rig.task(lease.task);
+        let own = CompartmentId::of(rig.scope);
+        let rule = "a task that bind makes takes its event's scope and compartment";
+        let bound = (task.scope, task.compartment);
+        assert_eq!(bound, (rig.scope, own), "{rule}: {task:?}");
+        assert_ne!(
+            own, foreign,
+            "the task and its scope row hold two compartments"
+        );
+        let rule = "the fixture's scope row stands outside its task's read set";
+        let read = kernel.read(task.id, &Key::Scope(rig.scope));
+        assert_eq!(read, Err(KernelError::Denied(DenialKind::Read)), "{rule}");
+        let body = body_of(&mut stream, "body");
+        let raw = ContentHash::of(&body);
+        let comment = kind_of(&mut stream, "comment");
+        let tracked = intent_on(&rig, &kernel, &task, &lease, comment, tracker(), &body);
+        let listed = || {
+            let context = kernel.wake_context(task.id).unwrap();
+            let hashes = context.operations.iter();
+            hashes
+                .map(|operation| (operation.id, operation.payload_hash))
+                .collect::<Vec<_>>()
+        };
+        let kind = kind_of(&mut stream, "notice");
+        let request = |bytes: &[u8]| EffectRequest::new(kind.clone(), owner(), bytes.to_vec());
+        let stepped = |bytes: &[u8]| {
+            let step = Step::new(vec![], vec![], vec![request(bytes)], StepEnd::Continue);
+            kernel.commit_step(&lease, step)
+        };
+        let unavailable = KernelError::Unavailable;
+        eprintln!(
+            "rule: an intent to owner of a task outside its scope row's compartment stores nothing \
+             (F1); row: a new intent, the task in {own:?}, its scope row in {foreign:?}"
+        );
+        let puts_from = locked(&counted.puts).len();
+        let ask = || kernel.request_effect(&lease, request(&body));
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            unavailable.clone(),
+            ask,
+        );
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            unavailable.clone(),
+            || stepped(&body),
+        );
+        let rule = "a refused intent puts no payload";
+        let puts = counted.puts_since(puts_from);
+        assert_eq!(
+            puts,
+            Vec::<CompartmentId>::new(),
+            "{rule}: the compartment of each blob put of the two calls"
+        );
+        let envelope = by_hand(task.id, task.scope, name.as_str().as_bytes(), &body);
+        let named = ContentHash::of(&envelope);
+        let blobs = rig.ports.ports().blob_store;
+        for compartment in [own, foreign] {
+            let put = blobs.get(compartment, &named).unwrap();
+            assert_eq!(put, None, "{rule}: the envelope in {compartment:?}");
+        }
+        let rule = "the wake context lists no operation whose payload hash derives from a scope name of \
+                    another compartment";
+        assert_eq!(
+            listed(),
+            [(tracked, raw)],
+            "{rule}: the tracker's intent alone"
+        );
+        amend_scope(&rig, rig.scope, |scope| scope.compartment = own);
+        let rule =
+            "the same request under a scope row of the task's compartment stores its envelope";
+        let puts_from = locked(&counted.puts).len();
+        let id = intent_on(&rig, &kernel, &task, &lease, kind.clone(), owner(), &body);
+        let puts = counted.puts_since(puts_from);
+        assert_eq!(puts, [own], "{rule}, once: {id:?}");
+        let mut want = vec![(tracked, raw), (id, named)];
+        want.sort_unstable_by_key(|&(id, _)| id);
+        assert_eq!(listed(), want, "{rule}: the wake context's operations");
+        let renamed = name_of(&mut stream, "moved");
+        amend_scope(&rig, rig.scope, |scope| {
+            (scope.name, scope.compartment) = (renamed.clone(), foreign);
+        });
+        let reworded = body_of(&mut stream, "reworded");
+        eprintln!(
+            "rule: an intent to owner of a task outside its scope row's compartment stores nothing \
+             (F1); row: a replacement of {id:?}, its scope row renamed in {foreign:?}"
+        );
+        let puts_from = locked(&counted.puts).len();
+        let ask = || kernel.request_effect(&lease, request(&reworded));
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            unavailable.clone(),
+            ask,
+        );
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            unavailable,
+            || stepped(&reworded),
+        );
+        let rule = "a refused replacement puts no payload and keeps the stored hash";
+        let puts = counted.puts_since(puts_from);
+        assert_eq!(
+            puts,
+            Vec::<CompartmentId>::new(),
+            "{rule}: the compartment of each blob put of the two calls"
+        );
+        assert_eq!(listed(), want, "{rule}: the wake context's operations");
+    }
+
     /// A peer replaces the operation's payload between the pass's read of its row and its header check.
     #[test]
     fn a_header_denial_stands_only_over_rows_that_held_their_versions() {
@@ -3146,6 +3273,9 @@ mod owner_controls {
         let (root_name, child_name) = (name_of(&mut stream, "ops"), name_of(&mut stream, "build"));
         amend_scope(&rig, rig.scope, |scope| scope.name = root_name.clone());
         let child = child_scope(&rig, &mut stream, rig.scope, &child_name);
+        amend_scope(&rig, child, |scope| {
+            scope.compartment = CompartmentId::of(rig.scope)
+        });
         grant(&rig, &[rig.scope, child], &owner());
         let (task, lease) = planted(&rig, &mut stream, rig.scope);
         let kind = kind_of(&mut stream, "notice");

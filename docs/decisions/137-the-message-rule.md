@@ -42,20 +42,39 @@ row, since the planning function keeps its signature, so the label is the name t
 **At the intent.** For an owner-bound request, the ledger's one planning function reads the scope row of the
 leased task's own scope behind its two early answers (no plan for an operation past `Intended`; `OutOfRange` for
 a replacement that leaves too few versions) and ahead of the payload's put, and stores the envelope of that
-task's id, its scope id, the row's name and the request's bytes. `payload_hash` names the envelope, the bytes the
-destination receives, and the run's own bytes are stored nowhere. The read judges no authority. An absent scope
-row returns `NotFound` with the scope's key, with no payload put by that call and no commit. `request_effect`
-and a step's effects both call the function, so both paths wrap, and a request that replaces the task, the scope
-or the payload of an `Intended` operation builds the envelope again from the requesting task. An operation's id
-derives from its destination and its compartment, so a stored `Intended` row under the id with another destination
-or another compartment is one that no verb writes. Where the stored row and the request stand on two sides of
-`owner`, or an owner row's compartment differs from the task's, the replacement returns `Unavailable` before this
-call puts its payload, since the wrap or the put would follow one side and the send the other; the answer repeats
-while the row stands. `61-the-publisher-s-rules-one-write-across-holders-unknown-as-a.md` left out a refusal
-inside `plan_effect` because both callers load the row by the id they derive; this check judges the row's
-destination and compartment fields under that id, which since this rule decide the payload's form and its place.
-A replacement where neither side is `owner` keeps the stored row's destination, as before. For every other destination the
-function reads no scope row and stores the run's bytes.
+task's id, its scope id, the row's name and the request's bytes. `payload_hash` names the envelope, the bytes
+the destination receives, and the run's own bytes are stored nowhere. The read judges no grant and no
+well-formedness; it compares the row's compartment with the task's ("A scope row of another compartment",
+below). An absent scope row returns `NotFound` with the scope's key, with no payload put by that call and no
+commit. `request_effect` and a step's effects both call the function, so both paths wrap, and a request that
+replaces the task, the scope or the payload of an `Intended` operation builds the envelope again from the
+requesting task. An operation's id derives from its destination and its compartment, so a stored `Intended` row
+under the id with another destination or another compartment is one that no verb writes. Where the stored row
+and the request stand on two sides of `owner`, or an owner row's compartment differs from the task's, the
+replacement returns `Unavailable` before this call puts its payload, since the wrap or the put would follow one
+side and the send the other; the answer repeats while the row stands.
+`61-the-publisher-s-rules-one-write-across-holders-unknown-as-a.md` left out a refusal inside `plan_effect`
+because both callers load the row by the id they derive; this check judges the row's destination and compartment
+fields under that id, which since this rule decide the payload's form and its place. A replacement where neither
+side is `owner` keeps the stored row's destination, as before. For every other destination the function reads no
+scope row and stores the run's bytes.
+
+**A scope row of another compartment.** `bind` gives a task the scope and the compartment of its event, which
+intake copies from the source's cursor, so a task can stand in a compartment other than its scope row's.
+`payload_hash` covers the label, and the task's run reads that hash on the operation, through the record read and
+the wake context. The run knows every other byte of the envelope, so the hash would let it test guesses of a name
+stored in a compartment that its read set may leave out. For such a task the planning function answers
+`Unavailable` behind the scope row's read and ahead of the payload's put, for a new intent and for a replacement,
+through `request_effect` and through a step's effects: no payload is stored, no commit is made, and the wake
+context lists no operation whose payload hash derives from that name. The check compares the two compartment
+fields and walks no chain. The kind is `Unavailable` because the mark answers it for an owner operation whose
+compartment differs from its task's, and the intent for a stored owner row of another compartment, so one kind
+names every compartment mismatch on the path to `owner`. The answer repeats on each call until a host write
+places the task and its scope row in one compartment, so a caller gains nothing by calling again. Weighed:
+`Denied(Read)`, the gate's kind, which a caller does not retry; the gate judges the read set of a chain, which
+this check does not walk, and a task whose chain reads both compartments is refused here too. This check departs
+from the ticket's sentence that the read judges no authority: the decision panel did not hold the decline of the
+review's finding on the hash.
 
 **At the mark.** `dispatch` keeps its answers in their order through the publish check: the absent task, the
 cancelled task, the fence, the absent operation, another task's operation, the state-only answers, then the

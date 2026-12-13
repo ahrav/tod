@@ -68,6 +68,8 @@ impl Kernel {
     /// key and puts no envelope for it. A stored `Intended` row on the other side of `owner` from the request,
     /// or a stored owner row of another compartment than the task's, answers `Unavailable` while the row
     /// stands.
+    /// For a new or replacement intent to `owner`, `request_effect` requires matching task and scope-row
+    /// compartments for envelope storage and returns `Unavailable` on a mismatch.
     pub fn request_effect(
         &self,
         lease: &Lease,
@@ -117,6 +119,8 @@ impl Kernel {
     /// stores the envelope of the task's id, that scope's id, the row's name and the request's bytes; an absent
     /// row returns `NotFound` with the scope's key before this call puts its payload. A request to any other
     /// destination stores its own bytes.
+    /// For `owner`, `plan_effect` requires the scope row's compartment to match the task's before it puts the
+    /// payload and returns `Unavailable` on a mismatch.
     pub(crate) fn plan_effect(
         &self,
         task: &Task,
@@ -147,6 +151,9 @@ impl Kernel {
         let envelope;
         let bytes = if to_owner {
             let (scope, _) = self.fetch::<Scope>(Key::Scope(task.scope))?;
+            if scope.compartment != task.compartment {
+                return Err(KernelError::Unavailable);
+            }
             envelope = message::envelope(task.id, task.scope, &scope.name, &request.payload);
             &envelope
         } else {
