@@ -368,9 +368,11 @@ mod tests {
 
     use super::{Admission, admission};
 
+    type Judge = fn(Option<Vec<(Scope, u64)>>, &Task, &DestinationId) -> Admission;
+
     #[test]
     fn admission_judges_the_chain_it_is_handed() {
-        let judge: fn(Option<Vec<(Scope, u64)>>, &Task, &DestinationId) -> Admission = admission;
+        let judge: Judge = admission;
         let at = Timestamp::from_millis(1);
         let to = DestinationId::new("tracker").unwrap();
         let id = ScopeId::mint(at, 3).unwrap();
