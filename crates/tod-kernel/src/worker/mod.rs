@@ -1,7 +1,7 @@
 //! The caller steps `Worker` one pass at a time for one untrusted run. Each pass seeks work, follows the wake
-//! path (`claim`, `reconcile_task`, `wake_context`, `begin_run`, `submit`), or relays at most one request of the run under
-//! the worker's lease, acting as the lease's task. Each pass judges time by one reading of the store's clock at
-//! its top.
+//! path (`claim`, `reconcile_task`, `wake_context`, `begin_run`, `submit`), or relays at most one request of the
+//! run under the worker's lease, acting as the lease's task. Each pass judges time by one reading of the store's
+//! clock at its top.
 
 use std::cell::Cell;
 use std::fmt;
@@ -150,8 +150,7 @@ pub struct Worker {
     due_after: Option<(Timestamp, Key)>,
     completion_after: Option<(CorrelationId, tod_core::records::EventId)>,
     limits: RunLimits,
-    model: Option<ModelPolicy>,
-    wait_budget: Cost,
+    model: Option<relay::Policy>,
     phase: Phase,
     held: Cell<Option<CorrelationId>>,
 }
@@ -201,7 +200,6 @@ impl Worker {
             completion_after: None,
             limits,
             model: None,
-            wait_budget: Cost::from_billionths(0),
             phase: Phase::Seeking,
             held: Cell::new(None),
         })
@@ -211,8 +209,7 @@ impl Worker {
     /// that run's model calls may charge `wait_budget` in all; the budget is zero until a caller sets one.
     #[must_use]
     pub fn with_model(mut self, policy: ModelPolicy, wait_budget: Cost) -> Self {
-        self.model = Some(policy);
-        self.wait_budget = wait_budget;
+        self.model = Some((policy, wait_budget));
         self
     }
 
@@ -297,11 +294,11 @@ impl Worker {
         retry: Option<(CorrelationId, RunId, u8)>,
     ) -> Result<(Phase, PassKind), EndCause> {
         let first = retry.is_none();
-        let (run, id, unknown) = match retry {
+        let (run, run_id, unknown) = match retry {
             Some(retry) => retry,
             None => {
-                let (run, id) = self.prepare(&lease).map_err(|_| EndCause::NotStarted)?;
-                (run, id, 0)
+                let (run, run_id) = self.prepare(&lease).map_err(|_| EndCause::NotStarted)?;
+                (run, run_id, 0)
             }
         };
         self.held.set(Some(run));
@@ -316,13 +313,13 @@ impl Worker {
                     lease,
                     run,
                     deadline: Timestamp::from_millis(deadline),
-                    rule: relay::Rule::new(id),
+                    rule: relay::Rule::new(run_id),
                 };
                 Ok((running, PassKind::Started))
             }
             Err(PortErrorKind::Unavailable | PortErrorKind::Refused) => Err(EndCause::NotStarted),
             Err(_) if unknown + 1 < UNKNOWN_SUBMITS => {
-                let retry = Some((run, id, unknown + 1));
+                let retry = Some((run, run_id, unknown + 1));
                 Ok((Phase::Waking { lease, retry }, PassKind::Quiet))
             }
             Err(_) => Err(EndCause::NotStarted),
@@ -358,12 +355,8 @@ impl Worker {
         if seq > u64::from(self.limits.turns) {
             return Err(EndCause::TurnCap);
         }
-        let policy = relay::Policy {
-            model: self.model.as_ref(),
-            wait_budget: self.wait_budget,
-        };
         let relay::Answer { reply, turn, then } =
-            relay::relay(&self.kernel, lease, request, policy, rule)?;
+            relay::relay(&self.kernel, lease, request, self.model.as_ref(), rule)?;
         let answered = self.runner.answer(run, seq, reply);
         if let Some(cause) = then {
             return Err(cause);

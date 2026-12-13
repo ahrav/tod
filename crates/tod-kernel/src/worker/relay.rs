@@ -9,7 +9,7 @@ use tod_core::records::{
 };
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{
-    EffectRequest, Lease, ModelOutcome, ModelPolicy, StepEnd, WaitRequest, WakeContext,
+    EffectRequest, Lease, ModelOutcome, ModelPolicy, Step, StepEnd, WaitRequest, WakeContext,
 };
 
 use super::{EndCause, RequestKind, Turn};
@@ -31,22 +31,33 @@ enum Refused {
     Ends(EndCause),
 }
 
-/// The host's settings for the runs of one worker. With no policy, a model call is refused as invalid.
-#[derive(Clone, Copy)]
-pub(super) struct Policy<'a> {
-    pub model: Option<&'a ModelPolicy>,
-    pub wait_budget: Cost,
-}
+/// The host's model policy and wait budget for the runs of one worker.
+pub(super) type Policy = (ModelPolicy, Cost);
 
-/// The wait rule's state for one run, in the worker's memory. `waits` holds each wait this run stored, with
-/// `true` once a load found it settled or stored with another task, so no later load reads it. `charged` is what
-/// this run's model calls charged under an open wait of the set, and never falls. `budgeted` is true from the
-/// first such call that the limit did not refuse until a reload finds no wait of the set `Open`.
+/// The wait rule's state for one run, in the worker's memory. `waits` holds each wait this run stored.
+/// `charged` is what this run's model calls charged under an open wait of the set, and never falls. `budgeted`
+/// is true from the first such call that the limit did not refuse until a reload finds no wait of the set
+/// `Open`.
 pub(super) struct Rule {
-    pub run: RunId,
-    waits: Vec<(CorrelationId, bool)>,
+    run: RunId,
+    waits: Vec<Joined>,
     charged: Cost,
     budgeted: bool,
+}
+
+/// A wait of the run's set. `settled` turns true once a load found it settled or stored with another task, so
+/// no later load reads it.
+struct Joined {
+    id: CorrelationId,
+    settled: bool,
+}
+
+const fn sum(a: Cost, b: Cost) -> Cost {
+    Cost::from_billionths(a.billionths().saturating_add(b.billionths()))
+}
+
+const fn rest(a: Cost, b: Cost) -> Cost {
+    Cost::from_billionths(a.billionths().saturating_sub(b.billionths()))
 }
 
 impl Rule {
@@ -61,8 +72,8 @@ impl Rule {
 
     fn join(&mut self, ids: impl IntoIterator<Item = CorrelationId>) {
         for id in ids {
-            if !self.waits.iter().any(|(known, _)| *known == id) {
-                self.waits.push((id, false));
+            if !self.waits.iter().any(|joined| joined.id == id) {
+                self.waits.push(Joined { id, settled: false });
             }
         }
     }
@@ -71,13 +82,13 @@ impl Rule {
     /// `task`. A failed load is `Busy`.
     fn reload(&mut self, kernel: &Kernel, task: TaskId) -> Result<bool, RunRefusal> {
         let mut open = false;
-        for (id, done) in self.waits.iter_mut().filter(|(_, done)| !*done) {
-            match kernel.load::<Wait>(&Key::Wait(*id)) {
+        for joined in self.waits.iter_mut().filter(|joined| !joined.settled) {
+            match kernel.load::<Wait>(&Key::Wait(joined.id)) {
                 Ok(None) => {}
                 Ok(Some((wait, _))) if wait.task == task && wait.state == WaitState::Open => {
                     open = true;
                 }
-                Ok(Some(_)) => *done = true,
+                Ok(Some(_)) => joined.settled = true,
                 Err(_) => return Err(RunRefusal::Busy),
             }
         }
@@ -86,8 +97,27 @@ impl Rule {
     }
 
     /// Admits an effect, a tool call, a question or a step with an effect unless a budgeted model call stands
-    /// under an open wait of the set.
-    fn admit(&mut self, kernel: &Kernel, task: TaskId) -> Result<(), Refused> {
+    /// under an open wait of the set. Every other request passes with no load.
+    fn admit(
+        &mut self,
+        kernel: &Kernel,
+        task: TaskId,
+        request: &RunRequest,
+    ) -> Result<(), Refused> {
+        let held = match request {
+            RunRequest::RequestEffect(_) | RunRequest::RunTool(_) | RunRequest::AskPerson(_) => {
+                true
+            }
+            RunRequest::CommitStep(step) => !step.effects.is_empty(),
+            RunRequest::WakeContext
+            | RunRequest::Read(_)
+            | RunRequest::RegisterWait(_)
+            | RunRequest::ModelCall(_)
+            | RunRequest::JobRead { .. } => false,
+        };
+        if !held {
+            return Ok(());
+        }
         match self.reload(kernel, task) {
             Err(refusal) => Err(Refused::ByRelay(refusal)),
             Ok(true) if self.budgeted => Err(Refused::ByRelay(RunRefusal::Quiet)),
@@ -100,7 +130,7 @@ pub(super) fn relay(
     kernel: &Kernel,
     lease: &Lease,
     request: RunRequest,
-    policy: Policy<'_>,
+    policy: Option<&Policy>,
     rule: &mut Rule,
 ) -> Result<Answer, EndCause> {
     let task = lease.task;
@@ -113,47 +143,27 @@ pub(super) fn relay(
         RunRequest::CommitStep(step) => stepped_end(step.then),
         _ => None,
     };
-    let answered = match request {
-        RunRequest::WakeContext => context(kernel, task),
-        RunRequest::Read(key) => verb(kernel.read(task, &key).map(served)),
-        RunRequest::CommitStep(step) => {
-            let gate = if step.effects.is_empty() {
-                Ok(())
-            } else {
-                rule.admit(kernel, task)
-            };
-            let waits = step.waits.iter().map(|wait| wait.correlation_id);
-            gate.and_then(|()| {
-                owned(kernel, task, waits, RunRefusal::Busy).map_err(Refused::ByRelay)
-            })
-            .and_then(|absent| {
-                rule.join(absent);
-                verb(kernel.commit_own_step(lease, step)).map(|()| RunReply::Stepped)
-            })
-        }
-        RunRequest::RegisterWait(wait) => register(kernel, lease, wait, rule),
-        RunRequest::RequestEffect(effect) => rule
-            .admit(kernel, task)
-            .and_then(|()| effect_request(kernel, lease, effect, &mut turn)),
-        RunRequest::RunTool(tool) => rule.admit(kernel, task).and_then(|()| {
-            let id = verb(kernel.run_tool(lease, tool))?;
-            rule.join([id]);
-            Ok(RunReply::Correlation(id))
-        }),
-        RunRequest::AskPerson(question) => rule.admit(kernel, task).and_then(|()| {
-            let id = verb(kernel.ask_person(lease, question))?;
-            rule.join([id]);
-            Ok(RunReply::Correlation(id))
-        }),
-        RunRequest::ModelCall(bytes) => model(kernel, lease, &bytes, policy, rule, &mut then),
-        RunRequest::JobRead { job, from, max } => job_read(kernel, lease, job, from, max),
+    let settling = then.is_some();
+    let answered = match rule.admit(kernel, task, &request) {
+        Err(refused) => Err(refused),
+        Ok(()) => match request {
+            RunRequest::WakeContext => context(kernel, task),
+            RunRequest::Read(key) => verb(kernel.read(task, &key).map(served)),
+            RunRequest::CommitStep(step) => commit(kernel, lease, step, rule),
+            RunRequest::RegisterWait(wait) => register(kernel, lease, wait, rule),
+            RunRequest::RequestEffect(effect) => effect_request(kernel, lease, effect, &mut turn),
+            RunRequest::RunTool(tool) => joined(rule, kernel.run_tool(lease, tool)),
+            RunRequest::AskPerson(question) => joined(rule, kernel.ask_person(lease, question)),
+            RunRequest::ModelCall(bytes) => model(kernel, lease, &bytes, policy, rule, &mut then),
+            RunRequest::JobRead { job, from, max } => job_read(kernel, lease, job, from, max),
+        },
     };
     let refusal = match answered {
         Ok(reply) => return Ok(Answer { reply, turn, then }),
         Err(Refused::Ends(cause)) => return Err(cause),
         Err(Refused::ByRelay(refusal)) => refusal,
         Err(Refused::ByVerb(error)) => {
-            let refusal = map(&error, then.is_some())?;
+            let refusal = map(&error, settling)?;
             turn.refused = Some(error);
             refusal
         }
@@ -167,6 +177,29 @@ pub(super) fn relay(
 
 fn verb<T>(result: Result<T, KernelError>) -> Result<T, Refused> {
     result.map_err(Refused::ByVerb)
+}
+
+/// The id that `run_tool` or `ask_person` returned joins the run's wait set.
+fn joined(
+    rule: &mut Rule,
+    stored: Result<CorrelationId, KernelError>,
+) -> Result<RunReply, Refused> {
+    let id = verb(stored)?;
+    rule.join([id]);
+    Ok(RunReply::Correlation(id))
+}
+
+/// Each wait the step names whose load found it absent joins the run's wait set, whatever the step answers.
+fn commit(
+    kernel: &Kernel,
+    lease: &Lease,
+    step: Step,
+    rule: &mut Rule,
+) -> Result<RunReply, Refused> {
+    let waits = step.waits.iter().map(|wait| wait.correlation_id);
+    let absent = owned(kernel, lease.task, waits, RunRefusal::Busy).map_err(Refused::ByRelay)?;
+    rule.join(absent);
+    verb(kernel.commit_own_step(lease, step)).map(|()| RunReply::Stepped)
 }
 
 const fn stepped_end(then: StepEnd) -> Option<EndCause> {
@@ -240,51 +273,43 @@ fn model(
     kernel: &Kernel,
     lease: &Lease,
     bytes: &[u8],
-    policy: Policy<'_>,
+    policy: Option<&Policy>,
     rule: &mut Rule,
     then: &mut Option<EndCause>,
 ) -> Result<RunReply, Refused> {
-    let Some(model) = policy.model else {
+    let Some((model, budget)) = policy else {
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
     let open = rule.reload(kernel, lease.task).map_err(Refused::ByRelay)?;
     let limit = if open {
-        let rest = policy.wait_budget.billionths();
-        Cost::from_billionths(rest.saturating_sub(rule.charged.billionths()))
+        rest(*budget, rule.charged)
     } else {
         Cost::from_billionths(u64::MAX)
     };
     let outcome = kernel.model_call(lease, rule.run, model, bytes, limit);
-    if open && !matches!(outcome, Ok(ModelOutcome::OverLimit)) {
-        rule.budgeted = true;
-    }
-    let mut charge = |cost: Cost| {
-        if open {
-            let sum = rule.charged.billionths().saturating_add(cost.billionths());
-            rule.charged = Cost::from_billionths(sum);
+    if open {
+        match &outcome {
+            Ok(ModelOutcome::OverLimit) => {}
+            Ok(ModelOutcome::Answered { charge, .. } | ModelOutcome::Faulted { charge, .. }) => {
+                rule.charged = sum(rule.charged, *charge);
+                rule.budgeted = true;
+            }
+            Err(_) => rule.budgeted = true,
         }
-    };
+    }
     match outcome {
-        Ok(ModelOutcome::Answered {
-            output,
-            stop,
-            charge: cost,
-        }) => {
-            charge(cost);
+        Ok(ModelOutcome::Answered { output, stop, .. }) => {
             if stop == StopReason::Refused {
                 *then = Some(EndCause::ModelRefused);
             }
             Ok(RunReply::Model(output))
         }
         Ok(ModelOutcome::Faulted {
-            recovery,
-            charge: cost,
-        }) => {
-            charge(cost);
-            match recovery {
-                ModelRecovery::Stop => Err(Refused::Ends(EndCause::ModelStop)),
-                other => Err(Refused::ByRelay(RunRefusal::Recover(other))),
-            }
+            recovery: ModelRecovery::Stop,
+            ..
+        }) => Err(Refused::Ends(EndCause::ModelStop)),
+        Ok(ModelOutcome::Faulted { recovery, .. }) => {
+            Err(Refused::ByRelay(RunRefusal::Recover(recovery)))
         }
         Ok(ModelOutcome::OverLimit) => Err(Refused::ByRelay(RunRefusal::Quiet)),
         Err(error) => Err(Refused::ByVerb(error)),

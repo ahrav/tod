@@ -41,7 +41,8 @@ fn started(opens: &str) -> i32 {
 #[test]
 fn a_descriptor_open_across_exec_refuses_the_start() {
     let held = descriptors::inherited().expect("the descriptor table reads");
-    let closed: String = held.iter().map(|fd| format!(" {fd}<&-")).collect();
+    let others = held.iter().filter(|fd| **fd != 7);
+    let closed: String = others.map(|fd| format!(" {fd}<&-")).collect();
     assert_eq!(
         started(&format!("7</dev/null{closed}")),
         7,
