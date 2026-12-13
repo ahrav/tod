@@ -423,7 +423,11 @@ mod tests {
 
     #[test]
     fn a_name_that_exists_is_refused_and_kept() {
-        let case = scratch("exists");
+        let parent = scratch("exists-parent");
+        fs::set_permissions(parent.path(), Permissions::from_mode(0o2700))
+            .expect("the parent's mode is set");
+        let inherited = mode(parent.path()) & 0o2000;
+        let case = Scratch::new(parent.path(), "stores-exists").expect("a new scratch directory");
         let held = case.path().join("held");
         let file = held.join("file");
         DirBuilder::new()
@@ -447,7 +451,11 @@ mod tests {
             (found.dev(), found.ino(), found.mode() & 0o7777)
         };
         let before = identity(&held);
-        assert_eq!(mode(case.path()), 0o700, "the root is owner-only");
+        assert_eq!(
+            mode(case.path()) & !inherited,
+            0o700,
+            "the root is owner-only beside the set-group-id bit of its parent"
+        );
         let refused = Scratch::at(case.path(), "held")
             .err()
             .map(|error| error.kind());
@@ -470,6 +478,9 @@ mod tests {
         );
         case.remove(&[file], &[held, case.path().to_path_buf()])
             .expect("the case's names are removed");
+        parent
+            .remove(&[], &[parent.path().to_path_buf()])
+            .expect("the parent is removed");
     }
 
     const ALONE: &str = "stores-alone-child";
