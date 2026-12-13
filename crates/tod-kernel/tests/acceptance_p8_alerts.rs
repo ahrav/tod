@@ -10,10 +10,11 @@ use tod_core::ports::record_store::{
     CommitError, InMemoryRecordStore, PageLimit, Record, RecordKind, RecordStore, TRANSACTION_BOUND,
 };
 use tod_core::records::{
-    Alert, Authority, Budget, CompartmentId, ContentHash, Cost, DeliveryId, DeliveryKey,
-    EffectKind, Event, EventId, EventKind, EventStatus, FencingToken, GoalVersion, Key, Note,
-    NoteId, OperationId, OperationState, PENDING_AFTER_MS, RunId, Scope, ScopeId, Serves,
-    SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    Alert, Alias, AliasSet, Authority, Budget, CompartmentId, ContentHash, Cost, DeliveryId,
+    DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus, FencingToken, GoalVersion,
+    Key, Note, NoteId, OperationId, OperationState, PENDING_AFTER_MS, Purpose, RunId, Scope,
+    ScopeId, ScopeName, ScopeState, Serves, SourceCursor, SourceId, Task, TaskId, TaskState,
+    Timestamp, WaitState, WorkerId,
 };
 use tod_core::trace::{TraceContext, TraceLabel, TracePayload};
 use tod_core::verbs::{EffectRequest, HealthState, Lease, Settlement, Step, StepEnd};
@@ -719,7 +720,7 @@ mod acceptance {
             }
 
             type Edit = fn(&mut Scope, ScopeId);
-            let foreign: [(&str, Edit); 7] = [
+            let foreign: [(&str, Edit); 11] = [
                 ("parent", |row, root| row.parent = Some(root)),
                 ("goal version", |row, _| {
                     row.goal_version = GoalVersion::INITIAL.successor().unwrap();
@@ -737,6 +738,14 @@ mod acceptance {
                 ("compartment", |row, root| {
                     row.compartment = CompartmentId::of(root);
                 }),
+                ("name", |row, _| row.name = ScopeName::new("store").unwrap()),
+                ("alias", |row, _| {
+                    row.aliases = AliasSet::new([Alias::new("store").unwrap()]).unwrap();
+                }),
+                ("purpose", |row, _| {
+                    row.purpose = Some(Purpose::new("Hold the store's pause.").unwrap());
+                }),
+                ("state", |row, _| row.state = ScopeState::Archived),
             ];
             for (field, edit) in foreign {
                 for paused in [false, true] {
