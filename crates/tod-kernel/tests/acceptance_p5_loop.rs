@@ -79,6 +79,7 @@ impl Fixture {
             fail_get: Mutex::new(None),
             fail_summary: AtomicBool::new(false),
             fail_due: Mutex::new(None),
+            show_claimable: Mutex::new(None),
         });
         let own = rig.ports.worker();
         let at = START.checked_add_signed(skew).unwrap();
@@ -352,6 +353,8 @@ struct Clocked {
     fail_summary: AtomicBool,
     /// The count of `records_due` reads that answer before one fails `Unavailable`.
     fail_due: Mutex<Option<usize>>,
+    /// The next `ClaimableFrom` page opens with this row, within the read's limit.
+    show_claimable: Mutex<Option<Versioned>>,
 }
 
 impl RecordStore for Clocked {
@@ -446,7 +449,14 @@ impl RecordStore for Clocked {
             None => {}
         }
         drop(armed);
-        self.inner.records_due(index, through, after, limit)
+        let mut page = self.inner.records_due(index, through, after, limit)?;
+        if index == DueIndex::ClaimableFrom
+            && let Some(row) = locked(&self.show_claimable).take()
+        {
+            page.insert(0, row);
+            page.truncate(limit.get());
+        }
+        Ok(page)
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
@@ -2078,15 +2088,52 @@ mod acceptance {
 
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
             let task = fx.task("unlisted");
-            *locked(&fx.clocked.fail_due) = Some(2);
+            *locked(&fx.clocked.fail_due) = Some(1);
             assert_eq!(
                 fx.did(),
                 PassKind::Idle,
-                "a seeking pass whose next_work fails is idle"
+                "a seeking pass whose claim page read fails is idle"
             );
             assert_eq!(*locked(&fx.clocked.fail_due), None, "the failure fired");
             assert_eq!(fx.rig.task(task).0.state, TaskState::Pending);
             assert_eq!(fx.did(), PassKind::Claimed);
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let lease = fx.rig.leased_task("parked");
+            let awaited = fx.rig.correlation();
+            let wait = wait_on(awaited, START + LONG);
+            let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+            fx.rig.kernel.commit_step(&lease, park).unwrap();
+            let parked = fx.rig.row(&Key::Task(lease.task));
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Waiting);
+            let listed = fx.task("listed");
+            *locked(&fx.clocked.show_claimable) = Some(parked.clone());
+            assert_eq!(
+                fx.did(),
+                PassKind::Idle,
+                "a first claim page that shows a parked task's row is a failed read"
+            );
+            assert!(
+                locked(&fx.clocked.show_claimable).is_none(),
+                "the page was read"
+            );
+            assert_eq!(
+                fx.rig.row(&Key::Task(lease.task)),
+                parked,
+                "the parked task stands as stored"
+            );
+            assert_eq!(fx.rig.wait(awaited).state, WaitState::Open);
+            assert_eq!(
+                fx.rig.task(listed).0.state,
+                TaskState::Pending,
+                "the pass claims no row of the refused page"
+            );
+            assert_eq!(
+                fx.did(),
+                PassKind::Claimed,
+                "the next pass reads the first page again"
+            );
+            assert_eq!(fx.rig.task(listed).0.state, TaskState::Running);
         }
 
         #[test]

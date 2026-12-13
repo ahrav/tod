@@ -258,11 +258,8 @@ impl Worker {
         self.stop();
         self.take_in();
         let page = self.limits.page;
-        let listed = match self.claim_after.take() {
-            None => self.kernel.next_work(page).map(|work| work.claimable),
-            Some(after) => self.claimable_behind(&after),
-        };
-        let Ok(listed) = listed else {
+        let after = self.claim_after.take();
+        let Ok(listed) = self.claimable_page(after.as_ref()) else {
             return (Phase::Seeking, PassKind::Idle);
         };
         for &task in &listed {
@@ -277,9 +274,9 @@ impl Worker {
         (Phase::Seeking, PassKind::Idle)
     }
 
-    fn claimable_behind(&self, after: &(Timestamp, Key)) -> Result<Vec<TaskId>, KernelError> {
+    fn claimable_page(&self, after: Option<&(Timestamp, Key)>) -> Result<Vec<TaskId>, KernelError> {
         let index = DueIndex::ClaimableFrom;
-        let rows = inbox::due_page(&self.kernel, index, Some(after), self.limits.page)?;
+        let rows = inbox::due_page(&self.kernel, index, after, self.limits.page)?;
         let ids = rows.into_iter().map(|row| Ok(unpack::<Task>(row)?.0.id));
         ids.collect()
     }

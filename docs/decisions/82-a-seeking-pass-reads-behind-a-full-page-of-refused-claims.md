@@ -18,7 +18,11 @@ store's contract as the due page is, and claims in listed order. A full page of 
 Every other outcome ends the walk, so the next seeking pass starts at the first page and reaches a row repaired or
 newly listed before the cursor: a page shorter than the limit, an empty one among them, a grant, a failed read, a
 claim answered `Unavailable`, and a last row that no longer holds a `ClaimableFrom` time. Each seeking pass still
-reads one page of claimable tasks and stops at its first grant. `Kernel::next_work` is unchanged.
+reads one page of claimable tasks and stops at its first grant. `Kernel::next_work` is unchanged. A seeking pass with
+no cursor now reads its page through `due_page` as well, with no cursor and in place of its call of `next_work`
+(finding C3 of the fourth review round on pull request 151, whose decline the decision panel did not confirm), so a
+first page that shows a row outside `ClaimableFrom`, the row of a parked task among them, counts as a failed read
+and the pass is `Idle` with no claim, as a leg of `poll_and_claim_faults_keep_or_end_the_work` requires.
 
 The limit: among the kernel's verbs none writes a row that `claim` refuses for good. A task row with one lease field
 alone, or with a fencing token that cannot rise, comes from a writer outside those verbs, so the cursor answers a
