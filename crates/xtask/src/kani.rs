@@ -785,6 +785,17 @@ mod tests {
             assert_eq!(verdict(7, Some(0), &behind, ""), Verdict::Pass, "{decoy:?}");
             assert_eq!(verdict(7, Some(0), PASS, decoy), Verdict::Pass, "{decoy:?}");
         }
+        let marker = SOLVER_KILLED
+            .lines()
+            .find(|l| l.starts_with("CBMC appears"))
+            .unwrap();
+        for line in ["CBMC appears to have run out of memory. Rerun.", marker] {
+            let err = format!("{line}\n");
+            assert_eq!(verdict(7, Some(0), PASS, &err), Verdict::Pass, "{line}");
+            let out = format!("{line}\n{PASS}");
+            let memory = unrun("CBMC appears to have run out of memory");
+            assert_eq!(verdict(7, Some(0), &out, ""), memory, "{line}");
+        }
         let listed = "Failed Checks: \"i3: settled wait refuses every move\"\n";
         let unlisted = FAILED_CHECK.replace(listed, "");
         let incomplete = unrun("no complete run, exit 1");
