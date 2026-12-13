@@ -537,6 +537,63 @@ mod acceptance {
                 "the claim keeps the fact"
             );
 
+            let kernel = world.kernel();
+            let raced = |verb: &str, task: TaskId, key: &Key, call: &dyn Fn()| {
+                let fired = Arc::new(AtomicBool::new(false));
+                let read = read_in_hook(rig.other_worker(), task, key.clone(), &fired);
+                world.store.before_commit(read);
+                call();
+                assert!(
+                    fired.load(Ordering::SeqCst),
+                    "{verb}: the fact commit landed inside the call"
+                );
+            };
+            let renewed = kernel.claim(world.clean_task()).unwrap();
+            raced("renew", renewed.task, &private, &|| {
+                assert!(kernel.renew(&renewed).is_ok());
+            });
+            let intending = kernel.claim(world.clean_task()).unwrap();
+            raced("request_effect", intending.task, &private, &|| {
+                world.intend(&intending, world.home(), world.effect("raced", &tracker()));
+            });
+            let parking = kernel.claim(world.clean_task()).unwrap();
+            let correlation = rig.correlation();
+            raced("commit_step", parking.task, &private, &|| {
+                let deadline = world.observer().now().unwrap().as_millis() + 100;
+                let waits = vec![wait_on(correlation, deadline)];
+                let park = Step::new(vec![], waits, vec![], StepEnd::Park);
+                assert_eq!(kernel.commit_step(&parking, park), Ok(()));
+            });
+            let cancelled = world.clean_task();
+            raced("cancel_task", cancelled, &private, &|| {
+                assert_eq!(kernel.cancel_task(cancelled), Ok(()));
+            });
+            for (verb, task, state) in [
+                ("renew", renewed.task, TaskState::Running),
+                ("request_effect", intending.task, TaskState::Running),
+                ("commit_step", parking.task, TaskState::Waiting),
+                ("cancel_task", cancelled, TaskState::Cancelled),
+            ] {
+                assert_eq!(rig.task(task).0.state, state, "{verb} landed");
+                assert_eq!(
+                    world.facts(task),
+                    (false, true),
+                    "{verb} keeps the fact committed under it"
+                );
+            }
+            let taken_in = world.event_in(&rig.source, EventStatus::Pending, None);
+            world.observer().advance(200);
+            raced("settle_wait", parking.task, &taken_in, &|| {
+                let settled = kernel.settle_wait(correlation, Settlement::Timeout);
+                assert_eq!(settled, Ok(SettleOutcome::Settled));
+            });
+            assert_eq!(rig.task(parking.task).0.state, TaskState::Pending);
+            assert_eq!(
+                world.facts(parking.task),
+                (true, true),
+                "the waking settle keeps both facts"
+            );
+
             let reader = world.clean_task();
             let (ports, stopped) = rig.worker_ports();
             stopped.records().kill_after(0);
@@ -838,6 +895,10 @@ mod acceptance {
                     ),
                 ),
                 (
+                    "a note of another compartment over a home row",
+                    world.note_in(sibling, shared, vec![world.subject_in(project, own)]),
+                ),
+                (
                     "a note over a foreign row",
                     world.note_in(project, own, vec![foreign]),
                 ),
@@ -943,6 +1004,22 @@ mod acceptance {
                 fired.load(Ordering::SeqCst),
                 "the unchanged put landed inside the mark"
             );
+
+            let (lease, id) = sent("after");
+            let fired = Arc::new(AtomicBool::new(false));
+            let read = read_in_hook(rig.other_worker(), lease.task, private.clone(), &fired);
+            rig.destination.on_deliver(read);
+            assert_eq!(
+                kernel.dispatch(&lease, id),
+                Ok(OperationState::Confirmed),
+                "a private read after the mark's commit does not stop that send"
+            );
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "the private read landed inside the destination call"
+            );
+            assert_eq!(world.facts(lease.task), (true, true));
+            assert_eq!(rig.operation(id).state, OperationState::Confirmed);
 
             let (lease, id) = sent("resend");
             rig.destination
@@ -1516,9 +1593,10 @@ mod acceptance {
                 let task = world.task_in(reader, reading_at, (false, false));
                 let cited = world.note_in(reader, reading_at, vec![flagged.clone()]);
                 let mut denied = [
-                    flagged,
+                    flagged.clone(),
                     cited.clone(),
                     world.note_in(reader, reading_at, vec![cited]),
+                    world.note_in(owner, claimed_at, vec![flagged]),
                 ];
                 world.stream.borrow_mut().shuffle(&mut denied);
                 for key in denied {
