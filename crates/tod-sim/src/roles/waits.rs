@@ -1,6 +1,8 @@
 //! The wait-row actions of the host and run steps: registration, park, and settlement by a completion or a
 //! timeout.
 
+use std::collections::BTreeSet;
+
 use tod_core::predicates::Snapshot;
 use tod_core::records::{EventId, EventStatus, Key, TaskId, Timestamp, WaitState};
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
@@ -23,10 +25,18 @@ pub mod witness {
     /// A second settlement of one wait answered as already settled: a completion after a timeout, or a due
     /// timeout after a completion.
     pub const ROW_6: &str = "row6";
+    /// `row6.completion` counts completion attempts that return `AlreadySettled(WaitState::TimedOut)`.
+    pub const ROW_6_COMPLETION: &str = "row6.completion";
+    /// `row6.timeout` counts timeout attempts, due at the offer, that return
+    /// `AlreadySettled(WaitState::Completed)`.
+    pub const ROW_6_TIMEOUT: &str = "row6.timeout";
     pub const ROW_12_STORE: &str = "row12.store";
     pub const ROW_12_CLOCK: &str = "row12.clock";
     /// A timeout answered `NotDue` whose store's time stood one millisecond before the deadline.
     pub const ROW_12_MINUS_ONE: &str = "row12.minus_one";
+    /// `row12.clock_alone` counts `row12.clock` attempts offered with the store's time more than one
+    /// millisecond before the deadline.
+    pub const ROW_12_CLOCK_ALONE: &str = "row12.clock_alone";
     /// A timeout settled with the store's time on the deadline at the offer and after the call.
     pub const AT_DEADLINE: &str = "wait.timeout_at_deadline";
     /// A park answered `Ok`.
@@ -234,7 +244,10 @@ pub(crate) fn settle_completion(ctx: &mut SlotContext, plan: &TaskPlan) -> Resul
             kernel.settle_wait(correlation, settlement)
         }) {
             Ok(SettleOutcome::NotRegistered) => ctx.count(witness::ROW_5_UNREGISTERED),
-            Ok(SettleOutcome::AlreadySettled(WaitState::TimedOut)) => ctx.count(witness::ROW_6),
+            Ok(SettleOutcome::AlreadySettled(WaitState::TimedOut)) => {
+                ctx.count(witness::ROW_6);
+                ctx.count(witness::ROW_6_COMPLETION);
+            }
             Ok(_) => {}
             Err(error) => return classify(&error, false).map(Some),
         }
@@ -247,11 +260,20 @@ pub(crate) fn settle_completion(ctx: &mut SlotContext, plan: &TaskPlan) -> Resul
 /// the snapshot enables the offer, and the kernel judges the deadline by the store's time it reads inside the
 /// call, which a clock move can change. A due attempt that loses to a completion counts `row6`; `NotDue` while
 /// the store's time stays below the deadline counts `row12.store`, with `row12.clock` where the slot's clock was
-/// at or past it and `row12.minus_one` where the store's time stood one millisecond before it; a timeout
+/// at or past it, `row12.clock_alone` where the store's time at the offer also stood more than one millisecond
+/// before it, and `row12.minus_one` where the store's time stood one millisecond before it; a timeout
 /// settled with the store's time on the deadline at the offer and after the call counts
 /// `wait.timeout_at_deadline`. `NotDue` for a timeout due by the store's time at the offer is an unclassified
 /// error, since the store's clock never moves back.
-pub(crate) fn settle_timeout(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<Did, Failure> {
+///
+/// In the fault phase `settle_timeout` also offers a timeout to a wait that reads `Completed` at or past its
+/// deadline, at most once per `(at, row)` pair tracked by `offered`. `AlreadySettled(WaitState::Completed)`
+/// for a timeout due at the offer counts `row6` and `row6.timeout`.
+pub(crate) fn settle_timeout(
+    ctx: &mut SlotContext,
+    plan: &TaskPlan,
+    offered: &mut BTreeSet<(usize, usize)>,
+) -> Result<Did, Failure> {
     if wait_rows(plan).next().is_none() {
         return Ok(Did::Idle);
     }
@@ -266,13 +288,23 @@ pub(crate) fn settle_timeout(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<D
         let premature =
             ctx.phase() == Phase::Fault && (minus_one(now, deadline) || own >= deadline);
         let key = Attempt("timeout", at, row);
-        if stored.state == WaitState::Open && (now >= deadline || premature) && !ctx.tried(key) {
-            candidates.push((at * MAX_ROWS + row, (key, wait.correlation, deadline)));
+        let open = stored.state == WaitState::Open && (now >= deadline || premature);
+        let completed = stored.state == WaitState::Completed
+            && now >= deadline
+            && ctx.phase() == Phase::Fault
+            && !offered.contains(&(at, row));
+        if (open || completed) && !ctx.tried(key) {
+            let after = completed.then_some((at, row));
+            candidates.push((
+                at * MAX_ROWS + row,
+                (key, wait.correlation, deadline, after),
+            ));
         }
     }
-    let Some((key, correlation, deadline)) = ctx.pick(KIND_TIMEOUT, candidates) else {
+    let Some((key, correlation, deadline, after)) = ctx.pick(KIND_TIMEOUT, candidates) else {
         return Ok(Did::Idle);
     };
+    offered.extend(after);
     attempt(ctx, key, |ctx| {
         let verb = Verb::SettleWait(correlation, Settlement::Timeout);
         let settled = ctx.call(verb, None, |kernel| {
@@ -281,6 +313,7 @@ pub(crate) fn settle_timeout(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<D
         match &settled {
             Ok(SettleOutcome::AlreadySettled(WaitState::Completed)) if now >= deadline => {
                 ctx.count(witness::ROW_6);
+                ctx.count(witness::ROW_6_TIMEOUT);
             }
             Ok(SettleOutcome::Settled)
                 if now == deadline && ctx.world().store_time() == deadline =>
@@ -297,6 +330,9 @@ pub(crate) fn settle_timeout(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<D
                 ctx.count(witness::ROW_12_STORE);
                 if own >= deadline {
                     ctx.count(witness::ROW_12_CLOCK);
+                    if !minus_one(now, deadline) {
+                        ctx.count(witness::ROW_12_CLOCK_ALONE);
+                    }
                 }
                 if minus_one(now, deadline) {
                     ctx.count(witness::ROW_12_MINUS_ONE);
@@ -310,11 +346,52 @@ pub(crate) fn settle_timeout(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<D
 
 #[cfg(test)]
 mod tests {
-    use tod_core::records::{CorrelationId, Timestamp};
+    use tod_core::records::{CorrelationId, Timestamp, WorkerId};
+    use tod_kernel::Kernel;
 
-    use super::again_request;
+    use super::{again_request, held_back};
     use crate::engine::STORE_START;
+    use crate::plan_tasks::{completion, destination, source};
     use crate::plan_waits::{Arrives, WaitRow};
+    use crate::scenarios::View;
+    use crate::world::{Fixture, FixtureSource, World};
+
+    #[test]
+    fn an_early_row_is_held_back_until_its_completion_is_stored() {
+        let fixture = Fixture {
+            sources: vec![FixtureSource {
+                source: source(),
+                stale_after_ms: 60_000,
+            }],
+            destinations: vec![destination(0)],
+            subjects: 0,
+        };
+        let world = World::new(1, STORE_START, fixture);
+        let correlation = CorrelationId::mint(STORE_START, 7).expect("an id");
+        let row = |arrives| WaitRow {
+            correlation,
+            after_ms: 5_000,
+            arrives,
+        };
+        let empty = world.snapshot();
+        assert!(held_back(&empty, (0, 0), &row(Arrives::Early)));
+        for arrives in [Arrives::Racing, Arrives::Late, Arrives::Never] {
+            assert!(!held_back(&empty, (0, 0), &row(arrives)), "{arrives:?}");
+        }
+        let push = row(Arrives::Early).completion(&completion(0, 0));
+        let view = View {
+            world: &world,
+            pushed: 0,
+            in_flight: &[],
+        };
+        world.push(0, (push.expect("a push").content)(&view));
+        let worker = WorkerId::mint(STORE_START, 3).expect("an id");
+        let kernel = Kernel::new(world.host().ports(), worker);
+        kernel.intake(&source(), 8).expect("an intake");
+        let stored = world.snapshot();
+        assert!(!held_back(&stored, (0, 0), &row(Arrives::Early)));
+        assert!(held_back(&stored, (0, 1), &row(Arrives::Early)));
+    }
 
     #[test]
     fn a_registration_made_again_carries_a_deadline_other_than_the_stored_one() {

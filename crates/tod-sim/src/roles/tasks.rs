@@ -52,6 +52,8 @@ pub mod witness {
     pub const ROW_4_RECONCILE: &str = "row4.reconcile";
     pub const GOAL_PAIR: &str = "goal_pair";
     pub const RECEIPT_AGAIN: &str = "fault.receipt_again";
+    pub const LATE_RECORD_RECEIPT: &str = "receipt.late_record";
+    pub const LATE_RECONCILE: &str = "receipt.late_reconcile";
     /// A step returns `Ok` after naming a previously stored intent.
     pub const NAMED_STORED: &str = "step.named_stored";
 }
@@ -169,6 +171,8 @@ pub struct Host {
     pub plan: Arc<TaskPlan>,
     /// The operations whose receipt this slot recorded once more after `Confirmed`.
     again: BTreeSet<OperationId>,
+    /// The wait rows, by plan ordinal and row, whose `Completed` wait this slot offered a due timeout.
+    timeouts: BTreeSet<(usize, usize)>,
 }
 
 /// Which receipt call a held write takes: a late one for an operation that is not `Confirmed`, the closing verb
@@ -186,6 +190,7 @@ impl Host {
         Self {
             plan,
             again: BTreeSet::new(),
+            timeouts: BTreeSet::new(),
         }
     }
 
@@ -219,6 +224,9 @@ impl Host {
     /// cancel, `reconcile` or `record_receipt` by a draw; for one of a task that the plan cancels, once the task
     /// reads `Cancelled`, the plan's closing verb; and where the run enables `duplicate`, `record_receipt` once
     /// more for a `Confirmed` operation, once for each operation.
+    ///
+    /// A closing verb that returns `Confirmed` counts its `row4` witness where the store holds the operation's
+    /// task `Cancelled` after the call.
     fn receipt(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
         let snapshot = ctx.world().snapshot();
         let tasks = self.tasks(&snapshot);
@@ -242,11 +250,11 @@ impl Host {
                 };
                 let key = Attempt("receipt", at, row);
                 if !ctx.tried(key) {
-                    candidates.push((at * MAX_ROWS + row, (key, form, held.id, receipt)));
+                    candidates.push((at * MAX_ROWS + row, (key, form, held.id, receipt, task)));
                 }
             }
         }
-        let Some((key, form, id, receipt)) = ctx.pick(KIND_RECEIPT, candidates) else {
+        let Some((key, form, id, receipt, task)) = ctx.pick(KIND_RECEIPT, candidates) else {
             return Ok(Did::Idle);
         };
         let drawn = ctx.draw(2);
@@ -275,11 +283,15 @@ impl Host {
                 self.again.insert(id);
             }
             changed_again(ctx, form == Form::Again, &target, before);
+            let cancelled = ctx.world().snapshot().task(task).map(|held| held.state)
+                == Some(TaskState::Cancelled);
             let counter = match (form, verb) {
                 (Form::Again, _) => Some(witness::RECEIPT_AGAIN),
+                (Form::Close, _) if !cancelled => None,
                 (Form::Close, Closing::RecordReceipt) => Some(witness::ROW_4_RECORD_RECEIPT),
                 (Form::Close, Closing::Reconcile) => Some(witness::ROW_4_RECONCILE),
-                (Form::Late, _) => None,
+                (Form::Late, Closing::RecordReceipt) => Some(witness::LATE_RECORD_RECEIPT),
+                (Form::Late, Closing::Reconcile) => Some(witness::LATE_RECONCILE),
             };
             if let Some(counter) = counter.filter(|_| state == Confirmed) {
                 ctx.count(counter);
@@ -326,7 +338,7 @@ impl Role for Host {
         let actions: [Action<Self>; 5] = [
             Self::bind,
             |host, ctx| waits::settle_completion(ctx, &host.plan),
-            |host, ctx| waits::settle_timeout(ctx, &host.plan),
+            |host, ctx| waits::settle_timeout(ctx, &host.plan, &mut host.timeouts),
             Self::receipt,
             Self::cancel,
         ];

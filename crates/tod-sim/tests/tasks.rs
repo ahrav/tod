@@ -576,7 +576,7 @@ mod witness {
     /// time is the destination that answers twice or late. Beside the specification's list stand
     /// `step.named_stored` in `sim::i2::` and again in `sim::i3::`; `wait.racing`, `row12.minus_one`,
     /// `wait.timeout_at_deadline` and `wait.again` in `sim::i3::`; and `wait.park` in any case of the file.
-    const WITNESSES: [(&str, Option<&str>); 33] = [
+    const WITNESSES: [(&str, Option<&str>); 38] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -610,6 +610,11 @@ mod witness {
         (waits::AT_DEADLINE, Some("sim::i3::")),
         (waits::AGAIN, Some("sim::i3::")),
         (waits::PARK, None),
+        (waits::ROW_6_COMPLETION, Some("sim::i3::")),
+        (waits::ROW_6_TIMEOUT, Some("sim::i3::")),
+        (waits::ROW_12_CLOCK_ALONE, Some("sim::i3::")),
+        (roles::LATE_RECORD_RECEIPT, Some("sim::i2::")),
+        (roles::LATE_RECONCILE, Some("sim::i2::")),
     ];
 
     /// `i6_c` must count a premise in each `sim::i6::` case with the oracle on.
