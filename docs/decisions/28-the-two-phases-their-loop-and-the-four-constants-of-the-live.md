@@ -1,31 +1,54 @@
 # The two phases, their loop and the four constants of the liveness bound
 Area: Simulation rig
 
-Decision 9 of the simulation rig's specification, as `engine.rs` and `liveness.rs` build it.
+Decision 9 of the simulation rig's specification, as `liveness.rs` builds its second half; the first half, the
+fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-idles.md`.
 
-- **The fault phase.** Before each pick the engine pushes the arrivals that are ready and applies the fault
-  plan's acts between two steps (`FaultPlan::between_steps`) at the top frame: refills in list order and clock
-  moves. The idle slice it passes marks a slot idle where its last step idled and nothing changed since: no
-  commit, acknowledgement or delivery applied, no arrival was pushed, the store clock did not move and no slot
-  was refilled. The phase ends at `engine::FAULT_BOUND`, 600 port calls, which fails nothing, or when every slot
-  is live and idles on the current state after the pushes; a crashed slot keeps the phase going until its refill.
-  A role step that acts with no port call counts one toward the bound, so a step that acts without end ends the
-  phase too.
 - **The liveness phase.** The fault plan stops (`FaultPlan::stop`), every slot takes the phase `Liveness` and
-  each crashed slot is refilled. A round takes each slot in slot order and runs its role steps until one idles.
-  After a round that changed no record version (no commit applied), the engine pushes each held arrival whose
-  condition holds; where it pushes none and a task that is neither `Done` nor `Cancelled` stores a lease expiry,
-  or an `Open` wait a deadline, that the store's time has not passed, the store clock moves one millisecond past
-  the nearest, one trace record of kind `0x0302` with the target; else the phase ends. A clock move or a push
-  starts another round.
+  each crashed slot is refilled. A round takes each slot in slot order and runs its role steps until one idles;
+  before each step the engine pushes the arrivals that are ready, as it does inside every `before`. A round that
+  applied a commit starts another round. After a round that applied none, the engine pushes each held arrival
+  whose condition holds (the closing sweep); a push made at any point of the round, before a step, inside a
+  `before` or by the closing sweep, read as a move of the world's count of pushes, starts another round. Where
+  none was made and a task that is neither `Done` nor `Cancelled` stores a lease expiry, or an `Open` wait a
+  deadline, at or after the store's time, the store clock moves one millisecond past the nearest, or onto it
+  where it is `u64::MAX`, one trace record of kind `0x0302` with the target, and another round starts; else the
+  phase ends. An instant equal to the store's time counts, since the kernel holds a lease live at its expiry, and
+  a wait whose deadline is `u64::MAX` times out at that time. The stopped plan answers every call of the phase
+  plainly, so `before` makes the store reads of a call's fault context in the fault phase alone.
 - **The bound.** `liveness::bound` is twice the sum of `PER_TASK` (8) port calls for each planned task,
   `PER_WAIT_ROW` (31) for each wait row and `PER_EFFECT_ROW` (20) for each effect row, or of `PER_ARRIVAL` (6) for
-  each arrival where the expected work plans no task. The port calls of the phase count, with each step that
-  acted with no port call. A run that reaches it fails with `liveness-bound`; the end conditions still run with
-  the oracle on, and the failure's detail holds their violations and whether the last round changed a record
-  version. The constants are the ticket's figures, taken from the contract's text before the reference kernel's
-  code stood. A run that fails at the bound while its last round changed a record version shows a constant that
-  is too small, and a later entry corrects it; one that fails with no change in its last round is a finding.
-- **The verdict.** Where the liveness phase ends below its bound, an attempt held as answered `Contended` fails
-  the run as `not-live`; else, with the oracle on, the four end conditions run once on a final snapshot with the
-  expected work. The report holds each phase's count of port calls.
+  each arrival, with `MIN_ARRIVALS` (2) arrivals at least on each source that receives one, where the expected
+  work plans no task. The port calls that reach the engine's gate count, with each step that acted with no port
+  call; `Clock::now` and `Entropy::next_u128` reach no gate and count for nothing. The engine checks the count at
+  every gated call of the phase, before the call reaches its adapter, after every step, and after a role that
+  idles before the step tries the next role: a run that reaches the bound fails with `liveness-bound`, and the
+  call at the bound is answered with a crash, so it reaches no adapter and its slot is dead. The end conditions
+  still run once with the oracle on; their premise and accepted counts join the report, and the failure's detail
+  holds their violations.
+- **What the bound's detail says.** A round changed a record version where a commit applied in it. The detail
+  names the round in progress, cut by the bound, and the last completed round, `none` where no round completed.
+  `yes` for the round in progress shows a run still writing at the bound: a constant is too small, and a later
+  entry corrects it. `no` for the round in progress with `no` or `none` for the last completed round is a
+  finding that follows A12. `no` with `yes` does not decide: a bound that fell before the round's first commit
+  and a step that acts without end both give it, and a replay of the seed tells them apart. The constants are
+  the ticket's figures, taken from the contract's text before the reference kernel's code stood.
+- **The arrival floor.** The ticket's figure of 6 for each arrival is too small for a lone arrival: one intake of
+  one delivery with a batch above one takes 14 port calls of the reference kernel's intake (two for the
+  delivery, six for its chunk and six for the closing empty chunk), past the bound of 12. One of n deliveries
+  with batch 1 takes 8n, and with a batch above one 2n and six for each chunk with one closing chunk. Twice 6 for
+  each arrival covers one backlog for every n from 2 on, and the floor of two arrivals for each source with
+  arrivals covers one lone intake on each source: 28 port calls for one arrival on each of two sources, under
+  48. The bound covers arrivals that reach the phase in at most `6 * n / 7` separate waves, since each wave can
+  end with a closing empty chunk; it promises nothing for roles outside the pump. The floor also gives a scenario
+  with no task and no arrival a bound of 24 that an idle phase does not reach. The `burst` plans of 20 to 50
+  arrivals over two sources keep their bound of 240 to 600. The cases
+  `one_arrival_held_until_the_liveness_phase_passes_below_the_bound` and
+  `one_arrival_on_each_of_two_sources_held_until_the_liveness_phase_passes_below_the_bound` run them.
+- **The verdict.** Where the liveness phase ends below its bound, the not-live check of
+  `28-a-run-that-answers-contended-without-end-is-not-live.md` runs with the oracle on and off, and `not-live`
+  stays the run's failure where an end condition also fails. With the oracle on the four end conditions run
+  once on a final snapshot with the expected work, on every exit of the phase: alone, beside `not-live` or beside
+  `liveness-bound`. With the oracle off no end condition runs and no final snapshot is built. A role step's
+  failure ends the phase at once, with no clock move and no verdict. The report holds each phase's count of port
+  calls.

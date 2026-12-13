@@ -142,8 +142,7 @@ pub fn rows(snapshot: &Snapshot, task: &Task, planned: &PlannedTask) -> Vec<RowS
 
 /// Runs `act`, which returns the class of its verb's error, unless the memory holds `attempt` on the current
 /// state. The memory holds `attempt` where `act` changed nothing, and after `Contended` with the state the
-/// attempt ended on. A state change by any slot makes `attempt` eligible to run again. The slot context records
-/// whether the answer was `Contended`, which the engine reads at the run's end.
+/// attempt ended on. A state change by any slot makes `attempt` eligible to run again.
 ///
 /// # Errors
 ///
@@ -158,9 +157,12 @@ pub fn attempt(
     }
     let before = ctx.stamp();
     let class = act(ctx)?;
-    ctx.answered(attempt, class == Some(Class::Contended));
-    if class == Some(Class::Contended) || ctx.stamp() == before {
+    if class == Some(Class::Contended) {
+        ctx.remember_contended(attempt, ctx.stamp());
+    } else if ctx.stamp() == before {
         ctx.remember(attempt, ctx.stamp());
+    } else {
+        ctx.forget(attempt);
     }
     Ok(Did::Acted)
 }

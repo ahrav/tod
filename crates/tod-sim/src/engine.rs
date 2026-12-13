@@ -14,10 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::record_store::{CommitError, Record, RecordKind, RecordStore};
+use tod_core::ports::record_store::{CommitError, Record, RecordKind, RecordStore, Versioned};
 use tod_core::predicates::{
-    Concern, ExpectedWork, RecordDiff, Snapshot, Tally, check_end, check_state, check_step, i5_e,
-    i6_c,
+    Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
     FencingToken, Key, OperationId, OperationState, SourceId, Task, TaskId, TaskState, Timestamp,
@@ -26,13 +25,13 @@ use tod_core::records::{
 use tod_core::verbs::{IntakeHealth, Lease};
 
 use crate::faults::{
-    Between, CallContext, Episode, FaultPlan, Holder, KIND_STEP_CLOCK, MAX_CLOCK_OFFSET_MS, Order,
+    Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, Order, slot_id,
 };
 use crate::ports::{
     Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, Outcome, Port, Probe, SlotId, Verb, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
-use crate::roles::{Did, Role};
+use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{Attempt, Mark, Phase, Shared, SlotContext, commit_step, registration};
@@ -76,8 +75,6 @@ struct Flight {
     applied: u32,
     /// The lease's token differed from its task's stored token at the start mark.
     stale: bool,
-    /// For a claim, the task's stored holder at the start mark.
-    prior: Option<WorkerId>,
 }
 
 /// Episode 2's watch over the stale holder's verb, from the other slot's claim to the verb's end.
@@ -101,7 +98,6 @@ struct Core {
     phase: Phase,
     /// Per slot, the count of its port calls that reached `before`.
     calls: Vec<u32>,
-    total: u32,
     /// Per phase, the port calls, and the role steps that acted with no port call.
     spent: [u32; 2],
     silent: [u32; 2],
@@ -114,7 +110,10 @@ struct Core {
     /// Per slot, the source positions its pending call may move: stored for a commit, acknowledged for an `ack`.
     positions: Vec<Vec<(SourceId, u64)>>,
     lost_acks: BTreeSet<SourceId>,
-    first_tokens: BTreeMap<TaskId, FencingToken>,
+    /// `predecessors` records the prior task holder for each slot's pending claim.
+    predecessors: Vec<Option<WorkerId>>,
+    /// `first_claims` records the token and worker from each task's first applied claim.
+    first_claims: BTreeMap<TaskId, (FencingToken, WorkerId)>,
     crashed: BTreeSet<WorkerId>,
     taken_over: BTreeSet<TaskId>,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
@@ -125,7 +124,9 @@ struct Core {
     effects: u64,
     /// `effects` with pushes, store clock moves and refills.
     changes: u64,
-    pushed: usize,
+    /// The liveness round in progress: the applied commits at its start, and whether the last completed round
+    /// changed a record version, `None` before one completed.
+    round: (u64, Option<bool>),
 }
 
 impl Core {
@@ -137,9 +138,15 @@ impl Core {
         if self.report.failure.is_some() {
             return;
         }
-        let (slot, call) = slot.map_or((Decision::NO_SLOT, self.total), |slot| {
-            (slot.0, self.calls[usize::from(slot.0)])
-        });
+        let (slot, call) = slot.map_or_else(
+            || {
+                (
+                    Decision::NO_SLOT,
+                    self.spent[0].saturating_add(self.spent[1]),
+                )
+            },
+            |slot| (slot.0, self.calls[usize::from(slot.0)]),
+        );
         self.report.trace.push(Decision {
             kind,
             slot,
@@ -184,6 +191,9 @@ pub(crate) struct Hooks {
     pub(crate) check: Option<TestCheck>,
     #[cfg(test)]
     pub(crate) watch: Option<TestWatch>,
+    /// Counts the oracle's snapshots as the engine builds them.
+    #[cfg(test)]
+    pub(crate) built: Option<Arc<AtomicU64>>,
 }
 
 /// The engine of one run: the one value behind every wrapper of the run's slots.
@@ -217,6 +227,15 @@ fn slot_index(slot: SlotId) -> usize {
     usize::from(slot.0)
 }
 
+/// The store clock may move one millisecond past `at`: a slot clock ahead of the store by the fault plan's
+/// largest offset then still mints a worker id at a refill.
+fn reachable_past(at: Timestamp) -> bool {
+    at.as_millis()
+        .checked_add(1 + MAX_CLOCK_OFFSET_MS)
+        .and_then(|ahead| WorkerId::mint(Timestamp::from_millis(ahead), 0))
+        .is_some()
+}
+
 fn text(payload: &(dyn Any + Send)) -> String {
     payload.downcast_ref::<&str>().map_or_else(
         || {
@@ -235,8 +254,8 @@ fn text(payload: &(dyn Any + Send)) -> String {
 ///
 /// # Panics
 ///
-/// Ahead of the run's catch, where the scenario holds no slot or more than `u16::MAX - 1` slots, where its
-/// profile lists an episode outside 1 to 4, and where its fixture lists a source twice.
+/// `FaultPlan::new` panics if the slot count is zero or a profile episode falls outside `1..=4`. The slot count
+/// conversion panics above `u16::MAX` slots.
 pub fn run(scenario: Scenario, case: &'static str, seed: u64, oracle: Oracle) -> Report {
     execute(scenario, case, seed, oracle, Hooks::default()).0
 }
@@ -256,11 +275,12 @@ pub(crate) fn execute(
         expected,
         profile,
     } = scenario;
-    let count = u16::try_from(slots.len()).expect("a scenario holds fewer than u16::MAX slots");
+    let count = u16::try_from(slots.len()).expect("a scenario holds at most u16::MAX slots");
     let streams = Streams::new(case, seed, count);
     let world = Arc::new(World::new(streams.ports, STORE_START, fixture));
     let plan = FaultPlan::new(seed, count, &profile, streams.fault, streams.clock);
-    let liveness_bound = crate::liveness::bound(&expected, arrivals.len());
+    let sources: BTreeSet<usize> = arrivals.iter().map(|push| push.source).collect();
+    let liveness_bound = crate::liveness::bound(&expected, arrivals.len(), sources.len());
     let words = plan.enabled().clone();
     let n = slots.len();
     let core = Core {
@@ -268,7 +288,6 @@ pub(crate) fn execute(
         report: Report::new(case, seed),
         phase: Phase::Fault,
         calls: vec![0; n],
-        total: 0,
         spent: [0; 2],
         silent: [0; 2],
         stack: Vec::new(),
@@ -278,7 +297,8 @@ pub(crate) fn execute(
         committed: vec![false; n],
         positions: vec![Vec::new(); n],
         lost_acks: BTreeSet::new(),
-        first_tokens: BTreeMap::new(),
+        predecessors: vec![None; n],
+        first_claims: BTreeMap::new(),
         crashed: BTreeSet::new(),
         taken_over: BTreeSet::new(),
         lost_send: None,
@@ -287,7 +307,7 @@ pub(crate) fn execute(
         snapshots: 0,
         effects: 0,
         changes: 0,
-        pushed: 0,
+        round: (0, None),
     };
     let run = Arc::new(Run {
         core: Mutex::new(core),
@@ -313,6 +333,12 @@ pub(crate) fn execute(
             FailureId::Panic
         };
         run.core().fail(Failure { id, detail });
+        // The handler leaks non-text payloads because their destructors could panic outside the catch.
+        if payload.is::<&str>() || payload.is::<String>() {
+            drop(payload);
+        } else {
+            std::mem::forget(payload);
+        }
     }
     let report = run.finish();
     let weak = Arc::downgrade(&run);
@@ -341,8 +367,19 @@ impl Run {
         self.liveness_bound
     }
 
-    pub(crate) const fn oracle(&self) -> Oracle {
-        self.oracle
+    pub(crate) fn in_liveness(&self) -> bool {
+        self.core().phase == Phase::Liveness
+    }
+
+    /// Starts a liveness round: `applied` is the count of applied commits at its start, and `last` says whether
+    /// the last completed round changed a record version.
+    pub(crate) fn begin_round(&self, applied: u64, last: Option<bool>) {
+        self.core().round = (applied, last);
+    }
+
+    /// The liveness round in progress, as `begin_round` set it.
+    pub(crate) fn round(&self) -> (u64, Option<bool>) {
+        self.core().round
     }
 
     pub(crate) fn applied(&self) -> u64 {
@@ -396,11 +433,13 @@ impl Run {
             hold(&self.seats, SEATS).push(Some(seat));
         }
         drop(shared);
+        // Before the first pick, the state functions judge the fixture as snapshot 1.
         if self.oracle == Oracle::On {
             self.judge(None, Rules::default());
         }
         self.fault_phase();
         crate::liveness::run(self);
+        self.release();
     }
 
     fn offset(&self, slot: SlotId) -> i64 {
@@ -452,7 +491,12 @@ impl Run {
         let mut did = Did::Idle;
         for turn in 0..count {
             let role = (seat.next + turn) % count;
-            match seat.roles[role].step(&mut seat.ctx) {
+            let stepped = seat.roles[role].step(&mut seat.ctx);
+            if seat.ctx.is_dead() || self.failed() {
+                break;
+            }
+            match stepped {
+                Ok(Did::Idle) if crate::liveness::fail_at_bound(self) => break,
                 Ok(Did::Idle) => {}
                 Ok(Did::Acted) => {
                     seat.next = role + 1;
@@ -494,12 +538,12 @@ impl Run {
                 .collect()
         };
         let mut pushed = 0;
+        let earlier = arrivals.iter().filter(|held| held.is_none()).count();
         for (ordinal, held) in arrivals.iter_mut().enumerate() {
             let Some(push) = held else { continue };
-            let already = self.core().pushed;
             let view = View {
                 world: &self.world,
-                pushed: already,
+                pushed: earlier + pushed,
                 in_flight: &in_flight,
             };
             if !(push.ready)(&view) {
@@ -510,7 +554,6 @@ impl Run {
             *held = None;
             pushed += 1;
             let mut core = self.core();
-            core.pushed += 1;
             core.changed();
             core.record(
                 None,
@@ -535,31 +578,28 @@ impl Run {
             if self.spent() >= FAULT_BOUND {
                 return;
             }
+            let now = self.world.store_time();
             let acts = {
                 let mut core = self.core();
-                let now = self.world.store_time();
                 let flags: Vec<bool> = idle.iter().map(|at| *at == Some(core.changes)).collect();
                 let acts = core.plan.between_steps(now, &flags);
-                let choices = core.plan.take_choices();
-                let episode_3 = choices.iter().any(|choice| choice.kind == KIND_STEP_CLOCK);
-                for choice in choices {
-                    core.record(choice.slot, choice.kind, choice.value);
-                }
-                (acts, episode_3)
+                core.drain();
+                acts
             };
-            let (acts, episode_3) = acts;
-            for act in &acts {
-                let act = *act;
+            for &act in &acts {
                 match act {
                     Between::Refill(slot) => {
                         idle[slot_index(slot)] = None;
                         self.refill(slot);
                     }
-                    Between::Clock(at) => self.move_store(at),
+                    Between::Clock(at) => {
+                        self.move_store(at);
+                        self.core().count(witness::EPISODE_3);
+                    }
                 }
             }
-            if episode_3 && acts.iter().any(|act| matches!(act, Between::Clock(_))) {
-                self.core().count(witness::EPISODE_3);
+            if !acts.is_empty() {
+                self.push_ready();
             }
             let (live, changes) = {
                 let core = self.core();
@@ -577,14 +617,14 @@ impl Run {
             let slot = live[usize::try_from(drawn).expect("a draw below the count fits")];
             self.record(KIND_PICK, (count << 32) | u64::from(slot.0));
             let did = self.step(slot);
-            idle[slot_index(slot)] = (did == Did::Idle).then(|| self.core().changes);
+            idle[slot_index(slot)] = (did == Did::Idle).then_some(changes);
         }
     }
 
     fn read(&self, key: &Key) -> Option<Record> {
         let row = self.world.host().record_store().get(key);
         row.expect("the in-memory store answers every read")
-            .map(|row| row.record().clone())
+            .map(Versioned::into_record)
     }
 
     fn task(&self, task: TaskId) -> Option<Task> {
@@ -597,26 +637,34 @@ impl Run {
     fn scan(&self, kind: RecordKind) -> Vec<Record> {
         let rows = self.world.host().record_store().scan(kind);
         let rows = rows.expect("the in-memory store answers every read");
-        rows.into_iter().map(|row| row.record().clone()).collect()
+        rows.into_iter().map(Versioned::into_record).collect()
     }
 
-    /// Every stored lease expiry and staleness bound, and the deadline of each `Open` wait. With `open` the
-    /// lease expiries of tasks that are neither `Done` nor `Cancelled` alone and no staleness bound.
-    pub(crate) fn instants(&self, open: bool) -> Vec<Timestamp> {
+    /// The stored instants that `phase` reads, each where `reachable_past` accepts it. For `Phase::Fault`, the
+    /// fault plan's set: every stored lease expiry and staleness bound, and the deadline of each `Open` wait.
+    /// For `Phase::Liveness`, the set that holds work back: the lease expiry of each task that is neither `Done`
+    /// nor `Cancelled`, and the deadline of each `Open` wait.
+    pub(crate) fn instants(&self, phase: Phase) -> Vec<Timestamp> {
+        let fault = phase == Phase::Fault;
+        let kinds: &[RecordKind] = if fault {
+            &[RecordKind::Task, RecordKind::Wait, RecordKind::SourceCursor]
+        } else {
+            &[RecordKind::Task, RecordKind::Wait]
+        };
         let mut instants = Vec::new();
-        for kind in [RecordKind::Task, RecordKind::Wait, RecordKind::SourceCursor] {
-            for record in self.scan(kind) {
+        for kind in kinds {
+            for record in self.scan(*kind) {
                 match record {
                     Record::Task(task) => {
                         let ended = matches!(task.state, TaskState::Done | TaskState::Cancelled);
-                        if !(open && ended) {
+                        if fault || !ended {
                             instants.extend(task.lease_expires_at);
                         }
                     }
                     Record::Wait(wait) if wait.state == WaitState::Open => {
                         instants.push(wait.deadline);
                     }
-                    Record::SourceCursor(cursor) if !open => {
+                    Record::SourceCursor(cursor) => {
                         let since = cursor.checked_at.unwrap_or(cursor.created_at);
                         let bound = since.as_millis().checked_add(cursor.stale_after_ms);
                         instants.extend(bound.map(Timestamp::from_millis));
@@ -625,23 +673,40 @@ impl Run {
                 }
             }
         }
+        instants.retain(|at| reachable_past(*at));
         instants
     }
 
-    /// The workload plan cancels the task: the first row's event of a planned task with `cancelled` is bound
-    /// to it.
+    /// `cancel_planned` identifies `task` through the first row of a plan marked `cancelled`: the row's delivery
+    /// must have exactly one event with `correlation_id == None` and `event.task == Some(task)`.
     fn cancel_planned(&self, task: TaskId) -> bool {
-        let store = self.world.host().record_store();
-        let cancelled = self
+        let mut firsts = self
             .expected
             .tasks
             .iter()
-            .filter(|planned| planned.cancelled);
-        let firsts = cancelled.filter_map(|planned| planned.rows.first());
-        firsts.into_iter().any(|row| {
-            let event = store.event_by_delivery(&row.delivery);
-            let event = event.expect("the in-memory store answers every read");
-            matches!(event.map(|row| row.record().clone()), Some(Record::Event(event)) if event.task == Some(task))
+            .filter(|planned| planned.cancelled)
+            .filter_map(|planned| planned.rows.first())
+            .peekable();
+        if firsts.peek().is_none() {
+            return false;
+        }
+        let events: Vec<_> = self
+            .scan(RecordKind::Event)
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Event(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        firsts.any(|row| {
+            let mut matching = events
+                .iter()
+                .filter(|event| event.delivery_id == row.delivery);
+            let first = matching.next();
+            let lone = matching.next().is_none();
+            first.is_some_and(|event| {
+                lone && event.correlation_id.is_none() && event.task == Some(task)
+            })
         })
     }
 
@@ -650,11 +715,14 @@ impl Run {
         match &call.keys {
             Keys::Puts(puts) => puts
                 .iter()
-                .filter_map(|key| match (key, self.read(key)) {
-                    (Key::SourceCursor(source), Some(Record::SourceCursor(cursor))) => {
-                        Some((source.clone(), cursor.position.get()))
+                .filter_map(|key| match key {
+                    Key::SourceCursor(source) => {
+                        let position = match self.read(key) {
+                            Some(Record::SourceCursor(cursor)) => cursor.position.get(),
+                            _ => 0,
+                        };
+                        Some((source.clone(), position))
                     }
-                    (Key::SourceCursor(source), _) => Some((source.clone(), 0)),
                     _ => None,
                 })
                 .collect(),
@@ -668,19 +736,8 @@ impl Run {
         }
     }
 
-    /// Runs `target`'s next role step inside the running call, and lands `reorder` where it changed an event.
-    fn nest(&self, target: SlotId) {
-        let before = self.core().effects;
-        self.step(target);
-        let mut core = self.core();
-        if core.effects != before {
-            core.plan.land(Word::Reorder);
-        }
-    }
-
-    /// Episode 2: `other` claims `task` as a frame of its own on the stack and keeps the lease. The engine then
-    /// watches the holder's verb for the witness of row 13, where the claim applied.
-    fn claim_for(&self, holder: SlotId, other: SlotId, task: TaskId) {
+    /// In episode 2, the engine runs the claim in `other`'s stack frame.
+    fn claim_for(&self, holder: SlotId, mark: Option<&Mark>, other: SlotId, task: TaskId) {
         let before = self.applied();
         let mut seat = self.take(other);
         self.core().stack.push(other);
@@ -688,37 +745,43 @@ impl Run {
             .ctx
             .call(Verb::Claim(task), None, |kernel| kernel.claim(task));
         self.core().stack.pop();
-        if let Ok(lease) = claimed {
-            seat.ctx.keep_lease(lease);
+        match claimed {
+            Ok(lease) => seat.ctx.keep_lease(lease),
+            Err(error) => {
+                let state = self.task(task).map(|held| held.state);
+                let moved = matches!(state, Some(TaskState::Done | TaskState::Cancelled));
+                if let Err(failure) = classify(&error, moved) {
+                    self.fail(failure);
+                }
+            }
         }
         self.put(other, seat);
-        let mut core = self.core();
         if self.applied() == before {
             return;
         }
-        core.plan.land(Word::Reorder);
-        let Some(Flight { mark, .. }) = core.flights.get(&holder) else {
+        let Some(mark) = mark else {
             return;
         };
-        let counter = match mark.verb {
+        let counter = match &mark.verb {
             Verb::RegisterWait(_) => witness::ROW_13_REGISTER_WAIT,
             Verb::RequestEffect(_) => witness::ROW_13_REQUEST_EFFECT,
-            _ => witness::ROW_13_DISPATCH,
+            Verb::Dispatch(_) => witness::ROW_13_DISPATCH,
+            other => {
+                panic!("episode 2 aims at register_wait, request_effect or dispatch: {other:?}")
+            }
         };
-        let Some(lease) = mark.lease.as_ref() else {
-            return;
-        };
-        let (task, token) = (lease.task, lease.token);
-        core.stale = Some(StaleWatch {
+        let lease = mark
+            .lease
+            .as_ref()
+            .expect("episode 2 aims at a fenced verb, which holds its lease");
+        self.core().stale = Some(StaleWatch {
             holder,
             counter,
-            task,
-            token,
+            task: lease.task,
+            token: lease.token,
         });
     }
 
-    /// Counts what the grant of the slot's call shows, and records the call's first effects on the engine's
-    /// state: a crash's worker, a failed or cut acknowledgement.
     fn granted(core: &mut Core, slot: SlotId, call: &Call, grant: Grant) {
         let at = slot_index(slot);
         let after_commit = std::mem::replace(&mut core.committed[at], false);
@@ -731,9 +794,6 @@ impl Run {
             (Grant::Crash, method) => {
                 if after_commit {
                     core.count(witness::CRASH_AFTER_COMMIT);
-                }
-                if let Some(worker) = core.workers[at] {
-                    core.crashed.insert(worker);
                 }
                 if method == Method::Ack {
                     core.lost_acks.extend(source);
@@ -755,6 +815,10 @@ impl Run {
 
     /// Builds the snapshot of a change, takes it as the run's last, and judges it through `evaluate`.
     fn judge(&self, fence: Option<Lease>, rules: Rules) {
+        #[cfg(test)]
+        if let Some(built) = &self.hooks.built {
+            built.fetch_add(1, Ordering::Relaxed);
+        }
         let after = Arc::new(self.world.snapshot());
         let (before, ordinal) = {
             let mut core = self.core();
@@ -779,6 +843,7 @@ impl Run {
                 ordinal,
                 &after,
                 check(before.as_deref(), &after, ordinal),
+                false,
             );
         }
         self.merge(scratch);
@@ -797,35 +862,27 @@ impl Run {
     /// The end of the run: the slots' counters join the report, and the slot table empties, so the run frees
     /// its adapters.
     fn finish(&self) -> Report {
-        let seats = std::mem::take(&mut *hold(&self.seats, SEATS));
+        self.release();
         let mut core = self.core();
-        for seat in seats.iter().flatten() {
-            let counters = seat
-                .ctx
-                .counters()
-                .iter()
-                .map(|(&name, &count)| (name, count));
-            add_all(&mut core.report.witnesses, counters);
-        }
         let mut report = std::mem::take(&mut core.report);
         report.words = core.plan.landed().clone();
         report.fault_calls = core.spent[0];
         report.liveness_calls = core.spent[1];
         drop(core);
-        drop(seats);
         report
     }
 
-    /// The attempts that the slots' memories hold as answered `Contended` on the current state, by slot.
+    /// The attempts that the slots' memories hold as answered `Contended` on the current state, in slot order
+    /// and then key order. The seats leave the slot table while their memories read the world.
     pub(crate) fn held_contended(&self) -> Vec<(SlotId, Attempt)> {
-        let seats = hold(&self.seats, SEATS);
+        let seats = std::mem::take(&mut *hold(&self.seats, SEATS));
         let mut held = Vec::new();
         for (at, seat) in seats.iter().enumerate() {
-            let slot = SlotId(u16::try_from(at).expect("a slot number fits in u16"));
             for attempt in seat.iter().flat_map(|seat| seat.ctx.held_contended()) {
-                held.push((slot, attempt));
+                held.push((slot_id(at), attempt));
             }
         }
+        *hold(&self.seats, SEATS) = seats;
         held
     }
 
@@ -847,8 +904,12 @@ impl Run {
         }
     }
 
-    /// The run's final snapshot, judged by the four end conditions with the expected work.
-    pub(crate) fn verdict(&self) -> Report {
+    /// With the oracle on, the run's final snapshot judged by the four end conditions with the expected work;
+    /// with the oracle off `None`, and no snapshot is built.
+    pub(crate) fn verdict(&self) -> Option<Report> {
+        if self.oracle == Oracle::Off {
+            return None;
+        }
         let last = self.world.snapshot();
         let ordinal = self.core().snapshots.wrapping_add(1);
         let mut scratch = Report::new("", 0);
@@ -857,7 +918,27 @@ impl Run {
             expected: &self.expected,
         };
         evaluate(&mut scratch, ordinal, &point);
-        scratch
+        Some(scratch)
+    }
+
+    /// Folds the counters of the seats in the table into the report, then drops the seats and the held
+    /// arrivals. `drive` calls it inside the run's catch, so a destructor's panic there fails the run.
+    fn release(&self) {
+        let seats = std::mem::take(&mut *hold(&self.seats, SEATS));
+        {
+            let mut core = self.core();
+            for seat in seats.iter().flatten() {
+                let counters = seat
+                    .ctx
+                    .counters()
+                    .iter()
+                    .map(|(&name, &count)| (name, count));
+                add_all(&mut core.report.witnesses, counters);
+            }
+        }
+        drop(seats);
+        let arrivals = std::mem::take(&mut *hold(&self.arrivals, ARRIVALS));
+        drop(arrivals);
     }
 }
 
@@ -871,7 +952,7 @@ struct Rules {
 
 impl Engine for Run {
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
-        if self.failed() {
+        if crate::liveness::fail_at_bound(self) {
             return Grant::Crash;
         }
         self.push_ready();
@@ -882,82 +963,116 @@ impl Engine for Run {
             .map(|flight| flight.mark.clone());
         let verb = mark.as_ref().map(|mark| &mark.verb);
         let lease = mark.as_ref().and_then(|mark| mark.lease.as_ref());
-        let stored = lease.and_then(|lease| self.task(lease.task));
-        let own = match verb {
-            Some(Verb::Claim(task) | Verb::CancelTask(task)) => Some(*task),
-            _ => lease.map(|lease| lease.task),
+        // The stopped plan answers every call of the liveness phase plainly, so its reads are made in the fault
+        // phase alone.
+        let faulting = !self.in_liveness();
+        let stored = lease
+            .filter(|_| faulting)
+            .and_then(|lease| self.task(lease.task));
+        let (delay, bounded) = {
+            let core = self.core();
+            let spent = core.spent[0].saturating_add(core.silent[0]);
+            let bounded = core.phase == Phase::Fault && spent >= FAULT_BOUND;
+            (core.plan.enabled().contains(&Word::Delay), bounded)
         };
-        let cancel_planned = own.is_some_and(|task| self.cancel_planned(task));
+        let delivery = matches!(verb, Some(Verb::Dispatch(_))) && call.method == Method::Deliver;
+        let cancel_planned =
+            faulting && delivery && lease.is_some_and(|lease| self.cancel_planned(lease.task));
         let from_intended = match verb {
-            Some(Verb::Dispatch(operation)) if call.method == Method::Commit => matches!(
-                self.read(&Key::Operation(*operation)),
-                Some(Record::Operation(held)) if held.state == OperationState::Intended
-            ),
+            Some(Verb::Dispatch(operation)) if faulting && call.method == Method::Commit => {
+                matches!(
+                    self.read(&Key::Operation(*operation)),
+                    Some(Record::Operation(held)) if held.state == OperationState::Intended
+                )
+            }
             _ => false,
         };
         let now = self.world.store_time();
-        let instants = self.instants(false);
+        let instants = if faulting && delay {
+            self.instants(Phase::Fault)
+        } else {
+            Vec::new()
+        };
         let answer = {
             let mut core = self.core();
             let at = slot_index(slot);
             core.calls[at] = core.calls[at].saturating_add(1);
-            core.total = core.total.saturating_add(1);
             let phase = core.phase_index();
             core.spent[phase] = core.spent[phase].saturating_add(1);
-            let first_holder =
-                lease.is_some_and(|lease| core.first_tokens.get(&lease.task) == Some(&lease.token));
-            let holder = lease.map(|lease| Holder {
-                lease,
-                stored_token: stored.as_ref().map(|task| task.fencing_token),
-                stored_expiry: stored
-                    .as_ref()
-                    .and_then(|task| task.lease_expires_at)
-                    .unwrap_or(lease.expires_at),
-                cancelled: stored
-                    .as_ref()
-                    .is_some_and(|task| task.state == TaskState::Cancelled),
-                first_holder,
-            });
-            let Core { plan, stack, .. } = &mut *core;
-            let ctx = CallContext {
-                slot,
-                call,
-                verb,
-                holder,
-                cancel_planned,
-                from_intended,
-                stack,
-                now,
-                instants: &instants,
-            };
-            let fired = plan.fired();
-            let answer = plan.at_call(&ctx);
-            core.drain();
-            let episode_1 = core.plan.episode() == Some(Episode::CrashBeforeDeliver);
-            if !fired
-                && core.plan.fired()
-                && episode_1
-                && let Keys::Operation(operation, _) = &call.keys
-            {
-                core.lost_send = Some((*operation, core.workers[at]));
+            if bounded {
+                // Once the fault phase's spent and silent counts total at least FAULT_BOUND, each fault-phase
+                // call still counts against the budget and receives Answer::PLAIN.
+                Answer::PLAIN
+            } else {
+                let first_claim = lease.and_then(|lease| core.first_claims.get(&lease.task));
+                let first_holder = first_claim
+                    .zip(lease)
+                    .is_some_and(|((token, _), lease)| *token == lease.token);
+                let holder = lease.zip(stored.as_ref()).and_then(|(lease, task)| {
+                    let expiry = task.lease_expires_at.filter(|at| reachable_past(*at))?;
+                    Some(Holder {
+                        lease,
+                        stored_token: Some(task.fencing_token),
+                        stored_expiry: expiry,
+                        cancelled: task.state == TaskState::Cancelled,
+                        first_holder,
+                    })
+                });
+                let Core { plan, stack, .. } = &mut *core;
+                let ctx = CallContext {
+                    slot,
+                    call,
+                    verb,
+                    holder,
+                    cancel_planned,
+                    from_intended,
+                    stack,
+                    now,
+                    instants: &instants,
+                };
+                let fired = plan.fired();
+                let answer = plan.at_call(&ctx);
+                core.drain();
+                let episode_1 = core.plan.episode() == Some(Episode::CrashBeforeDeliver);
+                if !fired
+                    && core.plan.fired()
+                    && episode_1
+                    && let Keys::Operation(operation, _) = &call.keys
+                {
+                    core.lost_send = Some((*operation, core.workers[at]));
+                }
+                if answer.grant == Grant::Crash
+                    && let Some(worker) = core.workers[at]
+                {
+                    core.crashed.insert(worker);
+                }
+                answer
             }
-            answer
         };
         if let Some(at) = answer.clock {
             self.move_store(at);
         }
         match answer.order {
-            Some(Order::Step(target)) => self.nest(target),
-            Some(Order::Claim(other, task)) => self.claim_for(slot, other, task),
+            Some(Order::Step(target)) => {
+                self.step(target);
+            }
+            Some(Order::Claim(other, task)) => self.claim_for(slot, mark.as_ref(), other, task),
             None => {}
         }
         if self.failed() {
             return Grant::Crash;
         }
         let positions = self.positions(call);
+        let predecessor = match verb {
+            Some(Verb::Claim(task)) if call.method == Method::Commit => {
+                self.task(*task).and_then(|held| held.lease_holder)
+            }
+            _ => None,
+        };
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant);
         core.positions[slot_index(slot)] = positions;
+        core.predecessors[slot_index(slot)] = predecessor;
         answer.grant
     }
 
@@ -1010,6 +1125,9 @@ impl Engine for Run {
             if changed {
                 core.effects = core.effects.wrapping_add(1);
                 core.changed();
+                if core.stack.len() > 1 {
+                    core.plan.land(Word::Reorder);
+                }
             }
             if applied && core.stack.len() > 1 && core.stack.last() == Some(&slot) {
                 core.count(witness::NESTED_COMMIT);
@@ -1038,10 +1156,14 @@ impl Engine for Run {
             if lone {
                 core.count(witness::ROW_7);
             }
-            if let (Some(task), Some(Verb::Claim(id))) = (&claimed, verb) {
-                core.first_tokens.entry(*id).or_insert(task.fencing_token);
-                let prior = core.flights.get(&slot).and_then(|flight| flight.prior);
-                if prior.is_some_and(|worker| core.crashed.contains(&worker)) {
+            if let (Some(task), Some(Verb::Claim(id)), Some(claimant)) =
+                (&claimed, verb, core.workers[at])
+            {
+                let predecessor = core.predecessors[at].take();
+                let first = (task.fencing_token, claimant);
+                let (_, first_worker) = *core.first_claims.entry(*id).or_insert(first);
+                let crashed = core.crashed.contains(&first_worker);
+                if predecessor == Some(first_worker) && claimant != first_worker && crashed {
                     core.taken_over.insert(*id);
                 }
             }
@@ -1107,14 +1229,10 @@ impl Engine for Run {
         if self.failed() {
             return;
         }
-        let stored = |task: TaskId| self.task(task);
         let stale = lease.is_some_and(|lease| {
-            stored(lease.task).is_none_or(|task| task.fencing_token != lease.token)
+            self.task(lease.task)
+                .is_none_or(|task| task.fencing_token != lease.token)
         });
-        let prior = match verb {
-            Verb::Claim(task) => stored(*task).and_then(|task| task.lease_holder),
-            _ => None,
-        };
         let mut core = self.core();
         let flight = Flight {
             mark: Mark {
@@ -1125,7 +1243,6 @@ impl Engine for Run {
             start: core.last.clone(),
             applied: 0,
             stale,
-            prior,
         };
         core.flights.insert(slot, flight);
     }
@@ -1220,8 +1337,8 @@ pub enum Point<'a> {
     },
 }
 
-/// The oracle's one evaluation entry. A change runs the three state functions on `after`; where the record
-/// difference from `before` is not empty, the four step functions and, under a fenced verb, `i6_c`; then the
+/// The oracle's one evaluation entry. A change runs the three state functions on `after`; where a stored record
+/// or its version differs from `before`, the four step functions and, under a fenced verb, `i6_c`; then the
 /// call rules it carries. A probe runs `i5_e`, and the end the four end conditions. The counts join `report`,
 /// and the first violation, where `report` holds no failure yet, becomes its failure, whose detail names every
 /// violation with the state the snapshot holds at its concern. Returns whether the point held a violation.
@@ -1236,7 +1353,7 @@ pub fn evaluate(report: &mut Report, ordinal: u64, point: &Point<'_>) -> bool {
         } => {
             let mut tally = check_state(after);
             if let Some(before) = before
-                && !RecordDiff::between(before, after).is_empty()
+                && before.records() != after.records()
             {
                 tally = tally.join(check_step(before, after));
                 if let Some((task, token)) = fence {
@@ -1254,10 +1371,11 @@ pub fn evaluate(report: &mut Report, ordinal: u64, point: &Point<'_>) -> bool {
         Point::Probe { at, source, answer } => (*at, i5_e(at, source, answer)),
         Point::End { last, expected } => (*last, check_end(last, expected)),
     };
-    fold(report, ordinal, at, tally)
+    let end = matches!(point, Point::End { .. });
+    fold(report, ordinal, at, tally, end)
 }
 
-fn fold(report: &mut Report, ordinal: u64, at: &Snapshot, tally: Tally) -> bool {
+fn fold(report: &mut Report, ordinal: u64, at: &Snapshot, tally: Tally, end: bool) -> bool {
     add_all(&mut report.premises, tally.premises);
     add_all(&mut report.accepted, tally.accepted);
     let Some(first) = tally.violations.first() else {
@@ -1266,7 +1384,7 @@ fn fold(report: &mut Report, ordinal: u64, at: &Snapshot, tally: Tally) -> bool 
     if report.failure.is_some() {
         return true;
     }
-    let id = if first.function.starts_with("end_") {
+    let id = if end {
         let mut clauses: Vec<String> = Vec::new();
         let own = tally
             .violations
