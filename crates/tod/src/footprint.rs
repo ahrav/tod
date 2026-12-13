@@ -71,12 +71,8 @@ fn mint<T>(mint: fn(Timestamp, u128) -> Option<T>, at: u64, n: u64) -> Result<T,
 ///
 /// `scopes` returns `Error::Mint` if any `ScopeId::mint` call returns `None`.
 pub fn scopes() -> Result<[ScopeId; COMPARTMENTS], Error> {
-    Ok([
-        mint(ScopeId::mint, START, 0)?,
-        mint(ScopeId::mint, START, 1)?,
-        mint(ScopeId::mint, START, 2)?,
-        mint(ScopeId::mint, START, 3)?,
-    ])
+    let scope = |n| mint(ScopeId::mint, START, n);
+    Ok([scope(0)?, scope(1)?, scope(2)?, scope(3)?])
 }
 
 struct Ids {
@@ -150,8 +146,7 @@ pub fn footprint(dir: &Path, events: usize) -> Result<Footprint, Error> {
     let blobs = FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync).map_err(Error::Blobs)?;
     let step = |at| now.store(at, Ordering::Relaxed);
     let mut tally = take_in(&records, &blobs, &step, events)?;
-    drop(records);
-    drop(blobs);
+    drop((records, blobs));
     tally.bytes = allocated(dir)?;
     Ok(tally)
 }
@@ -193,14 +188,9 @@ pub fn take_in(
             Some((cursor, version)) => (cursor, Expect::Version(version)),
             None => {
                 let scope = ids.scopes[lead.compartment as usize];
+                let (id, compartment) = (source(lead.source)?, CompartmentId::of(scope));
                 let at = Timestamp::from_millis(START + first);
-                let cursor = SourceCursor::new(
-                    source(lead.source)?,
-                    STALE_AFTER_MS,
-                    scope,
-                    CompartmentId::of(scope),
-                    at,
-                );
+                let cursor = SourceCursor::new(id, STALE_AFTER_MS, scope, compartment, at);
                 (cursor, Expect::Absent)
             }
         };
@@ -232,10 +222,8 @@ fn allocated_under(dir: &Path) -> Result<u64, Error> {
         let entry = entry.map_err(walk)?;
         let name = entry.file_name();
         let name = name.as_encoded_bytes();
-        if stores::ENGINE_SUFFIXES
-            .iter()
-            .any(|suffix| name.ends_with(suffix.as_bytes()))
-        {
+        let log = |suffix: &&str| name.ends_with(suffix.as_bytes());
+        if stores::ENGINE_SUFFIXES.iter().any(log) {
             return Err(Error::LogRemains);
         }
         let metadata = entry.metadata().map_err(walk)?;
@@ -250,7 +238,8 @@ fn allocated_under(dir: &Path) -> Result<u64, Error> {
     Ok(bytes)
 }
 
-pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
+pub fn bench(measure: &str, scratch: impl AsRef<Path>) -> ExitCode {
+    let scratch = scratch.as_ref();
     match run(measure, scratch, |dir| footprint(dir, mix::EVENTS as usize)) {
         Ok(line) => {
             println!("{line}");
