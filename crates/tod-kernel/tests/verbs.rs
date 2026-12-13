@@ -3101,6 +3101,55 @@ fn an_ill_formed_scope_or_lease_grants_nothing() {
 }
 
 #[test]
+fn a_read_by_an_actor_whose_lease_fields_are_half_set_is_denied_and_writes_nothing() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let at = rig.at();
+    let other = ScopeId::mint(at, rig.draw()).unwrap();
+    rig.put(Record::Scope(rig.scope_record(other, None, &[other])));
+    let reads_both = rig.scope_record(rig.scope, None, &[rig.scope, other]);
+    rig.put(Record::Scope(reads_both));
+    let target = Key::Scope(other);
+    let actor = TaskId::mint(at, rig.draw()).unwrap();
+    let task = Task::new(
+        actor,
+        Serves::Goal,
+        rig.scope,
+        CompartmentId::of(rig.scope),
+        at,
+    );
+    let holder = WorkerId::mint(at, rig.draw()).unwrap();
+    let expiry = Timestamp::from_millis(START + LEASE_TERM_MS);
+    let mut holder_alone = task.clone();
+    holder_alone.lease_holder = Some(holder);
+    let mut expiry_alone = task.clone();
+    expiry_alone.lease_expires_at = Some(expiry);
+    for half in [holder_alone, expiry_alone] {
+        let form = (half.lease_holder, half.lease_expires_at);
+        rig.put(Record::Task(half));
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            DENIED,
+            || rig.kernel.read(actor, &target),
+        );
+        assert_eq!(store.reads(&target), 0, "{form:?}: the target stays unread");
+    }
+    let mut leased = task;
+    (leased.lease_holder, leased.lease_expires_at) = (Some(holder), Some(expiry));
+    rig.put(Record::Task(leased));
+    assert!(matches!(
+        rig.kernel.read(actor, &target),
+        Ok(Record::Scope(_))
+    ));
+    assert_ne!(store.reads(&target), 0, "the served read loads the target");
+    assert!(
+        rig.task(actor).0.read_private,
+        "the served read commits its fact"
+    );
+}
+
+#[test]
 fn each_kernel_error_states_its_refusal_in_its_text() {
     let absent = Key::Task(TaskId::mint(Timestamp::from_millis(START), 7).unwrap());
     let texts = [
