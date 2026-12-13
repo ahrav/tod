@@ -168,10 +168,8 @@ fn check(view: &InMemoryPorts, scope: ScopeId, expected: &Expected) {
         assert!(opened, "every stored task has its event (L-3): {task:?}");
         let made = expected.tasks.iter().find(|(id, _)| *id == task.id);
         if let Some(&(_, serves)) = made {
-            let fixture = (scope, compartment, serves);
-            let stored = (task.scope, task.compartment, task.serves);
             let rule = "a known task keeps what the fixture asked for (L-3)";
-            assert_eq!(stored, fixture, "{rule}: {task:?}");
+            assert_eq!(task.serves, serves, "{rule}: {task:?}");
         }
     }
 }
@@ -2201,6 +2199,37 @@ mod oracle_controls {
                 transaction.put(row, expect)
             });
         assert_eq!(store.commit(restore), Ok(()), "the rows as bound pass");
+        let elsewhere = seeded_scope(&world.rig, world.draw());
+        let own = CompartmentId::of(scope);
+        let misplaced = [
+            ("scope", elsewhere, own),
+            ("compartment", scope, CompartmentId::of(elsewhere)),
+        ];
+        for (field, in_scope, in_compartment) in misplaced {
+            let key = DeliveryKey::new(&format!("placed-{field}")).unwrap();
+            let kind = EventKind::new("build").unwrap();
+            let arrival = Arrival::new(key, kind, vec![], field.into());
+            let event = world.rig.take_in(arrival);
+            locked(&world.expected).opened.push((event, Serves::Goal));
+            let id = TaskId::mint(at, u128::from(world.draw())).unwrap();
+            let task = Task::new(id, Serves::Goal, in_scope, in_compartment, at);
+            let bound = Event {
+                task: Some(id),
+                ..world.rig.event(event)
+            };
+            let first = Transaction::new()
+                .put(Record::Task(task.clone()), Expect::Absent)
+                .put(Record::Event(bound), version(Key::Event(event)));
+            refused(first, "a task serves what its event serves (L-3): Task {");
+            let placed = Task {
+                scope,
+                compartment: own,
+                ..task
+            };
+            let repair = Transaction::new().put(Record::Task(placed), version(Key::Task(id)));
+            let rule = "the task passes once it stands under the fixture's";
+            assert_eq!(store.commit(repair), Ok(()), "{rule} {field}");
+        }
         let alone = TaskId::mint(world.rig.at(), u128::from(world.draw())).unwrap();
         let alone = Task::new(alone, Serves::Goal, scope, CompartmentId::of(scope), at);
         let third = Transaction::new().put(Record::Task(alone), Expect::Absent);
