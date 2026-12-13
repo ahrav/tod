@@ -248,13 +248,18 @@ fn slot_index(slot: SlotId) -> usize {
     usize::from(slot.0)
 }
 
-/// A move past `at` must leave the latest slot clock inside the ID timestamp range.
-fn reachable_past(at: Timestamp, offset: i128) -> bool {
-    at.as_millis()
-        .checked_add(1)
-        .and_then(|target| u64::try_from(i128::from(target) + offset).ok())
+/// A move onto `target` must leave the latest slot clock inside the ID timestamp range.
+fn reachable(target: u64, offset: i128) -> bool {
+    u64::try_from(i128::from(target) + offset)
+        .ok()
         .and_then(|ahead| WorkerId::mint(Timestamp::from_millis(ahead), 0))
         .is_some()
+}
+
+/// A move past `at` must leave the latest slot clock inside the ID timestamp range.
+fn reachable_past(at: Timestamp, offset: i128) -> bool {
+    let past = at.as_millis().checked_add(1);
+    past.is_some_and(|target| reachable(target, offset))
 }
 
 /// Writes the run's case and seed to standard error ahead of its first step. Outside unit tests the write drops
@@ -744,14 +749,17 @@ impl Run {
         rows.into_iter().map(Versioned::into_record).collect()
     }
 
-    /// Fault moves reserve room for a refill at maximum skew. After refills stop, the furthest-ahead slot
-    /// sets the limit. When no clock can reach an `Open` wait deadline, the liveness check reports `not-live` with
-    /// that deadline.
+    /// Returns the instants the store clock may move one millisecond past, then for the liveness phase the
+    /// earliest `Open` wait deadline to move onto and the earliest one refused. Fault moves reserve room for a
+    /// refill at maximum skew. After refills stop, the furthest-ahead slot sets the limit. An `Open` wait's
+    /// deadline later than `now` that the clock can reach and cannot pass is the one to move onto, since the
+    /// kernel times a wait out with the store's time on its deadline. One that no clock can reach, or that the
+    /// clock stands on and cannot pass, is refused, and the liveness check reports `not-live` with it.
     pub(crate) fn instants(
         &self,
         phase: Phase,
         now: Timestamp,
-    ) -> (Vec<Timestamp>, Option<Timestamp>) {
+    ) -> (Vec<Timestamp>, Option<Timestamp>, Option<Timestamp>) {
         let fault = phase == Phase::Fault;
         let kinds: &[RecordKind] = if fault {
             &[RecordKind::Task, RecordKind::Wait, RecordKind::SourceCursor]
@@ -768,7 +776,9 @@ impl Run {
             i128::from(latest.as_millis()) - i128::from(now.as_millis())
         };
         let mut instants = Vec::new();
-        let mut refused = None;
+        let (mut onto, mut refused) = (None, None);
+        let earlier =
+            |held: Option<Timestamp>, at: Timestamp| Some(held.map_or(at, |old| old.min(at)));
         for kind in kinds {
             for record in self.scan(*kind) {
                 let deadline = matches!(&record, Record::Wait(_));
@@ -788,12 +798,14 @@ impl Run {
                 let Some(at) = instant else { continue };
                 if reachable_past(at, offset) {
                     instants.push(at);
+                } else if !fault && deadline && at > now && reachable(at.as_millis(), offset) {
+                    onto = earlier(onto, at);
                 } else if !fault && deadline && at >= now {
-                    refused = Some(refused.map_or(at, |old: Timestamp| old.min(at)));
+                    refused = earlier(refused, at);
                 }
             }
         }
-        (instants, refused)
+        (instants, onto, refused)
     }
 
     /// `cancel_planned` identifies `task` through the first row of a plan marked `cancelled`: the row's delivery

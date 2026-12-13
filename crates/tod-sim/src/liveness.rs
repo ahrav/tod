@@ -1,5 +1,6 @@
 //! The liveness phase: faults stop, crashed slots are refilled, and the store clock moves past each expiry and
-//! deadline that still holds work back. Then the verdict: the four end conditions on the final snapshot.
+//! deadline that still holds work back, or onto a deadline at the clock's reach. Then the verdict: the four end
+//! conditions on the final snapshot.
 
 use std::fmt::Write as _;
 
@@ -74,7 +75,8 @@ impl IntakeCost {
 
 /// `next_move` targets one millisecond past the earliest supplied instant at or after `now`, and returns `None`
 /// where every instant precedes `now` or the nearest is `u64::MAX`. The liveness phase supplies the instants that
-/// `reachable_past` accepts, so the store clock can move past each.
+/// `reachable_past` accepts, so the store clock can move past each. An `Open` wait's deadline that the clock
+/// can reach and cannot pass is a target of its own: the phase moves to the earlier of the two.
 fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
     let nearest = instants.iter().filter(|at| **at >= now).min()?;
     nearest.as_millis().checked_add(1)
@@ -113,11 +115,13 @@ pub(crate) fn run(engine: &Run) {
             continue;
         }
         let now = engine.world().store_time();
-        let (instants, refused) = engine.instants(Phase::Liveness, now);
-        let Some(next) = next_move(now, &instants) else {
+        let (instants, onto, refused) = engine.instants(Phase::Liveness, now);
+        let past = next_move(now, &instants);
+        let Some(next) = past.into_iter().chain(onto.map(Timestamp::as_millis)).min() else {
             if let Some(at) = refused {
                 let detail = format!(
-                    "the store clock cannot move past an open wait's deadline at {} ms",
+                    "an open wait is due at {} ms, where the store clock stands with the wait still open or \
+                     which it cannot reach",
                     at.as_millis()
                 );
                 conclude(engine, FailureId::NotLive, detail);

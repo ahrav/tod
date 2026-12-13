@@ -14,6 +14,13 @@ and wait deadlines before deciding whether work remains. An open wait with an un
 `not-live`; an unreachable lease expiry alone does not. A valid deadline near the upper limit of an identifier's
 timestamp can therefore release work on a run whose slots have no skew.
 
+The reach ends at the last millisecond at which the furthest-ahead slot clock still reads a time an identifier
+can hold. A wait due at that millisecond is the one departure from issue 28's rule that the clock moves one
+millisecond past an instant: no millisecond past it is in reach, and the kernel times a wait out once the
+store's time stands on its deadline, so in the liveness phase the clock moves onto the deadline itself and the
+roles run there. A wait that is still open with the clock on that deadline fails as `not-live`, and a lease
+expiry at that millisecond gets no move, since a lease is live at its expiry.
+
 For taskless runs, the planned bound remains a floor. The engine budgets eight calls per unacknowledged arrival
 at the phase boundary or later push, plus six calls for each time a source starts with or returns to a nonempty
 backlog. A source that has no unacknowledged arrival at the phase boundary but still needs the pump, since its
