@@ -3,7 +3,9 @@ Area: Workspace
 
 `tod-runner-child` names `postcard` 1.2 (resolved 1.2.0, default features off, feature `alloc`) with the core's
 own line, since a frame's body is the core's `postcard` form of one `RunRequest` or one `RunReply`, and the
-adapter encodes a reply and decodes a request with `postcard::to_allocvec` and `postcard::take_from_bytes`.
+adapter encodes a frame with `postcard::serialize_with_flavor` into a buffer of its own that refuses a body
+byte past the frame bound, and decodes a body with `postcard::take_from_bytes`; the test peer's report travels
+in a `postcard` tuple as well.
 The run's values carry their `serde` derives in the core, so no source file of the crate names `serde` and the
 manifest holds no `serde` line.
 

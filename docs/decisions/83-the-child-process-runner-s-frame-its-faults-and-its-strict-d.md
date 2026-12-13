@@ -15,8 +15,9 @@ remainder, so a decode error, a byte left over and a length of 0 are faults; a v
 decode, such as a question whose text is empty or longer than 4,096 bytes, is a decode error. The core exports
 no decode, so this rule stands in the adapter. After a fault the reader reads nothing further and hands no byte
 of that frame to a `poll`; the run ends as `Broken`. A read error counts as the end of the stream at the byte
-where it stands. For a reply, `answer` encodes the value whole and compares its body's length with the bound
-before a byte reaches the writer.
+where it stands. For a reply, `answer` encodes the value into a buffer that holds the header and refuses a
+body byte past the bound before it reserves room for that byte, so a reply over the bound is refused before a
+byte reaches the writer and its buffer never grows past one frame.
 
 A frame holds no version, request number, run or task, by decision 16 of issue #72: one pipe is one run and
 keeps order, so the host numbers the requests it reads and binds the run and the task from the run it

@@ -11,6 +11,7 @@ use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
 
 pub const REQUEST: u8 = 1;
 pub const REPLY: u8 = 2;
+/// The kind byte and the four length bytes.
 pub const HEADER_LEN: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,13 +27,13 @@ pub enum Fault {
 /// `request_frame` returns `Fault::Encode` if serialization fails or the encoded body exceeds
 /// `MAX_FRAME_BODY_LEN` bytes.
 pub fn request_frame(request: &RunRequest) -> Result<Vec<u8>, Fault> {
-    frame(REQUEST, postcard::to_allocvec(request))
+    postcard::serialize_with_flavor(request, Capped::new(REQUEST)).map_err(|_| Fault::Encode)
 }
 
 /// `reply_frame` returns `Fault::Encode` if serialization fails or the encoded body exceeds `MAX_FRAME_BODY_LEN`
 /// bytes.
 pub fn reply_frame(reply: &RunReply) -> Result<Vec<u8>, Fault> {
-    frame(REPLY, postcard::to_allocvec(reply))
+    postcard::serialize_with_flavor(reply, Capped::new(REPLY)).map_err(|_| Fault::Encode)
 }
 
 /// `read_request` returns `Ok(None)` if the stream ends before the frame's first byte.
@@ -51,17 +52,45 @@ pub fn read_reply(input: &mut impl Read) -> Result<Option<RunReply>, Fault> {
     strict(postcard::take_from_bytes(&body)).map(Some)
 }
 
-fn frame(kind: u8, body: postcard::Result<Vec<u8>>) -> Result<Vec<u8>, Fault> {
-    let body = body.map_err(|_| Fault::Encode)?;
-    if body.len() > MAX_FRAME_BODY_LEN {
-        return Err(Fault::Encode);
+/// `Capped` holds the five header bytes, then the body. It rejects a write that would exceed `MAX_FRAME_BODY_LEN`
+/// body bytes before reserving space, and `finalize` writes the body's length into the header.
+struct Capped(Vec<u8>);
+
+impl Capped {
+    fn new(kind: u8) -> Self {
+        let mut frame = Vec::with_capacity(HEADER_LEN);
+        frame.extend_from_slice(&[kind, 0, 0, 0, 0]);
+        Self(frame)
     }
-    let len = u32::try_from(body.len()).map_err(|_| Fault::Encode)?;
-    let mut frame = Vec::with_capacity(HEADER_LEN + body.len());
-    frame.push(kind);
-    frame.extend_from_slice(&len.to_le_bytes());
-    frame.extend_from_slice(&body);
-    Ok(frame)
+}
+
+impl postcard::ser_flavors::Flavor for Capped {
+    type Output = Vec<u8>;
+
+    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+        let full = HEADER_LEN + MAX_FRAME_BODY_LEN;
+        let needed = self.0.len() + data.len();
+        if needed > full {
+            return Err(postcard::Error::SerializeBufferFull);
+        }
+        if needed > self.0.capacity() {
+            let target = (self.0.capacity() * 2).clamp(needed, full);
+            self.0.reserve_exact(target - self.0.len());
+        }
+        self.0.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+        self.try_extend(&[data])
+    }
+
+    fn finalize(mut self) -> postcard::Result<Vec<u8>> {
+        let len = u32::try_from(self.0.len() - HEADER_LEN)
+            .map_err(|_| postcard::Error::SerializeBufferFull)?;
+        self.0[1..HEADER_LEN].copy_from_slice(&len.to_le_bytes());
+        Ok(self.0)
+    }
 }
 
 fn strict<T>(taken: postcard::Result<(T, &[u8])>) -> Result<T, Fault> {
@@ -99,25 +128,35 @@ fn read_body(input: &mut impl Read, kind: u8) -> Result<Option<Vec<u8>>, Fault> 
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Read};
+    use std::io::{self, Cursor, Read};
 
-    use super::{Fault, HEADER_LEN, read_reply, read_request, reply_frame, request_frame};
+    use super::{Capped, Fault, HEADER_LEN, read_reply, read_request, reply_frame, request_frame};
+    use postcard::ser_flavors::Flavor;
     use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
 
-    /// Gives the header and fails every read past it.
-    struct HeaderOnly([u8; HEADER_LEN], usize);
+    /// `Trickle` exercises `read_request`'s handling of short reads and `Interrupted` retries.
+    struct Trickle<'a>(&'a [u8], bool);
 
-    impl Read for HeaderOnly {
+    impl Read for Trickle<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let rest = &self.0[self.1..];
-            if rest.is_empty() {
-                return Err(io::Error::other("a read past the header"));
+            self.1 = !self.1;
+            if self.1 {
+                return Err(io::ErrorKind::Interrupted.into());
             }
-            let len = rest.len().min(buf.len());
-            buf[..len].copy_from_slice(&rest[..len]);
-            self.1 += len;
-            Ok(len)
+            let Some((first, rest)) = self.0.split_first() else {
+                return Ok(0);
+            };
+            buf[0] = *first;
+            self.0 = rest;
+            Ok(1)
         }
+    }
+
+    fn judged(header: [u8; HEADER_LEN]) -> (Result<Option<RunRequest>, Fault>, u64) {
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(&[0; 16]);
+        let mut input = Cursor::new(bytes);
+        (read_request(&mut input), input.position())
     }
 
     fn model(body: usize) -> RunReply {
@@ -142,10 +181,65 @@ mod tests {
         let over = u32::try_from(MAX_FRAME_BODY_LEN + 1).expect("the bound fits 32 bits");
         let [a, b, c, d] = over.to_le_bytes();
         assert_eq!(
-            read_request(&mut HeaderOnly([1, a, b, c, d], 0)),
-            Err(Fault::Length(over))
+            judged([1, a, b, c, d]),
+            (Err(Fault::Length(over)), 5),
+            "a length over the bound is refused from the header alone"
         );
+        for kind in [0, 2] {
+            assert_eq!(
+                judged([kind, 16, 0, 0, 0]),
+                (Err(Fault::Kind(kind)), 5),
+                "a wrong kind is refused from the header alone"
+            );
+        }
         assert_eq!(read_request(&mut &[1, 0, 0, 0, 0][..]), Err(Fault::Decode));
+    }
+
+    #[test]
+    fn a_capped_frame_refuses_a_byte_past_the_bound_within_its_bound() {
+        let mut frame = Capped::new(2);
+        for _ in 0..MAX_FRAME_BODY_LEN / 4096 {
+            frame
+                .try_extend(&[0; 4096])
+                .expect("a body up to the bound");
+        }
+        frame
+            .try_extend(&[0; MAX_FRAME_BODY_LEN % 4096])
+            .expect("a body at the bound");
+        assert_eq!(
+            frame.try_push(0),
+            Err(postcard::Error::SerializeBufferFull),
+            "one byte past the bound is refused"
+        );
+        assert!(
+            frame.0.capacity() <= HEADER_LEN + MAX_FRAME_BODY_LEN,
+            "the buffer never grows past one frame: {}",
+            frame.0.capacity()
+        );
+        let over = RunReply::Model(vec![0; 4 * MAX_FRAME_BODY_LEN]);
+        assert_eq!(reply_frame(&over), Err(Fault::Encode));
+    }
+
+    #[test]
+    fn a_frame_read_in_pieces_with_interruptions_decodes() {
+        let frame = [1, 3, 0, 0, 0, 7, 1, 7];
+        assert_eq!(
+            read_request(&mut Trickle(&frame, false)),
+            Ok(Some(RunRequest::ModelCall(vec![7])))
+        );
+        assert_eq!(read_request(&mut Trickle(&[], false)), Ok(None));
+        for cut in 1..frame.len() {
+            assert_eq!(
+                read_request(&mut Trickle(&frame[..cut], false)),
+                Err(Fault::Truncated),
+                "a frame cut after {cut} bytes"
+            );
+        }
+        let trailing = [1, 4, 0, 0, 0, 7, 1, 7, 0];
+        assert_eq!(
+            read_request(&mut Trickle(&trailing, false)),
+            Err(Fault::Trailing)
+        );
     }
 
     #[test]
@@ -154,5 +248,8 @@ mod tests {
         let bytes = [1, 3, 0, 0, 0, 7, 1, 7];
         assert_eq!(request_frame(&request), Ok(bytes.to_vec()));
         assert_eq!(read_request(&mut &bytes[..]), Ok(Some(request)));
+        let reply = [2, 1, 0, 0, 0, 2];
+        assert_eq!(reply_frame(&RunReply::Stepped), Ok(reply.to_vec()));
+        assert_eq!(read_reply(&mut &reply[..]), Ok(Some(RunReply::Stepped)));
     }
 }

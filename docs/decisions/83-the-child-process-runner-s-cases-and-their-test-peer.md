@@ -8,8 +8,11 @@ name, `--exact`, `--nocapture` and `--test-threads=1`, and two pairs: the seed a
 descriptor 3 and sends the harness's text to the null device. A case function first calls `peer::play` with
 its file's map from a role's name and the seed to a part: a script behind the core's `ScriptedPeer` with a hook
 behind each reply, the file's own function over the raw helpers, or a host role. A peer's report, its process
-id, environment, arguments and descriptors, travels in the bytes of a `ModelCall`, each count and length as
-four bytes, least significant first. The support file names no item of `tod-kernel`.
+id, environment, arguments and descriptors, travels in the bytes of a `ModelCall` as the `postcard` form of one
+tuple, decoded to a value that uses every byte. A peer writes only to a descriptor 3 that is a pipe. A scripted
+peer whose reply is missing or fails to decode writes a header of kind 0, so its run ends as `Broken` where the
+script's own exit ends it as `Exited`, and a stalled peer returns once its parent changes. The helper that ends
+a peer with signal 9 ends the process that calls it. The support file names no item of `tod-kernel`.
 
 Every port call of an acceptance case runs on a helper thread under a hang guard of 20 seconds, and a paced
 wait polls at 1 ms up to 20,000 idle polls, the same span; the guard turns a call that a wrong adapter blocks

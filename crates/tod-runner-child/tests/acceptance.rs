@@ -142,20 +142,20 @@ mod acceptance {
                 broken,
                 "{role}: the faulty frame ends the run as Broken and hands over no request behind request 1"
             );
+            assert!(
+                peer::gone(report.pid),
+                "{role}: the poll that observes the end leaves no process under the peer's id"
+            );
             assert_eq!(host.poll(run), Ok(broken.clone()), "{role}: the end stays");
             assert!(
-                matches!(host.answer(run, 2, RunReply::Stepped), Err(error) if error.kind() == PortErrorKind::Refused),
-                "{role}: an answer after the end is Refused"
+                matches!(host.answer(run, 1, RunReply::Stepped), Err(error) if error.kind() == PortErrorKind::Refused),
+                "{role}: an answer after the end is Refused, even under an answered number"
             );
             assert_eq!(host.stop(run), Ok(()), "{role}: stop on an ended run is Ok");
             assert_eq!(
                 host.poll(run),
                 Ok(broken),
                 "{role}: the stop keeps the first cause"
-            );
-            assert!(
-                peer::gone(report.pid),
-                "{role}: the peer's id is gone from /proc"
             );
         }
 
@@ -247,14 +247,8 @@ mod acceptance {
                 .collect();
             let host = Host::new(peer::launch(&case(ALLOWLIST), "allowlist", seed, GRACE));
             let run = run_id(1);
-            assert_eq!(host.submit(run), Ok(Submitted::New), "a fresh id is new");
-            let report = Report::of(&host.awaited(run));
+            let report = host.started(run);
             judge(&report, seed, raw, &held);
-            assert_eq!(
-                host.answer(run, 1, RunReply::Stepped),
-                Ok(()),
-                "answer 1 is accepted"
-            );
             assert_eq!(host.stop(run), Ok(()), "stop on a live run is Ok");
             assert!(peer::gone(report.pid), "the peer's id is gone from /proc");
             std::process::exit(HOST_DONE);
@@ -367,20 +361,18 @@ mod acceptance {
             let run = run_id(1);
             let report = host.started(run);
             let other = host.clone();
-            let racing = thread::spawn(move || other.stop(run));
+            let pid = report.pid;
+            let racing = thread::spawn(move || (other.stop(run), peer::gone(pid)));
+            let stopped_here = (host.stop(run), peer::gone(pid));
             assert_eq!(
-                host.stop(run),
-                Ok(()),
-                "stop on a peer that ignores its input's end is Ok"
+                stopped_here,
+                (Ok(()), true),
+                "stop on a peer that ignores its input's end is Ok and returns with the peer's id gone"
             );
             assert_eq!(
                 racing.join().expect("the racing stop returns"),
-                Ok(()),
-                "a stop beside another stop of the same run is Ok"
-            );
-            assert!(
-                peer::gone(report.pid),
-                "the stopped peer's id is gone from /proc"
+                (Ok(()), true),
+                "a stop beside another stop of the same run is Ok and returns with the peer's id gone"
             );
             assert_eq!(
                 host.poll(run),
@@ -394,6 +386,10 @@ mod acceptance {
             assert_eq!(host.submit(run), Ok(Submitted::New), "a fresh id is new");
             let first = host.awaited(run);
             let report = Report::of(&first);
+            assert!(
+                peer::live_children().contains(&report.pid),
+                "the reported id is a live child of the host"
+            );
             for _ in 0..20 {
                 thread::sleep(PACE);
                 assert_eq!(
@@ -412,10 +408,6 @@ mod acceptance {
                     request: drawn_request(&mut Draws::new(seed)),
                 },
                 "request 2 is the peer's second frame, whole"
-            );
-            assert!(
-                matches!(second, RunPoll::Asked { seq: 2, .. }),
-                "request 2 follows reply 1: {second:?}"
             );
             assert_eq!(
                 host.answer(run, 2, model_reply(second_body)),

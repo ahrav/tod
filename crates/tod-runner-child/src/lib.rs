@@ -8,6 +8,7 @@ pub mod wire;
 use std::collections::BTreeMap;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::runner::{RunEnd, RunPoll, Runner, Submitted};
@@ -17,40 +18,37 @@ use tod_core::run::RunReply;
 pub use child::Launch;
 use pump::Run;
 
-/// The check of an id, the start of its child and the record of the id are one critical section, so
-/// overlapping submissions of one free id start one child. The acceptance history is the value's own memory.
+/// `submit` holds the launch's lock from the check of the id through the record of its run, so overlapping
+/// submissions of one free id start one child; `poll`, `answer` and `stop` take the lock of the runs alone. Each
+/// `ChildRunner` keeps its accepted correlation ids until it drops, through `stop` and every end.
+///
+/// The host process must ignore `SIGPIPE`, as the Rust runtime sets before `main`: a write to a child that closed
+/// its input then returns an error, and a host with the default action of `SIGPIPE` ends itself at that write.
 pub struct ChildRunner {
-    state: Mutex<State>,
+    launch: Mutex<Launch>,
+    runs: Mutex<BTreeMap<CorrelationId, Arc<Run>>>,
 }
 
-struct State {
-    launch: Launch,
-    runs: BTreeMap<CorrelationId, Arc<Run>>,
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl ChildRunner {
     #[must_use]
     pub fn new(launch: Launch) -> Self {
         Self {
-            state: Mutex::new(State {
-                launch,
-                runs: BTreeMap::new(),
-            }),
+            launch: Mutex::new(launch),
+            runs: Mutex::new(BTreeMap::new()),
         }
     }
 
     /// Later starts use `launch`; a live run keeps its child.
     pub fn set_launch(&self, launch: Launch) {
-        self.lock().launch = launch;
-    }
-
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        *lock(&self.launch) = launch;
     }
 
     fn run(&self, correlation: CorrelationId) -> Result<Arc<Run>, PortError> {
-        self.lock()
-            .runs
+        lock(&self.runs)
             .get(&correlation)
             .cloned()
             .ok_or_else(|| PortError::new(PortErrorKind::Refused, "no accepted run under this id"))
@@ -59,7 +57,7 @@ impl ChildRunner {
 
 impl std::fmt::Debug for ChildRunner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let runs = self.lock().runs.len();
+        let runs = lock(&self.runs).len();
         f.debug_struct("ChildRunner")
             .field("runs", &runs)
             .finish_non_exhaustive()
@@ -68,12 +66,12 @@ impl std::fmt::Debug for ChildRunner {
 
 impl Runner for ChildRunner {
     fn submit(&self, correlation: CorrelationId, _task: TaskId) -> Result<Submitted, PortError> {
-        let mut state = self.lock();
-        if state.runs.contains_key(&correlation) {
+        let launch = lock(&self.launch);
+        if lock(&self.runs).contains_key(&correlation) {
             return Ok(Submitted::Duplicate);
         }
-        let run = Run::start(&state.launch)?;
-        state.runs.insert(correlation, run);
+        let run = Run::start(&launch)?;
+        lock(&self.runs).insert(correlation, run);
         Ok(Submitted::New)
     }
 
@@ -86,16 +84,20 @@ impl Runner for ChildRunner {
     }
 
     fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
-        self.run(run)?.end(RunEnd::Stopped);
-        Ok(())
+        self.run(run)?.end(RunEnd::Stopped)
     }
 }
 
+/// The drop closes every run before it reaps any, so the runs' graces pass side by side.
 impl Drop for ChildRunner {
     fn drop(&mut self) {
-        let runs = mem::take(&mut self.lock().runs);
+        let runs = mem::take(self.runs.get_mut().unwrap_or_else(PoisonError::into_inner));
         for run in runs.values() {
-            run.end(RunEnd::Stopped);
+            run.close(RunEnd::Stopped);
+        }
+        let closed = Instant::now();
+        for run in runs.values() {
+            let _ = run.finish(run.grace().saturating_sub(closed.elapsed()));
         }
     }
 }

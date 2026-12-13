@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
@@ -19,7 +20,7 @@ use std::time::Duration;
 use tod_core::port_error::PortError;
 use tod_core::ports::runner::{PeerMove, RunPoll, Runner, ScriptedPeer, Submitted};
 use tod_core::records::{CorrelationId, TaskId, Timestamp};
-use tod_core::run::{RunReply, RunRequest};
+use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
 use tod_runner_child::{ChildRunner, Launch, wire};
 
 pub const ROLE: &str = "TOD_RUNNER_CHILD_ROLE";
@@ -72,21 +73,30 @@ pub struct Peer {
     out: File,
     input: io::Stdin,
     fds: Vec<(u32, Vec<u8>)>,
+    parent: u32,
 }
 
 impl Peer {
+    /// After opening descriptor 3 for writing, the peer continues only if its metadata names a FIFO; otherwise it
+    /// exits with status 0 before its first write.
     fn open(fds: Vec<(u32, Vec<u8>)>) -> Self {
         let out = File::options()
             .write(true)
             .open("/dev/fd/3")
             .expect("the peer's descriptor 3 opens for writing");
+        let piped = out.metadata().is_ok_and(|meta| meta.file_type().is_fifo());
+        if !piped {
+            std::process::exit(0);
+        }
         Self {
             out,
             input: io::stdin(),
             fds,
+            parent: std::os::unix::process::parent_id(),
         }
     }
 
+    /// The peer writes an all-zero header on a reply read or decode failure.
     pub fn run(&mut self, mut script: Box<dyn ScriptedPeer>, mut hook: Hook) {
         let mut step = script.next(None);
         let mut replies = 0;
@@ -94,12 +104,16 @@ impl Peer {
             match step {
                 PeerMove::Ask(request) => {
                     self.send(&request);
-                    let Some(raw) = self.read_raw() else {
-                        return;
+                    let reply = self.read_raw().and_then(|raw| {
+                        let reply = wire::read_reply(&mut &raw[..]).ok().flatten()?;
+                        Some((raw, reply))
+                    });
+                    let Some((raw, reply)) = reply else {
+                        return self.write_raw(&[0; wire::HEADER_LEN]);
                     };
                     replies += 1;
                     hook(replies, &raw);
-                    step = script.next(Some(&decode_reply(&raw)));
+                    step = script.next(Some(&reply));
                 }
                 PeerMove::Exit => return,
                 PeerMove::Hang => return self.drain(),
@@ -126,12 +140,17 @@ impl Peer {
         }
     }
 
-    /// One whole reply frame with its header, or `None` at the end of the input.
+    /// `read_raw` reads the body only if the header kind is `wire::REPLY` and the body length fits in `usize` and
+    /// is at most `MAX_FRAME_BODY_LEN`. It returns the header and body together on success and `None` if a read or
+    /// check fails.
     pub fn read_raw(&mut self) -> Option<Vec<u8>> {
         let mut frame = vec![0; wire::HEADER_LEN];
         self.input.read_exact(&mut frame).ok()?;
         let len = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]);
-        frame.resize(wire::HEADER_LEN + usize::try_from(len).ok()?, 0);
+        let len = usize::try_from(len)
+            .ok()
+            .filter(|len| frame[0] == wire::REPLY && *len <= MAX_FRAME_BODY_LEN)?;
+        frame.resize(wire::HEADER_LEN + len, 0);
         self.input.read_exact(&mut frame[wire::HEADER_LEN..]).ok()?;
         Some(frame)
     }
@@ -163,10 +182,10 @@ impl Peer {
         let _ = io::copy(&mut self.input, &mut io::sink());
     }
 
-    /// Never returns; the end sequence's kill ends the process.
+    /// Reparenting releases the stalled peer on its next parent-id check.
     pub fn stall(&mut self) {
-        loop {
-            thread::sleep(Duration::from_secs(1));
+        while std::os::unix::process::parent_id() == self.parent {
+            thread::sleep(PACE);
         }
     }
 }
@@ -177,21 +196,25 @@ pub fn decode_reply(raw: &[u8]) -> RunReply {
         .expect("a whole reply frame")
 }
 
-/// Each descriptor of this process with its link's target, listed before the peer opens anything.
+/// `descriptors` pairs each descriptor number in `/proc/self/fd` with its raw link target bytes. It panics if it
+/// cannot open the directory, read an entry, parse its name as `u32`, or read its link target.
 pub fn descriptors() -> Vec<(u32, Vec<u8>)> {
     let entries = fs::read_dir("/proc/self/fd").expect("/proc/self/fd lists");
     entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let fd = entry.file_name().to_str()?.parse().ok()?;
-            let target = fs::read_link(entry.path()).ok()?;
-            Some((fd, target.into_os_string().into_vec()))
+        .map(|entry| {
+            let entry = entry.expect("each descriptor entry reads");
+            let fd = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse().ok())
+                .expect("each descriptor entry is a number");
+            let target = fs::read_link(entry.path()).expect("each descriptor's link reads");
+            (fd, target.into_os_string().into_vec())
         })
         .collect()
 }
 
-/// A peer's process id, environment, arguments and descriptors, carried in the bytes of a `ModelCall`: each
-/// count and each length as 4 bytes, least significant first, ahead of its items.
+/// `Report` uses the `postcard` tuple order `(pid, env, args, fds)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub pid: u32,
@@ -200,45 +223,23 @@ pub struct Report {
     pub fds: Vec<(u32, Vec<u8>)>,
 }
 
+type ReportForm = (
+    u32,
+    Vec<(Vec<u8>, Vec<u8>)>,
+    Vec<Vec<u8>>,
+    Vec<(u32, Vec<u8>)>,
+);
+
 impl Report {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        let put = |out: &mut Vec<u8>, value: usize| {
-            let value = u32::try_from(value).expect("a count fits 32 bits");
-            out.extend_from_slice(&value.to_le_bytes());
-        };
-        put(&mut out, self.pid as usize);
-        put(&mut out, self.env.len());
-        for (key, value) in &self.env {
-            for bytes in [key, value] {
-                put(&mut out, bytes.len());
-                out.extend_from_slice(bytes);
-            }
-        }
-        put(&mut out, self.args.len());
-        for arg in &self.args {
-            put(&mut out, arg.len());
-            out.extend_from_slice(arg);
-        }
-        put(&mut out, self.fds.len());
-        for (fd, target) in &self.fds {
-            put(&mut out, *fd as usize);
-            put(&mut out, target.len());
-            out.extend_from_slice(target);
-        }
-        out
+        postcard::to_allocvec(&(self.pid, &self.env, &self.args, &self.fds))
+            .expect("a report encodes")
     }
 
     pub fn decode(bytes: &[u8]) -> Self {
-        let mut cursor = Cursor(bytes);
-        let pid = cursor.number();
-        let env = (0..cursor.number())
-            .map(|_| (cursor.bytes(), cursor.bytes()))
-            .collect();
-        let args = (0..cursor.number()).map(|_| cursor.bytes()).collect();
-        let fds = (0..cursor.number())
-            .map(|_| (cursor.number(), cursor.bytes()))
-            .collect();
+        let ((pid, env, args, fds), rest) =
+            postcard::take_from_bytes::<ReportForm>(bytes).expect("the report decodes");
+        assert!(rest.is_empty(), "the report uses every byte");
         Self {
             pid,
             env,
@@ -259,33 +260,19 @@ impl Report {
     }
 }
 
-struct Cursor<'a>(&'a [u8]);
-
-impl Cursor<'_> {
-    fn take(&mut self, len: usize) -> &[u8] {
-        let (head, tail) = self.0.split_at(len);
-        self.0 = tail;
-        head
-    }
-
-    fn number(&mut self) -> u32 {
-        let raw = self.take(4);
-        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
-    }
-
-    fn bytes(&mut self) -> Vec<u8> {
-        let len = self.number() as usize;
-        self.take(len).to_vec()
-    }
-}
-
 /// The launch of this test binary on the one case `case` under `role`: the shell's `exec` keeps its process id
 /// for the peer, gives the peer the host's pipe as descriptor 3 and sends the harness's text to the null device.
 pub fn launch(case: &str, role: &str, seed: u64, grace: Duration) -> Launch {
+    launch_line("exec \"$0\" \"$@\" 3>&1 1>&2", case, role, seed, grace)
+}
+
+/// The shell binds `$0` to the test binary and `$1` to `case`. The caller ends `line` by executing the peer with
+/// `exec`.
+pub fn launch_line(line: &str, case: &str, role: &str, seed: u64, grace: Duration) -> Launch {
     let exe = std::env::current_exe().expect("the test binary's path");
     let mut launch = Launch::new("/bin/sh")
         .arg("-c")
-        .arg("exec \"$0\" \"$@\" 3>&1 1>&2")
+        .arg(line)
         .arg(exe)
         .arg(case);
     for flag in FLAGS {
@@ -297,8 +284,8 @@ pub fn launch(case: &str, role: &str, seed: u64, grace: Duration) -> Launch {
         .grace(grace)
 }
 
-/// Ends the process `pid` with signal 9.
-pub fn kill9(pid: u32) {
+pub fn kill9_self() {
+    let pid = std::process::id();
     let status = Command::new("/bin/sh")
         .args(["-c", "kill -9 \"$1\"", "sh", &pid.to_string()])
         .stdin(Stdio::null())
@@ -306,28 +293,54 @@ pub fn kill9(pid: u32) {
         .stderr(Stdio::null())
         .status()
         .expect("the kill's shell starts");
-    assert!(status.success(), "kill -9 {pid} succeeds");
+    panic!("kill -9 of the calling process returned: {status}");
 }
 
 pub fn gone(pid: u32) -> bool {
-    !Path::new(&format!("/proc/{pid}")).exists()
+    assert!(pid > 1, "the id {pid} names a peer");
+    !Path::new(&format!("/proc/{pid}"))
+        .try_exists()
+        .expect("the lookup in /proc succeeds")
 }
 
 /// The children of this process, each with its state letter from `/proc/<id>/stat`.
 pub fn children() -> Vec<(u32, char)> {
     let me = std::process::id();
     let entries = fs::read_dir("/proc").expect("/proc lists");
-    entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
-            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            let mut fields = stat.get(stat.rfind(')')? + 2..)?.split(' ');
-            let state = fields.next()?.chars().next()?;
-            let parent: u32 = fields.next()?.parse().ok()?;
-            (parent == me).then_some((pid, state))
-        })
-        .collect()
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.expect("each /proc entry reads");
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let stat = match fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => continue,
+            Err(error) => panic!("/proc/{pid}/stat reads: {error}"),
+        };
+        let close = stat
+            .iter()
+            .rposition(|byte| *byte == b')')
+            .expect("a stat line names its command in parentheses");
+        let rest = std::str::from_utf8(&stat[close + 1..]).expect("the stat fields are text");
+        let mut fields = rest.split_ascii_whitespace();
+        let state = fields
+            .next()
+            .and_then(|field| field.chars().next())
+            .expect("a stat line holds a state");
+        let parent: u32 = fields
+            .next()
+            .and_then(|field| field.parse().ok())
+            .expect("a stat line holds a parent");
+        if parent == me {
+            children.push((pid, state));
+        }
+    }
+    children
 }
 
 pub fn live_children() -> BTreeSet<u32> {
@@ -402,6 +415,11 @@ impl Host {
     pub fn started(&self, run: CorrelationId) -> Report {
         assert_eq!(self.submit(run), Ok(Submitted::New), "a fresh id is new");
         let report = Report::of(&self.awaited(run));
+        assert!(
+            live_children().contains(&report.pid),
+            "the reported id {} is a live child of the host",
+            report.pid
+        );
         assert_eq!(
             self.answer(run, 1, RunReply::Stepped),
             Ok(()),
@@ -412,7 +430,11 @@ impl Host {
 }
 
 pub fn task() -> TaskId {
-    TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range")
+    task_of(1)
+}
+
+pub fn task_of(draw: u128) -> TaskId {
+    TaskId::mint(Timestamp::from_millis(5), draw).expect("a time inside the id range")
 }
 
 pub fn run_id(draw: u128) -> CorrelationId {

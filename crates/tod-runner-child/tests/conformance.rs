@@ -5,7 +5,7 @@ mod peer;
 
 mod conformance {
     mod runner {
-        use std::sync::Mutex;
+        use std::sync::{Arc, Mutex};
         use std::thread;
 
         use tod_core::port_error::PortError;
@@ -13,7 +13,7 @@ mod conformance {
             PeerMove, RunPoll, Runner, ScriptedPeer, Submitted, SuiteScript, conformance,
             conformance_polls,
         };
-        use tod_core::records::{ContentHash, CorrelationId, TaskId, Timestamp};
+        use tod_core::records::{ContentHash, CorrelationId, TaskId};
         use tod_core::run::{RunReply, RunRequest};
         use tod_runner_child::ChildRunner;
 
@@ -57,13 +57,15 @@ mod conformance {
         }
 
         fn roles(role: &str, _seed: u64) -> Part {
-            match role.strip_prefix("echo-") {
-                Some(asks) => Part::script(Echo {
+            match (role, role.strip_prefix("echo-")) {
+                (_, Some(asks)) => Part::script(Echo {
                     asks: asks.parse().expect("the role names a count"),
                     replies: 0,
                     first: None,
                 }),
-                None => Part::script(Asks(role == "ask-then-hang")),
+                ("ask-then-hang", None) => Part::script(Asks(true)),
+                ("hang", None) => Part::script(Asks(false)),
+                (other, None) => panic!("no role is named {other}"),
             }
         }
 
@@ -74,16 +76,17 @@ mod conformance {
             }
         }
 
-        struct Counting<'a> {
-            inner: &'a ChildRunner,
-            new: Mutex<u32>,
+        /// Each call runs under the hang guard on a helper thread.
+        struct Counting {
+            inner: Arc<ChildRunner>,
+            new: Arc<Mutex<u32>>,
         }
 
-        impl<'a> Counting<'a> {
-            fn new(inner: &'a ChildRunner) -> Self {
+        impl Counting {
+            fn new(inner: &Arc<ChildRunner>) -> Self {
                 Self {
-                    inner,
-                    new: Mutex::new(0),
+                    inner: Arc::clone(inner),
+                    new: Arc::new(Mutex::new(0)),
                 }
             }
 
@@ -92,9 +95,10 @@ mod conformance {
             }
         }
 
-        impl Runner for Counting<'_> {
+        impl Runner for Counting {
             fn submit(&self, run: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
-                let submitted = self.inner.submit(run, task);
+                let inner = Arc::clone(&self.inner);
+                let submitted = peer::guarded("submit", move || inner.submit(run, task));
                 if submitted == Ok(Submitted::New) {
                     *self.new.lock().expect("the count's lock") += 1;
                 }
@@ -102,7 +106,8 @@ mod conformance {
             }
 
             fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
-                self.inner.poll(run)
+                let inner = Arc::clone(&self.inner);
+                peer::guarded("poll", move || inner.poll(run))
             }
 
             fn answer(
@@ -111,24 +116,22 @@ mod conformance {
                 seq: u64,
                 reply: RunReply,
             ) -> Result<(), PortError> {
-                self.inner.answer(run, seq, reply)
+                let inner = Arc::clone(&self.inner);
+                peer::guarded("answer", move || inner.answer(run, seq, reply))
             }
 
             fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
-                self.inner.stop(run)
+                let inner = Arc::clone(&self.inner);
+                peer::guarded("stop", move || inner.stop(run))
             }
-        }
-
-        fn task(draw: u128) -> TaskId {
-            TaskId::mint(Timestamp::from_millis(5), draw).expect("a time inside the id range")
         }
 
         #[test]
         fn child_process() {
             peer::play(roles);
-            let tasks = [1, 2].map(task);
+            let tasks = [1, 2].map(peer::task_of);
             let hang = || peer::launch(CASE, "hang", 0, GRACE);
-            let first = ChildRunner::new(hang());
+            let first = Arc::new(ChildRunner::new(hang()));
             let counted = Counting::new(&first);
             conformance(&counted, tasks, 1);
             assert_eq!(
@@ -136,7 +139,7 @@ mod conformance {
                 counted.count(),
                 "one live child for each id that answered New"
             );
-            let second = ChildRunner::new(hang());
+            let second = Arc::new(ChildRunner::new(hang()));
             let recounted = Counting::new(&second);
             conformance(&recounted, tasks, 1);
             assert_eq!(
@@ -163,7 +166,8 @@ mod conformance {
                         == before,
                 "every run the poll suite ended is reaped before the values drop: {after:?}"
             );
-            drop((first, second));
+            drop((counted, recounted));
+            peer::guarded("the drop of both values", move || drop((first, second)));
             assert_eq!(
                 peer::children(),
                 Vec::new(),

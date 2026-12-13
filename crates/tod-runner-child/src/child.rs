@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,7 +10,13 @@ use tod_core::port_error::{PortError, PortErrorKind};
 
 const DEFAULT_GRACE: Duration = Duration::from_secs(2);
 const PACE: Duration = Duration::from_millis(1);
+/// The system's error number for a status wait that finds no such child.
+const ECHILD: i32 = 10;
 
+/// The child runs as the host's user, in the host's working directory and process group. The `exec` closes each
+/// host descriptor marked close-on-exec; a descriptor the host inherited from its parent without that mark reaches
+/// the child. The host must close or mark such descriptors close-on-exec before `start` if they must remain
+/// private. The end sequence reaps the direct child alone.
 #[derive(Clone)]
 pub struct Launch {
     program: OsString,
@@ -19,6 +26,8 @@ pub struct Launch {
 }
 
 impl Launch {
+    /// `Command` treats `program` as a path when it holds a slash and searches a bare name on the `PATH` pair
+    /// given through `env`, falling back to the system's default search path.
     #[must_use]
     pub fn new(program: impl Into<OsString>) -> Self {
         Self {
@@ -29,18 +38,22 @@ impl Launch {
         }
     }
 
+    /// The child receives `arg` verbatim as one argument.
     #[must_use]
     pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
         self.args.push(arg.into());
         self
     }
 
+    /// A start returns `Unavailable` where `key` is empty or holds `=` or a NUL byte.
     #[must_use]
     pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
         self.env.push((key.into(), value.into()));
         self
     }
 
+    /// After closing the child's input, the end sequence waits up to `grace` for exit and kills the child if it
+    /// is still running at expiry. The default `grace` is 2 seconds.
     #[must_use]
     pub fn grace(mut self, grace: Duration) -> Self {
         self.grace = grace;
@@ -52,6 +65,13 @@ impl Launch {
     }
 
     pub(crate) fn start(&self) -> Result<(Child, ChildStdin, ChildStdout), PortError> {
+        let malformed = |key: &OsString| key.is_empty() || key.as_bytes().contains(&b'=');
+        if self.env.iter().any(|(key, _)| malformed(key)) {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "an environment name is empty or holds '='",
+            ));
+        }
         let mut child = Command::new(&self.program)
             .args(&self.args)
             .env_clear()
@@ -67,6 +87,7 @@ impl Launch {
     }
 }
 
+/// The debug form holds the argument count, the pair count and the grace alone.
 impl fmt::Debug for Launch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Launch")
@@ -85,17 +106,80 @@ pub(crate) fn unavailable(reason: &str, error: &io::Error) -> PortError {
     PortError::new(PortErrorKind::Unavailable, &detail)
 }
 
-pub(crate) fn reap(mut child: Child, grace: Duration) {
+/// `Ok` once the child is collected, or once a status wait reports that no such child stands, which sends no
+/// kill. A refused kill of a child that still runs returns its error at once and leaves `child` to the caller.
+pub(crate) fn reap(child: &mut Child, grace: Duration) -> io::Result<()> {
     let deadline = Instant::now().checked_add(grace);
     loop {
-        match child.try_wait() {
-            Ok(None) if deadline.is_none_or(|deadline| Instant::now() < deadline) => {
+        match status(child)? {
+            Some(()) => return Ok(()),
+            None if deadline.is_none_or(|deadline| Instant::now() < deadline) => {
                 thread::sleep(PACE);
             }
-            Ok(None) => break,
-            Ok(Some(_)) | Err(_) => return,
+            None => break,
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    if let Err(error) = child.kill() {
+        return match status(child)? {
+            Some(()) => Ok(()),
+            None => Err(error),
+        };
+    }
+    match child.wait() {
+        Err(error) if error.raw_os_error() != Some(ECHILD) => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// `Some` where the child has exited and is collected, or where no such child stands.
+fn status(child: &mut Child) -> io::Result<Option<()>> {
+    match child.try_wait() {
+        Ok(exited) => Ok(exited.map(drop)),
+        Err(error) if error.raw_os_error() == Some(ECHILD) => Ok(Some(())),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use super::{Launch, reap};
+
+    #[test]
+    fn a_launch_with_no_grace_set_has_two_seconds() {
+        assert_eq!(Launch::new("/bin/true").grace_of(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn reap_kills_a_child_alone_where_the_grace_expires() {
+        let mut exits = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("cat starts");
+        drop(exits.stdin.take());
+        reap(&mut exits, Duration::from_millis(200)).expect("the reap of an exiting child");
+        let status = exits.try_wait().expect("the collected status");
+        assert_eq!(
+            status.map(|status| (status.code(), status.signal())),
+            Some((Some(0), None)),
+            "a child that exits at its input's end inside the grace receives no kill"
+        );
+        let mut stalls = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("sleep starts");
+        reap(&mut stalls, Duration::ZERO).expect("the reap of a stalling child");
+        let status = stalls.try_wait().expect("the collected status");
+        assert_eq!(
+            status.and_then(|status| status.signal()),
+            Some(9),
+            "a child that outlives the grace is killed and collected"
+        );
+    }
 }
