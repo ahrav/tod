@@ -1770,6 +1770,33 @@ mod mix {
         }
 
         const CHILD: &str = "mix-bench-child=";
+        const MARK: &str = "mix-bench-child-mark\n";
+
+        // Each module includes one budget bench's source, and its `env!` shadows the built-in macro, so the
+        // included `main` reads the module's name as `CARGO_CRATE_NAME`.
+        macro_rules! budget_mains {
+            ($($name:ident),*) => {
+                $(mod $name {
+                    macro_rules! env {
+                        ("CARGO_CRATE_NAME") => {
+                            stringify!($name)
+                        };
+                    }
+                    include!(concat!("../benches/", stringify!($name), ".rs"));
+                    pub(super) fn run() {
+                        main();
+                    }
+                })*
+                const BUDGET_MAINS: [(&str, fn()); 4] = [$((stringify!($name), $name::run)),*];
+            };
+        }
+
+        budget_mains!(
+            burst_intake,
+            recovery_throughput,
+            oldest_pending_age,
+            cost_per_accepted_report
+        );
 
         fn child(name: &str) -> std::process::Output {
             const CASE: &str =
@@ -1781,6 +1808,19 @@ mod mix {
                 .expect("the child runs")
         }
 
+        fn mark() {
+            print!("{MARK}");
+            eprint!("{MARK}");
+        }
+
+        fn between(stream: &[u8]) -> String {
+            let text = String::from_utf8_lossy(stream);
+            let parts: Vec<&str> = text.split(MARK).collect();
+            assert_eq!(parts.len(), 3, "the child wrote its two marks: {text:?}");
+            assert_eq!(parts[2], "", "nothing follows the second mark: {text:?}");
+            parts[1].to_owned()
+        }
+
         #[test]
         fn a_failed_bench_writes_one_line_to_standard_error_alone() {
             let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mix-bench-child-absent");
@@ -1788,12 +1828,17 @@ mod mix {
             if let Some(name) =
                 std::env::args().find_map(|arg| arg.strip_prefix(CHILD).map(str::to_owned))
             {
-                if tod::BUDGETS.iter().any(|(budget, _)| *budget == name) {
-                    tod::print_budget_line(&name);
-                    std::process::exit(0);
-                }
-                let failed = footprint::bench(&name, &scratch) == ExitCode::FAILURE;
-                std::process::exit(if failed { 7 } else { 0 });
+                mark();
+                let code = match BUDGET_MAINS.iter().find(|(budget, _)| *budget == name) {
+                    Some((_, main)) => {
+                        main();
+                        0
+                    }
+                    None if footprint::bench(&name, &scratch) == ExitCode::FAILURE => 7,
+                    None => 0,
+                };
+                mark();
+                std::process::exit(code);
             }
             let child = child("not_a_measure");
             let out = String::from_utf8_lossy(&child.stdout);
@@ -1811,17 +1856,66 @@ mod mix {
                 lines,
                 ["the bench failed to make the run's directory: NotFound"]
             );
+            assert_eq!(
+                between(&child.stdout),
+                "",
+                "a failed bench writes nothing to standard output"
+            );
+            assert_eq!(
+                between(&child.stderr),
+                "the bench failed to make the run's directory: NotFound\n",
+                "a failed bench writes its one line to standard error and nothing else"
+            );
         }
 
         #[test]
         fn a_budget_bench_prints_its_one_line() {
-            for (name, _) in tod::BUDGETS {
+            let lines = [
+                (
+                    "burst_intake",
+                    r#"tod-measure {"measure": "burst_intake", "value": 32}"#,
+                ),
+                (
+                    "recovery_throughput",
+                    r#"tod-measure {"measure": "recovery_throughput", "value": 32}"#,
+                ),
+                (
+                    "oldest_pending_age",
+                    r#"tod-measure {"measure": "oldest_pending_age", "value": 60}"#,
+                ),
+                (
+                    "cost_per_accepted_report",
+                    r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
+                ),
+            ];
+            let budgets = tod::BUDGETS.map(|(name, _)| name);
+            assert_eq!(
+                lines.map(|(name, _)| name),
+                budgets,
+                "the case holds a line for each row of the budget table"
+            );
+            assert_eq!(
+                BUDGET_MAINS.map(|(name, _)| name),
+                budgets,
+                "the child holds the main of each budget bench"
+            );
+            for (name, literal) in lines {
                 let child = child(name);
                 let out = String::from_utf8_lossy(&child.stdout);
                 assert_eq!(child.status.code(), Some(0), "{name}: {out}");
                 let line = tod::budget_line(name).expect("a row of the budget table");
                 assert_eq!(out.matches("tod-measure").count(), 1, "{name}: {out}");
                 assert!(out.contains(&format!("{line}\n")), "{name}: {out}");
+                assert_eq!(
+                    between(&child.stdout),
+                    format!("{literal}\n"),
+                    "{name}: the bench's main writes its line to standard output and nothing else"
+                );
+                assert_eq!(
+                    between(&child.stderr),
+                    "",
+                    "{name}: the bench's main writes nothing to standard error"
+                );
             }
         }
 
