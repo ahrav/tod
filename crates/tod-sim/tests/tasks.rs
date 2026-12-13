@@ -50,6 +50,7 @@ use tod_sim::replay_cases::{ALL_WORDS, ALL_WORDS_SHAPE};
 
 /// The plan's rules over seeds 0 to 63, and seeds that failed while this file's cases were built.
 mod plan {
+    use std::collections::BTreeSet;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use tod_core::predicates::RowKind;
@@ -77,7 +78,7 @@ mod plan {
                 assert_eq!(plan.expected.tasks.len(), tasks, "{at}");
                 for (ordinal, task) in plan.tasks.iter().enumerate() {
                     assert!((1..=3).contains(&task.rows.len()), "{at}");
-                    let mut to: Vec<usize> = task
+                    let to: Vec<usize> = task
                         .rows
                         .iter()
                         .map(|row| match row {
@@ -94,9 +95,9 @@ mod plan {
                         let named = ["mail", "tracker"].map(|name| DestinationId::new(name).ok());
                         assert!(named.contains(&Some(destination(to))), "{at}");
                     }
-                    to.sort_unstable();
-                    to.dedup();
-                    assert_eq!(to.len(), task.rows.len(), "{at}: distinct destinations");
+                    let ids: BTreeSet<DestinationId> =
+                        to.iter().map(|&to| destination(to)).collect();
+                    assert_eq!(ids.len(), task.rows.len(), "{at}: distinct destinations");
                 }
                 let findings: Vec<_> = plan.tasks.iter().filter_map(|task| task.finding).collect();
                 assert_eq!(findings, (0..plan.findings).collect::<Vec<_>>(), "{at}");
