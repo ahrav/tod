@@ -30,12 +30,14 @@ wire fault and a reply that the adapter cannot encode or that passes the bound a
 
 The end sequence closes the child's input, waits until the child exits or the launch's grace passes (2 seconds
 where none is set), kills the child if it lives and reaps it. Inside the grace it learns of the exit from the
-child's line in `/proc` and waits for the status of an exited child alone; at the grace's end it sends the kill
+child's line in `/proc`, which counts only where `/proc/self` names the host, and waits for the status of an
+exited child alone; at the grace's end it sends the kill
 ahead of the status wait, as `83-the-child-process-runner-sends-its-kill-ahead-of-the-first-s.md` states with
 its measurement. It runs in the port call that first observes an
 end, `poll` or an `answer` that finds the run ended, in `stop`, in the `answer` that refuses a reply, and for each
 run when the adapter value drops, so every end leaves no process of the run unless the system refuses the
-kill or a status wait, or the killed child outlasts the attempt's deadline, where the reaper thread finishes
+kill or a status wait, a status wait reports a stop, or the killed child outlasts the attempt's deadline, where
+the reaper thread finishes
 the reap. The `answer` that refuses a reply
 records `Broken` under the same lock that judged its number, so a second answer under that number finds the run
 ended. Where the first cause is `Stopped` and the writer has yet to take an accepted reply, the input stays open
@@ -100,10 +102,13 @@ the same way, and a later call sends the kill only where no attempt sent one. `p
 `Unavailable` in each of these cases, and both `answer` calls that end a run, the one that finds the run ended
 and the one that refuses a reply, answer `Refused` with a detail that names the failed end.
 Only an exit code or a terminating signal counts as the child's collection. A traced child's stop reaches no
-status wait ahead of the kill, and the kill ends a child in a tracing stop; a stop status behind the kill gives
-the run a final `Unavailable`, as the entry on the kill's order states. A start whose reader or writer thread fails to begin ends its
+status wait ahead of the kill, since that wait is made only where `/proc/self` names the host and the child's
+line shows its exit, and the kill ends a child in a tracing stop; a stop status behind the kill gives
+the run a final `Unavailable`, and so does a stop status that a wait ahead of the kill reads all the same, with
+a detail of its own and the limit that the entry on the kill's order states. A start whose reader or writer thread fails to begin ends its
 child with no grace, since the child holds no request yet and the launch's lock stands across the start. Where
-`/proc` names a process of another parent under the child's id, the end sequence waits for the status, which
+`/proc/self` names the host and `/proc` names a process of another parent under the child's id, the end sequence
+waits for the status, which
 reports that no such child stands, and sends no kill, so a process id that
 the system reaped and gave to another process before that read receives no signal. The kill behind the last
 read of `/proc` signals the child by its process id, so the host leaves the collection of the adapter's children to the

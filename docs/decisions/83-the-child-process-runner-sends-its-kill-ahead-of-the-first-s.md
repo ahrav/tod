@@ -12,7 +12,8 @@ reported by the adapter's wait as stopped, with no `WUNTRACED`, so a wait ahead 
 with a handle that could neither kill nor collect it.
 
 The order. Inside the grace an end attempt reads `/proc/<pid>/stat` at a pace of 1 ms and waits for the child's
-status only once that line names a zombie or a process whose parent is another process than the host. A zombie
+status only once that line names a zombie or a process whose parent is another process than the host, and only
+where the link `/proc/self` names the host's own id. A zombie
 reports its exit and no stop; a zombie whose other threads run on reads as running until the grace's end. The
 wait on a process of another parent reports that no such child stands, which counts as collected and sends no
 kill, so a process id that the system reaped and gave to another process receives no signal. At the grace's end
@@ -32,7 +33,12 @@ a stopped one without a wait, and std reads it with no unsafe code and no new cr
 
 The limit of `/proc`. An entry that fails to read counts as a live child. On a host with no `/proc` an attempt
 therefore learns of no exit inside the grace: it runs for its whole grace, sends the kill and collects, inside
-the same bound. The crate's cases need `/proc` already.
+the same bound. The crate's cases need `/proc` already. A `/proc` of another PID namespace names other processes
+under the ids of the host's children, and the line of such a process, which has a parent of its own, would read
+as the exit of a live child. The reading therefore counts only where the link `/proc/self` names the id that
+the host reads of itself; under any other `/proc` an attempt runs as on a host with none, and the reaper reads
+no status of a child whose kill the system refuses. A `/proc` of another namespace whose `self` link names the
+same number as the host's own id passes this check, and no case reaches it.
 
 The measurement behind the order, on the aarch64 host (Linux 6.18, glibc 2.34, rustc 1.100.1), with a peer
 started as `python3 -c` that calls `ptrace(PTRACE_TRACEME)` through `ctypes` and sends itself `SIGSTOP`:
@@ -64,14 +70,36 @@ once the kill takes effect, until the host process exits and the system collects
 sentences on a late reap hold for every child whose wait reports its exit, which is every child of the
 measurement.
 
+A stop status ahead of the kill. The measurement's third result shows this state under the old order: the stop
+read first, `Child::kill` answering `Ok` with the peer still stopped. With the order above and the check of
+`/proc/self`, no known path of the end sequence reads one. Where a status wait inside the grace reports a stop
+all the same, std keeps it: `Child::kill` sends that child no signal from then on, and no wait of that
+`Child` returns its exit. The attempt ends there with no kill sent and none counted, and the run takes a final
+result of its own: `Unavailable` with the detail "a stop of the child was read ahead of the kill: the standard
+library signals that child no more, so it stands unkilled and uncollected". Every later `poll` and `stop` reads
+that result with no new attempt. This is a limit of the adapter: that child stands in its stop while the host
+lives, as the peers of the measurement's first result did, and the crate reaches for no process call outside
+std's `Child` to signal or collect it, since `src/` holds no unsafe code and the crate no dependency beside
+`tod-core` and `postcard`. A status operation that keeps no stop would leave such a child signalable, and std
+offers none.
+
 The cases. `tests/child.rs` gains a peer that makes the adapter its tracer and replaces itself with a shell,
 which the kernel stops at its start; the case waits for the state letter `t` in `/proc` and holds that `stop`
 answers `Ok`, that the id is gone and that a poll reads `Ended(Stopped)`, then the same peer under a second
 adapter value whose drop leaves no entry under the id. The peer's one foreign call, `ptrace`, stands in the
-test support file, since std has no call for it and `src/` forbids unsafe code. Three unit cases hold the
+test support file, since std has no call for it and `src/` forbids unsafe code.
+Three unit cases hold the
 pieces: a wait status built with `ExitStatusExt::from_raw` for a stop (`0x137f`, `0x057f`) or a continue
 (`0xffff`) classifies as stopped, and an exit code or a terminating signal as collected; a `stat` line shows an
 exit by the state `Z` or by another parent, with a command name that holds a parenthesis; and a stop status
 given to the reaper's entry of a killed child takes the entry out and leaves the final result, which a later
 `poll` and `stop` read. No case drives a stop status out of a real wait behind a kill, since the kernel of the
 measurement gave none.
+
+The cases of the check on `/proc/self`. Two unit cases hold them. A `stat` line of a
+zombie or of another parent shows no exit where the target given for `/proc/self` names another id than the
+host's, is no number or is absent. A stop status given to an end attempt inside its grace, through a `cfg(test)`
+flag of the status read, ends the attempt with no kill sent and none counted and leaves the result of a stop
+ahead of the kill, which a later `poll` and `stop` read with no new attempt; in a run that counts a kill of an
+earlier attempt the same status leaves the result of a stop behind the kill.
+No case drives a stop status out of a real wait ahead of a kill.

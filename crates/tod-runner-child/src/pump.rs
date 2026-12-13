@@ -94,6 +94,13 @@ fn stuck() -> PortError {
     )
 }
 
+fn stopped_ahead() -> PortError {
+    PortError::new(
+        PortErrorKind::Unavailable,
+        "a stop of the child was read ahead of the kill: the standard library signals that child no more, so it stands unkilled and uncollected",
+    )
+}
+
 fn refusal_after_cleanup(reason: &str, cleanup: Result<(), PortError>) -> PortError {
     match cleanup {
         Ok(()) => refused(reason),
@@ -254,7 +261,8 @@ impl Run {
     /// `finish` makes one end attempt, or returns with the attempt at work. The first attempt waits out `grace`
     /// and a later one waits for none; each ends by its deadline, `reap_bound` behind the grace's end, and sends the
     /// kill only where no attempt sent one. A killed child that stands at the deadline goes to the reaper thread,
-    /// and the call returns `Unavailable`. A refused kill or status wait leaves the child with the run.
+    /// and the call returns `Unavailable`. A refused kill or status wait leaves the child with the run. A stop status
+    /// read during the grace period ends the attempt before the kill.
     pub(crate) fn finish(
         self: &Arc<Self>,
         grace: Duration,
@@ -313,6 +321,7 @@ impl Run {
             }
             Outcome::Late => Err(self.hand_over(&mut state, process)),
             Outcome::Stuck => Err(stuck()),
+            Outcome::StoppedAhead => Err(stopped_ahead()),
         };
         state.unended = result.clone().err();
         let _ = attempt.result.set(result.clone());
@@ -696,6 +705,68 @@ mod tests {
         roles::guarded("the stop", move || run.end(RunEnd::Stopped))
             .expect("a later attempt kills and reaps the child");
         assert!(roles::gone(pid), "the stop reaps the child");
+    }
+
+    #[test]
+    fn a_stop_read_inside_the_grace_sends_no_kill_and_leaves_a_final_result() {
+        for (sent, detail) in [
+            (
+                0,
+                "a stop of the child was read ahead of the kill: the standard library signals that child no more, so it stands unkilled and uncollected",
+            ),
+            (
+                1,
+                "the killed child reported a stop: it is dead or dying, and its process entry stays until the host exits",
+            ),
+        ] {
+            let launch = Launch::new("/bin/sh")
+                .grace(Duration::from_millis(200))
+                .expect("a grace inside the bound");
+            let run = Run::start(&launch, reaper()).expect("the shell starts");
+            let pid = run.pid().expect("the run holds its child");
+            run.close(RunEnd::Stopped);
+            run.preset(sent, sent);
+            let mut paces = 0;
+            while !child::exited(pid) {
+                paces += 1;
+                assert!(paces < BOUND, "the shell exits at its input's end");
+                thread::sleep(PACE);
+            }
+            let ended = {
+                let run = Arc::clone(&run);
+                roles::guarded("the attempt", move || {
+                    child::STOP_READ.with(|stop| stop.set(true));
+                    run.finish(run.grace(), REAP_BOUND)
+                })
+            };
+            assert!(
+                matches!(&ended, Err(error) if error.kind() == PortErrorKind::Unavailable
+                    && error.detail() == detail),
+                "a stop status read inside the grace of a run that sent {sent} kills ends the attempt with the result that names it: {ended:?}"
+            );
+            let attempt = *run.trace().last().expect("the attempt is recorded");
+            assert_eq!(
+                (attempt.killed, counts(&run)),
+                (None, (sent + 1, sent)),
+                "the attempt that read the stop sends no kill and counts none: {attempt:?}"
+            );
+            for call in ["poll", "stop"] {
+                let later = Arc::clone(&run);
+                let read = roles::guarded("a later call", move || match call {
+                    "poll" => later.poll().map(|_| ()),
+                    _ => later.end(RunEnd::Stopped),
+                });
+                assert_eq!(
+                    read, ended,
+                    "a later {call} reads the final result of the stop"
+                );
+            }
+            assert_eq!(
+                counts(&run),
+                (sent + 1, sent),
+                "the later calls make no attempt and count no kill"
+            );
+        }
     }
 
     #[test]
