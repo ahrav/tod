@@ -28,6 +28,9 @@ mod oracle_regressions;
 mod progress;
 mod waves;
 
+#[path = "../../tests/support/nested_panic.rs"]
+mod nested;
+
 type Stepped = Result<Did, crate::report::Failure>;
 
 /// A role step of a test's own.
@@ -823,7 +826,7 @@ fn nesting(
 
 #[test]
 fn nested_panic_fixture() {
-    let case = crate::cli::NESTED_PANIC;
+    let case = nested::NESTED_PANIC;
     if let Err(text) = crate::report::run_case(
         &[case],
         case.name,
@@ -836,9 +839,9 @@ fn nested_panic_fixture() {
 
 #[test]
 fn the_nested_panic_fixture_replays_its_seed_and_digest() {
-    let case = crate::cli::NESTED_PANIC;
+    let case = nested::NESTED_PANIC;
     let (report, weak) = execute(
-        crate::cli::nested_panic(),
+        nested::nested_panic(),
         case.name,
         1,
         Oracle::On,
@@ -1538,16 +1541,29 @@ fn a_settled_wait_edited_at_the_same_version_fails_i3_c() {
     );
 }
 
-/// Commits one step that handles the first event under the lease, marked with a lease whose token is one past
-/// the stored one, so the store applies the commit while the mark names a stale fence.
-fn misfenced() -> Scenario {
+/// When `stale` is true, the mark uses `lease.token.successor()`, but the store applies the commit under `lease`.
+/// On later invocations, the role can dispatch an `Intended` operation from any step for `lease.task`.
+fn sends_and_continues(stale: bool) -> Scenario {
     let mut done = false;
     let role = holder(move |ctx, event, lease| {
         if done {
-            return None;
+            let snapshot = ctx.world().snapshot();
+            let intended = tod_core::records::OperationState::Intended;
+            let mut held = snapshot.operations();
+            let operation = held
+                .find(|op| op.task == lease.task && op.state == intended)?
+                .id;
+            let sent = ctx.call(Verb::Dispatch(operation), Some(&lease), |kernel| {
+                kernel.dispatch(&lease, operation)
+            });
+            return Some(taken(sent.map(|_| ())));
         }
         done = true;
-        let token = lease.token.successor().expect("a later token");
+        let token = if stale {
+            lease.token.successor().expect("a later token")
+        } else {
+            lease.token
+        };
         let marked = Lease::new(lease.task, token, lease.expires_at);
         let step = Step::new(
             vec![event],
@@ -1573,7 +1589,7 @@ fn misfenced() -> Scenario {
 
 #[test]
 fn a_commit_applied_under_a_stale_fenced_mark_fails_i6_c() {
-    let report = run(misfenced(), CASE, 0, Oracle::On);
+    let report = run(sends_and_continues(true), CASE, 0, Oracle::On);
     let failure = report.failure.as_ref().expect("i6_c fails the run");
     assert_eq!(
         failure.id,
@@ -1582,6 +1598,18 @@ fn a_commit_applied_under_a_stale_fenced_mark_fails_i6_c() {
         failure.detail
     );
     assert!(report.premises["i6_c"] >= 1);
+}
+
+#[test]
+fn a_continuing_step_with_a_destination_and_no_wait_passes_i1_f() {
+    let report = run(sends_and_continues(false), CASE, 0, Oracle::On);
+    passed(&report);
+    assert_eq!(
+        report.premises.get("commit_step"),
+        Some(&1),
+        "{}",
+        report.line()
+    );
 }
 
 #[test]
