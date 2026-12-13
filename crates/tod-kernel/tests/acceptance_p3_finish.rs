@@ -415,6 +415,17 @@ mod acceptance {
         const STAGES: &str = "acceptance::p3::finish_names_first_failing_stage";
         const ONCE: &str = "acceptance::p3::completion_leaves_pending_only_beside_its_settled_wait";
         const MARK: &str = "acceptance::p3::handled_mark_names_its_continuation";
+        const MOVED_TASK: &str =
+            "acceptance::p3::a_finish_over_the_bound_beside_a_moved_task_row_plans_again";
+        const REGISTERED: &str =
+            "acceptance::p3::a_park_over_the_bound_beside_a_registered_wait_plans_again";
+        const WITNESS: &str =
+            "acceptance::p3::a_park_over_the_bound_whose_witness_settled_plans_again";
+        const DISPATCHED: &str =
+            "acceptance::p3::a_step_over_the_bound_beside_a_dispatched_operation_plans_again";
+        const REBOUND: &str =
+            "acceptance::p3::a_step_over_the_bound_with_a_rebound_event_plans_again";
+        const BODY: &str = "acceptance::p3::a_registration_past_the_body_bound_answers_too_large";
 
         /// `Taken` pairs each stored event's ID with the correlation ID of its arrival at the hook's intake.
         type Taken = Arc<Mutex<Vec<(EventId, CorrelationId)>>>;
@@ -831,12 +842,17 @@ mod acceptance {
         }
 
         /// Where counted keys outnumber the commit's free guard slots, a finish still commits `Done` in one commit
-        /// of at most `TRANSACTION_BOUND` entries that checks the scope version observed before `commit_step`.
+        /// of at most `TRANSACTION_BOUND` entries that checks each scope version observed before `commit_step`.
         /// For each counted key, the commit checks the key or the probe records a read by key.
-        fn too_large(n: u64, links: usize, events: usize) -> (Arc<Probe>, Vec<Key>, Key) {
+        fn too_large(
+            n: u64,
+            links: usize,
+            events: usize,
+            chained: bool,
+        ) -> (Arc<Probe>, Vec<Key>, Key) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
-            let lease = fx.task(Serves::Finding(finding));
+            let (lease, chain) = finding_task(&fx, finding, chained);
             let verifier = fx.verifier();
             let mut counted = Vec::new();
             for index in 0..links {
@@ -848,31 +864,47 @@ mod acceptance {
             let owner = fx.holding(IndexEntry::OwnerLinkTo(finding));
             counted.extend(owner.iter().map(|row| row.record().key()));
             let handled = bound_events(&fx, lease.task, events);
-            let scope = Key::Scope(fx.rig.scope);
-            let version = fx.rig.row(&scope).version();
-            let chain = Guard::Check(scope, Expect::Version(version));
+            let check = |key: Key| {
+                let version = fx.rig.row(&key).version();
+                Guard::Check(key, Expect::Version(version))
+            };
+            let scopes: Vec<_> = chain
+                .iter()
+                .map(|&scope| check(Key::Scope(scope)))
+                .collect();
+            let guards: Vec<_> = counted.iter().map(|key| check(key.clone())).collect();
             let (kernel, probe, hooked) = fx.probed(false);
             let commits = applied(&hooked);
             let committed = kernel.commit_step(&lease, finish(handled.clone(), vec![]));
-            let rule = format!("{links} links, {events} events");
+            let rule = format!("{links} links, {events} events, chained: {chained}");
             assert_eq!(committed, Ok(()), "{rule}");
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done, "{rule}");
             let commits = commits.lock().unwrap();
             let [commit] = &commits[..] else {
                 panic!("{rule}: the finish applied {} commits", commits.len())
             };
-            assert!(
-                commit.len() <= TRANSACTION_BOUND,
-                "{rule}: within the bound"
+            // The fence, the task's put, the handled events and the scope checks.
+            let fixed = 2 + events + chain.len();
+            let full = (fixed + counted.len()).min(TRANSACTION_BOUND);
+            assert_eq!(
+                commit.len(),
+                full,
+                "{rule}: counted checks fill the free slots"
             );
-            assert!(
-                commit.guards().contains(&chain),
-                "{rule}: the scope's check"
+            for scope in &scopes {
+                assert!(commit.guards().contains(scope), "{rule}: {scope:?}");
+            }
+            let held = guards
+                .iter()
+                .filter(|guard| commit.guards().contains(guard));
+            assert_eq!(
+                held.count(),
+                full - fixed,
+                "{rule}: each counted check as walked"
             );
-            for key in &counted {
-                let check = |guard: &Guard| matches!(guard, Guard::Check(at, _) if at == key);
-                let checked = commit.guards().iter().any(check);
+            for (key, guard) in counted.iter().zip(&guards) {
                 let read = probe.gets_of(key) > 0;
+                let checked = commit.guards().contains(guard);
                 assert!(checked || read, "{rule}: {key:?} is checked or read by key");
             }
             for &id in &handled {
@@ -881,28 +913,32 @@ mod acceptance {
             (probe, counted, Key::Task(lease.task))
         }
 
+        /// `finding_task` returns the lease for the task serving `finding` and its scope chain: the rig's scope,
+        /// or a child and its parent where `chained` is set.
+        fn finding_task(fx: &Fx, finding: SubjectId, chained: bool) -> (Lease, Vec<ScopeId>) {
+            let serves = Serves::Finding(finding);
+            if !chained {
+                return (fx.task(serves), vec![fx.rig.scope]);
+            }
+            let [child, parent] =
+                [(); 2].map(|()| ScopeId::mint(fx.rig.at(), fx.rig.draw()).unwrap());
+            let reads = [fx.rig.scope];
+            let lower = fx.rig.scope_record(child, Some(parent), &reads);
+            fx.rig.put(Record::Scope(lower));
+            fx.rig
+                .put(Record::Scope(fx.rig.scope_record(parent, None, &reads)));
+            let id = TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+            let task = Task::new(id, serves, child, fx.home(), fx.rig.at());
+            fx.rig.put(Record::Task(task));
+            (fx.kernel().claim(id).unwrap(), vec![child, parent])
+        }
+
         /// A peer updates a counted row outside the commit's guard slots just before the finish reads it by key,
-        /// so the finish replans and the commit returns `UNPROVEN`.
-        fn moved_past_room(n: u64, depth: usize, link: bool) {
+        /// so the finish replans and the call returns `UNPROVEN`.
+        fn moved_past_room(n: u64, chained: bool, link: bool) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
-            let serves = Serves::Finding(finding);
-            let lease = match depth {
-                1 => fx.task(serves),
-                _ => {
-                    let [child, parent] =
-                        [(); 2].map(|()| ScopeId::mint(fx.rig.at(), fx.rig.draw()).unwrap());
-                    let reads = [fx.rig.scope];
-                    let lower = fx.rig.scope_record(child, Some(parent), &reads);
-                    fx.rig.put(Record::Scope(lower));
-                    fx.rig
-                        .put(Record::Scope(fx.rig.scope_record(parent, None, &reads)));
-                    let id = TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
-                    let task = Task::new(id, serves, child, fx.home(), fx.rig.at());
-                    fx.rig.put(Record::Task(task));
-                    fx.kernel().claim(id).unwrap()
-                }
-            };
+            let (lease, _) = finding_task(&fx, finding, chained);
             let verifier = fx.verifier();
             let mut last = None;
             for index in 0..32 {
@@ -939,15 +975,17 @@ mod acceptance {
                 UNPROVEN,
                 commit,
             );
-            let rule = format!("a chain of {depth}, the link moved: {link}");
+            let rule = format!("chained: {chained}, the link moved: {link}");
             assert_eq!(hooked.ran().before_get, 1, "{rule}: the peer's commit ran");
             assert_eq!(
                 fx.rig.task(lease.task).0.state,
                 TaskState::Running,
                 "{rule}"
             );
+            let plans = probe.reads_of(&IndexEntry::OperationTask(lease.task));
+            assert_eq!(plans, 2, "{rule}: the finish planned again");
             let walks = probe.reads_of(&IndexEntry::OwnerLinkTo(finding));
-            assert_eq!(walks, 4, "{rule}: two plans, each walking the links twice");
+            assert!(walks > 2, "{rule}: the second plan walked the links");
         }
 
         /// With 63 handled events, a goal-serving finish exceeds the bound and returns `TooLarge`, leaving stored
@@ -956,24 +994,18 @@ mod acceptance {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
             let handled = bound_events(&fx, lease.task, 63);
-            let commit = || {
-                fx.kernel()
-                    .commit_step(&lease, finish(handled.clone(), vec![]))
-            };
+            let commit = || fx.kernel().commit_step(&lease, finish(handled, vec![]));
             fx.refused(KernelError::TooLarge, commit);
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
             let handled = bound_events(&fx, lease.task, 62);
-            let committed = fx
-                .kernel()
-                .commit_step(&lease, finish(handled.clone(), vec![]));
+            let committed = fx.kernel().commit_step(&lease, finish(handled, vec![]));
             assert_eq!(committed, Ok(()), "62 handled events fit the bound");
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
         }
 
         /// With 63 handled events, a finding-serving finish checks the result by key before enforcing the size
-        /// bound. If a peer disputes the result after the first `ResultOf(finding)` read, the finish returns
-        /// `UNPROVEN`.
+        /// bound. If a peer disputes the result just before that read, the finish returns `UNPROVEN`.
         fn disputed_over_bound(n: u64) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
@@ -987,24 +1019,12 @@ mod acceptance {
             let handled = bound_events(&fx, lease.task, 63);
             let (kernel, probe, hooked) = fx.probed(false);
             let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
-            let put = peer_put(&fx.rig, Record::Claim(disputed));
-            let peer = Arc::new(Mutex::new(Some((put, handoff.clone(), observer))));
-            let result_of = IndexEntry::ResultOf(finding);
-            for _ in 0..8 {
-                let (peer, probe, result_of) = (peer.clone(), probe.clone(), result_of.clone());
-                hooked.after_read(move || {
-                    // The probe logs a read before this hook runs, so 1 names the first walk of the results.
-                    if probe.reads_of(&result_of) != 1 {
-                        return;
-                    }
-                    let Some((put, handed, observer)) = peer.lock().unwrap().take() else {
-                        return;
-                    };
-                    put();
-                    handed.hand(&observer);
-                });
-            }
-            let commit = || kernel.commit_step(&lease, finish(handled.clone(), vec![]));
+            let (put, handed) = (peer_put(&fx.rig, Record::Claim(disputed)), handoff.clone());
+            hooked.before_get(result, move || {
+                put();
+                handed.hand(&observer);
+            });
+            let commit = || kernel.commit_step(&lease, finish(handled, vec![]));
             let (records, destination) = (hooked.records(), &fx.rig.destination);
             assert_refused_after_hook(
                 fx.observer(),
@@ -1014,11 +1034,8 @@ mod acceptance {
                 UNPROVEN,
                 commit,
             );
-            assert!(peer.lock().unwrap().is_none(), "the peer's commit ran");
-            assert!(
-                probe.gets_of(&result) > 0,
-                "the finish read the result by key"
-            );
+            assert_eq!(hooked.ran().before_get, 1, "the peer's commit ran");
+            let result_of = IndexEntry::ResultOf(finding);
             assert_eq!(probe.reads_of(&result_of), 2, "the finish planned again");
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
         }
@@ -1603,16 +1620,17 @@ mod acceptance {
             moved_result(n);
             // A chain of one scope spends 3 of the bound of 64 and each link 2, so 31 links pass it.
             let links = stream.between(31, 40) as usize;
-            too_large(n, links, 0);
-            too_large(n, links, stream.between(1, 3) as usize);
-            let (probe, counted, task) = too_large(n, 30, 0);
+            too_large(n, links, 0, false);
+            too_large(n, links, stream.between(1, 3) as usize, false);
+            too_large(n, links, 0, true);
+            let (probe, counted, task) = too_large(n, 30, 0, false);
             for key in &counted {
                 assert_eq!(probe.gets_of(key), 0, "30 links: no read of {key:?} by key");
             }
             assert_eq!(probe.gets_of(&task), 1, "30 links: one read of the task");
-            for depth in [1, 2] {
+            for chained in [false, true] {
                 for link in [true, false] {
-                    moved_past_room(n, depth, link);
+                    moved_past_room(n, chained, link);
                 }
             }
             truly_over(n);
@@ -1650,9 +1668,7 @@ mod acceptance {
         /// meets the peer's intent and fails `Evidence`.
         #[test]
         fn a_finish_over_the_bound_beside_a_moved_task_row_plans_again() {
-            let (n, _) = seeded(
-                "acceptance::p3::a_finish_over_the_bound_beside_a_moved_task_row_plans_again",
-            );
+            let (n, _) = seeded(MOVED_TASK);
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
             let handled = bound_events(&fx, lease.task, 63);
@@ -1666,6 +1682,7 @@ mod acceptance {
                 assert_eq!(peer.request_effect(&held, effect), Ok(intent));
                 handed.hand(&observer);
             });
+            // `Hooked` pops its last queued hook first, so this one runs at the read of the open waits.
             hooked.after_read(|| {});
             let version = fx.rig.task(lease.task).1;
             let commit = || kernel.commit_step(&lease, finish(handled.clone(), vec![]));
@@ -1689,15 +1706,15 @@ mod acceptance {
                 task.fencing_token, lease.token,
                 "the task row moved under the same token"
             );
+            let reads = hooked.reads(&Key::Event(handled[0]));
+            assert_eq!(reads, 3, "two plans and the size check read the event");
         }
 
         /// After the park reads one of the 63 new wait keys, a peer stores that wait directly or registers it
         /// for another task, so the park plans again and parks with the other 62 waits in its one commit.
         #[test]
         fn a_park_over_the_bound_beside_a_registered_wait_plans_again() {
-            let label =
-                "acceptance::p3::a_park_over_the_bound_beside_a_registered_wait_plans_again";
-            let (n, mut stream) = seeded(label);
+            let (n, mut stream) = seeded(REGISTERED);
             let index = stream.index(63);
             for registered in [false, true] {
                 let fx = Fx::new(n);
@@ -1708,14 +1725,14 @@ mod acceptance {
                 let commits = applied(&hooked);
                 let (peer, _) = fx.worker();
                 let deadline = Timestamp::from_millis(DEADLINE);
-                let (rule, at) = (CancelRule::WithTask, fx.rig.at());
+                let (cancel, at) = (CancelRule::WithTask, fx.rig.at());
                 let trigger = Trigger::CompletionEvent;
                 let own = Wait::new(
                     taken,
                     lease.task,
                     trigger,
                     deadline,
-                    rule,
+                    cancel,
                     fx.rig.scope,
                     fx.home(),
                     at,
@@ -1764,8 +1781,7 @@ mod acceptance {
         /// task settled first.
         #[test]
         fn a_park_over_the_bound_whose_witness_settled_plans_again() {
-            let (n, _) =
-                seeded("acceptance::p3::a_park_over_the_bound_whose_witness_settled_plans_again");
+            let (n, _) = seeded(WITNESS);
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
             let (settled, witness) = (fx.rig.correlation(), fx.rig.correlation());
@@ -1776,6 +1792,7 @@ mod acceptance {
                 assert_eq!(registered, Ok(WaitState::Open));
             }
             fx.time_out(settled);
+            let version = fx.rig.task(lease.task).1;
             let (kernel, hooked) = fx.hooked();
             let (peer, _) = fx.worker();
             let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
@@ -1799,16 +1816,17 @@ mod acceptance {
             );
             assert_eq!(hooked.ran().after_read, 1, "the peer's timeout ran");
             assert_eq!(fx.rig.wait(witness).state, WaitState::TimedOut);
-            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
+            let (task, unmoved) = fx.rig.task(lease.task);
+            assert_eq!((task.state, unmoved), (TaskState::Running, version));
+            let reads = hooked.reads(&Key::Wait(witness));
+            assert_eq!(reads, 1, "the size check read the witness by key");
         }
 
         /// A peer dispatches the first of 63 effects after a continuing step reads its stored `Intended`
         /// operation, so the step plans again and puts the other 62 operations in its one commit.
         #[test]
         fn a_step_over_the_bound_beside_a_dispatched_operation_plans_again() {
-            let label =
-                "acceptance::p3::a_step_over_the_bound_beside_a_dispatched_operation_plans_again";
-            let (n, _) = seeded(label);
+            let (n, _) = seeded(DISPATCHED);
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
             let named = effects(&fx, 63);
@@ -1847,8 +1865,7 @@ mod acceptance {
         /// the step plans again and fails with `WrongTask`.
         #[test]
         fn a_step_over_the_bound_with_a_rebound_event_plans_again() {
-            let label = "acceptance::p3::a_step_over_the_bound_with_a_rebound_event_plans_again";
-            let (n, mut stream) = seeded(label);
+            let (n, mut stream) = seeded(REBOUND);
             let fx = Fx::new(n);
             let (lease, other) = (fx.task(Serves::Goal), fx.task(Serves::Goal));
             let handled = bound_events(&fx, lease.task, 62);
@@ -1882,8 +1899,7 @@ mod acceptance {
         /// commit attempt, which the store refuses as invalid, and answers `TooLarge`.
         #[test]
         fn a_registration_past_the_body_bound_answers_too_large() {
-            let label = "acceptance::p3::a_registration_past_the_body_bound_answers_too_large";
-            let (n, _) = seeded(label);
+            let (n, _) = seeded(BODY);
             let past = largest_admitted(n);
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);

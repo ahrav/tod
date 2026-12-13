@@ -264,15 +264,15 @@ impl Kernel {
         }
         task.state = next;
         let mut transaction = transaction.put(Record::Task(task), Expect::Version(version));
-        // The planner validates overflow guards outside the transaction with `unchanged` and returns
-        // `Plan::Retry` on a version mismatch.
-        let mut rest = counted.into_iter();
-        while transaction.len() < TRANSACTION_BOUND
-            && let Some((key, expect)) = rest.next()
-        {
+        let room = TRANSACTION_BOUND.saturating_sub(transaction.len());
+        let rest = counted.split_off(room.min(counted.len()));
+        for (key, expect) in counted {
             transaction = transaction.check(key, Expect::Version(expect));
         }
-        let rest: Vec<_> = rest.map(|(key, expect)| (key, Some(expect))).collect();
+        let rest: Vec<_> = rest
+            .into_iter()
+            .map(|(key, expect)| (key, Some(expect)))
+            .collect();
         if !self.unchanged(&rest)? {
             return Ok(Plan::Retry);
         }
