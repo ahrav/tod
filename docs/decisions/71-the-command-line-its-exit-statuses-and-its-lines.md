@@ -1,0 +1,41 @@
+# The command line, its exit statuses and its lines
+Area: Operator commands
+
+The binary takes `tod status <root>`, `tod pause <root>`, `tod resume <root>` and `tod cancel <root> <task id>`,
+parsed by hand in `cli::parse`, which parses the id once. The command word and the id are UTF-8, and the root is any
+path, the directory that `stores::open` takes.
+
+Exit 0: the command ran, whatever states it printed. Exit 1: the stores did not open, the task is absent or `Done`, a
+verb failed, or a write to standard output failed, with one line on standard error that names the command and a fixed
+reason, with the id's text for `cancel`; the line holds no path, payload byte or engine text. Exit 2: usage, with
+nothing on standard output and the usage line on standard error: no argument, an unknown word, a missing root, an
+extra argument, an id where none is taken, `cancel` with no id, a malformed id, and a word or an id outside UTF-8.
+
+Output is one record a line, in field order:
+
+```text
+status at_ms=.. paused=yes|no paused_at_ms=.. sources=N
+source=.. state=.. position=.. pending=.. oldest_pending_age_ms=.. last_good_check_age_ms=.. last_failure_age_ms=.. last_failure_kind=..
+alert kind=stale|pending|pause subject=.. onset_ms=.. recorded=yes|no
+task id=.. state=..
+```
+
+An absent value prints as `-`. A time is the store's milliseconds, and an age is the header's time less the stored
+time in milliseconds, saturating at zero. A failure's kind is `unavailable`, `refused` or `outcome_unknown`. An
+alert's kind is `stale` for `StaleIntake`, `pending` for `OldWork` and `pause` for `Pause`, and its subject is the
+source's name or `store`. A task's state is its variant's name in lower case. In a source's name and an alert's
+subject, each byte outside `0x21` to `0x7e`, and the backslash, prints as `\xNN` with lower-case digits, so a name
+cannot break a line or a field.
+
+`pause` and `resume` print the header with `sources=-`, since they list no source. `pause` refuses, with exit 1 and
+nothing written, a record at the store's scope key that has a parent or whose `scope` field is not its id. Otherwise
+it puts the alert's text into the blob store in the compartment of the store's scope, and makes one commit: the
+store's scope with `paused_at` at the store's time, under `Absent` or the version read, and the pause's alert note,
+built by the core's builder with that expected version (0 where the record is absent), under `Absent`. A paused store
+prints the stored time and writes nothing, and a commit that loses to another writer of the store's scope reads again;
+a note that already stands at the alert's id ends the command with exit 1. `resume` refuses the same records as
+`pause`, commits the store's scope with no pause time under the version read, and on a store that is not paused, or
+never was, it writes nothing and exits 0. `cancel <task>` calls `cancel_task`, then reads the task and prints its
+line; an absent and a `Done` task leave standard output empty and the store unchanged, and an already `Cancelled`
+task exits 0. A commit whose outcome the store leaves unknown ends `pause` or `resume` with exit 1 and no second
+read; a second `tod pause` prints the stored time where the first one landed.
