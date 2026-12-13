@@ -10,7 +10,8 @@ use crate::{Kernel, KernelError, Plan, unavailable};
 pub(crate) struct Conditions {
     /// The last good check, or the cursor's creation before one, plus `stale_after_ms`.
     pub(crate) stale: Option<Timestamp>,
-    /// The oldest pending event's time plus `pending_after_ms`.
+    /// The oldest pending event's time plus `pending_after_ms`: the onset a new old-work episode takes. A
+    /// standing episode keeps the onset stored in the cursor's `pending_alert_at`.
     pub(crate) old_work: Option<Timestamp>,
 }
 
@@ -42,19 +43,30 @@ impl Kernel {
     /// each note under `Absent`, and puts the cursor under the version read when the field changes or checks it
     /// at that version otherwise, so a good check that lands first fails the commit. `raise_alerts` commits only
     /// when it adds a note or changes `pending_alert_at`. It returns the ids of the notes it put, the stale
-    /// note's first.
+    /// note's first. The store's clock is read before and after the pending summary, and an attempt whose
+    /// old-work verdict differs between the two readings plans nothing and retries, so the verdict holds at the
+    /// summary's instant; the later reading judges both conditions and dates the notes.
     ///
     /// # Errors
     ///
-    /// `NotFound` for an unregistered source, `OutOfRange` for an onset past the time range of an id, with
-    /// nothing written, `Unavailable` for a failed port call and `Contended` after `ATTEMPTS` conflicts.
+    /// `NotFound` for an unregistered source, `OutOfRange` for an onset past the time range of an id,
+    /// `Unavailable` for a failed port call, and `Contended` once `ATTEMPTS` attempts have each ended in a
+    /// changed verdict, a moved cursor or a commit conflict. `OutOfRange` and an empty answer require the
+    /// cursor to hold the version the attempt read. An `OutOfRange` call
+    /// commits no record, and the attempt that meets the onset puts no blob; an earlier attempt that lost its
+    /// commit to a conflict may have left an alert's fixed text in the blob store.
     pub fn raise_alerts(&self, source: &SourceId) -> Result<Vec<NoteId>, KernelError> {
         let key = Key::SourceCursor(source.clone());
         self.attempt(|| {
             let (mut cursor, version) = self.fetch::<SourceCursor>(key.clone())?;
-            let now = self.now()?;
+            let before = self.now()?;
             let oldest = self.ports.record_store.pending_event_summary(source);
-            let held = conditions(&cursor, oldest.map_err(unavailable)?.oldest(), now);
+            let oldest = oldest.map_err(unavailable)?.oldest();
+            let now = self.now()?;
+            let held = conditions(&cursor, oldest, now);
+            if conditions(&cursor, oldest, before).old_work.is_some() != held.old_work.is_some() {
+                return Ok(Plan::Retry);
+            }
             let mut planned = Vec::new();
             if let Some(onset) = held.stale {
                 let source = source.clone();
@@ -73,16 +85,31 @@ impl Kernel {
                 }
                 (Some(_), Some(_)) | (None, None) => false,
             };
+            // A cursor version mismatch invalidates both `OutOfRange` and an empty `Plan::Done` and requires
+            // `Plan::Retry`.
+            let held_still = || -> Result<bool, KernelError> {
+                Ok(self.get(&key)?.map(|row| row.version()) == Some(version))
+            };
             let mut notes = Vec::new();
             for alert in planned {
                 let note = alert.note(cursor.scope, cursor.compartment, now);
-                let note = note.ok_or(KernelError::OutOfRange)?;
+                let Some(note) = note else {
+                    return if held_still()? {
+                        Err(KernelError::OutOfRange)
+                    } else {
+                        Ok(Plan::Retry)
+                    };
+                };
                 if self.load::<Note>(&Key::Note(note.id))?.is_none() {
                     notes.push((alert.text(), note));
                 }
             }
             if notes.is_empty() && !moved {
-                return Ok(Plan::Done(Vec::new()));
+                return Ok(if held_still()? {
+                    Plan::Done(Vec::new())
+                } else {
+                    Plan::Retry
+                });
             }
             let mut transaction = Transaction::new();
             let mut ids = Vec::new();
@@ -102,5 +129,32 @@ impl Kernel {
             };
             Ok(Plan::Commit(transaction, ids))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::records::{CompartmentId, ScopeId, SourceCursor, SourceId, Timestamp};
+
+    use super::conditions;
+
+    /// A base or an oldest pending time after `now` reads as zero milliseconds old, so neither condition holds
+    /// at zero thresholds.
+    #[test]
+    fn times_after_now_are_not_late() {
+        let scope = ScopeId::mint(Timestamp::from_millis(1), 7).unwrap();
+        let source = SourceId::new("future").unwrap();
+        let now = Timestamp::from_millis(1_000);
+        let later = Timestamp::from_millis(5_000);
+        let mut cursor = SourceCursor::new(source, 0, scope, CompartmentId::of(scope), later);
+        cursor.pending_after_ms = 0;
+        for checked_at in [None, Some(later)] {
+            cursor.checked_at = checked_at;
+            let held = conditions(&cursor, Some(later), now);
+            assert_eq!((held.stale, held.old_work), (None, None), "{checked_at:?}");
+        }
+        cursor.checked_at = None;
+        let held = conditions(&cursor, Some(now), later);
+        assert_eq!((held.stale, held.old_work), (None, Some(now)));
     }
 }

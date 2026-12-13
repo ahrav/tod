@@ -4,7 +4,9 @@ Area: Tasks, ledger and gate
 Decision 15 of the tasks, ledger and gate specification gives `propose_change` its body. It replaces the
 sentences of "`propose_change`: a run's one path to a change of a scope or a judge record" that refuse by target
 (a `Scope`, an owner `judges` link or the `Subject` such a link starts from) and that leave the verb returning
-`NotBuilt`: the verb never returns `Ok` and never `NotBuilt`. It answers in this order:
+`NotBuilt`: the verb never returns `Ok` and never `NotBuilt`. The words of "Lease renewal, the work queue, the wake
+context and a cancel that reaches the task tree" on `propose_change` staying `NotBuilt` no longer hold; of that
+entry's verbs, `run_tool` and `ask_person` alone stay `NotBuilt`. It answers in this order:
 
 1. `NotFound` for an absent task;
 2. `TaskCancelled` for a cancelled task, before the fence;

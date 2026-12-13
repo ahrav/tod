@@ -5,7 +5,7 @@ use super::{CompartmentId, ContentHash, Key, Note, NoteId, ScopeId, SourceId, Ti
 /// The version of the encoding that an alert id's draw hashes. A change of the encoding takes a new version.
 const ENCODING_VERSION: u8 = 1;
 
-/// The kind of an alert, with a stored code and a fixed text.
+/// The kind of an alert, with a code that an alert id's digest hashes and a fixed text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AlertKind {
     /// No good check of a source within its staleness bound.

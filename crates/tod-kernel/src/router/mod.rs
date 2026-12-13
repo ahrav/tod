@@ -1,4 +1,4 @@
-use tod_core::ports::record_store::{Expect, Record, Transaction};
+use tod_core::ports::record_store::{Expect, Record, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{Event, EventId, Key, Serves, Task, TaskId, Wait};
 
 use crate::gate::expect_of;
@@ -12,10 +12,15 @@ impl Kernel {
     /// wait's; otherwise it stays unbound and nothing is committed.
     ///
     /// Before it creates a task, `bind` reads the store's scope and then walks the event's scope chain, ahead of
-    /// the mint and of the store's clock. A paused chain leaves the event `Pending` and unbound, draws nothing
-    /// and writes nothing. Otherwise the commit checks every row the walk read, at its version or as absent, and
-    /// the store's scope, so a pause that lands between the reads and the commit fails it and the next plan
-    /// returns no task. An event that names a task and a completion read no pause.
+    /// the mint and of the store's clock. The chain is paused while the store's scope holds a pause time, or
+    /// while the walk resolves the whole chain and a scope of it holds one; on a chain the walk cannot resolve,
+    /// the store's pause alone counts. The attempt that reads a paused chain leaves the event `Pending` and
+    /// unbound, draws nothing and writes nothing. Otherwise the commit checks every row the walk read, at its
+    /// version or as absent, and the store's scope, so a pause that lands between the reads and the commit fails
+    /// it and the next attempt reads the store and the chain again; the failed attempt may have drawn its id.
+    /// An attempt whose guards and two puts exceed `TRANSACTION_BOUND` answers `TooLarge` before the mint,
+    /// drawing nothing, once the rows it read and the event still hold their versions, and plans again
+    /// otherwise. An event that names a task and a completion read no pause.
     pub fn bind(&self, event: EventId) -> Result<Option<TaskId>, KernelError> {
         self.bind_event(event).map(|(task, _)| task)
     }
@@ -34,13 +39,20 @@ impl Kernel {
                     _ => return Ok(Plan::Done((None, false))),
                 }
             } else {
-                let store = self.store_scope()?;
+                let store = self.load_store_scope()?;
                 let mut rows = Vec::new();
                 if self
                     .judged_chain(store.as_ref(), stored.scope, &mut rows)?
                     .paused
                 {
                     return Ok(Plan::Done((None, false)));
+                }
+                if rows.len() + 2 > TRANSACTION_BOUND {
+                    rows.push((Key::Event(event), Some(version)));
+                    if !self.unchanged(&rows)? {
+                        return Ok(Plan::Retry);
+                    }
+                    return Err(KernelError::TooLarge);
                 }
                 for (key, version) in rows {
                     transaction = transaction.check(key, expect_of(version));
