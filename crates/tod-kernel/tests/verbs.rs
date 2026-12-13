@@ -972,10 +972,24 @@ fn a_task_that_is_not_running_takes_no_step_wait_or_intent_and_stores_no_payload
         "no blob put"
     );
     assert_eq!(rig.event_status(foreign), EventStatus::Pending);
-    // A finished task's lease adds no wait and no intent.
+    // A finish over the parked step's open wait is refused, and the task stays running until a timeout
+    // settles that wait.
     let lease = rig.kernel.claim(lease.task).unwrap();
-    let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
-    assert_eq!(rig.kernel.commit_step(&lease, finish), Ok(()));
+    let finish = || Step::new(vec![], vec![], vec![], StepEnd::Finish);
+    assert_eq!(
+        rig.kernel.commit_step(&lease, finish()),
+        Err(KernelError::IllegalTransition)
+    );
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Running);
+    rig.ports
+        .record_store()
+        .set(Timestamp::from_millis(START + 50));
+    assert_eq!(
+        rig.kernel.settle_wait(correlation, Settlement::Timeout),
+        Ok(SettleOutcome::Settled)
+    );
+    // A finished task's lease adds no wait and no intent.
+    assert_eq!(rig.kernel.commit_step(&lease, finish()), Ok(()));
     let late = rig.correlation();
     let waited = rig.kernel.register_wait(&lease, wait_on(late, START + 90));
     assert_eq!(waited, Err(KernelError::IllegalTransition));
@@ -1148,15 +1162,23 @@ fn receipts_and_lookups_settle_an_unknown_outcome_once() {
         Ok(OperationState::Confirmed)
     );
     assert_eq!((scripted.hooks_ran(), scripted.faults_ran()), (1, 1));
-    // A finished task refuses a cancel.
-    let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
-    assert_eq!(rig.kernel.commit_step(&lease, finish), Ok(()));
-    let done = rig.row(&Key::Task(lease.task));
+    // A task with a `Failed` operation cannot finish, and it ends by a cancel.
+    let finish = || Step::new(vec![], vec![], vec![], StepEnd::Finish);
     assert_eq!(
-        rig.kernel.cancel_task(lease.task),
+        rig.kernel.commit_step(&lease, finish()),
+        Err(KernelError::Unproven(CheckStage::Evidence))
+    );
+    assert_eq!(rig.kernel.cancel_task(lease.task), Ok(()));
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Cancelled);
+    // A finished task refuses a cancel.
+    let finished = rig.leased_task("finished");
+    assert_eq!(rig.kernel.commit_step(&finished, finish()), Ok(()));
+    let done = rig.row(&Key::Task(finished.task));
+    assert_eq!(
+        rig.kernel.cancel_task(finished.task),
         Err(KernelError::IllegalTransition)
     );
-    assert_eq!(rig.row(&Key::Task(lease.task)), done);
+    assert_eq!(rig.row(&Key::Task(finished.task)), done);
 }
 
 #[test]
@@ -1561,19 +1583,34 @@ fn a_step_marks_a_bound_completion_handled_only_beside_its_wait() {
         (EventStatus::Handled, Some(lease.task))
     );
     assert_eq!(rig.wait(awaited).state, WaitState::Completed);
-    // A completion whose wait is stored before the step may be marked beside an intent.
+    // A completion whose wait is stored `Open` stays pending beside an intent, and the same step marks it
+    // once a timeout settled that wait.
     let later = rig.correlation();
     let registered = rig.kernel.register_wait(&lease, wait_on(later, START + 50));
     assert_eq!(registered, Ok(WaitState::Open));
     let late = arrival("late").with_task(lease.task);
     let late = rig.take_in(late.with_correlation_id(later));
-    let step = Step::new(
-        vec![late],
-        vec![],
-        vec![comment(b"after")],
-        StepEnd::Continue,
+    let step = || {
+        Step::new(
+            vec![late],
+            vec![],
+            vec![comment(b"after")],
+            StepEnd::Continue,
+        )
+    };
+    assert_eq!(
+        rig.kernel.commit_step(&lease, step()),
+        Err(KernelError::IllegalTransition)
     );
-    assert_eq!(rig.kernel.commit_step(&lease, step), Ok(()));
+    assert_eq!(rig.event_status(late), EventStatus::Pending);
+    rig.ports
+        .record_store()
+        .set(Timestamp::from_millis(START + 50));
+    assert_eq!(
+        rig.kernel.settle_wait(later, Settlement::Timeout),
+        Ok(SettleOutcome::Settled)
+    );
+    assert_eq!(rig.kernel.commit_step(&lease, step()), Ok(()));
     assert_eq!(rig.event_status(late), EventStatus::Handled);
 }
 
@@ -1802,7 +1839,7 @@ fn a_finish_is_refused_while_an_operation_waits_for_its_send() {
         .commit_step(&lease, finish(vec![effect(b"in the finish")]));
     assert_eq!(
         refused,
-        Err(KernelError::IllegalTransition),
+        Err(KernelError::Unproven(CheckStage::Evidence)),
         "its own new intent"
     );
     assert_eq!(rig.row(&Key::Task(lease.task)), before);
@@ -1820,7 +1857,7 @@ fn a_finish_is_refused_while_an_operation_waits_for_its_send() {
     let refused = rig.kernel.commit_step(&lease, finish(vec![]));
     assert_eq!(
         refused,
-        Err(KernelError::IllegalTransition),
+        Err(KernelError::Unproven(CheckStage::Evidence)),
         "an earlier intent"
     );
     assert_eq!(
@@ -3882,14 +3919,22 @@ fn a_failed_indexed_read_ends_each_verb_with_unavailable() {
     let fixture = || {
         let (rig, store) = Rig::over(Hooked::over);
         let lease = rig.leased_task("goal");
-        let request = wait_on(rig.correlation(), START + 50);
+        let correlation = rig.correlation();
+        let request = wait_on(correlation, START + 50);
         let open = rig.kernel.register_wait(&lease, request);
         assert_eq!(open, Ok(WaitState::Open));
         rig.ports.intake().push(&rig.source, arrival("goal"));
-        (rig, store, lease)
+        (rig, store, lease, correlation)
     };
     for (name, call) in cases {
-        let (rig, store, lease) = fixture();
+        let (rig, store, lease, correlation) = fixture();
+        if name == "finish" {
+            // The finish case settles the wait before fault injection so the read fault targets the finish call.
+            let deadline = Timestamp::from_millis(START + 50);
+            rig.ports.record_store().set(deadline);
+            let settled = rig.kernel.settle_wait(correlation, Settlement::Timeout);
+            assert_eq!(settled, Ok(SettleOutcome::Settled));
+        }
         store.fail_next_read(PortErrorKind::Unavailable);
         assert_refused(
             rig.observer(),
@@ -3901,7 +3946,45 @@ fn a_failed_indexed_read_ends_each_verb_with_unavailable() {
         assert_eq!(store.ran().read_faults, 1, "{name}: the failure answered");
         assert_eq!(call(&rig, &lease), Ok(()), "{name}: the read answers");
     }
-    let (rig, store, lease) = fixture();
+    // Settling the wait lets `StepEnd::Finish` pass the open-wait check and reach the fault on
+    // `IndexEntry::OperationTask(lease.task)`.
+    let (rig, store, lease, correlation) = fixture();
+    rig.ports
+        .record_store()
+        .set(Timestamp::from_millis(START + 50));
+    let settled = rig.kernel.settle_wait(correlation, Settlement::Timeout);
+    assert_eq!(settled, Ok(SettleOutcome::Settled));
+    let operations = IndexEntry::OperationTask(lease.task);
+    store.fail_read_of(operations.clone(), PortErrorKind::Unavailable);
+    let finish = || {
+        let step = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+        rig.kernel.commit_step(&lease, step)
+    };
+    let waits_read = store.wait_limits().len();
+    assert_refused(
+        rig.observer(),
+        store.records(),
+        &rig.destination,
+        KernelError::Unavailable,
+        finish,
+    );
+    let fault = vec![(operations, PortErrorKind::Unavailable)];
+    assert_eq!(
+        store.faults_at(),
+        fault,
+        "the operation page took the fault"
+    );
+    assert_eq!(
+        store.wait_limits().len(),
+        waits_read + 1,
+        "the wait check read the task's open waits"
+    );
+    assert_eq!(store.ran().read_faults, 1, "one read failed");
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Running);
+    assert_eq!(finish(), Ok(()), "the retry's operation page answers");
+    assert_eq!(store.faults_at(), fault, "the retry took no fault");
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Done);
+    let (rig, store, lease, _) = fixture();
     let open = || {
         rig.observer()
             .open_waits_of_task(lease.task, None, PageLimit::MAX)
@@ -4193,6 +4276,13 @@ fn a_verb_over_a_page_that_repeats_returns_unavailable_and_commits_nothing() {
     assert_eq!(
         forward.register_wait(&lease, request()),
         Ok(WaitState::Open)
+    );
+    rig.ports
+        .record_store()
+        .set(Timestamp::from_millis(START + 50));
+    assert_eq!(
+        forward.settle_wait(shared, Settlement::Timeout),
+        Ok(SettleOutcome::Settled)
     );
     assert_eq!(forward.commit_step(&lease, finish()), Ok(()));
     assert_eq!(rig.task(lease.task).0.state, TaskState::Done);

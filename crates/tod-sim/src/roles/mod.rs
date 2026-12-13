@@ -1050,8 +1050,9 @@ mod tests {
         rig.engine.release();
     }
 
-    /// A cancel nested behind the finish's read of its task, ahead of its index read: the finish's commit meets
-    /// the raised token, the refusal is classified, the lease value is dropped, and the task stays `Cancelled`.
+    /// A cancel nested behind the finish's read of its task, ahead of its read of the task's open waits: the
+    /// finish's commit meets the raised token, the refusal is classified, the lease value is dropped, and the
+    /// task stays `Cancelled`.
     #[test]
     fn a_finish_behind_a_nested_cancel_is_refused_and_drops_its_lease_value() {
         let rig = rig();
@@ -1064,7 +1065,7 @@ mod tests {
             OperationState::Confirmed
         );
         let world = std::sync::Arc::clone(&rig.shared.world);
-        nest_at(&rig, A, 1, Method::RecordsWith, move || {
+        nest_at(&rig, A, 1, Method::OpenWaitsOfTask, move || {
             host_kernel(&world).cancel_task(task).expect("a cancel");
         });
         let before = commits(&rig, A).len();
@@ -1240,7 +1241,7 @@ mod tests {
         let failure = finish(&mut slot, &work).expect_err("no class");
         assert_eq!(
             (failure.id, failure.detail.as_str()),
-            (FailureId::UnclassifiedError, "IllegalTransition")
+            (FailureId::UnclassifiedError, "Unproven(Evidence)")
         );
         assert!(slot.lease().is_some());
         let state = rig

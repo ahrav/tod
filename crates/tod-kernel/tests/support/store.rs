@@ -44,6 +44,8 @@ pub struct Hooked {
     before_read: Mutex<Vec<Hook>>,
     after_read: Mutex<Vec<Hook>>,
     read_faults: Mutex<Vec<PortErrorKind>>,
+    entry_faults: Mutex<Vec<(IndexEntry, PortErrorKind)>>,
+    faulted_at: Mutex<Vec<(IndexEntry, PortErrorKind)>>,
     repeating: Mutex<bool>,
     misorder: Mutex<Option<Misorder>>,
     wait_limits: Mutex<Vec<usize>>,
@@ -74,6 +76,8 @@ impl Hooked {
             before_read: Mutex::new(vec![]),
             after_read: Mutex::new(vec![]),
             read_faults: Mutex::new(vec![]),
+            entry_faults: Mutex::new(vec![]),
+            faulted_at: Mutex::new(vec![]),
             repeating: Mutex::new(false),
             misorder: Mutex::new(None),
             wait_limits: Mutex::new(vec![]),
@@ -104,6 +108,17 @@ impl Hooked {
 
     pub fn fail_next_read(&self, kind: PortErrorKind) {
         locked(&self.read_faults).push(kind);
+    }
+
+    /// The first `records_with` read of `entry` after this call fails with `kind`; reads of other entries
+    /// answer as before.
+    pub fn fail_read_of(&self, entry: IndexEntry, kind: PortErrorKind) {
+        locked(&self.entry_faults).push((entry, kind));
+    }
+
+    /// Each entry whose `records_with` read failed by `fail_read_of`, beside the kind it failed with, in order.
+    pub fn faults_at(&self) -> Vec<(IndexEntry, PortErrorKind)> {
+        locked(&self.faulted_at).clone()
     }
 
     pub fn repeat_pages(&self) {
@@ -274,6 +289,16 @@ impl RecordStore for Hooked {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         self.read_hook()?;
+        let fault = {
+            let mut faults = locked(&self.entry_faults);
+            let at = faults.iter().position(|(named, _)| named == entry);
+            at.map(|at| faults.remove(at))
+        };
+        if let Some((entry, kind)) = fault {
+            locked(&self.ran).read_faults += 1;
+            locked(&self.faulted_at).push((entry, kind));
+            return Err(PortError::new(kind, "a read failure queued for its entry"));
+        }
         let after = self.cursor(after);
         self.read_done(self.inner.records_with(entry, after, limit))
     }
