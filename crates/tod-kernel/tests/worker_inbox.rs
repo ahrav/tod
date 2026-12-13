@@ -346,13 +346,33 @@ fn full_pages_after_one_failed_count_revisit_the_paused_event() {
     store.fail_next_read(PortErrorKind::Unavailable);
     assert_eq!(worker.take_in().bound, 0);
     assert_eq!(store.ran().read_faults, 1);
+    let entry = IndexEntry::PendingSource(rig.source.clone());
+    let mut pages = store.page_reads();
+    pages.retain(|(read, _)| *read == entry);
+    assert_eq!(
+        pages,
+        [(entry, 1)],
+        "the pass whose count failed reads its source's page"
+    );
+    assert_eq!(
+        store.reads(&Key::Event(first)),
+        1,
+        "the pass whose count failed offers the page's event to bind"
+    );
     scope.paused_at = None;
     rig.put(Record::Scope(scope));
+    let mut revisited = vec![];
     for n in 1..=4 {
         rig.ports.clock().set(Timestamp::from_millis(START + n));
         rig.take_in(arrival(&format!("later-{n}")));
         worker.take_in();
+        revisited.push(rig.event(first).task.is_some());
     }
+    assert_eq!(
+        revisited,
+        [false, false, true, true],
+        "the failed pass left its scan past the paused event, and the third pass reads the first page again"
+    );
     assert!(rig.event(first).task.is_some());
 }
 
