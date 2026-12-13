@@ -4,8 +4,10 @@
 //! records keep one plain form, frozen at the seal": the words on a struct's fields stand in the doc above its
 //! derive line, and the field names and type texts freeze at the seal. At stored-form level 1 every record ends
 //! with the four common fields: `scope` and `compartment` place it, `created_at` is the store's time of its first
-//! write, and `schema_version` is the version of its form. A field added at a later level stands after
-//! `schema_version`, as "The rules that keep stored bytes stable" in `docs/decisions/` has it. Each `new` follows the rule under "What a record's constructor
+//! write, and `schema_version` is the version of its form. `Task`'s two facts, `exposed` and `read_private`,
+//! stand before the common fields at level 1, which that entry allows until the first store that outlives a test
+//! run. A field added at a later level stands after `schema_version`, as "The rules that keep stored bytes
+//! stable" in `docs/decisions/` has it. Each `new` follows the rule under "What a record's constructor
 //! takes" in `docs/decisions/`.
 
 use super::{
@@ -65,7 +67,10 @@ pub struct Event {
 /// `parent_task` is the delegating task. `serves` names the goal or the finding the task works for.
 /// `lease_holder` is the worker that holds the lease and `lease_expires_at` the store's time after which
 /// another worker may claim; the two are set together (see [`Task::is_well_formed`]). `fencing_token` rises
-/// with each grant of the lease, so a commit under an older token applies nothing.
+/// with each grant of the lease, so a commit under an older token applies nothing. `exposed` is true once the
+/// task took in untrusted content: `bind` made it from an event, or `read` served it an event or a claim with
+/// `untrusted_origin` set. `read_private` is true once `read` served it a row whose compartment differs from the
+/// task's own. Both start false, and no kernel commit lowers either.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub id: TaskId,
@@ -75,6 +80,8 @@ pub struct Task {
     pub fencing_token: FencingToken,
     pub state: TaskState,
     pub lease_expires_at: Option<Timestamp>,
+    pub exposed: bool,
+    pub read_private: bool,
     pub scope: ScopeId,
     pub compartment: CompartmentId,
     pub created_at: Timestamp,
@@ -275,6 +282,8 @@ impl Task {
             fencing_token: FencingToken::INITIAL,
             state: TaskState::Pending,
             lease_expires_at: None,
+            exposed: false,
+            read_private: false,
             scope,
             compartment,
             created_at,
