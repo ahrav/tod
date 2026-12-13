@@ -1,14 +1,14 @@
 use std::io::Write;
 use std::process::{Child, ChildStdin, ChildStdout};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::runner::{RunEnd, RunPoll};
 use tod_core::run::{RunReply, RunRequest};
 
-use crate::child::{self, Launch};
+use crate::child::{self, Launch, Outcome, REAP_BOUND};
 use crate::wire;
 
 /// The reader and the writer share one run's `State` with the port calls.
@@ -32,7 +32,16 @@ struct State {
     /// The frame that `answer` accepted.
     reply: Option<Vec<u8>>,
     input: Option<ChildStdin>,
+    /// The child while the run holds it. An end attempt at work or the reaper thread holds it in its place.
     child: Option<Child>,
+    /// The deadline of the end attempt at work.
+    ending: Option<Instant>,
+    /// The count of end attempts; the first alone waits out the grace.
+    attempts: u32,
+    /// The count of kills sent; the end sequence sends one.
+    kills: u32,
+    /// Why the last end attempt left the child unreaped.
+    unended: Option<PortError>,
     reaped: bool,
 }
 
@@ -48,6 +57,13 @@ impl State {
 
 fn refused(detail: &str) -> PortError {
     PortError::new(PortErrorKind::Refused, detail)
+}
+
+fn overrun() -> PortError {
+    PortError::new(
+        PortErrorKind::Unavailable,
+        "the killed child outlasted the end bound; the adapter finishes its reap",
+    )
 }
 
 fn refusal_after_cleanup(reason: &str, cleanup: Result<(), PortError>) -> PortError {
@@ -83,7 +99,7 @@ impl Run {
             Ok(_) => Ok(run),
             Err(error) => {
                 run.close(RunEnd::Broken);
-                let _ = run.finish(Duration::ZERO);
+                let _ = run.finish(Duration::ZERO, REAP_BOUND);
                 Err(child::unavailable("a pipe thread failed to start", &error))
             }
         }
@@ -103,7 +119,7 @@ impl Run {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn poll(&self) -> Result<RunPoll, PortError> {
+    pub(crate) fn poll(self: &Arc<Self>) -> Result<RunPoll, PortError> {
         let mut state = self.lock();
         if let Some(cause) = state.end {
             drop(state);
@@ -130,7 +146,7 @@ impl Run {
         Ok(RunPoll::Idle)
     }
 
-    pub(crate) fn answer(&self, seq: u64, reply: &RunReply) -> Result<(), PortError> {
+    pub(crate) fn answer(self: &Arc<Self>, seq: u64, reply: &RunReply) -> Result<(), PortError> {
         let mut state = self.lock();
         if let Some(cause) = state.end {
             drop(state);
@@ -152,13 +168,13 @@ impl Run {
         drop(state);
         Err(refusal_after_cleanup(
             "the reply fails to encode or passes the frame bound",
-            self.finish(self.grace),
+            self.finish(self.grace, REAP_BOUND),
         ))
     }
 
-    pub(crate) fn end(&self, cause: RunEnd) -> Result<(), PortError> {
+    pub(crate) fn end(self: &Arc<Self>, cause: RunEnd) -> Result<(), PortError> {
         self.close(cause);
-        self.finish(self.grace)
+        self.finish(self.grace, REAP_BOUND)
     }
 
     /// Returns whether the child still needs reaping.
@@ -184,32 +200,125 @@ impl Run {
         self.changed.notify_all();
     }
 
-    /// `grace` applies to this caller's reap attempt. A caller waits while another caller holds the child. A
-    /// failed reap restores the child, so a later call tries again.
-    pub(crate) fn finish(&self, grace: Duration) -> Result<(), PortError> {
+    /// `finish` makes one end attempt, or returns with the attempt at work. The first attempt waits out `grace`
+    /// and a later one waits for none; each ends by its deadline, `reap_bound` behind the grace's end, and sends the
+    /// kill only where no attempt sent one. A killed child that stands at the deadline goes to the reaper thread,
+    /// and the call returns `Unavailable`. A refused kill or status wait leaves the child with the run.
+    pub(crate) fn finish(
+        self: &Arc<Self>,
+        grace: Duration,
+        reap_bound: Duration,
+    ) -> Result<(), PortError> {
         let mut state = self.lock();
-        loop {
-            if state.reaped {
+        if state.reaped {
+            return Ok(());
+        }
+        if let Some(deadline) = state.ending {
+            return self.behind(state, deadline);
+        }
+        let Some(mut process) = state.child.take() else {
+            return Err(state.unended.clone().unwrap_or_else(overrun));
+        };
+        let grace = if state.attempts == 0 {
+            grace
+        } else {
+            Duration::ZERO
+        };
+        state.attempts += 1;
+        let grace_end = Instant::now() + grace;
+        let deadline = grace_end + reap_bound;
+        state.ending = Some(deadline);
+        state.unended = None;
+        let kill = state.kills == 0;
+        drop(state);
+        let (killed, outcome) = child::end(&mut process, grace_end, deadline, kill);
+        let mut state = self.lock();
+        state.ending = None;
+        state.kills += u32::from(killed);
+        self.changed.notify_all();
+        let unended = match outcome {
+            Outcome::Reaped => {
+                state.reaped = true;
                 return Ok(());
             }
-            if let Some(mut process) = state.child.take() {
-                drop(state);
-                let reaped = child::reap(&mut process, grace);
-                let mut state = self.lock();
-                self.changed.notify_all();
-                return match reaped {
-                    Ok(()) => {
-                        state.reaped = true;
-                        Ok(())
-                    }
-                    Err(error) => {
-                        state.child = Some(process);
-                        Err(child::unavailable("the child could not be ended", &error))
-                    }
-                };
+            Outcome::Failed(error) => {
+                state.child = Some(process);
+                child::unavailable("the child could not be ended", &error)
             }
-            state = self.wait(state);
+            Outcome::Late => self.hand_over(&mut state, process),
+        };
+        state.unended = Some(unended.clone());
+        Err(unended)
+    }
+
+    /// A call behind the end attempt at work returns with that attempt, at the latest at its deadline.
+    fn behind(&self, mut state: MutexGuard<'_, State>, deadline: Instant) -> Result<(), PortError> {
+        let attempt = state.attempts;
+        while state.ending.is_some() && state.attempts == attempt {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
+        if state.ending.is_none() && state.attempts == attempt {
+            return state.unended.clone().map_or(Ok(()), Err);
+        }
+        if state.reaped {
+            return Ok(());
+        }
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "the end attempt at work passed its deadline",
+        ))
+    }
+
+    /// The reaper thread takes the killed child and waits for its exit. Where the thread fails to start, the child
+    /// stays with the run for a later call's status read.
+    fn hand_over(self: &Arc<Self>, state: &mut State, process: Child) -> PortError {
+        let (hand, taken) = mpsc::channel();
+        let reaper = Arc::clone(self);
+        let started = thread::Builder::new()
+            .name("tod-runner-child-reaper".into())
+            .spawn(move || {
+                if let Ok(process) = taken.recv() {
+                    reaper.collect(process);
+                }
+            });
+        match started {
+            Ok(_) => {
+                if let Err(mpsc::SendError(process)) = hand.send(process) {
+                    state.child = Some(process);
+                }
+                overrun()
+            }
+            Err(error) => {
+                state.child = Some(process);
+                child::unavailable(
+                    "the killed child outlasted the end bound and the reaper thread failed to start",
+                    &error,
+                )
+            }
+        }
+    }
+
+    /// The reaper thread's wait: a collected child ends the run's reap, and a failed wait returns the child to
+    /// the run.
+    fn collect(&self, mut process: Child) {
+        let waited = child::wait(&mut process);
+        let mut state = self.lock();
+        match waited {
+            Ok(()) => state.reaped = true,
+            Err(error) => {
+                state.child = Some(process);
+                state.unended = Some(child::unavailable("the child could not be ended", &error));
+            }
+        }
+        self.changed.notify_all();
     }
 
     fn read(&self, mut output: ChildStdout) {
@@ -268,14 +377,122 @@ impl Run {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::path::Path;
+    use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::Duration;
 
-    use tod_core::ports::runner::RunEnd;
+    use tod_core::port_error::PortErrorKind;
+    use tod_core::ports::runner::{RunEnd, RunPoll};
 
     use super::Run;
     use crate::child::Launch;
+
+    const PACE: Duration = Duration::from_millis(1);
+    /// `BOUND` paced waits span 20 seconds, the cases' hang guard.
+    const BOUND: u32 = 20_000;
+
+    /// A run whose child outlives its input's end: the shell `exec`s `sleep`, which reads no input.
+    fn lingering(grace: Duration) -> (Arc<Run>, u32) {
+        let launch = Launch::new("/bin/sh")
+            .arg("-c")
+            .arg("exec sleep 30")
+            .grace(grace)
+            .expect("a grace inside the bound");
+        let run = Run::start(&launch).expect("the shell starts");
+        let pid = run
+            .lock()
+            .child
+            .as_ref()
+            .expect("the run holds its child")
+            .id();
+        (run, pid)
+    }
+
+    /// The count of end attempts and the count of kills the run made.
+    fn counts(run: &Run) -> (u32, u32) {
+        let state = run.lock();
+        (state.attempts, state.kills)
+    }
+
+    #[test]
+    fn an_attempt_past_its_deadline_hands_the_killed_child_to_a_thread() {
+        let (run, pid) = lingering(Duration::ZERO);
+        run.close(RunEnd::Stopped);
+        let ended = run.finish(run.grace(), Duration::ZERO);
+        assert!(
+            matches!(&ended, Err(error) if error.kind() == PortErrorKind::Unavailable
+                && error.detail()
+                    == "the killed child outlasted the end bound; the adapter finishes its reap"),
+            "a reap bound of zero judges the deadline before the status behind the kill: {ended:?}"
+        );
+        assert_eq!(counts(&run), (1, 1), "the attempt sent one kill");
+        let mut polls = 0;
+        let end = loop {
+            match run.poll() {
+                Ok(poll) => break poll,
+                Err(error) => assert_eq!(
+                    Err(error),
+                    ended,
+                    "a poll before the thread's reap reads the hand-over"
+                ),
+            }
+            polls += 1;
+            assert!(polls < BOUND, "the thread reaps the killed child");
+            thread::sleep(PACE);
+        };
+        assert_eq!(
+            end,
+            RunPoll::Ended(RunEnd::Stopped),
+            "a poll behind the thread's reap reads the run's end"
+        );
+        assert_eq!(
+            counts(&run),
+            (1, 1),
+            "the polls behind the hand-over make no attempt, so no second grace and no second kill"
+        );
+        assert!(
+            !Path::new(&format!("/proc/{pid}"))
+                .try_exists()
+                .expect("the lookup in /proc succeeds"),
+            "the thread collected the child"
+        );
+    }
+
+    #[test]
+    fn a_caller_behind_an_end_attempt_returns_with_it() {
+        let (run, _) = lingering(Duration::from_millis(200));
+        run.close(RunEnd::Stopped);
+        let first = {
+            let run = Arc::clone(&run);
+            thread::spawn(move || run.finish(run.grace(), Duration::ZERO))
+        };
+        let mut paces = 0;
+        while run.lock().attempts == 0 {
+            paces += 1;
+            assert!(paces < BOUND, "the first attempt begins");
+            thread::sleep(PACE);
+        }
+        assert!(
+            run.lock().ending.is_some(),
+            "the first attempt waits out its grace as the second caller arrives"
+        );
+        let second = run.end(RunEnd::Stopped);
+        let first = first.join().expect("the first caller returns");
+        assert!(
+            matches!(&first, Err(error) if error.kind() == PortErrorKind::Unavailable),
+            "a reap bound of zero leaves the killed child to the thread: {first:?}"
+        );
+        assert!(
+            matches!(&second, Err(error) if error.kind() == PortErrorKind::Unavailable),
+            "the caller behind the attempt returns with it, ahead of the thread's reap: {second:?}"
+        );
+        assert_eq!(
+            counts(&run),
+            (1, 1),
+            "two callers made one end attempt, so one grace, and one kill"
+        );
+    }
 
     #[test]
     fn cleanup_refusal_preserves_the_os_error_number() {
@@ -301,7 +518,10 @@ mod tests {
         let grace = Duration::from_millis(7);
         let (done, result) = mpsc::channel();
         thread::spawn(move || {
-            let run = Run::start(&Launch::new("/bin/sh").grace(grace)).expect("the shell starts");
+            let launch = Launch::new("/bin/sh")
+                .grace(grace)
+                .expect("a grace inside the bound");
+            let run = Run::start(&launch).expect("the shell starts");
             assert_eq!(run.grace(), grace, "the run keeps its launch's grace");
             let _ = done.send(run.end(RunEnd::Stopped));
         });

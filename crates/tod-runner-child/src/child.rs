@@ -8,6 +8,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::verbs::LEASE_TERM_MS;
+
+/// One end attempt of a run takes at most `END_BOUND`, 10,000 ms, a third of the lease term
+/// `tod_core::verbs::LEASE_TERM_MS`: the launch's grace, then `REAP_BOUND` for the kill and the reap.
+pub const END_BOUND: Duration = Duration::from_millis(LEASE_TERM_MS / 3);
+/// The kill and the reap behind the grace take at most `REAP_BOUND`, 2,000 ms, of the end bound.
+pub const REAP_BOUND: Duration = Duration::from_millis(2_000);
+/// The longest grace a launch takes, 8,000 ms: the end bound less the reap bound.
+pub const MAX_GRACE: Duration = END_BOUND.saturating_sub(REAP_BOUND);
 
 const DEFAULT_GRACE: Duration = Duration::from_secs(2);
 const PACE: Duration = Duration::from_millis(1);
@@ -55,11 +64,17 @@ impl Launch {
     }
 
     /// After closing the child's input, the end sequence waits up to `grace` for exit and kills the child if it
-    /// is still running at expiry. The default `grace` is 2 seconds.
-    #[must_use]
-    pub fn grace(mut self, grace: Duration) -> Self {
+    /// is still running at expiry. The default `grace` is 2 seconds. A `grace` above `MAX_GRACE` returns
+    /// `Refused`, so the grace and `REAP_BOUND` fit one `END_BOUND`.
+    pub fn grace(mut self, grace: Duration) -> Result<Self, PortError> {
+        if grace > MAX_GRACE {
+            return Err(PortError::new(
+                PortErrorKind::Refused,
+                "the grace passes the end bound less the reap bound",
+            ));
+        }
         self.grace = grace;
-        self
+        Ok(self)
     }
 
     pub(crate) fn grace_of(&self) -> Duration {
@@ -108,25 +123,60 @@ pub(crate) fn unavailable(reason: &str, error: &io::Error) -> PortError {
     PortError::new(PortErrorKind::Unavailable, &detail)
 }
 
-/// `Ok` once the child is collected, or once a status wait reports that no such child stands, which sends no
-/// kill. A refused kill of a child that still runs returns its error at once and leaves `child` to the caller.
-pub(crate) fn reap(child: &mut Child, grace: Duration) -> io::Result<()> {
-    let deadline = Instant::now().checked_add(grace);
+/// What one end attempt left of the child.
+pub(crate) enum Outcome {
+    /// The child is collected, or a status wait reported that no such child stands.
+    Reaped,
+    /// The child stood at the deadline behind a sent kill.
+    Late,
+    /// The system refused the kill or a status wait, and the child stays with the caller.
+    Failed(io::Error),
+}
+
+/// `end` reads the child's status at `PACE` until it exits or `grace_end` passes, sends the kill where `kill`
+/// holds and the child still stands, then reads the status at `PACE` until `deadline`, which it judges ahead of
+/// each read behind the kill. A status wait that reports no such child sends no kill. The flag is whether this
+/// call sent the kill.
+pub(crate) fn end(
+    child: &mut Child,
+    grace_end: Instant,
+    deadline: Instant,
+    kill: bool,
+) -> (bool, Outcome) {
     loop {
-        match status(child)? {
-            Some(()) => return Ok(()),
-            None if deadline.is_none_or(|deadline| Instant::now() < deadline) => {
-                thread::sleep(PACE);
-            }
-            None => break,
+        match status(child) {
+            Ok(Some(())) => return (false, Outcome::Reaped),
+            Ok(None) => {}
+            Err(error) => return (false, Outcome::Failed(error)),
         }
+        let now = Instant::now();
+        if now >= grace_end {
+            break;
+        }
+        thread::sleep(PACE.min(grace_end - now));
     }
-    if let Err(error) = child.kill() {
-        return match status(child)? {
-            Some(()) => Ok(()),
-            None => Err(error),
+    if kill && let Err(error) = child.kill() {
+        return match status(child) {
+            Ok(Some(())) => (false, Outcome::Reaped),
+            Ok(None) => (false, Outcome::Failed(error)),
+            Err(error) => (false, Outcome::Failed(error)),
         };
     }
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return (kill, Outcome::Late);
+        }
+        match status(child) {
+            Ok(Some(())) => return (kill, Outcome::Reaped),
+            Ok(None) => thread::sleep(PACE.min(deadline - now)),
+            Err(error) => return (kill, Outcome::Failed(error)),
+        }
+    }
+}
+
+/// `wait` blocks until the child exits and collects it; a status wait that reports no such child is `Ok`.
+pub(crate) fn wait(child: &mut Child) -> io::Result<()> {
     match child.wait() {
         Ok(exited) => terminal(exited),
         Err(error) if error.raw_os_error() == Some(ECHILD) => Ok(()),
@@ -160,14 +210,45 @@ mod tests {
     use std::path::Path;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use super::{Launch, reap};
+    use tod_core::port_error::PortErrorKind;
+
+    use super::{END_BOUND, Launch, MAX_GRACE, Outcome, REAP_BOUND, end};
+
+    #[test]
+    fn a_launch_refuses_a_grace_one_millisecond_above_the_bound() {
+        assert_eq!(
+            (END_BOUND, REAP_BOUND, MAX_GRACE),
+            (
+                Duration::from_millis(10_000),
+                Duration::from_millis(2_000),
+                Duration::from_millis(8_000)
+            ),
+            "the end bound is a third of the lease term, and the grace takes what the reap bound leaves of it"
+        );
+        let refused = Launch::new("/bin/true").grace(Duration::from_millis(8_001));
+        assert!(
+            matches!(&refused, Err(error) if error.kind() == PortErrorKind::Refused
+                && error.detail() == "the grace passes the end bound less the reap bound"),
+            "a grace one millisecond above 8,000 ms is Refused with the named reason: {refused:?}"
+        );
+        let taken = Launch::new("/bin/true")
+            .grace(Duration::from_millis(8_000))
+            .expect("a grace of 8,000 ms is taken");
+        assert_eq!(
+            taken.grace_of(),
+            Duration::from_millis(8_000),
+            "the launch holds the bound as its grace"
+        );
+    }
 
     #[test]
     fn a_launch_with_no_grace_set_has_two_seconds() {
         assert_eq!(Launch::new("/bin/true").grace_of(), Duration::from_secs(2));
-        let set = Launch::new("/bin/true").grace(Duration::from_millis(7));
+        let set = Launch::new("/bin/true")
+            .grace(Duration::from_millis(7))
+            .expect("a grace inside the bound");
         assert_eq!(
             set.grace_of(),
             Duration::from_millis(7),
@@ -194,35 +275,39 @@ mod tests {
     }
 
     #[test]
-    fn reap_kills_a_child_alone_where_the_grace_expires() {
+    fn end_kills_a_child_alone_where_the_grace_expires() {
         let guard = Duration::from_secs(20);
         for (hold_input, grace, expected) in [
-            (false, Duration::from_millis(200), (Some(0), None)),
-            (true, Duration::ZERO, (None, Some(9))),
+            (false, Duration::from_millis(200), (false, Some(0), None)),
+            (true, Duration::ZERO, (true, None, Some(9))),
         ] {
             let (mut child, input, _output) =
                 Launch::new("/bin/sh").start().expect("the shell starts");
             let held = hold_input.then_some(input);
             let (done, result) = mpsc::channel();
             thread::spawn(move || {
-                let reaped = reap(&mut child, grace);
-                let _ = done.send((reaped, child));
+                let grace_end = Instant::now() + grace;
+                let ended = end(&mut child, grace_end, grace_end + REAP_BOUND, true);
+                let _ = done.send((ended, child));
             });
-            let (reaped, mut child) = result
+            let ((killed, outcome), mut child) = result
                 .recv_timeout(guard)
-                .expect("reap returns inside the hang guard");
-            reaped.expect("reap succeeds");
+                .expect("end returns inside the hang guard");
+            assert!(
+                matches!(outcome, Outcome::Reaped),
+                "end collects the child inside its deadline"
+            );
             assert!(
                 !Path::new(&format!("/proc/{}", child.id()))
                     .try_exists()
                     .expect("the lookup in /proc succeeds"),
-                "reap collected the child before returning"
+                "end collected the child before returning"
             );
             let status = child
                 .try_wait()
                 .expect("the collected status")
                 .expect("the child exited");
-            assert_eq!((status.code(), status.signal()), expected);
+            assert_eq!((killed, status.code(), status.signal()), expected);
             drop(held);
         }
     }

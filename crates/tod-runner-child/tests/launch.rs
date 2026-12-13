@@ -68,7 +68,8 @@ fn a_launch_runs_its_program_with_no_shell() {
         .fold(Launch::new(&exe), |launch, arg| launch.arg(arg))
         .env(peer::ROLE, "direct")
         .env(WITNESS, &path)
-        .grace(GRACE);
+        .grace(GRACE)
+        .expect("the case's grace is inside the bound");
     let host = Host::new(launch);
     let run = run_id(1);
     assert_eq!(host.submit(run), Ok(Submitted::New), "a fresh id is new");

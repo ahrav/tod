@@ -14,7 +14,7 @@ use tod_core::ports::runner::{RunEnd, RunPoll, Runner, Submitted};
 use tod_core::records::{CorrelationId, TaskId};
 use tod_core::run::RunReply;
 
-pub use child::Launch;
+pub use child::{END_BOUND, Launch, MAX_GRACE, REAP_BOUND};
 use pump::Run;
 
 /// `submit` holds the launch's lock from the check of the id through the record of its run, so overlapping
@@ -27,9 +27,15 @@ use pump::Run;
 /// keeps the default action of `SIGCHLD`, with no `SA_NOCLDWAIT`, and runs no other waiter on them, since the end
 /// sequence signals a child by its process id.
 ///
-/// A poll that observes an end answers `Unavailable` while the system refuses to end the run's child, and the
-/// first cause stays for the poll after a later reap; a failed start and the drop end their children as far as the
-/// system lets them.
+/// A port call that ends a run returns within `END_BOUND`, 10,000 ms: the run's grace, at most `MAX_GRACE`, then
+/// `REAP_BOUND`, 2,000 ms, for the kill and the reap. A call beside another call's end returns with that end, by
+/// its deadline. Where the killed child stands at the deadline, the call answers `Unavailable` and a thread of the
+/// adapter waits for the child's exit, so the child is reaped with no further port call; a later call answers
+/// `Unavailable` until that reap and reads the run's end behind it, with no new grace and no second kill. Where the
+/// system refuses the kill or a status wait, the call answers `Unavailable` and the child stays with the run: a
+/// later call waits no grace, sends the kill where none was sent and ends inside `REAP_BOUND`. The first cause
+/// stays for the poll after a later reap; a failed start and the drop end their children as far as the system lets
+/// them.
 pub struct ChildRunner {
     launch: Mutex<Launch>,
     runs: Mutex<BTreeMap<CorrelationId, Arc<Run>>>,
@@ -94,7 +100,9 @@ impl Runner for ChildRunner {
     }
 }
 
-/// Drop closes all runs, then reaps in deadline order so a longer grace cannot delay a shorter one.
+/// Drop closes all runs, then ends each by the deadlines of one attempt counted from the drop's start, in the order
+/// of their graces' ends, so a longer grace cannot delay a shorter one and the drop holds one `END_BOUND`. A killed
+/// child that stands at its deadline goes to the reaper thread, which finishes its wait after the drop.
 impl Drop for ChildRunner {
     fn drop(&mut self) {
         let runs = self.runs.get_mut().unwrap_or_else(PoisonError::into_inner);
@@ -102,12 +110,16 @@ impl Drop for ChildRunner {
         let mut pending = Vec::new();
         for run in runs.values() {
             if run.close(RunEnd::Stopped) {
-                pending.push((start.elapsed().saturating_add(run.grace()), run));
+                pending.push((start + run.grace(), run));
             }
         }
-        pending.sort_unstable_by_key(|&(deadline, _)| deadline);
-        for (deadline, run) in pending {
-            let _ = run.finish(deadline.saturating_sub(start.elapsed()));
+        pending.sort_unstable_by_key(|&(grace_end, _)| grace_end);
+        for (grace_end, run) in pending {
+            let now = Instant::now();
+            let _ = run.finish(
+                grace_end.saturating_duration_since(now),
+                (grace_end + REAP_BOUND).saturating_duration_since(now.max(grace_end)),
+            );
         }
     }
 }

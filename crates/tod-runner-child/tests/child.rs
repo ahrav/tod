@@ -11,7 +11,7 @@ use tod_core::records::{CompartmentId, SchemaVersion, ScopeId, Serves, Task, Tim
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
 use tod_runner_child::Launch;
 
-use peer::{GRACE, HANG_GUARD, Host, IDLE_BOUND, PACE, Part, Peer, run_id};
+use peer::{GRACE, Host, IDLE_BOUND, PACE, Part, Peer, run_id};
 
 const CASE: &str = "a_failed_start_leaves_the_id_free";
 
@@ -56,8 +56,9 @@ fn roles(role: &str, _seed: u64) -> Part {
 }
 
 /// The peer holds a helper process, names the helper's id in request 2, sends request 3 once it read reply 2, and
-/// 100 paced sleeps behind its input's end kills and collects the helper before it exits, so a kill sent at the
-/// close reaches the peer first. The helper closes the peer's descriptor 3 and ends by itself after 30 seconds.
+/// 20 paced sleeps behind its input's end, a tenth of the cases' grace, kills and collects the helper before it
+/// exits, so a kill sent at the close reaches the peer first. The helper closes the peer's descriptor 3 and ends by
+/// itself after 30 seconds.
 fn tidy(peer: &mut Peer) {
     peer.report();
     let mut helper = Command::new("/bin/sh")
@@ -72,7 +73,7 @@ fn tidy(peer: &mut Peer) {
     if reply == Some(RunReply::Stepped) {
         peer.send(&RunRequest::ModelCall(Vec::new()));
         peer.drain();
-        for _ in 0..100 {
+        for _ in 0..20 {
             std::thread::sleep(PACE);
         }
     }
@@ -92,7 +93,8 @@ fn a_failed_start_leaves_the_id_free() {
         Launch::new("/nonexistent/tod-runner-child-program")
             .arg("argword")
             .env("ENVNAME", "envword")
-            .grace(GRACE),
+            .grace(GRACE)
+            .expect("the case's grace is inside the bound"),
     );
     let run = run_id(1);
     let failed = host.submit(run);
@@ -311,7 +313,8 @@ fn ends_reap_their_child(host: &Host) {
     );
 }
 
-/// When a peer outlives its input, `stop` takes at least `GRACE` to return and the peer has exited by then.
+/// When a peer outlives its input, `stop` takes at least `GRACE` to return and the peer has exited by then: the
+/// kill at the grace's end reaps it inside the attempt's deadline, so `stop` answers `Ok`.
 fn stop_holds_the_whole_grace(host: &Host) {
     host.0.set_launch(peer::launch(CASE, "linger", 0, GRACE));
     let run = run_id(8);
@@ -323,7 +326,7 @@ fn stop_holds_the_whole_grace(host: &Host) {
     assert_eq!(
         stopped,
         Ok(()),
-        "stop on a peer that outlives its input's end is Ok"
+        "stop on a peer that outlives its input's end is Ok: the kill reaps it inside the deadline"
     );
     assert!(
         waited >= GRACE,
@@ -340,12 +343,12 @@ fn stop_holds_the_whole_grace(host: &Host) {
     );
 }
 
-/// The end sequence closes the peer's input and sends no kill while the grace runs: under a grace of ten hang
-/// guards, `stop` returns once the peer exited at its input's end, and the helper that only a living peer ends
-/// is gone.
+/// The end sequence closes the peer's input and sends no kill while the grace runs: under the cases' grace,
+/// `stop` returns once the peer exited at its input's end, and the helper that only a living peer ends is gone.
+/// An end sequence that leaves the input open kills the peer at the grace's end and leaves the helper, as a kill
+/// inside the grace does.
 fn stop_lets_a_peer_exit_at_its_inputs_end(host: &Host) {
-    host.0
-        .set_launch(peer::launch(CASE, "tidy", 0, HANG_GUARD * 10));
+    host.0.set_launch(peer::launch(CASE, "tidy", 0, GRACE));
     let run = run_id(6);
     let report = host.started(run);
     let helper = match host.awaited(run) {
@@ -371,12 +374,12 @@ fn stop_lets_a_peer_exit_at_its_inputs_end(host: &Host) {
     assert_eq!(
         host.stop(run),
         Ok(()),
-        "stop on a peer that exits at its input's end is Ok inside the hang guard, a tenth of the grace"
+        "stop on a peer that exits at its input's end is Ok"
     );
     assert!(peer::gone(report.pid), "the peer's id is gone from /proc");
     assert!(
         peer::gone(helper),
-        "the peer ended its helper before it exited: the end sequence sent no kill inside the grace"
+        "the peer ended its helper before it exited: the end sequence closed the input and sent no kill inside the grace"
     );
     assert_eq!(
         host.poll(run),

@@ -323,6 +323,7 @@ pub fn launch_line(line: &str, case: &str, role: &str, seed: u64, grace: Duratio
         .env(SEED, seed.to_string())
         .env(ROLE, role)
         .grace(grace)
+        .expect("the case's grace is inside the bound")
 }
 
 pub fn kill9_self() {
