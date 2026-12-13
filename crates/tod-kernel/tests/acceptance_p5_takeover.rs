@@ -1,3 +1,5 @@
+//! A fresh session finishes the interrupted task after a worker's death.
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
