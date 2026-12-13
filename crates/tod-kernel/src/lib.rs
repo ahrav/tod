@@ -14,6 +14,9 @@
 //! unless the cursor holds newer evidence, and returns `SourceUnreadable`; an error of that storing commit
 //! takes its place.
 //!
+//! `commit_step` and `register_wait` use the verb's lease to fence each recheck's settlement commit.
+//! Lease loss aborts that commit.
+//!
 //! `cancel_task` visits the named task and its descendants in parent-first order through `IndexEntry::ChildOf`.
 
 #![forbid(unsafe_code)]
