@@ -713,6 +713,18 @@ mod tests {
         let (verdict, run) = run_lane(lane, root, &[("kani", "0.68.0")]);
         assert_eq!(verdict, unrun("no pin for cbmc"));
         assert!(run.is_none());
+        let pins = [("kani", "0.68.0"), ("cbmc", "6.11.0")];
+        for (dir, cause) in [
+            (nowhere, "kani table: Cargo.toml unreadable"),
+            (
+                crate_dir,
+                "kani table: crates/tod-core/Cargo.toml unreadable",
+            ),
+        ] {
+            let (verdict, run) = run_lane(lane, dir, &pins);
+            assert_eq!(verdict, unrun(cause), "{}", dir.display());
+            assert!(run.is_none(), "{}", dir.display());
+        }
     }
 
     /// The stand-in's log exposes an early `cargo` probe even when the verdict stays the same. The child
