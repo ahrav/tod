@@ -348,9 +348,10 @@ mod tests {
         }
     }
 
-    /// The number one past the last variant of `T`, the first that the decoder refuses as no variant.
-    fn variant_count<T: serde::de::DeserializeOwned>() -> u8 {
-        (0..=u8::MAX)
+    /// The number one past the last variant of `T`, the first that the decoder refuses as no variant. Each
+    /// candidate is a varint, so a number from 128 to 255 reaches the decoder as a whole variant number.
+    fn variant_count<T: serde::de::DeserializeOwned>() -> usize {
+        (0..=usize::from(u8::MAX))
             .find(|number| {
                 let bytes = postcard::to_allocvec(number).expect("a number encodes");
                 postcard::from_bytes::<T>(&bytes)
@@ -361,31 +362,27 @@ mod tests {
 
     #[test]
     fn presence_and_recover_decode_to_themselves_and_stand_last() {
-        for presence in PRESENCES {
-            let reply = RunReply::Presence(presence);
-            round_trips(9, &reply);
-            let bytes = postcard::to_allocvec(&reply).expect("the reply encodes");
-            assert_eq!(
-                bytes.len(),
-                2,
-                "{reply:?} is its variant's number and the presence's"
-            );
+        for (presence, number) in [
+            (Presence::Unknown, 0),
+            (Presence::Gone, 1),
+            (Presence::Live, 2),
+        ] {
+            pinned(&RunReply::Presence(presence), &[9, number]);
+        }
+        for (recovery, number) in [
+            (ModelRecovery::BackOff, 0),
+            (ModelRecovery::Compact, 1),
+            (ModelRecovery::Retry, 2),
+            (ModelRecovery::Stop, 3),
+        ] {
+            pinned(&RunRefusal::Recover(recovery), &[7, number]);
+            pinned(&RunReply::Refused(RunRefusal::Recover(recovery)), &[8, 7, number]);
         }
         assert_eq!(
             variant_count::<RunReply>(),
             10,
             "Presence stands last among the replies"
         );
-        for recovery in [
-            ModelRecovery::BackOff,
-            ModelRecovery::Compact,
-            ModelRecovery::Retry,
-            ModelRecovery::Stop,
-        ] {
-            let refusal = RunRefusal::Recover(recovery);
-            round_trips(7, &refusal);
-            round_trips(8, &RunReply::Refused(refusal));
-        }
         assert_eq!(
             variant_count::<RunRefusal>(),
             8,
@@ -577,23 +574,12 @@ mod tests {
             .len()
     }
 
-    /// Given only a `RunReply` variant number, the decoder succeeds or reports an unexpected end for a known
-    /// variant. The first unknown number gives the variant count.
-    fn reply_variant_count() -> usize {
-        (0..=usize::from(u8::MAX))
-            .find(|number| {
-                let bytes = postcard::to_allocvec(number).expect("a number encodes");
-                postcard::from_bytes::<RunReply>(&bytes) == Err(postcard::Error::SerdeDeCustom)
-            })
-            .expect("a number up to 255 names no variant")
-    }
-
     #[test]
     fn the_envelope_counts_the_longest_number_of_a_reply_variant() {
         let mut replies = replies();
         replies.push(RunReply::Refused(RunRefusal::Invalid));
         let highest = replies.iter().map(reply_tag).max().expect("a reply");
-        let count = reply_variant_count();
+        let count = variant_count::<RunReply>();
         assert_eq!(
             usize::from(highest) + 1,
             count,
