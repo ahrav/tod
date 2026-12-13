@@ -23,6 +23,8 @@ pub const PER_ARRIVAL: u32 = 6;
 pub const MIN_ARRIVALS: usize = 2;
 /// Decision 14's time budget: one case and seed makes at most this many port calls, across both phases.
 pub const RUN_BOUND: u32 = 1_200;
+/// The run's local-call budget covers `Clock::now` and `Entropy::next_u128`.
+pub const LOCAL_BOUND: u32 = RUN_BOUND;
 
 fn times(count: usize, each: u32) -> u32 {
     u32::try_from(count)
@@ -170,6 +172,19 @@ pub(crate) fn fail_at_bound(engine: &Run) -> bool {
     );
     conclude(engine, FailureId::LivenessBound, detail);
     true
+}
+
+/// When clock and entropy calls together reach `LOCAL_BOUND`, the run preserves an existing failure or records
+/// `liveness-bound`.
+pub(crate) fn fail_local(engine: &Run) {
+    if engine.failed() {
+        return;
+    }
+    let detail = format!(
+        "the run reached its bound of {LOCAL_BOUND} clock and entropy calls, counted apart from its port calls \
+         (decision 14's figure), where a verb kept calling the clock or the entropy port"
+    );
+    conclude(engine, FailureId::LivenessBound, detail);
 }
 
 /// With the oracle enabled, the end conditions run once on the final snapshot.

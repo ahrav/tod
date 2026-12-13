@@ -13,8 +13,8 @@ standard output. Every seed and case runs, also after a failure. The statuses:
   of its report, and both replay commands of `report::replay`, the text a failed report prints too. The command
   line, like the engine's catch, reads the payload's text and then drops a text payload and leaks any other,
   whose destructor could panic outside the catch. The line `tod-sim: case <case> seed <seed>` that each run
-  writes to standard error ahead of its first step is best effort: a standard error that refuses it leaves the
-  run as it is.
+  writes to standard error ahead of its first step stands inside the engine's catch, by ticket 28's engine: a
+  standard error that refuses it ends the run as a failed report with `panic`, so the binary exits with 1.
 - 2: the arguments do not parse (an unknown flag, a flag with no value, `--seed` and `--seeds` together or
   twice, `--case` twice, neither seed flag, a seed that is not a decimal `u64`, an argument that is not
   Unicode), the seed file cannot be read or does not parse, the case list is empty or holds two cases of one

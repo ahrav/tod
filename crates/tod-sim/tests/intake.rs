@@ -568,10 +568,12 @@ mod binary {
         );
     }
 
-    /// The built binary passes a seed with its standard error on a device that refuses every write.
+    /// The built binary with its standard error on a device that refuses every write: the engine's start
+    /// banner fails inside the run's catch, so the run ends as a failed report with status 1, its line and its
+    /// failure text on standard output.
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_binary_passes_with_a_standard_error_that_refuses_writes() {
+    fn the_binary_reports_a_standard_error_that_refuses_writes_as_a_failed_run() {
         let full = std::fs::OpenOptions::new()
             .write(true)
             .open("/dev/full")
@@ -584,8 +586,16 @@ mod binary {
             .stderr(full)
             .output()
             .expect("the binary runs");
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(tod_sim::cli::FAILED)),
+            "{output:?}"
+        );
         let out = String::from_utf8(output.stdout).expect("the report line is text");
         assert!(out.starts_with(&format!("tod-sim case={I5} ")), "{out}");
+        assert!(
+            out.contains("failure: panic: failed printing to stderr"),
+            "{out}"
+        );
     }
 }

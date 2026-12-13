@@ -20,8 +20,8 @@ use tod_core::predicates::{
     Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    FencingToken, Key, OperationId, OperationState, SourceId, Task, TaskId, TaskState, Timestamp,
-    WaitState, WorkerId,
+    FencingToken, Key, OperationId, OperationState, Position, SourceId, Task, TaskId, TaskState,
+    Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease};
 
@@ -46,6 +46,8 @@ pub const FAULT_BOUND: u32 = 600;
 pub const STORE_START: Timestamp = Timestamp::from_millis(MAX_CLOCK_OFFSET_MS + 1);
 
 pub mod witness {
+    /// An applied commit advances a source's stored cursor to or before its last push, so the advance covers a
+    /// delivery.
     pub const ROW_1_STORED: &str = "row1.stored";
     pub const ROW_1_ACKED: &str = "row1.acked";
     pub const ROW_2: &str = "row2";
@@ -214,6 +216,8 @@ struct Core {
     /// The liveness round in progress: the applied commits at its start, and whether the last completed round
     /// changed a record version, `None` before one completed.
     round: (u64, Option<bool>),
+    /// `local` counts `Clock::now` and `Entropy::next_u128` calls through wrappers for both live and dead slots.
+    local: u32,
 }
 
 impl Core {
@@ -274,7 +278,15 @@ pub(crate) type TestWatch = Box<dyn Fn(SlotId, &Call, &Outcome, &[SlotId]) + Sen
 
 /// A unit test's grant in place of the fault plan's at a port call, where it returns one.
 #[cfg(test)]
-pub(crate) type TestGrant = Box<dyn Fn(SlotId, &Call) -> Option<Grant> + Send + Sync>;
+pub(crate) type TestForce = Box<dyn Fn(SlotId, &Call) -> Option<Grant> + Send + Sync>;
+
+/// A unit test's view of each grant that `before` returns to a call of the fault plan's answer.
+#[cfg(test)]
+pub(crate) type TestGrant = Box<dyn Fn(SlotId, &Call, Grant) + Send + Sync>;
+
+/// A unit test's view of the stored instants that a call of the fault phase hands the fault plan.
+#[cfg(test)]
+pub(crate) type TestInstants = Box<dyn Fn(&[Timestamp]) + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct Hooks {
@@ -284,9 +296,19 @@ pub(crate) struct Hooks {
     pub(crate) watch: Option<TestWatch>,
     #[cfg(test)]
     pub(crate) grant: Option<TestGrant>,
+    #[cfg(test)]
+    pub(crate) instants: Option<TestInstants>,
+    /// The answer of episode 2's claim, in place of the kernel's.
+    #[cfg(test)]
+    pub(crate) ordered_claim: Option<tod_kernel::KernelError>,
+    #[cfg(test)]
+    pub(crate) forced: Option<TestForce>,
     /// Counts the oracle's snapshots as the engine builds them.
     #[cfg(test)]
     pub(crate) built: Option<Arc<AtomicU64>>,
+    /// Tests can upgrade the `Weak<Run>` before the run's first step.
+    #[cfg(test)]
+    pub(crate) run: Option<Arc<Mutex<Weak<Run>>>>,
 }
 
 /// The engine of one run: the one value behind every wrapper of the run's slots.
@@ -364,11 +386,6 @@ pub(crate) fn execute(
     oracle: Oracle,
     hooks: Hooks,
 ) -> (Report, Weak<Run>) {
-    {
-        use std::io::Write as _;
-        // The run continues if writing the case and seed to stderr fails.
-        let _ = writeln!(std::io::stderr(), "tod-sim: case {case} seed {seed}");
-    }
     let Scenario {
         slots,
         decisions,
@@ -410,6 +427,7 @@ pub(crate) fn execute(
         effects: 0,
         changes: 0,
         round: (0, None),
+        local: 0,
     };
     for (kind, value) in decisions {
         core.record(None, kind, value);
@@ -427,7 +445,13 @@ pub(crate) fn execute(
         liveness_bound,
         hooks,
     });
+    #[cfg(test)]
+    if let Some(handle) = &run.hooks.run {
+        *hold(handle, "the test's run handle") = Arc::downgrade(&run);
+    }
     let driven = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        // If `eprintln!` fails to write the banner to stderr, the report records `FailureId::Panic`.
+        eprintln!("tod-sim: case {case} seed {seed}");
         run.drive(slots, streams.workloads, words);
     }));
     if let Err(payload) = driven {
@@ -497,6 +521,11 @@ impl Run {
     pub(crate) fn calls(&self) -> u32 {
         let core = self.core();
         core.spent[0].saturating_add(core.spent[1])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_calls(&self) -> u32 {
+        self.core().local
     }
 
     /// The port calls of the phase, with each role step of the phase that acted with no port call.
@@ -825,6 +854,16 @@ impl Run {
         })
     }
 
+    /// The in-memory intake numbers each source's pushes from 1, so the delivery count through `position` equals
+    /// `position` exactly when that push exists.
+    fn delivered(&self, source: &SourceId, position: u64) -> bool {
+        let Some(at) = Position::new(position) else {
+            return false;
+        };
+        let through = self.world.host().intake().delivered_through(source, at);
+        u64::try_from(through.len()).is_ok_and(|count| count == position)
+    }
+
     /// The source positions that the call may move, read just before it reaches its adapter.
     fn positions(&self, call: &Call) -> Vec<(SourceId, u64)> {
         match &call.keys {
@@ -856,9 +895,13 @@ impl Run {
         let before = self.applied();
         let mut seat = self.take(other);
         self.core().stack.push(other);
-        let claimed = seat
-            .ctx
-            .call(Verb::Claim(task), None, |kernel| kernel.claim(task));
+        let claimed = seat.ctx.call(Verb::Claim(task), None, |kernel| {
+            #[cfg(test)]
+            if let Some(error) = &self.hooks.ordered_claim {
+                return Err(error.clone());
+            }
+            kernel.claim(task)
+        });
         self.core().stack.pop();
         match claimed {
             Ok(lease) => seat.ctx.keep_lease(lease),
@@ -1143,6 +1186,10 @@ impl Engine for Run {
         } else {
             Vec::new()
         };
+        #[cfg(test)]
+        if let Some(seen) = self.hooks.instants.as_ref().filter(|_| faulting && delay) {
+            seen(&instants);
+        }
         let answer = {
             let mut core = self.core();
             let at = slot_index(slot);
@@ -1202,9 +1249,9 @@ impl Engine for Run {
         #[cfg(test)]
         let answer = match self
             .hooks
-            .grant
+            .forced
             .as_ref()
-            .and_then(|grant| grant(slot, call))
+            .and_then(|forced| forced(slot, call))
         {
             Some(grant) => Answer { grant, ..answer },
             None => answer,
@@ -1240,6 +1287,10 @@ impl Engine for Run {
             }
             _ => None,
         };
+        #[cfg(test)]
+        if let Some(seen) = &self.hooks.grant {
+            seen(slot, call, answer.grant);
+        }
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant, &positions);
         if let (Some(backlog), Some(flight)) = (backlog, core.flights.get_mut(&slot)) {
@@ -1293,6 +1344,10 @@ impl Engine for Run {
             && puts.iter().any(|key| matches!(key, Key::Event(_)))
             && self.scan(RecordKind::Task).is_empty();
         let positions = self.positions(call);
+        let delivered: Vec<bool> = positions
+            .iter()
+            .map(|(source, now)| call.method != Method::Ack && self.delivered(source, *now))
+            .collect();
         let intake_host = self.world.host().intake();
         let adapter_acked: Vec<u64> = positions
             .iter()
@@ -1332,8 +1387,11 @@ impl Engine for Run {
             }
             core.committed[at] = applied;
             let earlier = std::mem::take(&mut core.positions[at]);
-            for (((source, now), adapter_acked), repeats) in
-                positions.into_iter().zip(adapter_acked).zip(repeats)
+            for ((((source, now), adapter_acked), repeats), delivered) in positions
+                .into_iter()
+                .zip(adapter_acked)
+                .zip(repeats)
+                .zip(delivered)
             {
                 let then = earlier
                     .iter()
@@ -1363,7 +1421,7 @@ impl Engine for Run {
                     let consumed = now.saturating_sub(then.unwrap_or(now));
                     Self::consumed(&mut core, slot, consumed, repeats);
                 }
-                if moved {
+                if moved && delivered {
                     core.count(witness::ROW_1_STORED);
                 }
             }
@@ -1470,6 +1528,19 @@ impl Engine for Run {
             backlog: 0,
         };
         core.flights.insert(slot, flight);
+    }
+
+    fn local(&self, _slot: SlotId) -> bool {
+        let within = {
+            let mut core = self.core();
+            let within = core.local < crate::liveness::LOCAL_BOUND;
+            core.local = core.local.saturating_add(u32::from(within));
+            within
+        };
+        if !within {
+            crate::liveness::fail_local(self);
+        }
+        within
     }
 
     fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>) {

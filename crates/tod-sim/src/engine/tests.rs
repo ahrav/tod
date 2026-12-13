@@ -21,6 +21,10 @@ use crate::scenarios::{Push, Scenario};
 use crate::slot::{Attempt, Phase, SlotContext};
 use crate::world::testing::{arrival, fixture, source, to};
 
+mod recount;
+mod rules;
+mod work;
+
 const CASE: &str = "engine::tests::case";
 
 type Stepped = Result<Did, crate::report::Failure>;
@@ -238,6 +242,7 @@ fn in_cohort_0_no_step_nests() {
             "seed {seed}"
         );
         assert_eq!(report.witnesses.get(witness::NESTED_COMMIT), None);
+        assert!(report.words.is_empty(), "seed {seed}: {}", report.line());
     }
 }
 
@@ -1827,6 +1832,211 @@ fn a_lease_expiry_at_the_store_time_moves_the_clock_past_it() {
     );
 }
 
+#[derive(Default)]
+struct LostClaim {
+    /// When the stored fencing token changes and the claimant receives no lease, `lost` records the claimant's
+    /// slot and the stored holder, fencing token and expiry.
+    lost: Option<(
+        u16,
+        tod_core::records::WorkerId,
+        u64,
+        tod_core::records::Timestamp,
+    )>,
+    /// The first worker to step in `Phase::Liveness` records the store time, task count and wait count.
+    first_liveness_step: Option<(tod_core::records::Timestamp, usize, usize)>,
+    /// Each claim that returns a lease adds its slot, worker, token and the store time after the claim.
+    leased: Vec<(
+        u16,
+        tod_core::records::WorkerId,
+        u64,
+        tod_core::records::Timestamp,
+    )>,
+    /// The first slot and worker to observe `TaskState::Done` after `finish`.
+    finished: Option<(u16, tod_core::records::WorkerId)>,
+}
+
+/// The worker makes at most one verb call per step for delivery `k0`. With `rests` it idles through the fault
+/// phase.
+fn lost_claim_worker(
+    slot: u16,
+    rests: bool,
+    work: ExpectedWork,
+    seen: Arc<Mutex<LostClaim>>,
+) -> Box<dyn Role> {
+    use tod_core::records::{Event, EventStatus, OperationState, TaskState};
+    script(move |ctx| {
+        if rests && ctx.phase() == Phase::Fault {
+            return Ok(Did::Idle);
+        }
+        let snapshot = ctx.world().snapshot();
+        if ctx.phase() == Phase::Liveness {
+            let counts = (snapshot.tasks().count(), snapshot.waits().count());
+            let first = &mut hold(&seen, "seen").first_liveness_step;
+            first.get_or_insert((snapshot.at(), counts.0, counts.1));
+        }
+        let of_k0 = |event: &&Event| event.delivery_id.key().as_str() == "k0";
+        let Some(event) = snapshot.events().find(of_k0).cloned() else {
+            return Ok(Did::Idle);
+        };
+        let Some(task) = event.task else {
+            return attempt(ctx, Attempt("bind", 0, 0), |ctx| {
+                let bound = ctx.call(Verb::Bind(event.id), None, |kernel| kernel.bind(event.id));
+                taken(bound.map(|_| ()))
+            });
+        };
+        if ctx.lease().is_none() {
+            let before = snapshot.task(task).map(|held| held.fencing_token);
+            let did = crate::roles::claim(ctx, &work)?;
+            let after = ctx.world().snapshot();
+            let stored = after.task(task).expect("the bound task is stored");
+            let mut seen = hold(&seen, "seen");
+            if let Some(lease) = ctx.lease() {
+                seen.leased
+                    .push((slot, ctx.worker(), lease.token.get(), after.at()));
+            } else if Some(stored.fencing_token) != before {
+                let holder = stored
+                    .lease_holder
+                    .expect("a claimed task stores its holder");
+                let expiry = stored
+                    .lease_expires_at
+                    .expect("a claimed task stores its expiry");
+                seen.lost = Some((slot, holder, stored.fencing_token.get(), expiry));
+            }
+            return Ok(did);
+        }
+        if event.status == EventStatus::Pending {
+            let step = Step::new(
+                vec![event.id],
+                Vec::new(),
+                vec![send_request()],
+                StepEnd::Continue,
+            );
+            return attempt(ctx, Attempt("step", 0, 0), |ctx| {
+                let verb = crate::roles::step_verb(&step);
+                let stepped = crate::roles::fenced(ctx, verb, |kernel, lease| {
+                    kernel.commit_step(lease, step)
+                });
+                taken(stepped.expect("the slot holds a lease"))
+            });
+        }
+        let intended = snapshot
+            .operations()
+            .find(|held| held.task == task && held.state == OperationState::Intended);
+        if let Some(operation) = intended.map(|held| held.id) {
+            return attempt(ctx, Attempt("dispatch", 0, 0), |ctx| {
+                let verb = Verb::Dispatch(operation);
+                let sent = crate::roles::fenced(ctx, verb, |kernel, lease| {
+                    kernel.dispatch(lease, operation)
+                });
+                taken(sent.expect("the slot holds a lease").map(|_| ()))
+            });
+        }
+        let did = crate::roles::finish(ctx, &work)?;
+        let done = |held: &tod_core::records::Task| held.state == TaskState::Done;
+        if ctx.world().snapshot().task(task).is_some_and(done) {
+            let finished = &mut hold(&seen, "seen").finished;
+            finished.get_or_insert((slot, ctx.worker()));
+        }
+        Ok(did)
+    })
+}
+
+fn lost_claim_scenario() -> (Scenario, Arc<Mutex<LostClaim>>) {
+    use tod_core::ports::record_store::Record;
+    use tod_core::predicates::{PlannedTask, Row, RowKind};
+    use tod_core::records::{DeliveryId, DeliveryKey};
+    let key = DeliveryKey::new("k0").expect("a valid key");
+    let row = Row::new(DeliveryId::new(source(0), key), RowKind::Effect(to(0)));
+    let work = ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]);
+    let seen = Arc::new(Mutex::new(LostClaim::default()));
+    let slots = vec![
+        vec![
+            pump(),
+            lost_claim_worker(0, true, work.clone(), Arc::clone(&seen)),
+        ],
+        vec![
+            pump(),
+            lost_claim_worker(1, false, work.clone(), Arc::clone(&seen)),
+        ],
+    ];
+    let held = |view: &crate::scenarios::View<'_>| {
+        let store = view.world.host().record_store();
+        let tasks = store.scan(RecordKind::Task).expect("a read");
+        let holds = |row: &tod_core::ports::record_store::Versioned| match row.record() {
+            Record::Task(task) => task.lease_holder.is_some(),
+            _ => false,
+        };
+        tasks.iter().any(holds)
+    };
+    let mut pushes = one_arrival();
+    pushes.extend((0..4).map(|at| Push {
+        source: 1,
+        ready: Box::new(held),
+        content: Box::new(move |_| arrival(&format!("x{at}"))),
+    }));
+    let scenario = Scenario {
+        expected: work,
+        profile: Profile {
+            drawn_crashes: false,
+            ..profile(&[])
+        },
+        ..scenario(slots, pushes)
+    };
+    (scenario, seen)
+}
+
+/// The liveness clock advances one millisecond past `expiry` because the lease remains live at `expiry`. In seed
+/// 1114 the fault plan answers slot 1's claim commit with apply-and-fail and later moves the store clock onto
+/// the stored expiry, so the liveness phase starts at that instant with a lease that no slot holds.
+#[test]
+fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry() {
+    use crate::faults::{ANSWERED, KIND_MOVE};
+    let seed = 1114;
+    assert_eq!(crate::seed::cohort(seed), 2, "duplicate and delay");
+    let (scenario, seen) = lost_claim_scenario();
+    let report = run(scenario, CASE, seed, Oracle::On);
+    passed(&report);
+    let seen = hold(&seen, "seen");
+    let (slot, holder, token, expiry) = seen.lost.expect("a claim applied with no lease returned");
+    assert_eq!(slot, 1, "slot 0's worker rests through the fault phase");
+    let records = report.trace.records();
+    let apply_and_fail = (ANSWERED << 48) | 1;
+    let granted = |d: &crate::report::Decision| {
+        d.kind == KIND_GRANT && d.slot == 1 && d.value == apply_and_fail
+    };
+    assert!(records.iter().any(granted), "{}", report.line());
+    let onto = |d: &crate::report::Decision| d.kind == KIND_MOVE && d.value == expiry.as_millis();
+    assert!(
+        records.iter().any(onto),
+        "the fault plan moved the store clock onto the expiry: {}",
+        report.line()
+    );
+    assert_eq!(
+        seen.first_liveness_step,
+        Some((expiry, 1, 0)),
+        "the liveness phase starts at the expiry with one task and no wait"
+    );
+    assert_eq!(
+        clock_moves(&report),
+        [expiry.as_millis() + 1],
+        "one move, one millisecond past the expiry: {}",
+        report.line()
+    );
+    let [(claimer, worker, next, at)] = seen.leased[..] else {
+        panic!("one claim returned a lease: {:?}", seen.leased);
+    };
+    assert_eq!(claimer, 0, "slot 0 runs first in the liveness round");
+    assert_eq!(at, crate::roles::fixture::past(expiry));
+    assert_ne!(worker, holder, "another worker takes the task");
+    assert!(next > token, "the claim raises the fencing token");
+    assert_eq!(
+        seen.finished,
+        Some((0, worker)),
+        "the new holder finishes the task"
+    );
+    assert_eq!(report.premises.get("end_work"), Some(&1));
+}
+
 #[test]
 fn the_liveness_clock_skips_a_finished_task_s_expiry_and_the_staleness_bounds() {
     let stored = Arc::new(Mutex::new(None));
@@ -1872,6 +2082,11 @@ fn the_liveness_clock_skips_a_finished_task_s_expiry_and_the_staleness_bounds() 
         "the finished task stores a later lease expiry"
     );
     assert_eq!(clock_moves(&report), Vec::<u64>::new(), "{}", report.line());
+    assert_eq!(
+        report.witnesses.get(witness::ROW_2),
+        None,
+        "the step's commit carries no wait and no intent"
+    );
 }
 
 #[test]
@@ -2175,6 +2390,48 @@ fn a_step_that_reaches_the_bound_and_idles_fails_with_liveness_bound() {
 }
 
 #[test]
+fn a_role_behind_one_that_idles_on_a_live_slot_at_the_bound_is_not_entered() {
+    let probed = Arc::new(AtomicBool::new(false));
+    let scenario_of = |probed: &Arc<AtomicBool>| {
+        scenario(
+            vec![vec![silent_then_probe(0, Arc::clone(probed))]],
+            Vec::new(),
+        )
+    };
+    let probe = run(scenario_of(&probed), CASE, 0, Oracle::Off).liveness_calls;
+    assert!(probe > 0 && probe < 24, "a probe's port calls: {probe}");
+    let probed = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    let (answered, seen) = (Arc::clone(&probed), Arc::clone(&entered));
+    let sibling = script(move |ctx| {
+        if answered.load(Ordering::Relaxed) {
+            assert!(!ctx.is_dead(), "the probe's last call was within the bound");
+            seen.store(true, Ordering::Relaxed);
+        }
+        Ok(Did::Idle)
+    });
+    let mut silent = 24 - probe;
+    let acting = script(move |ctx| {
+        if ctx.phase() == Phase::Fault || silent == 0 {
+            return Ok(Did::Idle);
+        }
+        silent -= 1;
+        Ok(Did::Acted)
+    });
+    let mut scenario = scenario_of(&probed);
+    scenario.slots[0].push(sibling);
+    scenario.slots.insert(0, vec![acting]);
+    let report = run(scenario, CASE, 0, Oracle::On);
+    let failure = report.failure.as_ref().expect("the bound fails the run");
+    assert_eq!(failure.id, FailureId::LivenessBound, "{}", failure.detail);
+    assert!(probed.load(Ordering::Relaxed), "the probe answered");
+    assert!(
+        !entered.load(Ordering::Relaxed),
+        "the role behind the probing role is not entered"
+    );
+}
+
+#[test]
 fn the_liveness_clock_skips_a_cancelled_task_s_expiry() {
     let stored = Arc::new(Mutex::new(None));
     let seen = Arc::clone(&stored);
@@ -2212,6 +2469,16 @@ fn the_liveness_clock_skips_a_cancelled_task_s_expiry() {
         "the cancelled task stores a later lease expiry"
     );
     assert_eq!(clock_moves(&report), Vec::<u64>::new(), "{}", report.line());
+}
+
+#[test]
+fn the_store_clock_s_reach_ends_where_a_skewed_slot_clock_leaves_the_id_range() {
+    let last = (1_u64 << 48) - 1;
+    let ahead = 1 + crate::faults::MAX_CLOCK_OFFSET_MS;
+    let at = tod_core::records::Timestamp::from_millis;
+    assert!(super::reachable_past(at(last - ahead)));
+    assert!(!super::reachable_past(at(last - ahead + 1)));
+    assert!(!super::reachable_past(at(u64::MAX)));
 }
 
 /// A verb that keeps calling a port inside the fault phase reaches the run's cap of port calls: the run fails
@@ -2298,7 +2565,7 @@ fn pumped(
     keys: &[String],
     after: &[usize],
     batch: std::ops::RangeInclusive<usize>,
-    grant: Option<super::TestGrant>,
+    grant: Option<super::TestForce>,
 ) -> Report {
     let pushes = keys
         .iter()
@@ -2317,7 +2584,7 @@ fn pumped(
         hold: Box::new(|_| false),
     });
     let hooks = Hooks {
-        grant,
+        forced: grant,
         ..Hooks::default()
     };
     let (report, _) = execute(
@@ -2344,7 +2611,7 @@ fn keys(count: usize) -> Vec<String> {
 }
 
 /// `grant` at the `nth` call of `method`, counted from 0 over the run's calls of that method.
-fn at_nth(method: Method, nth: usize, grant: crate::ports::Grant) -> Option<super::TestGrant> {
+fn at_nth(method: Method, nth: usize, grant: crate::ports::Grant) -> Option<super::TestForce> {
     let seen = std::sync::atomic::AtomicUsize::new(0);
     Some(Box::new(move |_, call: &Call| {
         if call.method != method {
@@ -2464,7 +2731,7 @@ fn a_refused_ack_behind_the_commit_keeps_its_repeat_and_its_split() {
 
 /// `grants` stand in for the fault plan's grant at the `nth` call of each method, counted from 0 over the run's
 /// calls of that method.
-fn scripted(grants: Vec<(Method, usize, crate::ports::Grant)>) -> Option<super::TestGrant> {
+fn scripted(grants: Vec<(Method, usize, crate::ports::Grant)>) -> Option<super::TestForce> {
     let seen = Mutex::new(BTreeMap::<String, usize>::new());
     Some(Box::new(move |_, call: &Call| {
         let mut seen = hold(&seen, "seen");
@@ -2719,4 +2986,225 @@ mod acks {
         assert!(acks.answered(C, &source(0), Some(4), Some(4)));
         assert!(!acks.answered(C, &source(0), Some(4), Some(4)));
     }
+}
+
+/// The variable that the child process of `a_banner_that_standard_error_refuses_ends_the_run_as_a_report` sets,
+/// so that `banner_child` runs its seed.
+#[cfg(target_os = "linux")]
+const FULL_STDERR: &str = "TOD_SIM_FULL_STDERR";
+
+/// Where `FULL_STDERR` is set, runs seed 0 of the pump scenario and prints its failure to standard output; else
+/// returns at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn banner_child() {
+    if std::env::var_os(FULL_STDERR).is_none() {
+        return;
+    }
+    let report = run(pumps(2), CASE, 0, Oracle::On);
+    let failure = report.failure.map(|f| (f.id.to_string(), f.detail));
+    println!("banner child: {failure:?}");
+}
+
+/// A child process of this test binary runs `banner_child` with the harness's capture off and standard error
+/// on `/dev/full`, where every write fails: the banner's write fails inside the run's catch, and the run ends as
+/// a report with the failure id `panic`, whose detail names the failed write.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_banner_that_standard_error_refuses_ends_the_run_as_a_report() {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("/dev/full opens for writing");
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            "engine::tests::banner_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FULL_STDERR, "1")
+        .stderr(full)
+        .output()
+        .expect("run the child");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "the child's run returns a report: {said}"
+    );
+    assert!(
+        said.contains("banner child: Some((\"panic\", \"failed printing to stderr"),
+        "{said}"
+    );
+}
+
+/// A hook that hands the test the run's handle, with the handle's cell for the test's role step.
+fn run_handle() -> (Hooks, Arc<Mutex<std::sync::Weak<super::Run>>>) {
+    let cell = Arc::new(Mutex::new(std::sync::Weak::new()));
+    let hooks = Hooks {
+        run: Some(Arc::clone(&cell)),
+        ..Hooks::default()
+    };
+    (hooks, cell)
+}
+
+/// Wrappers of `slot` over the run's engine, so a role step reaches a port that no kernel verb names.
+fn wrappers(
+    cell: &Arc<Mutex<std::sync::Weak<super::Run>>>,
+    ctx: &SlotContext,
+    slot: SlotId,
+) -> tod_core::ports::wiring::Ports {
+    let run = hold(cell, "the run's handle").upgrade();
+    let engine: Arc<dyn crate::ports::Engine> = run.expect("the run stands while its step runs");
+    let adapters = Arc::new(ctx.world().host().worker());
+    crate::ports::slot_ports(slot, adapters, engine).0
+}
+
+/// One slot whose one step commits source 0's cursor at `position` through the slot's wrapped record store,
+/// inside an `intake` mark, with one arrival pushed on source 0 ahead of it.
+fn cursor_at(position: u64) -> (Scenario, Hooks, Arc<Mutex<Option<bool>>>) {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    let (hooks, cell) = run_handle();
+    let applied = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&applied);
+    let role = script(move |ctx| {
+        if hold(&seen, "applied").is_some() {
+            return Ok(Did::Idle);
+        }
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let key = tod_core::records::Key::SourceCursor(source(0));
+        let store = ctx.world().host().record_store();
+        let row = store
+            .get(&key)
+            .expect("a read")
+            .expect("the fixture's cursor");
+        let Record::SourceCursor(mut cursor) = row.record().clone() else {
+            panic!("a cursor under the cursor's key");
+        };
+        cursor.position = tod_core::records::Position::new(position).expect("a position past 0");
+        let put =
+            Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(row.version()));
+        let committed = ctx.call(Verb::Intake(source(0)), None, |_| {
+            ports
+                .record_store
+                .commit(put)
+                .map_err(|_| KernelError::Unavailable)
+        });
+        *hold(&seen, "applied") = Some(committed.is_ok());
+        Ok(Did::Acted)
+    });
+    let mut scenario = scenario(vec![vec![role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    (scenario, hooks, applied)
+}
+
+/// Row 1's stored count reads a commit that moves source 0's cursor over a pushed delivery: onto the one push it
+/// counts once, and past it, where the source's log holds no delivery at the new position, it counts nothing.
+#[test]
+fn a_commit_that_moves_the_stored_position_past_the_last_push_counts_no_row_1() {
+    for (position, counted) in [(1, Some(&1)), (2, None)] {
+        let (scenario, hooks, applied) = cursor_at(position);
+        assert_eq!(crate::seed::cohort(0), 0, "seed 0 draws no fault");
+        let (report, _) = execute(scenario, CASE, 0, Oracle::Off, hooks);
+        passed(&report);
+        assert_eq!(*hold(&applied, "applied"), Some(true), "the commit applied");
+        assert_eq!(
+            report.witnesses.get(witness::ROW_1_STORED),
+            counted,
+            "position {position}: {}",
+            report.line()
+        );
+    }
+}
+
+/// A role step that calls slot 0's wrapped clock, or its wrapped entropy port, 100,000 times inside an `intake`
+/// mark, far above the run's bound of 1,200 clock and entropy calls, through wrappers over the run's engine.
+fn local_loop(entropy: bool, cell: Arc<Mutex<std::sync::Weak<super::Run>>>) -> Box<dyn Role> {
+    let mut done = false;
+    script(move |ctx| {
+        if done {
+            return Ok(Did::Idle);
+        }
+        done = true;
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let looped = ctx.call(Verb::Intake(source(0)), None, |_| {
+            for _ in 0..100_000 {
+                if entropy {
+                    let _ = ports.entropy.next_u128();
+                } else {
+                    let _ = ports.clock.now();
+                }
+            }
+            Ok(())
+        });
+        taken(looped).map(|_| Did::Acted)
+    })
+}
+
+/// A verb that calls the clock, or the entropy port, in a loop ends its run at the bound of 1,200 such calls
+/// with `liveness-bound`, with the oracle on and off, and the run frees its adapters.
+#[test]
+fn a_verb_that_calls_the_clock_or_the_entropy_port_in_a_loop_ends_its_run_at_the_bound() {
+    for entropy in [false, true] {
+        for oracle in [Oracle::On, Oracle::Off] {
+            let (hooks, cell) = run_handle();
+            let role = local_loop(entropy, cell);
+            let (report, weak) = execute(
+                scenario(vec![vec![role]], Vec::new()),
+                CASE,
+                0,
+                oracle,
+                hooks,
+            );
+            let at = format!("entropy {entropy}, oracle {oracle:?}: {}", report.line());
+            let failure = report.failure.as_ref().expect(&at);
+            assert_eq!(
+                failure.id,
+                FailureId::LivenessBound,
+                "{at}: {}",
+                failure.detail
+            );
+            assert!(
+                failure
+                    .detail
+                    .contains("its bound of 1200 clock and entropy calls"),
+                "{at}: {}",
+                failure.detail
+            );
+            assert!(weak.upgrade().is_none(), "{at}: the run frees its adapters");
+        }
+    }
+}
+
+/// The kernel's own clock and entropy calls of an `intake` that stores one event go through the slot's wrappers
+/// and the world's watch to the engine's count.
+#[test]
+fn the_kernels_clock_and_entropy_calls_reach_the_engines_count() {
+    let (hooks, cell) = run_handle();
+    let counted = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&counted);
+    let role = script(move |ctx| {
+        if hold(&seen, "counted").is_some() {
+            return Ok(Did::Idle);
+        }
+        let run = hold(&cell, "the run's handle").upgrade();
+        let run = run.expect("the run stands while its step runs");
+        let before = run.local_calls();
+        let polled = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        let after = run.local_calls();
+        drop(run);
+        *hold(&seen, "counted") = Some((before, after));
+        taken(polled.map(|_| ())).map(|_| Did::Acted)
+    });
+    let mut scenario = scenario(vec![vec![role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    let (report, _) = execute(scenario, CASE, 0, Oracle::Off, hooks);
+    passed(&report);
+    let (before, after) = hold(&counted, "counted").expect("the step ran");
+    assert!(
+        after > before,
+        "the intake's calls counted: {before} to {after}"
+    );
 }
