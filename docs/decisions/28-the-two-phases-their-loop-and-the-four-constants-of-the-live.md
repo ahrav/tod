@@ -8,20 +8,31 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   each crashed slot is refilled. A round takes each slot in slot order and runs its role steps until one idles;
   before each step the engine pushes the arrivals that are ready, as it does inside every `before`. A round that
   applied a commit with at least one put starts another round; a guard-only commit spends its call and starts none
-  (`28-what-counts-as-liveness-progress.md` gives the round's rule). After a round whose count of written commits
-  did not move, a round whose only commits were guard-only among them, the engine pushes each held arrival whose
-  condition holds (the closing sweep); a push made at any point of the round, before a step, inside a `before` or
+  (`28-what-counts-as-liveness-progress.md` gives the round's rule). A round in which a role step returned
+  `Did::Acted` starts another round too, whatever it changed. This departs from issue 28's loop rule, which reads
+  record versions alone: a step can enable an earlier slot through state the engine does not observe, such as a
+  flag two roles share, and that slot would stand runnable at the verdict (C4 of pull request 129's third round;
+  the case `a_round_in_which_a_role_acted_starts_another_in_either_slot_order`). After a round in which no role
+  acted, the engine pushes each held arrival whose condition holds (the closing sweep); a push made at any point
+  of the round, before a step, inside a `before` or
   by the closing sweep, read as a move of the world's count of pushes, starts another round. Where none was made
   and a task that is neither `Done` nor `Cancelled` stores a lease expiry, or an `Open`
   wait a deadline, at or after the store's time, the store clock moves one millisecond past the nearest that
   `reachable_past` accepts, one trace record of kind `0x0302` with the target, and another round starts; else the
   phase ends. An instant equal to the store's time counts, since the kernel holds a lease live at its expiry. An
   instant that `reachable_past` refuses, `u64::MAX` among them, lies past the reach of the store clock
-  (`28-what-counts-as-liveness-progress.md` gives the reach). Where the phase would end while an `Open` wait's
-  refused deadline lies at or after the store's time, it ends with `not-live` and names the deadline, with the
-  oracle on and off, since the engine reads the deadline from the store without a snapshot (C2 of the liveness
-  draft's first round). A refused lease expiry alone ends the phase as quiet, by the lead's ruling on that finding.
-  The cases `a_wait_whose_deadline_no_clock_can_reach_ends_the_liveness_phase_as_not_live` and
+  (`28-what-counts-as-liveness-progress.md` gives the reach). One move departs from issue 28's rule of one
+  millisecond past: the kernel times a wait out once the store's time stands on its deadline, so for an `Open`
+  wait whose deadline is later than the store's time and within the clock's reach, while one millisecond past it
+  is not, the move lands on the deadline itself, where no move past an accepted instant comes earlier. A lease
+  expiry keeps the move one millisecond past it. A wait still `Open` with the clock on its deadline and no
+  millisecond past it in reach is refused, as one whose deadline no clock can reach (C3 of pull request 129's
+  third round, by two seats of the decision panel; the case
+  `a_wait_due_at_the_clock_s_reach_is_settled_by_its_timeout_at_the_deadline`). Where the phase would end while an
+  `Open` wait's refused deadline lies at or after the store's time, it ends with `not-live` and names the
+  deadline, with the oracle on and off, since the engine reads the deadline from the store without a snapshot (C2
+  of the liveness draft's first round). A refused lease expiry alone ends the phase as quiet, by the lead's ruling
+  on that finding. The cases `a_wait_whose_deadline_no_clock_can_reach_ends_the_liveness_phase_as_not_live` and
   `a_lease_expiry_that_no_clock_can_reach_alone_ends_the_liveness_phase_as_quiet` run the two. The stopped plan
   answers every call of the phase plainly, so `before` makes the store reads of a call's fault context in the fault
   phase alone.

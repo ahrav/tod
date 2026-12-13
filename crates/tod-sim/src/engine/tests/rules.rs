@@ -328,67 +328,114 @@ fn episode_2_keeps_the_claim_s_lease_in_the_other_slot_and_counts_no_row_10() {
     );
 }
 
-/// What slot 0 runs ahead of its `register_wait`, under that verb's mark and lease.
+/// What slot 0 commits ahead of its `register_wait`, under that verb's mark and lease. Each commit puts the
+/// marked wait through the slot's wrapped record store, so episode 2's trigger is met there, and carries no
+/// fence.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ahead {
-    /// One `intake` of source 1, whose commit carries no fence, and no registration behind it.
-    IntakeAlone,
-    /// The same `intake`, then the registration.
-    Intake,
-    /// A `claim` of the lease's task, whose commit carries no fence, then the registration.
-    Claim,
+    /// A put of the marked wait with no guard, and no registration behind it.
+    PutAlone,
+    /// The same put, then the registration.
+    Put,
+    /// A put of the marked wait under a check of the task's version, then the registration.
+    CheckedPut,
 }
 
-/// Slot 0 holds the task and runs `ahead` under the mark of `register_wait` with its lease; the arrival of
-/// source 1 is pushed once that mark is in flight.
-fn under_the_mark(episodes: &'static [u8], ahead: Ahead) -> Scenario {
+/// One commit through `ports` that carries no fence and puts the marked wait under `expect`: the wait `Open`,
+/// as `register_wait` stores it for `request`, for the task that `world` holds under the lease. With `checked`
+/// the commit also checks that task's version.
+fn put_wait(
+    world: &crate::world::World,
+    ports: &tod_core::ports::wiring::Ports,
+    lease: &tod_core::verbs::Lease,
+    request: &tod_core::verbs::WaitRequest,
+    checked: bool,
+    expect: tod_core::ports::record_store::Expect,
+) -> Result<(), CommitError> {
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    let key = Key::Task(lease.task);
+    let row = world.host().record_store().get(&key).expect("a read");
+    let row = row.expect("the lease's task");
+    let Record::Task(task) = row.record() else {
+        panic!("a task under the task's key");
+    };
+    let wait = tod_core::records::Wait::new(
+        request.correlation_id,
+        task.id,
+        request.trigger,
+        request.deadline,
+        request.cancel_rule,
+        task.scope,
+        task.compartment,
+        world.store_time(),
+    );
+    let mut transaction = Transaction::new();
+    if checked {
+        transaction = transaction.check(key, Expect::Version(row.version()));
+    }
+    let put = transaction.put(Record::Wait(wait), expect);
+    ports.record_store.commit(put)
+}
+
+/// Slot 0 holds the task and makes the commit of `ahead` under the mark of `register_wait` with its lease.
+/// Later it settles a wait that stands `Open` by its timeout, once the store's time reaches the deadline.
+fn under_the_mark(episodes: &'static [u8], ahead: Ahead) -> (Scenario, Hooks) {
+    use tod_core::ports::record_store::{Expect, Record};
+    use tod_core::records::WaitState;
+    use tod_core::verbs::Settlement;
+    let (hooks, cell) = super::run_handle();
     let mut done = false;
     let role = holder(move |ctx, _, lease| {
         if done {
-            return None;
+            let stored = ctx.world().read(&Key::Wait(correlation()));
+            let Some(Record::Wait(wait)) = stored else {
+                return None;
+            };
+            if wait.state != WaitState::Open || ctx.world().store_time() < wait.deadline {
+                return None;
+            }
+            let verb = Verb::SettleWait(correlation(), Settlement::Timeout);
+            let result = ctx.call(verb, None, |kernel| {
+                kernel.settle_wait(correlation(), Settlement::Timeout)
+            });
+            return Some(taken(result.map(|_| ())));
         }
         done = true;
         let request = super::wait_request(ctx);
+        let ports = super::wrappers(&cell, ctx, SlotId(0));
+        let run = hold(&cell, "run").upgrade().unwrap();
         let verb = Verb::RegisterWait(correlation());
         let result = ctx.call(verb, Some(&lease), |kernel| {
-            if ahead == Ahead::Claim {
-                let _ = kernel.claim(lease.task);
-            } else {
-                kernel.intake(&source(1), 1)?;
-            }
-            if ahead == Ahead::IntakeAlone {
-                return Ok(());
+            let checked = ahead == Ahead::CheckedPut;
+            let put = put_wait(
+                &run.world,
+                &ports,
+                &lease,
+                &request,
+                checked,
+                Expect::Absent,
+            );
+            if ahead == Ahead::PutAlone {
+                return put.map_err(|_| tod_kernel::KernelError::Unavailable);
             }
             kernel.register_wait(&lease, request).map(|_| ())
         });
         Some(taken(result))
     });
-    let mut arrivals = one_arrival();
-    arrivals.push(Push {
-        source: 1,
-        ready: Box::new(|view| {
-            let marked = |mark: &crate::slot::Mark| matches!(mark.verb, Verb::RegisterWait(_));
-            view.in_flight.iter().any(marked)
-        }),
-        content: Box::new(|_| arrival("x0")),
-    });
-    Scenario {
+    let scenario = Scenario {
         profile: Profile {
             drawn_crashes: false,
             ..profile(episodes)
         },
-        ..scenario(vec![vec![pump(), role], vec![pump()]], arrivals)
-    }
+        ..scenario(vec![vec![pump(), role], vec![pump()]], one_arrival())
+    };
+    (scenario, hooks)
 }
 
 #[test]
 fn in_episode_2_an_unfenced_commit_under_the_stale_lease_fails_i6_c_and_counts_no_row_13() {
-    let report = run(
-        under_the_mark(&[2], Ahead::IntakeAlone),
-        CASE,
-        17,
-        Oracle::On,
-    );
+    let (scenario, hooks) = under_the_mark(&[2], Ahead::PutAlone);
+    let (report, _) = execute(scenario, CASE, 17, Oracle::On, hooks);
     let failure = report
         .failure
         .as_ref()
@@ -403,12 +450,8 @@ fn in_episode_2_an_unfenced_commit_under_the_stale_lease_fails_i6_c_and_counts_n
     for name in [witness::ROW_13_REGISTER_WAIT, witness::ROW_10] {
         assert_eq!(report.witnesses.get(name), None, "{}", report.line());
     }
-    let plain = run(
-        under_the_mark(&[], Ahead::IntakeAlone),
-        CASE,
-        17,
-        Oracle::On,
-    );
+    let (scenario, hooks) = under_the_mark(&[], Ahead::PutAlone);
+    let (plain, _) = execute(scenario, CASE, 17, Oracle::On, hooks);
     passed(&plain);
     assert!(
         plain.premises["i6_c"] >= 1,
@@ -417,7 +460,7 @@ fn in_episode_2_an_unfenced_commit_under_the_stale_lease_fails_i6_c_and_counts_n
 }
 
 /// The outcomes of slot 0's commits from the other slot's nested claim on, in `scenario` at seed 17.
-fn holder_commits(scenario: Scenario, oracle: Oracle) -> (Report, Vec<Outcome>) {
+fn holder_commits((scenario, hooks): (Scenario, Hooks), oracle: Oracle) -> (Report, Vec<Outcome>) {
     let seen: Arc<Mutex<Vec<(SlotId, Outcome, bool)>>> = Arc::default();
     let sink = Arc::clone(&seen);
     let hooks = Hooks {
@@ -428,7 +471,7 @@ fn holder_commits(scenario: Scenario, oracle: Oracle) -> (Report, Vec<Outcome>) 
                 hold(&sink, "seen").push((slot, outcome.clone(), claims && stack.len() == 2));
             }
         })),
-        ..Hooks::default()
+        ..hooks
     };
     let (report, _) = execute(scenario, CASE, 17, oracle, hooks);
     let seen = hold(&seen, "seen").clone();
@@ -443,14 +486,14 @@ fn holder_commits(scenario: Scenario, oracle: Oracle) -> (Report, Vec<Outcome>) 
 
 #[test]
 fn row_13_counts_no_fence_behind_a_conflict_whose_transaction_carried_no_fence() {
-    let (report, outcomes) = holder_commits(under_the_mark(&[2], Ahead::Claim), Oracle::On);
+    let (report, outcomes) = holder_commits(under_the_mark(&[2], Ahead::CheckedPut), Oracle::On);
     passed(&report);
     let [
         Outcome::Refused(CommitError::Conflict(Key::Task(task))),
         rest @ ..,
     ] = outcomes.as_slice()
     else {
-        panic!("the holder's claim meets a conflict on the task: {outcomes:?}");
+        panic!("the holder's checked put meets a conflict on the task: {outcomes:?}");
     };
     assert_eq!(
         rest.first(),
@@ -466,10 +509,10 @@ fn row_13_counts_no_fence_behind_a_conflict_whose_transaction_carried_no_fence()
 
 #[test]
 fn row_13_counts_no_fence_behind_an_applied_commit_of_the_stale_holder() {
-    let (report, outcomes) = holder_commits(under_the_mark(&[2], Ahead::Intake), Oracle::Off);
+    let (report, outcomes) = holder_commits(under_the_mark(&[2], Ahead::Put), Oracle::Off);
     passed(&report);
     let [Outcome::Done, rest @ ..] = outcomes.as_slice() else {
-        panic!("the holder's intake commit applies: {outcomes:?}");
+        panic!("the holder's unguarded put applies: {outcomes:?}");
     };
     assert!(
         matches!(rest.first(), Some(Outcome::Refused(CommitError::Fenced(_)))),
@@ -876,6 +919,8 @@ fn an_unclassified_error_of_episode_2_s_claim_fails_the_run_and_a_refusal_passes
 
 #[test]
 fn episode_2_s_claim_of_a_finished_task_reads_as_moved_and_the_run_passes() {
+    let (mut scenario, hooks) = under_the_mark(&[2], Ahead::PutAlone);
+    let cell = hooks.run.clone().expect("the run's handle");
     let mut stage = 0;
     let role = holder(move |ctx, event, lease| {
         stage += 1;
@@ -894,16 +939,24 @@ fn episode_2_s_claim_of_a_finished_task_reads_as_moved_and_the_run_passes() {
                 Some(taken(result))
             }
             2 => {
+                let request = super::wait_request(ctx);
+                let ports = super::wrappers(&cell, ctx, SlotId(0));
+                let run = hold(&cell, "run").upgrade().unwrap();
                 let verb = Verb::RegisterWait(correlation());
-                let taken_in = ctx.call(verb, Some(&lease), |kernel| kernel.intake(&source(1), 1));
-                Some(taken(taken_in.map(|_| ())))
+                let put = ctx.call(verb, Some(&lease), |_| {
+                    let version = tod_core::ports::record_store::Expect::Version(1);
+                    let refused = put_wait(&run.world, &ports, &lease, &request, false, version);
+                    let absent = CommitError::Conflict(Key::Wait(correlation()));
+                    assert_eq!(refused, Err(absent), "the store holds no such wait");
+                    Ok(())
+                });
+                Some(taken(put))
             }
             _ => None,
         }
     });
-    let mut scenario = under_the_mark(&[2], Ahead::IntakeAlone);
     scenario.slots[0][1] = role;
-    let report = run(scenario, CASE, 17, Oracle::On);
+    let (report, _) = execute(scenario, CASE, 17, Oracle::On, hooks);
     passed(&report);
     assert_eq!(fired(&report), Some(2), "{}", report.line());
     assert_eq!(report.witnesses.get(witness::ROW_13_REGISTER_WAIT), None);
