@@ -52,7 +52,7 @@ requesting task. An operation's id derives from its destination and its compartm
 under the id with another destination or another compartment is one that no verb writes. Where the stored row
 and the request stand on two sides of `owner`, or an owner row's compartment differs from the task's, the
 replacement returns `Unavailable` before this call puts its payload, since the wrap or the put would follow one
-side and the send the other; the answer repeats while the row stands.
+side and the send the other; the answer repeats on each call that reaches this check over the same rows.
 `61-the-publisher-s-rules-one-write-across-holders-unknown-as-a.md` left out a refusal inside `plan_effect`
 because both callers load the row by the id they derive; this check judges the row's destination and compartment
 fields under that id, which since this rule decide the payload's form and its place. A replacement where neither
@@ -76,11 +76,12 @@ stays in the blob store of the task's compartment, and its send goes on. The int
 compartment fields and walks no chain. The kind is `Unavailable` because the mark answers it for an owner
 operation whose compartment differs from its task's, and the intent for a stored owner row of another
 compartment, so one kind names every compartment mismatch on the path to `owner`. The limit: the answer repeats
-on each call, since no verb moves a task or a scope row to another compartment, and a caller that retries
-`Unavailable` retries it. Weighed: `Denied(Read)`, the gate's kind, which a caller does not retry; the check
-compares two fields and judges no read set, so a task whose chain reads both compartments would be answered a
-denial it did not earn. The check departs from the ticket's sentence that the read judges no authority, since it
-judges the row's compartment: the decision panel did not hold the decline of the review's finding on the hash.
+on each call that reaches this check over the same rows, since no verb moves a task or a scope row to another
+compartment, and a caller that retries `Unavailable` retries it. Weighed: `Denied(Read)`, the gate's kind, which
+a caller does not retry; the check compares two fields and judges no read set, so a task whose chain reads both
+compartments would be answered a denial it did not earn. The check departs from the ticket's sentence that the
+read judges no authority, since it judges the row's compartment: the decision panel did not hold the decline of
+the review's finding on the hash.
 
 **At the mark.** `dispatch` keeps its answers in their order through the publish check: the absent task, the
 cancelled task, the fence, the absent operation, another task's operation, the state-only answers, then the
