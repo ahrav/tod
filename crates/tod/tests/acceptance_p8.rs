@@ -75,6 +75,8 @@ struct Faults {
     gets: Option<usize>,
     sources: Option<usize>,
     fired: usize,
+    /// The next commit applies and then answers `Unavailable`.
+    lose_reply: bool,
 }
 
 /// `true` where the armed count has run out, which disarms it; each passed call lowers it by one.
@@ -145,6 +147,10 @@ impl NoScan {
 
     fn faults_fired(&self) -> usize {
         self.3.lock().unwrap().fired
+    }
+
+    fn lose_next_reply(&self) {
+        self.3.lock().unwrap().lose_reply = true;
     }
 
     fn fault(&self, pick: fn(&mut Faults) -> &mut Option<usize>) -> Result<(), PortError> {
@@ -258,7 +264,12 @@ impl RecordStore for NoScan {
             let expect = self.stored(&put.key(), put.expect(), true);
             stored = stored.put(put.record().clone(), expect);
         }
-        self.0.commit(stored)
+        let lose = std::mem::take(&mut self.3.lock().unwrap().lose_reply);
+        let answer = self.0.commit(stored);
+        if lose && answer.is_ok() {
+            return Err(CommitError::Unavailable);
+        }
+        answer
     }
 }
 
@@ -353,12 +364,6 @@ impl std::io::Write for Broken {
             Ok(())
         }
     }
-}
-
-fn paused_scope(at: Timestamp) -> Scope {
-    let mut scope = Scope::store(at);
-    scope.paused_at = Some(at);
-    scope
 }
 
 /// `contend` makes `handle` lose its next `left` commit attempts to `peer`. Before each attempt `peer` puts the
@@ -822,6 +827,50 @@ mod acceptance {
                 let err = String::from_utf8(err).unwrap();
                 assert_eq!(err, "tod status: standard output failed\n", "{rule}");
             }
+
+            let (task, wait) = task_with_wait(scope, at, 7);
+            for flush in [false, true] {
+                let written = Memory::new(at);
+                let records = vec![Record::Task(task.clone()), Record::Wait(wait.clone())];
+                put(&written.records, records);
+                let ports = written.ports(written.records.worker());
+                let root = unused_root;
+                let commands = [
+                    Command::Pause { root: root() },
+                    Command::Resume { root: root() },
+                    Command::Cancel {
+                        root: root(),
+                        task: task.id,
+                    },
+                ];
+                for command in commands {
+                    let mut broken = Broken { flush };
+                    let mut err = Vec::new();
+                    let exit = operator::run(&command, &ports, &mut broken, &mut err);
+                    let word = command.word();
+                    let rule = format!(
+                        "a failed write to standard output after {word} committed, at the flush: {flush}"
+                    );
+                    assert_eq!(exit, Exit::Failed, "{rule}");
+                    let err = String::from_utf8(err).unwrap();
+                    assert_eq!(
+                        err,
+                        format!("tod {word}: standard output failed\n"),
+                        "{rule}"
+                    );
+                    let stored = &written.records;
+                    let (store, _) = record(stored, Key::Scope(ScopeId::STORE), as_scope);
+                    let (task, _) = record(stored, Key::Task(task.id), as_task);
+                    let (wait, _) = record(stored, Key::Wait(wait.correlation_id), as_wait);
+                    let held = match command {
+                        Command::Pause { .. } => (Some(at), TaskState::Waiting, WaitState::Open),
+                        Command::Resume { .. } => (None, TaskState::Waiting, WaitState::Open),
+                        _ => (None, TaskState::Cancelled, WaitState::Cancelled),
+                    };
+                    assert_eq!((store.paused_at, task.state, wait.state), held, "{rule}");
+                }
+                assert_eq!(notes(&written.records).len(), 1, "the pause's note stands");
+            }
         }
 
         #[test]
@@ -1015,8 +1064,12 @@ mod acceptance {
             );
             assert_eq!((exit, out), (Exit::Ran, line), "{rule}, each in its field");
             handle.0.kill_after(0);
-            let rule = "a resume whose commit the store refuses fails and the pause stands";
-            assert!(operator::resume(&ports).is_err(), "{rule}");
+            let rule = "a resume whose commit the store refuses takes the unknown outcome's reason, and the \
+                        pause stands";
+            let refused = operator::resume(&ports).expect_err(rule);
+            let named =
+                "the commit's outcome is unknown; tod status shows whether the store is paused";
+            assert_eq!(refused.to_string(), named, "{rule}");
             let (store, _) = record(&memory.records, Key::Scope(ScopeId::STORE), as_scope);
             assert_eq!(store.paused_at, Some(at), "{rule}");
 
@@ -1080,6 +1133,28 @@ mod acceptance {
                 assert!(
                     onsets.iter().all(|onset| *onset >= now),
                     "{rule}: {onsets:?}"
+                );
+                let id = |expected| {
+                    let onset = now;
+                    let scope = ScopeId::STORE;
+                    Alert::Pause {
+                        scope,
+                        onset,
+                        expected,
+                    }
+                    .id()
+                    .unwrap()
+                };
+                let mut expected = vec![id(0)];
+                if resumes {
+                    expected.push(id(2));
+                }
+                let mut ids: Vec<_> = notes(&skewed.records).iter().map(|note| note.id).collect();
+                ids.sort();
+                expected.sort();
+                assert_eq!(
+                    ids, expected,
+                    "{rule}: each note's id takes the time the pause read"
                 );
             }
 
@@ -1295,6 +1370,49 @@ mod acceptance {
                 .get(compartment, &ContentHash::of(text.as_bytes()));
             assert_eq!(blob.unwrap(), None, "{rule}");
 
+            let lost = Memory::new(at);
+            let losing = Arc::new(NoScan::over(lost.records.worker()));
+            let ports = lost.over(&losing);
+            let key = Key::Scope(ScopeId::STORE);
+            let named =
+                "the commit's outcome is unknown; tod status shows whether the store is paused";
+            losing.lose_next_reply();
+            let rule = "a pause whose commit applies and whose reply is lost takes the unknown outcome's \
+                        reason, with no second attempt";
+            let refused = operator::pause(&ports).expect_err(rule);
+            assert_eq!(refused.to_string(), named, "{rule}");
+            assert_eq!(losing.0.commits(), 1, "{rule}");
+            let (store, version) = record(&lost.records, key.clone(), as_scope);
+            assert_eq!(
+                (store.paused_at, version),
+                (Some(at), 1),
+                "{rule}: the pause applied"
+            );
+            let ids: Vec<_> = notes(&lost.records).iter().map(|note| note.id).collect();
+            assert_eq!(
+                ids,
+                vec![alert(0).id().unwrap()],
+                "{rule}: its note applied"
+            );
+            let rule = "a second pause prints the stored time and writes nothing";
+            assert_eq!(operator::pause(&ports), Ok(paused), "{rule}");
+            assert_eq!(losing.0.commits(), 1, "{rule}");
+            losing.lose_next_reply();
+            let rule = "a resume whose commit applies and whose reply is lost takes the unknown outcome's \
+                        reason, with no second attempt";
+            let refused = operator::resume(&ports).expect_err(rule);
+            assert_eq!(refused.to_string(), named, "{rule}");
+            assert_eq!(losing.0.commits(), 2, "{rule}");
+            let (store, version) = record(&lost.records, key, as_scope);
+            assert_eq!(
+                (store.paused_at, version),
+                (None, 2),
+                "{rule}: the resume applied"
+            );
+            let rule = "a second resume writes nothing";
+            assert_eq!(operator::resume(&ports), Ok(resumed), "{rule}");
+            assert_eq!(losing.0.commits(), 2, "{rule}");
+
             let fresh = Memory::new(at);
             let other = Arc::new(NoScan::over(fresh.records.worker()));
             let rule = "a resume with no pause makes no commit";
@@ -1311,12 +1429,6 @@ mod acceptance {
             let named =
                 "the commit's outcome is unknown; tod status shows whether the store is paused";
             assert_eq!(unknown, named, "{rule}");
-            let killed = Arc::new(NoScan::over(fresh.records.worker()));
-            killed.0.kill_after(0);
-            put(&fresh.records, vec![Record::Scope(paused_scope(at))]);
-            let lifted = operator::resume(&fresh.over(&killed))
-                .expect_err("the killed store refuses the commit");
-            assert_eq!(lifted.to_string(), named, "{rule}");
             let unread = Arc::new(NoScan::over(fresh.records.worker()));
             unread.fail_get_after(0);
             let failed = operator::pause(&fresh.over(&unread))
@@ -1691,6 +1803,13 @@ mod acceptance {
                 let usage = format!("{}\n", tod::cli::USAGE);
                 assert_eq!(err, usage, "the usage line: {line:?}");
             }
+            let text = "usage: tod status|pause|resume <root> | tod cancel <root> <task id of 32 lowercase \
+                        hexadecimal digits>";
+            assert_eq!(
+                tod::cli::USAGE,
+                text,
+                "the usage line names each command and the id's form"
+            );
         }
     }
 }
