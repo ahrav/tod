@@ -3,13 +3,13 @@
 
 use tod_core::predicates::Snapshot;
 use tod_core::records::{EventId, EventStatus, TaskId, Timestamp, WaitState};
-use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd};
+use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 use tod_kernel::KernelError;
 
 use crate::plan_tasks::{MAX_ROWS, RowPlan, TaskPlan, completion};
 use crate::plan_waits::{Arrives, WaitRow};
 use crate::ports::Verb;
-use crate::report::{Failure, Word};
+use crate::report::{Failure, FailureId, Word};
 use crate::roles::tasks::witness::NAMED_STORED;
 use crate::roles::tasks::{changed_again, class_after, event_at, not_running};
 use crate::roles::{Did, attempt, classify, fenced, step_verb};
@@ -27,14 +27,14 @@ pub mod witness {
     pub const ROW_12_CLOCK: &str = "row12.clock";
     /// A timeout answered `NotDue` whose store's time stood one millisecond before the deadline.
     pub const ROW_12_MINUS_ONE: &str = "row12.minus_one";
-    /// A timeout settled with the store's time on the deadline.
+    /// A timeout settled with the store's time on the deadline at the offer and after the call.
     pub const AT_DEADLINE: &str = "wait.timeout_at_deadline";
     /// A park answered `Ok`.
     pub const PARK: &str = "wait.park";
     /// A registration made again of a settled wait answered `Ok`.
     pub const AGAIN: &str = "wait.again";
-    /// A registration answered `Ok` that created its wait while its completion's event was stored inside the
-    /// call.
+    /// A registration answered `Ok` that started with neither its wait nor its completion stored and ended with
+    /// both stored.
     pub const RACING: &str = "wait.racing";
 }
 
@@ -65,11 +65,17 @@ pub(crate) fn held_back(snapshot: &Snapshot, (at, row): (usize, usize), wait: &W
     wait.arrives == Arrives::Early && !stored && snapshot.wait(wait.correlation).is_none()
 }
 
-/// The row's completion is stored `Pending` and no wait of its correlation id is stored.
-fn early(snapshot: &Snapshot, (at, row): (usize, usize), wait: &WaitRow) -> bool {
-    let event = event_at(snapshot, &completion(at, row));
-    let pending = event.is_some_and(|event| event.status == EventStatus::Pending);
-    pending && snapshot.wait(wait.correlation).is_none()
+/// The request of a registration made again: the row's request at `now`, with its deadline moved to the next
+/// millisecond, or to the one before at the largest timestamp, where it equals `stored`, the deadline of the
+/// stored wait. The fault table's `duplicate` repeats a registration with new bytes.
+fn again_request(wait: &WaitRow, now: Timestamp, stored: Timestamp) -> WaitRequest {
+    let mut request = wait.request(now);
+    if request.deadline == stored {
+        let at = stored.as_millis();
+        let other = at.checked_add(1).unwrap_or(at - 1);
+        request.deadline = Timestamp::from_millis(other);
+    }
+    request
 }
 
 /// How the run step registers a row's wait.
@@ -87,8 +93,8 @@ pub(crate) enum Registration {
 /// for a call that started with its completion stored `Pending` and no wait stored, `wait.racing` for a call
 /// that creates the wait while its completion's event is stored inside the call, `row5.registration` for such
 /// an early `register_wait` ahead of the step, `step.named_stored` for a step that names a stored wait, and
-/// `wait.again` for a registration made again of a settled wait. A refusal counts as a move where the task was
-/// not `Running` before the call or after it.
+/// `wait.again` for a registration made again of a settled wait. A refusal counts as a move where the task is
+/// not `Running` after the call.
 pub(crate) fn register(
     ctx: &mut SlotContext,
     snapshot: &Snapshot,
@@ -97,18 +103,17 @@ pub(crate) fn register(
     wait: WaitRow,
     form: Registration,
 ) -> Result<Did, Failure> {
-    let found = early(snapshot, (at, row), &wait);
-    let absent = event_at(snapshot, &completion(at, row)).is_none();
+    let key = completion(at, row);
+    let event = event_at(snapshot, &key);
     let stored = snapshot.wait(wait.correlation);
+    let pending = event.is_some_and(|event| event.status == EventStatus::Pending);
+    let (found, absent) = (pending && stored.is_none(), event.is_none());
     let now = ctx.world().store_time();
-    let mut request = wait.request(now);
-    if form == Registration::Again
-        && stored.is_some_and(|stored| stored.deadline == request.deadline)
-    {
-        request = wait.request(Timestamp::from_millis(now.as_millis().saturating_add(1)));
-    }
+    let request = match stored {
+        Some(stored) if form == Registration::Again => again_request(&wait, now, stored.deadline),
+        _ => wait.request(now),
+    };
     let task = lease.task;
-    let was = not_running(task)(snapshot);
     let name = match form {
         Registration::Step(_) => "step",
         Registration::Ahead => "register",
@@ -135,7 +140,8 @@ pub(crate) fn register(
                     ctx.changed(Word::Reorder);
                 }
                 let racing = absent && stored.is_none() && {
-                    event_at(&ctx.world().snapshot(), &completion(at, row)).is_some()
+                    let after = ctx.world().snapshot();
+                    event_at(&after, &key).is_some() && after.wait(wait.correlation).is_some()
                 };
                 let settled = stored.is_some_and(|stored| stored.state != WaitState::Open);
                 let counters = [
@@ -156,7 +162,7 @@ pub(crate) fn register(
                 }
                 Ok(None)
             }
-            Some(Err(error)) => class_after(ctx, &error, |view| was || not_running(task)(view)),
+            Some(Err(error)) => class_after(ctx, &error, not_running(task)),
             None => Ok(None),
         }
     })
@@ -241,7 +247,9 @@ pub(crate) fn settle_completion(ctx: &mut SlotContext, plan: &TaskPlan) -> Resul
 /// call, which a clock move can change. A due attempt that loses to a completion counts `row6`; `NotDue` while
 /// the store's time stays below the deadline counts `row12.store`, with `row12.clock` where the slot's clock was
 /// at or past it and `row12.minus_one` where the store's time stood one millisecond before it; a timeout
-/// settled with the store's time on the deadline counts `wait.timeout_at_deadline`.
+/// settled with the store's time on the deadline at the offer and after the call counts
+/// `wait.timeout_at_deadline`. `NotDue` for a timeout due by the store's time at the offer is an unclassified
+/// error, since the store's clock never moves back.
 pub(crate) fn settle_timeout(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<Did, Failure> {
     if wait_rows(plan).next().is_none() {
         return Ok(Did::Idle);
@@ -273,7 +281,17 @@ pub(crate) fn settle_timeout(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<D
             Ok(SettleOutcome::AlreadySettled(WaitState::Completed)) if now >= deadline => {
                 ctx.count(witness::ROW_6);
             }
-            Ok(SettleOutcome::Settled) if now == deadline => ctx.count(witness::AT_DEADLINE),
+            Ok(SettleOutcome::Settled)
+                if now == deadline && ctx.world().store_time() == deadline =>
+            {
+                ctx.count(witness::AT_DEADLINE);
+            }
+            Err(KernelError::NotDue) if now >= deadline => {
+                let detail =
+                    format!("NotDue for a timeout due at the offer ({now:?}, {deadline:?})");
+                let id = FailureId::UnclassifiedError;
+                return Err(Failure { id, detail });
+            }
             Err(KernelError::NotDue) if ctx.world().store_time() < deadline => {
                 ctx.count(witness::ROW_12_STORE);
                 if own >= deadline {
@@ -287,4 +305,37 @@ pub(crate) fn settle_timeout(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<D
         }
         settled.map_or_else(|error| classify(&error, false).map(Some), |_| Ok(None))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::records::{CorrelationId, Timestamp};
+
+    use super::again_request;
+    use crate::engine::STORE_START;
+    use crate::plan_waits::{Arrives, WaitRow};
+
+    #[test]
+    fn a_registration_made_again_carries_a_deadline_other_than_the_stored_one() {
+        let correlation = CorrelationId::mint(STORE_START, 7).expect("an id");
+        let row = |after_ms| WaitRow {
+            correlation,
+            after_ms,
+            arrives: Arrives::Late,
+        };
+        for after_ms in [5_000, u64::MAX] {
+            let wait = row(after_ms);
+            let stored = wait.request(STORE_START).deadline;
+            let again = again_request(&wait, STORE_START, stored);
+            assert_eq!(again.correlation_id, correlation);
+            assert_ne!(again.deadline, stored, "{after_ms}");
+        }
+        let later = Timestamp::from_millis(STORE_START.as_millis() + 1);
+        let wait = row(5_000);
+        let stored = wait.request(STORE_START).deadline;
+        assert_eq!(
+            again_request(&wait, later, stored).deadline,
+            wait.request(later).deadline
+        );
+    }
 }

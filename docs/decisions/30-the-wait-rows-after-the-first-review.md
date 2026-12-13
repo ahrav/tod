@@ -2,9 +2,10 @@
 Area: Simulation rig
 
 This entry amends `30-the-wait-rows-of-the-tasks-scenario.md` and
-`30-the-wait-row-cases-and-the-sweep-of-the-tasks-file.md`, and the workload of the all-words case in
-`30-the-effect-row-case-the-two-acceptance-cases-and-their-witne.md`, after the first review of the wait rows'
-pull request. Where it and those files differ, this entry stands.
+`30-the-wait-row-cases-and-the-sweep-of-the-tasks-file.md`, the workload of the all-words case in
+`30-the-effect-row-case-the-two-acceptance-cases-and-their-witne.md`, and, for a standalone `request_effect`,
+the rule of `30-the-host-and-run-steps-of-the-tasks-scenario.md` that a refusal's move is read after the call,
+after the two review rounds of the wait rows' pull request. Where it and those files differ, this entry stands.
 
 **Completions before their wait.** A completion taken in before its wait is stored is a `reorder` form of the
 fault table. A `racing` completion is released while a registration is in flight, and a registration that then
@@ -14,26 +15,31 @@ same count of draws, so a seed's other plan choices stay where they were. A regi
 started with its completion stored `Pending` and no wait stored reports `reorder`, since that registration
 marks the early completion handled.
 
-**The shape's rules.** `TaskPlan::new` refuses a shape that would leave a promised row or task out: `both` with
-rows other than mixed rows, `both` and `cancel` with fewer than two finding-serving tasks at the low bound, a
-task of `both` with fewer than two rows of room, and any task with no row of room once each later task keeps
-one. `rows_of` refuses an effect-only task with more rows than destinations; a mixed row drawn as an effect row
-takes a wait row once both destinations are used.
+**The shape's rules.** `TaskPlan::new` refuses, before its first draw, a shape that would leave a promised row
+or task out or pass the scenario's sizes: task bounds that are reversed or that, with the goal pair, give fewer
+than one or more than four tasks (`MAX_TASKS`); slot bounds that are reversed or stand outside one to three
+(`MAX_SLOTS`); `both` with rows other than mixed rows; and a low task bound that gives `both` and `cancel` fewer
+than one finding-serving task each. Four tasks with one row each and two for the task of `both` fit in
+`MAX_ROWS`. `rows_of` refuses an effect-only task with more rows than destinations; a mixed row drawn as an
+effect row takes a wait row once both destinations are used.
 
 **The registration.** The run step's three registrations (the step that carries the wait, `register_wait`
 ahead of it, and the registration made again) are one function. The registration made again carries new bytes:
-its deadline is one millisecond later where the deadline it would build equals the stored one, as the fault
-table's `duplicate` asks of a registration repeated. A refusal of a registration in any of the three forms, or of a
-standalone `request_effect`, counts as a move where the task was not `Running` before the call or after it: a
-lease value kept after a park that answered `Unavailable` can find its task woken to `Pending` and claimed
-again by another slot inside the call.
+where the deadline it would build equals the stored one, it takes the next millisecond, or the one before at the
+largest timestamp, as the fault table's `duplicate` asks of a registration repeated. A refusal of a standalone
+`request_effect` counts as a move where the task was not `Running` before the call as well as after it: a lease
+value kept after a park that answered `Unavailable` can find its task woken to `Pending` and claimed again by
+another slot inside the call. A registration's refusal is a move only where the task is not `Running` after the
+call, since no answer of the reference kernel to a registration needs more.
 
-**The witnesses.** `wait.racing` counts only a registration that creates its wait. `row6` counts what decision
+**The witnesses.** `wait.racing` counts only a registration that started with neither its wait nor its completion stored and ended
+with both stored. A timeout answered `NotDue` while the store's time stood at or past the deadline at the offer
+fails the case as an unclassified error, since the store's clock never moves back. `row6` counts what decision
 12 names: a completion answered `AlreadySettled` after a timeout, or a timeout due by the store's time at the
 offer answered `AlreadySettled` after a completion; a settlement that loses to one of its own kind counts none.
 Four counters join the sweep: `row12.minus_one` (a timeout answered `NotDue` offered one millisecond before the
 deadline by the store's time) and `wait.timeout_at_deadline` (a timeout settled with the store's time on the
-deadline at the offer), both under `sim::i3::`; `wait.again` (a registration made again of a settled wait
+deadline at the offer and after the call), both under `sim::i3::`; `wait.again` (a registration made again of a settled wait
 answered `Ok`) under `sim::i3::`; and `wait.park` (a park answered `Ok`) in any case. `step.named_stored` is
 required twice: in `sim::i2::`, whose rows are effect rows alone, and in `sim::i3::`, whose rows are wait rows
 alone.
@@ -47,8 +53,10 @@ find the deadline passed.
 A crash leaves one live worker until the engine refills the dead slot with a fresh worker; a drawn refill delay
 and episode 3's held refill keep that interval for some steps.
 
-**The all-words case.** The case draws mixed rows with two finding-serving tasks: the first holds a wait row and
-an effect row at least, the second is the cancel set of one, and every continuation is registered or requested
-ahead of its step. So a `register_wait` applies a put of its wait in every run, and the case requires the
-registration rule among the functions it evaluated. `i5_e` judges intake probes, which no slot of the `tasks`
-scenario makes, and stays outside the list.
+**The all-words case.** The case passes two runs of its seed, both with all five words enabled: the drawn shape
+(mixed rows, the goal pair, one or two finding-serving tasks, a cancel set of one, each continuation carried in
+its step or set ahead of it by a draw), and a registering shape with two finding-serving tasks, the first holding
+a wait row and an effect row at least, the second the cancel set, and every continuation registered or requested
+ahead of its step. In the second run a `register_wait` puts its wait in every run, and the case requires the
+registration rule there; the other functions it requires come from the first run. `i5_e` judges intake probes,
+which no slot of the `tasks` scenario makes, and stays outside the list.

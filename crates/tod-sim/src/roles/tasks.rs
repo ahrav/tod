@@ -534,7 +534,10 @@ impl Run {
 
     /// A request or a registration made again, once for each row, where the run enables `duplicate`.
     fn again(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
-        let held = self.held(ctx).filter(|_| ctx.enabled(Word::Duplicate));
+        let held = ctx
+            .enabled(Word::Duplicate)
+            .then(|| self.held(ctx))
+            .flatten();
         let Some(held) = held else {
             return Ok(Did::Idle);
         };

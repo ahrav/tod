@@ -36,12 +36,16 @@ const CLASSES: [Arrives; 4] = [
     Arrives::Never,
 ];
 
+/// The classes without `reorder`: `Racing`'s place takes `Late`, so the draw keeps its bound of three.
+const IN_ORDER: [Arrives; 3] = [Arrives::Late, Arrives::Late, Arrives::Never];
+
 /// A wait row of the plan: the correlation id of its wait, its deadline as a duration, and the arrival class of
 /// its completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitRow {
     pub correlation: CorrelationId,
-    /// The deadline's distance from the store's time at which the run step builds the request.
+    /// The deadline's distance from the `now` that `request` takes: the store's time at which the run step
+    /// builds the request.
     pub after_ms: u64,
     pub arrives: Arrives,
 }
@@ -52,8 +56,8 @@ fn pick<T: Copy>(params: &InMemoryEntropy, from: &[T]) -> T {
 }
 
 impl WaitRow {
-    /// Draws the row with its id minted at `at`. Without `reorder` the class draw takes `Racing` as `Late` and
-    /// leaves `Early` out, so the count of draws stays the same and no completion arrives before its wait.
+    /// Draws the row with its id minted at `at`. Without `reorder` the class draw leaves `Early` out and takes
+    /// `Late` in `Racing`'s place, so no completion arrives before its wait.
     ///
     /// # Panics
     ///
@@ -61,20 +65,19 @@ impl WaitRow {
     #[must_use]
     pub fn draw(params: &InMemoryEntropy, at: Timestamp, reorder: bool) -> Self {
         let correlation = CorrelationId::mint(at, params.next_u128());
-        let classes = if reorder { &CLASSES[..] } else { &CLASSES[1..] };
+        let classes = if reorder { &CLASSES[..] } else { &IN_ORDER[..] };
         Self {
             correlation: correlation
                 .expect("the store's start lies inside the time range of an id"),
             after_ms: pick(params, &DEADLINES_MS),
-            arrives: match pick(params, classes) {
-                Arrives::Racing if !reorder => Arrives::Late,
-                arrives => arrives,
-            },
+            arrives: pick(params, classes),
         }
     }
 
     /// The registration of the row's wait, with the deadline `after_ms` past `now`, saturating at the largest
-    /// timestamp. The run step passes the store's time as `now`, which a skewed slot clock does not change.
+    /// timestamp. The run step passes the store's time as `now`, which a skewed slot clock does not change. A
+    /// registration made again whose deadline would equal the stored wait's takes the next millisecond instead,
+    /// or the one before at the largest timestamp.
     #[must_use]
     pub fn request(&self, now: Timestamp) -> WaitRequest {
         let deadline = Timestamp::from_millis(now.as_millis().saturating_add(self.after_ms));

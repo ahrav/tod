@@ -33,7 +33,7 @@ pub const I2_SHAPE: Shape = Shape {
 
 /// The scenario of `plan`: each slot loops the pump, host and run steps over one source and two destinations.
 #[must_use]
-pub fn scenario(plan: &TaskPlan, profile: Profile) -> Scenario {
+pub(crate) fn scenario(plan: &TaskPlan, profile: Profile) -> Scenario {
     let plan = Arc::new(plan.clone());
     let slot = |_| -> Vec<Box<dyn Role>> {
         let pump = Pump {

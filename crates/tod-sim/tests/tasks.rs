@@ -53,30 +53,53 @@ mod sim {
     }
 }
 
-/// The plan's rules over seeds 0 to 63, the shapes it refuses, and seeds that failed while this file's cases
-/// were built.
 mod plan {
+    use std::collections::BTreeSet;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use tod_sim::faults::Profile;
-    use tod_sim::plan_tasks::{
-        EFFECT_ROWS, MAX_ROWS, MAX_TASK_ROWS, RowPlan, Rows, Shape, TaskPlan,
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{
+        CancelRule, CompartmentId, CorrelationId, ScopeId, TaskId, Timestamp, Trigger, Wait,
     };
-    use tod_sim::plan_waits::Arrives;
+    use tod_sim::engine::STORE_START;
+    use tod_sim::faults::Profile;
+    use tod_sim::plan_tasks::{PlanTask, RowPlan, Rows, Shape, TaskPlan, completion, destination};
+    use tod_sim::plan_waits::{Arrives, WaitRow};
+    use tod_sim::ports::{SlotId, Verb};
     use tod_sim::report::{Oracle, Word};
+    use tod_sim::scenarios::View;
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
     use tod_sim::scenarios::waits::{
         I3, I3_SHAPE, I6_CRASH, I6_CRASH_SHAPE, I6_STALE, I6_STALE_SHAPE,
     };
+    use tod_sim::slot::Mark;
+    use tod_sim::world::{Fixture, FixtureSource, World};
 
-    /// Decision 11's sizes of a case, written apart from its shape: the slot bounds, the count of goal-serving
-    /// tasks, the size of the cancel set, the row kinds, and whether the first task holds both kinds.
+    /// `Sizes` states each case's expectations independently of its `Shape`.
     struct Sizes {
         slots: (u64, u64),
+        tasks: (u64, u64),
         goals: usize,
         cancelled: usize,
         rows: Rows,
         both: bool,
+        ahead: bool,
+        episodes: &'static [u8],
+        drawn_crashes: bool,
+    }
+
+    const fn sizes(slots: (u64, u64), tasks: (u64, u64), goals: usize, cancelled: usize) -> Sizes {
+        Sizes {
+            slots,
+            tasks,
+            goals,
+            cancelled,
+            rows: Rows::Mixed,
+            both: false,
+            ahead: false,
+            episodes: &[],
+            drawn_crashes: true,
+        }
     }
 
     const SHAPES: [(&Shape, &str, Sizes); 4] = [
@@ -84,101 +107,129 @@ mod plan {
             &I2_SHAPE,
             I2,
             Sizes {
-                slots: (2, 3),
-                goals: 2,
-                cancelled: 1,
                 rows: Rows::Effects,
-                both: false,
+                episodes: &[1, 3, 4],
+                ..sizes((2, 3), (1, 2), 2, 1)
             },
         ),
         (
             &I3_SHAPE,
             I3,
             Sizes {
-                slots: (2, 3),
-                goals: 0,
-                cancelled: 0,
                 rows: Rows::Waits,
-                both: false,
+                ..sizes((2, 3), (1, 4), 0, 0)
             },
         ),
         (
             &I6_CRASH_SHAPE,
             I6_CRASH,
             Sizes {
-                slots: (2, 2),
-                goals: 0,
-                cancelled: 0,
-                rows: Rows::Mixed,
-                both: false,
+                episodes: &[3],
+                ..sizes((2, 2), (1, 3), 0, 0)
             },
         ),
         (
             &I6_STALE_SHAPE,
             I6_STALE,
             Sizes {
-                slots: (2, 2),
-                goals: 0,
-                cancelled: 1,
-                rows: Rows::Mixed,
                 both: true,
+                ahead: true,
+                episodes: &[2],
+                drawn_crashes: false,
+                ..sizes((2, 2), (2, 3), 0, 1)
             },
         ),
     ];
-    /// Each shape holds decision 11's sizes, and each plan of seeds 0 to 63 keeps them: at most `MAX_ROWS`
-    /// rows, one to `MAX_TASK_ROWS` in a task, one effect row at most at each destination, a finding of its own
-    /// for each finding-serving task, the case's goal-serving tasks outside its cancel set, a cancelled task of
-    /// effect rows alone, the case's row kinds, a wait row and an effect row in the first task with `both`, and
-    /// a completion before its wait only where the seed's words hold `reorder`.
+
     #[test]
-    fn each_plan_keeps_its_sizes() {
+    fn each_shape_holds_decision_11_s_sizes() {
         for (shape, case, sizes) in SHAPES {
             let (cancel, goal_pair) = (sizes.cancelled == 1, sizes.goals == 2);
-            assert_eq!(shape.slots, sizes.slots, "{case}");
-            assert_eq!((shape.rows, shape.both), (sizes.rows, sizes.both), "{case}");
+            assert_eq!(
+                (shape.slots, shape.tasks),
+                (sizes.slots, sizes.tasks),
+                "{case}"
+            );
+            assert_eq!(
+                (shape.rows, shape.both, shape.ahead),
+                (sizes.rows, sizes.both, sizes.ahead),
+                "{case}"
+            );
             assert_eq!(
                 (shape.cancel, shape.goal_pair),
                 (cancel, goal_pair),
                 "{case}"
             );
+            let profile = (
+                shape.profile.episodes,
+                shape.profile.drawn_crashes,
+                shape.profile.all_words,
+            );
+            assert_eq!(
+                profile,
+                (sizes.episodes, sizes.drawn_crashes, false),
+                "{case}"
+            );
+        }
+    }
+
+    fn check_task(task: &PlanTask, rows: Rows, reorder: bool, at: &str) {
+        let size = task.rows.len();
+        assert!((1..=3).contains(&size), "{at}");
+        let mut to: Vec<usize> = task
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                RowPlan::Effect(to) => Some(*to),
+                RowPlan::Wait(_) => None,
+            })
+            .collect();
+        let effects = to.len();
+        to.sort_unstable();
+        to.dedup();
+        assert!(
+            to.len() == effects && effects <= 2,
+            "{at}: distinct destinations"
+        );
+        let rows = if task.cancelled { Rows::Effects } else { rows };
+        for row in &task.rows {
+            match (rows, row) {
+                (Rows::Effects, RowPlan::Wait(_)) => panic!("{at}: a wait row"),
+                (Rows::Waits, RowPlan::Effect(_)) => panic!("{at}: an effect row"),
+                (_, RowPlan::Wait(wait)) => {
+                    let before = matches!(wait.arrives, Arrives::Early | Arrives::Racing);
+                    assert!(!before || reorder, "{at}: a completion before its wait");
+                }
+                (_, RowPlan::Effect(_)) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn each_plan_keeps_its_sizes() {
+        let mut classes = BTreeSet::new();
+        let mut kinds = BTreeSet::new();
+        for (shape, case, sizes) in SHAPES {
             for seed in 0..64 {
                 let plan = TaskPlan::new(shape, case, seed);
                 let at = format!("{case} seed {seed}");
                 let rows: usize = plan.tasks.iter().map(|task| task.rows.len()).sum();
                 let slots = u64::try_from(plan.slots).expect("a small count");
-                assert!(rows <= MAX_ROWS, "{at}");
+                assert!(rows <= 8 && (1..=4).contains(&plan.tasks.len()), "{at}");
                 assert!((sizes.slots.0..=sizes.slots.1).contains(&slots), "{at}");
                 let reorder = shape.profile.words(seed).contains(&Word::Reorder);
                 for task in &plan.tasks {
-                    let size = u64::try_from(task.rows.len()).expect("a small count");
-                    assert!((1..=MAX_TASK_ROWS).contains(&size), "{at}");
-                    let mut to: Vec<usize> = task
-                        .rows
-                        .iter()
-                        .filter_map(|row| match row {
-                            RowPlan::Effect(to) => Some(*to),
-                            RowPlan::Wait(_) => None,
-                        })
-                        .collect();
-                    let effects = to.len();
-                    to.sort_unstable();
-                    to.dedup();
-                    assert_eq!(to.len(), effects, "{at}: distinct destinations");
-                    let effects = u64::try_from(effects).expect("small");
-                    assert!(effects <= EFFECT_ROWS, "{at}");
-                    let kinds = if task.cancelled {
-                        Rows::Effects
-                    } else {
-                        sizes.rows
-                    };
+                    check_task(task, sizes.rows, reorder, &at);
                     for row in &task.rows {
-                        match (kinds, row) {
-                            (Rows::Effects, RowPlan::Wait(_)) => panic!("{at}: a wait row"),
-                            (Rows::Waits, RowPlan::Effect(_)) => panic!("{at}: an effect row"),
-                            (_, RowPlan::Wait(wait)) => {
-                                let before =
-                                    matches!(wait.arrives, Arrives::Early | Arrives::Racing);
-                                assert!(!before || reorder, "{at}: a completion before its wait");
+                        match row {
+                            RowPlan::Wait(wait) if case == I3 => {
+                                classes.insert(format!("{:?}", wait.arrives));
+                            }
+                            RowPlan::Wait(_) if case == I6_CRASH => {
+                                kinds.insert("wait");
+                            }
+                            RowPlan::Effect(_) if case == I6_CRASH => {
+                                kinds.insert("effect");
                             }
                             _ => {}
                         }
@@ -186,6 +237,8 @@ mod plan {
                 }
                 let findings: Vec<_> = plan.tasks.iter().filter_map(|task| task.finding).collect();
                 assert_eq!(findings, (0..plan.findings).collect::<Vec<_>>(), "{at}");
+                let count = u64::try_from(plan.findings).expect("a small count");
+                assert!((sizes.tasks.0..=sizes.tasks.1).contains(&count), "{at}");
                 let goals: Vec<_> = plan
                     .tasks
                     .iter()
@@ -203,9 +256,15 @@ mod plan {
                 }
             }
         }
+        let all = ["Early", "Late", "Never", "Racing"].map(String::from);
+        assert_eq!(classes, BTreeSet::from(all), "the classes of sim::i3::");
+        assert_eq!(
+            kinds,
+            BTreeSet::from(["effect", "wait"]),
+            "the row kinds of the crash case"
+        );
     }
 
-    /// The message of the panic that `TaskPlan::new` raises for `shape`, or `None` where it draws a plan.
     fn refusal(shape: &Shape) -> Option<String> {
         let drawn = catch_unwind(AssertUnwindSafe(|| TaskPlan::new(shape, I6_STALE, 0)));
         let payload = drawn.err()?;
@@ -213,53 +272,203 @@ mod plan {
         text.or_else(|| payload.downcast_ref::<String>().cloned())
     }
 
-    /// A shape whose rules leave a promised row or task out is refused before the first draw or at the task
-    /// that would lose it: `both` with rows of one kind, `both` and `cancel` with one task, a `both` task with
-    /// one row of room, and a task with no row of room.
-    #[test]
-    fn a_shape_that_drops_its_workload_is_refused() {
-        let profile = Profile {
+    const BASE: Shape = Shape {
+        slots: (2, 2),
+        tasks: (2, 3),
+        rows: Rows::Mixed,
+        goal_pair: false,
+        cancel: false,
+        both: false,
+        ahead: false,
+        profile: Profile {
             episodes: &[],
             drawn_crashes: false,
             all_words: false,
-        };
-        let shape = |tasks, rows, goal_pair, cancel, both| Shape {
-            slots: (2, 2),
+        },
+    };
+
+    #[test]
+    fn a_shape_that_drops_its_workload_is_refused() {
+        const TASKS: &str = "a shape holds one to four tasks";
+        const SLOTS: &str = "a shape holds one to three slots";
+        const MIXED: &str = "`both` draws mixed rows";
+        const ASKED: &str = "`both` and `cancel` ask a finding-serving task each";
+        let goals = |tasks| Shape {
             tasks,
-            rows,
-            goal_pair,
-            cancel,
-            both,
-            ahead: false,
-            profile,
+            goal_pair: true,
+            ..BASE
         };
         let refused = [
             (
-                shape((2, 3), Rows::Waits, false, false, true),
-                "`both` draws mixed rows",
+                Shape {
+                    rows: Rows::Waits,
+                    both: true,
+                    ..BASE
+                },
+                MIXED,
             ),
             (
-                shape((2, 3), Rows::Effects, false, false, true),
-                "`both` draws mixed rows",
+                Shape {
+                    rows: Rows::Effects,
+                    both: true,
+                    ..BASE
+                },
+                MIXED,
             ),
             (
-                shape((1, 2), Rows::Mixed, false, true, true),
-                "`both` and `cancel` ask two tasks",
+                Shape {
+                    tasks: (1, 2),
+                    both: true,
+                    cancel: true,
+                    ..BASE
+                },
+                ASKED,
             ),
             (
-                shape((6, 6), Rows::Mixed, true, true, true),
-                "a shape fits in MAX_ROWS rows",
+                Shape {
+                    cancel: true,
+                    ..goals((0, 2))
+                },
+                ASKED,
             ),
             (
-                shape((7, 7), Rows::Effects, true, false, false),
-                "a shape fits in MAX_ROWS rows",
+                Shape {
+                    both: true,
+                    ..goals((0, 2))
+                },
+                ASKED,
+            ),
+            (goals((6, 6)), TASKS),
+            (goals((1, 3)), TASKS),
+            (goals((u64::MAX, u64::MAX)), TASKS),
+            (
+                Shape {
+                    tasks: (3, 1),
+                    ..BASE
+                },
+                TASKS,
+            ),
+            (
+                Shape {
+                    tasks: (8, 8),
+                    rows: Rows::Waits,
+                    ..BASE
+                },
+                TASKS,
+            ),
+            (
+                Shape {
+                    tasks: (0, 0),
+                    ..BASE
+                },
+                TASKS,
+            ),
+            (
+                Shape {
+                    slots: (3, 2),
+                    ..BASE
+                },
+                SLOTS,
+            ),
+            (
+                Shape {
+                    slots: (0, 2),
+                    ..BASE
+                },
+                SLOTS,
+            ),
+            (
+                Shape {
+                    slots: (2, u64::MAX),
+                    ..BASE
+                },
+                SLOTS,
             ),
         ];
         for (shape, text) in refused {
             assert_eq!(refusal(&shape).as_deref(), Some(text), "{shape:?}");
         }
+        assert_eq!(refusal(&BASE), None);
         for (shape, _, _) in SHAPES {
             assert_eq!(refusal(shape), None, "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn a_racing_completion_is_released_by_its_registration_in_flight() {
+        let fixture = Fixture {
+            sources: vec![FixtureSource {
+                source: tod_sim::plan_tasks::source(),
+                stale_after_ms: 60_000,
+            }],
+            destinations: vec![destination(0)],
+            subjects: 0,
+        };
+        let world = World::new(1, STORE_START, fixture);
+        let id = |n| CorrelationId::mint(STORE_START, n).expect("an id");
+        let (correlation, other) = (id(7), id(8));
+        let row = |arrives| WaitRow {
+            correlation,
+            after_ms: 5_000,
+            arrives,
+        };
+        let ready = |arrives, marks: &[Mark]| {
+            let push = row(arrives).completion(&completion(0, 0)).expect("a push");
+            let view = View {
+                world: &world,
+                pushed: 0,
+                in_flight: marks,
+            };
+            (push.ready)(&view)
+        };
+        let mark = |verb| Mark {
+            slot: SlotId(0),
+            verb,
+            lease: None,
+        };
+        let step = |waits| Verb::CommitStep {
+            handled: Vec::new(),
+            waits,
+            destinations: Vec::new(),
+        };
+        for marks in [
+            vec![mark(Verb::RegisterWait(correlation))],
+            vec![mark(step(vec![correlation]))],
+        ] {
+            assert!(ready(Arrives::Racing, &marks), "{marks:?}");
+            assert!(!ready(Arrives::Late, &marks), "{marks:?}");
+        }
+        for marks in [
+            Vec::new(),
+            vec![mark(Verb::RegisterWait(other))],
+            vec![mark(step(vec![other]))],
+        ] {
+            assert!(!ready(Arrives::Racing, &marks), "{marks:?}");
+            assert!(!ready(Arrives::Late, &marks), "{marks:?}");
+        }
+        let task = TaskId::mint(STORE_START, 1).expect("an id");
+        let scope = ScopeId::mint(STORE_START, 2).expect("an id");
+        let deadline = Timestamp::from_millis(STORE_START.as_millis() + 5_000);
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let compartment = CompartmentId::of(scope);
+        let wait = Wait::new(
+            correlation,
+            task,
+            trigger,
+            deadline,
+            rule,
+            scope,
+            compartment,
+            STORE_START,
+        );
+        let put = Transaction::new().put(Record::Wait(wait), Expect::Absent);
+        world
+            .host()
+            .record_store()
+            .commit(put)
+            .expect("the wait is stored");
+        for arrives in [Arrives::Racing, Arrives::Late] {
+            assert!(ready(arrives, &[]), "{arrives:?}");
         }
     }
 
@@ -298,7 +507,9 @@ mod witness {
     /// Rows 2 to 6 and 9 to 14 of the specification's wrong-kernel table, the four episodes, the pair of
     /// goal-serving tasks and the five fault kinds, each with the prefix whose cases must reach it. Rows 11, 13
     /// and 4 stand for episodes 1, 2 and 4; episode 3 has a counter of its own. A receipt recorded a second
-    /// time is the destination that answers twice or late.
+    /// time is the destination that answers twice or late. Beside the specification's list stand
+    /// `step.named_stored` in `sim::i2::` and again in `sim::i3::`; `wait.racing`, `row12.minus_one`,
+    /// `wait.timeout_at_deadline` and `wait.again` in `sim::i3::`; and `wait.park` in any case of the file.
     const WITNESSES: [(&str, Option<&str>); 33] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
@@ -370,17 +581,17 @@ mod acceptance {
 
         const ALL_WORDS: &str = "acceptance::p10::every_word_at_once_passes_the_whole_oracle";
 
-        /// Mixed rows with the pair of goal-serving tasks, two finding-serving tasks (the first with a wait row
-        /// and an effect row at least, the second the cancel set of one), every continuation registered or
-        /// requested ahead of its step, and all four episodes, with all five words enabled whatever the cohort.
+        /// Mixed rows with the pair of goal-serving tasks, a cancel set of one and all four episodes, with all
+        /// five words enabled whatever the cohort; each row's continuation is carried in its step or registered
+        /// or requested ahead of it by a draw.
         const ALL_WORDS_SHAPE: Shape = Shape {
             slots: (2, 3),
-            tasks: (2, 2),
+            tasks: (1, 2),
             rows: Rows::Mixed,
             goal_pair: true,
             cancel: true,
-            both: true,
-            ahead: true,
+            both: false,
+            ahead: false,
             profile: Profile {
                 episodes: &[1, 2, 3, 4],
                 drawn_crashes: true,
@@ -388,15 +599,25 @@ mod acceptance {
             },
         };
 
+        /// `ALL_WORDS_SHAPE` with two finding-serving tasks, the first holding a wait row and an effect row at
+        /// least, and every continuation registered or requested ahead of its step, so a `register_wait` puts
+        /// its wait in every run.
+        const REGISTERING_SHAPE: Shape = Shape {
+            tasks: (2, 2),
+            both: true,
+            ahead: true,
+            ..ALL_WORDS_SHAPE
+        };
+
         fn all_words(seed: u64, oracle: Oracle) -> Report {
             run_shape(&ALL_WORDS_SHAPE, ALL_WORDS, seed, oracle)
         }
 
-        /// The case passes, and every function that each run of the `tasks` scenario reaches was evaluated: the
-        /// state and step functions, the end conditions and both call rules; the first finding-serving task
-        /// holds a wait row, which its run step registers ahead of the step, so a `register_wait` applies a put
-        /// of its wait in every run. `i5_e` judges probes, which no slot of the scenario makes. The case asserts
-        /// no word, since some seed's schedule reaches none of a word's faults.
+        /// Two runs of the seed pass: the drawn shape and `REGISTERING_SHAPE`. Between them every function that
+        /// each run of the `tasks` scenario reaches was evaluated: the state and step functions, the end
+        /// conditions and both call rules, the registration rule in the second run. `i5_e` judges probes, which
+        /// no slot of the scenario makes. The case asserts no word, since some seed's schedule reaches none of a
+        /// word's faults.
         #[test]
         fn every_word_at_once_passes_the_whole_oracle() {
             let case = Case {
@@ -411,7 +632,11 @@ mod acceptance {
                 Ok(report) => report,
                 Err(text) => panic!("{text}"),
             };
-            let evaluated = [
+            let seed = read_seed().expect("run_case accepted the seed");
+            let registering = run_shape(&REGISTERING_SHAPE, ALL_WORDS, seed, Oracle::On);
+            let text = registering.failure_text().unwrap_or_default();
+            assert_eq!(registering.failure, None, "{text}");
+            let drawn = [
                 "i1_a",
                 "i1_b",
                 "i3_a",
@@ -421,20 +646,25 @@ mod acceptance {
                 "i6_c",
                 "i2_a",
                 "commit_step",
-                "registration",
                 "end_intake",
                 "end_operations",
                 "end_waits",
                 "end_work",
             ];
-            let missing: Vec<_> = evaluated
+            let missing = drawn
                 .iter()
                 .filter(|name| !report.premises.contains_key(*name))
-                .collect();
+                .chain(
+                    ["registration"]
+                        .iter()
+                        .filter(|name| !registering.premises.contains_key(*name)),
+                );
+            let missing: Vec<_> = missing.collect();
             assert!(
                 missing.is_empty(),
-                "never evaluated: {missing:?}\n{}",
-                report.line()
+                "never evaluated: {missing:?}\n{}\n{}",
+                report.line(),
+                registering.line()
             );
         }
 

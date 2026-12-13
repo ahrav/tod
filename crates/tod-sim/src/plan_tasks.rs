@@ -22,6 +22,10 @@ use crate::seed::{Stream, below, cohort, stream};
 pub const DESTINATIONS: [&str; 2] = ["mail", "tracker"];
 /// No plan holds more rows than this, nor a task more than `MAX_TASK_ROWS`.
 pub const MAX_ROWS: usize = 8;
+/// No plan holds more tasks than this, the pair of goal-serving tasks among them, nor more slots than
+/// `MAX_SLOTS`; with one row for each task and two for the task of `both`, such a plan fits in `MAX_ROWS` rows.
+pub const MAX_TASKS: u64 = 4;
+pub const MAX_SLOTS: u64 = 3;
 pub const MAX_TASK_ROWS: u64 = 3;
 /// A task holds one effect row at most at each destination.
 pub const EFFECT_ROWS: u64 = 2;
@@ -60,8 +64,9 @@ pub enum Closing {
 /// A case's sizes and rules for its plan. `tasks` bounds the count of finding-serving tasks, beside the pair of
 /// goal-serving tasks where `goal_pair` holds. With `cancel` a finding-serving task of effect rows alone is the
 /// cancel set of one: the first, or with `both` the second, since `both` gives the first one wait row and one
-/// effect row at least. `both` asks `Rows::Mixed`, and with `cancel` two finding-serving tasks at the low bound;
-/// `TaskPlan::new` refuses a shape that breaks either rule.
+/// effect row at least. A shape holds one to `MAX_TASKS` tasks and one to `MAX_SLOTS` slots; `both` asks
+/// `Rows::Mixed`, and `both` and `cancel` ask one finding-serving task each at the low bound. `TaskPlan::new`
+/// refuses a shape that breaks a rule before its first draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
     pub slots: (u64, u64),
@@ -183,19 +188,27 @@ impl TaskPlan {
     ///
     /// # Panics
     ///
-    /// Where `both` stands with rows other than `Rows::Mixed`, where `both` and `cancel` stand with fewer than two
-    /// finding-serving tasks at the low bound, or where the shape's largest plan passes `MAX_ROWS` rows with one
-    /// row for each task and two for the task of `both`.
+    /// Before the first draw, where the shape's slot bounds stand outside one to `MAX_SLOTS` or are reversed,
+    /// where its task bounds with the goal pair stand outside one to `MAX_TASKS` or are reversed, where `both`
+    /// stands with rows other than `Rows::Mixed`, or where the low task bound gives `both` and `cancel` fewer
+    /// than one finding-serving task each.
     #[must_use]
     pub fn new(shape: &Shape, case: &str, seed: u64) -> Self {
+        let ((low, high), goals) = (shape.tasks, if shape.goal_pair { 2 } else { 0 });
+        let tasks = low <= high
+            && low.saturating_add(goals) >= 1
+            && high.saturating_add(goals) <= MAX_TASKS;
+        assert!(tasks, "a shape holds one to four tasks");
+        let slots = (1..=shape.slots.1).contains(&shape.slots.0) && shape.slots.1 <= MAX_SLOTS;
+        assert!(slots, "a shape holds one to three slots");
         assert!(
             !shape.both || shape.rows == Rows::Mixed,
             "`both` draws mixed rows"
         );
-        let pair = shape.both && shape.cancel;
+        let asked = u64::from(shape.both) + u64::from(shape.cancel);
         assert!(
-            !pair || shape.tasks.0 >= 2,
-            "`both` and `cancel` ask two tasks"
+            low >= asked,
+            "`both` and `cancel` ask a finding-serving task each"
         );
         let params = stream(case, seed, Stream::Params);
         let slots = usize::try_from(draw_in(&params, shape.slots)).expect("a small count");
@@ -217,7 +230,10 @@ impl TaskPlan {
             let room = u64::try_from(room).expect("a small count");
             let cancel = shape.cancel && finding == cancelled;
             let both = shape.both && finding == 0;
-            assert!(room > u64::from(both), "a shape fits in MAX_ROWS rows");
+            debug_assert!(
+                room > u64::from(both),
+                "a shape of four tasks fits in MAX_ROWS rows"
+            );
             let size = draw_in(&params, (1, MAX_TASK_ROWS)).min(room);
             let kinds = if cancel { Rows::Effects } else { shape.rows };
             let size = match kinds {
