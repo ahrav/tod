@@ -2225,6 +2225,7 @@ mod owner_controls {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tod_core::ports::blob_store::BlobStore;
+    use tod_core::ports::wiring::Ports;
     use tod_core::records::WorkerId;
 
     use super::*;
@@ -2377,7 +2378,12 @@ mod owner_controls {
     #[test]
     fn an_owner_row_of_another_compartment_is_refused() {
         let mut stream = Stream::new(tod_seed(), "an_owner_row_of_another_compartment_is_refused");
-        let (rig, store) = Rig::over(Hooked::over);
+        let (mut rig, store) = Rig::over(Hooked::over);
+        let mut ports = rig.ports.worker().ports();
+        ports.record_store = store.clone();
+        let (kernel, counted) = counted_over(&rig, ports);
+        rig.kernel = kernel;
+        let gets = || counted.gets.load(Ordering::SeqCst);
         let scope_reads = || store.reads(&Key::Scope(rig.scope));
         let name = name_of(&mut stream, "ops");
         amend_scope(&rig, rig.scope, |scope| scope.name = name.clone());
@@ -2398,6 +2404,7 @@ mod owner_controls {
              row: {id:?}"
         );
         let reads = scope_reads();
+        let puts_from = locked(&counted.puts).len();
         let ask = || rig.kernel.request_effect(&lease, request());
         assert_refused(
             rig.observer(),
@@ -2416,6 +2423,13 @@ mod owner_controls {
         );
         let rule = "a refused replacement reads no scope row";
         assert_eq!(scope_reads(), reads, "{rule}: {id:?}");
+        let rule = "a refused replacement puts no bytes";
+        let puts = counted.puts_since(puts_from);
+        assert_eq!(
+            puts,
+            Vec::<CompartmentId>::new(),
+            "{rule}: the compartment of each blob put of the two calls, {id:?}"
+        );
         let envelope = by_hand(task.id, task.scope, label, &body);
         let rule = "a refused replacement puts no envelope";
         for compartment in [task.compartment, foreign] {
@@ -2472,17 +2486,20 @@ mod owner_controls {
                 amend_operation(&rig, id, |operation| {
                     (operation.compartment, operation.payload_hash) = (foreign, hash);
                 });
+                let row = format!("{state:?}, blob present {present}, {id:?}");
                 let refuse = |want: KernelError| {
+                    let loaded = gets();
                     let dispatch = || rig.kernel.dispatch(&lease, id);
                     assert_refused(
                         rig.observer(),
                         store.records(),
                         &rig.destination,
-                        want,
+                        want.clone(),
                         dispatch,
                     );
+                    let rule = "a refused dispatch of an owner row of another compartment reads no payload";
+                    assert_eq!(gets(), loaded, "{rule}: {want:?}, {row}");
                 };
-                let row = format!("{state:?}, blob present {present}, {id:?}");
                 amend_scope(&rig, rig.scope, |scope| scope.authority = ungranted.clone());
                 eprintln!(
                     "rule: the chain's denial answers ahead of an owner row's compartment (A9); \
@@ -2983,7 +3000,12 @@ mod owner_controls {
     }
 
     fn counted_kernel(rig: &Rig) -> (Kernel, Arc<NoScan>, Arc<Counted>) {
-        let (mut ports, store) = rig.worker_ports();
+        let (ports, store) = rig.worker_ports();
+        let (kernel, blobs) = counted_over(rig, ports);
+        (kernel, store, blobs)
+    }
+
+    fn counted_over(rig: &Rig, mut ports: Ports) -> (Kernel, Arc<Counted>) {
         let blobs = Arc::new(Counted {
             inner: ports.blob_store.clone(),
             gets: AtomicUsize::new(0),
@@ -2995,7 +3017,7 @@ mod owner_controls {
         ports.blob_store = blobs.clone();
         ports.destination = rig.destination.clone();
         let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
-        (kernel, store, blobs)
+        (kernel, blobs)
     }
 
     #[test]
