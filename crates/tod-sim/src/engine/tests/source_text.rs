@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 /// Splitting the literal prevents the source search from matching the definition of `LOCK_CALL`.
 const LOCK_CALL: &str = concat!(".lo", "ck()");
 
+/// Splitting the literal keeps the source search from matching the definition of `CATCH`.
+const CATCH: &str = concat!("catch", "_unwind");
+
 fn src() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
 }
@@ -44,4 +47,15 @@ fn no_lock_call_stands_in_the_crate_source() {
         "the search reads the engine's file"
     );
     assert_eq!(matches(&files, LOCK_CALL), Vec::new());
+}
+
+#[test]
+fn the_engine_unit_holds_one_panic_catch() {
+    let mut files = sources(&src().join("engine"));
+    files.extend([src().join("engine.rs"), src().join("liveness.rs")]);
+    assert!(
+        files.contains(&src().join("engine").join("tests.rs")),
+        "the search reads the engine's tests"
+    );
+    assert_eq!(matches(&files, CATCH), vec![(src().join("engine.rs"), 1)]);
 }
