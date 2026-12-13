@@ -97,3 +97,8 @@ occur under `sim::i2::` and the rest in any case of the file.
 passes an empty list there. By the lead's answer to the request `30-role-draw-and-probe`, the plan records its
 draws in that field with the wait rows of the ticket's second part, in ticket 164, so that the scenario's
 digests move once.
+
+**Row 11's report.** Under a kernel that leaves a `Dispatched` operation whose write is absent as it is, a
+run of `sim::i2::` fails by name at the liveness bound, as decision 9 of the specification orders, and its
+failure text states `end_operations(I2.m)` as the end conditions' finding, the function and clause that
+decision 12 names for row 11, so the report follows decision 9.
