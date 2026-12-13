@@ -15,7 +15,7 @@ use tod_core::records::{
     SourceCursor, SourceId, TaskId, Timestamp, WaitState,
 };
 use tod_core::verbs::Settlement;
-use tod_kernel::{RunLimits, Worker};
+use tod_kernel::{RunLimits, TakeIn, Worker};
 
 fn worker(ports: Ports, sources: Vec<SourceId>) -> Worker {
     let limits = RunLimits::new(200, 600_000, PageLimit::new(1).unwrap());
@@ -100,6 +100,148 @@ impl Intake for FailedAck {
     }
     fn ack(&self, _: &SourceId, _: Position) -> Result<(), PortError> {
         Err(PortError::new(PortErrorKind::Unavailable, "ack failed"))
+    }
+}
+
+/// `BentPages` applies `Bent` to a single page: the next `PendingSource` read.
+#[derive(Clone, Copy, Debug)]
+enum Bent {
+    Foreign,
+    Handled,
+    Long,
+    Reversed,
+    Inclusive,
+}
+
+/// `cursors` holds the `after` of each `PendingSource` read, in call order.
+struct BentPages {
+    store: Arc<dyn RecordStore>,
+    foreign: Versioned,
+    bend: Mutex<Option<Bent>>,
+    cursors: Mutex<Vec<Option<Key>>>,
+}
+
+impl RecordStore for BentPages {
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        if !matches!(entry, IndexEntry::PendingSource(_)) {
+            return self.store.records_with(entry, after, limit);
+        }
+        locked(&self.cursors).push(after.cloned());
+        let Some(bend) = locked(&self.bend).take() else {
+            return self.store.records_with(entry, after, limit);
+        };
+        let all = self.store.records_with(entry, None, PageLimit::MAX)?;
+        let from = all.iter().position(|row| {
+            let key = row.record().key();
+            after.is_none_or(|after| match bend {
+                Bent::Inclusive => key >= *after,
+                _ => key > *after,
+            })
+        });
+        let len = limit.get() + usize::from(matches!(bend, Bent::Long));
+        let rows = all.into_iter().skip(from.unwrap_or(usize::MAX));
+        let mut page: Vec<Versioned> = rows.take(len).collect();
+        let last = page.last_mut().expect("a bent page holds a row");
+        match bend {
+            Bent::Foreign => *last = self.foreign.clone(),
+            Bent::Handled => {
+                let Record::Event(mut event) = last.record().clone() else {
+                    panic!("a pending page holds events")
+                };
+                event.status = EventStatus::Handled;
+                *last = Versioned::new(Record::Event(event), last.version());
+            }
+            Bent::Reversed => page.reverse(),
+            Bent::Long | Bent::Inclusive => {}
+        }
+        Ok(page)
+    }
+    forward! {
+        fn now() -> Result<Timestamp, PortError>;
+        fn get(key: &Key) -> Result<Option<Versioned>, PortError>;
+        fn scan(kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
+        fn event_by_delivery(delivery: &DeliveryId) -> Result<Option<Versioned>, PortError>;
+        fn pending_event_summary(source: &SourceId) -> Result<PendingSummary, PortError>;
+        fn pending_events_by_correlation(id: CorrelationId, after: Option<EventId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn open_waits_of_task(task: TaskId, after: Option<CorrelationId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn records_due(index: DueIndex, through: Timestamp, after: Option<&(Timestamp, Key)>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn commit(tx: Transaction) -> Result<(), CommitError>;
+    }
+}
+
+#[test]
+fn a_page_outside_the_ports_contract_binds_nothing_and_keeps_the_cursor() {
+    let bends = [
+        Bent::Foreign,
+        Bent::Handled,
+        Bent::Long,
+        Bent::Reversed,
+        Bent::Inclusive,
+    ];
+    for bend in bends {
+        let rig = Rig::new();
+        let side = source(&rig, "side");
+        let plain: Vec<EventId> = (1..=5)
+            .map(|n| {
+                rig.ports.clock().set(Timestamp::from_millis(START + n));
+                rig.take_in(arrival(&format!("plain-{n}")))
+            })
+            .collect();
+        rig.ports.clock().set(Timestamp::from_millis(START + 6));
+        rig.ports.intake().push(&side, arrival("foreign"));
+        let foreign = rig.kernel.intake(&side, 1).unwrap().stored[0];
+        let mut ports = rig.worker_ports().0;
+        let store = Arc::new(BentPages {
+            store: ports.record_store.clone(),
+            foreign: rig.row(&Key::Event(foreign)),
+            bend: Mutex::default(),
+            cursors: Mutex::default(),
+        });
+        ports.record_store = store.clone();
+        let limits = RunLimits::new(200, 600_000, PageLimit::new(2).unwrap());
+        let runner = Arc::new(InMemoryRunner::default());
+        let mut worker = Worker::new(ports, runner, vec![rig.source.clone()], limits).unwrap();
+        assert_eq!(worker.take_in().bound, 2, "{bend:?}: the first page binds");
+        *locked(&store.bend) = Some(bend);
+        let rows = || {
+            let kinds = [RecordKind::Event, RecordKind::Task];
+            kinds.map(|kind| rig.observer().scan(kind).unwrap())
+        };
+        let before = rows();
+        assert_eq!(
+            worker.take_in(),
+            TakeIn::default(),
+            "{bend:?}: the take-in acts on no row of the page"
+        );
+        assert!(locked(&store.bend).is_none(), "{bend:?}: the page was read");
+        assert_eq!(
+            rows(),
+            before,
+            "{bend:?}: every event and task stands as it was"
+        );
+        assert_eq!(
+            worker.take_in().bound,
+            2,
+            "{bend:?}: the page is read again"
+        );
+        let cursor = Some(Key::Event(plain[1]));
+        assert_eq!(
+            *locked(&store.cursors),
+            [None, cursor.clone(), cursor],
+            "{bend:?}: the refused page advances no cursor"
+        );
+        let bound = plain.iter().map(|&id| rig.event(id).task.is_some());
+        assert_eq!(
+            bound.collect::<Vec<_>>(),
+            [true, true, true, true, false],
+            "{bend:?}"
+        );
+        assert_eq!(rig.event(foreign).task, None, "{bend:?}");
     }
 }
 

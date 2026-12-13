@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
-use tod_core::ports::record_store::{DueIndex, Expect, IndexEntry, Record, Transaction};
+use tod_core::ports::record_store::{
+    DueIndex, Expect, IndexEntry, PageLimit, Record, Transaction, Versioned, index_entries,
+};
 use tod_core::records::{
     CorrelationId, Event, EventId, EventStatus, Key, Position, Task, TaskState, Wait,
 };
@@ -31,8 +33,9 @@ impl Worker {
                     .map(|s| s.count().div_ceil(page.get())),
             };
             let entry = IndexEntry::PendingSource(source.clone());
-            let Ok(rows) = store.records_with(&entry, after, page) else {
-                continue;
+            let rows = match store.records_with(&entry, after, page) {
+                Ok(rows) if in_contract(&rows, &entry, after, page) => rows,
+                _ => continue,
             };
             *scan = match rows.last() {
                 Some(last) if rows.len() == page.get() && left.is_none_or(|left| left > 1) => {
@@ -98,6 +101,24 @@ impl Worker {
         }
         Ok(())
     }
+}
+
+/// Take-in skips the entire `records_with` page and preserves the cursor if the page violates the store
+/// contract.
+fn in_contract(
+    rows: &[Versioned],
+    entry: &IndexEntry,
+    after: Option<&Key>,
+    page: PageLimit,
+) -> bool {
+    let mut last = after.cloned();
+    rows.len() <= page.get()
+        && rows.iter().all(|row| {
+            let key = row.record().key();
+            let rises = crate::advances(last.as_ref(), &key).is_ok();
+            last = Some(key);
+            rises && index_entries(row.record()).contains(entry)
+        })
 }
 
 fn take_event(kernel: &Kernel, event: &Event, done: &mut TakeIn) -> Option<CorrelationId> {
