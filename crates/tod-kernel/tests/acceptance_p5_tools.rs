@@ -546,6 +546,18 @@ fn refusal_legs(label: &str) {
         world.refused(want, || kernel.run_tool(&lease, request));
     }
     let lease = world.leased();
+    for kind in KINDS {
+        world.gets.fail_next_get(Key::Task(lease.task), kind);
+        let request = world.input(8);
+        world.refused(KernelError::Unavailable, || {
+            kernel.run_tool(&lease, request)
+        });
+    }
+    assert_eq!(
+        locked(&world.gets.fired).clone(),
+        KINDS.to_vec(),
+        "each read fault fired"
+    );
     for input in [vec![], vec![0, 1], vec![COMMAND_V1 + 1, 1]] {
         let request = ToolRequest::new(input);
         world.refused(KernelError::Refused, || kernel.run_tool(&lease, request));
