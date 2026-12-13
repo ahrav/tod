@@ -339,7 +339,8 @@ mod tests {
         use crate::ports::SlotId;
         use crate::roles::Did;
         use crate::scenarios::Scenario;
-        use crate::world::testing::{A, arrival, rig};
+        use crate::slot::SlotContext;
+        use crate::world::testing::{A, arrival, rig, source};
 
         for shape in [Shape::Stopped, Shape::Interleaved] {
             let plan = burst(&stream(I5, 0, Stream::Params), shape, false);
@@ -353,8 +354,24 @@ mod tests {
             let mut pump_slot = rig.slot(A, 0);
             let mut probe_slot = rig.slot(SlotId(2), 0);
             let (pump, probe) = (0, 2);
+            let rests =
+                |role: &mut Box<dyn crate::roles::Role>, slot: &mut SlotContext, why: &str| {
+                    let state = || (rig.shared.world.snapshot(), rig.engine.seen());
+                    let (store, calls) = state();
+                    assert_eq!(role.step(slot), Ok(Did::Idle), "{why}");
+                    let (after, log) = state();
+                    let acked =
+                        |held: &tod_core::predicates::Snapshot| held.sources()[&source(0)].acked;
+                    assert_eq!(
+                        acked(&after),
+                        acked(&store),
+                        "{why}: the acknowledged position"
+                    );
+                    assert_eq!(after, store, "{why}: the store");
+                    assert_eq!(log, calls, "{why}: the call log");
+                };
             if shape == Shape::Stopped {
-                assert_eq!(slots[pump][0].step(&mut pump_slot), Ok(Did::Idle));
+                rests(&mut slots[pump][0], &mut pump_slot, "the failure is unread");
                 for _ in 0..2 {
                     let slot = SlotId(2);
                     let call = crate::roles::fixture::before_calls(&rig, slot);
@@ -363,10 +380,10 @@ mod tests {
                     assert_eq!(slots[probe][0].step(&mut probe_slot), Ok(Did::Acted));
                 }
                 assert_eq!(slots[probe][0].step(&mut probe_slot), Ok(Did::Idle));
-                assert_eq!(
-                    slots[pump][0].step(&mut pump_slot),
-                    Ok(Did::Idle),
-                    "unavailable reads supplied no health answer"
+                rests(
+                    &mut slots[pump][0],
+                    &mut pump_slot,
+                    "unavailable reads supplied no health answer",
                 );
                 probe_slot.set_phase(crate::slot::Phase::Liveness);
                 assert_eq!(slots[probe][0].step(&mut probe_slot), Ok(Did::Acted));
