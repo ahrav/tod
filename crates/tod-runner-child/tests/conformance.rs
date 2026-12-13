@@ -14,13 +14,15 @@ mod conformance {
             PeerMove, RunPoll, Runner, ScriptedPeer, Submitted, SuiteScript, conformance,
             conformance_polls,
         };
-        use tod_core::records::{ContentHash, CorrelationId, TaskId};
+        use tod_core::records::{ContentHash, CorrelationId, TaskId, Timestamp};
         use tod_core::run::{RunReply, RunRequest};
         use tod_runner_child::ChildRunner;
 
         use crate::peer::{self, GRACE, PACE, Part};
 
         const CASE: &str = "conformance::runner::child_process";
+        const POLL_RUN: u64 = 3;
+        const POLL_REPLY_1_DRAW: u128 = 0x4004;
 
         struct Echo {
             asks: u32,
@@ -46,12 +48,21 @@ mod conformance {
             }
         }
 
+        fn first_reply() -> RunReply {
+            let draw = (u128::from(POLL_RUN) << 16) | POLL_REPLY_1_DRAW;
+            let id = CorrelationId::mint(Timestamp::from_millis(0), draw)
+                .expect("time 0 lies inside the id range");
+            RunReply::Correlation(id)
+        }
+
+        /// `Asks` hangs when the host replies with the correlation ID that `first_reply()` returns.
         struct Asks(bool);
 
         impl ScriptedPeer for Asks {
             fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
                 match reply {
                     None if self.0 => PeerMove::Ask(RunRequest::ModelCall(Vec::new())),
+                    Some(reply) if *reply != first_reply() => PeerMove::Exit,
                     _ => PeerMove::Hang,
                 }
             }
@@ -219,7 +230,7 @@ mod conformance {
                 &|| thread::sleep(PACE),
                 10_000,
                 tasks[0],
-                3,
+                POLL_RUN,
             );
             let after = peer::children();
             assert!(

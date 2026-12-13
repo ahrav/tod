@@ -35,6 +35,11 @@ fn roles(role: &str, _seed: u64) -> Part {
         "two-requests" => Part::Peer(Box::new(|peer| {
             peer.report();
             peer.checked();
+            match peer.reply() {
+                Some(RunReply::Stepped) => peer.checked(),
+                Some(other) => panic!("reply 2 is the accepted Stepped: {other:?}"),
+                None => (),
+            }
             peer.drain();
         })),
         other => panic!("no role is named {other}"),
@@ -115,6 +120,7 @@ fn quiet_host() {
         Ok(()),
         "answer 2 is accepted"
     );
+    host.checked(run, 3);
     assert_eq!(host.stop(run), Ok(()), "stop on a live run is Ok");
     assert!(peer::gone(report.pid), "the peer's id is gone from /proc");
     assert_eq!(
