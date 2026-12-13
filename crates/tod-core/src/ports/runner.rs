@@ -62,9 +62,10 @@ pub trait Runner: Send + Sync {
     /// `Submitted` for the repeat rule. One id is one run, and the run reports its end through `poll`.
     fn submit(&self, correlation: CorrelationId, task: TaskId) -> Result<Submitted, PortError>;
 
-    /// `poll` returns at once: `Idle` while the run lives and the peer has asked nothing new, `Asked` with the
-    /// outstanding request, or `Ended` with the first cause. Its errors carry the kinds `Unavailable` and
-    /// `Refused` alone.
+    /// `poll` never waits for a request: `Idle` while the run lives and the peer has asked nothing new, `Asked`
+    /// with the outstanding request, or `Ended` with the first cause. An adapter whose run holds a process ends it
+    /// inside the poll that first observes the end, and a poll beside another call's end waits for that end to
+    /// finish. Its errors carry the kinds `Unavailable` and `Refused` alone.
     fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError>;
 
     /// `answer` delivers `reply` to the peer once for the outstanding request `seq` and returns `Ok`. While the
@@ -472,7 +473,8 @@ pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
 /// the fourth id and the second `AskThenHang` run then both have request 1 outstanding, and an answer to the
 /// newer run leaves the older run's request outstanding. Consecutive `Idle` polls under the fourth id preserve
 /// request 1 on the second `AskThenHang` run. Repeated submits of an asking run and of an exited run answer
-/// `Duplicate` and keep both the repeated run and the idle run as they were. The second `AskThenHang` run,
+/// `Duplicate` and leave the polls of both the repeated run and the idle run as they were; these polls read
+/// reported states, so an asking run restarted to the same request 1 polls as it was. The second `AskThenHang` run,
 /// stopped with request 1 outstanding, refuses its answer, and a repeated `submit` of a stopped run answers
 /// `Duplicate` and keeps `Stopped`. On a normal return every run the suite accepted has ended.
 /// The `stop` of the asking second `AskThenHang` run and the two repeated submits leave the run under the fourth
@@ -755,7 +757,7 @@ pub fn conformance_polls(
         assert_eq!(
             runner.poll(run),
             Ok(state),
-            "a repeated submit of {kind} run beside an idle run keeps the repeated run as it was"
+            "a repeated submit of {kind} run beside an idle run leaves the repeated run's poll as it was"
         );
     }
 
@@ -783,7 +785,7 @@ pub fn conformance_polls(
         assert_eq!(
             runner.poll(run),
             Ok(stopped_end.clone()),
-            "the repeat restarts nothing and the first cause stays"
+            "a repeated submit of a stopped run restarts nothing and keeps Stopped"
         );
     }
     assert_eq!(

@@ -940,14 +940,11 @@ impl Runner for Wrong {
     fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
         self.seen().idle_poll = None;
         self.free_id(Call::Stop, run)?;
-        let (repeated, inner_ids): (bool, Vec<_>) = {
+        let repeated = {
             let mut seen = self.seen();
             let repeated = seen.stops.contains(&run);
             seen.stops.push(run);
-            (
-                repeated,
-                seen.runs.iter().map(|(_, inner)| *inner).collect(),
-            )
+            repeated
         };
         if repeated && self.fault == Some(Fault::RepeatedStopKeepsTheRun) {
             return Ok(());
@@ -964,7 +961,7 @@ impl Runner for Wrong {
             _ => false,
         };
         if every {
-            for inner in inner_ids {
+            for inner in self.inner_ids() {
                 let _ = self.inner.stop(inner);
             }
         }
@@ -1214,7 +1211,7 @@ fn the_poll_suite_fails_a_repeated_submit_that_harms_a_run_beside_an_idle_run() 
         (
             Repeated::Asking,
             Harms::TheRepeatedRun,
-            "a repeated submit of an asking run beside an idle run keeps the repeated run as it was",
+            "a repeated submit of an asking run beside an idle run leaves the repeated run's poll as it was",
         ),
         (
             Repeated::Exited,
@@ -1224,7 +1221,7 @@ fn the_poll_suite_fails_a_repeated_submit_that_harms_a_run_beside_an_idle_run() 
         (
             Repeated::Exited,
             Harms::TheRepeatedRun,
-            "a repeated submit of an exited run beside an idle run keeps the repeated run as it was",
+            "a repeated submit of an exited run beside an idle run leaves the repeated run's poll as it was",
         ),
         (
             Repeated::Stopped,
@@ -1234,7 +1231,7 @@ fn the_poll_suite_fails_a_repeated_submit_that_harms_a_run_beside_an_idle_run() 
         (
             Repeated::Stopped,
             Harms::TheRepeatedRun,
-            "the repeat restarts nothing and the first cause stays",
+            "a repeated submit of a stopped run restarts nothing and keeps Stopped",
         ),
     ];
     for (state, harms, rule) in cases {
