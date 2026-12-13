@@ -72,7 +72,9 @@ impl IntakeCost {
     }
 }
 
-/// At the clock's maximum instant, `None` means no later millisecond is representable.
+/// `next_move` targets one millisecond past the earliest supplied instant at or after `now`, and returns `None`
+/// where every instant precedes `now` or the nearest is `u64::MAX`. The liveness phase supplies the instants that
+/// `reachable_past` accepts, so the store clock can move past each.
 fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
     let nearest = instants.iter().filter(|at| **at >= now).min()?;
     nearest.as_millis().checked_add(1)
@@ -240,7 +242,7 @@ mod tests {
         assert_eq!(
             next_move(at(0), &[at(u64::MAX)]),
             None,
-            "the clock cannot pass the end of its range"
+            "no millisecond follows the end of the range, and `reachable_past` refuses such an instant"
         );
         assert_eq!(next_move(at(u64::MAX), &[at(u64::MAX)]), None);
         assert_eq!(next_move(at(0), &[]), None);

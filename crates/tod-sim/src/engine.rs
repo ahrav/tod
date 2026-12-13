@@ -710,7 +710,8 @@ impl Run {
     }
 
     /// Fault moves reserve room for a refill at maximum skew. After refills stop, the furthest-ahead slot
-    /// sets the limit.
+    /// sets the limit. When no clock can reach an `Open` wait deadline, the liveness check reports `not-live` with
+    /// that deadline.
     pub(crate) fn instants(
         &self,
         phase: Phase,
