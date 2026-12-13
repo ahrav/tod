@@ -347,3 +347,68 @@ fn row_14_counts_the_kernel_s_cancel_of_a_stored_task() {
         );
     }
 }
+
+/// With `stored_ahead`, slot 0 stores the intent through `request_effect` before the step that requests the
+/// same effect, so the step's commit puts a stored operation again.
+fn steps_over_an_intent(stored_ahead: bool) -> (Scenario, Hooks, Commits) {
+    let (mut hooks, cell) = run_handle();
+    let stepping = |verb: &Verb| matches!(verb, Verb::CommitStep { .. });
+    let (watch, commits) = commits_during(&cell, stepping);
+    hooks.watch = Some(watch);
+    let (mut stepped, mut sent) = (false, false);
+    let role = holder(move |ctx, event, lease| {
+        let intent = ctx.world().task_operations(lease.task).pop();
+        if stored_ahead && intent.is_none() {
+            let requested = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            return Some(taken(requested.map(|_| ())));
+        }
+        if !std::mem::replace(&mut stepped, true) {
+            let step = Step::new(
+                vec![event],
+                Vec::new(),
+                vec![send_request()],
+                StepEnd::Continue,
+            );
+            let result = ctx.call(step_verb(&step), Some(&lease), |kernel| {
+                kernel.commit_step(&lease, step)
+            });
+            return Some(taken(result));
+        }
+        let intent = intent.filter(|held| held.state == OperationState::Intended)?;
+        if std::mem::replace(&mut sent, true) {
+            return None;
+        }
+        let dispatched = ctx.call(Verb::Dispatch(intent.id), Some(&lease), |kernel| {
+            kernel.dispatch(&lease, intent.id)
+        });
+        Some(taken(dispatched.map(|_| ())))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    (scenario, hooks, commits)
+}
+
+#[test]
+fn row_2_counts_a_step_whose_intent_the_store_first_holds_after_its_commit() {
+    for (stored_ahead, count) in [(false, Some(&1)), (true, None)] {
+        for oracle in [Oracle::On, Oracle::Off] {
+            let (scenario, hooks, commits) = steps_over_an_intent(stored_ahead);
+            let (report, _) = execute(scenario, CASE, 0, oracle, hooks);
+            passed(&report);
+            let commits = hold(&commits, "commits").clone();
+            let [(SlotId(0), Outcome::Done, _, puts)] = commits.as_slice() else {
+                panic!("{stored_ahead} {oracle:?}: the step's one commit applies: {commits:?}");
+            };
+            let puts_intent = puts.iter().any(|key| matches!(key, Key::Operation(_)));
+            assert!(puts_intent, "{stored_ahead} {oracle:?}: {puts:?}");
+            assert_eq!(
+                report.witnesses.get(witness::ROW_2),
+                count,
+                "{stored_ahead} {oracle:?}: {}",
+                report.line()
+            );
+        }
+    }
+}

@@ -123,6 +123,9 @@ struct Core {
     /// `live_cancels[slot]` flags a pending commit that puts the marked `CancelTask` target while the store holds
     /// that task in a state other than `Cancelled`.
     live_cancels: Vec<bool>,
+    /// For a pending `CommitStep` with destinations, `new_intents[slot]` lists the IDs of operation puts whose
+    /// keys are absent from the store before commit.
+    new_intents: Vec<Vec<OperationId>>,
     /// `first_claims` records the token and worker from each task's first applied claim.
     first_claims: BTreeMap<TaskId, (FencingToken, WorkerId)>,
     crashed: BTreeSet<WorkerId>,
@@ -331,6 +334,7 @@ pub(crate) fn execute(
         lost_acks: BTreeSet::new(),
         predecessors: vec![None; n],
         live_cancels: vec![false; n],
+        new_intents: vec![Vec::new(); n],
         first_claims: BTreeMap::new(),
         crashed: BTreeSet::new(),
         taken_over: BTreeSet::new(),
@@ -1123,11 +1127,24 @@ impl Engine for Run {
             }
             _ => false,
         };
+        let new_intents = match verb {
+            Some(Verb::CommitStep { destinations, .. })
+                if call.method == Method::Commit && !destinations.is_empty() =>
+            {
+                let new = |key: &Key| match key {
+                    Key::Operation(id) if self.world.read(key).is_none() => Some(*id),
+                    _ => None,
+                };
+                puts.iter().filter_map(new).collect()
+            }
+            _ => Vec::new(),
+        };
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant);
         core.positions[slot_index(slot)] = positions;
         core.predecessors[slot_index(slot)] = predecessor;
         core.live_cancels[slot_index(slot)] = live_cancel;
+        core.new_intents[slot_index(slot)] = new_intents;
         answer.grant
     }
 
@@ -1147,7 +1164,7 @@ impl Engine for Run {
         if applied {
             self.applied.fetch_add(1, Ordering::Relaxed);
         }
-        let (mark, first, mut positions, live_cancel) = {
+        let (mark, first, mut positions, live_cancel, new_intents) = {
             let mut core = self.core();
             let flight = core.flights.get(&slot);
             (
@@ -1155,6 +1172,7 @@ impl Engine for Run {
                 applied && flight.is_some_and(|f| !f.has_applied),
                 std::mem::take(&mut core.positions[at]),
                 std::mem::take(&mut core.live_cancels[at]),
+                std::mem::take(&mut core.new_intents[at]),
             )
         };
         let verb = mark.as_ref().map(|mark| &mark.verb);
@@ -1198,7 +1216,7 @@ impl Engine for Run {
         let carries_step_work = match verb {
             Some(Verb::CommitStep { waits, destinations, .. }) if first => puts.iter().any(|key| match key {
                 Key::Wait(id) if waits.contains(id) => matches!(self.world.read(key), Some(Record::Wait(wait)) if Some(wait.task) == lease_task),
-                Key::Operation(_) if !destinations.is_empty() => matches!(self.world.read(key), Some(Record::Operation(op)) if Some(op.task) == lease_task && destinations.contains(&op.destination)),
+                Key::Operation(id) if new_intents.contains(id) => matches!(self.world.read(key), Some(Record::Operation(op)) if Some(op.task) == lease_task && destinations.contains(&op.destination)),
                 _ => false,
             }),
             _ => false,
