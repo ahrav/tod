@@ -15,9 +15,9 @@ mod recovery {
     };
     use tod_core::ports::wiring::InMemoryPorts;
     use tod_core::records::{
-        ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId, EffectKind, EventId,
-        EventKind, EventStatus, FencingToken, Key, Operation, OperationId, Position, SourceId,
-        TaskId, TaskState, Timestamp, WaitState,
+        CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId,
+        EffectKind, EventId, EventKind, EventStatus, FencingToken, Key, Operation, OperationId,
+        Position, ScopeId, SourceCursor, SourceId, TaskId, TaskState, Timestamp, WaitState,
     };
     use tod_core::verbs::LEASE_TERM_MS;
 
@@ -366,40 +366,96 @@ mod recovery {
         );
     }
 
-    #[test]
-    fn an_unread_delivery_keyed_like_an_item_is_refused_before_the_run() {
+    /// A refusal must preserve the post-`setup` intake and clock state, keep the `recovery` acknowledgement at
+    /// `Position::START`, and leave the scope count at zero.
+    fn refused_before_the_run(setup: fn(&InMemoryPorts, &SourceId)) -> (InMemoryPorts, String) {
         let family = InMemoryPorts::new(0);
         let source = SourceId::new("recovery").expect("name the source");
-        let key = DeliveryKey::new("item-511").expect("name a delivery");
-        let kind = EventKind::new("recovery.item").expect("name the kind");
-        let stale = Arrival::new(key, kind, Vec::new(), b"another payload".to_vec());
-        family.intake().push(&source, stale);
-        let pushes = Cell::new(0);
+        setup(&family, &source);
+        let (pushes, moves) = (Cell::new(0), Cell::new(0));
         let drained = drain_after_stop(
             &|| family.worker().ports(),
-            &|millis| family.record_store().advance(millis),
+            &|millis| {
+                moves.set(moves.get() + 1);
+                family.record_store().advance(millis);
+            },
             &|source, arrival| {
                 pushes.set(pushes.get() + 1);
                 family.intake().push(source, arrival);
             },
         );
-        let error = drained.expect_err("the driver refuses a source with an unread delivery");
-        assert!(
-            error.contains("the recovery source holds an unread delivery"),
-            "{error}"
+        let error = drained.expect_err("the driver refuses the run");
+        assert_eq!(
+            pushes.get(),
+            0,
+            "the driver pushed ahead of its refusal: {error}"
         );
-        assert_eq!(pushes.get(), 0, "the driver pushed ahead of its read");
+        assert_eq!(moves.get(), 0, "the driver moved the clock: {error}");
         assert_eq!(
             family.intake().acked(&source),
             Position::START,
-            "the refusal acknowledged a delivery"
+            "the refusal acknowledged a delivery: {error}"
         );
         let scopes = family.record_store().scan(RecordKind::Scope);
         assert_eq!(
             scopes.expect("scan the scopes").len(),
             0,
-            "the refusal committed the scope"
+            "the refusal committed the scope: {error}"
         );
+        (family, error)
+    }
+
+    fn stale(family: &InMemoryPorts, source: &SourceId) {
+        let key = DeliveryKey::new("item-511").expect("name a delivery");
+        let kind = EventKind::new("recovery.item").expect("name the kind");
+        let stale = Arrival::new(key, kind, Vec::new(), b"another payload".to_vec());
+        family.intake().push(source, stale);
+    }
+
+    fn cursor_key() -> Key {
+        Key::SourceCursor(SourceId::new("recovery").expect("name the source"))
+    }
+
+    #[test]
+    fn an_unread_delivery_keyed_like_an_item_is_refused_before_the_run() {
+        let (_, error) = refused_before_the_run(stale);
+        assert!(
+            error.contains("the recovery source holds an unread delivery"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_failed_read_of_the_recovery_source_is_refused_before_the_run() {
+        let (family, error) = refused_before_the_run(|family, source| {
+            stale(family, source);
+            family.intake().fail_next_reads(source, 1);
+        });
+        assert!(
+            error.starts_with("read the recovery source: PortError { kind: Unavailable"),
+            "{error}"
+        );
+        let cursor = family.record_store().get(&cursor_key());
+        assert_eq!(cursor, Ok(None), "the refusal committed the cursor");
+    }
+
+    #[test]
+    fn a_standing_recovery_cursor_is_refused_before_the_run() {
+        let (family, error) = refused_before_the_run(|family, source| {
+            let at = Timestamp::from_millis(0);
+            let scope = ScopeId::mint(at, 1).expect("mint a scope id");
+            let compartment = CompartmentId::of(scope);
+            let cursor = SourceCursor::new(source.clone(), 60_000, scope, compartment, at);
+            let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+            family.record_store().commit(put).expect("plant a cursor");
+        });
+        assert!(
+            error.starts_with("commit the scope and the cursor: "),
+            "{error}"
+        );
+        let cursor = family.record_store().get(&cursor_key());
+        let cursor = cursor.expect("read the cursor").expect("the cursor stands");
+        assert_eq!(cursor.version(), 1, "the run put the standing cursor");
     }
 
     #[test]
@@ -732,6 +788,34 @@ mod recovery {
             error.contains("outside the backlog or listed twice"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_listed_task_this_run_did_not_bind_fails_the_page_check() {
+        let error = page_refused(|store, rows| {
+            rows[1] = unbound(store, &rows[1]);
+        });
+        assert!(
+            error.contains("outside the backlog or listed twice"),
+            "{error}"
+        );
+    }
+
+    /// The task falls outside this run's backlog.
+    fn unbound(store: &InMemoryRecordStore, row: &Versioned) -> Versioned {
+        let Record::Task(mut task) = row.record().clone() else {
+            panic!("the claimable index lists tasks");
+        };
+        task.id = TaskId::mint(Timestamp::from_millis(1), 1).expect("mint a task id");
+        (task.state, task.lease_holder, task.lease_expires_at) = (TaskState::Pending, None, None);
+        task.fencing_token = FencingToken::INITIAL;
+        let key = Key::Task(task.id);
+        let put = Transaction::new().put(Record::Task(task), Expect::Absent);
+        store
+            .commit(put)
+            .expect("store a task this run did not bind");
+        let row = store.get(&key).expect("read the task");
+        row.expect("the task is stored")
     }
 
     #[test]

@@ -110,7 +110,8 @@ package tod wires the two stores behind two features".
 The driver's test `recovery::successor_drains_the_backlog` runs the same driver and checks over the in-memory
 ports, reads no seed and prints nothing. A `next_work` that lists no task whose lease expired turns it red at the
 count of 384 items. Cases of other names drive the driver's refusals through its closures: an unread delivery of
-the source `recovery` keyed like an item before the call, a clock move one millisecond short and one millisecond
+the source `recovery` keyed like an item before the call, a failed read of that source and a standing `recovery`
+cursor, each with no push, no acknowledgement and no scope, a clock move one millisecond short and one millisecond
 long, each refused with the stop's rows at their versions and its 256 never-claimed tasks `Pending`, a successor
 over another store, an event put back to `Pending`, an event left unbound, a parked task's lease
 cleared and a wait's deadline moved before the drain, and a store clock near the end of its range. Unit cases run
@@ -123,9 +124,9 @@ scratch root a group can write and a scratch root that is a link get no run and 
 
 The probe stage planted defects in the kernel, the stores and the driver and added a case for each check that no
 case turned red for. A record store wrapper under the crate's `tests/` hands a worker's reads and applied commits
-to a case's fault. Over it the driver refuses a listed parked task and a task listed twice, each behind a valid
-prefix, and a page of 65 distinct eligible tasks, each with no successor claim committed behind the refused page, a
-due wait, a context with two events, with another task's event, with a wait and with an operation, an event unbound
+to a case's fault. Over it the driver refuses a listed parked task, a listed task this run did not bind and a
+task listed twice, each behind a valid prefix, and a page of 65 distinct eligible tasks, each with no successor
+claim committed behind the refused page, a due wait, a context with two events, with another task's event, with a wait and with an operation, an event unbound
 before its park, a `bind` that answers an earlier task, a stored expiry apart from its grant and a lease expired
 before the stop, each with no call of `advance`, and a takeover that keeps the token. A `wake_context` that
 answers `Contended` seven times for one item still drains 384 items and counts 384 contexts, and eight such answers end the run. One case brackets
