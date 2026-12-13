@@ -46,10 +46,10 @@ struct Seat {
 
 /// Beside the sources that stored cursors name, the snapshot reads the fixture's sources and destinations, the
 /// source of each slot's intake `read` or `ack` and the destination of each slot's `deliver` or `lookup`, each
-/// added once the adapter returned, whatever it answered. I1.b reads a source's acknowledgement there; I2.i a
-/// destination's held writes; I2.m an `Unknown` operation's held write and, with none, its send; and the step
-/// rule `i6_c` the operation's send in the earlier snapshot, with the held write's receipt for a `Confirmed`
-/// answer and no held write for a `Failed` one.
+/// added once the adapter returned, whatever it answered. Among the readers, a partial list: I1.b reads a
+/// source's acknowledgement there; I2.i a destination's held writes; I2.m an `Unknown` operation's held write
+/// and, with none, its send; and the step rule `i6_c` the operation's send in the earlier snapshot, with the
+/// held write's receipt for a `Confirmed` answer and no held write for a `Failed` one.
 struct Names {
     sources: BTreeSet<SourceId>,
     destinations: BTreeSet<DestinationId>,
@@ -982,6 +982,81 @@ mod tests {
         for id in [landed.id, lost.id] {
             assert!(orphans.contains(&orphan(id)), "I2.i on {id:?}: {orphans:?}");
         }
+    }
+
+    /// A successful read of a source that neither the fixture nor a cursor names, and a lookup at a destination
+    /// outside the fixture, each bring their name into the snapshot taken inside the engine's `after` for that
+    /// call, ahead of any acknowledgement or delivery through the rig. The host acknowledged the source through 2
+    /// and the host delivered a write of an operation that no record holds, so the read's snapshot reports I1.b
+    /// and the lookup's snapshot I2.i.
+    #[test]
+    fn a_read_and_a_lookup_bring_their_names_into_the_snapshot_inside_their_after() {
+        let world = Arc::new(World::new(5, START, fixture()));
+        let engine = Arc::new(Scripted::default());
+        let inside = Arc::new(Mutex::new(Vec::new()));
+        let (observer, sink) = (world.clone(), inside.clone());
+        engine.watch(move |_, call, _| {
+            if matches!(call.method, Method::Read | Method::Lookup) {
+                hold(&sink, "the calls' snapshots").push((call.method, observer.snapshot()));
+            }
+        });
+        let (ports, ..) = world.wire(A, 0, engine.clone());
+        let unread = SourceId::new("delta").expect("a valid source");
+        let through = Position::new(2).expect("a position");
+        world.host().intake().ack(&unread, through).expect("an ack");
+        let stray = DestinationId::new("beeper").expect("a valid destination");
+        let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
+        let compartment = CompartmentId::of(scope);
+        let task = TaskId::mint(START, 4).expect("a time inside the id range");
+        let id = OperationId::derive(compartment, task, Serves::Goal, &kind(), &stray);
+        let hash = ContentHash::of(b"x");
+        let orphan = Operation::new(id, task, hash, stray.clone(), scope, compartment, START);
+        world
+            .host()
+            .destination()
+            .deliver(&orphan, b"x")
+            .expect("a host write");
+        let before = world.snapshot();
+        assert_eq!(
+            before.sources().get(&unread),
+            None,
+            "host calls add no name"
+        );
+        assert_eq!(before.destinations().get(&stray), None);
+        let _ = ports.intake.read(&unread, Position::START, 1);
+        let found = ports.destination.lookup(&orphan).expect("a lookup");
+        assert!(found.is_some(), "the lookup finds the host's write");
+        engine.release();
+
+        let taken = std::mem::take(&mut *hold(&inside, "the calls' snapshots"));
+        let [(Method::Read, read), (Method::Lookup, looked)] = taken.as_slice() else {
+            panic!(
+                "one read and one lookup reached the adapter: {}",
+                taken.len()
+            );
+        };
+        let log = SourceLog::new(unread.clone(), Vec::new(), 0, 2);
+        assert_eq!(
+            read.sources().get(&unread),
+            Some(&log),
+            "inside the read's after"
+        );
+        let ahead = Violation::new("i1_b", "I1.b", Concern::Source(unread.clone()));
+        assert_eq!(check_state(read).violations, [ahead]);
+        assert_eq!(read.destinations().get(&stray), None);
+        let held = looked
+            .destinations()
+            .get(&stray)
+            .expect("the destination's log, inside the lookup's after");
+        let kept: Vec<_> = held.writes.iter().map(|write| write.operation).collect();
+        assert_eq!(kept, [orphan.id]);
+        let violation = Violation::new(
+            "end_operations",
+            "I2.i",
+            Concern::Key(Key::Operation(orphan.id)),
+        );
+        let end = check_end(looked, &ExpectedWork::default());
+        assert_eq!(end.violations, [violation]);
     }
 
     #[test]

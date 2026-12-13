@@ -908,7 +908,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// One value of each verb, at the index `ordinal` gives it.
+    /// One value of each verb, at the index `ordinal` gives it. The fault plan's tests compare these values with
+    /// their own builders, and the slot's fencing table test in `slot::tests` takes them as its verbs.
     pub(crate) fn verbs() -> [Verb; 12] {
         let source = SourceId::new("ci").expect("a valid source id");
         let event = EventId::mint(at(1), 7).expect("a time inside the id range");

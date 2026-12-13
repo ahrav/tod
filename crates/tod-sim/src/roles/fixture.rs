@@ -1,6 +1,6 @@
 use tod_core::predicates::{DestinationLog, ExpectedWork, PlannedTask, Row, RowKind, Snapshot};
 use tod_core::records::{
-    CancelRule, CorrelationId, DeliveryId, DeliveryKey, DestinationId, EffectKind, EventStatus,
+    CancelRule, DeliveryId, DeliveryKey, DestinationId, EffectKind, EventId, EventStatus,
     OperationId, OperationState, TaskId, Timestamp, Trigger,
 };
 use tod_core::verbs::{EffectRequest, Step, StepEnd, WaitRequest};
@@ -92,16 +92,14 @@ pub(crate) fn operation_at(
     id
 }
 
-/// Steps `task` over the one event of the effect row `row`, with one intent at the row's destination, and
-/// returns the intent's operation id.
+/// The id of the one event of `row`'s delivery, which carries no correlation id, is bound to `task` and is
+/// `Pending`.
 ///
 /// # Panics
 ///
-/// Where `row` is a wait row, where the store holds other than one event of the row's delivery, where that
-/// event carries a correlation id, is bound to another task or is not `Pending`, and where the step fails.
-pub(crate) fn step_to(rig: &Rig, slot: &mut SlotContext, task: TaskId, row: &Row) -> OperationId {
-    let destination = destination_of(row).clone();
-    let snapshot = rig.shared.world.snapshot();
+/// Where the store holds other than one event of the row's full delivery id, counted before any other test, or
+/// where that event carries a correlation id, is bound to another task or is not `Pending`.
+pub(crate) fn row_event(snapshot: &Snapshot, task: TaskId, row: &Row) -> EventId {
     let of_delivery: Vec<_> = snapshot
         .events()
         .filter(|event| event.delivery_id == row.delivery)
@@ -115,12 +113,25 @@ pub(crate) fn step_to(rig: &Rig, slot: &mut SlotContext, task: TaskId, row: &Row
             && event.status == EventStatus::Pending,
         "the row's event is uncorrelated, bound to the task and pending: {event:?}"
     );
+    event.id
+}
+
+/// Steps `task` over the one event of the effect row `row`, with one intent at the row's destination, and
+/// returns the intent's operation id.
+///
+/// # Panics
+///
+/// Where `row` is a wait row, where the store holds other than one event of the row's delivery, where that
+/// event carries a correlation id, is bound to another task or is not `Pending`, and where the step fails.
+pub(crate) fn step_to(rig: &Rig, slot: &mut SlotContext, task: TaskId, row: &Row) -> OperationId {
+    let destination = destination_of(row).clone();
+    let event = row_event(&rig.shared.world.snapshot(), task, row);
     let request = EffectRequest::new(
         EffectKind::new("send").expect("a label"),
         destination.clone(),
         b"x".to_vec(),
     );
-    let step = Step::new(vec![event.id], Vec::new(), vec![request], StepEnd::Continue);
+    let step = Step::new(vec![event], Vec::new(), vec![request], StepEnd::Continue);
     let verb = step_verb(&step);
     let stepped = fenced(slot, verb, |kernel, lease| kernel.commit_step(lease, step));
     assert_eq!(stepped, Some(Ok(())));
@@ -176,11 +187,26 @@ pub(crate) fn send_request() -> EffectRequest {
 }
 
 pub(crate) fn before_calls(rig: &Rig, slot: crate::ports::SlotId) -> u32 {
-    let seen = rig.engine.seen();
-    let count = seen
-        .iter()
-        .filter(|entry| matches!(entry, Seen::Before(at, _) if *at == slot));
-    u32::try_from(count.count()).expect("a small count")
+    u32::try_from(methods_since(rig, slot, 0).count()).expect("a small count")
+}
+
+/// The methods of `slot`'s port calls from its call ordinal `first` on, in call order; the ordinal counts the
+/// slot's `Before` entries alone.
+pub(crate) fn methods_since(
+    rig: &Rig,
+    slot: crate::ports::SlotId,
+    first: u32,
+) -> impl Iterator<Item = crate::ports::Method> {
+    let skip = usize::try_from(first).expect("a small count");
+    let calls = rig
+        .engine
+        .seen()
+        .into_iter()
+        .filter_map(move |entry| match entry {
+            Seen::Before(at, call) if at == slot => Some(call.method),
+            _ => None,
+        });
+    calls.skip(skip)
 }
 
 pub(crate) fn marks(seen: &[Seen]) -> Vec<Seen> {
@@ -188,15 +214,19 @@ pub(crate) fn marks(seen: &[Seen]) -> Vec<Seen> {
     seen.iter().filter(mark).cloned().collect()
 }
 
-/// The one operation of `task` at destination `ordinal`, with that destination's log.
-pub(crate) fn operation_and_log(
-    snapshot: &Snapshot,
+/// The one operation of `task` at the effect row `row`'s destination, with that destination's log.
+///
+/// # Panics
+///
+/// Where `row` is a wait row, or the snapshot holds other than one operation of the task there.
+pub(crate) fn operation_and_log<'a>(
+    snapshot: &'a Snapshot,
     task: TaskId,
-    ordinal: usize,
-) -> (OperationId, &DestinationLog) {
-    let destination = to(ordinal);
-    let id = operation_at(snapshot, task, &destination);
-    (id, &snapshot.destinations()[&destination])
+    row: &Row,
+) -> (OperationId, &'a DestinationLog) {
+    let destination = destination_of(row);
+    let id = operation_at(snapshot, task, destination);
+    (id, &snapshot.destinations()[destination])
 }
 
 /// The ids of the operations whose writes `log` holds, in the log's order.
@@ -207,19 +237,26 @@ pub(crate) fn written(log: &DestinationLog) -> Vec<OperationId> {
 /// The deadline of the waits that the tests park on, ten minutes past the store's start.
 pub(crate) const PARK_DEADLINE: Timestamp = Timestamp::from_millis(START.as_millis() + 600_000);
 
-/// The step that handles the store's first event and parks its task on a completion wait of `id` with
-/// `deadline`, cancelled with the task.
-pub(crate) fn park_step(rig: &Rig, id: CorrelationId, deadline: Timestamp) -> Step {
-    let snapshot = rig.shared.world.snapshot();
-    let event = snapshot.events().next().expect("an event").id;
+/// The step that handles the one event of the wait row `row` and parks `task` on a completion wait of the
+/// row's correlation id with `deadline`, cancelled with the task.
+///
+/// # Panics
+///
+/// Where `row` is an effect row, or as `row_event` panics.
+pub(crate) fn park_step(rig: &Rig, task: TaskId, row: &Row, deadline: Timestamp) -> Step {
+    let RowKind::Wait(id) = row.kind else {
+        panic!("a wait row: {row:?}");
+    };
+    let event = row_event(&rig.shared.world.snapshot(), task, row);
     let wait = WaitRequest::new(id, Trigger::CompletionEvent, deadline, CancelRule::WithTask);
     Step::new(vec![event], vec![wait], Vec::new(), StepEnd::Park)
 }
 
-/// Commits `park_step` under the slot's lease value and asserts that it applied; the slot keeps its lease
-/// value.
-pub(crate) fn park(rig: &Rig, slot: &mut SlotContext, id: CorrelationId, deadline: Timestamp) {
-    let step = park_step(rig, id, deadline);
+/// Commits `park_step` for the task of the slot's lease value under that value and asserts that it applied;
+/// the slot keeps its lease value.
+pub(crate) fn park(rig: &Rig, slot: &mut SlotContext, row: &Row, deadline: Timestamp) {
+    let task = slot.lease().expect("a lease value").task;
+    let step = park_step(rig, task, row, deadline);
     let parked = fenced(slot, step_verb(&step), |kernel, lease| {
         kernel.commit_step(lease, step)
     });

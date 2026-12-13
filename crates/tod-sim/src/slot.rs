@@ -398,16 +398,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a lease marks a fenced verb")]
-    fn call_refuses_a_fenced_verb_with_no_lease() {
-        let rig = rig();
-        let mut slot = rig.slot(A, 0);
-        let verb =
-            Verb::RegisterWait(tod_core::records::CorrelationId::mint(START, 3).expect("an id"));
-        let _ = slot.call(verb, None, |_| Ok(()));
-    }
-
-    #[test]
     fn every_type_the_engine_owns_is_send() {
         send::<World>();
         send::<Shared>();
@@ -442,18 +432,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a lease marks a fenced verb")]
-    fn call_refuses_an_unfenced_verb_with_a_lease() {
-        let rig = rig();
-        let mut slot = rig.slot(A, 0);
-        let lease =
-            tod_core::verbs::Lease::new(task_id(), tod_core::records::FencingToken::INITIAL, START);
-        let _ = slot.call(Verb::Claim(task_id()), Some(&lease), |kernel| {
-            kernel.claim(task_id())
-        });
-    }
-
-    #[test]
     #[should_panic(expected = "a draw's bound is at least 1")]
     fn a_draw_below_zero_panics() {
         let rig = rig();
@@ -471,7 +449,7 @@ mod tests {
     }
 
     /// `call` takes a lease for the four verbs whose kernel method takes one, and no lease for the seven others
-    /// apart from `IntakeHealth`; each verb on the other side panics.
+    /// apart from `IntakeHealth`; each verb on the other side panics ahead of its marks and its closure.
     #[test]
     fn call_takes_a_lease_for_exactly_the_verbs_whose_kernel_method_takes_one() {
         let fenced = |verb: &Verb| {
@@ -502,14 +480,22 @@ mod tests {
             };
             let answer = slot.call(verb.clone(), right, |_| Ok(()));
             assert_eq!(answer, Ok(()), "{verb:?}");
+            let marked = rig.engine.seen().len();
             let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                slot.call(verb.clone(), wrong, |_| Ok(()))
+                slot.call(verb.clone(), wrong, |_| -> Result<(), _> {
+                    panic!("the refused call runs its closure")
+                })
             }));
             let message = refused.expect_err("the other side panics");
             assert_eq!(
                 message.downcast_ref::<&str>(),
                 Some(&"a lease marks a fenced verb"),
                 "{verb:?}"
+            );
+            assert_eq!(
+                rig.engine.seen().len(),
+                marked,
+                "{verb:?}: the refused call leaves no mark"
             );
         }
         assert_eq!(counts, (4, 7), "four fenced verbs and seven others");

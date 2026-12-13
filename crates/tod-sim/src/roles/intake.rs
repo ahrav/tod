@@ -245,11 +245,18 @@ mod tests {
         let (_, kind, value) = decisions[0];
         assert_eq!((kind, value >> 32), (super::PUMP, 2), "two candidates");
         let chosen = usize::try_from(value & 0xffff_ffff).expect("an ordinal");
-        let drawn = below(&InMemoryEntropy::new(u64::from(A.0)), 2);
+        let reference = InMemoryEntropy::new(u64::from(A.0));
+        let drawn = below(&reference, 2);
         assert_eq!(
             u64::try_from(chosen).expect("an ordinal"),
             drawn,
             "the draw indexes the sources in fixture order"
+        );
+        let _ = below(&reference, 1);
+        assert_eq!(
+            slot.draw(u64::MAX),
+            below(&reference, u64::MAX),
+            "the step draws for its pick and its batch and no other"
         );
         let snapshot = rig.shared.world.snapshot();
         let stored = [0, 1].map(|ordinal| snapshot.sources()[&source(ordinal)].stored);
@@ -300,10 +307,52 @@ mod tests {
     /// kernel's chunks, and records it under `BATCH`.
     #[test]
     fn a_batch_above_the_commit_bound_is_stored_by_one_step() {
+        use crate::ports::{Keys, Method, Outcome};
+        use tod_core::records::Key;
+
         let wide = COMMIT_BOUND + 1;
-        let (stored, values) = stored_after_one_step(wide..=wide, wide + 1);
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        for ordinal in 0..=wide {
+            rig.shared.world.push(0, arrival(&format!("k{ordinal}")));
+        }
+        let mut pump = Pump {
+            batch: wide..=wide,
+            hold: Box::new(|_| false),
+        };
+        assert_eq!(pump.step(&mut slot), Ok(Did::Acted));
+        let stored = rig.shared.world.snapshot().sources()[&source(0)].stored;
         assert_eq!(stored, wide, "the whole batch, not one commit's bound");
+        let values: Vec<u64> = rig.decisions().iter().map(|&(_, _, value)| value).collect();
         assert_eq!(values, [1 << 32, u64::try_from(wide).expect("fits")]);
+        let seen = rig.engine.seen();
+        let intakes = seen
+            .iter()
+            .filter(|entry| matches!(entry, Seen::Start(A, Verb::Intake(marked), _) if *marked == source(0)))
+            .count();
+        assert_eq!(intakes, 1, "one intake verb takes the batch");
+        let chunks: Vec<usize> = seen
+            .iter()
+            .filter_map(|entry| match entry {
+                Seen::After(A, call, Outcome::Done) if call.method == Method::Commit => {
+                    match &call.keys {
+                        Keys::Puts(keys) => Some(
+                            keys.iter()
+                                .filter(|key| matches!(key, Key::Event(_)))
+                                .count(),
+                        ),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .filter(|&events| events > 0)
+            .collect();
+        assert_eq!(
+            chunks,
+            [COMMIT_BOUND, 1],
+            "the kernel stores the batch in chunks of the commit bound"
+        );
     }
 
     #[test]
