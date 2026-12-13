@@ -821,7 +821,7 @@ mod binary {
             out,
             format!(
                 "tod-sim: no case of the list is named x\\ntod-sim case=forged\\u{{1b}}[2J\n{}\n",
-                tod_sim::cli::USAGE
+                "usage: tod-sim (--seeds <file> | --seed <n>) [--case <name>]"
             )
         );
     }
