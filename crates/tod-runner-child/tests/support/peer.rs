@@ -196,12 +196,6 @@ impl Peer {
     }
 }
 
-pub fn decode_reply(raw: &[u8]) -> RunReply {
-    wire::read_reply(&mut &raw[..])
-        .expect("the host's reply frame decodes")
-        .expect("a whole reply frame")
-}
-
 /// `descriptors` pairs each descriptor number in `/proc/self/fd` with its raw link target bytes. It panics if it
 /// cannot open the directory, read an entry, parse its name as `u32`, or read its link target.
 pub fn descriptors() -> Vec<(u32, Vec<u8>)> {

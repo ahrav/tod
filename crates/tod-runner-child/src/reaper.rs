@@ -27,21 +27,14 @@ pub(crate) fn start() -> Result<mpsc::Sender<Handed>, PortError> {
 
 fn reap(handed: &mpsc::Receiver<Handed>) {
     let mut held: Vec<Handed> = Vec::new();
-    let mut open = true;
     loop {
         if held.is_empty() {
             match handed.recv() {
                 Ok(one) => held.push(one),
                 Err(mpsc::RecvError) => return,
             }
-        } else if open {
-            match handed.recv_timeout(PACE) {
-                Ok(one) => held.push(one),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => open = false,
-            }
-        } else {
-            thread::sleep(PACE);
+        } else if let Ok(one) = handed.recv_timeout(PACE) {
+            held.push(one);
         }
         held.retain_mut(|one| !one.collect());
     }
