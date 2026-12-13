@@ -1713,11 +1713,9 @@ fn a_failed_sync_stops_create_and_open_takes_the_spool_only_after_the_layout_com
     }
 }
 
-/// SYNC-6: a function registered on the connection owns a guard that the engine drops when the connection
-/// closes; the guard tries the directory's lock from a second descriptor. With the first sync failing, the
-/// connection closes while `create` still holds the lock.
-#[test]
-fn an_early_return_of_create_closes_the_connection_before_the_lock_is_released() {
+/// When the connection closes, the engine drops the registered function's `Guard`. `Guard::drop` probes the
+/// directory's lock through a second descriptor.
+fn early_return(syncs: u64, commits: u64, step: &'static str, code: i32) {
     struct Guard(PathBuf, Arc<std::sync::Mutex<Option<&'static str>>>);
     impl std::ops::Drop for Guard {
         fn drop(&mut self) {
@@ -1732,7 +1730,7 @@ fn an_early_return_of_create_closes_the_connection_before_the_lock_is_released()
     }
     let mut case = case("early-return");
     let dir = unlaid(&mut case);
-    let connection = connect(&dir.join(FILE_NAME)).expect("connect");
+    let mut connection = connect(&dir.join(FILE_NAME)).expect("connect");
     let record = Arc::new(std::sync::Mutex::new(None));
     let guard = Guard(dir.clone(), Arc::clone(&record));
     connection
@@ -1746,22 +1744,59 @@ fn an_early_return_of_create_closes_the_connection_before_the_lock_is_released()
             },
         )
         .expect("register the guard");
+    let mut passing = commits;
+    connection
+        .commit_hook(Some(move || {
+            let refused = passing == 0;
+            passing = passing.saturating_sub(1);
+            refused
+        }))
+        .expect("install the commit hook");
     let (live, above) = held_handles(&dir);
-    let failing = |_: &File| Err(std::io::Error::from_raw_os_error(5));
+    let calls = AtomicU64::new(0);
+    let sync = |handle: &File| {
+        if calls.fetch_add(1, Ordering::Relaxed) >= syncs {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        handle.sync_all()
+    };
     let base = i64::try_from(BASE).expect("fits");
-    let failed = IntakeSpool::lay(connection, &dir, base, &failing, Some(live), Some(above));
+    let failed = IntakeSpool::lay(connection, &dir, base, &sync, Some(live), Some(above));
     assert_eq!(
         (failed.map(drop), *record.lock().expect("the record")),
-        (
-            Err(OpenError::Failed {
-                step: super::DIR_SYNC,
-                code: 5
-            }),
-            Some("held")
-        ),
+        (Err(OpenError::Failed { step, code }), Some("held")),
         "the connection closed while the directory's lock was held"
     );
     case.remove();
+}
+
+mod an_early_return_of_create_closes_the_connection_before_the_lock_is_released {
+    use super::early_return;
+
+    #[test]
+    fn at_a_refused_commit_of_the_switch() {
+        early_return(u64::MAX, 0, "switch to the write-ahead log", 531);
+    }
+
+    #[test]
+    fn at_the_first_sync() {
+        early_return(0, u64::MAX, "sync the spool directory", 5);
+    }
+
+    #[test]
+    fn at_the_parents_sync() {
+        early_return(1, u64::MAX, "sync the spool directory's parent", 5);
+    }
+
+    #[test]
+    fn at_a_refused_commit_of_the_layout() {
+        early_return(u64::MAX, 1, "write the first layout", 531);
+    }
+
+    #[test]
+    fn at_the_third_sync() {
+        early_return(2, u64::MAX, "sync the spool directory", 5);
+    }
 }
 
 /// `create` opens its handle on the spool directory's parent before the directory exists and syncs that handle
@@ -3042,8 +3077,16 @@ fn beside_a_shared_holder_a_failed_check_reads_again_until_the_busy_timeout() {
         .open(&log);
     drop(made.expect("make an empty log"));
     let mends = AtomicU64::new(0);
+    let released = std::cell::Cell::new(None);
     let mend = || {
         if mends.fetch_add(1, Ordering::Relaxed) == 0 {
+            // Once the case releases its shared lock, a successful exclusive lock on `second` confirms that
+            // the call released its directory lock before `mend` ran.
+            held.unlock().expect("release the case's shared hold");
+            let second = File::open(&dir).expect("open the spool directory again");
+            released.set(Some(second.try_lock().is_ok()));
+            drop(second);
+            held.lock_shared().expect("take the shared hold again");
             in_place(&healthy[page..2 * page]);
         }
     };
@@ -3056,9 +3099,9 @@ fn beside_a_shared_holder_a_failed_check_reads_again_until_the_busy_timeout() {
     )
     .expect("the next check meets the mended page");
     assert_eq!(
-        mends.load(Ordering::Relaxed),
-        1,
-        "one failed check mended the page"
+        (mends.load(Ordering::Relaxed), released.get()),
+        (1, Some(true)),
+        "one failed check mended the page, behind the call's release of the directory's lock"
     );
     assert_eq!(handle.last(&source("idle")), Ok(at(BASE)));
     drop((handle, held));

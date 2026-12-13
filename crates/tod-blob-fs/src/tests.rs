@@ -2273,16 +2273,30 @@ mod directory_sync {
     /// descriptor the open returned.
     type Opened = (PathBuf, bool, bool, i32);
 
-    /// A descriptor that `create` synced, and whether the root, `LAYOUT` and `.new-LAYOUT` stood then.
-    type Synced = (i32, bool, bool, bool);
+    /// A descriptor that `create` synced, whether the root, `LAYOUT` and `.new-LAYOUT` stood then, and a flag
+    /// that is true when a recorded open has that descriptor number and a lock attempt on its path returns
+    /// `WouldBlock`.
+    type Synced = (i32, bool, bool, bool, bool);
+
+    /// The lock belongs to the open file description and persists until its last descriptor closes.
+    fn open_locked(path: &Path) -> Result<File> {
+        let handle = File::open(path)?;
+        handle.try_lock()?;
+        Ok(handle)
+    }
+
+    fn locked(path: &Path) -> bool {
+        let second = File::open(path).expect("open a second descriptor");
+        matches!(second.try_lock(), Err(fs::TryLockError::WouldBlock))
+    }
 
     /// Each path that `create` opened at `root`, with whether the root and the marker stood then and the
     /// descriptor the open returned, the marker standing under either name; each descriptor that `create`
     /// synced, with the marker's names that stood then; and the kept handle's descriptor.
-    fn recorded_create(root: &Path) -> (Vec<Opened>, Vec<Synced>, i32) {
-        let (opened, synced) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+    fn recorded_create(root: &Path) -> (Vec<Opened>, Vec<Synced>, (i32, bool)) {
+        let (opened, synced) = (RefCell::new(Vec::<Opened>::new()), RefCell::new(Vec::new()));
         let open = |path: &Path| -> Result<File> {
-            let handle = File::open(path)?;
+            let handle = open_locked(path)?;
             let marker = [MARKER, PRIVATE_MARKER].map(|name| root.join(name).exists());
             let found = (root.exists(), marker.contains(&true));
             let entry = (path.to_path_buf(), found.0, found.1, handle.as_raw_fd());
@@ -2291,13 +2305,16 @@ mod directory_sync {
         };
         let sync = |handle: &File| {
             let [public, private] = [MARKER, PRIVATE_MARKER].map(|name| root.join(name).exists());
+            let fd = handle.as_raw_fd();
+            let open = opened.borrow().iter().any(|o| o.3 == fd && locked(&o.0));
             synced
                 .borrow_mut()
-                .push((handle.as_raw_fd(), root.is_dir(), public, private));
+                .push((fd, root.is_dir(), public, private, open));
             handle.sync_all()
         };
         let store = FsBlobStore::make(root, Durability::Full, &open, &sync).expect("create");
         let kept = store.root_handle.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        let kept = (kept, locked(root));
         drop(store);
         (opened.into_inner(), synced.into_inner(), kept)
     }
@@ -2331,12 +2348,19 @@ mod directory_sync {
             );
             assert_eq!(
                 synced,
-                [(fds[0], true, false, false), (fds[1], true, true, false)],
-                "each sync takes its own open's descriptor: the parent's once the root stands and before any \
-                 marker name does, the root's once the marker is published under LAYOUT and its private name \
-                 is gone"
+                [
+                    (fds[0], true, false, false, true),
+                    (fds[1], true, true, false, true)
+                ],
+                "each sync takes its own open's descriptor, still open: the parent's once the root stands and \
+                 before any marker name does, the root's once the marker is published under LAYOUT and its \
+                 private name is gone"
             );
-            assert_eq!(kept, fds[1], "the store keeps the root's handle");
+            assert_eq!(
+                kept,
+                (fds[1], true),
+                "the store keeps the root's handle, still open"
+            );
             dir.finish();
         }
 
