@@ -79,6 +79,9 @@ impl Mint {
     }
 }
 
+/// The case installs three probes on the connection before calling `from_connection`: a commit hook that refuses
+/// one commit while armed, a progress handler of period 1 whose callbacks `progress` counts, and an authorizer
+/// that counts the `ROLLBACK` statements the connection prepares.
 struct Probe {
     armed: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
@@ -732,6 +735,8 @@ fn undecodable_task(case: &Path, seed: u64) {
     read_damage(&reader, &probe, &moved, &mut model);
 }
 
+/// A read of a damaged row returns `Unavailable` and quarantines the handle that read it. The quarantined handle
+/// refuses its next commit with zero progress callbacks. Its clock read triggers the progress handler.
 fn read_damage(store: &SqliteStore, probe: &Probe, key: &Key, model: &mut Model) {
     let read = store.get(key).map_err(|error| error.kind());
     assert_eq!(
