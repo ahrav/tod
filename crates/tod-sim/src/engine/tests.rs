@@ -1816,6 +1816,211 @@ fn a_lease_expiry_at_the_store_time_moves_the_clock_past_it() {
     );
 }
 
+#[derive(Default)]
+struct LostClaim {
+    /// When the stored fencing token changes and the claimant receives no lease, `lost` records the claimant's
+    /// slot and the stored holder, fencing token and expiry.
+    lost: Option<(
+        u16,
+        tod_core::records::WorkerId,
+        u64,
+        tod_core::records::Timestamp,
+    )>,
+    /// The first worker to step in `Phase::Liveness` records the store time, task count and wait count.
+    first_liveness_step: Option<(tod_core::records::Timestamp, usize, usize)>,
+    /// Each claim that returns a lease adds its slot, worker, token and the store time after the claim.
+    leased: Vec<(
+        u16,
+        tod_core::records::WorkerId,
+        u64,
+        tod_core::records::Timestamp,
+    )>,
+    /// The first slot and worker to observe `TaskState::Done` after `finish`.
+    finished: Option<(u16, tod_core::records::WorkerId)>,
+}
+
+/// The worker makes at most one verb call per step for delivery `k0`. With `rests` it idles through the fault
+/// phase.
+fn lost_claim_worker(
+    slot: u16,
+    rests: bool,
+    work: ExpectedWork,
+    seen: Arc<Mutex<LostClaim>>,
+) -> Box<dyn Role> {
+    use tod_core::records::{Event, EventStatus, OperationState, TaskState};
+    script(move |ctx| {
+        if rests && ctx.phase() == Phase::Fault {
+            return Ok(Did::Idle);
+        }
+        let snapshot = ctx.world().snapshot();
+        if ctx.phase() == Phase::Liveness {
+            let counts = (snapshot.tasks().count(), snapshot.waits().count());
+            let first = &mut hold(&seen, "seen").first_liveness_step;
+            first.get_or_insert((snapshot.at(), counts.0, counts.1));
+        }
+        let of_k0 = |event: &&Event| event.delivery_id.key().as_str() == "k0";
+        let Some(event) = snapshot.events().find(of_k0).cloned() else {
+            return Ok(Did::Idle);
+        };
+        let Some(task) = event.task else {
+            return attempt(ctx, Attempt("bind", 0, 0), |ctx| {
+                let bound = ctx.call(Verb::Bind(event.id), None, |kernel| kernel.bind(event.id));
+                taken(bound.map(|_| ()))
+            });
+        };
+        if ctx.lease().is_none() {
+            let before = snapshot.task(task).map(|held| held.fencing_token);
+            let did = crate::roles::claim(ctx, &work)?;
+            let after = ctx.world().snapshot();
+            let stored = after.task(task).expect("the bound task is stored");
+            let mut seen = hold(&seen, "seen");
+            if let Some(lease) = ctx.lease() {
+                seen.leased
+                    .push((slot, ctx.worker(), lease.token.get(), after.at()));
+            } else if Some(stored.fencing_token) != before {
+                let holder = stored
+                    .lease_holder
+                    .expect("a claimed task stores its holder");
+                let expiry = stored
+                    .lease_expires_at
+                    .expect("a claimed task stores its expiry");
+                seen.lost = Some((slot, holder, stored.fencing_token.get(), expiry));
+            }
+            return Ok(did);
+        }
+        if event.status == EventStatus::Pending {
+            let step = Step::new(
+                vec![event.id],
+                Vec::new(),
+                vec![send_request()],
+                StepEnd::Continue,
+            );
+            return attempt(ctx, Attempt("step", 0, 0), |ctx| {
+                let verb = crate::roles::step_verb(&step);
+                let stepped = crate::roles::fenced(ctx, verb, |kernel, lease| {
+                    kernel.commit_step(lease, step)
+                });
+                taken(stepped.expect("the slot holds a lease"))
+            });
+        }
+        let intended = snapshot
+            .operations()
+            .find(|held| held.task == task && held.state == OperationState::Intended);
+        if let Some(operation) = intended.map(|held| held.id) {
+            return attempt(ctx, Attempt("dispatch", 0, 0), |ctx| {
+                let verb = Verb::Dispatch(operation);
+                let sent = crate::roles::fenced(ctx, verb, |kernel, lease| {
+                    kernel.dispatch(lease, operation)
+                });
+                taken(sent.expect("the slot holds a lease").map(|_| ()))
+            });
+        }
+        let did = crate::roles::finish(ctx, &work)?;
+        let done = |held: &tod_core::records::Task| held.state == TaskState::Done;
+        if ctx.world().snapshot().task(task).is_some_and(done) {
+            let finished = &mut hold(&seen, "seen").finished;
+            finished.get_or_insert((slot, ctx.worker()));
+        }
+        Ok(did)
+    })
+}
+
+fn lost_claim_scenario() -> (Scenario, Arc<Mutex<LostClaim>>) {
+    use tod_core::ports::record_store::Record;
+    use tod_core::predicates::{PlannedTask, Row, RowKind};
+    use tod_core::records::{DeliveryId, DeliveryKey};
+    let key = DeliveryKey::new("k0").expect("a valid key");
+    let row = Row::new(DeliveryId::new(source(0), key), RowKind::Effect(to(0)));
+    let work = ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]);
+    let seen = Arc::new(Mutex::new(LostClaim::default()));
+    let slots = vec![
+        vec![
+            pump(),
+            lost_claim_worker(0, true, work.clone(), Arc::clone(&seen)),
+        ],
+        vec![
+            pump(),
+            lost_claim_worker(1, false, work.clone(), Arc::clone(&seen)),
+        ],
+    ];
+    let held = |view: &crate::scenarios::View<'_>| {
+        let store = view.world.host().record_store();
+        let tasks = store.scan(RecordKind::Task).expect("a read");
+        let holds = |row: &tod_core::ports::record_store::Versioned| match row.record() {
+            Record::Task(task) => task.lease_holder.is_some(),
+            _ => false,
+        };
+        tasks.iter().any(holds)
+    };
+    let mut pushes = one_arrival();
+    pushes.extend((0..4).map(|at| Push {
+        source: 1,
+        ready: Box::new(held),
+        content: Box::new(move |_| arrival(&format!("x{at}"))),
+    }));
+    let scenario = Scenario {
+        expected: work,
+        profile: Profile {
+            drawn_crashes: false,
+            ..profile(&[])
+        },
+        ..scenario(slots, pushes)
+    };
+    (scenario, seen)
+}
+
+/// The liveness clock advances one millisecond past `expiry` because the lease remains live at `expiry`. In seed
+/// 1114 the fault plan answers slot 1's claim commit with apply-and-fail and later moves the store clock onto
+/// the stored expiry, so the liveness phase starts at that instant with a lease that no slot holds.
+#[test]
+fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry() {
+    use crate::faults::{ANSWERED, KIND_MOVE};
+    let seed = 1114;
+    assert_eq!(crate::seed::cohort(seed), 2, "duplicate and delay");
+    let (scenario, seen) = lost_claim_scenario();
+    let report = run(scenario, CASE, seed, Oracle::On);
+    passed(&report);
+    let seen = hold(&seen, "seen");
+    let (slot, holder, token, expiry) = seen.lost.expect("a claim applied with no lease returned");
+    assert_eq!(slot, 1, "slot 0's worker rests through the fault phase");
+    let records = report.trace.records();
+    let apply_and_fail = (ANSWERED << 48) | 1;
+    let granted = |d: &crate::report::Decision| {
+        d.kind == KIND_GRANT && d.slot == 1 && d.value == apply_and_fail
+    };
+    assert!(records.iter().any(granted), "{}", report.line());
+    let onto = |d: &crate::report::Decision| d.kind == KIND_MOVE && d.value == expiry.as_millis();
+    assert!(
+        records.iter().any(onto),
+        "the fault plan moved the store clock onto the expiry: {}",
+        report.line()
+    );
+    assert_eq!(
+        seen.first_liveness_step,
+        Some((expiry, 1, 0)),
+        "the liveness phase starts at the expiry with one task and no wait"
+    );
+    assert_eq!(
+        clock_moves(&report),
+        [expiry.as_millis() + 1],
+        "one move, one millisecond past the expiry: {}",
+        report.line()
+    );
+    let [(claimer, worker, next, at)] = seen.leased[..] else {
+        panic!("one claim returned a lease: {:?}", seen.leased);
+    };
+    assert_eq!(claimer, 0, "slot 0 runs first in the liveness round");
+    assert_eq!(at, crate::roles::fixture::past(expiry));
+    assert_ne!(worker, holder, "another worker takes the task");
+    assert!(next > token, "the claim raises the fencing token");
+    assert_eq!(
+        seen.finished,
+        Some((0, worker)),
+        "the new holder finishes the task"
+    );
+    assert_eq!(report.premises.get("end_work"), Some(&1));
+}
+
 #[test]
 fn the_liveness_clock_skips_a_finished_task_s_expiry_and_the_staleness_bounds() {
     let stored = Arc::new(Mutex::new(None));
