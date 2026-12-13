@@ -639,16 +639,19 @@ mod conformance {
             let unreadable = std::path::Path::new("/proc/self/mem");
             let destination = FileDestination::open(unreadable).expect("open the unreadable file");
             let operation = operation("unread", PAYLOADS[0]);
-            assert_eq!(
-                kind(destination.lookup(&operation)),
-                Err(PortErrorKind::Unavailable),
-                "a lookup whose read failed"
-            );
-            assert_eq!(
-                kind(destination.deliver(&operation, PAYLOADS[0])),
-                Err(PortErrorKind::Unavailable),
-                "a deliver whose read failed"
-            );
+            let lookup = destination.lookup(&operation).expect_err("lookup fails");
+            let deliver = destination
+                .deliver(&operation, PAYLOADS[0])
+                .expect_err("deliver fails");
+            for (verb, error) in [("lookup", lookup), ("deliver", deliver)] {
+                assert_eq!(error.kind(), PortErrorKind::Unavailable, "{verb}: {error}");
+                assert!(
+                    error
+                        .detail()
+                        .starts_with("the destination file's read failed:"),
+                    "{verb}: {error}"
+                );
+            }
         }
 
         /// `deliver` syncs the line it appended before its receipt returns, and a failed sync is

@@ -1,7 +1,7 @@
 # The crate tod-destination-file, weighed against a mirror and a test directory
 Area: File destination
 
-This entry replaces "`tod-blob-fs`; six crates", whose crate count is six: the workspace holds seven.
+This entry replaces the crate count in "`tod-blob-fs`; six crates". With the intake spool and file destination, the workspace holds eight crates.
 `crates/tod-destination-file` joins the table of "Four crates, each with its layer" with layer `adapter`,
 `publish = false`, and the role "the file destination for tests". It also replaces one statement of "A model
 request is a trace entry whose payload is a manifest blob", that no build of the `tod` binary outside its tests

@@ -539,20 +539,26 @@ fn kill_cut(world: &World, cut: Cut) -> OperationId {
                 Ok(()),
                 "reconcile_task answers"
             );
-            world.assert_confirmed(id);
-            let again = world.request(&successor, &taken, cut.text());
-            let confirmed = successor.kernel.dispatch(&taken, again);
-            assert_eq!(
-                confirmed,
-                Ok(OperationState::Confirmed),
-                "the request again stands confirmed"
-            );
         }
     }
-    let calls = world.calls(successor_label);
-    let rule = "the successor's log holds no deliver and one lookup at least";
     assert!(
-        !calls.is_empty() && calls.iter().all(|&call| call == (Verb::Lookup, id)),
+        world.calls(successor_label)[1..].contains(&(Verb::Lookup, id)),
+        "{cut:?}: the successful retry looks up the operation again"
+    );
+    if let Cut::Reconcile = cut {
+        world.assert_confirmed(id);
+        let again = world.request(&successor, &taken, cut.text());
+        let confirmed = successor.kernel.dispatch(&taken, again);
+        assert_eq!(
+            confirmed,
+            Ok(OperationState::Confirmed),
+            "the request again stands confirmed"
+        );
+    }
+    let calls = world.calls(successor_label);
+    let rule = "the successor calls only lookup for this operation";
+    assert!(
+        calls.iter().all(|&call| call == (Verb::Lookup, id)),
         "{cut:?}: {rule}: {calls:?}"
     );
     world.assert_confirmed(id);
