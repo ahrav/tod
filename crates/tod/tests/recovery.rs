@@ -15,8 +15,8 @@ mod recovery {
     use tod_core::ports::wiring::InMemoryPorts;
     use tod_core::records::{
         ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId, EffectKind, EventId,
-        EventKind, EventStatus, FencingToken, Key, Operation, OperationId, Position, SourceId, TaskId,
-        TaskState, Timestamp, WaitState,
+        EventKind, EventStatus, FencingToken, Key, Operation, OperationId, Position, SourceId,
+        TaskId, TaskState, Timestamp, WaitState,
     };
     use tod_core::verbs::LEASE_TERM_MS;
 
@@ -603,7 +603,8 @@ mod recovery {
     fn a_page_of_65_tasks_fails_the_page_bound() {
         let error = page_refused(|store, rows| {
             let outside = one(store, RecordKind::Task, |record| {
-                let pending = matches!(record, Record::Task(task) if task.state == TaskState::Pending);
+                let pending =
+                    matches!(record, Record::Task(task) if task.state == TaskState::Pending);
                 pending && rows.iter().all(|row| row.record() != record)
             });
             rows.push(outside);
@@ -614,7 +615,10 @@ mod recovery {
     /// `change` edits the successor's first `next_work` page, which contains 64 eligible tasks. The driver must
     /// reject the malformed page before committing a claim from it.
     fn page_refused(change: fn(&InMemoryRecordStore, &mut Vec<Versioned>)) -> String {
-        let (paged, claims) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (paged, claims) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
         let (seen, counted) = (Arc::clone(&paged), Arc::clone(&claims));
         let error = refused(
             2,
