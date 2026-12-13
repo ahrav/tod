@@ -189,6 +189,21 @@ fn a_source_at_its_last_position_is_served_by_the_replacement() {
         "the drained spool holds no delivery"
     );
     assert_eq!(tip.position(), cursor, "the poll stays at the ceiling");
+    let peer = source("peer");
+    let peer_cursor = old.acked(&peer).expect("peer cursor");
+    assert_eq!(old.last(&peer), Ok(peer_cursor), "peer initially drained");
+    let late = arrival("late");
+    let late_position = old.append(&peer, &late).expect("old append returns");
+    assert_eq!(old.last(&peer), Ok(late_position));
+    let pending = old.read(&peer, peer_cursor, 4).expect("resume the drain");
+    assert_eq!(pending.arrivals(), [late]);
+    old.ack(&peer, pending.position())
+        .expect("ack the late arrival");
+    assert_eq!(
+        old.acked(&peer),
+        Ok(late_position),
+        "peer drained before cutover"
+    );
     let batch = next.read(&name, cursor, 4).expect("read the replacement");
     assert_eq!(batch.arrivals(), [kept], "the kept arrival alone");
     assert_eq!(batch.position(), first);

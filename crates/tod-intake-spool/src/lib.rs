@@ -85,8 +85,9 @@ const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 /// A handle on one spool file. After an engine error other than a busy lock, after damage, after a failed read
 /// of the log's metadata or header, or after a commit failure, every call that uses the handle's connection
 /// answers `Unavailable`, and the caller opens a new handle; [`IntakeSpool::replacement`] uses the base the
-/// handle holds in memory. After a busy lock or [`LOG_FULL`], the handle remains usable. Each handle serializes calls: the busy timeout bounds each call's wait for the
-/// engine's lock and leaves out its wait for the handle, so each producer thread takes a handle of its own.
+/// handle holds in memory. After a busy lock or [`LOG_FULL`], the handle remains usable. Calls that use the
+/// same connection run one at a time. The busy timeout bounds the wait for the engine's lock, so each producer
+/// thread takes a handle of its own.
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
     base: i64,
@@ -571,10 +572,11 @@ impl IntakeSpool {
     /// 2. It calls `replacement` on a handle of the newest spool.
     /// 3. It points every producer at the new spool, and each producer appends its kept arrival there under
     ///    the same key, so that every later append goes to the new spool.
-    /// 4. The kernel drains the old spool by its ordinary reads and acknowledgements until `acked` equals
-    ///    `last` for each source the host feeds.
-    /// 5. Once every append and every `intake` call on the old spool has returned and `acked` equals `last`
-    ///    for each source the host feeds, the host builds a new kernel value over a handle on the new spool.
+    /// 4. The kernel drains the old spool through `intake`, which commits each chunk before acknowledging it.
+    ///    After every append routed to the old spool has returned, the host checks `acked` and `last` for each
+    ///    source it feeds and continues the drain until the two positions match for every source.
+    /// 5. The host stops scheduling `intake` on the old spool, waits for its running `intake` calls to return,
+    ///    and builds a new kernel value over a handle on the new spool.
     ///
     /// # The host's rules
     ///
@@ -589,7 +591,8 @@ impl IntakeSpool {
     /// - The host names every source it feeds; step (1) watches and step (4) waits for the named sources.
     ///
     /// If the call's [`IntakeSpool::create`] fails, the host retries at a fresh path with `now` at least two
-    /// milliseconds greater than the failed call's `now`. The host retires the failed path.
+    /// milliseconds greater than the failed call's `now`. The host leaves any directory the failed call
+    /// created unused and continues to use pre-existing directories as before.
     ///
     /// # Errors
     ///
