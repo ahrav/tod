@@ -2170,6 +2170,19 @@ fn a_stored_alias_set_is_bounded_sorted_and_free_of_repeats() {
         ),
         Ok(Record::Scope(sixteen))
     );
+    // Stored aliases that differ in ASCII case or in an outer space read back as four members.
+    let near = [" CI", "CI", "CI ", "ci"];
+    let Record::Scope(mut distinct) = plain(RecordKind::Scope) else {
+        unreachable!("plain(Scope) is a scope");
+    };
+    distinct.aliases = AliasSet::new(near.map(alias)).unwrap();
+    assert_eq!(
+        decode(
+            RecordKind::Scope,
+            &plain_scope_with(&stored(&near[..]), &[0])
+        ),
+        Ok(Record::Scope(distinct))
+    );
     let mut repeated_at_its_place = names[..16].to_vec();
     repeated_at_its_place.insert(1, names[0].clone());
     let out_of_order = [names[1].clone(), names[0].clone()];
@@ -2217,6 +2230,43 @@ fn a_stored_purpose_reads_as_its_type_judges_it() {
         decode(RecordKind::Scope, &one_line),
         Ok(Record::Scope(expected))
     );
+}
+
+/// For a root scope and a delegated one, each of the 16 combinations of `name`, `aliases`, `purpose` and
+/// `state` decodes as stored, including combinations where an alias equals `name`.
+#[test]
+fn a_scope_with_any_setting_of_its_four_fields_decodes_as_stored() {
+    let Record::Scope(base) = plain(RecordKind::Scope) else {
+        unreachable!("plain(Scope) is a scope");
+    };
+    let named_twice = ["builds", base.name.as_str()].map(|name| text(Alias::new, name));
+    for setting in 0..16u8 {
+        for parent in [None, Some(parent_scope())] {
+            let mut scope = Scope {
+                parent,
+                ..base.clone()
+            };
+            if setting & 1 != 0 {
+                scope.name = text(ScopeName::new, "builds");
+            }
+            if setting & 2 != 0 {
+                scope.aliases = AliasSet::new(named_twice.clone()).unwrap();
+            }
+            if setting & 4 != 0 {
+                scope.purpose = Some(text(Purpose::new, "Keep the build green."));
+            }
+            if setting & 8 != 0 {
+                scope.state = ScopeState::Archived;
+            }
+            let record = Record::Scope(scope);
+            let bytes = encode(&record).expect("a scope at the level encodes");
+            assert_eq!(
+                decode(RecordKind::Scope, &bytes),
+                Ok(record),
+                "setting {setting:#06b} under {parent:?}"
+            );
+        }
+    }
 }
 
 /// `run()`, which names `case` on standard error before a panic inside it, an assertion's among them, goes on.

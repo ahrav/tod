@@ -1345,9 +1345,22 @@ impl Mint {
     }
 }
 
-/// `touched` preserves the record key while changing `created_at`.
+/// `touched` preserves the record key while changing `created_at` and, for a scope, its `name`, `aliases`,
+/// `purpose` and `state`.
 fn touched(record: &Record) -> Record {
     let mut record = record.clone();
+    if let Record::Scope(scope) = &mut record {
+        scope.name = Mint::label("touched", ScopeName::new);
+        scope.aliases = AliasSet::new([Mint::label("Touched", Alias::new)]).expect("one alias");
+        scope.purpose = match scope.purpose {
+            Some(_) => None,
+            None => Some(Mint::label("Touched", Purpose::new)),
+        };
+        scope.state = match scope.state {
+            ScopeState::Active => ScopeState::Archived,
+            ScopeState::Archived => ScopeState::Active,
+        };
+    }
     let created_at = match &mut record {
         Record::Scope(record) => &mut record.created_at,
         Record::Event(record) => &mut record.created_at,

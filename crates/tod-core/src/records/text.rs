@@ -110,6 +110,14 @@ kind_label! {
 
 /// A minted id encodes the 16 bytes from [`ScopeId::to_bytes`] as 32 lowercase hexadecimal digits, most
 /// significant first, retaining leading zeros.
+///
+/// ```
+/// use tod_core::records::id_text;
+///
+/// let mut bytes = [0; 16];
+/// bytes[15] = 0x1f;
+/// assert_eq!(id_text(bytes), "0000000000000000000000000000001f");
+/// ```
 #[must_use]
 pub fn id_text(bytes: [u8; 16]) -> String {
     format!("{:032x}", u128::from_be_bytes(bytes))
@@ -220,6 +228,14 @@ impl AliasSet {
 
     /// The set of `aliases`, taken in any order, with one of equal aliases kept, or `AliasSetError` where more
     /// than `MAX_MEMBERS` distinct aliases remain. It stops reading `aliases` at the first alias past the bound.
+    ///
+    /// ```
+    /// use tod_core::records::{Alias, AliasSet, AliasSetError};
+    ///
+    /// let alias = |i: usize| Alias::new(&format!("alias {i:02}")).unwrap();
+    /// assert!(AliasSet::new((0..16).map(alias)).is_ok());
+    /// assert_eq!(AliasSet::new((0..17).map(alias)), Err(AliasSetError));
+    /// ```
     pub fn new(aliases: impl IntoIterator<Item = Alias>) -> Result<Self, AliasSetError> {
         let mut set = BTreeSet::new();
         for alias in aliases {
@@ -513,7 +529,13 @@ mod tests {
         let by_text = AliasSet::new(["b", "aa"].map(alias)).unwrap();
         let members: Vec<&str> = by_text.iter().map(Alias::as_str).collect();
         assert_eq!(members, ["aa", "b"]);
-        assert_eq!(AliasSet::new([]), Ok(AliasSet::empty()));
+        // `AliasSet` distinguishes aliases by ASCII case and by leading or trailing spaces.
+        let near = AliasSet::new(["ci", "CI ", " CI", "CI"].map(alias)).unwrap();
+        let members: Vec<&str> = near.iter().map(Alias::as_str).collect();
+        assert_eq!(members, [" CI", "CI", "CI ", "ci"]);
+        // The `NONE` initializer makes this test fail to compile if `AliasSet::empty()` loses const-callability.
+        const NONE: AliasSet = AliasSet::empty();
+        assert_eq!(AliasSet::new([]), Ok(NONE));
         assert_eq!(AliasSet::MAX_MEMBERS, 16);
         let names: Vec<Alias> = (0..17).map(|i| alias(&format!("alias {i:02}"))).collect();
         let sixteen_and_a_repeat = [&names[..16], &names[5..6]].concat();
