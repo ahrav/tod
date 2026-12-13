@@ -3767,7 +3767,7 @@ fn an_append_at_the_bound_leaves_room_to_acknowledge_it() {
         handle.append(&name, &arrival("b")),
         Err(tod_core::port_error::PortError::new(
             PortErrorKind::Unavailable,
-            super::LOG_FULL
+            super::FILE_FULL
         )),
         "the next append crosses the bound"
     );
@@ -3785,7 +3785,34 @@ fn an_append_at_the_bound_leaves_room_to_acknowledge_it() {
     );
     let batch = handle.read(&name, Position::START, 4).expect("read");
     assert_eq!(batch.arrivals(), [], "the delivery is released");
-    drop(handle);
+    assert_eq!(
+        handle.append(&name, &arrival("b")),
+        Err(tod_core::port_error::PortError::new(
+            PortErrorKind::Unavailable,
+            super::FILE_FULL
+        )),
+        "the page count alone still refuses an append after the acknowledgement"
+    );
+    let (mut hooked, statements) = counted(&dir, Duration::from_millis(20));
+    hooked.frames = bound;
+    assert_eq!(
+        hooked.append(&name, &arrival("b")),
+        Err(tod_core::port_error::PortError::new(
+            PortErrorKind::Unavailable,
+            super::FILE_FULL
+        )),
+        "the page count alone refuses an append on a hooked handle"
+    );
+    assert_eq!(
+        (
+            statements.begins.load(Ordering::Relaxed),
+            statements.counts()
+        ),
+        (1, [0, 0, 0]),
+        "the refused append begins one write and runs no checkpoint statement"
+    );
+    assert_eq!(hooked.last(&name), Ok(at(BASE + 1)), "no position issued");
+    drop((hooked, handle));
     case.remove();
 }
 

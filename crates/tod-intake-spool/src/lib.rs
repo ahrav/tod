@@ -86,6 +86,9 @@ const MAX_PAGES: u64 = 0xFFFF_FFFE;
 const GROWTH: u64 = 8_192;
 /// `BUDGET` limits used pages: total pages minus free-list pages.
 const BUDGET: u64 = 1 << 22;
+const DRAIN: u64 = 244 << BASE_SHIFT;
+const _: () = assert!(DRAIN + GROWTH <= MAX_FRAMES);
+const _: () = assert!(BUDGET + 2 * GROWTH <= MAX_FRAMES);
 const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
@@ -101,10 +104,6 @@ pub struct IntakeSpool {
     path: PathBuf,
     // The count of frames that the spool's writes keep the log within: `MAX_FRAMES`, lowered by unit tests.
     frames: u64,
-    #[expect(
-        dead_code,
-        reason = "the room check reads the budget in the next commit; this commit is the base of its cases"
-    )]
     budget: u64,
     threshold: u64,
 }
@@ -136,9 +135,16 @@ impl std::fmt::Debug for IntakeSpool {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Write {
+    Append,
+    Ack,
+}
+
 enum Fault {
     Refused(&'static str),
     Full,
+    FileFull,
     Engine(&'static str, rusqlite::Error),
     Commit(rusqlite::Error),
     Open(OpenError),
@@ -156,6 +162,7 @@ impl Fault {
         let answer = match self {
             Self::Refused(detail) => return PortError::new(PortErrorKind::Refused, detail),
             Self::Full => return PortError::new(PortErrorKind::Unavailable, LOG_FULL),
+            Self::FileFull => return PortError::new(PortErrorKind::Unavailable, FILE_FULL),
             Self::Engine(step, error) if busy(&error) => {
                 return port(PortErrorKind::Unavailable, step, code(&error));
             }
@@ -572,7 +579,7 @@ impl IntakeSpool {
                 return Err(Fault::Refused(EXHAUSTED));
             }
             let (name, last) = (source.as_str().as_bytes(), last + 1);
-            let long = self.room(&write, 2 * GROWTH)?;
+            let long = self.room(&write, Write::Append)?;
             write
                 .execute(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)
@@ -766,15 +773,27 @@ impl IntakeSpool {
     /// `spool.db` stays within the bound with the file's page count and `growth` frames more. An append
     /// reserves twice `GROWTH`, so that after any append the bound admits, an acknowledgement's `GROWTH` fits
     /// beside an empty log.
-    fn room(&self, write: &Connection, growth: u64) -> Result<bool, Fault> {
+    fn room(&self, write: &Connection, kind: Write) -> Result<bool, Fault> {
         let number = |sql| {
             let found = write.query_row(sql, [], |row| row.get::<_, i64>(0));
             Ok(u64::try_from(found.map_err(Fault::engine("check the log's room"))?).unwrap_or(0))
         };
         let (page, pages) = (number("PRAGMA page_size")?, number("PRAGMA page_count")?);
+        let more = match kind {
+            Write::Append => {
+                let more = pages.saturating_add(2 * GROWTH);
+                if more > self.frames
+                    || pages >= self.budget
+                        && pages.saturating_sub(number("PRAGMA freelist_count")?) >= self.budget
+                {
+                    return Err(Fault::FileFull);
+                }
+                more
+            }
+            Write::Ack => pages.min(DRAIN).saturating_add(GROWTH),
+        };
         let log = optional_metadata(&sidecar(&self.path, "-wal")).map_err(Fault::Open)?;
         let log = log.map_or(0, |log| log.len());
-        let more = pages.saturating_add(growth);
         if within(&self.path, page, log, more, self.frames).map_err(Fault::Open)? {
             return Ok(log.saturating_sub(32) / page.saturating_add(24) >= self.threshold);
         }
@@ -902,7 +921,7 @@ impl Intake for IntakeSpool {
                 return Ok(((), false));
             }
             let name = source.as_str().as_bytes();
-            let long = self.room(&write, GROWTH)?;
+            let long = self.room(&write, Write::Ack)?;
             write
                 .execute(
                     "UPDATE source SET acked = ?2 WHERE name = ?1",
