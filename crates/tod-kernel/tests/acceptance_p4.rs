@@ -1624,9 +1624,13 @@ mod acceptance {
             let (reads, commits) = (store.reads(&Key::Event(event)), store.records().commits());
             let task_reads = store.reads(&Key::Task(named));
             let before = tasks();
+            let bind_from = store.gets().len();
             let bound = rig.kernel.bind(event);
+            let bind_gets = store.gets().split_off(bind_from);
             let rule = "a reply binds to the task it names after one read, with no commit or new task (F1)";
             assert_eq!(bound, Ok(Some(named)), "{rule}: event {event:?}");
+            let one = vec![Key::Event(event)];
+            assert_eq!(bind_gets, one, "{rule}: the keys read by the bind");
             let read_again = store.reads(&Key::Event(event));
             assert_eq!(read_again, reads + 1, "{rule}: reads of the event's row");
             let task_read = store.reads(&Key::Task(named));
