@@ -1684,11 +1684,19 @@ fn a_failed_sync_stops_create_and_open_takes_the_spool_only_after_the_layout_com
         let (live, above) = held_handles(&dir);
         let failed = IntakeSpool::lay(connection, &dir, base, &sync, Some(live), Some(above))
             .expect_err("the sync fails");
-        let step = [super::DIR_SYNC, super::PARENT_SYNC, super::DIR_SYNC][failing as usize];
+        let step = [
+            "sync the spool directory",
+            "sync the spool directory's parent",
+            "sync the spool directory",
+        ][failing as usize];
         assert_eq!(
             (failed, calls.load(Ordering::Relaxed)),
             (OpenError::Failed { step, code: 5 }, failing + 1),
             "create stops at the sync that failed"
+        );
+        assert!(
+            !dir.join(format!("{FILE_NAME}-wal")).exists(),
+            "the failed create's connection closed with its checkpoint and took the log away"
         );
         let opened = IntakeSpool::open(&dir);
         if failing < 2 {
