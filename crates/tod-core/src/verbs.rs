@@ -218,7 +218,7 @@ pub enum Denial {
     Hold,
     /// `scope` is the first scope, walking from the task's own scope toward the root, whose publish set lacks
     /// the destination. `allowed` is the intersection of the publish sets of the whole chain, in strictly
-    /// ascending order.
+    /// ascending order. `allowed` is empty when the scopes share no publish destination.
     Publish {
         scope: ScopeId,
         allowed: Vec<DestinationId>,

@@ -39,9 +39,10 @@ impl Row {
     fn new(name: &'static str, seed: u64, stream: &mut Stream) -> Self {
         let (rig, store) = Rig::over(NoScan::over);
         let len = usize::try_from(stream.between(4, 6)).unwrap();
-        let chain = (0..len)
+        let mut chain: Vec<ScopeId> = (0..len)
             .map(|_| ScopeId::mint(rig.at(), rig.draw()).unwrap())
             .collect();
+        stream.shuffle(&mut chain);
         let row = Self {
             name,
             seed,
@@ -107,24 +108,19 @@ impl Row {
 
     fn assert_read(&self, rule: &str, task: TaskId, to: &DestinationId, want: Option<Denial>) {
         let (observer, caller, at) = (self.rig.observer(), self.store.records(), self.at());
-        let before = (
-            snapshot(observer),
-            caller.commits(),
-            self.rig.destination.log(),
-        );
+        let state = || {
+            let log = self.rig.destination.log();
+            (caller.commits(), log, snapshot(observer))
+        };
+        let before = state();
         let got = self.rig.kernel.publish_denial(task, to);
         assert_eq!(
             got,
             Ok(want),
             "{at}: {rule}: the read for {to:?} answered {got:?}"
         );
-        let after = (
-            snapshot(observer),
-            caller.commits(),
-            self.rig.destination.log(),
-        );
-        let unchanged = after == before;
-        assert!(unchanged, "{at}: {rule}: the read for {to:?} wrote or sent");
+        let rule = format!("{at}: {rule}: the read for {to:?} writes and sends nothing");
+        assert_eq!(state(), before, "{rule}");
     }
 
     fn assert_denied(&self, lease: &Lease, id: OperationId) {
@@ -139,8 +135,10 @@ impl Row {
         let want = Ok(OperationState::Confirmed);
         assert_eq!(sent, want, "{at}: {rule}: the send of {id:?} to {to:?}");
         let writes = self.rig.ports.destination().writes(to);
-        let held = writes.iter().filter(|write| write.operation_id() == id);
-        let held = held.count();
+        let held = writes
+            .iter()
+            .filter(|write| write.operation_id() == id)
+            .count();
         assert_eq!(
             held, 1,
             "{at}: {rule}: {to:?} holds the write of {id:?} {held} times"
@@ -242,6 +240,10 @@ fn hold_row(row: &Row, stream: &mut Stream) {
     row.assert_read("exposed alone", exposed.task, &asked, None);
     let sent = row.intend(&exposed, &asked);
     row.assert_sent("exposed alone", &exposed, sent, &asked);
+    let private = row.task((false, true));
+    row.assert_read("read_private alone", private.task, &asked, None);
+    let sent = row.intend(&private, &asked);
+    row.assert_sent("read_private alone", &private, sent, &asked);
 }
 
 mod acceptance {
