@@ -13,12 +13,14 @@ the count and the chosen ordinal, as the role core's rules give; the kinds of th
 **The host step** does one enabled thing of:
 
 - `bind` for a first row's event that is not bound.
-- `reconcile` or `record_receipt`, by a draw (kind `0x0504`), with the held write's receipt, where the
+- `reconcile` or `record_receipt`, by a draw, with the held write's receipt, where the
   destination holds the write, the operation is not `Confirmed` and the plan does not cancel its task. A receipt
   verb is enabled in no other state, since a `reconcile` that finds no write changes nothing and would keep the
   slot busy for ever.
 - `record_receipt` once more for a `Confirmed` operation with a held write, once for each operation and slot,
   where the run enables `duplicate`.
+- The three receipt calls are one action over the held writes; its pick (kind `0x0503`) is followed by one draw
+  for the verb (kind `0x0504`), also where the form fixes the verb.
 - The planned `cancel_task`, once `sends` holds an operation of the task, on a task that is neither `Done` nor
   `Cancelled`. A `deliver` that a dead slot's wrapper refused never reached the adapter and does not count.
 - Once the cancelled task reads `Cancelled`: for each of its operations with a held write that is not
@@ -38,7 +40,13 @@ the count and the chosen ordinal, as the role core's rules give; the kinds of th
 - `dispatch` of a stepped row's operation that is `Intended` or `Dispatched`.
 - Finish, by the role core's rule, which finishes a task only while every row is closed, so with no `Open` wait.
 - Where the run enables `duplicate`: a request made again with new bytes for a row that already has an
-  operation, once for each row and slot. Each intent a slot builds carries bytes of its own.
+  operation, once for each row and slot. Each intent's bytes start with the 16 bytes of the building worker's
+  id, then the row and the slot's count of intents, so two workers never build one payload and a successor's
+  request can be told from its own worker's.
+
+A role action that is a form of the fault table runs only where the run enables its word, and reports the word
+through the slot context where it changed an event: the request made again and the receipt recorded again after
+`Confirmed` report `duplicate` where their call answered `Ok` and the state they see moved inside it.
 
 The role steps test no lease's token or expiry: the kernel judges, so a stale holder calls whichever fenced verb
 its row needs next. A verb's error is classified by the role core's `classify`, with `moved` read from the store

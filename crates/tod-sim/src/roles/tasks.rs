@@ -16,15 +16,13 @@ use tod_core::records::{
 use tod_core::verbs::{LEASE_TERM_MS, Lease, Step, StepEnd};
 use tod_kernel::KernelError;
 
-use crate::plan_tasks::{
-    Closing, MAX_ROWS, PlanTask, RowPlan, TaskPlan, delivery, destination, request,
-};
+use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destination, request};
 use crate::ports::Verb;
 use crate::report::{Failure, Word};
 use crate::roles::{
     Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb, task_of, waits,
 };
-use crate::slot::{Attempt, SlotContext};
+use crate::slot::{Attempt, SlotContext, Stamp};
 
 pub const KIND_HOST_ORDER: u16 = 0x0500;
 pub const KIND_RUN_ORDER: u16 = 0x0501;
@@ -44,6 +42,8 @@ pub mod witness {
     pub const ROW_4_RECONCILE: &str = "row4.reconcile";
     pub const GOAL_PAIR: &str = "goal_pair";
     pub const RECEIPT_AGAIN: &str = "fault.receipt_again";
+    /// A step answered `Ok` that names an intent or a wait stored ahead of it.
+    pub const NAMED_STORED: &str = "step.named_stored";
 }
 
 /// The order of `count` actions: one draw below `count!`, recorded under `kind`, read as a Lehmer code.
@@ -79,7 +79,7 @@ fn first_enabled<R>(
     Ok(Did::Idle)
 }
 
-/// The one event of `delivery` that carries no correlation id; two such events resolve to none.
+/// The one event of `delivery`; two events resolve to none.
 pub(crate) fn event_at<'a>(snapshot: &'a Snapshot, of: &DeliveryId) -> Option<&'a Event> {
     let mut events = snapshot.events().filter(|event| event.delivery_id == *of);
     let first = events.next()?;
@@ -88,35 +88,47 @@ pub(crate) fn event_at<'a>(snapshot: &'a Snapshot, of: &DeliveryId) -> Option<&'
 
 /// The plan ordinal of the planned task whose stored task is `task`.
 pub(crate) fn ordinal(snapshot: &Snapshot, plan: &TaskPlan, task: TaskId) -> Option<usize> {
-    let tasks = plan.expected.tasks.iter();
-    tasks
-        .map(|planned| task_of(snapshot, planned).map(|held| held.id))
-        .position(|held| held == Some(task))
+    let planned = &plan.expected.tasks;
+    let mut tasks = planned.iter().map(|planned| task_of(snapshot, planned));
+    tasks.position(|held| held.is_some_and(|held| held.id == task))
 }
 
 /// The one operation of `task` at the destination of fixture ordinal `to`.
 fn operation_at(snapshot: &Snapshot, task: TaskId, to: usize) -> Option<&Operation> {
     let to = destination(to);
-    let mut ours = snapshot
-        .operations()
-        .filter(|held| held.task == task && held.destination == to);
+    let ours = snapshot.operations();
+    let mut ours = ours.filter(|op| op.task == task && op.destination == to);
     let first = ours.next()?;
     ours.next().is_none().then_some(first)
 }
 
 fn receipt_of(snapshot: &Snapshot, operation: &Operation) -> Option<Receipt> {
     let log = snapshot.destinations().get(&operation.destination)?;
-    let write = log
-        .writes
-        .iter()
-        .find(|write| write.operation == operation.id);
+    let mut writes = log.writes.iter();
+    let write = writes.find(|write| write.operation == operation.id);
     write.map(|write| write.receipt.clone())
 }
 
-/// The lease was granted after `stored` was created, so its holder succeeds the one that requested it.
-fn succeeds(stored: Option<&Operation>, lease: &Lease) -> bool {
+/// `stored` was created before the lease was granted, and its payload, whose first 16 bytes name the worker
+/// that built it, names another worker than the slot's: the lease's holder succeeds the one that requested it.
+fn succeeds(ctx: &SlotContext, stored: Option<&Operation>, lease: &Lease) -> bool {
     let granted = lease.expires_at.as_millis().saturating_sub(LEASE_TERM_MS);
-    stored.is_some_and(|held| held.created_at.as_millis() < granted)
+    let Some(held) = stored.filter(|held| held.created_at.as_millis() < granted) else {
+        return false;
+    };
+    let blobs = ctx.world().host().ports().blob_store;
+    let payload = blobs.get(held.compartment, &held.payload_hash);
+    payload
+        .ok()
+        .flatten()
+        .is_some_and(|bytes| !bytes.starts_with(&ctx.worker().to_bytes()))
+}
+
+/// Reports `duplicate` where an action made again answered `Ok` and the state moved inside it.
+pub(crate) fn changed_again(ctx: &mut SlotContext, again: bool, before: Stamp) {
+    if again && ctx.stamp() != before {
+        ctx.changed(Word::Duplicate);
+    }
 }
 
 /// Classifies a verb's error with `moved` read from the store after the call.
@@ -220,8 +232,9 @@ impl Host {
         let Some((key, form, operation, receipt)) = ctx.pick(KIND_RECEIPT, candidates) else {
             return Ok(Did::Idle);
         };
+        let drawn = ctx.draw(2);
         let verb = match form {
-            Form::Late if ctx.draw(2) == 1 => Closing::Reconcile,
+            Form::Late if drawn == 1 => Closing::Reconcile,
             Form::Late | Form::Again => Closing::RecordReceipt,
             Form::Close => self.plan.closing,
         };
@@ -230,7 +243,9 @@ impl Host {
             self.again.insert(operation);
         }
         attempt(ctx, key, |ctx| {
+            let before = ctx.stamp();
             let (state, class) = close(ctx, verb, operation, receipt)?;
+            changed_again(ctx, form == Form::Again && state.is_some(), before);
             let counter = match (form, verb) {
                 (Form::Again, _) => Some(witness::RECEIPT_AGAIN),
                 (Form::Close, Closing::RecordReceipt) => Some(witness::ROW_4_RECORD_RECEIPT),
@@ -361,9 +376,12 @@ impl Run {
         })
     }
 
-    fn bytes(&mut self, at: usize, row: usize) -> Vec<u8> {
+    /// The bytes of an intent: the building worker's id, then the row and this slot's count of intents.
+    fn bytes(&mut self, ctx: &SlotContext, at: usize, row: usize) -> Vec<u8> {
         self.sent = self.sent.wrapping_add(1);
-        format!("t{at}r{row}n{}", self.sent).into_bytes()
+        let mut bytes = ctx.worker().to_bytes().to_vec();
+        bytes.extend(format!("t{at}r{row}n{}", self.sent).into_bytes());
+        bytes
     }
 
     /// Whether the row's continuation goes ahead of its step: always where the plan says so, else by a draw.
@@ -418,12 +436,16 @@ impl Run {
         step: Option<EventId>,
     ) -> Result<Did, Failure> {
         let stored = operation_at(&held.view, held.lease.task, to);
-        let successor = succeeds(stored, &held.lease);
-        let again = stored.is_some() && step.is_none();
-        let effect = request(to, self.bytes(held.at, row));
+        let successor = succeeds(ctx, stored, &held.lease);
+        let (again, named) = (
+            stored.is_some() && step.is_none(),
+            stored.is_some() && step.is_some(),
+        );
+        let effect = request(to, self.bytes(ctx, held.at, row));
         let task = held.lease.task;
         let name = if step.is_some() { "step" } else { "request" };
         attempt(ctx, Attempt(name, held.at, row), |ctx| {
+            let before = ctx.stamp();
             let answer = match step {
                 Some(event) => {
                     let step = Step::new(vec![event], Vec::new(), vec![effect], StepEnd::Continue);
@@ -440,9 +462,11 @@ impl Run {
             };
             match answer {
                 Some(Ok(())) => {
+                    changed_again(ctx, again, before);
                     let counters = [
                         (again, witness::ROW_3_AGAIN),
                         (successor, witness::ROW_3_SUCCESSOR),
+                        (named, witness::NAMED_STORED),
                     ];
                     for (_, counter) in counters.into_iter().filter(|(counted, _)| *counted) {
                         ctx.count(counter);
@@ -501,10 +525,8 @@ impl Run {
 
     /// A request or a registration made again, once for each row, where the run enables `duplicate`.
     fn again(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
-        if !ctx.enabled(Word::Duplicate) {
-            return Ok(Did::Idle);
-        }
-        let Some(held) = self.held(ctx) else {
+        let held = self.held(ctx).filter(|_| ctx.enabled(Word::Duplicate));
+        let Some(held) = held else {
             return Ok(Did::Idle);
         };
         let mut candidates = Vec::new();
@@ -535,21 +557,15 @@ impl Run {
     fn finish(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
         let did = finish(ctx, &self.plan.expected)?;
         let snapshot = ctx.world().snapshot();
-        let goal = |(at, task): (usize, &PlanTask)| {
-            let held = task_of(&snapshot, &self.plan.expected.tasks[at])
-                .filter(|_| task.finding.is_none())?;
-            let operation =
-                operation_at(&snapshot, held.id, 0).filter(|_| held.state == TaskState::Done);
-            Some(operation.map(|operation| operation.id))
+        let goal = |at: usize| {
+            let held = task_of(&snapshot, &self.plan.expected.tasks[at]);
+            let done = held.filter(|held| held.state == TaskState::Done)?;
+            operation_at(&snapshot, done.id, 0).map(|operation| operation.id)
         };
-        let pair: BTreeSet<_> = self
-            .plan
-            .tasks
-            .iter()
-            .enumerate()
-            .filter_map(goal)
-            .collect();
-        if did == Did::Acted && pair.len() == 2 && !pair.contains(&None) {
+        let goals = (0..self.plan.tasks.len()).filter(|&at| self.plan.tasks[at].finding.is_none());
+        let goals: Vec<usize> = goals.collect();
+        let ids: Option<BTreeSet<OperationId>> = goals.iter().map(|&at| goal(at)).collect();
+        if did == Did::Acted && goals.len() == 2 && ids.is_some_and(|ids| ids.len() == 2) {
             ctx.count(witness::GOAL_PAIR);
         }
         Ok(did)
