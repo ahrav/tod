@@ -62,6 +62,8 @@ impl Kernel {
     /// While the operation is `Intended` a later request replaces its task, its scope and its payload; a new
     /// or replaced intent needs a `Running` task. The commit puts the task unchanged under its version, so a
     /// finish that read the task before this intent conflicts and reads the task's operations again.
+    ///
+    /// If the stored operation's compartment differs from the task's, `request_effect` returns `WrongTask`.
     pub fn request_effect(
         &self,
         lease: &Lease,
@@ -70,7 +72,7 @@ impl Kernel {
         self.attempt(|| {
             let (task, version) = self.leased(lease)?;
             let id = operation_id(&task, &request);
-            let current = self.stored_operation(id)?;
+            let current = self.stored_operation(&task, id)?;
             let open =
                 |(operation, _): &(Operation, Expect)| operation.state == OperationState::Intended;
             if current.as_ref().is_some_and(|stored| !open(stored)) {
@@ -96,9 +98,16 @@ impl Kernel {
     /// The stored operation `id` with the expectation a put on it carries.
     pub(crate) fn stored_operation(
         &self,
+        task: &Task,
         id: OperationId,
     ) -> Result<Option<(Operation, Expect)>, KernelError> {
         let stored = self.load::<Operation>(&Key::Operation(id))?;
+        if stored
+            .as_ref()
+            .is_some_and(|(operation, _)| operation.compartment != task.compartment)
+        {
+            return Err(KernelError::WrongTask);
+        }
         Ok(stored.map(|(operation, version)| (operation, Expect::Version(version))))
     }
 

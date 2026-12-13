@@ -428,13 +428,25 @@ fn publish_is_judged_by_the_current_scopes_before_any_send() {
     assert_eq!(rig.ports.destination().sends(&tracker()), vec![operation]);
 }
 
-struct ReadLog {
+struct BlobLog {
     inner: Arc<dyn BlobStore>,
     gets: Mutex<Vec<(CompartmentId, ContentHash)>>,
+    puts: Mutex<Vec<(CompartmentId, Vec<u8>)>>,
 }
 
-impl BlobStore for ReadLog {
+impl BlobLog {
+    fn over(rig: &Rig) -> Arc<Self> {
+        Arc::new(Self {
+            inner: rig.ports.ports().blob_store,
+            gets: Mutex::default(),
+            puts: Mutex::default(),
+        })
+    }
+}
+
+impl BlobStore for BlobLog {
     fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        locked(&self.puts).push((compartment, bytes.to_vec()));
         self.inner.put(compartment, bytes)
     }
 
@@ -452,10 +464,7 @@ impl BlobStore for ReadLog {
 fn a_dispatch_refuses_an_operation_of_another_compartment_before_a_lookup_or_a_payload_read() {
     let rig = Rig::new();
     let lease = rig.leased_task("start");
-    let blobs = Arc::new(ReadLog {
-        inner: rig.ports.ports().blob_store,
-        gets: Mutex::default(),
-    });
+    let blobs = BlobLog::over(&rig);
     let (mut ports, store) = rig.worker_ports();
     ports.blob_store = blobs.clone();
     ports.destination = rig.destination.clone();
@@ -493,6 +502,74 @@ fn a_dispatch_refuses_an_operation_of_another_compartment_before_a_lookup_or_a_p
     assert_eq!(*locked(&blobs.gets), vec![(home, stored.payload_hash)]);
     let sent = vec![("deliver", own, b"body".to_vec())];
     assert_eq!(rig.destination.calls(), sent);
+}
+
+/// Using the task-derived `OperationId` makes `request_effect` and `commit_step` encounter the stored operation
+/// despite its compartment mismatch. The two-effect case checks that `commit_step` rejects the mismatch before
+/// writing even the lower-ID effect's payload.
+#[test]
+fn an_intent_over_a_stored_operation_of_another_compartment_is_refused_before_any_payload_put() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let blobs = BlobLog::over(&rig);
+    let (mut ports, store) = rig.worker_ports();
+    ports.blob_store = blobs.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    let (task, _) = rig.task(lease.task);
+    let derived = |kind: &EffectKind| {
+        OperationId::derive(task.compartment, task.id, task.serves, kind, &tracker())
+    };
+    let effect = |kind: &EffectKind| EffectRequest::new(kind.clone(), tracker(), b"new".to_vec());
+    let kind = EffectKind::new("comment").unwrap();
+    let id = derived(&kind);
+    let elsewhere = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
+    let hash = rig.ports.ports().blob_store.put(elsewhere, b"old").unwrap();
+    let (scope, at) = (rig.scope, rig.at());
+    let mut operation = Operation::new(id, task.id, hash, tracker(), scope, elsewhere, at);
+    let first = [
+        "label", "note", "tag", "close", "assign", "review", "merge", "ping",
+    ]
+    .into_iter()
+    .map(|kind| EffectKind::new(kind).unwrap())
+    .find(|kind| derived(kind) < id)
+    .expect("a kind whose id sorts ahead of the stored row's");
+    let continuing = |effects| Step::new(vec![], vec![], effects, StepEnd::Continue);
+    let (observer, caller) = (rig.observer(), store.records());
+    for state in [OperationState::Intended, OperationState::Dispatched] {
+        operation.state = state;
+        rig.put(Record::Operation(operation.clone()));
+        let wrong = KernelError::WrongTask;
+        let request = || kernel.request_effect(&lease, effect(&kind));
+        assert_refused(observer, caller, &rig.destination, wrong.clone(), request);
+        let step = || kernel.commit_step(&lease, continuing(vec![effect(&kind)]));
+        assert_refused(observer, caller, &rig.destination, wrong.clone(), step);
+        let both = continuing(vec![effect(&first), effect(&kind)]);
+        let step = || kernel.commit_step(&lease, both);
+        assert_refused(observer, caller, &rig.destination, wrong, step);
+        assert_eq!(*locked(&blobs.puts), vec![], "{state:?}: no payload put");
+    }
+
+    operation.state = OperationState::Intended;
+    operation.compartment = task.compartment;
+    rig.put(Record::Operation(operation));
+    assert_eq!(kernel.request_effect(&lease, effect(&kind)), Ok(id));
+    let step = continuing(vec![effect(&first), effect(&kind)]);
+    assert_eq!(kernel.commit_step(&lease, step), Ok(()));
+    let home = (task.compartment, b"new".to_vec());
+    assert_eq!(*locked(&blobs.puts), vec![home.clone(), home.clone(), home]);
+    for id in [id, derived(&first)] {
+        let stored = rig.operation(id);
+        assert_eq!(
+            (stored.state, stored.compartment),
+            (OperationState::Intended, task.compartment)
+        );
+        let bytes = rig
+            .ports
+            .ports()
+            .blob_store
+            .get(task.compartment, &stored.payload_hash);
+        assert_eq!(bytes.unwrap(), Some(b"new".to_vec()));
+    }
 }
 
 #[test]
