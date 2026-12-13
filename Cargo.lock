@@ -277,6 +277,7 @@ dependencies = [
  "rusqlite",
  "tod-blob-fs",
  "tod-core",
+ "tod-intake-spool",
  "tod-kernel",
  "tod-store-sqlite",
 ]

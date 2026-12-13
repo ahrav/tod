@@ -1,0 +1,220 @@
+//! The intake, blob store and record store wrappers can share one `Seam`. After a wrapped `read`, `ack`, `put`
+//! or `commit` returns, the seam counts the call by its kind and passes the kind and the ordinal to its action.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use tod_core::port_error::PortError;
+use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::clock::InMemoryClock;
+use tod_core::ports::destination::InMemoryDestination;
+use tod_core::ports::entropy::InMemoryEntropy;
+use tod_core::ports::intake::{Batch, Intake};
+use tod_core::ports::record_store::{
+    CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, RecordStore,
+    Transaction, Versioned,
+};
+use tod_core::ports::wiring::Ports;
+use tod_core::records::{
+    CompartmentId, ContentHash, CorrelationId, DeliveryId, EventId, Key, Position, SourceId,
+    TaskId, Timestamp,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cut {
+    Read,
+    Put,
+    Commit,
+    Ack,
+}
+
+impl Cut {
+    pub const ALL: [Self; 4] = [Self::Read, Self::Put, Self::Commit, Self::Ack];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Put => "put",
+            Self::Commit => "commit",
+            Self::Ack => "ack",
+        }
+    }
+
+    pub fn parse(name: &str) -> Self {
+        let found = Self::ALL.into_iter().find(|cut| cut.name() == name);
+        found.unwrap_or_else(|| panic!("no cut is named {name}"))
+    }
+}
+
+/// The action takes the kind of the call that returned and its ordinal among the seam's calls of that kind,
+/// counted from 1.
+pub type Action = Box<dyn Fn(Cut, usize) + Send + Sync>;
+
+pub struct Seam {
+    counts: Mutex<[usize; 4]>,
+    action: Action,
+}
+
+impl Seam {
+    pub fn new(action: Action) -> Arc<Self> {
+        Arc::new(Self {
+            counts: Mutex::new([0; 4]),
+            action,
+        })
+    }
+
+    pub fn child(armed: Option<(Cut, usize)>) -> Arc<Self> {
+        Self::new(Box::new(move |cut, ordinal| {
+            if armed == Some((cut, ordinal)) {
+                crate::kill::report(&format!("cut {} {ordinal}", cut.name()));
+                crate::kill::block();
+            }
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, [usize; 4]> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn after<T>(&self, cut: Cut, answer: T) -> T {
+        let ordinal = {
+            let mut counts = self.lock();
+            counts[cut as usize] += 1;
+            counts[cut as usize]
+        };
+        (self.action)(cut, ordinal);
+        answer
+    }
+}
+pub struct SeamIntake {
+    inner: Arc<dyn Intake>,
+    seam: Arc<Seam>,
+}
+
+impl Intake for SeamIntake {
+    fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
+        let answer = self.inner.read(source, after, max);
+        self.seam.after(Cut::Read, answer)
+    }
+
+    fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+        let answer = self.inner.ack(source, through);
+        self.seam.after(Cut::Ack, answer)
+    }
+}
+
+pub struct SeamBlobs {
+    inner: Arc<dyn BlobStore>,
+    seam: Arc<Seam>,
+}
+
+impl BlobStore for SeamBlobs {
+    fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        let answer = self.inner.put(compartment, bytes);
+        self.seam.after(Cut::Put, answer)
+    }
+
+    fn get(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        self.inner.get(compartment, hash)
+    }
+}
+
+pub struct SeamRecords {
+    inner: Arc<dyn RecordStore>,
+    seam: Arc<Seam>,
+}
+
+impl RecordStore for SeamRecords {
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.inner.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        self.inner.get(key)
+    }
+
+    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        self.inner.scan(kind)
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.inner.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.inner.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        let inner = &self.inner;
+        inner.pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.open_waits_of_task(task, after, limit)
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.records_with(entry, after, limit)
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.records_due(index, through, after, limit)
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        let answer = self.inner.commit(transaction);
+        self.seam.after(Cut::Commit, answer)
+    }
+}
+
+pub fn ports(
+    seam: &Arc<Seam>,
+    records: Arc<dyn RecordStore>,
+    blobs: Arc<dyn BlobStore>,
+    intake: Arc<dyn Intake>,
+    entropy: u64,
+) -> Ports {
+    let seam = || Arc::clone(seam);
+    Ports {
+        record_store: Arc::new(SeamRecords {
+            inner: records,
+            seam: seam(),
+        }),
+        blob_store: Arc::new(SeamBlobs {
+            inner: blobs,
+            seam: seam(),
+        }),
+        clock: Arc::new(InMemoryClock::new(Timestamp::from_millis(1))),
+        entropy: Arc::new(InMemoryEntropy::new(entropy)),
+        intake: Arc::new(SeamIntake {
+            inner: intake,
+            seam: seam(),
+        }),
+        destination: Arc::new(InMemoryDestination::new()),
+    }
+}
