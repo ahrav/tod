@@ -469,10 +469,20 @@ fn a_check_that_fails_inside_a_nested_step_ends_the_run() {
 
 #[test]
 fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
-    for fail in [false, true] {
+    use tod_core::ports::intake::Intake;
+    use tod_core::records::Position;
+
+    for (seed, hosting, fail) in [
+        (1, Method::Commit, false),
+        (1, Method::Commit, true),
+        (54, Method::Read, false),
+        (54, Method::Read, true),
+    ] {
         let snapshots = Arc::new(Mutex::new(Vec::new()));
         let inside = Arc::new(AtomicBool::new(false));
+        let armed = Arc::new(Mutex::new(None));
         let (mark, behind) = (Arc::clone(&inside), Arc::clone(&snapshots));
+        let left = Arc::clone(&armed);
         let outer = script(move |ctx| {
             if !hold(&behind, "snapshots").is_empty() {
                 return Ok(Did::Idle);
@@ -485,6 +495,9 @@ fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
             let mut held = hold(&behind, "snapshots");
             if !held.is_empty() {
                 held.push(ctx.world().snapshot());
+                let intake = ctx.world().host().intake();
+                let read = intake.read(&source(0), Position::START, 1);
+                *hold(&left, "armed") = Some(read.is_err());
             }
             Ok(if polled.is_ok() {
                 Did::Acted
@@ -492,12 +505,18 @@ fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
                 Did::Idle
             })
         });
-        let at_failure = Arc::clone(&snapshots);
+        let calls: Arc<Mutex<Vec<(SlotId, Method)>>> = Arc::default();
+        let host = Arc::new(Mutex::new(None));
+        let (at_failure, made) = (Arc::clone(&snapshots), Arc::clone(&calls));
+        let hosted = Arc::clone(&host);
         let nested = script(move |ctx| {
             if !inside.load(Ordering::Relaxed) || !hold(&at_failure, "snapshots").is_empty() {
                 return Ok(Did::Idle);
             }
+            *hold(&hosted, "host") = hold(&made, "calls").last().copied();
             hold(&at_failure, "snapshots").push(ctx.world().snapshot());
+            // Only an adapter read consumes this fault; snapshots leave it armed.
+            ctx.world().host().intake().fail_next_reads(&source(0), 1);
             if !fail {
                 return Ok(Did::Idle);
             }
@@ -507,19 +526,37 @@ fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
             })
         });
         let case = scenario(vec![vec![outer], vec![nested]], arrivals(4));
-        let report = run(case, CASE, 1, Oracle::On);
+        let hooks = Hooks {
+            forced: Some(Box::new(move |slot, call: &Call| {
+                hold(&calls, "calls").push((slot, call.method));
+                None
+            })),
+            ..Hooks::default()
+        };
+        let (report, _) = execute(case, CASE, seed, Oracle::On, hooks);
         let held = hold(&snapshots, "snapshots");
         assert_eq!(
             report.failure.map(|f| f.id),
             fail.then_some(FailureId::UnclassifiedError)
         );
         let [at_failure, after_outer] = held.as_slice() else {
-            panic!("seed 1: expected snapshots inside and after the outer call");
+            panic!("seed {seed}: expected snapshots inside and after the outer call");
         };
         assert_eq!(
             at_failure == after_outer,
             fail,
-            "seed 1: nested failure = {fail}"
+            "seed {seed}: nested failure = {fail}"
+        );
+        assert_eq!(
+            *hold(&host, "host"),
+            Some((SlotId(0), hosting)),
+            "seed {seed}: the outer call that the nested step runs inside"
+        );
+        assert_eq!(
+            *hold(&armed, "armed"),
+            Some(fail || hosting != Method::Read),
+            "seed {seed}, nested failure = {fail}: whether the read fault armed inside the outer call \
+             stands behind the outer verb"
         );
     }
 }
