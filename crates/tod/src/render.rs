@@ -18,19 +18,22 @@ pub fn escape(text: &str) -> String {
     escaped
 }
 
+fn dash(value: Option<impl ToString>) -> String {
+    value.map_or_else(|| "-".to_owned(), |value| value.to_string())
+}
+
 fn time(at: Option<Timestamp>) -> String {
-    at.map_or_else(|| "-".to_owned(), |at| at.as_millis().to_string())
+    dash(at.map(Timestamp::as_millis))
 }
 
 fn age(at: Timestamp, then: Option<Timestamp>) -> String {
-    let age = then.map(|then| at.as_millis().saturating_sub(then.as_millis()));
-    age.map_or_else(|| "-".to_owned(), |age| age.to_string())
+    dash(then.map(|then| at.as_millis().saturating_sub(then.as_millis())))
 }
 
 #[must_use]
 pub fn header(at: Timestamp, paused_at: Option<Timestamp>, sources: Option<usize>) -> String {
     let paused = if paused_at.is_some() { "yes" } else { "no" };
-    let sources = sources.map_or_else(|| "-".to_owned(), |count| count.to_string());
+    let sources = dash(sources);
     format!(
         "status at_ms={} paused={paused} paused_at_ms={} sources={sources}",
         at.as_millis(),
@@ -96,4 +99,92 @@ pub fn fleet(status: &FleetStatus) -> Vec<String> {
     lines.extend(status.sources.iter().map(|one| source(one, status.at)));
     lines.extend(status.alerts.iter().map(alert));
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::records::{
+        Alert, IntakeFailure, Position, ScopeId, SourceId, TaskId, TaskState, Timestamp,
+    };
+    use tod_core::verbs::{HealthState, IntakeHealth};
+    use tod_kernel::{SourceState, SourceStatus, StandingAlert};
+
+    use super::{alert, escape, header, source, task};
+
+    fn at(millis: u64) -> Timestamp {
+        Timestamp::from_millis(millis)
+    }
+
+    #[test]
+    fn escape_keeps_each_byte_from_0x21_to_0x7e_but_the_backslash() {
+        let cases = [
+            ("!~az09", "!~az09"),
+            (" ", r"\x20"),
+            ("\u{7f}", r"\x7f"),
+            ("\0", r"\x00"),
+            ("\n", r"\x0a"),
+            ("\\", r"\x5c"),
+            ("\u{e9}", r"\xc3\xa9"),
+            ("a=b", "a=b"),
+        ];
+        for (text, printed) in cases {
+            assert_eq!(escape(text), printed, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn each_line_holds_its_fields_in_order() {
+        assert_eq!(
+            header(at(9), None, Some(0)),
+            "status at_ms=9 paused=no paused_at_ms=- sources=0"
+        );
+        assert_eq!(
+            header(at(9), Some(at(4)), None),
+            "status at_ms=9 paused=yes paused_at_ms=4 sources=-"
+        );
+        let name = SourceId::new("a b").unwrap();
+        let mut health = IntakeHealth::new(HealthState::Busy, Position::new(7).unwrap(), 2);
+        health.oldest_pending_at = Some(at(3));
+        health.checked_at = Some(at(12));
+        let quiet = SourceStatus::new(name.clone(), SourceState::Busy, health.clone());
+        let line = "source=a\\x20b state=busy position=7 pending=2 oldest_pending_age_ms=7 \
+                    last_good_check_age_ms=0 last_failure_age_ms=- last_failure_kind=-";
+        assert_eq!(source(&quiet, at(10)), line, "an age saturates at zero");
+        let kinds = [
+            (PortErrorKind::Unavailable, "unavailable"),
+            (PortErrorKind::Refused, "refused"),
+            (PortErrorKind::OutcomeUnknown, "outcome_unknown"),
+        ];
+        for (kind, word) in kinds {
+            let mut failed = health.clone();
+            failed.last_failure = Some(IntakeFailure::new(at(6), PortError::new(kind, "x")));
+            let line = source(
+                &SourceStatus::new(name.clone(), SourceState::Unreadable, failed),
+                at(10),
+            );
+            let tail = format!("last_failure_age_ms=4 last_failure_kind={word}");
+            assert!(line.ends_with(&tail), "{line}");
+        }
+        let stale = Alert::StaleIntake {
+            source: name,
+            onset: at(5),
+        };
+        assert_eq!(
+            alert(&StandingAlert::new(stale, true)),
+            "alert kind=stale subject=a\\x20b onset_ms=5 recorded=yes"
+        );
+        let pause = Alert::Pause {
+            scope: ScopeId::STORE,
+            onset: at(5),
+            expected: 0,
+        };
+        assert_eq!(
+            alert(&StandingAlert::new(pause, false)),
+            "alert kind=pause subject=store onset_ms=5 recorded=no"
+        );
+        let id = TaskId::mint(at(1), 2).unwrap();
+        let line = "task id=00000000000100000000000000000002 state=cancelled";
+        assert_eq!(task(id, TaskState::Cancelled), line);
+    }
 }

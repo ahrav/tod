@@ -32,7 +32,10 @@ nothing written, a record at the store's scope key that has a parent or whose `s
 it puts the alert's text into the blob store in the compartment of the store's scope, and makes one commit: the
 store's scope with `paused_at` at the store's time, under `Absent` or the version read, and the pause's alert note,
 built by the core's builder with that expected version (0 where the record is absent), under `Absent`. A paused store
-prints the stored time and writes nothing, and a commit that loses to another writer reads again. `resume` commits the
-store's scope with no pause time under the version read, and on a store that is not paused, or never was, it writes
-nothing and exits 0. `cancel <task>` calls `cancel_task`, then reads the task and prints its line; an absent and a
-`Done` task leave standard output empty and the store unchanged, and an already `Cancelled` task exits 0.
+prints the stored time and writes nothing, and a commit that loses to another writer of the store's scope reads again;
+a note that already stands at the alert's id ends the command with exit 1. `resume` refuses the same records as
+`pause`, commits the store's scope with no pause time under the version read, and on a store that is not paused, or
+never was, it writes nothing and exits 0. `cancel <task>` calls `cancel_task`, then reads the task and prints its
+line; an absent and a `Done` task leave standard output empty and the store unchanged, and an already `Cancelled`
+task exits 0. A commit whose outcome the store leaves unknown ends `pause` or `resume` with exit 1 and no second
+read; a second `tod pause` prints the stored time where the first one landed.

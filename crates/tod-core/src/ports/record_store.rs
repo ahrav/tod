@@ -4168,6 +4168,8 @@ fn stopped_handle_refuses_commits(
     let row = |record: &Record, version| Versioned::new(record.clone(), version);
     let mut sources = filtered_scan(store, &PagedRead::With(IndexEntry::Source));
     sources.truncate(PAGE_BOUND);
+    let rule = "the stopped handle's fixture stands beside the cursors of the Source rules";
+    assert!(!sources.is_empty(), "{rule}");
     let before = Reads {
         held: Some(row(&held, 1)),
         fresh: None,
@@ -4873,7 +4875,7 @@ const SOURCE_CURSORS: usize = PAGE_BOUND + 4;
 fn source_holds_its_rules(store: &dyn RecordStore, other: &dyn RecordStore, mint: &mut Mint) {
     let read = PagedRead::With(IndexEntry::Source);
     let failure = || PortError::new(PortErrorKind::Unavailable, "conformance");
-    let fixture: Vec<Record> = (0..SOURCE_CURSORS)
+    let mut fixture: Vec<Record> = (0..SOURCE_CURSORS)
         .map(|place| {
             let Record::SourceCursor(mut cursor) = mint.record(RecordKind::SourceCursor, false)
             else {
@@ -4885,6 +4887,12 @@ fn source_holds_its_rules(store: &dyn RecordStore, other: &dyn RecordStore, mint
             Record::SourceCursor(cursor)
         })
         .collect();
+    let stem = mint.ascii();
+    for (record, tail) in fixture.iter_mut().zip(["Za", "aZ", "aZ~"]) {
+        if let Record::SourceCursor(cursor) = record {
+            cursor.source = Mint::label(&format!("{stem}{tail}"), SourceId::new);
+        }
+    }
     for batch in fixture
         .iter()
         .rev()

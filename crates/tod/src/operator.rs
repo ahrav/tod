@@ -13,6 +13,7 @@ use crate::cli::Command;
 use crate::render;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
 #[repr(u8)]
 pub enum Exit {
     Ran = 0,
@@ -46,19 +47,20 @@ pub struct Header {
 }
 
 pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
-    let worker = WorkerId::mint(Timestamp::from_millis(0), 1);
-    let kernel = worker.map(|worker| Kernel::new(ports.clone(), worker));
+    let worker =
+        WorkerId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range");
+    let kernel = Kernel::new(ports.clone(), worker);
     let records = &*ports.record_store;
-    let result = match (command, kernel) {
-        (_, None) => Err(failure("no worker id")),
-        (Command::Status { .. }, Some(kernel)) => status(&kernel, out),
-        (Command::Pause { .. }, Some(_)) => {
-            pause(records, &*ports.blob_store).and_then(|head| print(out, &[header(head)]))
+    let result = match command {
+        Command::Status { .. } => status(&kernel, out),
+        Command::Pause { .. } | Command::Resume { .. } => {
+            let head = match command {
+                Command::Pause { .. } => pause(records, &*ports.blob_store),
+                _ => resume(records),
+            };
+            head.and_then(|head| print(out, &[render::header(head.at, head.paused_at, None)]))
         }
-        (Command::Resume { .. }, Some(_)) => {
-            resume(records).and_then(|head| print(out, &[header(head)]))
-        }
-        (Command::Cancel { task, .. }, Some(kernel)) => cancel(&kernel, records, *task, out),
+        Command::Cancel { task, .. } => cancel(&kernel, records, *task, out),
     };
     match result {
         Ok(()) => Exit::Ran,
@@ -67,10 +69,6 @@ pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn 
             Exit::Failed
         }
     }
-}
-
-fn header(head: Header) -> String {
-    render::header(head.at, head.paused_at, None)
 }
 
 fn print(out: &mut dyn Write, lines: &[String]) -> Result<(), Failure> {
@@ -106,29 +104,19 @@ fn status(kernel: &Kernel, out: &mut dyn Write) -> Result<(), Failure> {
 ///
 /// # Errors
 ///
-/// `pause` returns `Failure` if an occupied store scope key holds anything other than a parentless `Scope` that
-/// passes `is_well_formed`, if a store call fails, and after `ATTEMPTS` conflicts.
+/// An occupied store scope key must hold a parentless `Scope` that passes `is_well_formed`. `pause` returns
+/// `Failure` on a scope validation error, a store error, a timestamp outside the note id range, a note key
+/// conflict, or `ATTEMPTS` consecutive scope key conflicts.
 pub fn pause(records: &dyn RecordStore, blobs: &dyn BlobStore) -> Result<Header, Failure> {
-    let key = Key::Scope(ScopeId::STORE);
     for _ in 0..ATTEMPTS {
-        let at = records.now().map_err(|_| failure(UNAVAILABLE))?;
-        let held = records.get(&key).map_err(|_| failure(UNAVAILABLE))?;
+        let (at, held) = store_scope(records)?;
         let (mut scope, expect, expected) = match held {
             None => (Scope::store(at), Expect::Absent, 0),
-            Some(row) => {
-                let version = row.version();
-                let scope = match row.into_record() {
-                    Record::Scope(scope) if scope.parent.is_none() && scope.is_well_formed() => {
-                        scope
-                    }
-                    _ => return Err(failure("the record at the store's scope is no store scope")),
-                };
-                if scope.paused_at.is_some() {
-                    let paused_at = scope.paused_at;
-                    return Ok(Header { at, paused_at });
-                }
-                (scope, Expect::Version(version), version)
+            Some((scope, _)) if scope.paused_at.is_some() => {
+                let paused_at = scope.paused_at;
+                return Ok(Header { at, paused_at });
             }
+            Some((scope, version)) => (scope, Expect::Version(version), version),
         };
         scope.paused_at = Some(at);
         let alert = Alert::Pause {
@@ -150,7 +138,10 @@ pub fn pause(records: &dyn RecordStore, blobs: &dyn BlobStore) -> Result<Header,
                 let paused_at = Some(at);
                 return Ok(Header { at, paused_at });
             }
-            Err(CommitError::Conflict(_)) => {}
+            Err(CommitError::Conflict(Key::Scope(_))) => {}
+            Err(CommitError::Conflict(_)) => {
+                return Err(failure("a note stands at the alert's id"));
+            }
             Err(_) => return Err(failure(UNAVAILABLE)),
         }
     }
@@ -162,42 +153,42 @@ pub fn pause(records: &dyn RecordStore, blobs: &dyn BlobStore) -> Result<Header,
 ///
 /// # Errors
 ///
-/// `resume` returns `Failure` if a store call fails, if the store scope key holds another record kind, or after
-/// `ATTEMPTS` conflicts.
+/// An occupied store scope key must hold a parentless `Scope` that passes `is_well_formed`. `resume` returns
+/// `Failure` on a scope validation error, a store error, or `ATTEMPTS` consecutive scope key conflicts.
 pub fn resume(records: &dyn RecordStore) -> Result<Header, Failure> {
-    let key = Key::Scope(ScopeId::STORE);
     for _ in 0..ATTEMPTS {
-        let at = records.now().map_err(|_| failure(UNAVAILABLE))?;
-        let held = records.get(&key).map_err(|_| failure(UNAVAILABLE))?;
-        let Some(row) = held else {
-            return Ok(Header {
-                at,
-                paused_at: None,
-            });
+        let (at, held) = store_scope(records)?;
+        let done = Header {
+            at,
+            paused_at: None,
         };
-        let version = row.version();
-        let Record::Scope(mut scope) = row.into_record() else {
-            return Err(failure(UNAVAILABLE));
+        let Some((mut scope, version)) = held.filter(|(scope, _)| scope.paused_at.is_some()) else {
+            return Ok(done);
         };
-        if scope.paused_at.take().is_none() {
-            return Ok(Header {
-                at,
-                paused_at: None,
-            });
-        }
+        scope.paused_at = None;
         let transaction = Transaction::new().put(Record::Scope(scope), Expect::Version(version));
         match records.commit(transaction) {
-            Ok(()) => {
-                return Ok(Header {
-                    at,
-                    paused_at: None,
-                });
-            }
+            Ok(()) => return Ok(done),
             Err(CommitError::Conflict(_)) => {}
             Err(_) => return Err(failure(UNAVAILABLE)),
         }
     }
     Err(failure(CONTENDED))
+}
+
+fn store_scope(records: &dyn RecordStore) -> Result<(Timestamp, Option<(Scope, u64)>), Failure> {
+    let at = records.now().map_err(|_| failure(UNAVAILABLE))?;
+    let key = Key::Scope(ScopeId::STORE);
+    let Some(row) = records.get(&key).map_err(|_| failure(UNAVAILABLE))? else {
+        return Ok((at, None));
+    };
+    let version = row.version();
+    match row.into_record() {
+        Record::Scope(scope) if scope.parent.is_none() && scope.is_well_formed() => {
+            Ok((at, Some((scope, version))))
+        }
+        _ => Err(failure("the record at the store's scope is no store scope")),
+    }
 }
 
 fn cancel(
@@ -207,8 +198,9 @@ fn cancel(
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
     let refused = |reason: &str| Failure(format!("{task}: {reason}"));
+    let absent = "no task stands at the id";
     kernel.cancel_task(task).map_err(|error| match error {
-        KernelError::NotFound(_) => refused("no task stands at the id"),
+        KernelError::NotFound(Key::Task(id)) if id == task => refused(absent),
         KernelError::IllegalTransition => refused("the task is done"),
         _ => refused("the cancel failed"),
     })?;
@@ -216,7 +208,7 @@ fn cancel(
         .get(&Key::Task(task))
         .map_err(|_| refused(UNAVAILABLE))?;
     let Some(Record::Task(held)) = row.map(Versioned::into_record) else {
-        return Err(refused("no task stands at the id"));
+        return Err(refused(absent));
     };
     print(out, &[render::task(held.id, held.state)])
 }

@@ -21,3 +21,7 @@ time; then, for each condition that holds, a read of the note at its id, where a
 recorded. An old-work alert takes the onset stored in `pending_alert_at` where it is set. `alerts` holds the pause's
 alert first, then each source's stale-intake and old-work alerts in name order. The read commits nothing and calls no
 `scan`.
+
+The state word and the stale-intake alert read different facts, as the decisions of the long outage state: the health
+answer's `Stale` is judged from the newest attempt, good or failed, and the alert from the last good check alone. So
+a source whose reads keep failing after an old good check prints `state=unreadable` beside a stale-intake alert.

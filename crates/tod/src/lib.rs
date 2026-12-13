@@ -6,7 +6,7 @@ pub mod cli;
 pub mod footprint;
 pub mod mix;
 pub mod operator;
-pub mod render;
+mod render;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod stores;
 

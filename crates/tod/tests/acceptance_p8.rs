@@ -65,7 +65,19 @@ impl Stream {
     }
 }
 
-struct NoScan(InMemoryRecordStore);
+type Hook = Box<dyn FnOnce() + Send>;
+
+struct NoScan(InMemoryRecordStore, std::sync::Mutex<Vec<Hook>>);
+
+impl NoScan {
+    fn over(handle: InMemoryRecordStore) -> Self {
+        Self(handle, std::sync::Mutex::new(Vec::new()))
+    }
+
+    fn before_commit(&self, hook: impl FnOnce() + Send + 'static) {
+        self.1.lock().unwrap().push(Box::new(hook));
+    }
+}
 
 impl RecordStore for NoScan {
     fn now(&self) -> Result<Timestamp, PortError> {
@@ -127,6 +139,10 @@ impl RecordStore for NoScan {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        let hook = self.1.lock().unwrap().pop();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.0.commit(transaction)
     }
 }
@@ -295,7 +311,7 @@ impl Memory {
 
     fn ports(&self, handle: InMemoryRecordStore) -> Ports {
         Ports {
-            record_store: Arc::new(NoScan(handle)),
+            record_store: Arc::new(NoScan::over(handle)),
             blob_store: self.blobs.clone(),
             clock: self.clock.clone(),
             entropy: self.entropy.clone(),
@@ -604,6 +620,7 @@ mod acceptance {
         fn pause_and_its_alert_share_a_commit() {
             let mut stream = Stream::new("pause_and_its_alert_share_a_commit");
             let at = Timestamp::from_millis(stream.between(1, 1 << 47));
+            let step = stream.between(1, HOUR);
             let memory = Memory::new(at);
             let handle = memory.records.worker();
             let paused = Header {
@@ -652,6 +669,55 @@ mod acceptance {
             expected.sort();
             let rule = "two notes, under the expected versions 0 and 2";
             assert_eq!(ids, expected, "{rule}");
+            memory.records.advance(step);
+            let rule = "a pause while paused prints the stored time beside the store's time";
+            let stored = Header {
+                at: later(at, step),
+                paused_at: Some(at),
+            };
+            assert_eq!(pause(&handle), Ok(stored), "{rule}");
+            assert_eq!(handle.commits(), 3, "{rule}");
+
+            let raced = Memory::new(at);
+            let racing = NoScan::over(raced.records.worker());
+            let (peer, blobs) = (raced.records.worker(), raced.blobs.clone());
+            let clock = raced.records.worker();
+            racing.before_commit(move || {
+                clock.advance(step);
+                assert!(
+                    operator::pause(&peer, &*blobs).is_ok(),
+                    "the other pause lands"
+                );
+            });
+            let won = Header {
+                at: later(at, step),
+                paused_at: Some(later(at, step)),
+            };
+            let rule = "a pause that loses to another reads again and prints the stored time";
+            assert_eq!(operator::pause(&racing, &*raced.blobs), Ok(won), "{rule}");
+            assert_eq!(notes(&raced.records).len(), 1, "{rule}");
+
+            for malformed in 0..2 {
+                let odd = Memory::new(at);
+                let mut scope = Scope::store(at);
+                if malformed == 0 {
+                    scope.parent = Some(ScopeId::mint(at, 9).unwrap());
+                } else {
+                    scope.scope = ScopeId::mint(at, 9).unwrap();
+                }
+                scope.paused_at = Some(at);
+                put(&odd.records, vec![Record::Scope(scope)]);
+                let before = every_record(&odd.records);
+                let handle = odd.records.worker();
+                let rule = "a record at the store's scope key that is no store scope is refused";
+                assert!(operator::pause(&handle, &*odd.blobs).is_err(), "{rule}");
+                assert!(operator::resume(&handle).is_err(), "{rule}");
+                assert_eq!(
+                    every_record(&odd.records),
+                    before,
+                    "{rule}: nothing is written"
+                );
+            }
 
             let fresh = Memory::new(at);
             let other = fresh.records.worker();
@@ -744,6 +810,10 @@ mod acceptance {
                 "a root with no store prints no fleet"
             );
             assert_eq!(err.lines().count(), 1, "one line on standard error");
+            let rule = "the line names the command and holds no path";
+            assert!(err.starts_with("tod status: "), "{rule}: {err}");
+            assert!(!err.contains(empty.to_str().unwrap()), "{rule}: {err}");
+            assert!(!err.contains("empty"), "{rule}: {err}");
             fs::remove_dir(&empty).expect("the empty root is removed");
             case.remove(&[scope]);
         }
@@ -823,6 +893,11 @@ mod acceptance {
                 "it prints the stored time"
             );
             assert!(millis(&line, "at_ms") >= again);
+            let (code, out, err) = Case::run(&root, "status", None);
+            assert_eq!(code, 0, "{err}");
+            let alert = format!("alert kind=pause subject=store onset_ms={again} recorded=yes");
+            let rule = "the second pause's alert reads as recorded";
+            assert_eq!(out.lines().last(), Some(alert.as_str()), "{rule}");
             case.remove(&[scope]);
         }
 

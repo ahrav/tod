@@ -177,13 +177,35 @@ mod acceptance {
             world.edit(&stale, |cursor| cursor.checked_at = Some(last));
             let mut store = Scope::store(world.now());
             store.paused_at = Some(world.now());
-            world.rig.put(Record::Scope(store));
+            world.rig.put(Record::Scope(store.clone()));
             let status = world.status();
             assert_eq!(status.paused_at, Some(world.now()));
             assert_eq!(find(&status, &healthy).state, SourceState::Paused);
             assert_eq!(find(&status, &healthy).health.pending, 2);
             assert_eq!(find(&status, &failing).state, SourceState::Unreadable);
             assert_eq!(find(&status, &stale).state, SourceState::Stale);
+            let pause = |expected| Alert::Pause {
+                scope: ScopeId::STORE,
+                onset: world.now(),
+                expected,
+            };
+            let late = Alert::StaleIntake {
+                source: stale.clone(),
+                onset: Timestamp::from_millis(last.as_millis() + STALE_AFTER_MS),
+            };
+            let alerts = vec![
+                StandingAlert::new(pause(0), false),
+                StandingAlert::new(late.clone(), false),
+            ];
+            assert_eq!(status.alerts, alerts, "the pause's alert stands first");
+            world.rig.put(Record::Scope(Scope::store(world.now())));
+            world.rig.put(Record::Scope(store));
+            let alerts = vec![
+                StandingAlert::new(pause(2), false),
+                StandingAlert::new(late, false),
+            ];
+            let rule = "the pause's alert takes the stored version less one";
+            assert_eq!(world.status().alerts, alerts, "{rule}");
 
             let world = World::new(STALE_AFTER_MS);
             let child = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
@@ -192,11 +214,21 @@ mod acceptance {
                 .scope_record(child, Some(world.rig.scope), &[child]);
             record.paused_at = Some(world.now());
             world.rig.put(Record::Scope(record));
-            let [inside, outside] = [("inside", child), ("outside", world.rig.scope)]
-                .map(|(name, scope)| world.source(name, scope));
+            let leaf = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let below = world.rig.scope_record(leaf, Some(child), &[leaf]);
+            world.rig.put(Record::Scope(below));
+            let [inside, below, outside] = [
+                ("inside", child),
+                ("below", leaf),
+                ("outside", world.rig.scope),
+            ]
+            .map(|(name, scope)| world.source(name, scope));
             let status = world.status();
             assert_eq!(status.paused_at, None, "a chain's pause is no store pause");
-            assert_eq!(find(&status, &inside).state, SourceState::Paused);
+            for source in [&inside, &below] {
+                let rule = "a pause on the cursor's scope or an ancestor reads paused";
+                assert_eq!(find(&status, source).state, SourceState::Paused, "{rule}");
+            }
             for source in [&outside, &world.rig.source] {
                 assert_eq!(find(&status, source).state, SourceState::Quiet);
             }
@@ -336,6 +368,32 @@ mod acceptance {
                 "the onset stored on the cursor, as recorded"
             );
             assert_eq!(world.commits(), commits, "the read commits nothing");
+
+            let world = World::new(STALE_AFTER_MS);
+            let source = world.source("unrecorded", world.rig.scope);
+            let stored = world.ago(1);
+            world.edit(&source, |cursor| {
+                cursor.stale_after_ms = u64::MAX;
+                cursor.pending_after_ms = threshold;
+                cursor.pending_alert_at = Some(stored);
+            });
+            world.pending(&source, "old", world.ago(threshold + over));
+            let onset = stored;
+            let alert = Alert::OldWork { source, onset };
+            let rule = "an onset on the cursor with no note reads as not recorded";
+            let standing = vec![StandingAlert::new(alert, false)];
+            assert_eq!(world.status().alerts, standing, "{rule}");
+
+            let world = World::new((1 << 48) + 2 * STALE_AFTER_MS);
+            let source = world.source("far", world.rig.scope);
+            let checked = world.ago(STALE_AFTER_MS + late);
+            world.edit(&source, |cursor| cursor.checked_at = Some(checked));
+            let onset = Timestamp::from_millis(checked.as_millis() + STALE_AFTER_MS);
+            let alert = Alert::StaleIntake { source, onset };
+            assert_eq!(alert.id(), None, "the onset lies past the range of an id");
+            let rule = "a condition whose id is out of range reads as not recorded";
+            let standing = vec![StandingAlert::new(alert, false)];
+            assert_eq!(world.status().alerts, standing, "{rule}");
         }
 
         #[test]

@@ -145,7 +145,7 @@ impl CompartmentId {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompartmentId, IdTextError, ScopeId, TaskId};
+    use super::{CompartmentId, IdTextError, NoteId, ScopeId, TaskId};
     use crate::records::Timestamp;
 
     const MAX_DRAW: u128 = (1 << 80) - 1;
@@ -181,8 +181,13 @@ mod tests {
         let mut state = 0x9e37_79b9_7f4a_7c15_u128;
         for _ in 0..64 {
             state = state.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(1);
-            let id = task(u64::try_from(state >> 80).unwrap(), state);
+            let millis = Timestamp::from_millis(u64::try_from(state >> 80).unwrap());
+            let id = TaskId::mint(millis, state).unwrap();
             assert_eq!(id.to_string().parse::<TaskId>(), Ok(id));
+            let scope = ScopeId::mint(millis, state >> 7).unwrap();
+            assert_eq!(scope.to_string().parse::<ScopeId>(), Ok(scope));
+            let note = NoteId::mint(millis, state >> 13).unwrap();
+            assert_eq!(note.to_string().parse::<NoteId>(), Ok(note));
         }
         for text in [
             "00000000000100000000000000000002",

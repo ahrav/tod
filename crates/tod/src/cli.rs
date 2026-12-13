@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tod_core::records::TaskId;
 
@@ -13,7 +13,7 @@ pub enum Command {
 
 impl Command {
     #[must_use]
-    pub fn root(&self) -> &PathBuf {
+    pub fn root(&self) -> &Path {
         match self {
             Self::Status { root }
             | Self::Pause { root }
