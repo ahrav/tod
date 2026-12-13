@@ -4723,6 +4723,56 @@ fn a_send_mark_with_two_store_versions_left_is_refused_before_any_send() {
     }
 }
 
+/// For `owner` alone the payload's load stands ahead of the version bound.
+#[test]
+fn an_owner_send_mark_with_two_store_versions_left_answers_for_its_payload_first() {
+    let owner = tod_core::records::DestinationId::new(tod_core::message::OWNER).unwrap();
+    let rows = [
+        (
+            "owner, its payload stored",
+            &owner,
+            true,
+            KernelError::OutOfRange,
+        ),
+        (
+            "owner, its payload absent",
+            &owner,
+            false,
+            KernelError::PayloadMissing,
+        ),
+        (
+            "tracker, its payload absent",
+            &tracker(),
+            false,
+            KernelError::OutOfRange,
+        ),
+    ];
+    for (row, to, present, want) in rows {
+        let rig = Rig::new();
+        let Record::Scope(mut scope) = rig.row(&Key::Scope(rig.scope)).into_record() else {
+            panic!("a record other than a scope under the root's key");
+        };
+        scope.authority = scope.authority.clone().with_publish(owner.clone());
+        rig.put(Record::Scope(scope));
+        let lease = rig.leased_task("start");
+        let kind = EffectKind::new("notice").unwrap();
+        let effect = EffectRequest::new(kind, to.clone(), b"x".to_vec());
+        let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+        if !present {
+            let mut lost = rig.operation(operation);
+            lost.payload_hash = ContentHash::of(b"a hash that names no blob");
+            rig.put(Record::Operation(lost));
+        }
+        let (store, destination, kernel) = near_the_top(&rig, operation, u64::MAX - 2);
+        let held = rig.row(&Key::Operation(operation));
+        assert_eq!(kernel.dispatch(&lease, operation), Err(want), "{row}");
+        assert_eq!(rig.row(&Key::Operation(operation)), held, "no mark: {row}");
+        assert_eq!(store.version(), u64::MAX - 2, "{row}");
+        assert_eq!(calls_of(&destination), Vec::<&str>::new(), "no send: {row}");
+        assert_eq!(rig.ports.destination().sends(to), vec![], "no send: {row}");
+    }
+}
+
 /// A request that rewords `intended_comment`'s effect to `bytes`.
 fn reworded(bytes: &[u8]) -> EffectRequest {
     EffectRequest::new(

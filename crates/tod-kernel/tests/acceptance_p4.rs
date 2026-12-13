@@ -2558,10 +2558,11 @@ mod owner_controls {
         assert_eq!(rig.operation(id).receipt, Some(receipt), "{rule}: {id:?}");
     }
 
-    /// A blob store that counts the `get` calls it forwards.
+    /// A blob store that counts its `get` calls and fails the next one once for each queued kind.
     struct Counted {
         inner: Arc<dyn BlobStore>,
         gets: AtomicUsize,
+        faults: Mutex<Vec<PortErrorKind>>,
     }
 
     impl BlobStore for Counted {
@@ -2575,6 +2576,9 @@ mod owner_controls {
             hash: &ContentHash,
         ) -> Result<Option<Vec<u8>>, PortError> {
             self.gets.fetch_add(1, Ordering::SeqCst);
+            if let Some(kind) = locked(&self.faults).pop() {
+                return Err(PortError::new(kind, "a queued read failure"));
+            }
             self.inner.get(compartment, hash)
         }
     }
@@ -2587,6 +2591,7 @@ mod owner_controls {
         let blobs = Arc::new(Counted {
             inner: ports.blob_store.clone(),
             gets: AtomicUsize::new(0),
+            faults: Mutex::default(),
         });
         ports.blob_store = blobs.clone();
         ports.destination = rig.destination.clone();
@@ -2633,6 +2638,21 @@ mod owner_controls {
         amend_operation(&rig, to_owner, |operation| {
             operation.compartment = task.compartment
         });
+        eprintln!(
+            "rule: an operation to owner whose payload cannot be read answers Unavailable before any \
+             lookup, mark or send (F1); row: {to_owner:?}"
+        );
+        locked(&blobs.faults).push(PortErrorKind::Unavailable);
+        let loaded = gets();
+        let dispatch = || kernel.dispatch(&lease, to_owner);
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            KernelError::Unavailable,
+            dispatch,
+        );
+        assert_eq!(gets(), loaded + 1, "the queued failure ran: {to_owner:?}");
         sends("a first send to owner", to_owner);
         let control = by_hand(task.id, rig.scope, name.as_str().as_bytes(), &body);
         let again = kind_of(&mut stream, "again");
