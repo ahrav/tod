@@ -194,6 +194,61 @@ mod tests {
         assert!(report(I1, 0).words.is_empty());
     }
 
+    /// `drawn` pairs each recognized fault word with a flag indicating whether the plan answered the draw. A fill
+    /// offset other than 0 counts as an answered `skew` draw.
+    fn drawn(run: &Report) -> Vec<(&'static str, bool)> {
+        use crate::faults::{KIND_CLOCK, KIND_GRANT, KIND_OFFSET, KIND_ORDER, QUIET};
+
+        let mut drawn = Vec::new();
+        for record in run.trace.records() {
+            let (status, draw) = (record.value >> 48, record.value & 0xffff_ffff_ffff);
+            let word = match (record.kind, draw) {
+                (KIND_OFFSET, _) if record.value != 0 => {
+                    drawn.push(("skew", true));
+                    continue;
+                }
+                (KIND_GRANT, 0) | (KIND_CLOCK, 0..=2) => "delay",
+                (KIND_GRANT, 1) => "duplicate",
+                (KIND_GRANT, 2) => "crash",
+                (KIND_ORDER, 0..=2) => "reorder",
+                _ => continue,
+            };
+            drawn.push((word, status != QUIET));
+        }
+        drawn
+    }
+
+    /// Case `I1` provides the quiet baseline for the `DIGEST` comparison in cohort 0.
+    #[test]
+    fn the_digest_case_s_fault_plan_answers_its_draws_for_all_five_words_in_cohort_0() {
+        let mut answered = std::collections::BTreeSet::new();
+        for seed in (0..64).step_by(8) {
+            assert_eq!(crate::seed::cohort(seed), 0);
+            let digest = report(DIGEST, seed);
+            assert!(digest.failure.is_none(), "{:?}", digest.failure_text());
+            let draws = drawn(&digest);
+            let quiet: Vec<&str> = draws.iter().filter(|draw| !draw.1).map(|d| d.0).collect();
+            assert!(
+                quiet.is_empty(),
+                "seed {seed}: the digest case's plan left draws unanswered: {quiet:?}"
+            );
+            answered.extend(draws.into_iter().map(|(word, _)| word));
+            let plain = drawn(&report(I1, seed));
+            let live: Vec<&str> = plain.iter().filter(|draw| draw.1).map(|d| d.0).collect();
+            assert!(
+                live.is_empty(),
+                "seed {seed}: case I1's plan answered draws: {live:?}"
+            );
+            assert!(!plain.is_empty(), "seed {seed}: case I1's plan draws");
+        }
+        let five = ["crash", "duplicate", "reorder", "delay", "skew"];
+        assert_eq!(
+            answered,
+            five.into_iter().collect(),
+            "the words whose draws the digest case's plan answered over the eight seeds"
+        );
+    }
+
     fn first(records: &[Decision], kind: u16) -> usize {
         let at = records.iter().position(|record| record.kind == kind);
         at.unwrap_or_else(|| panic!("a record of kind {kind:#x}"))
