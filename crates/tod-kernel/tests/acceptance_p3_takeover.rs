@@ -1160,7 +1160,17 @@ impl Worker<'_> {
         for due in &work.due {
             self.settle(due)?;
         }
+        let claimable = self.fx.claimable();
         let work = self.polled("next_work after settling")?;
+        assert_eq!(
+            work.claimable, claimable,
+            "{run}: the {label} worker's next_work after settling lists the task the stored row makes claimable"
+        );
+        assert!(
+            work.due.is_empty(),
+            "{run}: the {label} worker's next_work after settling lists no due wait: {:?}",
+            work.due
+        );
         match work.claimable[..] {
             [] if !must_list => Some(None),
             [task] if task == self.fx.task => Some(Some(task)),
