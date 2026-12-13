@@ -8,7 +8,7 @@ use tod_core::predicates::{Snapshot, Tally};
 use tod_core::records::SourceId;
 
 use super::{CASE, Hooks, arrival, execute, holder, passed, pump, pumps, scenario, witness};
-use crate::ports::{Call, Grant, Keys, Method, Outcome, Port, SlotId, hold};
+use crate::ports::{Call, Grant, Method, Outcome, Port, SlotId, hold};
 use crate::report::{Counts, Oracle, Report, Word};
 use crate::scenarios::{Push, Scenario};
 
@@ -19,7 +19,7 @@ struct Held {
 }
 
 enum Seen {
-    Grant(SlotId, Method, Keys, Grant),
+    Grant(SlotId, Method, Grant),
     After(SlotId, Method, Outcome, usize),
     Snapshot(Held),
 }
@@ -44,7 +44,7 @@ fn logged(scenario: Scenario, seed: u64) -> (Report, Vec<Seen>) {
     let (grants, afters, snapshots) = (Arc::clone(&log), Arc::clone(&log), Arc::clone(&log));
     let hooks = Hooks {
         grant: Some(Box::new(move |slot, call: &Call, grant| {
-            let seen = Seen::Grant(slot, call.method, call.keys.clone(), grant);
+            let seen = Seen::Grant(slot, call.method, grant);
             hold(&grants, "log").push(seen);
         })),
         watch: Some(Box::new(move |slot, call: &Call, outcome, stack| {
@@ -82,17 +82,12 @@ fn recount(log: &[Seen]) -> Counts {
     let mut add = |name: &'static str| *counts.entry(name).or_insert(0) += 1;
     let mut grants: BTreeMap<SlotId, Grant> = BTreeMap::new();
     let mut committed: BTreeSet<SlotId> = BTreeSet::new();
-    let mut lost: BTreeSet<SourceId> = BTreeSet::new();
     let mut last: Option<&Held> = None;
     for seen in log {
         match seen {
-            Seen::Grant(slot, method, keys, grant) => {
+            Seen::Grant(slot, method, grant) => {
                 let after_commit = committed.remove(slot);
                 grants.insert(*slot, *grant);
-                let cut = matches!(grant, Grant::Crash | Grant::FailBefore);
-                if let (Keys::Source(source), Method::Ack, true) = (keys, method, cut) {
-                    lost.insert(source.clone());
-                }
                 match (grant, method) {
                     (Grant::Crash, _) if after_commit => add(witness::CRASH_AFTER_COMMIT),
                     (Grant::FailBefore, Method::Read) => add(witness::FAILED_SOURCE_READ),
@@ -128,9 +123,6 @@ fn recount(log: &[Seen]) -> Counts {
                     }
                     if *acked > was_acked {
                         add(witness::ROW_1_ACKED);
-                        if lost.remove(source) {
-                            add(witness::ACK_AGAIN);
-                        }
                     }
                 }
                 if now.events > before.events && now.tasks == 0 {
