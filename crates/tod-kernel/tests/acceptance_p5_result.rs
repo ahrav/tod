@@ -287,7 +287,8 @@ mod acceptance {
         /// The log holds a line feed, every byte value once in seeded order, and a line feed. Two reads with a seeded `max` below the log's
         /// length and a third with `max` at `u32::MAX` each return the tool result of the next `max` stored
         /// bytes, and `next` counts stored bytes. A read of a job id that no tool call returned is refused, and so
-        /// is a read of the job from an offset past the log's end, which `job_log` refuses.
+        /// is a read of the job from an offset past the log's end, which `job_log` refuses; the low 32 bits of
+        /// that offset lie inside the log.
         #[test]
         fn a_read_renders_at_most_max_stored_bytes() {
             let mut stream = Stream::new(
@@ -297,7 +298,7 @@ mod acceptance {
             let mut values: Vec<u8> = (0..=u8::MAX).collect();
             stream.shuffle(&mut values);
             let body = [b"\n", &values[..], b"\n"].concat();
-            let past = u64::try_from(body.len()).unwrap() + 1;
+            let past = (1 << 32) + 1;
             let maxes = [stream.between(1, 100), stream.between(1, 100)].map(|max| max as u32);
             let stray = CorrelationId::mint(Timestamp::from_millis(1), u128::from(stream.draw()));
             let stray = stray.expect("1 ms lies in the id range");

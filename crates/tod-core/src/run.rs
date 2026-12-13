@@ -559,12 +559,22 @@ mod tests {
         let mut text = every.clone();
         text.splice(0x3E..=0x3E, *b"&gt;");
         text.splice(0x3C..=0x3C, *b"&lt;");
-        for (stored, text) in [(&every[..], &text[..]), (b"\n \n", b"\n \n")] {
-            let want = [&empty[..60], text, &empty[60..]].concat();
+        let mut texts = vec![(every, text), (b"\n \n".to_vec(), b"\n \n".to_vec())];
+        let stored: [&[u8]; 8] = [b"<", b">", b"&", b";", b"l", b"t", b"\xFF", b"\n"];
+        let rendered: [&[u8]; 8] = [b"&lt;", b"&gt;", b"&", b";", b"l", b"t", b"\xFF", b"\n"];
+        for triple in 0..512_usize {
+            let places = [triple % 8, triple / 8 % 8, triple / 64];
+            texts.push((
+                places.map(|place| stored[place]).concat(),
+                places.map(|place| rendered[place]).concat(),
+            ));
+        }
+        for (stored, text) in texts {
+            let want = [&empty[..60], &text, &empty[60..]].concat();
             assert_eq!(
-                render_tool_result(job, stored),
+                render_tool_result(job, &stored),
                 want,
-                "every byte but the two angle brackets is copied"
+                "the stored bytes {stored:?}"
             );
         }
     }
