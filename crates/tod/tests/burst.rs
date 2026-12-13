@@ -1125,12 +1125,12 @@ mod burst {
             const RUN: usize = 470;
             let workload = workload();
             let case = scratch("burst-failed");
+            let resolved = fs::canonicalize(case.path()).expect("the case's directory resolves");
             let named = case.path().file_name().expect("the case's name").len();
-            let fill = RUN - 1 - (named + 2) - case.path().as_os_str().len();
-            assert!(
-                (4..=500).contains(&fill),
-                "the case's directory leaves room: {fill}"
-            );
+            let fill = (RUN - 1 - (named + 2))
+                .checked_sub(resolved.as_os_str().len())
+                .filter(|fill| (4..=500).contains(fill))
+                .unwrap_or_else(|| panic!("the case's directory leaves no room: {resolved:?}"));
             let outer = case.path().join("d".repeat(fill / 2 - 1));
             let root = outer.join("d".repeat(fill - fill / 2 - 1));
             for dir in [&outer, &root] {
@@ -1144,10 +1144,11 @@ mod burst {
                 panic!("the bench made one run directory");
             };
             let run = root.join(name);
-            let length = run.as_os_str().len();
+            let length = fs::canonicalize(&run).expect("the run resolves");
+            let length = length.as_os_str().len();
             assert!(
                 (463..=478).contains(&length),
-                "the run's path holds {length} bytes"
+                "the run's resolved path holds {length} bytes"
             );
             let head = format!("burst_intake-0-{}-", std::process::id());
             assert!(name.to_string_lossy().starts_with(&head), "{name:?}");
