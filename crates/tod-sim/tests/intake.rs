@@ -670,12 +670,21 @@ mod binary {
 
     /// The test uses a FIFO as the seed file for both an unknown case and an invalid flag. A successful nonblocking
     /// open for writing shows that a reader holds the FIFO open at the time of the probe.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64"
+        )
+    ))]
     #[test]
     fn a_refused_command_line_never_opens_its_seed_file() {
         use std::os::unix::fs::OpenOptionsExt;
 
-        /// `O_NONBLOCK` of Linux on aarch64 and x86_64.
+        /// The test requires a Linux ABI that assigns `0o4000` to `O_NONBLOCK`.
         const O_NONBLOCK: i32 = 0o4000;
         let tmp = env!("CARGO_TARGET_TMPDIR");
         let dir = format!("{tmp}/seed-fifo-{}", std::process::id());
