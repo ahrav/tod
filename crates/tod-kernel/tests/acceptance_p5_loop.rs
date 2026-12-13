@@ -2437,9 +2437,12 @@ mod acceptance {
         }
 
         #[test]
-        fn effect_contended_after_its_intent_answers_busy() {
+        fn effect_contended_after_its_intent_answers_outcome_unknown() {
             let seed = tod_seed();
-            let mut stream = Stream::new(seed, "effect_contended_after_its_intent_answers_busy");
+            let mut stream = Stream::new(
+                seed,
+                "effect_contended_after_its_intent_answers_outcome_unknown",
+            );
             let page = stream.between(4, 16);
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
             fx.play(seed, |_| Role::once(vec![effect("send"), Step::Hang]));
@@ -2455,7 +2458,11 @@ mod acceptance {
             assert_eq!(fx.store.ran().before_commit, 9, "each hook ran");
             assert!(effect.dispatched);
             assert_eq!(effect.refused, Some(KernelError::Contended));
-            assert_eq!(fx.reply(1), RunReply::Refused(RunRefusal::Busy));
+            assert_eq!(
+                fx.reply(1),
+                RunReply::Refused(RunRefusal::OutcomeUnknown),
+                "a contended mark behind the stored intent is no busy reply"
+            );
             let tried = fx.store.commit_attempts();
             let conflicts = tried
                 .iter()
@@ -2501,7 +2508,11 @@ mod acceptance {
                 (effect.refused, effect.dispatched),
                 (Some(KernelError::Contended), false)
             );
-            assert_eq!(fx.reply(1), RunReply::Refused(RunRefusal::Busy));
+            assert_eq!(
+                fx.reply(1),
+                RunReply::Refused(RunRefusal::Busy),
+                "the contended intent committed nothing"
+            );
             let tried = &fx.store.commit_attempts()[attempts..];
             let conflict = Err(CommitError::Conflict(Key::Task(task)));
             assert_eq!(
@@ -2973,7 +2984,11 @@ mod acceptance {
                 (first.refused, first.dispatched),
                 (Some(KernelError::Contended), true)
             );
-            assert_eq!(fx.reply(1), RunReply::Refused(RunRefusal::Busy));
+            assert_eq!(
+                fx.reply(1),
+                RunReply::Refused(RunRefusal::OutcomeUnknown),
+                "a contended outcome commit behind a delivered send is no busy reply"
+            );
             let marked = stored(&fx);
             assert_eq!(marked.state, OperationState::Dispatched);
             assert_eq!(sent(&fx), 1, "the mark's send left");

@@ -28,7 +28,8 @@ If another handle settles an operation between the relay's read and dispatch, th
 `Confirmed`, `Failed` or `Unknown`. `Turn::refused` records a kernel error sent to the error map. A refusal based
 on the relay's own loads can leave it empty even after a verb ran. `Turn::dispatched` records the call itself.
 
-The former exception for contention from `dispatch` treated it as an unknown outcome. Its successor,
-`82-the-relay-answers-contention-with-busy.md`, maps every `KernelError::Contended` to `RunRefusal::Busy`.
-`82-a-busy-reply-keeps-the-same-effect-identity.md` keeps that mapping and governs retries: part of the effect
-request, including delivery, can already have applied. The run retries the same action identity.
+The former exception for contention from `dispatch` treated it as an unknown outcome.
+`82-the-relay-answers-contention-with-busy.md` mapped every `KernelError::Contended` to `RunRefusal::Busy`.
+`82-a-busy-reply-keeps-the-same-effect-identity.md` states the lead's ruling that brings the exception back: a
+`Contended` of `dispatch` is answered as outcome unknown, since part of the effect request, including delivery, can
+already have applied, and every other `Contended` as busy. The run retries the same action identity.

@@ -61,7 +61,7 @@ pub(super) fn relay(
         Ok(reply) => return Ok(Answer { reply, turn, then }),
         Err(Refused::ByRelay(refusal)) => refusal,
         Err(Refused::ByVerb(error)) => {
-            let refusal = map(&error, then.is_some())?;
+            let refusal = map(&error, then.is_some(), turn.dispatched)?;
             turn.refused = Some(error);
             refusal
         }
@@ -169,13 +169,18 @@ fn served(record: Record) -> RunReply {
     clippy::wildcard_enum_match_arm,
     clippy::match_wildcard_for_single_variants
 )]
-const fn map(error: &KernelError, settling: bool) -> Result<RunRefusal, EndCause> {
+const fn map(
+    error: &KernelError,
+    settling: bool,
+    dispatched: bool,
+) -> Result<RunRefusal, EndCause> {
     match error {
         KernelError::LeaseLost | KernelError::NotLeased => Err(EndCause::LeaseLost),
         KernelError::TaskCancelled => Err(EndCause::Cancelled),
         KernelError::Unavailable if settling => Err(EndCause::Unsettled),
         KernelError::Denied(_) => Ok(RunRefusal::Denied),
         KernelError::WrongTask => Ok(RunRefusal::WrongTask),
+        KernelError::Contended if dispatched => Ok(RunRefusal::OutcomeUnknown),
         KernelError::Contended => Ok(RunRefusal::Busy),
         KernelError::OutcomeUnknown | KernelError::Unavailable => Ok(RunRefusal::OutcomeUnknown),
         KernelError::NotBuilt
