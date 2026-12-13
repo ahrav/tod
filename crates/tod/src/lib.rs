@@ -107,6 +107,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn each_burst_bench_main_is_the_one_call() {
+        let main = concat!(
+            "use std::path::Path;\n",
+            "use std::process::ExitCode;\n",
+            "\n",
+            "fn main() -> ExitCode {\n",
+            "    tod::burst::bench(\n",
+            "        env!(\"CARGO_CRATE_NAME\"),\n",
+            "        Path::new(env!(\"CARGO_TARGET_TMPDIR\")),\n",
+            "    )\n",
+            "}\n",
+        );
+        let mains = [
+            ("burst_intake", include_str!("../benches/burst_intake.rs")),
+            (
+                "oldest_pending_age",
+                include_str!("../benches/oldest_pending_age.rs"),
+            ),
+        ];
+        assert_eq!(mains.map(|(name, _)| name), burst::MEASURES);
+        for (name, text) in mains {
+            assert_eq!(text, main, "the bench main of {name}");
+        }
+    }
+
     fn table<'a>(lines: &[&'a str], at: usize) -> Vec<&'a str> {
         lines[at + 1..]
             .iter()

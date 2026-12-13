@@ -525,7 +525,7 @@ pub fn line(measure: &str, reading: &Reading) -> Option<String> {
 }
 
 #[cfg(feature = "intake-spool")]
-pub use disk::{bench, on_disk, remove};
+pub use disk::{bench, bench_into, on_disk, remove};
 
 #[cfg(feature = "intake-spool")]
 mod disk {
@@ -629,8 +629,12 @@ mod disk {
     }
 
     pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
-        let mut out = io::stdout().lock();
-        match run(measure, scratch, &mut out) {
+        bench_into(measure, scratch, &mut io::stdout().lock())
+    }
+
+    /// `bench_into` writes the measure's line to `out` and reports failures on standard error.
+    pub fn bench_into(measure: &str, scratch: &Path, out: &mut dyn Write) -> ExitCode {
+        match run(measure, scratch, out) {
             Ok(()) => ExitCode::SUCCESS,
             Err(failure) => {
                 let _ = writeln!(io::stderr(), "the burst bench failed: {failure}");
@@ -669,10 +673,27 @@ mod disk {
 
     #[cfg(test)]
     mod tests {
-        use std::cell::Cell;
+        use std::cell::{Cell, RefCell};
         use std::io::{self, ErrorKind, Write};
 
         use super::{Error, Failure, Reading, finish};
+
+        struct Seen<'a> {
+            bytes: &'a RefCell<Vec<u8>>,
+            flushes: &'a Cell<usize>,
+        }
+
+        impl Write for Seen<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.borrow_mut().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes.set(self.flushes.get() + 1);
+                Ok(())
+            }
+        }
 
         struct Refusing;
 
@@ -695,19 +716,30 @@ mod disk {
 
         #[test]
         fn the_line_stands_before_a_failed_removal() {
-            let mut out = Vec::new();
+            let (bytes, flushes) = (RefCell::new(Vec::new()), Cell::new(0));
+            let at_removal = Cell::new((0, 0));
             let calls = Cell::new(0);
+            let mut out = Seen {
+                bytes: &bytes,
+                flushes: &flushes,
+            };
             let failed = finish("burst_intake", &WHOLE, &mut out, || {
+                at_removal.set((bytes.borrow().len(), flushes.get()));
                 calls.set(calls.get() + 1);
                 Err(Error::Cleanup(ErrorKind::PermissionDenied))
             });
             let refused = Error::Cleanup(ErrorKind::PermissionDenied);
             assert!(matches!(failed, Err(Failure::Burst(error)) if error == refused));
             assert_eq!(calls.get(), 1);
-            let text = String::from_utf8(out).expect("the line is text");
+            let text = String::from_utf8(bytes.into_inner()).expect("the line is text");
             assert_eq!(
                 text,
                 "tod-measure {\"measure\": \"burst_intake\", \"value\": 531.5}\n"
+            );
+            assert_eq!(
+                at_removal.get(),
+                (text.len(), 1),
+                "the removal follows the whole line and its one flush"
             );
         }
 

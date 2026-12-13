@@ -1,6 +1,8 @@
 mod burst {
     use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use tod::burst::{
@@ -8,11 +10,11 @@ mod burst {
     };
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::failure_bundles::{BundleKey, FAILURE_BUNDLE_KIND, FailureBundle};
-    use tod_core::ports::intake::{Arrival, COMMIT_BOUND};
+    use tod_core::ports::intake::{Arrival, Batch, COMMIT_BOUND, Intake};
     use tod_core::ports::record_store::{
         CommitError, Expect, Record, RecordKind, RecordStore, Transaction,
     };
-    use tod_core::ports::wiring::InMemoryPorts;
+    use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
         CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind, Key,
         Locator, Position, SourceCursor, SourceId, Timestamp,
@@ -147,10 +149,93 @@ mod burst {
             ),
             "the digest of the delivery list and the payloads' sum and mean, pinned from the first run"
         );
+        assert_eq!(
+            workload.scopes.map(|scope| hex(&scope.to_bytes())),
+            SCOPES,
+            "the four scope ids, pinned from the first run"
+        );
+        assert_eq!(
+            Workload::new(burst::SEED).as_ref(),
+            Ok(&workload),
+            "seed 0 builds one workload"
+        );
+        let other = Workload::new(1).expect("the workload builds at seed 1");
+        assert_eq!((other.distinct(), other.duplicates()), (1_920, 640));
+        for delivery in &other.deliveries {
+            let key = &delivery.fields.key;
+            assert!(!keys.contains(key), "seeds 0 and 1 share the key {key}");
+        }
+        for scope in other.scopes {
+            assert!(
+                !workload.scopes.contains(&scope),
+                "seeds 0 and 1 share a scope"
+            );
+        }
+    }
+
+    const SCOPES: [&str; 4] = [
+        "01a3185c5000bad06579dfacd69e4802",
+        "01a3185c50009ee9467799d60938603b",
+        "01a3185c5000e8d827eac1d02b37a9fb",
+        "01a3185c5000a9b76bcccd17bd30eda9",
+    ];
+
+    /// `rule` gives the position at which an acknowledgement reaches the in-memory intake, or `None` for a lost
+    /// one. Each acknowledgement moves the store's clock on by `tick` ms.
+    struct Acks<F> {
+        memory: Arc<InMemoryPorts>,
+        tick: u64,
+        rule: F,
+    }
+
+    impl<F> Intake for Acks<F>
+    where
+        F: Fn(&SourceId, Position) -> Option<Position> + Send + Sync,
+    {
+        fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
+            self.memory.intake().read(source, after, max)
+        }
+
+        fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+            self.memory.record_store().advance(self.tick);
+            match (self.rule)(source, through) {
+                Some(through) => self.memory.intake().ack(source, through),
+                None => Ok(()),
+            }
+        }
+    }
+
+    fn acks<F>(memory: &Arc<InMemoryPorts>, tick: u64, rule: F) -> Ports
+    where
+        F: Fn(&SourceId, Position) -> Option<Position> + Send + Sync + 'static,
+    {
+        let intake = Acks {
+            memory: Arc::clone(memory),
+            tick,
+            rule,
+        };
+        Ports {
+            intake: Arc::new(intake),
+            ..memory.ports()
+        }
     }
 
     fn timed(
         memory: &InMemoryPorts,
+        workload: &Workload,
+        hosts: [Duration; 3],
+        steps: [u64; 3],
+        per_push: u64,
+        probe: &dyn Fn(usize),
+    ) -> Result<Reading, Error> {
+        let ports = memory.ports();
+        timed_over(memory, &ports, workload, hosts, steps, per_push, probe)
+    }
+
+    /// Each push must be the next delivery of `workload`, under its source's id.
+    fn timed_over(
+        memory: &InMemoryPorts,
+        ports: &Ports,
         workload: &Workload,
         hosts: [Duration; 3],
         steps: [u64; 3],
@@ -166,10 +251,17 @@ mod burst {
             hosts[call].saturating_add(Duration::from_millis(per_push * pushed.get()))
         };
         let push = |source: &SourceId, arrival: &Arrival| {
+            let nth = usize::try_from(pushed.get()).expect("a push count fits usize");
+            let listed = &workload.deliveries[nth];
+            assert_eq!(
+                (source, arrival),
+                (&workload.sources[listed.source], &listed.arrival),
+                "push {nth} is delivery {nth} of the list"
+            );
             pushed.set(pushed.get() + 1);
             Ok(memory.intake().push(source, arrival.clone()))
         };
-        let reading = burst::drive(&memory.ports(), workload, &push, &host);
+        let reading = burst::drive(ports, workload, &push, &host);
         if reading.is_ok() {
             assert_eq!(calls.get(), 3, "the host's clock reads h0, h1 and h2");
         }
@@ -183,7 +275,8 @@ mod burst {
     #[test]
     fn driver_over_the_in_memory_ports() {
         let workload = workload();
-        let memory = InMemoryPorts::new(burst::SEED);
+        let memory = Arc::new(InMemoryPorts::new(burst::SEED));
+        let ports = acks(&memory, 1, |_, through| Some(through));
         let thirty = Position::new(30).expect("a position");
         let probe = |call: usize| {
             let acked: Vec<Position> = workload
@@ -213,7 +306,8 @@ mod burst {
             }
         };
         let hosts = millis([0, 1_500, 2_500]);
-        let reading = timed(&memory, &workload, hosts, [15, 1_118, 15], 1, &probe);
+        let steps = [15, 1_022, 15];
+        let reading = timed_over(&memory, &ports, &workload, hosts, steps, 1, &probe);
         let whole = Reading {
             stored: 1_920,
             duplicates: 640,
@@ -223,7 +317,8 @@ mod burst {
         assert_eq!(
             reading,
             Ok(whole),
-            "1,920 events over 2.5 s of the host, and 1,118 ms of the store"
+            "1,920 events over 2.5 s of the host, and 1,118 ms of the store: 1,022 at h1 and 1 at each of the \
+             96 acknowledgements"
         );
         let store = memory.record_store();
         assert_eq!(
@@ -327,13 +422,16 @@ mod burst {
         late.deliveries.retain(|delivery| delivery.source != 0);
         let mut empty = whole.clone();
         empty.deliveries.clear();
-        let mut alias = whole;
+        let mut alias = whole.clone();
         alias.sources[7] = alias.sources[6].clone();
+        let mut apart = whole;
+        apart.sources[6] = apart.sources[3].clone();
         let cases = [
             (far, Error::Source { delivery: 1 }),
             (late, Error::Start),
             (empty, Error::Start),
             (alias, Error::Alias { slot: 7 }),
+            (apart, Error::Alias { slot: 6 }),
         ];
         for (workload, refused) in cases {
             let memory = InMemoryPorts::new(burst::SEED);
@@ -406,6 +504,39 @@ mod burst {
         }
     }
 
+    /// The push of delivery `at` reaches the intake `copies` times; every other push reaches it once.
+    fn copying(
+        memory: &InMemoryPorts,
+        at: usize,
+        copies: usize,
+    ) -> impl Fn(&SourceId, &Arrival) -> Result<Position, PortError> {
+        let calls = Cell::new(0_usize);
+        move |source: &SourceId, arrival: &Arrival| {
+            let copies = if calls.replace(calls.get() + 1) == at {
+                copies
+            } else {
+                1
+            };
+            let mut last = Position::START;
+            for _ in 0..copies {
+                last = memory.intake().push(source, arrival.clone());
+            }
+            Ok(last)
+        }
+    }
+
+    /// `unrepeated` returns the first slot in `1..end - 1` that holds a distinct delivery which no delivery
+    /// before `end` repeats.
+    fn unrepeated(workload: &Workload, end: usize) -> usize {
+        assert!(end <= SLOTS, "the slots before {end} are source 0's");
+        let slots = &workload.deliveries[..end];
+        (1..end - 1)
+            .find(|&slot| {
+                slots[slot].repeats.is_none() && slots.iter().all(|d| d.repeats != Some(slot))
+            })
+            .expect("source 0 holds a distinct slot with no repeat")
+    }
+
     #[test]
     fn each_check_refuses_a_reading() {
         let host = Cell::new(0_u64);
@@ -413,6 +544,50 @@ mod burst {
             host.set(host.get() + 10);
             Duration::from_millis(host.get())
         };
+
+        let whole = workload();
+        let lost = unrepeated(&whole, SLOTS);
+        for (at, copies, stored, duplicates) in [(1, 2, 1_920, 641), (lost, 0, 1_919, 640)] {
+            let memory = InMemoryPorts::new(burst::SEED);
+            let push = copying(&memory, at, copies);
+            let reading = burst::drive(&memory.ports(), &whole, &push, &tick);
+            let counts = Error::Counts { stored, duplicates };
+            assert_eq!(reading, Err(counts), "delivery {at} pushed {copies} times");
+        }
+
+        let mut prefix = workload();
+        prefix.deliveries.truncate(64);
+        let astray = unrepeated(&prefix, 64);
+        let memory = InMemoryPorts::new(burst::SEED);
+        let calls = Cell::new(0_usize);
+        let push = |source: &SourceId, arrival: &Arrival| {
+            let source = if calls.replace(calls.get() + 1) == astray {
+                &prefix.sources[5]
+            } else {
+                source
+            };
+            Ok(memory.intake().push(source, arrival.clone()))
+        };
+        let reading = burst::drive(&memory.ports(), &prefix, &push, &tick);
+        assert_eq!(
+            reading,
+            Err(Error::Undelivered { source: 5 }),
+            "delivery {astray} of a prefix in source 0 went to source 5"
+        );
+
+        let memory = InMemoryPorts::new(burst::SEED);
+        let late = |call: usize| {
+            if call == 2 {
+                let arrival = prefix.deliveries[astray].arrival.clone();
+                memory.intake().push(&prefix.sources[5], arrival);
+            }
+        };
+        let reading = timed(&memory, &prefix, millis([0, 10, 50]), [1, 45, 1], 0, &late);
+        assert_eq!(
+            reading,
+            Err(Error::Undelivered { source: 5 }),
+            "a push reached source 5 at h2, after its take-in"
+        );
 
         let mut miscounted = workload();
         let slot = (1..SLOTS)
@@ -448,9 +623,51 @@ mod burst {
     }
 
     #[test]
-    fn an_earlier_pending_event_refuses_a_reading() {
+    fn an_acknowledgement_that_goes_astray_refuses_a_reading() {
+        type Rule = Box<dyn Fn(&SourceId, Position) -> Option<Position> + Send + Sync>;
         let whole = workload();
-        let memory = InMemoryPorts::new(burst::SEED);
+        let [short, end, past] = [319, 320, 321].map(|at| Position::new(at).expect("a position"));
+        let [lost, behind, ahead] = [3, 5, 6].map(|source| whole.sources[source].clone());
+        let ends = AtomicUsize::new(0);
+        let rules: [(usize, &str, Rule); 3] = [
+            (
+                3,
+                "every acknowledgement is lost",
+                Box::new(move |source, through| (*source != lost).then_some(through)),
+            ),
+            (
+                5,
+                "the acknowledgements stop one position short of the last push",
+                Box::new(move |source, through| {
+                    let last = *source == behind && through == end;
+                    Some(if last { short } else { through })
+                }),
+            ),
+            (
+                6,
+                "the acknowledgement behind the empty chunk runs one position past the last push",
+                Box::new(move |source, through| {
+                    let last = *source == ahead
+                        && through == end
+                        && ends.fetch_add(1, Ordering::Relaxed) == 1;
+                    Some(if last { past } else { through })
+                }),
+            ),
+        ];
+        for (source, what, rule) in rules {
+            let memory = Arc::new(InMemoryPorts::new(burst::SEED));
+            let ports = acks(&memory, 0, rule);
+            let hosts = millis([0, 10, 50]);
+            let reading = timed_over(&memory, &ports, &whole, hosts, [1, 45, 1], 0, &|_| {});
+            assert_eq!(
+                reading,
+                Err(Error::Unacknowledged { source }),
+                "source {source}: {what}"
+            );
+        }
+    }
+
+    fn stray(whole: &Workload) -> Transaction {
         let at = Timestamp::from_millis(1_800_000_000_000);
         let key = DeliveryKey::new("burst-earlier-delivery").expect("a delivery key");
         let event = Event::new(
@@ -462,10 +679,16 @@ mod burst {
             CompartmentId::of(whole.scopes[0]),
             at,
         );
-        let earlier = Transaction::new().put(Record::Event(event), Expect::Absent);
+        Transaction::new().put(Record::Event(event), Expect::Absent)
+    }
+
+    #[test]
+    fn an_earlier_pending_event_refuses_a_reading() {
+        let whole = workload();
+        let memory = InMemoryPorts::new(burst::SEED);
         memory
             .record_store()
-            .commit(earlier)
+            .commit(stray(&whole))
             .expect("the earlier event commits");
         let reading = timed(&memory, &whole, millis([0, 10, 50]), [1, 45, 1], 0, &|_| {});
         let refused = Error::Pending {
@@ -474,6 +697,29 @@ mod burst {
             stored: 240,
         };
         assert_eq!(reading, Err(refused));
+    }
+
+    #[test]
+    fn the_health_answers_follow_the_last_host_reading() {
+        let whole = workload();
+        let memory = InMemoryPorts::new(burst::SEED);
+        let at_h2 = |call: usize| {
+            if call == 2 {
+                let late = memory.record_store().commit(stray(&whole));
+                late.expect("the event commits at h2");
+            }
+        };
+        let reading = timed(&memory, &whole, millis([0, 10, 50]), [1, 45, 1], 0, &at_h2);
+        let refused = Error::Pending {
+            source: 0,
+            pending: 241,
+            stored: 240,
+        };
+        assert_eq!(
+            reading,
+            Err(refused),
+            "a health answer read after h2 counts an event committed at h2"
+        );
     }
 
     #[test]
@@ -540,8 +786,9 @@ mod burst {
     #[cfg(feature = "intake-spool")]
     mod disk {
         use std::collections::BTreeMap;
+        use std::ffi::OsString;
         use std::fs::{self, DirBuilder, Permissions};
-        use std::io::ErrorKind;
+        use std::io::{self, ErrorKind, Write};
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
         use std::path::{Path, PathBuf};
         use std::process::ExitCode;
@@ -552,7 +799,7 @@ mod burst {
         use tod_core::records::{CompartmentId, ContentHash};
         use tod_intake_spool::IntakeSpool;
 
-        use super::workload;
+        use super::{hex, workload};
 
         const PREFIX_STORED: usize = 54;
         const PREFIX_REPEATED: usize = 10;
@@ -580,6 +827,118 @@ mod burst {
 
         fn planted(file: &Path) -> bool {
             fs::read(file).is_ok_and(|bytes| bytes == b"sentinel")
+        }
+
+        fn names(dir: &Path) -> Vec<OsString> {
+            let entries = fs::read_dir(dir).expect("the directory lists");
+            entries
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect()
+        }
+
+        /// Each write lists `scratch`, where the bench holds its run's directory until the line is out.
+        struct Looking<'a> {
+            scratch: &'a Path,
+            runs: Vec<(String, u32, Vec<OsString>)>,
+            bytes: Vec<u8>,
+        }
+
+        impl Write for Looking<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                for name in names(self.scratch) {
+                    let run = self.scratch.join(&name);
+                    let mode = fs::symlink_metadata(&run)?.permissions().mode() & 0o7777;
+                    let mut blobs = names(&run.join("stores").join("blobs"));
+                    blobs.sort();
+                    let seen = (name.to_string_lossy().into_owned(), mode, blobs);
+                    if !self.runs.contains(&seen) {
+                        self.runs.push(seen);
+                    }
+                }
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn a_whole_burst_writes_one_line_and_removes_its_run() {
+            let case = new_dir("burst-whole");
+            let scratch = case.join("scratch");
+            private(&scratch);
+            let mut out = Looking {
+                scratch: &scratch,
+                runs: Vec::new(),
+                bytes: Vec::new(),
+            };
+            let exit = burst::bench_into("oldest_pending_age", &scratch, &mut out);
+            assert_eq!(exit, ExitCode::SUCCESS);
+            let text = String::from_utf8(out.bytes).expect("the line is text");
+            let value = text
+                .strip_prefix(r#"tod-measure {"measure": "oldest_pending_age", "value": "#)
+                .and_then(|rest| rest.strip_suffix("}\n"))
+                .unwrap_or_else(|| panic!("one line of the measure: {text:?}"));
+            let age: f64 = value.parse().expect("the value is a number");
+            assert!(age.is_finite() && age > 0.0, "{age}");
+            let [(name, mode, blobs)] = &out.runs[..] else {
+                panic!(
+                    "the line is written beside one run directory: {:?}",
+                    out.runs
+                );
+            };
+            let millis = name
+                .strip_prefix(&format!("oldest_pending_age-{}-", std::process::id()))
+                .unwrap_or_else(|| panic!("the measure and the process id name the run: {name}"));
+            assert!(
+                millis.len() == 13 && millis.bytes().all(|byte| byte.is_ascii_digit()),
+                "a time in milliseconds ends the run's name: {name}"
+            );
+            assert_eq!(*mode, 0o700, "the run's directory is its owner's alone");
+            for scope in workload().scopes {
+                let file = OsString::from(format!("{}.db", hex(&scope.to_bytes())));
+                assert!(
+                    blobs.contains(&file),
+                    "the blob store holds seed 0's compartment {file:?}: {blobs:?}"
+                );
+            }
+            assert!(
+                names(&scratch).is_empty(),
+                "the bench removed the run it made"
+            );
+            fs::remove_dir(&scratch).expect("the scratch directory is removed");
+            fs::remove_dir(&case).expect("the case's directory is removed");
+        }
+
+        #[test]
+        fn remove_takes_the_listed_names_and_leaves_any_other() {
+            let workload = workload();
+            let run = new_dir("burst-by-name");
+            let spool = run.join("spool");
+            private(&spool);
+            let main = spool.join(tod_intake_spool::FILE_NAME);
+            let log = spool.join(format!("{}-wal", tod_intake_spool::FILE_NAME));
+            let inner = spool.join("unlisted");
+            let outer = run.join("unlisted");
+            for file in [&main, &log, &inner, &outer] {
+                plant(file);
+            }
+            let refused = Err(Error::Cleanup(ErrorKind::DirectoryNotEmpty));
+            assert_eq!(burst::remove(&run, &workload), refused);
+            assert!(
+                !main.exists() && !log.exists(),
+                "the spool's file and its log are gone"
+            );
+            assert!(planted(&inner) && planted(&outer));
+            fs::remove_file(&inner).expect("the spool's unlisted file is removed");
+            assert_eq!(burst::remove(&run, &workload), refused);
+            assert!(!spool.exists(), "the empty spool directory is gone");
+            assert!(planted(&outer));
+            fs::remove_file(&outer).expect("the run's unlisted file is removed");
+            assert_eq!(burst::remove(&run, &workload), Ok(()));
+            assert!(!run.exists(), "the run's directory is gone");
         }
 
         #[test]
@@ -683,14 +1042,12 @@ mod burst {
             let scratch = case.join("scratch");
             private(&scratch);
             for name in ["", "burst", "burst_intakes", "hot_bytes", "../burst_intake"] {
-                assert_eq!(burst::bench(name, &scratch), ExitCode::FAILURE, "{name:?}");
+                let mut out = Vec::new();
+                let exit = burst::bench_into(name, &scratch, &mut out);
+                assert_eq!(exit, ExitCode::FAILURE, "{name:?}");
+                assert!(out.is_empty(), "a refused bench writes no line: {name:?}");
             }
-            let names = |dir: &Path| -> Vec<_> {
-                let entries = fs::read_dir(dir).expect("the directory lists");
-                entries
-                    .map(|entry| entry.expect("an entry").file_name())
-                    .collect()
-            };
+            assert_eq!(burst::bench("burst", &scratch), ExitCode::FAILURE);
             assert!(
                 names(&scratch).is_empty(),
                 "a refused bench made no directory"
