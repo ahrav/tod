@@ -60,6 +60,26 @@ fn the_binary_replays_both_acceptance_cases_outside_the_normal_schedule() {
     }
 }
 
+/// With no `--case` the binary runs the cases of `cases::all()` in list order and no acceptance case of
+/// `replay_cases`, and each line it prints equals the line of that case run in process.
+#[test]
+fn the_binary_runs_its_listed_cases_alone_where_no_case_is_named() {
+    let output = Command::new(env!("CARGO_BIN_EXE_tod-sim"))
+        .args(["--seed", "0"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listed: Vec<String> = cases::all()
+        .iter()
+        .map(|case| (case.run)(0, Oracle::On).line())
+        .collect();
+    assert_eq!(report_lines(&output.stdout), listed);
+}
+
 #[test]
 fn invalid_replay_arguments_are_refused_without_running_a_case() {
     let mut cases = vec![

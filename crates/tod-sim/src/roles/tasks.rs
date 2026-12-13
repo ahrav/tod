@@ -694,13 +694,15 @@ mod tests {
     use crate::report::FailureId;
     use crate::roles::faults::grant_delivery;
     use crate::roles::fixture::{
-        another, before_calls, past, planned, row_event, step_and_dispatch, step_to,
+        another, before_calls, methods_since, past, planned, row_event, starts, step_and_dispatch,
+        step_to,
     };
     use crate::scenarios::tasks::{I2, I2_SHAPE};
     use crate::world::World;
-    use crate::world::testing::{A, B, Rig, START, rig};
+    use crate::world::testing::{A, B, Rig, START, arrival, put_again, rig, source};
+    use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
-    use tod_core::predicates::ExpectedWork;
+    use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
     use tod_core::records::WorkerId;
     use tod_kernel::Kernel;
 
@@ -750,6 +752,12 @@ mod tests {
     /// The entry that grants `slot`'s next `method` call `ApplyAndFail`.
     fn lose(slot: SlotId, method: Method) -> Ahead {
         let grant = move |engine: &Scripted, nth| engine.grant(slot, nth, Grant::ApplyAndFail);
+        (method, Box::new(grant))
+    }
+
+    /// The entry that grants `slot`'s next `method` call `FailBefore`.
+    fn refuse(slot: SlotId, method: Method) -> Ahead {
+        let grant = move |engine: &Scripted, nth| engine.grant(slot, nth, Grant::FailBefore);
         (method, Box::new(grant))
     }
 
@@ -1124,6 +1132,231 @@ mod tests {
                     "{closing:?}, {state:?}, exact={exact}"
                 );
             }
+        }
+    }
+
+    /// A slot on a planned task whose first `dispatch` wrote at the destination and lost its answer: the
+    /// operation is `Unknown` beside a held write.
+    fn lost_answer(rig: &Rig, slot: &mut SlotContext) -> (ExpectedWork, TaskId, OperationId) {
+        let (expected, task) = planned(rig, slot);
+        assert_eq!(claim(slot, &expected), Ok(Did::Acted));
+        grant_delivery(rig, Grant::ApplyAndFail);
+        let state = step_and_dispatch(rig, slot, task, &expected.tasks[0].rows[0]);
+        assert_eq!(state, OperationState::Unknown);
+        let id = rig.shared.world.task_operations(task)[0].id;
+        (expected, task, id)
+    }
+
+    /// While a task of the cancel set is not `Cancelled`, the host step makes no receipt call for its held
+    /// write. Behind the planned cancel the closing verb confirms the operation and counts row 4's witness.
+    #[test]
+    fn a_planned_cancel_write_takes_its_receipt_behind_the_cancel() {
+        for (closing, counter) in [
+            (Closing::RecordReceipt, witness::ROW_4_RECORD_RECEIPT),
+            (Closing::Reconcile, witness::ROW_4_RECONCILE),
+        ] {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (expected, task, id) = lost_answer(&rig, &mut slot);
+            let mut host = Host::new(plan(expected, Some(closing)));
+            let calls = before_calls(&rig, A);
+            assert_eq!(host.receipt(&mut slot), Ok(Did::Idle), "{closing:?}");
+            assert_eq!(before_calls(&rig, A), calls, "{closing:?}: a port call");
+            assert_eq!(stored(&world, id).state, OperationState::Unknown);
+            assert_eq!(host.cancel(&mut slot), Ok(Did::Acted), "{closing:?}");
+            let state = world.task(task).map(|held| held.state);
+            assert_eq!(state, Some(TaskState::Cancelled), "{closing:?}");
+            assert_eq!(host.receipt(&mut slot), Ok(Did::Acted), "{closing:?}");
+            assert_eq!(stored(&world, id).state, Confirmed, "{closing:?}");
+            assert_eq!(slot.counters().get(counter), Some(&1), "{closing:?}");
+            rig.engine.release();
+        }
+    }
+
+    /// A held write of a task outside the cancel set takes a late receipt by `reconcile`, which looks the write
+    /// up, or by `record_receipt`, as the slot draws. Each verb confirms the operation with the held receipt and
+    /// counts no witness of row 4.
+    #[test]
+    fn a_late_receipt_is_reconcile_or_record_receipt_by_the_slot_s_draw() {
+        let mut verbs = BTreeSet::new();
+        for stream in 0..8 {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = SlotContext::new(A, rig.shared.clone(), InMemoryEntropy::new(stream), 0);
+            let (expected, _, id) = lost_answer(&rig, &mut slot);
+            let receipt = receipt_of(&world.snapshot(), &stored(&world, id));
+            assert!(receipt.is_some(), "stream {stream}: a held write");
+            let mut host = Host::new(plan(expected, None));
+            let first = before_calls(&rig, A);
+            assert_eq!(host.receipt(&mut slot), Ok(Did::Acted), "stream {stream}");
+            let looked = methods_since(&rig, A, first).any(|method| method == Method::Lookup);
+            let drawn = (A, KIND_RECEIPT_VERB, u64::from(looked));
+            assert!(
+                rig.decisions().contains(&drawn),
+                "stream {stream}: {drawn:?}"
+            );
+            let held = stored(&world, id);
+            assert_eq!((held.state, &held.receipt), (Confirmed, &receipt));
+            assert!(slot.counters().is_empty(), "stream {stream}");
+            verbs.insert(looked);
+            rig.engine.release();
+        }
+        assert_eq!(verbs, BTreeSet::from([false, true]), "the verbs drawn");
+    }
+
+    /// The first `dispatch` applies its mark and writes at the destination, and the commit of its outcome is
+    /// refused, so the operation stands `Dispatched` beside a held write. For a task outside the cancel set the
+    /// run step's next `dispatch` looks the write up and confirms it. For a task of the cancel set the run step
+    /// is idle on it, and the closing verb confirms it behind the cancel.
+    #[test]
+    fn a_dispatched_operation_with_a_held_write_is_the_closing_verb_s_in_the_cancel_set() {
+        for closing in [None, Some(Closing::RecordReceipt), Some(Closing::Reconcile)] {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+            let expected = ExpectedWork::new(vec![planned]);
+            let plan = plan(expected.clone(), closing);
+            let mut run = Run::new(Arc::clone(&plan), Sending::default());
+            assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+            let id = step_to(&rig, &mut slot, task, &expected.tasks[0].rows[0]);
+            let mark: Ahead = (Method::Commit, Box::new(|_, _| ()));
+            script(&rig, A, vec![mark, refuse(A, Method::Commit)]);
+            assert_eq!(run.dispatch(&mut slot), Ok(Did::Acted), "{closing:?}");
+            let held = stored(&world, id);
+            assert_eq!(held.state, Dispatched, "{closing:?}: the outcome commit");
+            assert!(world.holds_write(&held), "{closing:?}: a held write");
+            let Some(closing) = closing else {
+                assert_eq!(run.dispatch(&mut slot), Ok(Did::Acted));
+                assert_eq!(stored(&world, id).state, Confirmed);
+                rig.engine.release();
+                continue;
+            };
+            assert_eq!(run.dispatch(&mut slot), Ok(Did::Idle), "{closing:?}");
+            assert_eq!(stored(&world, id).state, Dispatched, "{closing:?}");
+            let mut host = Host::new(plan);
+            assert_eq!(host.cancel(&mut slot), Ok(Did::Acted), "{closing:?}");
+            assert_eq!(host.receipt(&mut slot), Ok(Did::Acted), "{closing:?}");
+            assert_eq!(stored(&world, id).state, Confirmed, "{closing:?}");
+            let counter = match closing {
+                Closing::RecordReceipt => witness::ROW_4_RECORD_RECEIPT,
+                Closing::Reconcile => witness::ROW_4_RECONCILE,
+            };
+            assert_eq!(slot.counters().get(counter), Some(&1), "{closing:?}");
+            rig.engine.release();
+        }
+    }
+
+    /// The run step dispatches a row's operation behind the row's step. An intent requested ahead stays
+    /// `Intended` until its step names it again, and that step alone counts `step.named_stored`.
+    #[test]
+    fn a_row_s_operation_is_dispatched_behind_its_step_in_both_forms() {
+        for ahead in [true, false] {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+            let expected = ExpectedWork::new(vec![planned]);
+            let mut run = Run::new(plan(expected.clone(), None), Sending::default());
+            assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+            let event = row_event(&rig, task, &expected.tasks[0].rows[0]);
+            if ahead {
+                assert_eq!(ask(&mut run, &mut slot, None), Ok(Did::Acted));
+            }
+            let states = |world: &World| -> Vec<OperationState> {
+                let held = world.task_operations(task);
+                held.iter().map(|held| held.state).collect()
+            };
+            let requested = if ahead { vec![Intended] } else { Vec::new() };
+            assert_eq!(states(&world), requested, "ahead={ahead}");
+            assert_eq!(run.dispatch(&mut slot), Ok(Did::Idle), "ahead={ahead}");
+            assert_eq!(states(&world), requested, "ahead={ahead}: no dispatch");
+            assert_eq!(ask(&mut run, &mut slot, Some(event)), Ok(Did::Acted));
+            let named = slot.counters().get(witness::NAMED_STORED).copied();
+            assert_eq!(named.unwrap_or(0), u64::from(ahead), "ahead={ahead}");
+            assert_eq!(states(&world), [Intended], "ahead={ahead}: the step");
+            assert_eq!(run.dispatch(&mut slot), Ok(Did::Acted), "ahead={ahead}");
+            assert_eq!(states(&world), [Confirmed], "ahead={ahead}");
+            rig.engine.release();
+        }
+    }
+
+    /// The host step binds a first row's event that is stored unbound, once: with no event stored and with the
+    /// event bound it is idle and starts no `bind`.
+    #[test]
+    fn the_host_binds_a_first_row_s_event_that_is_not_bound() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let row = Row::new(delivery(0, 0), RowKind::Effect(destination(0)));
+        let expected = ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]);
+        let mut host = Host::new(plan(expected, None));
+        let binds = |rig: &Rig| starts(rig, A, |verb| matches!(verb, Verb::Bind(_)));
+        assert_eq!(host.bind(&mut slot), Ok(Did::Idle), "no event stored");
+        world.push(0, arrival("t0r0"));
+        let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        assert_eq!(taken.map(|taken| taken.stored.len()), Ok(1));
+        let bound = |world: &World| {
+            let snapshot = world.snapshot();
+            event_at(&snapshot, &delivery(0, 0)).and_then(|event| event.task)
+        };
+        assert_eq!(bound(&world), None);
+        assert_eq!(host.bind(&mut slot), Ok(Did::Acted));
+        let task = bound(&world);
+        assert!(task.is_some_and(|task| world.task(task).is_some()));
+        assert_eq!(binds(&rig), 1);
+        assert_eq!(host.bind(&mut slot), Ok(Did::Idle), "the event is bound");
+        assert_eq!((binds(&rig), bound(&world)), (1, task));
+        rig.engine.release();
+    }
+
+    /// Where the run enables `duplicate`, the host step records the receipt of a `Confirmed` operation once
+    /// more and counts `fault.receipt_again`. It reports the word where the stored operation moved inside the
+    /// call, here by a put nested ahead of the verb's first port call, and reports none where the operation
+    /// stands as stored.
+    #[test]
+    fn a_receipt_recorded_again_reports_duplicate_where_the_operation_moved() {
+        for moved in [false, true] {
+            let mut rig = rig();
+            rig.shared.words.insert(Word::Duplicate);
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (expected, task) = planned(&rig, &mut slot);
+            assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+            let row = &expected.tasks[0].rows[0];
+            assert_eq!(step_and_dispatch(&rig, &mut slot, task, row), Confirmed);
+            let id = world.task_operations(task)[0].id;
+            if moved {
+                let host = Arc::clone(&world);
+                rig.engine.nest(A, before_calls(&rig, A), move || {
+                    put_again(&host, &Key::Operation(id));
+                });
+            }
+            let before = stored(&world, id);
+            let mut host = Host::new(plan(expected, None));
+            assert_eq!(host.receipt(&mut slot), Ok(Did::Acted), "moved={moved}");
+            assert!(
+                rig.engine.unused().is_empty(),
+                "moved={moved}: the nested put"
+            );
+            assert_eq!(stored(&world, id), before, "moved={moved}");
+            let again = slot.counters().get(witness::RECEIPT_AGAIN).copied();
+            assert_eq!(again, Some(1), "moved={moved}");
+            let words = if moved {
+                vec![Word::Duplicate]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                slot.take_changed(),
+                words.into_iter().collect(),
+                "moved={moved}"
+            );
+            assert_eq!(host.receipt(&mut slot), Ok(Did::Idle), "moved={moved}");
+            rig.engine.release();
         }
     }
 }
