@@ -99,9 +99,8 @@ fn the_binarys_body_runs_the_nested_panic_in_process_and_returns_failure() {
     }
 }
 
-/// The binary preserves the exit status and the report line on standard output when writes to standard error fail.
 #[test]
-fn a_refused_standard_error_leaves_the_exit_status_and_the_report_line() {
+fn one_report_line_in_process_and_none_for_a_refused_command_line_with_standard_error_full() {
     for (seed, code) in [(0, 0), (1, 1)] {
         let expected = (NESTED_PANIC.run)(seed, Oracle::On);
         assert_eq!(
