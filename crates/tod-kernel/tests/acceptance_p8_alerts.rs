@@ -42,6 +42,7 @@ struct CountedBlobs {
     inner: Arc<dyn BlobStore>,
     puts: AtomicUsize,
     fail_at: AtomicUsize,
+    before_get: Mutex<Option<Hook>>,
 }
 
 impl BlobStore for CountedBlobs {
@@ -61,6 +62,10 @@ impl BlobStore for CountedBlobs {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
+        let hook = locked(&self.before_get).take();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.inner.get(compartment, hash)
     }
 }
@@ -86,6 +91,7 @@ impl World {
             inner: ports.blob_store.clone(),
             puts: AtomicUsize::new(0),
             fail_at: AtomicUsize::new(0),
+            before_get: Mutex::new(None),
         });
         ports.entropy = entropy.clone();
         ports.blob_store = blobs.clone();
@@ -117,6 +123,10 @@ impl World {
 
     fn puts(&self) -> usize {
         self.blobs.puts.load(Ordering::SeqCst)
+    }
+
+    fn before_blob_get(&self, hook: impl FnOnce() + Send + 'static) {
+        *locked(&self.blobs.before_get) = Some(Box::new(hook));
     }
 
     fn now(&self) -> Timestamp {
@@ -2181,6 +2191,7 @@ mod acceptance {
             let held = stream.index(62);
             // The mark's leaf occupies `chain[60]`, so `stream.index(60)` selects an ancestor.
             let ancestor = stream.index(60);
+            let grown = format!("grown {}", stream.draw());
             // `chain(n)` gives `n + 1` scopes with the root: bind takes 61 and refuses 62.
             for (depth, binds) in [(60, true), (61, false)] {
                 let world = World::new();
@@ -2318,6 +2329,86 @@ mod acceptance {
             );
             let sends = world.rig.ports.destination().sends(&tracker());
             assert_eq!(sends, vec![operation]);
+
+            // The first mark commits over two scopes and its delivery fails. A fixture commit then re-parents
+            // the leaf under 59 further scopes, so the send again's mark holds 61 scope checks.
+            let world = World::new();
+            let chain = world.chain(59);
+            let leaf = world.scope_id();
+            world.put_scope(leaf, Some(chain[0]));
+            let lease = world.kernel().claim(world.task_in(leaf)).unwrap();
+            let request = world.effect("deep", &grown);
+            let operation = world.kernel().request_effect(&lease, request).unwrap();
+            world.rig.destination.fail_next(PortErrorKind::Unavailable);
+            let sent = world.kernel().dispatch(&lease, operation);
+            assert_eq!(sent, Err(KernelError::Unavailable), "the first mark fit");
+            assert_eq!(world.rig.destination.faults_ran(), 1, "the delivery failed");
+            assert!(world.rig.ports.destination().writes(&tracker()).is_empty());
+            let (mut deep, _) = world.scope(leaf).unwrap();
+            deep.parent = chain.last().copied();
+            world.rig.put(Record::Scope(deep));
+            let before = world.operation(operation);
+            assert_eq!(before.0, OperationState::Dispatched);
+            let verbs_from = |log: usize| -> Vec<&'static str> {
+                let calls = world.rig.destination.log();
+                calls[log..].iter().map(|call| call.verb).collect()
+            };
+
+            let (rows, log) = (
+                support::snapshot(world.observer()),
+                world.rig.destination.log().len(),
+            );
+            let sent = world.kernel().dispatch(&lease, operation);
+            assert_eq!(sent, Err(KernelError::TooLarge), "61 scopes that stand");
+            assert_eq!(verbs_from(log), ["lookup"], "one lookup and no delivery");
+            assert_eq!(support::snapshot(world.observer()), rows, "no row moves");
+
+            // A peer pauses the store inside the payload read, which follows the lookup and precedes the
+            // recheck of the oversized mark.
+            let pause = world.pause_hook(ScopeId::STORE);
+            let seen = Arc::new(Mutex::new(None));
+            let (into, watch) = (seen.clone(), world.rig.worker_store());
+            let destination = world.rig.destination.clone();
+            let logged = world.rig.destination.log().len();
+            world.before_blob_get(move || {
+                pause();
+                let calls = destination.log();
+                let verbs: Vec<&'static str> =
+                    calls[logged..].iter().map(|call| call.verb).collect();
+                *locked(&into) = Some((verbs, support::snapshot(&watch)));
+            });
+            let attempts = world.store.commit_attempts().len();
+            let sent = world.kernel().dispatch(&lease, operation);
+            let (at_the_pause, paused) = locked(&seen).take().expect("the hook fired");
+            assert_eq!(
+                at_the_pause,
+                ["lookup"],
+                "the pause lands behind the lookup"
+            );
+            assert_eq!(
+                sent,
+                Err(KernelError::Contended),
+                "a send again whose oversized mark meets a pause behind its lookup answers Contended"
+            );
+            assert_eq!(verbs_from(logged), ["lookup"], "one lookup and no delivery");
+            assert_eq!(
+                support::snapshot(world.observer()),
+                paused,
+                "the call stores nothing behind the peer's pause"
+            );
+            assert_eq!(world.operation(operation), before, "no mark is stored");
+            assert_eq!(
+                world.store.commit_attempts().len(),
+                attempts,
+                "the raced call tries no commit"
+            );
+            world.refused(&lease, operation);
+            assert_eq!(
+                world.store.commit_attempts().len(),
+                attempts,
+                "the next call answers the denial and tries no commit"
+            );
+            assert_eq!(world.operation(operation), before, "no mark is stored");
         }
 
         #[test]

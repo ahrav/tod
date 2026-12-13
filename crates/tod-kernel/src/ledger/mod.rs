@@ -273,7 +273,11 @@ impl Kernel {
         };
         // A mark too large to commit is refused only from rows that held their versions together.
         if transaction.len() + 1 > TRANSACTION_BOUND && !self.unchanged(&rows)? {
-            return Ok(Plan::Retry);
+            return if first {
+                Ok(Plan::Retry)
+            } else {
+                Err(KernelError::Contended)
+            };
         }
         let put = Record::Operation(operation);
         let transaction = transaction.put(put, Expect::Version(version));
