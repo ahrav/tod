@@ -134,6 +134,8 @@ mod acceptance {
             },
         }
 
+        type Replies = Mutex<BTreeMap<SourceId, VecDeque<Option<PortError>>>>;
+
         /// The wiring's own intake behind a script: a source named in `reads` holds the replies of its next
         /// reads in order, an error to return once, whatever the read's `after`, or `None` for a read that goes
         /// through; `acks` scripts each source's acknowledgements in call order.
@@ -141,8 +143,8 @@ mod acceptance {
         /// gives; the cases use it because the kernel stores every returned error alike (EX-FAIL).
         struct Scripted {
             inner: Arc<dyn Intake>,
-            reads: Mutex<BTreeMap<SourceId, VecDeque<Option<PortError>>>>,
-            acks: Mutex<BTreeMap<SourceId, VecDeque<Option<PortError>>>>,
+            reads: Replies,
+            acks: Replies,
             faults: Mutex<usize>,
             calls: Mutex<Vec<Call>>,
         }
@@ -183,11 +185,7 @@ mod acceptance {
                 *lock(&self.faults)
             }
 
-            fn scripted(
-                &self,
-                replies: &Mutex<BTreeMap<SourceId, VecDeque<Option<PortError>>>>,
-                source: &SourceId,
-            ) -> Option<PortError> {
+            fn scripted(&self, replies: &Replies, source: &SourceId) -> Option<PortError> {
                 let reply = lock(replies).get_mut(source).and_then(VecDeque::pop_front);
                 let error = reply.flatten();
                 *lock(&self.faults) += usize::from(error.is_some());
@@ -410,6 +408,18 @@ mod acceptance {
                 ids
             }
 
+            fn source_ids(&self, source: &SourceId) -> Vec<EventId> {
+                let events = self.events().into_iter();
+                let own = events.filter(|event| event.delivery_id.source() == source);
+                let mut ids: Vec<EventId> = own.map(|event| event.id).collect();
+                ids.sort_unstable();
+                ids
+            }
+
+            fn positions(&self, source: &SourceId) -> [Position; 2] {
+                [self.cursor(source).position, self.acked(source)]
+            }
+
             fn acked(&self, source: &SourceId) -> Position {
                 self.ports.intake().acked(source)
             }
@@ -495,6 +505,22 @@ mod acceptance {
         fn sorted(mut outcome: IntakeOutcome) -> IntakeOutcome {
             outcome.stored.sort_unstable();
             outcome
+        }
+
+        fn named(answers: &[&Result<IntakeOutcome, KernelError>]) -> Vec<EventId> {
+            let outcomes = answers.iter().filter_map(|answer| answer.as_ref().ok());
+            let mut ids: Vec<EventId> = outcomes.flat_map(|o| o.stored.clone()).collect();
+            ids.sort_unstable();
+            ids
+        }
+
+        fn drained(source: &SourceId, after: Position, last: Position) -> [Call; 4] {
+            [
+                read_of(source, after),
+                ack_of(source, last),
+                read_of(source, last),
+                ack_of(source, last),
+            ]
         }
 
         fn read_of(source: &SourceId, after: Position) -> Call {
@@ -908,10 +934,7 @@ mod acceptance {
 
                     // A failed read in a call's second chunk: the first chunk stays stored and acknowledged, the
                     // cursor stands at its end with its good check, and the failure is stored as a first read's is.
-                    let ends: Vec<Position> = second
-                        .iter()
-                        .map(|key| world.push(&ci, arrival(key, key.as_bytes())))
-                        .collect();
+                    let ends = world.push_keys(&ci, &second);
                     world.advance(gap);
                     let (before, events) = (world.cursor(&ci), world.events().len());
                     world.intake.forget_calls();
@@ -919,21 +942,10 @@ mod acceptance {
                     let taken = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
                     let chunk_end = ends[COMMIT - 1];
                     let first = world.ids(&ci, &second[..COMMIT]);
-                    let expected = IntakeOutcome::new(first.clone(), 0, chunk_end);
+                    let expected = IntakeOutcome::new(first, 0, chunk_end);
                     assert_eq!(taken, Ok(expected), "the first chunk's ids at its end");
-                    let read = |after| Call::Read {
-                        source: ci.clone(),
-                        after,
-                        max: COMMIT,
-                    };
-                    let ack = Call::Ack {
-                        source: ci.clone(),
-                        through: chunk_end,
-                    };
-                    assert_eq!(
-                        world.intake.calls(),
-                        [read(before.position), ack, read(chunk_end)]
-                    );
+                    let (read, ack) = (read_of(&ci, before.position), ack_of(&ci, chunk_end));
+                    assert_eq!(world.intake.calls(), [read, ack, read_of(&ci, chunk_end)]);
                     let failure = IntakeFailure::new(world.now(), error.clone());
                     let expected = SourceCursor {
                         position: chunk_end,
@@ -949,14 +961,15 @@ mod acceptance {
                     world.intake.fail_next_read(&ci, error.clone());
                     let again = world.kernel.intake(&ci, 2 * COMMIT);
                     assert_eq!(again, Err(KernelError::SourceUnreadable));
-                    assert_eq!(world.intake.calls(), [read(chunk_end)]);
+                    assert_eq!(world.intake.calls(), [read_of(&ci, chunk_end)]);
                     assert_eq!(world.events().len(), events + COMMIT, "nothing more stored");
+                    world.intake.forget_calls();
                     let rest = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
                     let last = *ends.last().unwrap();
                     let later = world.ids(&ci, &second[COMMIT..]);
-                    assert_eq!(rest, Ok(IntakeOutcome::new(later.clone(), 0, last)));
-                    let mut named = [first, later].concat();
-                    named.sort_unstable();
+                    assert_eq!(rest, Ok(IntakeOutcome::new(later, 0, last)));
+                    assert_eq!(world.intake.calls(), drained(&ci, chunk_end, last));
+                    let named = named(&[&taken, &again, &rest]);
                     assert_eq!(named, world.ids(&ci, &second), "each id in one answer");
                 }
             });
@@ -1375,17 +1388,20 @@ mod acceptance {
                         "an unregistered source is never read"
                     );
 
-                    world.push_keys(&ci, &taken);
+                    let pushed = *world.push_keys(&ci, &taken).last().unwrap();
                     // Losing the first chunk's acknowledgement leaves the acknowledged position at `Position::START`
                     // until the empty read retries the acknowledgement.
                     let lost =
                         PortError::new(PortErrorKind::Unavailable, "the acknowledgement is lost");
                     world.intake.lose_next_ack(&ci, lost);
                     let unacknowledged = world.kernel.intake(&ci, COMMIT).map(sorted);
-                    let position = world.cursor(&ci).position;
-                    let expected = IntakeOutcome::new(world.ids(&ci, &taken), 0, position);
+                    let expected = IntakeOutcome::new(world.ids(&ci, &taken), 0, pushed);
                     assert_eq!(unacknowledged, Ok(expected), "the taken ids at the cursor");
-                    assert!(position > Position::START, "the cursor moved");
+                    assert_eq!(world.intake.faults(), 1, "the acknowledgement was lost");
+                    let calls = [read_of(&ci, Position::START), ack_of(&ci, pushed)];
+                    assert_eq!(world.intake.calls(), calls);
+                    let position = world.cursor(&ci).position;
+                    assert_eq!(position, pushed, "the cursor moved");
                     assert_eq!(
                         world.events().len(),
                         taken.len(),
@@ -1430,6 +1446,8 @@ mod acceptance {
             );
         }
 
+        /// If the second chunk's commit stays contended, `intake` returns `Ok` with the first chunk's ids and end,
+        /// and the next call returns `Contended` while the conflicts last.
         #[test]
         fn a_contended_commit_behind_a_committed_chunk() {
             run("a_contended_commit_behind_a_committed_chunk", |stream| {
@@ -1444,33 +1462,23 @@ mod acceptance {
                 let store = world.hooked();
                 let kernel = world.kernel_over(store.clone(), 4);
                 let conflict = Err(CommitError::Conflict(Key::SourceCursor(ci.clone())));
-                let reads = |calls: &[Call]| {
-                    let read = |call: &&Call| matches!(call, Call::Read { .. });
-                    calls.iter().filter(read).count()
-                };
                 for _ in 0..PLANS {
                     store.before_commit(world.peer_put_of_cursor(&ci));
                 }
                 store.before_commit(|| {});
                 let first = kernel.intake(&ci, 2 * COMMIT).map(sorted);
                 let ahead = world.ids(&ci, &keys[..COMMIT]);
-                assert_eq!(first, Ok(IntakeOutcome::new(ahead.clone(), 0, chunk_end)));
+                assert_eq!(first, Ok(IntakeOutcome::new(ahead, 0, chunk_end)));
                 let mut attempts = vec![Ok(())];
                 attempts.extend(vec![conflict.clone(); PLANS]);
                 assert_eq!(store.commit_attempts(), attempts);
                 assert_eq!(store.ran().before_commit, PLANS + 1);
-                let calls = world.intake.calls();
-                assert_eq!(reads(&calls), PLANS + 1, "{calls:?}");
-                assert_eq!(
-                    calls[..2],
-                    [read_of(&ci, Position::START), ack_of(&ci, chunk_end)]
-                );
+                let mut calls = vec![read_of(&ci, Position::START), ack_of(&ci, chunk_end)];
+                calls.extend(vec![read_of(&ci, chunk_end); PLANS]);
+                assert_eq!(world.intake.calls(), calls);
                 let events = world.events();
                 assert_eq!(events.len(), COMMIT);
-                assert_eq!(
-                    [world.cursor(&ci).position, world.acked(&ci)],
-                    [chunk_end; 2]
-                );
+                assert_eq!(world.positions(&ci), [chunk_end; 2]);
 
                 world.intake.forget_calls();
                 for _ in 0..PLANS {
@@ -1484,18 +1492,18 @@ mod acceptance {
                 let calls = world.intake.calls();
                 assert_eq!(calls, vec![read_of(&ci, chunk_end); PLANS]);
                 assert_eq!(world.events(), events);
-                assert_eq!(
-                    [world.cursor(&ci).position, world.acked(&ci)],
-                    [chunk_end; 2]
-                );
+                assert_eq!(world.positions(&ci), [chunk_end; 2]);
 
+                world.intake.forget_calls();
                 let rest = kernel.intake(&ci, 2 * COMMIT).map(sorted);
                 let behind = world.ids(&ci, &keys[COMMIT..]);
-                assert_eq!(rest, Ok(IntakeOutcome::new(behind.clone(), 0, last)));
-                assert_eq!([world.cursor(&ci).position, world.acked(&ci)], [last; 2]);
-                let mut named = [ahead, behind].concat();
-                named.sort_unstable();
-                assert_eq!(named, world.ids(&ci, &keys), "each id in one answer");
+                assert_eq!(rest, Ok(IntakeOutcome::new(behind, 0, last)));
+                attempts.extend([Ok(()), Ok(())]);
+                assert_eq!(store.commit_attempts(), attempts);
+                assert_eq!(world.intake.calls(), drained(&ci, chunk_end, last));
+                assert_eq!(world.positions(&ci), [last; 2]);
+                let named = named(&[&first, &again, &rest]);
+                assert_eq!(named, world.source_ids(&ci), "each id in one answer");
                 assert_eq!(world.events().len(), keys.len());
             });
         }
@@ -1516,7 +1524,7 @@ mod acceptance {
                 let kernel = world.kernel_over(store.clone(), 4);
                 let first = kernel.intake(&ci, 2 * COMMIT).map(sorted);
                 let ahead = world.ids(&ci, &keys[..COMMIT]);
-                assert_eq!(first, Ok(IntakeOutcome::new(ahead.clone(), 0, chunk_end)));
+                assert_eq!(first, Ok(IntakeOutcome::new(ahead, 0, chunk_end)));
                 assert!(store.records().killed(), "the handle met the kill");
                 let mut attempts = vec![Ok(()), Err(CommitError::Unavailable)];
                 assert_eq!(store.commit_attempts(), attempts);
@@ -1525,10 +1533,7 @@ mod acceptance {
                 assert_eq!(world.intake.calls(), calls);
                 let events = world.events();
                 assert_eq!(events.len(), COMMIT);
-                assert_eq!(
-                    [world.cursor(&ci).position, world.acked(&ci)],
-                    [chunk_end; 2]
-                );
+                assert_eq!(world.positions(&ci), [chunk_end; 2]);
 
                 world.intake.forget_calls();
                 let again = kernel.intake(&ci, 2 * COMMIT);
@@ -1537,27 +1542,25 @@ mod acceptance {
                 assert_eq!(store.commit_attempts(), attempts);
                 assert_eq!(world.intake.calls(), [read_of(&ci, chunk_end)]);
                 assert_eq!(world.events(), events);
-                assert_eq!(
-                    [world.cursor(&ci).position, world.acked(&ci)],
-                    [chunk_end; 2]
-                );
+                assert_eq!(world.positions(&ci), [chunk_end; 2]);
 
+                world.intake.forget_calls();
                 let other = world.hooked();
                 let rest = world.kernel_over(other.clone(), 5).intake(&ci, 2 * COMMIT);
+                let rest = rest.map(sorted);
                 let behind = world.ids(&ci, &keys[COMMIT..]);
-                assert_eq!(
-                    rest.map(sorted),
-                    Ok(IntakeOutcome::new(behind.clone(), 0, last))
-                );
-                assert!(!other.records().killed());
-                assert_eq!([world.cursor(&ci).position, world.acked(&ci)], [last; 2]);
-                let mut named = [ahead, behind].concat();
-                named.sort_unstable();
-                assert_eq!(named, world.ids(&ci, &keys), "each id in one answer");
+                assert_eq!(rest, Ok(IntakeOutcome::new(behind, 0, last)));
+                assert_eq!(other.commit_attempts(), [Ok(()), Ok(())]);
+                assert_eq!(world.intake.calls(), drained(&ci, chunk_end, last));
+                assert_eq!(world.positions(&ci), [last; 2]);
+                let named = named(&[&first, &again, &rest]);
+                assert_eq!(named, world.source_ids(&ci), "each id in one answer");
                 assert_eq!(world.events().len(), keys.len());
             });
         }
 
+        /// If the second acknowledgement fails, `intake` returns `Ok` with both chunks' ids and the second chunk's
+        /// end position.
         #[test]
         fn a_lost_acknowledgement_in_a_second_chunk_and_its_repair() {
             run(
@@ -1577,7 +1580,7 @@ mod acceptance {
                     world.intake.lose_second_ack(&ci, error.clone());
                     let both = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
                     let all = world.ids(&ci, &keys);
-                    assert_eq!(both, Ok(IntakeOutcome::new(all.clone(), 0, last)));
+                    assert_eq!(both, Ok(IntakeOutcome::new(all, 0, last)));
                     assert_eq!(
                         world.intake.faults(),
                         1,
@@ -1590,10 +1593,7 @@ mod acceptance {
                         ack_of(&ci, last),
                     ];
                     assert_eq!(world.intake.calls(), calls);
-                    assert_eq!(
-                        [world.cursor(&ci).position, world.acked(&ci)],
-                        [last, chunk_end]
-                    );
+                    assert_eq!(world.positions(&ci), [last, chunk_end]);
                     let events = world.events();
                     assert_eq!(events.len(), keys.len());
 
@@ -1609,10 +1609,7 @@ mod acceptance {
                         [read_of(&ci, last), ack_of(&ci, last)]
                     );
                     assert_eq!(world.events(), events);
-                    assert_eq!(
-                        [world.cursor(&ci).position, world.acked(&ci)],
-                        [last, chunk_end]
-                    );
+                    assert_eq!(world.positions(&ci), [last, chunk_end]);
 
                     world.intake.forget_calls();
                     let repaired = world.kernel.intake(&ci, 2 * COMMIT);
@@ -1621,12 +1618,16 @@ mod acceptance {
                         world.intake.calls(),
                         [read_of(&ci, last), ack_of(&ci, last)]
                     );
-                    assert_eq!([world.cursor(&ci).position, world.acked(&ci)], [last; 2]);
+                    assert_eq!(world.positions(&ci), [last; 2]);
                     assert_eq!(world.events(), events);
+                    let named = named(&[&both, &again, &repaired]);
+                    assert_eq!(named, world.source_ids(&ci), "each id in one answer");
                 },
             );
         }
 
+        /// If the second chunk meets an arrival past the body bound, `intake` returns `Ok` with the first chunk's
+        /// thirty ids.
         #[test]
         fn thirty_arrivals_ahead_of_a_refused_one() {
             run("thirty_arrivals_ahead_of_a_refused_one", |stream| {
@@ -1665,6 +1666,8 @@ mod acceptance {
                 assert_eq!(world.events(), events);
                 assert_eq!(world.acked(&ci), chunk_end);
                 assert_eq!(world.intake.calls(), [read_of(&ci, chunk_end)]);
+                let named = named(&[&first, &again]);
+                assert_eq!(named, world.source_ids(&ci), "each id in one answer");
             });
         }
 
