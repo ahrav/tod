@@ -12,7 +12,7 @@ const PRIVATE_MARKER: &str = ".new-LAYOUT";
 pub(crate) const OWNER_DIR: u32 = 0o700;
 pub(crate) const OWNER_FILE: u32 = 0o600;
 const MARKER_BOUND: u64 = 64;
-const ROOT_SYNC: &str = "sync the root";
+pub(crate) const ROOT_SYNC: &str = "sync the root";
 
 /// The function that opens a directory's handle.
 pub(crate) type OpenDir<'a> = &'a dyn Fn(&Path) -> std::io::Result<File>;
@@ -24,14 +24,19 @@ impl FsBlobStore {
     /// root's parent, writes the marker under the private name `.new-LAYOUT` and syncs it, links it to
     /// `LAYOUT`, removes the private name and syncs the root, so a root that holds `LAYOUT` has its marker's
     /// bytes and its own entry behind a completed sync. "The marker" in `docs/decisions/` gives the reasons.
+    /// The parent's handle opens before the root is made, where the parent's path, links followed, names a
+    /// directory, and the root's once its mode is set; the store keeps the root's handle. The crate's section
+    /// "Order for callers" states which error a directory handle's sync reports.
     ///
     /// # Errors
     ///
     /// `PathExists` for a path that holds anything but an empty directory, and for a create that loses a
-    /// race for the marker; `Failed` with the step that failed. What a failed call leaves depends on the
-    /// step: up to the parent sync, an empty root, which a retry can use; from the private marker to the
-    /// link, the private name, which `open` refuses with `NoMarker` and a retry with `PathExists`; after the
-    /// link, a root that `open` accepts whose marker entry a power loss can still erase.
+    /// race for the marker; `Failed` with the step that failed. A handle that cannot be opened is answered at its
+    /// sync's step with the open's class and code. What a failed call leaves depends on the step: up to the
+    /// parent sync, the root it made or was given; from the private marker to the link, the private name, which
+    /// `open` refuses with `NoMarker` and a retry with `PathExists`; after the link, a root that `open` accepts
+    /// whose marker entry a power loss can still erase. After a failed sync the caller follows the duty of the
+    /// crate's section "Order for callers".
     pub fn create(root: &Path, durability: Durability) -> Result<Self, OpenError> {
         Self::make(
             root,
@@ -50,6 +55,7 @@ impl FsBlobStore {
         sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
         let root = absolute(root)?;
+        let above = directory(root.parent().unwrap_or(&root), open);
         match DirBuilder::new().mode(OWNER_DIR).create(&root) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -66,8 +72,9 @@ impl FsBlobStore {
         }
         fs::set_permissions(&root, Permissions::from_mode(OWNER_DIR))
             .map_err(OpenError::io("set the root's mode"))?;
-        open(root.parent().unwrap_or(&root))
-            .and_then(|handle| sync(&handle))
+        let handle = open(&root);
+        above
+            .and_then(|above| sync(&above))
             .map_err(OpenError::io("sync the root's parent"))?;
         let private = root.join(PRIVATE_MARKER);
         let mut file = match OpenOptions::new()
@@ -96,13 +103,16 @@ impl FsBlobStore {
             linked => linked.map_err(OpenError::io("publish the marker"))?,
         }
         fs::remove_file(&private).map_err(OpenError::io("remove the marker's private name"))?;
-        let handle = open(&root)
+        let handle = handle
             .and_then(|handle| sync(&handle).map(|()| handle))
             .map_err(OpenError::io(ROOT_SYNC))?;
         Ok(Self::new(root, durability, Ok(handle)))
     }
 
-    /// `open` reads the existing store's marker and runs no sync. A compartment's file opens at the first
+    /// `open` reads the existing store's marker and runs no sync. It opens the root's handle behind its checks
+    /// of the root's kind and mode and before it reads the marker, and keeps it for each compartment's first
+    /// put; where that open fails, `open` still returns the store, and the first put that needs the root's sync
+    /// answers the open's fault at the step "sync the root". A compartment's file opens at the first
     /// call that names the compartment. A path with a trailing slash names the same entry as without it.
     /// A restore copies one snapshot into a new directory, places the marker last and closes every
     /// descriptor it opened on a restored file before any connection opens that file; under
@@ -208,6 +218,12 @@ fn absolute(root: &Path) -> Result<PathBuf, OpenError> {
     Ok(root.components().collect())
 }
 
-pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    File::open(dir)?.sync_all()
+/// `directory` opens the handle of `path` where `path`, links followed, names a directory, and otherwise answers an
+/// error of class I/O with code 0.
+fn directory(path: &Path, open: OpenDir<'_>) -> std::io::Result<File> {
+    if fs::metadata(path)?.is_dir() {
+        open(path)
+    } else {
+        Err(ErrorKind::NotADirectory.into())
+    }
 }

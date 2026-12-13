@@ -2200,3 +2200,350 @@ fn a_file_past_the_page_limb_is_refused_at_admission() {
     refused_at_admission(&root, home, len);
     dir.finish();
 }
+
+/// The root's syncs of `create` and of a compartment's first put, reached through the private bodies with
+/// recording or failing functions, or a socket in place of the kept handle.
+mod directory_sync {
+    use std::cell::RefCell;
+    use std::fs::{self, File};
+    use std::io::{Error, Result};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+
+    use tod_core::port_error::PortErrorKind;
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::records::ContentHash;
+
+    use super::{compartment, created, fresh, made_store, open};
+    use crate::root::{MARKER, OpenDir};
+    use crate::{Durability, ErrorClass, FsBlobStore, OpenError};
+
+    const PARENT_SYNC: &str = "sync the root's parent";
+    const ROOT_SYNC: &str = "sync the root";
+
+    fn socket() -> File {
+        let (kept, _peer) = UnixStream::pair().expect("a socket pair");
+        File::from(OwnedFd::from(kept))
+    }
+
+    fn system_open(path: &Path) -> Result<File> {
+        File::open(path)
+    }
+
+    /// A path that `create` opened, whether the directory it makes and the first entry inside it stood then,
+    /// and the descriptor the open returned.
+    type Opened = (PathBuf, bool, bool, i32);
+
+    /// Each path that `create` opened at `root`, with whether the root and the marker stood then and the
+    /// descriptor the open returned; each descriptor that `create` synced; and the kept handle's descriptor.
+    fn recorded_create(root: &Path) -> (Vec<Opened>, Vec<i32>, i32) {
+        let (opened, synced) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let open = |path: &Path| -> Result<File> {
+            let handle = File::open(path)?;
+            let found = (root.exists(), root.join(MARKER).exists());
+            let entry = (path.to_path_buf(), found.0, found.1, handle.as_raw_fd());
+            opened.borrow_mut().push(entry);
+            Ok(handle)
+        };
+        let sync = |handle: &File| {
+            synced.borrow_mut().push(handle.as_raw_fd());
+            handle.sync_all()
+        };
+        let store = FsBlobStore::make(root, Durability::Full, &open, &sync).expect("create");
+        let kept = store.root_handle.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        drop(store);
+        (opened.into_inner(), synced.into_inner(), kept)
+    }
+
+    /// SYNC-1 and SYNC-3: for an absent path, `create` opens the parent's handle while the root is absent and
+    /// the root's handle while the marker is absent, syncs the descriptors those opens returned, and keeps the
+    /// root's in the store it returns.
+    mod create_syncs_the_handles_it_opened_before_the_entries {
+        use std::os::unix::fs::symlink;
+
+        use super::{fresh, made_store, recorded_create};
+
+        #[test]
+        fn under_a_parent_directory() {
+            let dir = fresh("create-handles");
+            let root = dir.join("root");
+            made_store(&dir, &root, &[]);
+            let (opened, synced, kept) = recorded_create(&root);
+            dir.made_dir(&root);
+            let fds = opened.iter().map(|entry| entry.3).collect::<Vec<_>>();
+            assert_eq!(
+                opened
+                    .iter()
+                    .map(|(path, root, marker, _)| (path.clone(), *root, *marker))
+                    .collect::<Vec<_>>(),
+                [
+                    (dir.to_path_buf(), false, false),
+                    (root.clone(), true, false)
+                ],
+                "the parent opens before the root is made, the root before the marker is published"
+            );
+            assert_eq!(synced, fds, "each sync takes its own open's descriptor");
+            assert_eq!(kept, fds[1], "the store keeps the root's handle");
+            dir.finish();
+        }
+
+        /// A control on the base: `create` passes under a parent that is a link to a directory, and opens the
+        /// parent by the link's path.
+        #[test]
+        fn under_a_parent_that_links_to_a_directory() {
+            let dir = fresh("create-linked-parent");
+            let real = dir.owner_dir(dir.join("real"));
+            made_store(&dir, &real.join("root"), &[]);
+            let link = dir.made_file(dir.join("link"));
+            symlink(&real, &link).expect("link to the directory");
+            let (opened, _, _) = recorded_create(&link.join("root"));
+            dir.made_dir(real.join("root"));
+            assert!(
+                opened.iter().any(|entry| entry.0 == link),
+                "the link's path is among the paths opened: {opened:?}"
+            );
+            dir.finish();
+        }
+    }
+
+    /// SYNC-1 and SYNC-3, a control on the base: the parent's sync and the root's, each failing from its call
+    /// on, and a handle that cannot be opened, each answer `Failed` at that sync's step, and no further sync
+    /// runs.
+    #[test]
+    fn a_failed_sync_stops_create() {
+        let failed = |step, code| OpenError::Failed {
+            step,
+            class: ErrorClass::Io,
+            code,
+        };
+        for (failing, step) in [PARENT_SYNC, ROOT_SYNC].into_iter().enumerate() {
+            let dir = fresh("failed-create-sync");
+            let root = dir.join("root");
+            made_store(&dir, &root, &[]);
+            let calls = RefCell::new(0);
+            let sync = |handle: &File| {
+                *calls.borrow_mut() += 1;
+                if *calls.borrow() > failing {
+                    return Err(Error::from_raw_os_error(5));
+                }
+                handle.sync_all()
+            };
+            let answer = FsBlobStore::make(&root, Durability::Full, &system_open, &sync);
+            assert_eq!(
+                (answer.map(drop), calls.into_inner()),
+                (Err(failed(step, 5)), failing + 1),
+                "create stops at the sync that failed and runs no further sync"
+            );
+            dir.made_dir(&root);
+            dir.finish();
+        }
+        for (failing, step) in [PARENT_SYNC, ROOT_SYNC].into_iter().enumerate() {
+            let dir = fresh("failed-create-open");
+            let root = dir.join("root");
+            made_store(&dir, &root, &[]);
+            let calls = RefCell::new(0);
+            let open = |path: &Path| {
+                *calls.borrow_mut() += 1;
+                if *calls.borrow() == failing + 1 {
+                    return Err(Error::from_raw_os_error(13));
+                }
+                File::open(path)
+            };
+            let answer = FsBlobStore::make(&root, Durability::Full, &open, &File::sync_all);
+            assert_eq!(
+                (answer.map(drop), root.is_dir()),
+                (Err(failed(step, 13)), true),
+                "the open's class and code are answered at its sync's step, with the root standing"
+            );
+            dir.made_dir(&root);
+            dir.finish();
+        }
+    }
+
+    /// SYNC-5: the first put into a compartment syncs the handle that `open` took. With a socket in its place,
+    /// a second put into a synced compartment answers the hash, and a first put into another answers the
+    /// system's error at "sync the root" and quarantines the handle.
+    #[test]
+    fn the_first_put_syncs_the_root_handle_that_open_took() {
+        let (synced, other) = (compartment(41), compartment(42));
+        let dir = fresh("first-put-root-handle");
+        let root = dir.join("root");
+        made_store(&dir, &root, &[synced, other]);
+        drop(created(&dir, &root, Durability::Full));
+        let mut store = open(&root);
+        assert_eq!(store.put(synced, b"a"), Ok(ContentHash::of(b"a")));
+        store.root_handle = Ok(socket());
+        assert_eq!(store.put(synced, b"b"), Ok(ContentHash::of(b"b")));
+        let refused = store
+            .put(other, b"a")
+            .expect_err("the socket refuses the sync");
+        assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
+        let fault = store
+            .fault()
+            .expect("a failed root sync quarantines the handle");
+        assert_eq!(
+            (fault.step, fault.class, fault.code),
+            (ROOT_SYNC, ErrorClass::Io, 22)
+        );
+        drop(store);
+        dir.finish();
+    }
+
+    /// SYNC-5: a store whose root's handle did not open reads, holds no fault before its first put, and that
+    /// put answers the open's fault at "sync the root".
+    #[test]
+    fn a_failed_open_of_the_root_is_answered_at_the_first_put() {
+        let at = compartment(43);
+        let dir = fresh("failed-root-open");
+        let root = dir.join("root");
+        made_store(&dir, &root, &[at]);
+        let creator = created(&dir, &root, Durability::Full);
+        assert_eq!(creator.put(at, b"a"), Ok(ContentHash::of(b"a")));
+        drop(creator);
+        let denied: OpenDir<'_> = &|_: &Path| Err(Error::from_raw_os_error(13));
+        let store = FsBlobStore::enter(&root, denied).expect("open records the failed open");
+        assert_eq!(store.fault(), None, "no fault before the first put");
+        assert_eq!(
+            store.get(at, &ContentHash::of(b"a")),
+            Ok(Some(b"a".to_vec()))
+        );
+        let refused = store
+            .put(at, b"b")
+            .expect_err("the first put needs the root's sync");
+        assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
+        let fault = store
+            .fault()
+            .expect("the open's fault quarantines the handle");
+        assert_eq!(
+            (fault.step, fault.class, fault.code),
+            (ROOT_SYNC, ErrorClass::Io, 13)
+        );
+        drop(store);
+        dir.finish();
+    }
+
+    /// A store whose handle has synced the root for `synced`, and, where `by_get`, opened `target` by a `get`;
+    /// its root is then moved to `away`.
+    fn moved(
+        name: &str,
+        durability: Durability,
+        by_get: bool,
+    ) -> (super::Scratch, PathBuf, FsBlobStore) {
+        let (synced, target) = (compartment(44), compartment(45));
+        let dir = fresh(name);
+        let root = dir.join("root");
+        made_store(&dir, &root, &[synced, target]);
+        let creator = created(&dir, &root, durability);
+        assert_eq!(creator.put(synced, b"a"), Ok(ContentHash::of(b"a")));
+        assert_eq!(creator.put(target, b"t"), Ok(ContentHash::of(b"t")));
+        drop(creator);
+        let store = open(&root);
+        assert_eq!(
+            store.put(synced, b"a"),
+            Ok(ContentHash::of(b"a")),
+            "the root is synced"
+        );
+        if by_get {
+            assert_eq!(
+                store.get(target, &ContentHash::of(b"t")),
+                Ok(Some(b"t".to_vec()))
+            );
+        }
+        fs::rename(&root, dir.join("away")).expect("move the root away");
+        (dir, root, store)
+    }
+
+    /// SYNC-5: with another directory at the root's path, the first put into `target` answers `Unavailable`
+    /// at "sync the root" with class other and code 0, a put into the synced compartment is refused too, and a
+    /// blob put before still reads. For a compartment not yet open the refused put built its file at the path.
+    fn replaced(durability: Durability, by_get: bool) {
+        let (synced, target) = (compartment(44), compartment(45));
+        let (dir, root, store) = moved("replaced-root", durability, by_get);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .expect("make another root");
+        let refused = store
+            .put(target, b"n")
+            .expect_err("another directory at the path");
+        assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
+        let fault = store
+            .fault()
+            .expect("the comparison quarantines the handle");
+        assert_eq!(
+            (fault.step, fault.class, fault.code),
+            (ROOT_SYNC, ErrorClass::Other, 0)
+        );
+        assert_eq!(
+            store.put(synced, b"c").map_err(|error| error.kind()),
+            Err(PortErrorKind::Unavailable)
+        );
+        assert_eq!(
+            store.get(synced, &ContentHash::of(b"a")),
+            Ok(Some(b"a".to_vec()))
+        );
+        let built = root.join(crate::hex(target) + ".db");
+        assert_eq!(
+            built.exists(),
+            !by_get,
+            "a compartment not yet open was built at the path"
+        );
+        drop(store);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let name = PathBuf::from(format!("{}{suffix}", built.display()));
+            if let Err(error) = fs::remove_file(&name) {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+            }
+        }
+        fs::remove_dir(&root).expect("remove the other root");
+        fs::rename(dir.join("away"), &root).expect("move the root back");
+        dir.finish();
+    }
+
+    mod a_put_under_a_replaced_root_is_refused {
+        use super::{Durability, replaced};
+
+        #[test]
+        fn full_beside_a_compartment_a_get_opened() {
+            replaced(Durability::Full, true);
+        }
+
+        #[test]
+        fn full_for_a_compartment_not_yet_open() {
+            replaced(Durability::Full, false);
+        }
+
+        #[test]
+        fn nosync_beside_a_compartment_a_get_opened() {
+            replaced(Durability::NoSync, true);
+        }
+
+        #[test]
+        fn nosync_for_a_compartment_not_yet_open() {
+            replaced(Durability::NoSync, false);
+        }
+    }
+
+    /// SYNC-5, a control on the base: with no entry at the root's path, under `NoSync`, the first put into a
+    /// compartment that a `get` opened answers the system's error at "sync the root", as before.
+    #[test]
+    fn a_put_under_a_root_moved_away_answers_the_systems_error() {
+        let (dir, root, store) = moved("moved-root", Durability::NoSync, true);
+        let refused = store
+            .put(compartment(45), b"n")
+            .expect_err("no root at the path");
+        assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
+        let fault = store
+            .fault()
+            .expect("the failed lookup quarantines the handle");
+        assert_eq!(
+            (fault.step, fault.class, fault.code),
+            (ROOT_SYNC, ErrorClass::Io, 2)
+        );
+        drop(store);
+        fs::rename(dir.join("away"), &root).expect("move the root back");
+        dir.finish();
+    }
+}

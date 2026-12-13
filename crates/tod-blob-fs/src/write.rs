@@ -1,4 +1,5 @@
-use std::fs::File;
+use std::fs::{self, File};
+use std::os::unix::fs::MetadataExt;
 
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -6,7 +7,7 @@ use tod_core::records::{CompartmentId, ContentHash};
 
 use crate::error::{Failure, Fault, settle, write_failure};
 use crate::file::sidecar;
-use crate::root::sync_dir;
+use crate::root::ROOT_SYNC;
 use crate::{Durability, FsBlobStore, State};
 
 const PROBE: &str = "SELECT data = ?2 FROM blob WHERE hash = ?1;";
@@ -53,9 +54,21 @@ impl FsBlobStore {
             .opened(state, compartment)?
             .ok_or_else(|| Fault::other("find the built compartment's file").usable())?;
         if !entry.synced {
-            sync_dir(&self.root).map_err(|error| {
-                Fault::io("sync the root", &error).quarantine(PortErrorKind::Unavailable)
-            })?;
+            let quarantine = |fault: Fault| fault.quarantine(PortErrorKind::Unavailable);
+            let root = self
+                .root_handle
+                .as_ref()
+                .map_err(|&fault| quarantine(fault))?;
+            let io = |error| quarantine(Fault::io(ROOT_SYNC, &error));
+            root.sync_all().map_err(io)?;
+            // A kept handle that is no longer the directory at the root's path quarantines the handle.
+            let (kept, found) = (
+                root.metadata().map_err(io)?,
+                fs::symlink_metadata(&self.root).map_err(io)?,
+            );
+            if (kept.dev(), kept.ino()) != (found.dev(), found.ino()) {
+                return Err(quarantine(Fault::other(ROOT_SYNC)));
+            }
             if self.durability == Durability::Full {
                 File::open(sidecar(&self.path(compartment), "-wal"))
                     .and_then(|log| log.sync_all())
