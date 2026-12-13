@@ -48,6 +48,10 @@ impl Authority {
     pub fn can_publish(&self, destination: &DestinationId) -> bool {
         self.publish.contains(destination)
     }
+
+    pub fn publish_set(&self) -> impl Iterator<Item = &DestinationId> {
+        self.publish.iter()
+    }
 }
 
 #[cfg(test)]

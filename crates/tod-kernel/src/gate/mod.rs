@@ -294,3 +294,58 @@ impl Kernel {
         Err(KernelError::Denied(DenialKind::Oversight))
     }
 }
+
+impl Kernel {
+    /// The rule of the gate that denies a send of `task` to `to` on the rows as they stand, or `None` where the
+    /// chain resolves, every scope of it grants `to` and the task's row holds at most one of the two facts. A
+    /// task row that holds both `exposed` and `read_private` answers `Denial::Hold` ahead of any chain read; a
+    /// chain that `scope_chain` cannot resolve answers `Denial::Chain`; and a chain with a scope that lacks
+    /// `to` answers `Denial::Publish` with the first such scope from the task's own and the chain's effective
+    /// publish set. A task with no stored row answers `NotFound` with the task's key.
+    ///
+    /// The read is host-side: it takes no lease, judges no task state, commits nothing and calls no port but
+    /// the record store's `get`. An answer stands once the task row and every scope row the walk loaded still
+    /// hold the versions the pass read; a mismatch starts a fresh pass, and after `ATTEMPTS` passes the read
+    /// returns `Contended`.
+    pub fn publish_denial(
+        &self,
+        task: TaskId,
+        to: &DestinationId,
+    ) -> Result<Option<tod_core::verbs::Denial>, KernelError> {
+        use tod_core::verbs::Denial;
+        self.attempt(|| {
+            let key = Key::Task(task);
+            let loaded = self.load::<Task>(&key)?;
+            let mut rows = vec![(key.clone(), loaded.as_ref().map(|(_, version)| *version))];
+            let (row, _) = loaded.ok_or(KernelError::NotFound(key))?;
+            let answer = if row.exposed && row.read_private {
+                Some(Denial::Hold)
+            } else {
+                let chain = self.scope_chain(row.scope, &mut rows)?;
+                chain.map_or(Some(Denial::Chain), |chain| publish_rule(&chain, to))
+            };
+            if !self.unchanged(&rows)? {
+                return Ok(Plan::Retry);
+            }
+            Ok(Plan::Done(answer))
+        })
+    }
+}
+
+/// The publish rule's answer over a resolved `chain`: the first scope that lacks `to`, with the destinations
+/// that every scope of the chain grants, or `None` where every scope grants `to`.
+fn publish_rule(chain: &[(Scope, u64)], to: &DestinationId) -> Option<tod_core::verbs::Denial> {
+    let grants = |to: &DestinationId| {
+        chain
+            .iter()
+            .all(|(scope, _)| scope.authority.can_publish(to))
+    };
+    let (lacking, _) = chain
+        .iter()
+        .find(|(scope, _)| !scope.authority.can_publish(to))?;
+    let allowed = lacking.authority.publish_set().filter(|&to| grants(to));
+    Some(tod_core::verbs::Denial::Publish {
+        scope: lacking.id,
+        allowed: allowed.cloned().collect(),
+    })
+}
