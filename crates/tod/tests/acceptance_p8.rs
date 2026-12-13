@@ -430,8 +430,13 @@ impl Memory {
     }
 
     fn ports(&self, handle: InMemoryRecordStore) -> Ports {
+        self.over(&Arc::new(NoScan::over(handle)))
+    }
+
+    /// The ports of the case with `handle` as the record store.
+    fn over(&self, handle: &Arc<NoScan>) -> Ports {
         Ports {
-            record_store: Arc::new(NoScan::over(handle)),
+            record_store: handle.clone(),
             blob_store: self.blobs.clone(),
             clock: self.clock.clone(),
             entropy: self.entropy.clone(),
@@ -877,12 +882,13 @@ mod acceptance {
             let at = Timestamp::from_millis(stream.between(1, 1 << 47));
             let step = stream.between(1, HOUR);
             let memory = Memory::new(at);
-            let handle = NoScan::over(memory.records.worker());
+            let handle = Arc::new(NoScan::over(memory.records.worker()));
+            let ports = memory.over(&handle);
             let paused = Header {
                 at,
                 paused_at: Some(at),
             };
-            let pause = |handle: &NoScan| operator::pause(handle, &*memory.blobs);
+            let pause = |ports: &Ports| operator::pause(ports);
             let alert = |expected| Alert::Pause {
                 scope: ScopeId::STORE,
                 onset: at,
@@ -902,7 +908,7 @@ mod acceptance {
                 );
                 saw.fetch_add(1, Ordering::SeqCst);
             });
-            assert_eq!(pause(&handle), Ok(paused));
+            assert_eq!(pause(&ports), Ok(paused));
             assert_eq!(seen.load(Ordering::SeqCst), 1, "the commit's hook ran");
             assert_eq!(
                 handle.0.commits(),
@@ -923,7 +929,7 @@ mod acceptance {
             );
 
             let rule = "a pause while paused prints the stored time";
-            assert_eq!(pause(&handle), Ok(paused), "{rule}");
+            assert_eq!(pause(&ports), Ok(paused), "{rule}");
             assert_eq!(
                 handle.0.commits(),
                 1,
@@ -933,11 +939,11 @@ mod acceptance {
                 at,
                 paused_at: None,
             };
-            assert_eq!(operator::resume(&handle), Ok(resumed));
+            assert_eq!(operator::resume(&ports), Ok(resumed));
             let rule = "a resume of a store that was paused and resumed makes no commit";
-            assert_eq!(operator::resume(&handle), Ok(resumed), "{rule}");
+            assert_eq!(operator::resume(&ports), Ok(resumed), "{rule}");
             assert_eq!(handle.0.commits(), 2, "{rule}");
-            assert_eq!(pause(&handle), Ok(paused), "a pause after a resume");
+            assert_eq!(pause(&ports), Ok(paused), "a pause after a resume");
             assert_eq!(handle.0.commits(), 3);
             let mut ids: Vec<_> = notes(&memory.records).iter().map(|note| note.id).collect();
             let mut expected = vec![alert(0).id().unwrap(), alert(2).id().unwrap()];
@@ -951,7 +957,7 @@ mod acceptance {
                 at: later(at, step),
                 paused_at: Some(at),
             };
-            assert_eq!(pause(&handle), Ok(stored), "{rule}");
+            assert_eq!(pause(&ports), Ok(stored), "{rule}");
             assert_eq!(handle.0.commits(), 3, "{rule}");
             let command = Command::Pause {
                 root: unused_root(),
@@ -965,21 +971,18 @@ mod acceptance {
             assert_eq!((exit, out), (Exit::Ran, line), "{rule}, each in its field");
             handle.0.kill_after(0);
             let rule = "a resume whose commit the store refuses fails and the pause stands";
-            assert!(operator::resume(&handle).is_err(), "{rule}");
+            assert!(operator::resume(&ports).is_err(), "{rule}");
             let (store, _) = record(&memory.records, Key::Scope(ScopeId::STORE), as_scope);
             assert_eq!(store.paused_at, Some(at), "{rule}");
 
             for advance in [0, step] {
                 let raced = Memory::new(at);
-                let racing = NoScan::over(raced.records.worker());
-                let peer = NoScan::over(raced.records.worker());
-                let (blobs, clock) = (raced.blobs.clone(), raced.records.worker());
+                let racing = Arc::new(NoScan::over(raced.records.worker()));
+                let peer = raced.over(&Arc::new(NoScan::over(raced.records.worker())));
+                let clock = raced.records.worker();
                 racing.before_commit(move || {
                     clock.advance(advance);
-                    assert!(
-                        operator::pause(&peer, &*blobs).is_ok(),
-                        "the other pause lands"
-                    );
+                    assert!(operator::pause(&peer).is_ok(), "the other pause lands");
                 });
                 let won = Header {
                     at: later(at, advance),
@@ -988,7 +991,7 @@ mod acceptance {
                 let rule = format!(
                     "a pause that loses to another {advance} ms later reads again and prints the stored time"
                 );
-                assert_eq!(operator::pause(&racing, &*raced.blobs), Ok(won), "{rule}");
+                assert_eq!(operator::pause(&raced.over(&racing)), Ok(won), "{rule}");
                 assert_eq!(racing.0.commits(), 0, "{rule}");
                 assert_eq!(notes(&raced.records).len(), 1, "{rule}");
                 let (store, version) = record(&raced.records, Key::Scope(ScopeId::STORE), as_scope);
@@ -997,12 +1000,12 @@ mod acceptance {
 
             for resumes in [true, false] {
                 let skewed = Memory::new(at);
-                let reading = NoScan::over(skewed.records.worker());
-                let peer = NoScan::over(skewed.records.worker());
-                let blobs = skewed.blobs.clone();
+                let reading = Arc::new(NoScan::over(skewed.records.worker()));
+                let peer = skewed.over(&Arc::new(NoScan::over(skewed.records.worker())));
+                let clock = skewed.records.worker();
                 reading.before_get(move || {
-                    peer.0.advance(step);
-                    assert!(operator::pause(&peer, &*blobs).is_ok(), "the peer pauses");
+                    clock.advance(step);
+                    assert!(operator::pause(&peer).is_ok(), "the peer pauses");
                     if resumes {
                         assert!(operator::resume(&peer).is_ok(), "the peer resumes");
                     }
@@ -1011,7 +1014,7 @@ mod acceptance {
                 let rule = format!(
                     "a pause reads the store's time after the scope it updates, the peer resumed: {resumes}"
                 );
-                let header = operator::pause(&reading, &*skewed.blobs).unwrap();
+                let header = operator::pause(&skewed.over(&reading)).unwrap();
                 assert_eq!(
                     header,
                     Header {
@@ -1036,23 +1039,24 @@ mod acceptance {
             }
 
             let raced = Memory::new(at);
-            let racing = NoScan::over(raced.records.worker());
-            assert!(operator::pause(&racing, &*raced.blobs).is_ok());
-            let peer = NoScan::over(raced.records.worker());
-            let blobs = raced.blobs.clone();
+            let racing = Arc::new(NoScan::over(raced.records.worker()));
+            assert!(operator::pause(&raced.over(&racing)).is_ok());
+            let peer = raced.over(&Arc::new(NoScan::over(raced.records.worker())));
             racing.before_commit(move || {
                 assert!(operator::resume(&peer).is_ok(), "the peer resumes");
-                assert!(
-                    operator::pause(&peer, &*blobs).is_ok(),
-                    "the peer pauses again"
-                );
-                let (mut newer, _) = record(&peer, Key::Scope(ScopeId::STORE), as_scope);
+                assert!(operator::pause(&peer).is_ok(), "the peer pauses again");
+                let store = &*peer.record_store;
+                let (mut newer, _) = record(store, Key::Scope(ScopeId::STORE), as_scope);
                 newer.budget = Budget::capped_at(Cost::from_billionths(7));
-                put(&peer, vec![Record::Scope(newer)]);
+                put(store, vec![Record::Scope(newer)]);
             });
             let rule = "a resume that loses to another writer reads again, lifts the newer pause and keeps \
                         the newer record's other fields";
-            assert_eq!(operator::resume(&racing), Ok(resumed), "{rule}");
+            assert_eq!(
+                operator::resume(&raced.over(&racing)),
+                Ok(resumed),
+                "{rule}"
+            );
             let (store, version) = record(&raced.records, Key::Scope(ScopeId::STORE), as_scope);
             let budget = Budget::capped_at(Cost::from_billionths(7));
             assert_eq!(
@@ -1065,9 +1069,9 @@ mod acceptance {
             let mut scope = Scope::store(at);
             scope.budget = budget;
             put(&kept.records, vec![Record::Scope(scope.clone())]);
-            let handle = NoScan::over(kept.records.worker());
+            let handle = Arc::new(NoScan::over(kept.records.worker()));
             let rule = "a pause of a stored scope keeps every other field as stored";
-            let outcome = operator::pause(&handle, &*kept.blobs);
+            let outcome = operator::pause(&kept.over(&handle));
             assert_eq!(outcome, Ok(paused), "{rule}");
             let (held, version) = record(&kept.records, Key::Scope(ScopeId::STORE), as_scope);
             scope.paused_at = Some(at);
@@ -1078,7 +1082,7 @@ mod acceptance {
                 let racing = Arc::new(NoScan::over(busy.records.worker()));
                 let met = Arc::new(AtomicUsize::new(0));
                 contend(&racing, busy.records.worker(), conflicts, met.clone());
-                let outcome = operator::pause(&*racing, &*busy.blobs);
+                let outcome = operator::pause(&busy.over(&racing));
                 let rule = format!("a pause makes at most 8 attempts, {conflicts} of them lost");
                 assert_eq!(met.load(Ordering::SeqCst), conflicts, "{rule}");
                 let (store, _) = record(&busy.records, Key::Scope(ScopeId::STORE), as_scope);
@@ -1095,12 +1099,12 @@ mod acceptance {
                 }
 
                 let busy = Memory::new(at);
-                let peer = NoScan::over(busy.records.worker());
-                assert_eq!(operator::pause(&peer, &*busy.blobs), Ok(paused));
+                let peer = Arc::new(NoScan::over(busy.records.worker()));
+                assert_eq!(operator::pause(&busy.over(&peer)), Ok(paused));
                 let racing = Arc::new(NoScan::over(busy.records.worker()));
                 let met = Arc::new(AtomicUsize::new(0));
                 contend(&racing, busy.records.worker(), conflicts, met.clone());
-                let outcome = operator::resume(&*racing);
+                let outcome = operator::resume(&busy.over(&racing));
                 let rule = format!("a resume makes at most 8 attempts, {conflicts} of them lost");
                 assert_eq!(met.load(Ordering::SeqCst), conflicts, "{rule}");
                 let (store, _) = record(&busy.records, Key::Scope(ScopeId::STORE), as_scope);
@@ -1119,8 +1123,8 @@ mod acceptance {
             let first = alert(0).note(ScopeId::STORE, CompartmentId::of(ScopeId::STORE), at);
             put(&taken.records, vec![Record::Note(first.unwrap())]);
             let before = every_record(&taken.records);
-            let handle = NoScan::over(taken.records.worker());
-            let refused = operator::pause(&handle, &*taken.blobs).unwrap_err();
+            let handle = Arc::new(NoScan::over(taken.records.worker()));
+            let refused = operator::pause(&taken.over(&handle)).unwrap_err();
             let rule = "a note at the alert's id ends the pause at once";
             assert_eq!(
                 refused.to_string(),
@@ -1139,9 +1143,9 @@ mod acceptance {
                 }
                 put(&odd.records, vec![Record::Scope(scope.clone())]);
                 let before = every_record(&odd.records);
-                let handle = NoScan::over(odd.records.worker());
+                let handle = odd.over(&Arc::new(NoScan::over(odd.records.worker())));
                 let rule = "a pause on a record at the store's scope key that is no store scope";
-                let refused = operator::pause(&handle, &*odd.blobs).unwrap_err();
+                let refused = operator::pause(&handle).unwrap_err();
                 let reason = "the record at the store's scope is no store scope";
                 assert_eq!(refused.to_string(), reason, "{rule}");
                 assert_eq!(
@@ -1153,7 +1157,7 @@ mod acceptance {
                 put(&odd.records, vec![Record::Scope(scope.clone())]);
                 let before = every_record(&odd.records);
                 let rule = "a pause refuses the record where it holds a pause time as well";
-                let refused = operator::pause(&handle, &*odd.blobs).unwrap_err();
+                let refused = operator::pause(&handle).unwrap_err();
                 assert_eq!(refused.to_string(), reason, "{rule}");
                 assert_eq!(every_record(&odd.records), before, "{rule}");
                 let rule = "a resume lifts every pause the kernel honours at the store's scope";
@@ -1168,9 +1172,9 @@ mod acceptance {
 
             let far = Timestamp::from_millis(1 << 48);
             let beyond = Memory::new(far);
-            let handle = NoScan::over(beyond.records.worker());
+            let handle = beyond.over(&Arc::new(NoScan::over(beyond.records.worker())));
             let rule = "a pause at a store time past the range of an id writes nothing";
-            let refused = operator::pause(&handle, &*beyond.blobs).unwrap_err();
+            let refused = operator::pause(&handle).unwrap_err();
             let reason = "the store's time is past the range of an id";
             assert_eq!(refused.to_string(), reason, "{rule}");
             assert_eq!(every_record(&beyond.records), Vec::new(), "{rule}");
@@ -1186,12 +1190,12 @@ mod acceptance {
             assert_eq!(blob.unwrap(), None, "{rule}");
 
             let fresh = Memory::new(at);
-            let other = NoScan::over(fresh.records.worker());
+            let other = Arc::new(NoScan::over(fresh.records.worker()));
             let rule = "a resume with no pause makes no commit";
-            assert_eq!(operator::resume(&other), Ok(resumed), "{rule}");
+            assert_eq!(operator::resume(&fresh.over(&other)), Ok(resumed), "{rule}");
             assert_eq!(other.0.commits(), 0, "{rule}");
             other.0.kill_after(0);
-            let refused = operator::pause(&other, &*fresh.blobs);
+            let refused = operator::pause(&fresh.over(&other));
             let unknown = refused
                 .expect_err("the killed store refuses the commit")
                 .to_string();
@@ -1201,15 +1205,15 @@ mod acceptance {
             let named =
                 "the commit's outcome is unknown; tod status shows whether the store is paused";
             assert_eq!(unknown, named, "{rule}");
-            let killed = NoScan::over(fresh.records.worker());
+            let killed = Arc::new(NoScan::over(fresh.records.worker()));
             killed.0.kill_after(0);
             put(&fresh.records, vec![Record::Scope(paused_scope(at))]);
-            let lifted =
-                operator::resume(&killed).expect_err("the killed store refuses the commit");
+            let lifted = operator::resume(&fresh.over(&killed))
+                .expect_err("the killed store refuses the commit");
             assert_eq!(lifted.to_string(), named, "{rule}");
-            let unread = NoScan::over(fresh.records.worker());
+            let unread = Arc::new(NoScan::over(fresh.records.worker()));
             unread.fail_get_after(0);
-            let failed = operator::pause(&unread, &*fresh.blobs)
+            let failed = operator::pause(&fresh.over(&unread))
                 .unwrap_err()
                 .to_string();
             assert_eq!(unread.faults_fired(), 1, "{rule}");

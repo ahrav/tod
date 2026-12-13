@@ -1,7 +1,6 @@
 use std::fmt;
 use std::io::Write;
 
-use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{
     CommitError, Expect, Record, RecordStore, Transaction, Versioned,
 };
@@ -58,17 +57,11 @@ pub struct Header {
 /// is unknown, and an output write that failed after the command's work. The fixed worker id is enough because
 /// no command claims a lease.
 pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
-    let worker =
-        WorkerId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range");
-    let kernel = Kernel::new(ports.clone(), worker);
-    let records = &*ports.record_store;
     let result = match command {
-        Command::Status { .. } => status(&kernel, out),
-        Command::Pause { .. } => {
-            pause(records, &*ports.blob_store).and_then(|head| header(out, head))
-        }
-        Command::Resume { .. } => resume(records).and_then(|head| header(out, head)),
-        Command::Cancel { task, .. } => cancel(&kernel, records, *task, out),
+        Command::Status { .. } => status(&kernel(ports), out),
+        Command::Pause { .. } => pause(ports).and_then(|head| header(out, head)),
+        Command::Resume { .. } => resume(ports).and_then(|head| header(out, head)),
+        Command::Cancel { task, .. } => cancel(&kernel(ports), &*ports.record_store, *task, out),
     };
     match result {
         Ok(()) => Exit::Ran,
@@ -77,6 +70,12 @@ pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn 
             Exit::Failed
         }
     }
+}
+
+fn kernel(ports: &Ports) -> Kernel {
+    let worker =
+        WorkerId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range");
+    Kernel::new(ports.clone(), worker)
 }
 
 fn header(out: &mut dyn Write, head: Header) -> Result<(), Failure> {
@@ -122,7 +121,8 @@ fn status(kernel: &Kernel, out: &mut dyn Write) -> Result<(), Failure> {
 /// conflict, or `ATTEMPTS` consecutive scope key conflicts. A commit the store answers `Unavailable` takes its
 /// own reason, since its outcome is unknown: a later `tod status` shows the store's pause as it stands, and the
 /// alert's text can stand in the blob store either way.
-pub fn pause(records: &dyn RecordStore, blobs: &dyn BlobStore) -> Result<Header, Failure> {
+pub fn pause(ports: &Ports) -> Result<Header, Failure> {
+    let (records, blobs) = (&*ports.record_store, &*ports.blob_store);
     for _ in 0..ATTEMPTS {
         let (at, held) = store_scope(records)?;
         let (mut scope, expect, expected) = match held {
@@ -177,7 +177,8 @@ pub fn pause(records: &dyn RecordStore, blobs: &dyn BlobStore) -> Result<Header,
 /// `resume` returns `Failure` on a record of another kind at the store's scope key, a store error, or
 /// `ATTEMPTS` consecutive scope key conflicts. A commit the store answers `Unavailable` takes its own reason,
 /// since its outcome is unknown: a later `tod status` shows the store's pause as it stands.
-pub fn resume(records: &dyn RecordStore) -> Result<Header, Failure> {
+pub fn resume(ports: &Ports) -> Result<Header, Failure> {
+    let records = &*ports.record_store;
     for _ in 0..ATTEMPTS {
         let (at, held) = store_scope(records)?;
         let done = Header {
