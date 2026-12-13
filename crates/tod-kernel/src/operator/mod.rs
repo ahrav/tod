@@ -5,6 +5,10 @@ use tod_core::records::{Alert, Key, Note, NoteId, SourceCursor, SourceId, Timest
 
 use crate::{Kernel, KernelError, Plan, unavailable};
 
+mod status;
+
+pub use status::{FleetStatus, SourceState, SourceStatus, StandingAlert};
+
 /// The onsets of a cursor's two alert conditions at one reading of the store's clock, `None` for a condition
 /// that does not hold.
 pub(crate) struct Conditions {

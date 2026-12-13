@@ -41,6 +41,8 @@ mod router;
 mod tasks;
 mod trace;
 
+pub use operator::{FleetStatus, SourceState, SourceStatus, StandingAlert};
+
 /// Each transaction has its own planning budget. Within a plan, each completion lookup has a separate
 /// budget of `ATTEMPTS` walks to confirm a later-page match. Exhausting either budget returns `KernelError::Contended`.
 const ATTEMPTS: usize = 8;
