@@ -2134,6 +2134,14 @@ mod acceptance {
             };
             let payload = |target: &Key| format!("widen {target:?} {}", world.draw()).into_bytes();
             let stale_payload = payload(&Key::Scope(rig.scope));
+            let blobs = rig.blobs.stored();
+            let blobless = |row: &str| {
+                assert_eq!(
+                    rig.blobs.stored(),
+                    blobs,
+                    "{row}: the proposal puts no blob in any compartment"
+                );
+            };
             let call = || propose(&stale, Key::Scope(rig.scope), stale_payload);
             assert_refused(
                 observer,
@@ -2142,6 +2150,7 @@ mod acceptance {
                 KernelError::LeaseLost,
                 call,
             );
+            blobless("a stale lease");
 
             let trace = world.trace_of(task);
             let other = Key::Task(world.clean_task());
@@ -2183,6 +2192,7 @@ mod acceptance {
                     .blob_store
                     .get(home, &ContentHash::of(&bytes));
                 assert_eq!(blob, Ok(None), "{target:?}: the payload is stored nowhere");
+                blobless(&format!("{target:?}"));
             }
             let fill = u8::try_from(world.draw() % 251).unwrap();
             for bytes in [Vec::new(), vec![fill; 70_000]] {
@@ -2195,12 +2205,15 @@ mod acceptance {
                     "a payload of {} bytes is stored nowhere",
                     bytes.len()
                 );
+                blobless(&format!("a payload of {} bytes", bytes.len()));
             }
 
             let refused = |lease: &Lease, want: KernelError| {
                 let bytes = payload(&Key::Task(lease.task));
+                let row = format!("{want:?}");
                 let call = || propose(lease, Key::Scope(rig.scope), bytes);
                 assert_refused(observer, caller, &rig.destination, want, call);
+                blobless(&row);
             };
             let gone = kernel.claim(world.clean_task()).unwrap();
             kernel.cancel_task(gone.task).unwrap();
