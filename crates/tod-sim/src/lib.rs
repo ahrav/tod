@@ -18,6 +18,8 @@ pub mod plan_tasks;
 pub mod plan_waits;
 pub mod ports;
 pub mod report;
+#[cfg(test)]
+mod role_faults;
 pub mod roles;
 pub mod scenarios;
 pub mod score;
