@@ -484,10 +484,12 @@ mod tests {
     }
 
     /// Reads `proofs` as text and returns the attribute run and body of the function `harness`, or its
-    /// refusals. The attribute run is the unbroken run of lines that start with `#[` directly above the `fn`
-    /// line. The helper requires one header, a closing brace, exactly one proof attribute in the run with
-    /// only `#[kani::unwind(` lines beside it, and the name once in `proofs`. The check is textual and
-    /// compiles nothing: an item inside a block comment or behind a disabled configuration passes it.
+    /// refusals. The attribute run consists of consecutive lines above the `fn` line that start with `#[`;
+    /// the helper skips one empty line between the run and the `fn` line. The helper requires one header, a
+    /// body that ends at the first line that is exactly `}`, exactly one proof attribute in the run with only
+    /// `#[kani::unwind(` lines beside it, and the name once in `proofs`. It matches source text: it accepts an
+    /// item inside a block comment, or behind a disabled configuration above a blank or comment line over the
+    /// run, and refuses a configuration inside the run.
     fn enrolled_harness<'a>(
         proofs: &'a str,
         harness: &str,
@@ -530,12 +532,10 @@ mod tests {
     }
 
     /// Holds each lane's harness in `crates/tod-core/src/proofs.rs`, read as text, to its lane and ledger
-    /// rows: the cover count, the unwind setting of the attribute run, the number of assumptions, each row's
-    /// assertion message once and each row's fixed statement block once. `enrolled_harness` gives the run and
-    /// the body. `cargo kani --harness <name>` runs every harness whose qualified path holds the filter as a
-    /// substring (`cargo kani --help`), and rule 8 of decision 10 gives no pass to a run of zero or of more
-    /// than one harness. A layout that the compiler reads as no harness passes this test, and the bare command
-    /// then matches no harness.
+    /// rows: the cover count, the unwind setting of the first run line that is exactly `#[kani::unwind(<n>)]`,
+    /// the number of assumptions, each row's quoted message at a line end once in the body, and each row's
+    /// fixed statement block once. The test matches text: a fixed block inside a block comment in a live body
+    /// passes it.
     #[test]
     fn each_lanes_harness_holds_its_rows_assertions_and_the_bounds_its_line_names() {
         let proofs = include_str!("../../tod-core/src/proofs.rs");
