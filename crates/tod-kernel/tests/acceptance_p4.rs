@@ -562,10 +562,10 @@ fn intent_of(
     want
 }
 
-/// Runs `send`, a `dispatch` of `id` that reaches `deliver`, and requires the row read at the entry to that
-/// `deliver` to be `Dispatched` one version above the row before the call.
+/// Requires `dispatch` of `id` to confirm, failing with `said` where it does not, and the row read at the
+/// entry to its `deliver` to be `Dispatched` one version above the row before the call.
 #[track_caller]
-fn marked_send<T>(rig: &Rig, id: OperationId, send: impl FnOnce() -> T) -> T {
+fn marked_dispatch(rig: &Rig, lease: &Lease, id: OperationId, said: &str) {
     let prior = rig.row(&Key::Operation(id)).version();
     let view = rig.ports.worker();
     rig.destination.on_deliver(move || {
@@ -582,10 +582,9 @@ fn marked_send<T>(rig: &Rig, id: OperationId, send: impl FnOnce() -> T) -> T {
         );
     });
     let hooks = rig.destination.hooks_ran();
-    let sent = send();
+    assert_eq!(rig.kernel.dispatch(lease, id), CONFIRMED, "{said}");
     let rule = "the send's entry was checked";
     assert_eq!(rig.destination.hooks_ran(), hooks + 1, "{rule}: {id:?}");
-    sent
 }
 
 fn by_hand(task: TaskId, scope: ScopeId, label: &[u8], body: &[u8]) -> Vec<u8> {
@@ -1379,13 +1378,12 @@ mod acceptance {
             for (task, lease, name, id, intent) in sent {
                 let (from, scope) = (task.id, task.scope);
                 let seen = format!("task {from:?}, scope {scope:?}, name {name:?}");
-                let dispatched = marked_send(&rig, id, || rig.kernel.dispatch(lease, id));
-                let stored = rig.operation(id);
                 let blobs = rig.ports.ports().blob_store;
-                let bytes = blobs.get(stored.compartment, &stored.payload_hash).unwrap();
+                let bytes = blobs.get(intent.compartment, &intent.payload_hash).unwrap();
                 let rule = "the intent stores a message to the owner under its task's header (F1)";
-                let shown = format!("{seen}, stored bytes {bytes:?}");
-                assert_eq!(dispatched, CONFIRMED, "{rule}, so its mark passes: {shown}");
+                let shown = format!("{rule}, so its mark passes: {seen}, stored bytes {bytes:?}");
+                marked_dispatch(&rig, lease, id, &shown);
+                let stored = rig.operation(id);
                 let want = by_hand(
                     task.id,
                     task.scope,
@@ -1426,9 +1424,7 @@ mod acceptance {
             assert_eq!(reads(), before, "{rule}: reads of the two scope rows");
             let intent = rig.operation(tracked).payload_hash;
             let rule = "a granted message to tracker sends";
-            let dispatched =
-                marked_send(&rig, tracked, || rig.kernel.dispatch(&root_lease, tracked));
-            assert_eq!(dispatched, CONFIRMED, "{rule}");
+            marked_dispatch(&rig, &root_lease, tracked, rule);
             let rule = "another destination holds the run's bytes as given (C3)";
             let held = held_writes(&rig, &tracker(), tracked);
             assert_eq!(held, [body.as_bytes().to_vec()], "{rule}");
@@ -1511,8 +1507,7 @@ mod acceptance {
                     plant(&rig, &task, &kind, rig.scope, state, &control);
                     let rule = "the control sends once with exactly its stored bytes";
                     let logged = rig.destination.calls().len();
-                    let dispatched = marked_send(&rig, id, || rig.kernel.dispatch(&lease, id));
-                    assert_eq!(dispatched, CONFIRMED, "{rule}: {row}, {state:?}");
+                    marked_dispatch(&rig, &lease, id, &format!("{rule}: {row}, {state:?}"));
                     let calls = rig.destination.calls().split_off(logged);
                     let deliver = ("deliver", id, control.clone());
                     let want = match state {
@@ -1567,8 +1562,7 @@ mod acceptance {
             let (task, lease) = planted(&rig, &mut stream, rig.scope);
             let question = kind_of(&mut stream, "question");
             let id = intent_of(&rig, &task, &lease, question, owner(), b"which build?");
-            let dispatched = marked_send(&rig, id, || rig.kernel.dispatch(&lease, id));
-            assert_eq!(dispatched, CONFIRMED, "the question sends");
+            marked_dispatch(&rig, &lease, id, "the question sends");
             let held = held_writes(&rig, &owner(), id);
             let [write] = &held[..] else {
                 panic!("one held write for {id:?}, held {held:?}");
@@ -1639,8 +1633,7 @@ mod acceptance {
             refuse("owner granted in the task's own scope alone", to_owner);
             grant(&rig, &[rig.scope], &owner());
             let rule = "a message to owner sends once owner is granted in every scope";
-            let dispatched = marked_send(&rig, to_owner, || rig.kernel.dispatch(&lease, to_owner));
-            assert_eq!(dispatched, CONFIRMED, "{rule}");
+            marked_dispatch(&rig, &lease, to_owner, rule);
             let want = by_hand(task.id, child, name.as_str().as_bytes(), b"build green");
             assert_eq!(held_writes(&rig, &owner(), to_owner), [want], "{rule}");
             let body = b"to the vendor \x1b[1mbold\xe2\x80\x8d".to_vec();
@@ -1652,8 +1645,7 @@ mod acceptance {
             grant(&rig, &[rig.scope], &mail());
             let rule =
                 "a message to another party carries the run's bytes, with no header or strip";
-            let dispatched = marked_send(&rig, to_mail, || rig.kernel.dispatch(&lease, to_mail));
-            assert_eq!(dispatched, CONFIRMED, "{rule}");
+            marked_dispatch(&rig, &lease, to_mail, rule);
             assert_eq!(held_writes(&rig, &mail(), to_mail), [body], "{rule}");
             let log = rig.destination.log().into_iter();
             let sent: Vec<OperationId> = log
@@ -2280,8 +2272,7 @@ mod owner_controls {
             Ok(id),
             "{rule}"
         );
-        let dispatched = marked_send(&rig, id, || rig.kernel.dispatch(&lease, id));
-        assert_eq!(dispatched, CONFIRMED, "{rule}: {id:?}");
+        marked_dispatch(&rig, &lease, id, &format!("{rule}: {id:?}"));
         assert_eq!(
             held_writes(&rig, &owner(), id),
             [envelope],
@@ -2317,8 +2308,7 @@ mod owner_controls {
                     (operation.compartment, operation.payload_hash) = own;
                 });
                 let rule = "the row under its task's own compartment sends its bytes once";
-                let dispatched = marked_send(&rig, id, || rig.kernel.dispatch(&lease, id));
-                assert_eq!(dispatched, CONFIRMED, "{rule}: {state:?}, {id:?}");
+                marked_dispatch(&rig, &lease, id, &format!("{rule}: {state:?}, {id:?}"));
                 let held = held_writes(&rig, &owner(), id);
                 assert_eq!(
                     held,
