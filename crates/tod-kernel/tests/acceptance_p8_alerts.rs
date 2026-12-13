@@ -1398,6 +1398,17 @@ mod acceptance {
             for (verb, [store, _]) in &told.reads {
                 assert_eq!(*store, 0, "{verb} reads the store's scope row");
             }
+            let walks_the_chain = ["read", "wake_context"];
+            for (verb, [_, root]) in &told.reads {
+                if !walks_the_chain.contains(&verb.as_str()) {
+                    assert_eq!(*root, 0, "{verb} reads the root's scope row");
+                }
+            }
+            let binds = ["bind a named event", "bind a completion", "bind it again"];
+            for bind in binds {
+                let told = told.reads.iter().filter(|(verb, _)| verb == bind).count();
+                assert_eq!(told, 1, "the script runs {bind}");
+            }
             for held in [ScopeId::STORE, open.rig.scope] {
                 let paused = World::new();
                 let under = other_verbs(&paused, &script, Some(held));
