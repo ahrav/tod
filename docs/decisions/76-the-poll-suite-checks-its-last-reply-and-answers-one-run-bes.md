@@ -45,6 +45,6 @@ assertion that one fault of the unit cases' wrapper fails at its message; the `s
 follows them and answers `New`, as the ticket's step 6 orders. The suite then answers the fresh run's request 1
 and requires `Idle`, so a refused answer that used up number 1 fails, and it polls the run after the last
 `stop` for `Ended(Stopped)`, so a `stop` that returns `Ok` and keeps the run fails. `Runner::stop`'s doc holds
-its sentence on a poll after `stop` to a run that was accepted when `stop` was called: under an id with no
-accepted work `stop` is `Refused` and the id stays free. The public doc of `conformance` names the five ids
-that the submit suite leaves accepted.
+its sentence on a poll after `stop` to the id `run` where it holds accepted work when `stop` is called: under
+an id with no accepted work `stop` is `Refused` and the id stays free. The public doc of `conformance` names
+the five ids that the submit suite leaves accepted.

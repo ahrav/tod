@@ -387,6 +387,35 @@ fn a_peer_that_stops_its_run_and_panics_leaves_it_stopped() {
     );
 }
 
+#[test]
+fn a_factory_that_stops_its_run_and_panics_leaves_it_stopped() {
+    let run = id(9, 0x51);
+    let runner = Arc::new(InMemoryRunner::default());
+    let weak = Arc::downgrade(&runner);
+    runner.on_submit(Box::new(move |_| {
+        let runner = weak.upgrade().expect("the test holds the runner");
+        assert_eq!(runner.stop(run), Ok(()), "stop inside the factory is Ok");
+        panic!("the factory panics after its stop");
+    }));
+    let panic = catch_unwind(AssertUnwindSafe(|| runner.submit(run, task())))
+        .expect_err("the factory's panic leaves the submit");
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"the factory panics after its stop"),
+        "the factory's own panic"
+    );
+    assert_eq!(
+        runner.poll(run),
+        Ok(RunPoll::Ended(RunEnd::Stopped)),
+        "the stop before the panic holds"
+    );
+    assert_eq!(
+        runner.log(run),
+        vec![RunEvent::Stopped, RunEvent::Ended(RunEnd::Stopped)],
+        "one stop and one end"
+    );
+}
+
 /// Hangs from its start and holds a probe of its drop.
 struct Probed {
     _probe: DropProbe,

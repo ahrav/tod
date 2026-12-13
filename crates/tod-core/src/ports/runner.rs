@@ -75,8 +75,9 @@ pub trait Runner: Send + Sync {
     /// `Refused`. The in-memory runner carries every reply.
     fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError>;
 
-    /// `stop` ends a live run as `Stopped` and drops its unanswered request. After any `stop` result, a
-    /// successful poll of a run that was accepted when `stop` was called returns `Idle` or `Ended`.
+    /// `stop` ends a live run as `Stopped` and drops the run's unanswered request.
+    /// If `run` holds accepted work when `stop` is called, every later successful poll of `run` returns `Idle`
+    /// or `Ended`, whatever that `stop` call returns.
     /// After `stop` returns `Ok`, a successful poll of that run returns `Ended` with the run's first cause.
     /// On an ended run `stop` returns `Ok`, and the first cause stays.
     /// For an id with no accepted work, `stop` returns an error of kind `Refused` and the id stays free.
@@ -141,9 +142,9 @@ type MakePeer = dyn Fn(TaskId) -> Box<dyn ScriptedPeer> + Send + Sync;
 /// run's peer hangs from its start. The check of an id and the record of its run are one critical section, so
 /// overlapping submissions of one id make one peer; the factory, every `next` and every drop of a factory or a
 /// peer run with the lock released. While a move runs and the run lives, a poll of that run returns `Idle`; a
-/// `stop` during the move ends the run at once, and the runner drops the move's result. A factory or a peer
-/// that panics leaves its run polling `Idle` until `stop` ends it.
-/// If a peer stops its run before panicking, `poll` returns `Ok(RunPoll::Ended(RunEnd::Stopped))`.
+/// `stop` during the move ends the run at once, and the runner drops what that move returns.
+/// If a factory or a peer panics while its run lives, `poll` returns `Idle` until `stop` ends the run.
+/// If a factory or a peer panics after a `stop` ended its run, `poll` returns `Ended(Stopped)`.
 #[derive(Default)]
 pub struct InMemoryRunner {
     state: Mutex<State>,
@@ -620,7 +621,8 @@ pub fn conformance_polls(
         "another run's answers, its end and the calls behind it leave this run's request outstanding"
     );
 
-    // Step 5: a hanging run polls Idle, and stop ends it.
+    // Step 5: `hang` polls Idle after its answer until `stop` ends the run, and `stopped` ends with request 1
+    // outstanding.
     let stopped_end = RunPoll::Ended(RunEnd::Stopped);
     assert_eq!(
         runner.answer(hang, 1, reply(r1)),
@@ -672,7 +674,8 @@ pub fn conformance_polls(
         "the calls under an ended run's id leave another run's request outstanding"
     );
 
-    // Keeping request 1 outstanding on `stopped` makes interference from calls on `fresh` observable.
+    // Step 6, inside step 5: the runner refuses `poll`, `answer` and `stop` for the free id `fresh`.
+    // Request 1 on `stopped` must remain outstanding after each refused call on `fresh`.
     let still_asked = |call: &str| {
         assert_eq!(
             runner.poll(stopped),
@@ -713,6 +716,7 @@ pub fn conformance_polls(
         "after its accepted answer the run polls Idle"
     );
 
+    // Step 5 (continued).
     assert_eq!(
         runner.stop(stopped),
         Ok(()),
