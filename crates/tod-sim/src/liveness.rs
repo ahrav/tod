@@ -83,7 +83,7 @@ fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
 /// `fail_at_bound` checks the phase's spend against its bound at every port call that reaches the engine and
 /// after every step. With the oracle on, the end conditions run once on the final snapshot.
 pub(crate) fn run(engine: &Run) {
-    if engine.failed() {
+    if engine.fail_at_bound() {
         return;
     }
     engine.stop_faults();

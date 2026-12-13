@@ -19,6 +19,13 @@ backlog. A separate wave can require a separate empty read before the pump retur
 of the planned bound and this intake cost plus one: reaching the bound exactly stops the run. The run-wide cap
 still applies. Two deliveries on one source in separate waves can therefore use their full 28 calls.
 
+The engine checks both bounds before every gated call and after every step of either phase, and the liveness
+phase checks them before it stops the faults. A fault-phase step whose last call is the run's 1,200th ends the
+run with `liveness-bound` there, whatever the step returns: no arrival is pushed, the phase does not change and
+no liveness role runs behind it. The case
+`a_fault_step_that_ends_at_the_run_cap_starts_no_arrival_and_no_liveness_role` runs it with the oracle on and
+off.
+
 The first failure closes admission to both fallible and infallible port adapters. The clock and entropy wrappers
 share one atomic counter: each admitted call consumes one unit, and a recorded failure closes the counter.
 This keeps a resumed outer verb from consuming another entropy draw after a nested failure.

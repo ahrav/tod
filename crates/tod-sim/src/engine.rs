@@ -715,6 +715,9 @@ impl Run {
             let slot = live[usize::try_from(drawn).expect("a draw below the count fits")];
             self.record(KIND_PICK, (count << 32) | u64::from(slot.0));
             let did = self.step(slot);
+            if self.fail_at_bound() {
+                return;
+            }
             idle[slot_index(slot)] = (did == Did::Idle).then_some(changes);
         }
     }
