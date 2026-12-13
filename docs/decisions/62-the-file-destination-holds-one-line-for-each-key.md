@@ -32,23 +32,40 @@ file lock with no bound.
 The contract asks this of its callers, and the adapter detects none of it. Every handle opens the same file,
 which stays in place, untruncated and unrewritten while it serves as the store. Every other writer takes the same
 file lock across its check and its append and follows the same line and key rule. The file's maker makes the
-file's directory entry durable. The filesystem's data sync reaches stable storage and its file lock excludes
-across open files. Every sync of the file has succeeded: after a failed sync a later sync can succeed while the
-failed data never reached stable storage, so the found-line sync shows nothing for data whose own sync failed,
-and the call whose sync failed answered `OutcomeUnknown` (its append) or `Unavailable` (a found line).
+file's directory entry durable. The file stands on a local filesystem with the `sync` mount option off and the
+file's sync attribute clear, where a write that returns an error has appended no byte. The filesystem's data
+sync reaches stable storage and its file lock excludes across open files. Every sync of the file has succeeded:
+after a failed sync a later sync can succeed while the failed data never reached stable storage, so the
+found-line sync shows nothing for data whose own sync failed. A failed sync answers by the step that reports it:
+the sync after the append's last write answers `OutcomeUnknown`, and the sync of a found line answers
+`Unavailable`. With the `sync` mount option on, with the file's sync attribute set, or on a network filesystem,
+a write can return an error after its bytes reached the file, a failed sync inside the write among them. The
+append then answers by its count of the bytes that successful writes report, `Unavailable` at a count of zero,
+while the line can stand in the file; the condition on the filesystem keeps the store out of that case.
 
 A failure before the first byte of the line is accepted (the lock, the read, the sync of a found line, a write
 that accepts no byte) is `Unavailable`. The append writes the line by repeated writes, writing again after an
-interrupted one, so it knows when a byte is accepted; a failure from then on, or of the append's sync, is
-`OutcomeUnknown`. A failed release answers `Unavailable` after a found line; after an appended and synced line,
-`deliver` returns its receipt whatever the release answers. A failed release in either verb also drops the
-handle's descriptor under the handle's mutex, which closes it and gives up a lock the release left in place, and
-retires the handle: every later call on it answers `Unavailable` ahead of any file access and further access
-takes a new `open`, so a later caller or a successor on another open waits on no lock of an idle descriptor, and
-a unit test passes a failed release to `settle`, the one function that handles the release's result. The adapter
-never answers `Refused`, and a failed `lookup` is `Unavailable`. A unit test drives the append over a scripted
-writer for the byte boundary; the other steps' classes are checked by reading the code, since a test of them
-needs an I/O seam inside the adapter larger than the code it tests.
+interrupted one, and counts the bytes that successful writes report; a failure from the first counted byte on,
+or of the append's sync, is `OutcomeUnknown`. At a count of zero, `Unavailable` relies on the callers' guarantee
+above that a failed write appended zero bytes. A failed release answers `Unavailable` after a found line; after
+an appended and synced line, `deliver` returns its receipt whatever the release answers. A failed release in
+either verb also drops the handle's descriptor under the handle's mutex and retires the handle: every later
+call on it answers `Unavailable` ahead of any file access and further access takes a new `open`. The drop
+closes the descriptor, which releases the remaining lock if that descriptor is the last one for the open file
+description; a later caller or a successor on another open then waits on no lock of an idle descriptor. A
+duplicate of the descriptor, or a descriptor that a child process inherited at a fork, keeps the lock until it
+closes too, and a conflicting call on another open waits for the lock until then. The adapter never answers
+`Refused`, and a failed `lookup` is `Unavailable`.
+
+The crate's unit tests drive the append over a scripted writer for the byte boundary and for a failed sync after
+the whole line, and pass a failed release to `settle`, the one function that handles the release's result,
+while the descriptor holds the file's lock. That failure is injected at `settle`; the tests observe no failed
+unlock of the system. On Linux two conformance cases reach a failed read through both verbs and a failed sync
+of an appended line through `deliver` over two files of the process filesystem, as
+`62-the-adapter-s-tests-reach-a-failed-read-and-a-failed-sync-th.md` records. On every other target the rule of
+the append's sync stands on the unit test alone and the rule of a failed read has no test. The sync of a found
+line, a failed file lock and the type read after the open have no test on any target and are checked by reading
+the code, since no file the tests can make fails those steps alone.
 
 The contract covers an empty file and a file of complete lines of the form above whose last byte is a line end. A
 file that holds a complete line of another form is outside the contract: the adapter counts that line among the
@@ -67,9 +84,14 @@ anew, with an `observe` that parses each line with `serde_json`, rebuilds the li
 order and compares it with the line's bytes, checks its ordinal, its payload hash and its destination text, and
 decodes its hex. Further cases pin the bytes of one line; show `open` failing on an absent path with no file made
 and refusing a directory and a device by type; show that the lines of a file stand across `open` and that a held
-key appends nothing; and show the answers over a partial last line under a full key prefix, over one cut inside
+key appends nothing; show the answers over a partial last line under a full key prefix, over one cut inside
 the key's field or before its first digit, and over a whole line that lacks its line end, with the file's bytes
-unchanged. The case `a_call_waits_for_a_conflicting_file_lock` holds the lock through a third open of the file,
+unchanged; and show in `a_key_that_differs_in_its_last_digit_is_another_key` that a line whose key differs from
+an operation's id in its last hex digit alone is another key's, so the operation's `lookup` answers `None` and
+its `deliver` appends a line of its own. On Linux `a_failed_read_is_unavailable_from_both_verbs` runs both verbs
+over `/proc/self/mem` and `a_failed_sync_of_an_appended_line_is_an_unknown_outcome` runs `deliver` over
+`/proc/thread-self/comm`, two files of the process filesystem.
+The case `a_call_waits_for_a_conflicting_file_lock` holds the lock through a third open of the file,
 as another process would: under a shared lock a `lookup` answers and a `deliver` is still waiting after a wait
 window, and under an exclusive lock a `deliver` and a `lookup` on a second handle are still waiting, then the
 `deliver` finds the line appended by hand under that lock and appends none of its own. It observes waits on
@@ -79,5 +101,8 @@ where the call reached the file lock inside it, so the case fails an adapter wit
 runs inside the window, and a correct adapter passes whenever each expected reply arrives within the case's 30 s
 answer bound. The case takes its own locks without waiting, so a lock that a call kept fails it rather than
 hanging it.
-Each case makes its file in a new directory under the target's temporary directory, names the file on standard
-error, and removes both by name.
+Each case besides the two over the process filesystem makes its file in a new directory under the target's
+temporary directory, names the file on standard error, and removes both by name once it has passed. The two
+cases over the process filesystem make and remove no file: each opens its process file in place, and the sync
+case writes the thread's name back. The unit tests of a failed release make their file in a new directory under
+the system's temporary directory and remove both by name once they have passed.

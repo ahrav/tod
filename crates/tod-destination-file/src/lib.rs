@@ -42,14 +42,20 @@ use tod_core::records::{Operation, Receipt};
 /// `OutcomeUnknown`. A failed release answers `Unavailable` after a found line, and after an appended and synced
 /// line `deliver` returns the receipt whatever the release answers. A failed `lookup` is `Unavailable`; the
 /// adapter answers no other kind.
+/// The append counts the bytes that successful writes report. At a count of zero, `Unavailable` relies on the
+/// callers' guarantee that a failed write appended zero bytes.
 ///
-/// A failed release also drops the handle's descriptor, which closes it and gives up any lock it held, and
-/// retires the handle: every later call on it answers `Unavailable` ahead of any file access, and further
-/// access to the file takes a new handle.
+/// A failed release also drops the handle's descriptor and retires the handle: every later call on it answers
+/// `Unavailable` ahead of any file access, and further access to the file takes a new handle. The drop closes
+/// the descriptor, which releases the remaining lock if that descriptor is the last one for the open file
+/// description. A duplicate of the descriptor, or a descriptor that a child process inherited at a fork, keeps
+/// the lock until it closes too.
 ///
 /// The contract asks this of its callers: every handle opens the same file, which stays in place, untruncated
 /// and unrewritten while it serves as the store; every other writer takes the same file lock across its check and
 /// its append and follows the same line and key rule; the file's maker makes the file's directory entry durable;
+/// the file stands on a local filesystem with the `sync` mount option off and the file's sync attribute clear,
+/// where a write that returns an error has appended no byte;
 /// the filesystem's data sync reaches stable storage and its file lock excludes across open files; and every sync
 /// of the file has succeeded, since a sync that succeeds after a failed one leaves the failed data's durability
 /// unknown. The adapter detects none of these.
@@ -130,9 +136,11 @@ fn retired() -> PortError {
     PortError::new(PortErrorKind::Unavailable, detail)
 }
 
-/// `settle` drops the descriptor in `handle` when `released` is `Err`: the drop closes the descriptor and gives up
-/// any lock the descriptor held, and the handle stays retired. `settle` returns the call's own error first, then
-/// an answer satisfying `stands` regardless of `released`, then `Unavailable` for a failed release.
+/// `settle` drops the descriptor in `handle` when `released` is `Err`, and the handle stays retired. The drop
+/// closes the descriptor. Closing the last descriptor for an open file description releases its lock; a
+/// duplicate or an inherited descriptor keeps the lock until it closes too. `settle` returns the call's own
+/// error first, then an answer satisfying `stands` regardless of `released`, then `Unavailable` for a failed
+/// release.
 fn settle<T>(
     handle: &mut Option<File>,
     released: io::Result<()>,
@@ -222,7 +230,8 @@ fn partial_line() -> PortError {
 }
 
 /// Writes all of `bytes`, writing again after an interrupted write. A failure is `Unavailable` while no byte is
-/// accepted and `OutcomeUnknown` once one is.
+/// accepted and `OutcomeUnknown` once one is. Accepted bytes are the bytes that successful writes report.
+/// `FileDestination` requires callers to ensure that a failed write appends zero bytes.
 fn append_all(mut writer: impl Write, bytes: &[u8]) -> Result<(), PortError> {
     let mut accepted = 0;
     while accepted < bytes.len() {

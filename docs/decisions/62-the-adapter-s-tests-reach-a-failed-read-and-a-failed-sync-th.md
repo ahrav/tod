@@ -20,6 +20,10 @@ the four fails.
 
 An I/O seam inside the adapter was weighed and left: a seam moves the call that passes the real file and its
 sync to another line and leaves that line untested, while the two files exercise the verbs as a caller does,
-with no change to the adapter. What the cases leave: on a target other than Linux the two rules stand on the
-unit tests of the append alone; the sync of a found line, a failed file lock and the type read after the open
-have no test, since no file the tests can make fails those steps alone.
+with no change to the adapter. What the cases leave: on a target other than Linux the rule of the append's sync
+stands on the unit test of the append alone and the rule of a failed read has no test; the sync of a found line,
+a failed file lock and the type read after the open have no test, since no file the tests can make fails those
+steps alone. Both cases need a host where `/proc/self/mem` and `/proc/thread-self/comm` open for reading and
+appending: where a process file does not, as under a read-only or masked `/proc`, its case fails at its `open`
+with a message that names this need, and the filter `conformance::destination::` then fails over a correct
+adapter.

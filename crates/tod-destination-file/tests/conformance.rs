@@ -661,7 +661,9 @@ mod conformance {
         #[test]
         fn a_failed_read_is_unavailable_from_both_verbs() {
             let unreadable = std::path::Path::new("/proc/self/mem");
-            let destination = FileDestination::open(unreadable).expect("open the unreadable file");
+            let destination = FileDestination::open(unreadable).expect(
+                "the case needs this host to open /proc/self/mem for reading and appending",
+            );
             let operation = operation("unread", PAYLOADS[0]);
             let lookup = destination.lookup(&operation).expect_err("lookup fails");
             let deliver = destination
@@ -687,7 +689,9 @@ mod conformance {
         fn a_failed_sync_of_an_appended_line_is_an_unknown_outcome() {
             let unsynced = std::path::Path::new("/proc/thread-self/comm");
             let name = fs::read(unsynced).expect("read the thread's name");
-            let destination = FileDestination::open(unsynced).expect("open the unsynced file");
+            let destination = FileDestination::open(unsynced).expect(
+                "the case needs this host to open /proc/thread-self/comm for reading and appending",
+            );
             let operation = operation("unsynced", PAYLOADS[0]);
             assert_eq!(
                 destination.lookup(&operation),
