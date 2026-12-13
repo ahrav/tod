@@ -1033,13 +1033,16 @@ impl Engine for Run {
             _ => &[],
         };
         let from_intended = match verb {
-            Some(Verb::Dispatch(operation))
-                if call.method == Method::Commit && puts.contains(&Key::Operation(*operation)) =>
-            {
-                matches!(
-                    self.world.read(&Key::Operation(*operation)),
-                    Some(Record::Operation(held)) if held.state == OperationState::Intended
-                )
+            Some(Verb::Dispatch(operation)) if call.method == Method::Commit => {
+                let sends = (*operation, OperationState::Dispatched);
+                let proposed = call.operations.iter();
+                proposed
+                    .map(|(id, state, _)| (*id, *state))
+                    .any(|put| put == sends)
+                    && matches!(
+                        self.world.read(&Key::Operation(*operation)),
+                        Some(Record::Operation(held)) if held.state == OperationState::Intended
+                    )
             }
             _ => false,
         };

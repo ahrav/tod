@@ -45,14 +45,17 @@ type Ahead = (TaskId, OperationId, Result<(), CommitError>, bool);
 #[derive(Default)]
 struct Sends {
     ahead: Option<Ahead>,
+    /// The stored state of the operation and the count of `row13.dispatch` after the commit ahead of the send.
+    early: Option<(Option<OperationState>, Option<u64>)>,
     successor: Option<Result<OperationState, KernelError>>,
 }
 
 /// Slot 0 binds and claims the first event's task, stores one intent in a step and dispatches it in a later
-/// step. Inside the `Dispatch` mark, before the kernel's call, it commits source 0's stored cursor through the
-/// slot's wrapped record store. The cursor row is that commit's only put. Slot 1 pumps and dispatches the
-/// intent when slot 1 holds the task's lease and the operation is `Intended`.
-fn sends_behind_a_commit() -> (Scenario, Hooks, Arc<Mutex<Sends>>, Commits) {
+/// step. Inside the `Dispatch` mark, before the kernel's call, it makes one commit through the slot's wrapped
+/// record store whose only put is a stored row at its version: source 0's cursor, or with `rewrites` the
+/// `Intended` operation under the lease's fence. Slot 1 pumps and dispatches the intent when slot 1 holds the
+/// task's lease and the operation is `Intended`.
+fn sends_behind_a_commit(rewrites: bool) -> (Scenario, Hooks, Arc<Mutex<Sends>>, Commits) {
     let (mut hooks, cell) = run_handle();
     let sends: Arc<Mutex<Sends>> = Arc::default();
     let (recorded, later) = (Arc::clone(&sends), Arc::clone(&sends));
@@ -77,15 +80,36 @@ fn sends_behind_a_commit() -> (Scenario, Hooks, Arc<Mutex<Sends>>, Commits) {
         }
         let ports = wrappers(&cell, ctx, SlotId(0));
         let run = hold(&cell, "run").upgrade().unwrap();
-        let key = Key::SourceCursor(source(0));
+        let key = if rewrites {
+            Key::Operation(intent.id)
+        } else {
+            Key::SourceCursor(source(0))
+        };
         let dispatched = ctx.call(Verb::Dispatch(intent.id), Some(&lease), |kernel| {
             let store = run.world.host().record_store();
-            let row = store.get(&key).expect("a read").expect("the cursor");
-            let put = Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+            let row = store.get(&key).expect("a read").expect("the row");
+            let mut put =
+                Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+            if rewrites {
+                put = put.fence(lease.task, lease.token);
+            }
             let answer = ports.record_store.commit(put);
             let token = run.world.task(lease.task).map(|held| held.fencing_token);
             let held = token == Some(lease.token);
-            hold(&recorded, "sends").ahead = Some((lease.task, intent.id, answer, held));
+            let state = match run.world.read(&Key::Operation(intent.id)) {
+                Some(Record::Operation(stored)) => Some(stored.state),
+                _ => None,
+            };
+            let counted = run
+                .core()
+                .report
+                .witnesses
+                .get(witness::ROW_13_DISPATCH)
+                .copied();
+            let mut sends = hold(&recorded, "sends");
+            sends.early = Some((state, counted));
+            sends.ahead = Some((lease.task, intent.id, answer, held));
+            drop(sends);
             kernel.dispatch(&lease, intent.id)
         });
         Some(taken(dispatched.map(|_| ())))
@@ -124,7 +148,7 @@ fn episode_2_passes_a_commit_without_the_operation_and_fires_at_the_send_mark() 
         (1, 4)
     );
     for oracle in [Oracle::On, Oracle::Off] {
-        let (scenario, hooks, sends, commits) = sends_behind_a_commit();
+        let (scenario, hooks, sends, commits) = sends_behind_a_commit(false);
         let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
         let commits = hold(&commits, "commits").clone();
         let ahead = hold(&sends, "sends").ahead.clone();
@@ -180,8 +204,86 @@ fn episode_2_passes_a_commit_without_the_operation_and_fires_at_the_send_mark() 
     }
 }
 
-/// `Claims` records the engine's first-claim entry for the task after the cursor commit and after the claim,
-/// with the lease's token and the slot's worker.
+/// The commit ahead of the send puts the marked operation again as `Intended` under the lease's fence. Episode 2
+/// passes it: the other slot's claim nests at the kernel's send mark, and `row13.dispatch` counts once, behind
+/// that mark's refusal.
+#[test]
+fn episode_2_passes_a_fenced_put_that_leaves_the_operation_intended() {
+    let seed = 33;
+    assert_eq!(
+        (crate::seed::cohort(seed), crate::seed::episode_digit(seed)),
+        (1, 4)
+    );
+    for oracle in [Oracle::On, Oracle::Off] {
+        let (scenario, hooks, sends, commits) = sends_behind_a_commit(true);
+        let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
+        let commits = hold(&commits, "commits").clone();
+        let ahead = hold(&sends, "sends").ahead.clone();
+        let (task, operation, answer, held) = ahead.expect("the dispatching step ran");
+        let rewritten = vec![Key::Operation(operation)];
+        assert_eq!(
+            commits.first(),
+            Some(&(SlotId(0), Outcome::Done, vec![SlotId(0)], rewritten)),
+            "{oracle:?}: the put that leaves the operation Intended comes first: {commits:?}"
+        );
+        assert_eq!(
+            (answer, held),
+            (Ok(()), true),
+            "{oracle:?}: it applies under the holder's lease, ahead of any claim"
+        );
+        assert_eq!(
+            hold(&sends, "sends").early,
+            Some((Some(OperationState::Intended), None)),
+            "{oracle:?}: it leaves the operation Intended and earns no count"
+        );
+        let [_, claim, send, ..] = commits.as_slice() else {
+            panic!("{oracle:?}: three commits inside the mark: {commits:?}");
+        };
+        let (slot, outcome, stack, puts) = claim;
+        assert_eq!(
+            (*slot, outcome, stack.as_slice()),
+            (SlotId(1), &Outcome::Done, [SlotId(0), SlotId(1)].as_slice()),
+            "{oracle:?}: the other slot's claim applies in a nested frame: {commits:?}"
+        );
+        assert!(puts.contains(&Key::Task(task)), "{oracle:?}: {commits:?}");
+        let (slot, outcome, stack, puts) = send;
+        assert_eq!(
+            (*slot, stack.as_slice()),
+            (SlotId(0), [SlotId(0)].as_slice()),
+            "{oracle:?}: {commits:?}"
+        );
+        assert!(
+            puts.contains(&Key::Operation(operation)),
+            "{oracle:?}: the claim nests at the send mark: {commits:?}"
+        );
+        let refused = matches!(
+            outcome,
+            Outcome::Refused(CommitError::Conflict(Key::Task(id)) | CommitError::Fenced(id)) if *id == task
+        );
+        assert!(refused, "{oracle:?}: the send mark is refused: {commits:?}");
+        let fenced = Outcome::Refused(CommitError::Fenced(task));
+        let refusals = commits.iter().filter(|commit| commit.1 == fenced).count();
+        assert_eq!(
+            refusals, 1,
+            "{oracle:?}: one commit meets the fence: {commits:?}"
+        );
+        assert_eq!(
+            hold(&sends, "sends").successor,
+            Some(Ok(OperationState::Confirmed)),
+            "{oracle:?}: the successor sends the intent"
+        );
+        passed(&report);
+        assert_eq!(
+            report.witnesses.get(witness::ROW_13_DISPATCH),
+            Some(&1),
+            "{oracle:?}: {}",
+            report.line()
+        );
+    }
+}
+
+/// `Claims` records the engine's first-claim entry for the task after the cursor commit, after the commit that
+/// puts the stored task again unchanged, and after the claim, with the lease's token and the slot's worker.
 type Claims = (
     Option<(FencingToken, WorkerId)>,
     Option<(FencingToken, WorkerId)>,
