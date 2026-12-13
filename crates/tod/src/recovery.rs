@@ -91,6 +91,9 @@ pub fn drain_after_stop(
         ));
     }
     let successor_id = worker_id(&ports)?;
+    if successor_id == stop.first {
+        return Err("the successor minted the first worker's id".into());
+    }
     let successor = Kernel::new(ports.clone(), successor_id);
     let mut drained = Drained::default();
     while drained.steps < ITEMS {
@@ -106,7 +109,10 @@ pub fn drain_after_stop(
             ));
         }
         if work.claimable.is_empty() {
-            break;
+            return Err(format!(
+                "the successor drained {} items of {ITEMS}",
+                drained.steps
+            ));
         }
         admit(&stop, &work.claimable)?;
         for task in work.claimable {
@@ -146,35 +152,23 @@ pub fn drain_after_stop(
             drained.steps += 1;
         }
     }
+    // The timed span ends with the successor's last step, directly before `rows` reads the stored state.
     drained.elapsed = started.elapsed();
 
-    if drained.steps != ITEMS {
-        return Err(format!(
-            "the successor drained {} items of {ITEMS}",
-            drained.steps
-        ));
-    }
-    if successor_id == stop.first {
-        return Err("the successor minted the first worker's id".into());
-    }
     let versions = rows(&ports, &stop, "after the drain", |n| {
         let holder = if n < PARKED { stop.first } else { successor_id };
         (TaskState::Waiting, EventStatus::Handled, Some(holder), 1)
     })?;
-    // The parking transaction puts the named event with its wait. Any separate event put costs another version.
-    for (n, (before, after)) in stop
-        .event_versions
-        .iter()
-        .zip(versions)
-        .enumerate()
-        .skip(PARKED)
-    {
-        if before.checked_add(1) != Some(after) {
+    // The parking transaction puts the named event with its wait. Each event that the first worker handled
+    // keeps its version across the drain, and each other event steps by one version.
+    for (n, (before, after)) in stop.event_versions.iter().zip(versions).enumerate() {
+        let step = u64::from(n >= PARKED);
+        if before.checked_add(step) != Some(after) {
             return Err(format!(
                 "task {n} moved its event version from {before} to {after} across the drain"
             ));
         }
-        drained.items += 1;
+        drained.items += step;
     }
     Ok(drained)
 }

@@ -24,6 +24,7 @@ mod recovery {
     fn successor_drains_the_backlog() {
         let family = InMemoryPorts::new(0);
         let calls = RefCell::new(Vec::new());
+        let stopped = RefCell::new(Vec::new());
         let drained = drain_after_stop(
             &|| {
                 calls.borrow_mut().push("worker".to_owned());
@@ -31,6 +32,7 @@ mod recovery {
             },
             &|millis| {
                 calls.borrow_mut().push(format!("advance {millis}"));
+                *stopped.borrow_mut() = events(family.record_store());
                 family.record_store().advance(millis);
             },
             &|source, arrival| {
@@ -63,6 +65,39 @@ mod recovery {
             Ok(Timestamp::from_millis(LEASE_TERM_MS + 1)),
             "the store's clock stands one millisecond past the leases"
         );
+        let (stopped, after) = (stopped.into_inner(), events(family.record_store()));
+        assert_eq!((stopped.len(), after.len()), (TASKS, TASKS), "512 events");
+        let mut handled = 0;
+        for ((key, status, version), (found, now, moved)) in stopped.iter().zip(&after) {
+            assert_eq!(key, found, "the drain keeps the store's events");
+            assert_eq!(*now, EventStatus::Handled, "{key:?} stands pending");
+            let step = u64::from(*status == EventStatus::Pending);
+            assert_eq!(
+                version + step,
+                *moved,
+                "{key:?} stood {status:?} at version {version} at the stop and at {moved} after the drain"
+            );
+            handled += step;
+        }
+        assert_eq!(
+            handled, ITEMS,
+            "each event the first worker left pending is handled in one put, and each other event keeps its \
+             version"
+        );
+    }
+
+    /// Key order pairs each event at the stop with the same event after the drain.
+    fn events(store: &InMemoryRecordStore) -> Vec<(Key, EventStatus, u64)> {
+        let rows = store.scan(RecordKind::Event).expect("scan the events");
+        let mut events: Vec<_> = rows
+            .into_iter()
+            .map(|row| match row.record() {
+                Record::Event(event) => (row.record().key(), event.status, row.version()),
+                other => panic!("the event scan lists {other:?}"),
+            })
+            .collect();
+        events.sort_by(|a, b| a.0.cmp(&b.0));
+        events
     }
 
     #[test]
@@ -536,12 +571,29 @@ mod recovery {
                     return false;
                 };
                 let puts = tx.puts();
-                let Some(task) = puts.iter().find_map(|put| match put.record() {
+                let parked = puts.iter().find_map(|put| match put.record() {
                     Record::Task(task) if task.state == TaskState::Waiting => Some(task.id),
                     _ => None,
-                }) else {
+                });
+                let events: Vec<_> = puts
+                    .iter()
+                    .filter_map(|put| match put.record() {
+                        Record::Event(event) => Some(event),
+                        _ => None,
+                    })
+                    .collect();
+                for event in &events {
+                    assert!(
+                        parked.is_some()
+                            && event.task == parked
+                            && event.status == EventStatus::Handled,
+                        "a commit puts {event:?}, which it does not handle"
+                    );
+                }
+                let Some(task) = parked else {
                     return false;
                 };
+                assert_eq!(events.len(), 1, "a park puts its task's one event");
                 assert!(puts.iter().any(|p| matches!(p.record(), Record::Event(e)
                 if e.task == Some(task) && e.status == EventStatus::Handled)));
                 assert!(puts.iter().any(|p| matches!(p.record(), Record::Wait(w)
@@ -941,10 +993,6 @@ mod recovery {
         );
     }
 
-    /// The successor's store notes its applied commits, the end of the latest one, and the first `get` that
-    /// follows the commit numbered twice `ITEMS`: the row check after the drain makes that read. The readings
-    /// bracket the driver's `elapsed` from both sides on any host, since each side is a difference of readings
-    /// taken in this run.
     #[test]
     fn the_timed_span_runs_from_the_successors_ports_to_its_last_step() {
         let family = Arc::new(InMemoryPorts::new(0));
@@ -959,6 +1007,7 @@ mod recovery {
                 }
                 Call::Get(_) if seen.0 == 2 * ITEMS && seen.2.is_none() => {
                     seen.2 = Some(Instant::now());
+                    thread::sleep(Duration::from_millis(20));
                 }
                 _ => {}
             }
@@ -969,10 +1018,12 @@ mod recovery {
         let drained = drain_after_stop(
             &|| {
                 calls.set(calls.get() + 1);
-                let mut ports = family.worker().ports();
                 if calls.get() == 2 {
                     entered.set(Some(Instant::now()));
                     thread::sleep(Duration::from_millis(20));
+                }
+                let mut ports = family.worker().ports();
+                if calls.get() == 2 {
                     ports.record_store = Arc::new(Faulty {
                         inner: Arc::clone(&ports.record_store),
                         family: Arc::clone(&family),
