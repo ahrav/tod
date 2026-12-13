@@ -29,9 +29,9 @@ use super::{
 /// field equals its `id` (see [`Scope::is_well_formed`]).
 ///
 /// `name` is what the scope is called, `aliases` its other names, `purpose` one line on what it is for, and
-/// `state` whether it is `Active` or `Archived`. The four grant nothing: the gate reads `authority` alone, and
-/// no rule ties the four to each other or to another field. A name or an alias is unique across no set of
-/// scopes and resolves nothing, and an alias keeps its exact bytes. A host changes one of them by a store commit
+/// `state` whether it is `Active` or `Archived`. The four fields describe the scope. The gate reads the scope's
+/// `parent` and `authority`, and the kernel's verbs run an `Archived` scope's tasks as they run an `Active`
+/// scope's. Scopes may share names and aliases. A host changes one of them by a store commit
 /// that puts the scope as read, with that field changed, under the version read; it never builds the scope anew
 /// with [`Scope::new`], which would drop its parent.
 #[derive(Debug, Clone, PartialEq, Eq)]

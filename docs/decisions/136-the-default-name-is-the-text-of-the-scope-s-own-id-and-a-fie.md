@@ -3,7 +3,7 @@ Area: Records
 
 A scope's default name is the text of its own id: the 32 lowercase hexadecimal digits of the id's 16 bytes,
 most significant first, leading zeros kept. One public function of the core gives that text,
-`records::id_text(bytes: [u8; 16]) -> String`, and takes the 16 bytes that every id type's `to_bytes` gives, so a
+`records::id_text(bytes: [u8; 16]) -> String`, and takes the 16 bytes that a minted id's `to_bytes` gives, so a
 later change that needs an id as text calls it too. `ScopeName::of(id)` calls it and cannot fail, since 32
 digits of `0` to `9` and `a` to `f` are a valid label; `Scope::new` names each scope it builds so. The in-memory
 sandbox adapter writes the same expression inline and keeps it.
@@ -19,7 +19,7 @@ struct update from another scope's fields under a new id carries that scope's na
 
 This increment holds no more than that. Names and aliases are not unique across scopes and resolve nothing; an
 alias may equal a name; an alias keeps its exact bytes, so the first reader that shows one strips at its edge;
-no rule orders the two states; and the path that admits and renames a scope is a later package's.
+no rule orders the two states; and the path that admits and renames a scope is package 11's.
 
 This file adds to "Labels are short lowercase names; text types are opaque bounded text"
 (`3-labels-are-short-lowercase-names-text-types-are-opaque-bound.md`), "The state enums stay closed"

@@ -5,7 +5,7 @@ use std::fmt;
 
 use super::ScopeId;
 
-/// Why a text was refused as a label or a bounded text.
+/// Why label, bounded-text or purpose validation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextError {
     /// The text is empty.
@@ -108,8 +108,16 @@ kind_label! {
     ScopeName;
 }
 
-/// The text of an id's 16 bytes, as [`ScopeId::to_bytes`] and every other id type's `to_bytes` give them: 32
-/// lowercase hexadecimal digits, most significant first, leading zeros kept.
+/// A minted id encodes the 16 bytes from [`ScopeId::to_bytes`] as 32 lowercase hexadecimal digits, most
+/// significant first, retaining leading zeros.
+///
+/// ```
+/// use tod_core::records::id_text;
+///
+/// let mut bytes = [0; 16];
+/// bytes[15] = 0x1f;
+/// assert_eq!(id_text(bytes), "0000000000000000000000000000001f");
+/// ```
 #[must_use]
 pub fn id_text(bytes: [u8; 16]) -> String {
     format!("{:032x}", u128::from_be_bytes(bytes))
@@ -174,7 +182,7 @@ bounded_text! {
     InstructionVersion, at most 256 bytes;
     /// The id of a commit that a link was checked against.
     CommitId, at most 256 bytes;
-    /// Another name of a subject.
+    /// Another name of a subject or of a scope.
     Alias, at most 256 bytes;
     /// The destination's own reference for a write it accepted.
     Receipt, at most 1024 bytes;
@@ -220,6 +228,14 @@ impl AliasSet {
 
     /// The set of `aliases`, taken in any order, with one of equal aliases kept, or `AliasSetError` where more
     /// than `MAX_MEMBERS` distinct aliases remain. It stops reading `aliases` at the first alias past the bound.
+    ///
+    /// ```
+    /// use tod_core::records::{Alias, AliasSet, AliasSetError};
+    ///
+    /// let alias = |i: usize| Alias::new(&format!("alias {i:02}")).unwrap();
+    /// assert!(AliasSet::new((0..16).map(alias)).is_ok());
+    /// assert_eq!(AliasSet::new((0..17).map(alias)), Err(AliasSetError));
+    /// ```
     pub fn new(aliases: impl IntoIterator<Item = Alias>) -> Result<Self, AliasSetError> {
         let mut set = BTreeSet::new();
         for alias in aliases {
@@ -250,6 +266,9 @@ impl TryFrom<Vec<Alias>> for AliasSet {
 /// and U+FFF9 to U+FFFB. Line feed and tab are in the set. Adjacent ranges stand as one: U+2028 to U+202E holds
 /// the two separators and the bidirectional controls U+202A to U+202E, and U+FFF0 to U+FFFB holds U+FFF0 to
 /// U+FFF8 and the interlinear annotation characters U+FFF9 to U+FFFB.
+///
+/// Level 1 `Scope` decoding uses this set to validate each stored [`Purpose`]. Adding a character to the set
+/// causes level 1 decoding to return `InvalidValue` for any stored purpose containing that character.
 pub(crate) const fn is_hidden(c: char) -> bool {
     matches!(
         c,
@@ -286,8 +305,11 @@ fn check_purpose(text: &str) -> Result<(), TextError> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "String")]
-/// What a scope is for: one line of 1 to 256 bytes with no character of the hidden set (see `is_hidden`), compared
-/// byte for byte. A scope with no purpose holds `None`.
+/// A scope's purpose in one line of 1 to 256 bytes, compared byte for byte. Validation rejects each character of
+/// the hidden set: a control character (U+0000 to U+001F and U+007F to U+009F, line feed and tab among them),
+/// U+2028, U+2029, a code point with the Unicode `Default_Ignorable_Code_Point` property (joiners, variation
+/// selectors, bidirectional controls and tag characters among them), and U+FFF9 to U+FFFB. A scope with no
+/// purpose holds `None`.
 ///
 /// `new` and the decode's conversion judge the text empty first, then its length in bytes against `MAX_LEN`,
 /// then each character, and keep every other character as given: letters of every script, combining marks and
@@ -388,10 +410,12 @@ mod tests {
         // The bounds of docs/decisions/, written out here so a changed bound fails.
         macro_rules! holds {
             ($($name:ident = $max:literal),+) => {$(
-                assert_eq!($name::MAX_LEN, $max);
+                let row = stringify!($name);
+                assert_eq!($name::MAX_LEN, $max, "{row}");
                 let longest = "x".repeat($max);
-                assert_eq!($name::new(&longest).unwrap().as_str(), longest);
-                assert_eq!($name::new(&"x".repeat($max + 1)), Err(TextError::TooLong));
+                let kept = $name::new(&longest).map(|t| t.as_str().to_owned());
+                assert_eq!(kept, Ok(longest), "{row}");
+                assert_eq!($name::new(&"x".repeat($max + 1)), Err(TextError::TooLong), "{row}");
             )+};
         }
         holds!(
@@ -477,6 +501,23 @@ mod tests {
     }
 
     #[test]
+    fn a_scope_name_refuses_what_a_label_refuses() {
+        for (refused, reason) in [
+            ("", TextError::Empty),
+            ("Tod", TextError::BadLabelByte),
+            ("two words", TextError::BadLabelByte),
+            ("caf\u{e9}", TextError::BadLabelByte),
+        ] {
+            for (conversion, read) in [
+                ("new", ScopeName::new(refused)),
+                ("try_from", ScopeName::try_from(refused.to_owned())),
+            ] {
+                assert_eq!(read, Err(reason), "{conversion} {refused:?}");
+            }
+        }
+    }
+
+    #[test]
     fn an_alias_set_keeps_each_alias_once_in_byte_order_up_to_its_bound() {
         let alias = |text: &str| Alias::new(text).unwrap();
         let shuffled = AliasSet::new(["nightly", "CI", "build", "CI"].map(alias)).unwrap();
@@ -484,7 +525,17 @@ mod tests {
         assert_eq!(shuffled, sorted);
         let members: Vec<&str> = shuffled.iter().map(Alias::as_str).collect();
         assert_eq!(members, ["CI", "build", "nightly"]);
-        assert_eq!(AliasSet::new([]), Ok(AliasSet::empty()));
+        // `aa` and `b` distinguish text order from length order.
+        let by_text = AliasSet::new(["b", "aa"].map(alias)).unwrap();
+        let members: Vec<&str> = by_text.iter().map(Alias::as_str).collect();
+        assert_eq!(members, ["aa", "b"]);
+        // `AliasSet` distinguishes aliases by ASCII case and by leading or trailing spaces.
+        let near = AliasSet::new(["ci", "CI ", " CI", "CI"].map(alias)).unwrap();
+        let members: Vec<&str> = near.iter().map(Alias::as_str).collect();
+        assert_eq!(members, [" CI", "CI", "CI ", "ci"]);
+        // The `NONE` initializer makes this test fail to compile if `AliasSet::empty()` loses const-callability.
+        const NONE: AliasSet = AliasSet::empty();
+        assert_eq!(AliasSet::new([]), Ok(NONE));
         assert_eq!(AliasSet::MAX_MEMBERS, 16);
         let names: Vec<Alias> = (0..17).map(|i| alias(&format!("alias {i:02}"))).collect();
         let sixteen_and_a_repeat = [&names[..16], &names[5..6]].concat();
@@ -492,11 +543,19 @@ mod tests {
             ("new", AliasSet::new(sixteen_and_a_repeat.clone())),
             ("try_from", AliasSet::try_from(sixteen_and_a_repeat)),
         ] {
-            let kept: Vec<Alias> = kept.unwrap().iter().cloned().collect();
-            assert_eq!(kept, names[..16], "{conversion}");
+            let kept = kept.map(|set| set.iter().cloned().collect::<Vec<Alias>>());
+            assert_eq!(kept, Ok(names[..16].to_vec()), "{conversion}");
         }
         assert_eq!(AliasSet::new(names.clone()), Err(AliasSetError));
-        assert_eq!(AliasSet::try_from(names), Err(AliasSetError));
+        assert_eq!(AliasSet::try_from(names.clone()), Err(AliasSetError));
+        // `new` counts distinct aliases toward `MAX_MEMBERS` and stops reading at the seventeenth distinct alias.
+        let mut read = 0;
+        let counted = [&names[..3], &names[2..3], &names[3..], &names[..1]]
+            .concat()
+            .into_iter()
+            .inspect(|_| read += 1);
+        assert_eq!(AliasSet::new(counted), Err(AliasSetError));
+        assert_eq!(read, AliasSet::MAX_MEMBERS + 2);
         assert_eq!(
             AliasSetError.to_string(),
             "the set holds more distinct aliases than its bound"
@@ -558,10 +617,42 @@ mod tests {
             "joined\u{200d}",
             "selected\u{fe0f}",
             "\u{202e}",
+            "isolated\u{2066}",
+            "tagged\u{e0001}",
         ] {
             for (conversion, read) in purpose(refused) {
                 let refusal = Err(TextError::HiddenPurposeChar);
                 assert_eq!(read, refusal, "{conversion} {refused:?}");
+            }
+        }
+        let listed = |code: u32| {
+            HIDDEN
+                .iter()
+                .any(|&(low, high)| (low..=high).contains(&code))
+        };
+        for &(low, high) in &HIDDEN {
+            for (code, hidden) in [
+                (low, true),
+                (high, true),
+                (low.wrapping_sub(1), false),
+                (high + 1, false),
+            ] {
+                let Some(c) = char::from_u32(code) else {
+                    continue;
+                };
+                if !hidden && listed(code) {
+                    continue;
+                }
+                let text = format!("a{c}b");
+                for (conversion, read) in purpose(&text) {
+                    let expected = if hidden {
+                        Err(TextError::HiddenPurposeChar)
+                    } else {
+                        Ok(text.clone())
+                    };
+                    let read = read.map(|p| p.as_str().to_owned());
+                    assert_eq!(read, expected, "{conversion} U+{code:04X}");
+                }
             }
         }
         for kept in [
