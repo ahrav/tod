@@ -168,6 +168,7 @@ fn full(kind: RecordKind) -> Record {
                 .with_publish(text(DestinationId::new, "mail"));
             scope.parent = Some(parent_scope());
             scope.goal_version = GoalVersion::new(3).unwrap();
+            scope.paused_at = Some(at(500));
         }
         Record::Event(event) => {
             event.subjects = vec![other_subject(), subject_id()];
@@ -220,6 +221,7 @@ fn full(kind: RecordKind) -> Record {
             cursor.checked_at = Some(at(400));
             let failure = PortError::new(PortErrorKind::OutcomeUnknown, "lost");
             cursor.last_failure = Some(IntakeFailure::new(at(401), failure));
+            cursor.pending_alert_at = Some(at(402));
         }
         Record::Note(note) => {
             note.subjects = vec![subject_id(), other_subject()];
@@ -366,11 +368,11 @@ macro_rules! goldens {
 }
 
 goldens! {
-    scope_plain: Scope, plain, "0153636f7065206964203030303030303100010000ac0253636f706520696420\
+    scope_plain: Scope, plain, "0153636f7065206964203030303030303100010000ac020053636f706520696420\
         30303030303031436f6d706172746d656e742030303033c80101";
     scope_full: Scope, full, "0153636f706520696420303030303030310153636f7065206964203030303030\
         30320302436f6d706172746d656e742030303033436f6d706172746d656e7420\
-        3030303402046d61696c07747261636b6572ac0253636f706520696420303030\
+        3030303402046d61696c07747261636b6572ac0201f40353636f706520696420303030\
         30303031436f6d706172746d656e742030303033c80101";
     event_plain: Event, plain, "014576656e7420696420303030303030350263690572756e2d37000c6275696c\
         642e6661696c6564101112131415161718191a1b1c1d1e1f2021222324252627\
@@ -432,9 +434,9 @@ goldens! {
         3002004576656e74206964203030303030303501547261636520696420303030\
         30303039010253636f70652069642030303030303031436f6d706172746d656e\
         742030303033c80101";
-    source_cursor_plain: SourceCursor, plain, "01026369000000e0d40353636f70652069642030303030303031436f6d706172\
+    source_cursor_plain: SourceCursor, plain, "01026369000000e0d403e0d4030053636f70652069642030303030303031436f6d706172\
         746d656e742030303033c80101";
-    source_cursor_full: SourceCursor, full, "010263690901900301910302046c6f7374e0d40353636f706520696420303030\
+    source_cursor_full: SourceCursor, full, "010263690901900301910302046c6f7374e0d403e0d40301920353636f706520696420303030\
         30303031436f6d706172746d656e742030303033c80101";
     note_plain: Note, plain, "014e6f74652069642030303030303031360000404142434445464748494a4b4c\
         4d4e4f505152535455565758595a5b5c5d5e5f53636f70652069642030303030\
@@ -479,7 +481,7 @@ fn every_shape_of_every_kind_has_a_golden() {
 /// <https://postcard.rs/wire/1.1/spec.html>.
 #[test]
 fn scope_golden_by_hand() {
-    let fields: [&[u8]; 10] = [
+    let fields: [&[u8]; 11] = [
         &[1],                                      // tag: the varint of level 1
         b"Scope id 0000001",                       // id: 16 bytes, no length
         &[&[1][..], b"Scope id 0000002"].concat(), // parent: Some, then the id
@@ -496,6 +498,7 @@ fn scope_golden_by_hand() {
         ]
         .concat(),
         &[0xac, 0x02],       // budget.cap: 300 as a two-byte varint
+        &[1, 0xf4, 0x03],    // paused_at: Some(500)
         b"Scope id 0000001", // scope
         b"Compartment 0003", // compartment
         &[0xc8, 0x01],       // created_at: 200
@@ -508,13 +511,15 @@ fn scope_golden_by_hand() {
 /// a port error, which appear in no other hand-written golden.
 #[test]
 fn source_cursor_golden_by_hand() {
-    let fields: [&[u8]; 10] = [
+    let fields: [&[u8]; 12] = [
         &[1],                                            // tag
         &[2, b'c', b'i'],                                // source: a bounded text with its length
         &[9],                                            // position: a varint
         &[1, 0x90, 0x03],                                // checked_at: Some(400)
         &[&[1, 0x91, 0x03, 2, 4][..], b"lost"].concat(), // last_failure: Some, at 401, OutcomeUnknown, detail
         &[0xe0, 0xd4, 0x03], // stale_after_ms: 60000 as a three-byte varint
+        &[0xe0, 0xd4, 0x03], // pending_after_ms: 60000, the default
+        &[1, 0x92, 0x03],    // pending_alert_at: Some(402)
         b"Scope id 0000001", // scope
         b"Compartment 0003", // compartment
         &[0xc8, 0x01],       // created_at
@@ -902,6 +907,7 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
                 goal_version: GoalVersion::new(d.number().max(1)).unwrap(),
                 authority,
                 budget: Budget::capped_at(Cost::from_billionths(d.number())),
+                paused_at: set(1).then(|| at(d.number())),
                 scope,
                 compartment,
                 created_at: created,
@@ -1053,6 +1059,8 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
                 IntakeFailure::new(at(d.number()), PortError::new(kind, &detail))
             }),
             stale_after_ms: d.number(),
+            pending_after_ms: d.number(),
+            pending_alert_at: set(2).then(|| at(d.number())),
             scope,
             compartment,
             created_at: created,
@@ -1090,11 +1098,15 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             goal_version: _,
             authority,
             budget: _,
+            paused_at,
             scope: _,
             compartment: _,
             created_at: _,
             schema_version: _,
-        }) => (vec![parent.is_some()], authority_sizes(authority)),
+        }) => (
+            vec![parent.is_some(), paused_at.is_some()],
+            authority_sizes(authority),
+        ),
         Record::Event(Event {
             id: _,
             delivery_id: _,
@@ -1216,11 +1228,20 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             checked_at,
             last_failure,
             stale_after_ms: _,
+            pending_after_ms: _,
+            pending_alert_at,
             scope: _,
             compartment: _,
             created_at: _,
             schema_version: _,
-        }) => (vec![checked_at.is_some(), last_failure.is_some()], vec![]),
+        }) => (
+            vec![
+                checked_at.is_some(),
+                last_failure.is_some(),
+                pending_alert_at.is_some(),
+            ],
+            vec![],
+        ),
         Record::Note(Note {
             id: _,
             subjects,
@@ -1413,7 +1434,10 @@ fn an_option_holding_zero_bytes_stays_set() {
     for kind in RecordKind::ALL {
         let mut record = plain(kind);
         match &mut record {
-            Record::Scope(scope) => scope.parent = Some(ScopeId::from_bytes([0; 16])),
+            Record::Scope(scope) => {
+                scope.parent = Some(ScopeId::from_bytes([0; 16]));
+                scope.paused_at = Some(zero);
+            }
             Record::Event(event) => {
                 event.task = Some(TaskId::from_bytes([0; 16]));
                 event.correlation_id = Some(CorrelationId::from_bytes([0; 16]));
@@ -1427,6 +1451,7 @@ fn an_option_holding_zero_bytes_stays_set() {
                 cursor.checked_at = Some(zero);
                 let failure = PortError::new(PortErrorKind::Unavailable, "");
                 cursor.last_failure = Some(IntakeFailure::new(zero, failure));
+                cursor.pending_alert_at = Some(zero);
             }
             // A nonempty text contributes a nonzero length prefix to the optional field's encoding.
             Record::Wait(_)
@@ -1443,7 +1468,7 @@ fn an_option_holding_zero_bytes_stays_set() {
         assert_eq!(decode(kind, &body), Ok(record), "{kind:?}");
         checked += options.len();
     }
-    assert_eq!(checked, 8, "the eight optional ids, times and failures");
+    assert_eq!(checked, 10, "the ten optional ids, times and failures");
 }
 
 #[test]
