@@ -594,6 +594,46 @@ mod tests {
     }
 
     #[test]
+    fn a_purpose_refuses_each_bound_of_the_hidden_ranges() {
+        let listed = |code: u32| {
+            HIDDEN
+                .iter()
+                .any(|&(low, high)| (low..=high).contains(&code))
+        };
+        let mut judged = 0;
+        for &(low, high) in &HIDDEN {
+            let sides = [
+                low.checked_sub(1),
+                Some(low),
+                Some(high),
+                high.checked_add(1),
+            ];
+            for code in sides.into_iter().flatten() {
+                let c = char::from_u32(code).expect("each bound and neighbour is a scalar value");
+                let text = format!("a{c}b");
+                let want = if listed(code) {
+                    Err(TextError::HiddenPurposeChar)
+                } else {
+                    Ok(text.clone())
+                };
+                for (conversion, read) in [
+                    ("new", Purpose::new(&text)),
+                    ("try_from", Purpose::try_from(text.clone())),
+                ] {
+                    let read = read.map(|p| p.as_str().to_owned());
+                    assert_eq!(read, want, "{conversion} U+{code:04X}");
+                }
+                judged += 1;
+            }
+        }
+        assert_eq!(
+            judged,
+            HIDDEN.len() * 4 - 1,
+            "U+0000 alone has no scalar below it"
+        );
+    }
+
+    #[test]
     fn delivery_id_is_its_source_and_key() {
         let source = |name| SourceId::new(name).unwrap();
         let key = |name| DeliveryKey::new(name).unwrap();
