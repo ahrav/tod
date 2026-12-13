@@ -47,6 +47,7 @@ pub const EXHAUSTED: &str = "the source has exhausted its position range";
 /// handle's close folds the log into the file and removes it; where the page count alone leaves an append no
 /// room, it lasts for appends, and the producer appends to the replacement spool.
 pub const LOG_FULL: &str = "the spool's log has no room for another write";
+pub const FILE_FULL: &str = "the spool's file has reached its size budget";
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 /// The engine loads no row longer than `ROW_LIMIT` bytes on a connection the crate opens. A row that `append`
@@ -83,6 +84,8 @@ const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 /// The engine numbers pages in 32 bits and keeps the largest number free.
 const MAX_PAGES: u64 = 0xFFFF_FFFE;
 const GROWTH: u64 = 8_192;
+/// `BUDGET` limits used pages: total pages minus free-list pages.
+const BUDGET: u64 = 1 << 22;
 const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
@@ -98,6 +101,11 @@ pub struct IntakeSpool {
     path: PathBuf,
     // The count of frames that the spool's writes keep the log within: `MAX_FRAMES`, lowered by unit tests.
     frames: u64,
+    #[expect(
+        dead_code,
+        reason = "the room check reads the budget in the next commit; this commit is the base of its cases"
+    )]
+    budget: u64,
     threshold: u64,
 }
 
@@ -524,6 +532,7 @@ impl IntakeSpool {
             connection: Mutex::new(Some(connection)),
             path: path.to_owned(),
             frames: MAX_FRAMES,
+            budget: BUDGET,
             threshold: THRESHOLD,
         })
     }

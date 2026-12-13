@@ -3789,6 +3789,72 @@ fn an_append_at_the_bound_leaves_room_to_acknowledge_it() {
     case.remove();
 }
 
+/// With an empty log, a file of `APPEND_CUTOFF` pages leaves twice `GROWTH` frames under the frame bound.
+const APPEND_CUTOFF: u32 = 268_386_270;
+/// With an empty log, a file of `ACK_CUTOFF` pages leaves `GROWTH` frames under the frame bound.
+const ACK_CUTOFF: u32 = 268_394_462;
+const _: () = assert!(super::MAX_FRAMES - 2 * super::GROWTH == APPEND_CUTOFF as u64);
+const _: () = assert!(super::MAX_FRAMES - super::GROWTH == ACK_CUTOFF as u64);
+
+/// `Sparse` attempts to truncate the main file that `grow` lengthened to zero bytes on drop, including during
+/// unwinding.
+#[expect(dead_code, reason = "the cases of the next commit use the sparse file")]
+struct Sparse(PathBuf);
+
+impl Drop for Sparse {
+    fn drop(&mut self) {
+        let shrunk = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&self.0)
+            .and_then(|file| file.set_len(0));
+        drop(shrunk);
+    }
+}
+
+/// `grow` writes `pages` into the header's page count, four bytes at offset 28 of the main file at `path`, and
+/// sets the file's sparse length to that many pages of 512 bytes, so the engine sees `pages` pages. The free-list
+/// count keeps its value, so the added pages count as used. If allocation grows by more than 1 MiB, `grow` drops
+/// `Sparse` to attempt truncation, then panics with the final allocated byte count.
+#[expect(
+    dead_code,
+    reason = "the cases of the next commit plant their page counts"
+)]
+fn grow(path: &Path, pages: u32) -> Sparse {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open the main file");
+    let blocks = |file: &File| file.metadata().expect("read the metadata").blocks() * 512;
+    let before = blocks(&file);
+    file.write_all_at(&pages.to_be_bytes(), 28)
+        .expect("write the header's page count");
+    let sparse = Sparse(path.to_owned());
+    file.set_len(u64::from(pages) * 512)
+        .expect("lengthen the file with a hole");
+    let after = blocks(&file);
+    if after > before + (1 << 20) {
+        drop((file, sparse));
+        panic!(
+            "the file system gave the sparse length {after} allocated bytes; the case needs a file system that keeps holes"
+        );
+    }
+    sparse
+}
+
+#[expect(
+    dead_code,
+    reason = "the cases of the next commit read the file's counts"
+)]
+fn pragma(handle: &IntakeSpool, name: &str) -> u64 {
+    let kept = handle.lock();
+    let connection = kept.as_ref().expect("a live connection");
+    let found: i64 = connection
+        .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+        .expect("read the pragma");
+    u64::try_from(found).expect("a count")
+}
+
 /// A reserve above the bound answers no room before the header's read, so an absent or empty log answers it.
 #[test]
 fn a_reserve_above_the_bound_answers_before_the_header_is_read() {
@@ -4467,6 +4533,7 @@ struct Statements {
     truncate: AtomicU64,
     other: AtomicU64,
     begins: AtomicU64,
+    freelist: AtomicU64,
     denied: std::sync::Mutex<Option<&'static str>>,
 }
 
@@ -4507,6 +4574,12 @@ fn counted(dir: &Path, wait: Duration) -> (IntakeSpool, Arc<Statements>) {
                     if *seen.denied.lock().expect("the denial's lock") == Some(mode) {
                         return Authorization::Deny;
                     }
+                }
+                AuthAction::Pragma {
+                    pragma_name: "freelist_count",
+                    ..
+                } => {
+                    seen.freelist.fetch_add(1, Ordering::Relaxed);
                 }
                 AuthAction::Transaction {
                     operation: TransactionOperation::Begin,
