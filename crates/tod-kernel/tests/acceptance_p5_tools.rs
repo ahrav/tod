@@ -1276,9 +1276,6 @@ fn open_call(store: &InMemoryRecordStore, task: TaskId) -> (Wait, u64) {
     }
 }
 
-/// Row 9's cancel against a writer that lands between its read and its commit: a park under the same lease
-/// leaves the wait `Open` for its timeout, a timeout's settlement stands at the version it wrote, and a wait
-/// moved to another task is `WrongTask` with the moved row kept.
 fn cancel_race_legs(label: &str) {
     let world = World::new(label);
     let lease = world.leased();
@@ -1301,17 +1298,19 @@ fn cancel_race_legs(label: &str) {
         fired.load(Ordering::SeqCst),
         "the park landed before the cancel"
     );
-    let (wait, _) = open_call(world.observer(), lease.task);
-    assert_eq!(world.rig.task(lease.task).0.state, TaskState::Waiting);
+    let [call] = world.submitted()[..] else {
+        panic!("one submit")
+    };
+    let wait = world.rig.wait(call.correlation);
+    assert_eq!(wait.state, WaitState::Cancelled);
+    assert_eq!(world.rig.task(lease.task).0.state, TaskState::Pending);
     world.observer().set(wait.deadline);
     let timed = world
         .kernel
         .settle_wait(wait.correlation_id, Settlement::Timeout);
-    assert_eq!(timed, Ok(SettleOutcome::Settled), "the wait times out");
     assert_eq!(
-        world.rig.task(lease.task).0.state,
-        TaskState::Pending,
-        "the timeout wakes the parked task"
+        timed,
+        Ok(SettleOutcome::AlreadySettled(WaitState::Cancelled))
     );
 
     let world = World::new(label);
@@ -2504,6 +2503,42 @@ fn session_case(label: &str) {
     );
     assert_eq!(world.sandbox.logs(), logs, "a lost lease reads no log");
     assert_eq!(store.records().commits(), 1, "B committed its claim alone");
+}
+
+#[test]
+fn job_log_requires_an_effective_read_grant() {
+    let world = World::new("job_log_requires_an_effective_read_grant");
+    let lease = world.leased();
+    let job = world.call(&lease, &world.input(8));
+    let rig = &world.rig;
+    let parent = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    rig.put(Record::Scope(rig.scope_record(parent, None, &[])));
+    rig.put(Record::Scope(rig.scope_record(
+        rig.scope,
+        Some(parent),
+        &[rig.scope],
+    )));
+    world.refused(KernelError::Denied(DenialKind::Read), || {
+        world.kernel.job_log(&lease, job, 0, 0)
+    });
+    assert_eq!(world.sandbox.logs(), 0);
+}
+
+#[test]
+fn job_log_fails_closed_if_the_task_cannot_be_revalidated() {
+    let world = World::new("job_log_fails_closed_if_the_task_cannot_be_revalidated");
+    let lease = world.leased();
+    let job = world.call(&lease, &world.input(8));
+    let gets = world.gets.clone();
+    let key = Key::Task(lease.task);
+    world.store.after_get(key.clone(), move || {
+        gets.fail_next_get(key, PortErrorKind::Unavailable)
+    });
+    assert_eq!(
+        world.kernel.job_log(&lease, job, 0, 0),
+        Err(KernelError::Unavailable)
+    );
+    assert_eq!(locked(&world.gets.fired).len(), 1);
 }
 
 /// The in-memory sandbox's declared recovery of each kind.

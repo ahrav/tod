@@ -12,8 +12,9 @@ use tod_core::verbs::{
     ToolRequest, call_note_id,
 };
 
+use crate::gate::chain_reads;
 use crate::leases::guarded;
-use crate::{Kernel, KernelError, Plan, unavailable, unpack};
+use crate::{DenialKind, Kernel, KernelError, Plan, unavailable, unpack};
 
 fn call_deadline(now: Timestamp, term: u64) -> Result<Timestamp, KernelError> {
     NoteId::mint(now, 0).ok_or(KernelError::OutOfRange)?;
@@ -168,13 +169,17 @@ impl Kernel {
             if wait.state != WaitState::Open {
                 return Ok(Plan::Done(()));
             }
-            let (task, task_version) = self.lease_held(lease)?;
-            if task.state == TaskState::Waiting {
-                return Ok(Plan::Done(()));
-            }
+            let (mut task, task_version) = self.lease_held(lease)?;
             wait.state = machines::wait(wait.state, WaitState::Cancelled)?;
-            let transaction =
-                guarded(lease, task_version).put(Record::Wait(wait), Expect::Version(version));
+            let transaction = if task.state == TaskState::Waiting {
+                task.state = machines::task(task.state, TaskState::Pending, false)?;
+                Transaction::new()
+                    .fence(lease.task, lease.token)
+                    .put(Record::Task(task), Expect::Version(task_version))
+            } else {
+                guarded(lease, task_version)
+            };
+            let transaction = transaction.put(Record::Wait(wait), Expect::Version(version));
             Ok(Plan::Commit(transaction, ()))
         })
     }
@@ -241,20 +246,37 @@ impl Kernel {
         from: u64,
         max: usize,
     ) -> Result<JobOutput, KernelError> {
-        self.lease_held(lease)?;
-        let key = Key::Wait(job);
-        let (wait, _) = self.fetch::<Wait>(key.clone())?;
-        if wait.task != lease.task {
-            return Err(KernelError::WrongTask);
-        }
-        let id =
-            call_note_id(CallKind::Tool, job, wait.created_at).ok_or(KernelError::NotFound(key))?;
-        self.fetch::<Note>(Key::Note(id))?;
-        let log = self
-            .ports
-            .sandbox
-            .log(job, from, max)
-            .map_err(|error| sandbox_error(error.kind()))?;
-        Ok(JobOutput::new(job, log.bytes, log.next))
+        self.attempt(|| {
+            let (task, task_version) = self.lease_held(lease)?;
+            let key = Key::Wait(job);
+            let (wait, wait_version) = self.fetch::<Wait>(key.clone())?;
+            if wait.task != lease.task {
+                return Err(KernelError::WrongTask);
+            }
+            let id = call_note_id(CallKind::Tool, job, wait.created_at)
+                .ok_or(KernelError::NotFound(key))?;
+            let (note, note_version) = self.fetch::<Note>(Key::Note(id))?;
+            let mut rows = vec![
+                (Key::Task(task.id), Some(task_version)),
+                (Key::Wait(job), Some(wait_version)),
+                (Key::Note(id), Some(note_version)),
+            ];
+            let chain = self.scope_chain(task.scope, &mut rows)?;
+            if wait.compartment != task.compartment
+                || note.compartment != wait.compartment
+                || !chain.is_some_and(|chain| chain_reads(&chain, wait.compartment))
+            {
+                return Err(KernelError::Denied(DenialKind::Read));
+            }
+            let log = self
+                .ports
+                .sandbox
+                .log(job, from, max)
+                .map_err(|error| sandbox_error(error.kind()))?;
+            if !self.unchanged(&rows)? {
+                return Ok(Plan::Retry);
+            }
+            Ok(Plan::Done(JobOutput::new(job, log.bytes, log.next)))
+        })
     }
 }

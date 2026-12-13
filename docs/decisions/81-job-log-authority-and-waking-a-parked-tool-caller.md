@@ -1,0 +1,20 @@
+# Job log authority and waking a parked tool caller
+Area: Tasks, ledger and gate
+
+This decision replaces the `job_log` access rule in
+`81-run-tool-and-ask-person-have-bodies-and-jobs-and-job-log-joi.md` and the parked-task exception in
+`81-a-refused-or-unavailable-submit-is-a-second-writer-of-cancel.md`. The other rules in those entries stand.
+
+`job_log` requires the lease's task to own the wait, the task, wait and tool note to share a compartment,
+and every scope in the task's chain to grant read access to that compartment. After the sandbox supplies
+bytes, the kernel checks the versions of the task, wait, note and scopes it used. A changed version discards
+the bytes and starts a fresh bounded attempt. This ensures the lease and grants held when the sandbox read
+the bytes. A failed validation read returns no bytes. The read commits nothing.
+
+When a submit definitively fails, the fenced cancel settles an open tool wait. If the task is parked,
+the same transaction changes it to `Pending`, as completion and timeout do. Otherwise the cancel checks
+the task version and writes only the wait. This prevents both a parked task with no wake-up and an open
+wait for a job the sandbox refused. A later timeout observes the cancellation and makes no change.
+
+On a conflict before submission, `run_tool` and `ask_person` reuse the blob only if the fresh task row
+still names the compartment that holds it. This preserves the link between the note and the stored bytes.
