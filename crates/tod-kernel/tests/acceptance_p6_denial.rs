@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, DestinationId, EffectKind, Key, OperationId,
-    OperationState, Scope, ScopeId, Serves, Task, TaskId,
+    OperationState, Scope, ScopeId, Serves, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{Denial, EffectRequest, Lease};
 use tod_kernel::{DenialKind, KernelError};
@@ -38,7 +38,7 @@ struct Row {
 impl Row {
     fn new(name: &'static str, seed: u64, stream: &mut Stream) -> Self {
         let (rig, store) = Rig::over(NoScan::over);
-        let len = usize::try_from(stream.between(4, 6)).unwrap();
+        let len = 4 + stream.index(3);
         let mut chain: Vec<ScopeId> = (0..len)
             .map(|_| ScopeId::mint(rig.at(), rig.draw()).unwrap())
             .collect();
@@ -50,7 +50,7 @@ impl Row {
             store,
             chain,
         };
-        println!("{}", row.at());
+        eprintln!("{}", row.at());
         row
     }
 
@@ -72,11 +72,12 @@ impl Row {
         self.rig.put(Record::Scope(scope));
     }
 
-    /// The observer atomically restores publish authority for `to` across `lacking`.
-    fn grant(&self, lacking: &[ScopeId], to: &DestinationId) {
+    /// The observer atomically restores publish authority for `to` at the chain indices `lacking`, counted from
+    /// the task's own scope.
+    fn grant(&self, lacking: &[usize], to: &DestinationId) {
         let mut put = Transaction::new();
-        for &id in lacking {
-            let row = self.rig.row(&Key::Scope(id));
+        for &index in lacking {
+            let row = self.rig.row(&Key::Scope(self.chain[index]));
             let expect = Expect::Version(row.version());
             let Record::Scope(mut scope) = row.into_record() else {
                 panic!("{}: a scope key holds another record", self.at());
@@ -88,22 +89,49 @@ impl Row {
         assert_eq!(committed, Ok(()), "{}: the restoring commit", self.at());
     }
 
-    /// `facts` supplies the task flags in (`exposed`, `read_private`) order.
-    fn task(&self, facts: (bool, bool)) -> Lease {
+    /// `plant` leaves the task unclaimed.
+    fn plant(&self, facts: (bool, bool)) -> TaskId {
         let (own, at) = (self.chain[0], self.rig.at());
         let id = TaskId::mint(at, self.rig.draw()).unwrap();
         let mut task = Task::new(id, Serves::Goal, own, CompartmentId::of(own), at);
         (task.exposed, task.read_private) = facts;
         self.rig.put(Record::Task(task));
+        id
+    }
+
+    fn claim(&self, id: TaskId) -> Lease {
         let lease = self.rig.kernel.claim(id);
-        lease.unwrap_or_else(|error| panic!("{}: the claim answered {error:?}", self.at()))
+        let lease =
+            lease.unwrap_or_else(|error| panic!("{}: the claim answered {error:?}", self.at()));
+        let named = lease.task;
+        assert_eq!(
+            named,
+            id,
+            "{}: the lease of {id:?} names {named:?}",
+            self.at()
+        );
+        lease
+    }
+
+    fn task(&self, facts: (bool, bool)) -> Lease {
+        self.claim(self.plant(facts))
     }
 
     fn intend(&self, lease: &Lease, to: &DestinationId) -> OperationId {
         let payload = format!("to {} {}", to.as_str(), self.rig.draw()).into_bytes();
-        let effect = EffectRequest::new(EffectKind::new("send").unwrap(), to.clone(), payload);
-        let id = self.rig.kernel.request_effect(lease, effect);
-        id.unwrap_or_else(|error| panic!("{}: the intent answered {error:?}", self.at()))
+        let kind = EffectKind::new("send").unwrap();
+        let compartment = CompartmentId::of(self.chain[0]);
+        let want = OperationId::derive(compartment, lease.task, Serves::Goal, &kind, to);
+        let effect = EffectRequest::new(kind, to.clone(), payload);
+        let got = self.rig.kernel.request_effect(lease, effect);
+        let at = self.at();
+        let rule = "the operation id derives from the task and the destination";
+        assert_eq!(
+            got,
+            Ok(want),
+            "{at}: {rule}: the intent to {to:?} answered {got:?}"
+        );
+        want
     }
 
     fn assert_read(&self, rule: &str, task: TaskId, to: &DestinationId, want: Option<Denial>) {
@@ -143,11 +171,19 @@ impl Row {
             held, 1,
             "{at}: {rule}: {to:?} holds the write of {id:?} {held} times"
         );
+        let log = self.rig.destination.log();
+        let delivered = log
+            .iter()
+            .filter(|call| call.verb == "deliver" && call.operation == id)
+            .count();
+        assert_eq!(
+            delivered, 1,
+            "{at}: {rule}: the destination took {delivered} deliver calls for {id:?}"
+        );
     }
 
     fn ancestor(&self, stream: &mut Stream) -> usize {
-        let last = u64::try_from(self.chain.len() - 1).unwrap();
-        usize::try_from(stream.between(1, last)).unwrap()
+        1 + stream.index(self.chain.len() - 1)
     }
 }
 
@@ -165,15 +201,19 @@ impl Names {
         let second = first + stream.between(1, 999);
         Self {
             asked: destination(&format!("asked-{tag}")),
-            listed: [first, second].map(|n| destination(&format!("listed-{n}"))),
+            listed: [
+                destination(&format!("common-{first}")),
+                destination(&format!("listed-{second}")),
+            ],
             never: destination(&format!("never-{tag}")),
         }
     }
 }
 
 /// Rows 1 and 2: every scope except `index` grants `extra(index)`, so the chain's set is the two listed
-/// destinations. Intersecting grants over a subchain retains `extra(index)` for each omitted scope. The scopes
-/// at `lacking` withhold `asked`, and the read names the scope at `named`.
+/// destinations. Intersecting grants over a subchain retains `extra(index)` for each omitted scope. The listed
+/// names sort one before and one after every `extra` name. The scopes at `lacking` withhold `asked`, and the
+/// read names the scope at `named`.
 fn publish_row(row: &Row, stream: &mut Stream, lacking: &[usize], named: usize) {
     let Names { asked, listed, .. } = Names::draw(stream);
     let extra = |index: usize| destination(&format!("extra-{index}"));
@@ -199,8 +239,7 @@ fn publish_row(row: &Row, stream: &mut Stream, lacking: &[usize], named: usize) 
     let want = Denial::Publish { scope, allowed };
     let rule = "the first lacking scope and the whole chain's publish set";
     row.assert_read(rule, lease.task, &asked, Some(want));
-    let restored: Vec<ScopeId> = lacking.iter().map(|&index| row.chain[index]).collect();
-    row.grant(&restored, &asked);
+    row.grant(lacking, &asked);
     row.assert_read("the restored grant", lease.task, &asked, None);
     row.assert_sent("the restored grant", &lease, id, &asked);
 }
@@ -222,6 +261,13 @@ fn chain_row(row: &Row, stream: &mut Stream) {
     row.put_scope(absent, std::slice::from_ref(&asked));
     row.assert_read("the repaired chain", lease.task, &asked, None);
     row.assert_sent("the repaired chain", &lease, id, &asked);
+    row.put_scope(0, std::slice::from_ref(&never));
+    let want = Denial::Publish {
+        scope: row.chain[0],
+        allowed: vec![],
+    };
+    let rule = "disjoint publish sets leave an empty list";
+    row.assert_read(rule, lease.task, &asked, Some(want));
 }
 
 /// Row 4: with `exposed` and `read_private` both set, `Denial::Hold` takes precedence over a chain that grants.
@@ -230,10 +276,12 @@ fn hold_row(row: &Row, stream: &mut Stream) {
     for index in 0..row.chain.len() {
         row.put_scope(index, std::slice::from_ref(&asked));
     }
-    let held = row.task((true, true));
+    let planted = row.plant((true, true));
+    let rule = "both facts hold every send, ahead of the chain";
+    row.assert_read(rule, planted, &asked, Some(Denial::Hold));
+    let held = row.claim(planted);
     let id = row.intend(&held, &asked);
     row.assert_denied(&held, id);
-    let rule = "both facts hold every send, ahead of the chain";
     row.assert_read(rule, held.task, &asked, Some(Denial::Hold));
     row.assert_read(rule, held.task, &never, Some(Denial::Hold));
     let exposed = row.task((true, false));
@@ -244,6 +292,24 @@ fn hold_row(row: &Row, stream: &mut Stream) {
     row.assert_read("read_private alone", private.task, &asked, None);
     let sent = row.intend(&private, &asked);
     row.assert_sent("read_private alone", &private, sent, &asked);
+    for task in [held.task, exposed.task] {
+        let cancelled = row.rig.kernel.cancel_task(task);
+        assert_eq!(cancelled, Ok(()), "{}: the cancel of {task:?}", row.at());
+        let state = row.rig.task(task).0.state;
+        let at = row.at();
+        assert_eq!(
+            state,
+            TaskState::Cancelled,
+            "{at}: {task:?} after its cancel"
+        );
+    }
+    let rule = "a cancelled task keeps its answers";
+    row.assert_read(rule, held.task, &asked, Some(Denial::Hold));
+    let want = Denial::Publish {
+        scope: row.chain[0],
+        allowed: vec![asked.clone()],
+    };
+    row.assert_read(rule, exposed.task, &never, Some(want));
 }
 
 mod acceptance {

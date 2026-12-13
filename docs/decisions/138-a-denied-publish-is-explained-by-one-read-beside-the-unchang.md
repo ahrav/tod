@@ -5,7 +5,9 @@ After a send that the gate denies, `dispatch` returns `Denied(DenialKind::Publis
 that was denied a send can stay stuck. Ticket 138 adds one value of the core, `tod_core::verbs::Denial`, and one
 read of the kernel, `Kernel::publish_denial(task, to)`, which names the rule that denies a send of `task` to `to`.
 It builds decision 11 of the scopes specification and the build plan's test N2: "A denied action returns the rule
-and what is allowed, and it is never dispatched."
+and what is allowed, and it is never dispatched." This entry extends "Fifteen verbs on one handle, split between
+the run and the host" by the host verb `publish_denial` in the gate module, and "The verbs' types are plain values
+in `tod_core::verbs`" by the type `Denial`.
 
 - **The answer travels beside the unchanged error.** `dispatch` returns what it returned before, and `KernelError`
   and `DenialKind` keep every variant. The two sealed test files build the denial errors as unit values and compare
@@ -29,7 +31,8 @@ and what is allowed, and it is never dispatched."
   - `Denial::Publish { scope, allowed }` names the first scope, walking from the task's own scope toward the root,
     whose publish set lacks the destination. `allowed` holds the destinations that every scope of the whole chain
     grants, in ascending order of their ids, each once. It is the chain's effective set and never one scope's own
-    set; it may be empty, and it never holds the asked destination. `Authority::publish_set` yields a publish set
+    set; the read computes it over the whole chain, so it equals one scope's own set only where the intersection
+    happens to. It may be empty, and it never holds the asked destination. `Authority::publish_set` yields a publish set
     as borrowed ids in ascending order for it; the read set gains no accessor.
   - `Denial::Chain` answers every destination where a scope of the chain is absent or ill-formed or the walk meets
     a scope twice, whatever the loaded scopes grant. It holds no place and no kind of the chain's fault.
@@ -37,7 +40,10 @@ and what is allowed, and it is never dispatched."
   `dispatch` does, from the first read. Each other answer stands only where the task row and every scope row the
   walk loaded, an absent one as absent, still hold the versions the pass read. On a mismatch the pass runs again,
   as `read` does, and after the kernel's attempt bound the read returns `Contended`. A failed store returns
-  `Unavailable`. The read never returns `Denied`.
+  `Unavailable`. The read never returns `Denied`. The read walks the chain through `scope_chain` as `dispatch`
+  does, with no depth bound of its own beyond that walk's stop at the root, an absent or ill-formed scope or a
+  repeated id; `allowed` is a subset of one scope's publish set, which one record body bounds. A depth bound
+  belongs to a later ticket that applies it to every caller of the walk at once.
 - **What an empty answer means.** `Ok(None)` says that no rule of this read denies the destination on the rows as
   they stand. It does not say that a dispatch will be admitted: the rows can change before the mark, and a cause
   the read leaves unexplained can still deny the send. A caller that meets "denied, then an empty answer" twice

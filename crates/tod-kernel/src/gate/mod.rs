@@ -310,6 +310,10 @@ impl Kernel {
     /// the record store's `get`. An answer stands once the task row and every scope row the walk loaded still
     /// hold the versions the pass read; a mismatch starts a fresh pass, and after `ATTEMPTS` passes the read
     /// returns `Contended`.
+    ///
+    /// `Ok(None)` means the chain resolved, every scope granted `to`, and the task row held at most one of
+    /// `exposed` and `read_private` on the versions the pass confirmed. A later write can change the gate's
+    /// decision before dispatch.
     pub fn publish_denial(
         &self,
         task: TaskId,
@@ -317,9 +321,8 @@ impl Kernel {
     ) -> Result<Option<Denial>, KernelError> {
         self.attempt(|| {
             let key = Key::Task(task);
-            let loaded = self.load::<Task>(&key)?;
-            let mut rows = vec![(key.clone(), loaded.as_ref().map(|(_, version)| *version))];
-            let (row, _) = loaded.ok_or(KernelError::NotFound(key))?;
+            let (row, version) = self.fetch::<Task>(key.clone())?;
+            let mut rows = vec![(key, Some(version))];
             let answer = if row.exposed && row.read_private {
                 Some(Denial::Hold)
             } else {

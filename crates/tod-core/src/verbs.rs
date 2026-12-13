@@ -213,8 +213,7 @@ impl ChangeRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Denial {
-    /// The task's row holds both `exposed` and `read_private`, so the gate defers every send of the task. The
-    /// hold takes precedence over every grant of the task's scope chain.
+    /// `Hold` reports that the task row holds both `exposed` and `read_private`.
     Hold,
     /// `scope` is the first scope, walking from the task's own scope toward the root, whose publish set lacks
     /// the destination. `allowed` is the intersection of the publish sets of the whole chain, in strictly
