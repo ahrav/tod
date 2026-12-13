@@ -328,11 +328,15 @@ mod mix {
         use tod::mix::{self, Stream, payload};
         pub(super) use tod::stores::{self, BLOBS, Error, RECORDS};
         use tod_blob_fs::{Durability, FsBlobStore};
-        use tod_core::ports::blob_store::BlobStore;
-        use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
+        use tod_core::port_error::{PortError, PortErrorKind};
+        use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
+        use tod_core::ports::record_store::{
+            CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, PageLimit,
+            PendingSummary, Record, RecordKind, RecordStore, Transaction, Versioned,
+        };
         use tod_core::records::{
             CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
-            EventKind, ScopeId, SourceCursor, SourceId, SubjectId, TaskId, Timestamp,
+            EventKind, Key, ScopeId, SourceCursor, SourceId, SubjectId, TaskId, Timestamp,
         };
         use tod_store_sqlite::{OpenError, SqliteStore};
 
@@ -641,6 +645,10 @@ mod mix {
             );
             assert_eq!(fs::read(&planted).ok(), Some(b"kept".to_vec()));
             fs::remove_file(&planted).expect("the planted name is removed");
+            plant(
+                &root.join(BLOBS).join(".new-LAYOUT"),
+                b"a marker in the making",
+            );
             stores::remove(&root, &[]).expect("the stores are removed by name");
             assert!(!root.exists(), "the root is gone");
             stores::remove(&outside, &[]).expect("the sentinel is removed");
@@ -681,6 +689,19 @@ mod mix {
             }
 
             let dir = scratch_dir.join("hot_bytes");
+            let lock_path = scratch_dir.join("hot_bytes.lock");
+            let claim = || stores::claim(&dir).map(drop).map_err(|error| error.kind());
+            private_dir(&lock_path);
+            assert_eq!(claim(), Err(ErrorKind::InvalidInput), "a directory");
+            fs::remove_dir(&lock_path).expect("the directory is removed");
+            symlink(sentinel.join(BLOBS).join("LAYOUT"), &lock_path).expect("a linked lock");
+            assert_eq!(claim(), Err(ErrorKind::InvalidInput), "a link");
+            fs::remove_file(&lock_path).expect("the link is removed");
+            assert_eq!(
+                fs::read(sentinel.join(BLOBS).join("LAYOUT")).ok(),
+                Some(b"kept".to_vec()),
+                "the link's target stays as it was"
+            );
             private_dir(&dir);
             private_dir(&dir.join(RECORDS));
             private_dir(&dir.join(BLOBS));
@@ -731,6 +752,42 @@ mod mix {
             }
             fs::remove_file(scratch_dir.join("hot_bytes.lock")).expect("the lock is removed");
             fs::remove_dir(&scratch_dir).expect("the scratch directory is removed");
+        }
+
+        const CHILD: &str = "mix-bench-child=";
+
+        #[test]
+        fn a_failed_bench_writes_one_line_to_standard_error_alone() {
+            const CASE: &str =
+                "mix::on_disk::a_failed_bench_writes_one_line_to_standard_error_alone";
+            let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            if let Some(name) =
+                std::env::args().find_map(|arg| arg.strip_prefix(CHILD).map(str::to_owned))
+            {
+                let failed = footprint::bench(&name, scratch) == ExitCode::FAILURE;
+                std::process::exit(if failed { 7 } else { 0 });
+            }
+            let child =
+                std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                    .args(["--exact", CASE, "--nocapture", "--test-threads=1"])
+                    .arg(format!("{CHILD}burst_intake"))
+                    .output()
+                    .expect("the child runs");
+            let out = String::from_utf8_lossy(&child.stdout);
+            let err = String::from_utf8_lossy(&child.stderr);
+            assert_eq!(child.status.code(), Some(7), "the bench fails: {out} {err}");
+            assert!(
+                !out.contains("the bench failed") && !out.contains("tod-measure"),
+                "a failed bench prints nothing on standard output: {out}"
+            );
+            let lines: Vec<&str> = err
+                .lines()
+                .filter(|line| line.contains("the bench"))
+                .collect();
+            assert_eq!(
+                lines,
+                ["the bench failed to name a measured measure: \"the name is outside MEASURED\""]
+            );
         }
 
         pub(super) fn walk(dir: &Path) -> u64 {
@@ -796,7 +853,6 @@ mod mix {
                         .or_insert((cursor, 1));
                 }
             }
-            events.sort_by_key(|event| event.id);
             (events, cursors)
         }
 
@@ -830,7 +886,8 @@ mod mix {
             assert_eq!(taken.writes, writes as u64);
             assert_eq!(taken.distinct_bytes, distinct_bytes);
 
-            let (events, cursors) = expected(COUNT);
+            let (mut events, cursors) = expected(COUNT);
+            events.sort_by_key(|event| event.id);
             let fixed: tod_store_sqlite::HostClock = Arc::new(|| Timestamp::from_millis(0));
             let records =
                 SqliteStore::open(&dir.join(RECORDS), fixed).expect("the record store opens");
@@ -901,6 +958,281 @@ mod mix {
                 );
             }
             stores::remove(&dir, &compartments).expect("the stores are removed by name");
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum Call {
+            Step(u64),
+            Put(CompartmentId, ContentHash),
+            Now,
+            Commit(Vec<(Record, Expect)>),
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Refuse {
+            Nothing,
+            Put(usize),
+            Now(usize),
+            Commit(usize),
+        }
+
+        struct Watched {
+            records: InMemoryRecordStore,
+            blobs: InMemoryBlobStore,
+            calls: std::sync::Mutex<Vec<Call>>,
+            refuse: Refuse,
+        }
+
+        impl Watched {
+            fn new(refuse: Refuse) -> Self {
+                Self {
+                    records: InMemoryRecordStore::new(),
+                    blobs: InMemoryBlobStore::new(),
+                    calls: std::sync::Mutex::default(),
+                    refuse,
+                }
+            }
+
+            /// `log` returns the zero-based index of `call` among calls of the same `Call` variant.
+            fn log(&self, call: Call) -> usize {
+                let mut calls = self.calls.lock().expect("the call log");
+                let variant = std::mem::discriminant(&call);
+                let earlier = calls
+                    .iter()
+                    .filter(|earlier| std::mem::discriminant(*earlier) == variant)
+                    .count();
+                calls.push(call);
+                earlier
+            }
+
+            fn calls(&self) -> Vec<Call> {
+                self.calls.lock().expect("the call log").clone()
+            }
+        }
+
+        fn planted() -> PortError {
+            PortError::new(PortErrorKind::Refused, "a planted refusal")
+        }
+
+        impl BlobStore for Watched {
+            fn put(
+                &self,
+                compartment: CompartmentId,
+                bytes: &[u8],
+            ) -> Result<ContentHash, PortError> {
+                let nth = self.log(Call::Put(compartment, ContentHash::of(bytes)));
+                if self.refuse == Refuse::Put(nth) {
+                    return Err(planted());
+                }
+                self.blobs.put(compartment, bytes)
+            }
+
+            fn get(
+                &self,
+                compartment: CompartmentId,
+                hash: &ContentHash,
+            ) -> Result<Option<Vec<u8>>, PortError> {
+                self.blobs.get(compartment, hash)
+            }
+        }
+
+        impl RecordStore for Watched {
+            fn now(&self) -> Result<Timestamp, PortError> {
+                let nth = self.log(Call::Now);
+                if self.refuse == Refuse::Now(nth) {
+                    return Err(planted());
+                }
+                self.records.now()
+            }
+
+            fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+                assert_eq!(transaction.guards(), [], "the take-in commits puts alone");
+                let puts = transaction.puts().iter();
+                let puts = puts.map(|put| (put.record().clone(), put.expect()));
+                let nth = self.log(Call::Commit(puts.collect()));
+                if self.refuse == Refuse::Commit(nth) {
+                    return Err(CommitError::Invalid);
+                }
+                self.records.commit(transaction)
+            }
+
+            fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+                self.records.get(key)
+            }
+
+            fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+                self.records.scan(kind)
+            }
+
+            fn event_by_delivery(
+                &self,
+                delivery: &DeliveryId,
+            ) -> Result<Option<Versioned>, PortError> {
+                self.records.event_by_delivery(delivery)
+            }
+
+            fn pending_event_summary(
+                &self,
+                source: &SourceId,
+            ) -> Result<PendingSummary, PortError> {
+                self.records.pending_event_summary(source)
+            }
+
+            fn pending_events_by_correlation(
+                &self,
+                correlation: CorrelationId,
+                after: Option<EventId>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.records
+                    .pending_events_by_correlation(correlation, after, limit)
+            }
+
+            fn open_waits_of_task(
+                &self,
+                task: TaskId,
+                after: Option<CorrelationId>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.records.open_waits_of_task(task, after, limit)
+            }
+
+            fn records_with(
+                &self,
+                entry: &IndexEntry,
+                after: Option<&Key>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.records.records_with(entry, after, limit)
+            }
+
+            fn records_due(
+                &self,
+                index: DueIndex,
+                through: Timestamp,
+                after: Option<&(Timestamp, Key)>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.records.records_due(index, through, after, limit)
+            }
+        }
+
+        fn expected_calls(count: usize) -> Vec<Call> {
+            let (events, _) = expected(count);
+            let mix = &mix::events(0)[..count];
+            let mut held: BTreeMap<u64, (SourceCursor, u64)> = BTreeMap::new();
+            let mut calls = Vec::new();
+            for (first, chunk) in (0..).step_by(30).zip(events.chunks(30)) {
+                let mut puts = Vec::new();
+                for (i, event) in (first..).zip(chunk) {
+                    calls.push(Call::Step(START + i as u64));
+                    calls.push(Call::Put(event.compartment, event.payload_hash));
+                    puts.push((Record::Event(event.clone()), Expect::Absent));
+                }
+                let lead = &chunk[0];
+                let put = match held.get_mut(&mix[first].source) {
+                    Some((cursor, version)) => {
+                        *version += 1;
+                        (cursor.clone(), Expect::Version(*version - 1))
+                    }
+                    None => {
+                        let source = SourceId::new(&format!("mix-source-{}", mix[first].source));
+                        let cursor = SourceCursor::new(
+                            source.expect("a source"),
+                            60_000,
+                            lead.scope,
+                            lead.compartment,
+                            lead.created_at,
+                        );
+                        held.insert(mix[first].source, (cursor.clone(), 1));
+                        (cursor, Expect::Absent)
+                    }
+                };
+                puts.push((Record::SourceCursor(put.0), put.1));
+                calls.push(Call::Now);
+                calls.push(Call::Commit(puts));
+            }
+            calls
+        }
+
+        fn take_in(
+            refuse: Refuse,
+            count: usize,
+        ) -> (Result<tod::Footprint, FootprintError>, Watched) {
+            let watched = Watched::new(refuse);
+            let step = |at| {
+                watched.log(Call::Step(at));
+            };
+            let taken = footprint::take_in(&watched, &watched, &step, count);
+            (taken, watched)
+        }
+
+        #[test]
+        fn take_in_puts_each_chunk_before_its_commit_and_stops_at_a_refusal() {
+            const COUNT: usize = 95;
+            let whole = expected_calls(COUNT);
+            let commits = whole.iter().filter(|call| matches!(call, Call::Commit(_)));
+            assert_eq!(commits.count(), 4, "chunks of 30, 30, 30 and 5 events");
+            assert_eq!(whole.len(), 2 * COUNT + 2 * 4);
+
+            let (taken, watched) = take_in(Refuse::Nothing, COUNT);
+            let taken = taken.expect("the take-in goes through");
+            assert_eq!(watched.calls(), whole);
+            let mut distinct = BTreeSet::new();
+            let mut distinct_bytes = 0;
+            for event in &mix::events(0)[..COUNT] {
+                if distinct.insert(event.payload) {
+                    distinct_bytes += event.len as u64;
+                }
+            }
+            assert!(distinct.len() < COUNT, "the events hold a repeat");
+            assert_eq!(
+                taken,
+                tod::Footprint {
+                    events: COUNT as u64,
+                    writes: distinct.len() as u64,
+                    distinct_bytes,
+                    bytes: 0,
+                }
+            );
+            let stored = |watched: &Watched| {
+                let events = watched.records.scan(RecordKind::Event);
+                events.expect("the events scan").len()
+            };
+            assert_eq!(stored(&watched), COUNT);
+
+            let refused_put = Err(FootprintError::Put(planted()));
+            let refused_now = Err(FootprintError::Clock(planted()));
+            let refused_commit = Err(FootprintError::Commit(CommitError::Invalid));
+            let is_put: fn(&Call) -> bool = |call| matches!(call, Call::Put(..));
+            let is_now: fn(&Call) -> bool = |call| matches!(call, Call::Now);
+            let is_commit: fn(&Call) -> bool = |call| matches!(call, Call::Commit(_));
+            for (refuse, nth, error, refused, kept) in [
+                (Refuse::Put(0), 0, &refused_put, is_put, 0),
+                (Refuse::Put(29), 29, &refused_put, is_put, 0),
+                (Refuse::Put(40), 40, &refused_put, is_put, 30),
+                (Refuse::Now(0), 0, &refused_now, is_now, 0),
+                (Refuse::Now(2), 2, &refused_now, is_now, 60),
+                (Refuse::Commit(0), 0, &refused_commit, is_commit, 0),
+                (Refuse::Commit(1), 1, &refused_commit, is_commit, 30),
+                (Refuse::Commit(3), 3, &refused_commit, is_commit, 90),
+            ] {
+                let end = whole
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, call)| refused(call))
+                    .nth(nth)
+                    .expect("the refused call stands in the whole run")
+                    .0;
+                let (taken, watched) = take_in(refuse, COUNT);
+                assert_eq!(&taken, error, "{refuse:?}");
+                assert_eq!(
+                    watched.calls(),
+                    whole[..=end],
+                    "{refuse:?}: the refused call is the last call"
+                );
+                assert_eq!(stored(&watched), kept, "{refuse:?}");
+            }
         }
 
         #[test]

@@ -18,6 +18,13 @@ writes derives from the event's index and its keyed stream, so two runs write th
 be minted, a text the record types refuse, a refused put, a failed clock reading and a refused commit are each an
 error.
 
+The take-in itself is `footprint::take_in(records, blobs, step, events)`, over any pair of the two ports: it
+mints the ids, calls `step` with the time of each event before that event's put, and returns at the first error
+with no later call. `footprint` calls it with its own two stores and a `step` that sets the stepped clock. The
+case `mix::on_disk::take_in_puts_each_chunk_before_its_commit_and_stops_at_a_refusal` calls it with a pair that
+records each call, and compares the whole order of steps, puts, clock readings and commits, and the last call
+after a planted refusal of a put, a reading and a commit.
+
 The routine returns its own tallies beside the footprint (`Footprint`): `events`, the events it committed;
 `writes`, the puts whose pair of compartment and returned hash it had not seen before in the run, from its own
 set of pairs, which is no count of the rows the store wrote; `distinct_bytes`, those payloads' summed length; and
@@ -42,8 +49,8 @@ below the distinct sum; for any other result it returns none. Each of the two be
 or the failure it returns on standard error. `run` refuses a `measure` outside `MEASURED` before it touches the
 disk, resolves `scratch` to an absolute path once, holds `stores::claim` on `scratch/<measure>` for the whole run
 so a second run of the same measure fails at once, removes the stores' files in `scratch/<measure>` by name
-before the take-in, and again after it unless the take-in stopped before it made a store (a refused directory or
-an id that cannot be minted), and returns what `measured_line` returns for that run's own result. On any failure
+before the take-in, and again after it unless the take-in stopped before it made a store (a refused directory),
+and returns what `measured_line` returns for that run's own result. On any failure
 the bench prints nothing to standard output, one line on standard error that names the failed step (with the
 tallies where `measured_line` returns none), and exits with a failure; the take-in's error is the one reported
 where the removal after it fails too. `scratch` is a directory the caller keeps for this use alone: the measure

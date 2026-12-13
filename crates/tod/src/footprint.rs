@@ -137,27 +137,47 @@ fn source(source: u64) -> Result<SourceId, Error> {
 pub fn footprint(dir: &Path, events: usize) -> Result<Footprint, Error> {
     let dir_error = |error: std::io::Error| Error::Dir(error.kind());
     let dir = &stores::resolve(dir).map_err(dir_error)?;
-    let ids = Ids::mint()?;
     stores::make_private_root(dir).map_err(dir_error)?;
     for name in [RECORDS, BLOBS] {
         if stores::stands(&dir.join(name)).map_err(dir_error)? {
             return Err(Error::Dir(ErrorKind::AlreadyExists));
         }
     }
-    let mix = mix::events(SEED);
-    let mix = &mix[..events.min(mix.len())];
     let now = Arc::new(AtomicU64::new(START));
     let clock = Arc::clone(&now);
     let clock = Arc::new(move || Timestamp::from_millis(clock.load(Ordering::Relaxed)));
     let records = SqliteStore::create(&dir.join(RECORDS), clock).map_err(Error::Records)?;
     let blobs = FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync).map_err(Error::Blobs)?;
+    let step = |at| now.store(at, Ordering::Relaxed);
+    let mut tally = take_in(&records, &blobs, &step, events)?;
+    drop(records);
+    drop(blobs);
+    tally.bytes = allocated(dir)?;
+    Ok(tally)
+}
+
+/// `take_in` processes up to `events` events of the mix at `SEED` in mix order, in chunks of at most `CHUNK`
+/// events, through `records` and `blobs`.
+///
+/// # Errors
+///
+/// `take_in` propagates errors from ID minting, event construction, and payload writes.
+pub fn take_in(
+    records: &dyn RecordStore,
+    blobs: &dyn BlobStore,
+    step: &dyn Fn(u64),
+    events: usize,
+) -> Result<Footprint, Error> {
+    let ids = Ids::mint()?;
+    let mix = mix::events(SEED);
+    let mix = &mix[..events.min(mix.len())];
     let mut cursors: [Option<(SourceCursor, u64)>; SOURCES] = Default::default();
     let mut seen = BTreeSet::new();
     let mut tally = Footprint::default();
     for (first, chunk) in (0..).step_by(CHUNK).zip(mix.chunks(CHUNK)) {
         let mut transaction = Transaction::new();
         for (i, event) in (first..).zip(chunk) {
-            now.store(START + i, Ordering::Relaxed);
+            step(START + i);
             let compartment = CompartmentId::of(ids.scopes[event.compartment as usize]);
             let bytes = mix::payload(SEED, event.payload, event.len);
             let hash = blobs.put(compartment, &bytes).map_err(Error::Put)?;
@@ -190,9 +210,6 @@ pub fn footprint(dir: &Path, events: usize) -> Result<Footprint, Error> {
         cursors[lead.source as usize] = expect.next().map(|version| (cursor, version));
         tally.events += chunk.len() as u64;
     }
-    drop(records);
-    drop(blobs);
-    tally.bytes = allocated(dir)?;
     Ok(tally)
 }
 
@@ -267,7 +284,7 @@ pub fn run(measure: &str, scratch: &Path, events: usize) -> Result<String, Strin
         .map_err(|error| failed("remove the scratch directory before the run", &error))?;
     let taken = footprint(&dir, events);
     let removed = match taken {
-        Err(Error::Dir(_) | Error::Mint) => Ok(()),
+        Err(Error::Dir(_)) => Ok(()),
         _ => stores::remove(&dir, &compartments),
     };
     let taken = taken.map_err(|error| failed("take the mix in", &error))?;
