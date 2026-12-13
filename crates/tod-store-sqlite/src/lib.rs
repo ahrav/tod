@@ -424,7 +424,7 @@ impl SqliteStore {
     ) -> Result<Self, OpenError> {
         let keep = hold(&connection)?;
         let held = match connection.path().map(Path::new).and_then(Path::parent) {
-            Some(dir) if !dir.as_os_str().is_empty() => open(dir),
+            Some(dir) if !dir.as_os_str().is_empty() => directory(dir, open),
             _ => Err(ErrorKind::NotFound.into()),
         };
         let mut full = false;
@@ -479,7 +479,9 @@ impl SqliteStore {
     /// Where that open or the sync failed, the handle is quarantined at `DirectorySync`.
     fn synced(self, held: std::io::Result<File>, sync: SyncDir<'_>) -> Self {
         if let Err(error) = held.and_then(|handle| sync(&handle)) {
-            self.raw().fault = Some(Fault::directory_sync(&error));
+            self.raw()
+                .fault
+                .get_or_insert(Fault::directory_sync(&error));
         }
         self
     }
