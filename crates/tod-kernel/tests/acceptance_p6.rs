@@ -773,12 +773,17 @@ mod acceptance {
             let starved = world.clean_task();
             let ran = world.store.ran().before_commit;
             let attempt_bound = 8;
+            let behind = Arc::new(Mutex::new(None));
             for _ in 0..attempt_bound {
                 let fired = Arc::new(AtomicBool::new(false));
-                world
-                    .store
-                    .before_commit(touch(rig.worker_store(), starved, &fired));
+                let touched = touch(rig.worker_store(), starved, &fired);
+                let (kept, peer_view) = (behind.clone(), rig.worker_store());
+                world.store.before_commit(move || {
+                    touched();
+                    *kept.lock().unwrap() = Some(snapshot(&peer_view));
+                });
             }
+            let (applied, log) = (world.caller().commits(), rig.destination.log());
             let refused = world.kernel().read(starved, &private);
             assert_eq!(
                 refused,
@@ -786,6 +791,23 @@ mod acceptance {
                 "a conflict on every attempt"
             );
             assert_eq!(world.store.ran().before_commit - ran, attempt_bound);
+            let behind = behind.lock().unwrap().take();
+            let behind = behind.expect("the last conflicting commit took its snapshot");
+            assert_eq!(
+                snapshot(world.observer()),
+                behind,
+                "a contended read writes nothing behind the conflicting commits"
+            );
+            assert_eq!(
+                world.caller().commits(),
+                applied,
+                "a contended read commits nothing"
+            );
+            assert_eq!(
+                rig.destination.log(),
+                log,
+                "a contended read reaches no destination"
+            );
             assert_eq!(
                 world.facts(starved),
                 (false, false),
