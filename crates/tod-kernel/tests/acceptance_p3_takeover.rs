@@ -1365,7 +1365,14 @@ impl Worker<'_> {
             let correlation = self.fx.rig.correlation();
             let request = wait_on(correlation, self.claimed.get() + RECONCILE_MS);
             let registered = self.kernel.register_wait(lease, request);
-            self.answered("register_wait behind unsettled work", registered)?;
+            let state = self.answered("register_wait behind unsettled work", registered)?;
+            assert_eq!(
+                state,
+                WaitState::Open,
+                "{}: the {} worker's register_wait reply for the fresh {correlation:?} behind unsettled work",
+                self.fx.run,
+                self.label
+            );
             self.fx.tally.borrow_mut().reconciles.push(correlation);
         }
         let then = if open || stuck {
