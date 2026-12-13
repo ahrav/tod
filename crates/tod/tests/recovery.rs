@@ -15,7 +15,7 @@ mod recovery {
     use tod_core::ports::wiring::InMemoryPorts;
     use tod_core::records::{
         ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId, EffectKind, EventId,
-        EventKind, EventStatus, FencingToken, Key, Operation, OperationId, SourceId, TaskId,
+        EventKind, EventStatus, FencingToken, Key, Operation, OperationId, Position, SourceId, TaskId,
         TaskState, Timestamp, WaitState,
     };
     use tod_core::verbs::LEASE_TERM_MS;
@@ -291,6 +291,42 @@ mod recovery {
         assert!(
             error.contains("a delivery the driver did not push"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn an_unread_delivery_keyed_like_an_item_is_refused_before_the_run() {
+        let family = InMemoryPorts::new(0);
+        let source = SourceId::new("recovery").expect("name the source");
+        let key = DeliveryKey::new("item-511").expect("name a delivery");
+        let kind = EventKind::new("recovery.item").expect("name the kind");
+        let stale = Arrival::new(key, kind, Vec::new(), b"another payload".to_vec());
+        family.intake().push(&source, stale);
+        let pushes = Cell::new(0);
+        let drained = drain_after_stop(
+            &|| family.worker().ports(),
+            &|millis| family.record_store().advance(millis),
+            &|source, arrival| {
+                pushes.set(pushes.get() + 1);
+                family.intake().push(source, arrival);
+            },
+        );
+        let error = drained.expect_err("the driver refuses a source with an unread delivery");
+        assert!(
+            error.contains("the recovery source holds an unread delivery"),
+            "{error}"
+        );
+        assert_eq!(pushes.get(), 0, "the driver pushed ahead of its read");
+        assert_eq!(
+            family.intake().acked(&source),
+            Position::START,
+            "the refusal acknowledged a delivery"
+        );
+        let scopes = family.record_store().scan(RecordKind::Scope);
+        assert_eq!(
+            scopes.expect("scan the scopes").len(),
+            0,
+            "the refusal committed the scope"
         );
     }
 

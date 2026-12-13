@@ -18,8 +18,8 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, CorrelationId, Cost, DeliveryId, DeliveryKey,
-    EventId, EventKind, EventStatus, FencingToken, Key, Scope, ScopeId, SourceCursor, SourceId,
-    TaskId, TaskState, Timestamp, Trigger, WaitState, WorkerId,
+    EventId, EventKind, EventStatus, FencingToken, Key, Position, Scope, ScopeId, SourceCursor,
+    SourceId, TaskId, TaskState, Timestamp, Trigger, WaitState, WorkerId,
 };
 use tod_core::verbs::{Lease, Step, StepEnd, WaitRequest, WakeContext};
 use tod_kernel::{Kernel, KernelError};
@@ -65,13 +65,15 @@ pub struct Drained {
 /// handle. A run that returns `Ok` calls `worker` exactly twice: for the first worker, then at
 /// the start of the timed span for the successor. During the run, only `advance` moves the store clock, in
 /// milliseconds. The driver calls `advance` once before timing to expire the first worker's leases. `push`
-/// puts an arrival into the intake the ports read. The timed span runs from the successor's `worker` call to
-/// its last parking step.
+/// puts an arrival into the intake the ports read. The intake's source `recovery` must hold no unread delivery
+/// when the call starts and take arrivals from `push` alone during it; the driver reads the source once before
+/// its first commit and returns an error if the read yields an unread delivery. The timed span runs from the
+/// successor's `worker` call to its last parking step.
 ///
 /// # Errors
 ///
-/// The error names the first check that failed or the first verb that refused. Commits made before the error
-/// persist, so a retry takes a fresh store.
+/// The error names the first failed check or operation. Commits and the intake's acknowledgements made
+/// before the error persist, so a retry takes a fresh store and a fresh intake.
 pub fn drain_after_stop(
     worker: &dyn Fn() -> Ports,
     advance: &dyn Fn(u64),
@@ -228,6 +230,13 @@ fn stop_first(
     let first = worker_id(&ports)?;
     let kernel = Kernel::new(ports.clone(), first);
     let source = SourceId::new("recovery").map_err(failed("name the source"))?;
+    let unread = ports
+        .intake
+        .read(&source, Position::START, 1)
+        .map_err(failed("read the recovery source"))?;
+    if !unread.arrivals().is_empty() {
+        return Err("the recovery source holds an unread delivery before the run".into());
+    }
     put_scope(&ports, &source)?;
     let kind = EventKind::new("recovery.item").map_err(failed("name the kind"))?;
     for n in 0..TASKS {
