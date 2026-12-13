@@ -2768,13 +2768,31 @@ mod acceptance {
                 assert_eq!(fx.runner.runs(), [], "the refused submit started no run");
                 assert_eq!(
                     *locked(&fx.logged.stops),
-                    [refused],
-                    "the end stops the id it submitted"
+                    [],
+                    "a first submit that accepted nothing leaves no run to stop"
                 );
                 fx.listed_past_expiry(task);
                 fx.start();
                 assert_ne!(fx.run(), refused, "the next wake mints another id");
                 turn(fx.did(), RequestKind::Read);
+
+                let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                let task = fx.task("refused-repeat");
+                fx.play(seed, move |_| reader(Key::Task(task)));
+                assert_eq!(fx.did(), PassKind::Claimed);
+                fx.runner
+                    .fail_next(FailedCall::SubmitApplied, PortErrorKind::OutcomeUnknown);
+                assert_eq!(fx.did(), PassKind::Quiet);
+                fx.runner.fail_next(FailedCall::SubmitDropped, kind);
+                assert_eq!(fx.did(), PassKind::Ended(EndCause::NotStarted), "{kind:?}");
+                let accepted = fx.run();
+                assert_eq!(fx.submits(), [(accepted, task); 2]);
+                assert_eq!(
+                    *locked(&fx.logged.stops),
+                    [accepted],
+                    "{kind:?}: the unknown submit may have started a run, so the end stops its id"
+                );
+                assert_eq!(fx.stops(), 1, "{kind:?}: the accepted run is stopped once");
             }
         }
 
@@ -3331,13 +3349,24 @@ mod acceptance {
                 twin.start();
                 twin.run()
             };
-            for dropped in [true, false] {
+            let answers = [
+                None,
+                Some(PortErrorKind::Unavailable),
+                Some(PortErrorKind::Refused),
+            ];
+            let legs = [true, false]
+                .into_iter()
+                .flat_map(|dropped| answers.map(|failed| (dropped, failed)));
+            for (dropped, failed) in legs {
                 let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
                 let task = fx.task("collide");
                 fx.play(seed, asker);
                 let other = TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
                 assert_eq!(fx.runner.submit(minted, other), Ok(Submitted::New));
                 assert_eq!(fx.did(), PassKind::Claimed);
+                if let Some(kind) = failed {
+                    fx.runner.fail_next(FailedCall::SubmitDropped, kind);
+                }
                 let expiry = fx.expiry(task);
                 let before = Arc::new(Mutex::new(None));
                 let (seen, observer) = (before.clone(), fx.rig.worker_store());
@@ -3347,7 +3376,7 @@ mod acceptance {
                 assert_eq!(
                     fx.did(),
                     PassKind::Ended(EndCause::NotStarted),
-                    "a first submit answered Duplicate starts no run"
+                    "a first submit answered Duplicate, or failed {failed:?}, starts no run"
                 );
                 assert_eq!(
                     fx.submits(),
@@ -3374,7 +3403,7 @@ mod acceptance {
                 assert_eq!(
                     fx.runner.log(minted),
                     [],
-                    "the seeded run takes no poll, no answer and no stop: {dropped}"
+                    "the seeded run takes no poll, no answer and no stop: {dropped} {failed:?}"
                 );
                 assert_eq!(
                     fx.logged.polls.load(Ordering::SeqCst),
@@ -3384,7 +3413,7 @@ mod acceptance {
                 assert_eq!(
                     *locked(&fx.logged.stops),
                     [],
-                    "the worker stops no run: {dropped}"
+                    "the worker stops no run: {dropped} {failed:?}"
                 );
             }
         }

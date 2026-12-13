@@ -280,7 +280,9 @@ impl Worker {
         };
         self.held.set(Some(run));
         match self.runner.submit(run, lease.task).map_err(|e| e.kind()) {
-            Ok(Submitted::Duplicate) if first => {
+            Ok(Submitted::Duplicate) | Err(PortErrorKind::Unavailable | PortErrorKind::Refused)
+                if first =>
+            {
                 self.held.set(None);
                 Err(EndCause::NotStarted)
             }
