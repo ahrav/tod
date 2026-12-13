@@ -33,6 +33,7 @@ pub const TEST: &str = "acceptance::p1::step_commits_with_resume_state::kills_at
 /// The time every fixture record carries and every id is minted at.
 const AT: u64 = 1_700_000_000_000;
 const FIRST_WRITER_CLOCK: u64 = AT + 1_000_000;
+const RESTART_GAP: u64 = 10_000;
 /// The reading parent's host clock, below every reading of a writer.
 const READER_CLOCK: u64 = 1;
 const SITES: [u8; 3] = [1, 2, 3];
@@ -723,7 +724,7 @@ pub fn case() {
                 None => format!("step {site} {planned}"),
                 Some(applied) => {
                     let start = heard.readings[&applied]
-                        .checked_add(1)
+                        .checked_add(RESTART_GAP)
                         .expect("a later writer time");
                     format!("step {site} {planned} {start}")
                 }
