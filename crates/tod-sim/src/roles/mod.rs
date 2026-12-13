@@ -462,11 +462,14 @@ mod tests {
             (vec![second, first], [two, one])
         };
         let work = ExpectedWork::new(plan);
-        let selection = rig.shared.world.snapshot();
+        let world = &rig.shared.world;
         let planned_ids: Vec<_> = work
             .tasks
             .iter()
-            .map(|planned| super::task_of(&selection, planned).map(|held| held.id))
+            .map(|planned| {
+                let first = world.unique_event(&planned.rows.first()?.delivery)?;
+                world.task(first.task?).map(|held| held.id)
+            })
             .collect();
         assert_eq!(
             planned_ids,
