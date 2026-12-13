@@ -1,22 +1,40 @@
 mod recovery {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
-    use tod::recovery::drain_after_stop;
-    use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+    use tod::recovery::{CLAIMED, Drained, ITEMS, TASKS, drain_after_stop};
+    use tod_core::port_error::PortError;
+    use tod_core::ports::intake::Arrival;
+    use tod_core::ports::record_store::{
+        CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary,
+        Record, RecordKind, RecordStore, Transaction, Versioned,
+    };
     use tod_core::ports::wiring::InMemoryPorts;
-    use tod_core::records::{EventStatus, TaskState, Timestamp};
+    use tod_core::records::{
+        ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId, EffectKind, EventId,
+        EventKind, EventStatus, FencingToken, Key, Operation, OperationId, SourceId, TaskId,
+        TaskState, Timestamp, WaitState,
+    };
+    use tod_core::verbs::LEASE_TERM_MS;
 
     #[test]
     fn successor_drains_the_backlog() {
         let family = InMemoryPorts::new(0);
-        let calls = Cell::new(0);
+        let calls = RefCell::new(Vec::new());
         let drained = drain_after_stop(
             &|| {
-                calls.set(calls.get() + 1);
+                calls.borrow_mut().push("worker".to_owned());
                 family.worker().ports()
             },
-            &|millis| family.record_store().advance(millis),
+            &|millis| {
+                calls.borrow_mut().push(format!("advance {millis}"));
+                family.record_store().advance(millis);
+            },
             &|source, arrival| {
+                calls.borrow_mut().push("push".to_owned());
                 family.intake().push(source, arrival);
             },
         );
@@ -26,10 +44,24 @@ mod recovery {
         assert_eq!(drained.contexts, 384);
         assert_eq!(drained.steps, 384);
         assert_eq!(drained.polls, 6, "six pages of 64");
-        assert_eq!(calls.get(), 2, "the driver takes two workers' ports");
         assert!(
             tod::drained_line(&drained).is_some(),
             "a drain that passes the checks gives a line"
+        );
+        let mut expected = vec!["worker".to_owned()];
+        expected.resize(1 + TASKS, "push".to_owned());
+        expected.push(format!("advance {}", LEASE_TERM_MS + 1));
+        expected.push("worker".to_owned());
+        assert_eq!(
+            *calls.borrow(),
+            expected,
+            "the first worker's ports, 512 arrivals, one clock move of the lease term and one millisecond, \
+             then the successor's ports"
+        );
+        assert_eq!(
+            family.record_store().now(),
+            Ok(Timestamp::from_millis(LEASE_TERM_MS + 1)),
+            "the store's clock stands one millisecond past the leases"
         );
     }
 
@@ -169,6 +201,682 @@ mod recovery {
         assert!(error.contains("deadline"), "{error}");
     }
 
+    #[test]
+    fn a_parked_lease_with_a_holder_alone_fails_the_lease_check() {
+        let error = changed(RecordKind::Task, |record| match record {
+            Record::Task(task) if task.state == TaskState::Waiting => {
+                task.lease_expires_at = None;
+                true
+            }
+            _ => false,
+        });
+        assert!(
+            error.contains("holds a lease holder or an expiry alone after the drain"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_settled_wait_fails_the_wait_check() {
+        let error = changed(RecordKind::Wait, |record| match record {
+            Record::Wait(wait) => {
+                wait.state = WaitState::Cancelled;
+                true
+            }
+            _ => false,
+        });
+        assert!(error.contains("holds the wait"), "{error}");
+    }
+
+    /// `change` receives a one-based arrival ordinal. Returning `None` drops the arrival; returning `Some`
+    /// supplies the arrival to intake.
+    fn pushed(change: fn(usize, Arrival) -> Option<Arrival>) -> String {
+        let family = InMemoryPorts::new(0);
+        let ordinal = Cell::new(0);
+        let drained = drain_after_stop(
+            &|| family.worker().ports(),
+            &|millis| family.record_store().advance(millis),
+            &|source, arrival| {
+                ordinal.set(ordinal.get() + 1);
+                if let Some(arrival) = change(ordinal.get(), arrival) {
+                    family.intake().push(source, arrival);
+                }
+            },
+        );
+        drained.expect_err("the driver refuses the run")
+    }
+
+    #[test]
+    fn a_dropped_arrival_fails_the_intake_count() {
+        let error = pushed(|ordinal, arrival| (ordinal != 8).then_some(arrival));
+        assert!(error.contains("intake stored 511 events of 512"), "{error}");
+    }
+
+    #[test]
+    fn an_arrival_of_another_producer_fails_the_delivery_check() {
+        let error = pushed(|ordinal, arrival| {
+            let key = DeliveryKey::new("another-producer").expect("name a delivery");
+            let kind = EventKind::new("recovery.item").expect("name the kind");
+            let other = Arrival::new(key, kind, Vec::new(), Vec::new());
+            Some(if ordinal == 8 { other } else { arrival })
+        });
+        assert!(
+            error.contains("a delivery the driver did not push"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_successor_with_the_first_workers_id_is_refused() {
+        let (family, twin) = (InMemoryPorts::new(0), InMemoryPorts::new(0));
+        let calls = Cell::new(0);
+        let drained = drain_after_stop(
+            &|| {
+                calls.set(calls.get() + 1);
+                let mut ports = family.worker().ports();
+                if calls.get() == 2 {
+                    ports.entropy = twin.worker().ports().entropy;
+                }
+                ports
+            },
+            &|millis| family.record_store().advance(millis),
+            &|source, arrival| {
+                family.intake().push(source, arrival);
+            },
+        );
+        let error = drained.expect_err("the driver refuses the run");
+        assert!(
+            error.contains("the successor minted the first worker's id"),
+            "{error}"
+        );
+    }
+
+    /// One call on a worker's record store, as the case's fault receives it.
+    enum Call<'a> {
+        Get(&'a Key),
+        With(&'a IndexEntry),
+        Due(DueIndex),
+        Committed(&'a Transaction),
+    }
+
+    /// A fault receives the family's own store handle and the rows the call is about to return, and answers
+    /// whether it changed the world.
+    type Fault =
+        Box<dyn Fn(&Call<'_>, &InMemoryRecordStore, &mut Vec<Versioned>) -> bool + Send + Sync>;
+
+    /// `Faulty` passes the answers of `get`, `records_with` and `records_due` to `fault` before returning them.
+    /// After each applied commit it calls `fault` with the transaction. `ran` counts the calls for which
+    /// `fault` returned `true`.
+    struct Faulty {
+        inner: Arc<dyn RecordStore>,
+        family: Arc<InMemoryPorts>,
+        fault: Fault,
+        ran: Arc<AtomicUsize>,
+    }
+
+    impl Faulty {
+        fn apply(&self, call: &Call<'_>, mut rows: Vec<Versioned>) -> Vec<Versioned> {
+            if (self.fault)(call, self.family.record_store(), &mut rows) {
+                self.ran.fetch_add(1, Ordering::Relaxed);
+            }
+            rows
+        }
+    }
+
+    impl RecordStore for Faulty {
+        fn now(&self) -> Result<Timestamp, PortError> {
+            self.inner.now()
+        }
+
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            let row = self.inner.get(key)?;
+            let rows = self.apply(&Call::Get(key), row.into_iter().collect());
+            Ok(rows.into_iter().next())
+        }
+
+        fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            self.inner.scan(kind)
+        }
+
+        fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            self.inner.event_by_delivery(delivery)
+        }
+
+        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            self.inner.pending_event_summary(source)
+        }
+
+        fn pending_events_by_correlation(
+            &self,
+            correlation: CorrelationId,
+            after: Option<EventId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner
+                .pending_events_by_correlation(correlation, after, limit)
+        }
+
+        fn open_waits_of_task(
+            &self,
+            task: TaskId,
+            after: Option<CorrelationId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.open_waits_of_task(task, after, limit)
+        }
+
+        fn records_with(
+            &self,
+            entry: &IndexEntry,
+            after: Option<&Key>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            let rows = self.inner.records_with(entry, after, limit)?;
+            Ok(self.apply(&Call::With(entry), rows))
+        }
+
+        fn records_due(
+            &self,
+            index: DueIndex,
+            through: Timestamp,
+            after: Option<&(Timestamp, Key)>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            let rows = self.inner.records_due(index, through, after, limit)?;
+            Ok(self.apply(&Call::Due(index), rows))
+        }
+
+        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            self.inner.commit(transaction.clone())?;
+            self.apply(&Call::Committed(&transaction), Vec::new());
+            Ok(())
+        }
+    }
+
+    /// `at` selects the `worker` call whose record store carries `fault`: 1 is the first worker, 2 the
+    /// successor. The answer holds the driver's result, the count of calls `fault` changed, and each move of the
+    /// store's clock.
+    fn faulty(at: usize, fault: Fault) -> (Result<Drained, String>, usize, Vec<u64>) {
+        let family = Arc::new(InMemoryPorts::new(0));
+        let (calls, fault) = (Cell::new(0), Cell::new(Some(fault)));
+        let (ran, moves) = (Arc::new(AtomicUsize::new(0)), RefCell::new(Vec::new()));
+        let drained = drain_after_stop(
+            &|| {
+                calls.set(calls.get() + 1);
+                let mut ports = family.worker().ports();
+                if calls.get() == at {
+                    ports.record_store = Arc::new(Faulty {
+                        inner: Arc::clone(&ports.record_store),
+                        family: Arc::clone(&family),
+                        fault: fault.take().expect("one worker takes the fault"),
+                        ran: Arc::clone(&ran),
+                    });
+                }
+                ports
+            },
+            &|millis| {
+                moves.borrow_mut().push(millis);
+                family.record_store().advance(millis);
+            },
+            &|source, arrival| {
+                family.intake().push(source, arrival);
+            },
+        );
+        (drained, ran.load(Ordering::Relaxed), moves.into_inner())
+    }
+
+    fn refused(at: usize, fault: Fault) -> String {
+        let (drained, ran, _) = faulty(at, fault);
+        assert!(ran > 0, "the fault never ran: {drained:?}");
+        drained.expect_err("the driver refuses the run")
+    }
+
+    fn one(
+        store: &InMemoryRecordStore,
+        kind: RecordKind,
+        pick: impl Fn(&Record) -> bool,
+    ) -> Versioned {
+        let rows = store.scan(kind).expect("scan the records");
+        let row = rows.into_iter().find(|row| pick(row.record()));
+        row.expect("a record of the kind the fault asks for")
+    }
+
+    fn parked(record: &Record) -> bool {
+        matches!(record, Record::Task(task) if task.state == TaskState::Waiting)
+    }
+
+    /// A pending event other than the one `rows` lists first.
+    fn another_pending(store: &InMemoryRecordStore, rows: &[Versioned]) -> Versioned {
+        one(store, RecordKind::Event, |record| match record {
+            Record::Event(event) => {
+                event.status == EventStatus::Pending && rows[0].record() != record
+            }
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn a_listed_parked_task_fails_the_page_check() {
+        let error = refused(
+            2,
+            Box::new(|call, store, rows| {
+                let listed = matches!(call, Call::Due(DueIndex::ClaimableFrom));
+                if listed {
+                    rows[0] = one(store, RecordKind::Task, parked);
+                }
+                listed
+            }),
+        );
+        assert!(
+            error.contains("outside the backlog or listed twice"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_task_listed_twice_fails_the_page_check() {
+        let error = refused(
+            2,
+            Box::new(|call, _, rows| {
+                let listed = matches!(call, Call::Due(DueIndex::ClaimableFrom));
+                if listed {
+                    rows[1] = rows[0].clone();
+                }
+                listed
+            }),
+        );
+        assert!(
+            error.contains("outside the backlog or listed twice"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_page_of_65_tasks_fails_the_page_bound() {
+        let error = refused(
+            2,
+            Box::new(|call, _, rows| {
+                let listed = matches!(call, Call::Due(DueIndex::ClaimableFrom));
+                if listed {
+                    rows.push(rows[0].clone());
+                }
+                listed
+            }),
+        );
+        assert!(error.contains("listed 65 tasks in a page of 64"), "{error}");
+    }
+
+    #[test]
+    fn a_due_wait_fails_the_drain() {
+        let error = refused(
+            2,
+            Box::new(|call, store, rows| {
+                let listed = matches!(call, Call::Due(DueIndex::OpenWaitDeadline));
+                if listed {
+                    rows.push(one(store, RecordKind::Wait, |_| true));
+                }
+                listed
+            }),
+        );
+        assert!(error.contains("next_work offered 1 due waits"), "{error}");
+    }
+
+    #[test]
+    fn a_context_with_two_pending_events_fails_the_drain() {
+        let error = refused(
+            2,
+            Box::new(|call, store, rows| {
+                let context = matches!(call, Call::With(IndexEntry::PendingEventTask(_)));
+                if context {
+                    rows.push(another_pending(store, rows));
+                    rows.sort_by_key(|row| row.record().key());
+                }
+                context
+            }),
+        );
+        assert!(error.contains("woke with [EventId"), "{error}");
+    }
+
+    #[test]
+    fn a_context_with_another_tasks_event_fails_the_drain() {
+        let error = refused(
+            2,
+            Box::new(|call, store, rows| {
+                let context = matches!(call, Call::With(IndexEntry::PendingEventTask(_)));
+                if context {
+                    rows[0] = another_pending(store, rows);
+                }
+                context
+            }),
+        );
+        assert!(error.contains("an event of another task"), "{error}");
+    }
+
+    #[test]
+    fn a_context_with_a_wait_fails_the_drain() {
+        let error = refused(
+            2,
+            Box::new(|call, store, rows| {
+                let context = matches!(call, Call::With(IndexEntry::WaitTask(_)));
+                if context {
+                    rows.push(one(store, RecordKind::Wait, |_| true));
+                }
+                context
+            }),
+        );
+        assert!(error.contains("woke with operations or waits"), "{error}");
+    }
+
+    /// The fault puts the scope again, with its record unchanged, during each of the first `times` reads of a
+    /// task's pending events, so `wake_context` finds a scope version moved and answers `Contended`.
+    fn contended(times: usize) -> (Result<Drained, String>, usize) {
+        let seen = AtomicUsize::new(0);
+        let fault: Fault = Box::new(move |call, store, _| {
+            let context = matches!(call, Call::With(IndexEntry::PendingEventTask(_)));
+            if !context || seen.fetch_add(1, Ordering::Relaxed) >= times {
+                return false;
+            }
+            let scope = one(store, RecordKind::Scope, |_| true);
+            let put =
+                Transaction::new().put(scope.record().clone(), Expect::Version(scope.version()));
+            store.commit(put).expect("put the scope again");
+            true
+        });
+        let (drained, ran, _) = faulty(2, fault);
+        (drained, ran)
+    }
+
+    #[test]
+    fn a_contended_context_is_asked_again_and_counts_once() {
+        let (drained, ran) = contended(7);
+        assert_eq!(ran, 7, "seven answers of Contended for the first item");
+        let drained = drained.expect("the eighth call answers");
+        assert_eq!(
+            drained.contexts, 384,
+            "a Contended answer counts no context"
+        );
+        assert_eq!(
+            (drained.claims, drained.steps, drained.items),
+            (384, 384, 384)
+        );
+    }
+
+    #[test]
+    fn a_context_contended_eight_times_fails_the_drain() {
+        let (drained, ran) = contended(8);
+        assert_eq!(ran, 8);
+        let error = drained.expect_err("the driver refuses the run");
+        assert!(
+            error.contains("wake_context answered Contended 8 times"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_context_with_an_operation_fails_the_drain() {
+        let error = refused(
+            2,
+            Box::new(|call, store, rows| {
+                let Call::With(IndexEntry::OperationTask(task)) = call else {
+                    return false;
+                };
+                let row = store.get(&Key::Task(*task)).expect("read the task");
+                let Some(Record::Task(held)) = row.map(Versioned::into_record) else {
+                    unreachable!("the claimed task is stored");
+                };
+                let to = DestinationId::new("tracker").expect("name a destination");
+                let effect = EffectKind::new("comment").expect("name an effect");
+                let id = OperationId::derive(held.compartment, held.id, held.serves, &effect, &to);
+                let hash = ContentHash::of(b"body");
+                let (scope, compartment) = (held.scope, held.compartment);
+                let operation =
+                    Operation::new(id, held.id, hash, to, scope, compartment, held.created_at);
+                rows.push(Versioned::new(Record::Operation(operation), 1));
+                true
+            }),
+        );
+        assert!(error.contains("woke with operations or waits"), "{error}");
+    }
+
+    /// The fault answers the second of two successive reads of one event, which is `bind`'s, with the event
+    /// that an earlier commit bound, so `bind` returns that event's task.
+    #[test]
+    fn a_bind_that_answers_an_earlier_task_fails_the_bind_check() {
+        let seen = Mutex::new((None::<Key>, None::<Key>));
+        let error = refused(
+            1,
+            Box::new(move |call, store, rows| {
+                let (bound, last) = &mut *seen.lock().expect("lock the notes");
+                match call {
+                    Call::Committed(transaction) if bound.is_none() => {
+                        *bound = transaction
+                            .puts()
+                            .iter()
+                            .find_map(|put| match put.record() {
+                                Record::Event(event) if event.task.is_some() => Some(put.key()),
+                                _ => None,
+                            });
+                        false
+                    }
+                    Call::Get(key @ Key::Event(_)) => {
+                        let again = last.as_ref() == Some(*key);
+                        *last = Some((*key).clone());
+                        match bound.as_ref().filter(|bound| again && bound != key) {
+                            Some(bound) => {
+                                let earlier = store.get(bound).expect("read the bound event");
+                                rows[0] = earlier.expect("the bound event is stored");
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                    _ => false,
+                }
+            }),
+        );
+        assert!(error.contains("to two events"), "{error}");
+    }
+
+    /// The fault answers the successor's read of a task under the first worker's lease with the initial token,
+    /// so the claim stores and grants the token of the first worker's grant.
+    #[test]
+    fn a_takeover_that_keeps_the_token_fails_the_drain() {
+        let error = refused(
+            2,
+            Box::new(|call, _, rows| {
+                let (Call::Get(Key::Task(_)), Some(row)) = (call, rows.first()) else {
+                    return false;
+                };
+                let Record::Task(mut task) = row.record().clone() else {
+                    return false;
+                };
+                let first = Some(Timestamp::from_millis(LEASE_TERM_MS));
+                if task.state != TaskState::Running || task.lease_expires_at != first {
+                    return false;
+                }
+                task.fencing_token = FencingToken::INITIAL;
+                rows[0] = Versioned::new(Record::Task(task), row.version());
+                true
+            }),
+        );
+        assert!(error.contains("moved the fencing token from"), "{error}");
+    }
+
+    /// The task that `call` claims: an applied commit that puts a task `Running`.
+    fn claimed(call: &Call<'_>) -> Option<TaskId> {
+        let Call::Committed(transaction) = call else {
+            return None;
+        };
+        transaction
+            .puts()
+            .iter()
+            .find_map(|put| match put.record() {
+                Record::Task(task) if task.state == TaskState::Running => Some(task.id),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn an_event_unbound_after_its_claim_fails_the_check_before_its_park() {
+        let error = refused(
+            1,
+            Box::new(|call, store, _| {
+                let Some(task) = claimed(call) else {
+                    return false;
+                };
+                let bound = one(
+                    store,
+                    RecordKind::Event,
+                    |record| matches!(record, Record::Event(event) if event.task == Some(task)),
+                );
+                let Record::Event(mut event) = bound.record().clone() else {
+                    unreachable!("`one` returned an event");
+                };
+                event.task = None;
+                let put =
+                    Transaction::new().put(Record::Event(event), Expect::Version(bound.version()));
+                store.commit(put).expect("unbind the event");
+                true
+            }),
+        );
+        assert!(
+            error.contains("the event of task 0 stands Pending under None before its park"),
+            "{error}"
+        );
+    }
+
+    /// The fault calls `act` once, with the task of the first worker's last claim, after that claim applied.
+    fn after_the_last_claim(act: fn(&InMemoryRecordStore, TaskId)) -> Fault {
+        let claims = AtomicUsize::new(0);
+        Box::new(move |call, store, _| {
+            let Some(task) = claimed(call) else {
+                return false;
+            };
+            let last = claims.fetch_add(1, Ordering::Relaxed) + 1 == CLAIMED;
+            if last {
+                act(store, task);
+            }
+            last
+        })
+    }
+
+    #[test]
+    fn a_stored_expiry_apart_from_its_grant_fails_the_takeover() {
+        let error = refused(
+            1,
+            after_the_last_claim(|store, task| {
+                let row = store.get(&Key::Task(task)).expect("read the task");
+                let row = row.expect("the claimed task is stored");
+                let Record::Task(mut task) = row.record().clone() else {
+                    unreachable!("a task key holds a task");
+                };
+                let expiry = task.lease_expires_at.expect("a claimed task has an expiry");
+                task.lease_expires_at = Some(Timestamp::from_millis(expiry.as_millis() + 1));
+                let put =
+                    Transaction::new().put(Record::Task(task), Expect::Version(row.version()));
+                store.commit(put).expect("move the stored expiry");
+            }),
+        );
+        assert!(error.contains("apart from its grant"), "{error}");
+    }
+
+    #[test]
+    fn a_lease_expired_before_the_stop_fails_the_takeover() {
+        let error = refused(
+            1,
+            after_the_last_claim(|store, _| store.advance(LEASE_TERM_MS + 1)),
+        );
+        assert!(error.contains("before the stop at"), "{error}");
+    }
+
+    #[test]
+    fn a_stop_at_the_leases_last_millisecond_still_drains() {
+        let fault = after_the_last_claim(|store, _| store.advance(LEASE_TERM_MS));
+        let (drained, ran, moves) = faulty(1, fault);
+        assert_eq!(ran, 1, "the clock moved once under the first worker");
+        let drained = drained.expect("a lease is live at its expiry");
+        assert_eq!(drained.items, 384);
+        assert_eq!(
+            moves,
+            [1],
+            "one millisecond takes the clock past the leases"
+        );
+    }
+
+    /// The successor's store notes its applied commits, the end of the latest one, and the first `get` that
+    /// follows the commit numbered twice `ITEMS`: the row check after the drain makes that read. The readings
+    /// bracket the driver's `elapsed` from both sides on any host, since each side is a difference of readings
+    /// taken in this run.
+    #[test]
+    fn the_timed_span_runs_from_the_successors_ports_to_its_last_step() {
+        let family = Arc::new(InMemoryPorts::new(0));
+        let seen = Arc::new(Mutex::new((0_u64, None::<Instant>, None::<Instant>)));
+        let notes = Arc::clone(&seen);
+        let fault: Fault = Box::new(move |call, _, _| {
+            let mut seen = notes.lock().expect("lock the notes");
+            match call {
+                Call::Committed(_) => {
+                    seen.0 += 1;
+                    seen.1 = Some(Instant::now());
+                }
+                Call::Get(_) if seen.0 == 2 * ITEMS && seen.2.is_none() => {
+                    seen.2 = Some(Instant::now());
+                }
+                _ => {}
+            }
+            false
+        });
+        let (calls, fault) = (Cell::new(0), Cell::new(Some(fault)));
+        let (moved, entered) = (Cell::new(None), Cell::new(None));
+        let drained = drain_after_stop(
+            &|| {
+                calls.set(calls.get() + 1);
+                let mut ports = family.worker().ports();
+                if calls.get() == 2 {
+                    entered.set(Some(Instant::now()));
+                    thread::sleep(Duration::from_millis(20));
+                    ports.record_store = Arc::new(Faulty {
+                        inner: Arc::clone(&ports.record_store),
+                        family: Arc::clone(&family),
+                        fault: fault.take().expect("the successor takes the fault"),
+                        ran: Arc::new(AtomicUsize::new(0)),
+                    });
+                }
+                ports
+            },
+            &|millis| {
+                family.record_store().advance(millis);
+                moved.set(Some(Instant::now()));
+            },
+            &|source, arrival| {
+                family.intake().push(source, arrival);
+            },
+        );
+        let drained = drained.expect("the driver's checks hold");
+        let (commits, last, read) = *seen.lock().expect("lock the notes");
+        assert_eq!(
+            commits,
+            2 * ITEMS,
+            "one claim and one parking step for each item, and no other commit"
+        );
+        let (last, read) = (
+            last.expect("a commit"),
+            read.expect("a read after the drain"),
+        );
+        let (moved, entered) = (
+            moved.get().expect("a clock move"),
+            entered.get().expect("a successor"),
+        );
+        assert!(
+            drained.elapsed >= last.duration_since(entered),
+            "the span leaves out the successor's call for its ports or its last step: {drained:?}"
+        );
+        assert!(
+            drained.elapsed <= read.duration_since(moved),
+            "the span holds the clock move or the checks after the drain: {drained:?}"
+        );
+    }
+
     #[cfg(feature = "store-sqlite")]
     mod on_disk {
         use std::fs;
@@ -186,7 +894,11 @@ mod recovery {
             fs::create_dir(&case).expect("make the case's directory");
             let line = on_disk(&case).expect("the run on disk passes its checks");
             let start = r#"tod-measure {"measure": "recovery_throughput", "value": "#;
-            assert!(line.starts_with(start), "{line}");
+            let value = line
+                .strip_prefix(start)
+                .and_then(|rest| rest.strip_suffix('}'));
+            let value: f64 = value.and_then(|value| value.parse().ok()).expect(&line);
+            assert!(value.is_finite() && value > 0.0, "{line}");
             fs::remove_dir(&case).expect("the run left its case's directory empty");
         }
     }

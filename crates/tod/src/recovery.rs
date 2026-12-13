@@ -110,6 +110,7 @@ pub fn drain_after_stop(
                     lease.task
                 ));
             }
+            raised(&mut stop.tokens, &lease)?;
             drained.claims += 1;
             let context = wake_context(&successor, task)?;
             drained.contexts += 1;
@@ -155,13 +156,29 @@ pub fn drain_after_stop(
     Ok(drained)
 }
 
-/// `Stopped` preserves task bind order and maps each task to its bound event for successor checks.
+/// `Stopped` preserves task bind order and maps each task to its bound event for successor checks. `tokens`
+/// maps each claimed task to the fencing token of its latest grant.
 struct Stopped {
     tasks: Vec<TaskId>,
     event_of: BTreeMap<TaskId, EventId>,
     handled: BTreeSet<EventId>,
     waits: BTreeMap<TaskId, (CorrelationId, Timestamp)>,
+    tokens: BTreeMap<TaskId, FencingToken>,
     first: WorkerId,
+}
+
+/// A task's first grant must carry the successor of `FencingToken::INITIAL`; each later grant must carry the
+/// successor of that task's last granted token.
+fn raised(tokens: &mut BTreeMap<TaskId, FencingToken>, lease: &Lease) -> Result<(), String> {
+    let earlier = tokens.insert(lease.task, lease.token);
+    let earlier = earlier.unwrap_or(FencingToken::INITIAL);
+    if earlier.successor() != Some(lease.token) {
+        return Err(format!(
+            "the claim of {:?} moved the fencing token from {earlier:?} to {:?}",
+            lease.task, lease.token
+        ));
+    }
+    Ok(())
 }
 
 fn admit(stop: &Stopped, page: &[TaskId]) -> Result<(), String> {
@@ -217,6 +234,7 @@ fn stop_first(
         event_of: BTreeMap::new(),
         handled: BTreeSet::new(),
         waits: BTreeMap::new(),
+        tokens: BTreeMap::new(),
         first,
     };
     for &event in &taken.stored {
@@ -247,6 +265,7 @@ fn stop_first(
                 lease.task
             ));
         }
+        raised(&mut stop.tokens, &lease)?;
         grants.push(lease);
         if n >= PARKED as u64 {
             continue;

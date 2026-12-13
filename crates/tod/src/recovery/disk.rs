@@ -385,6 +385,23 @@ mod tests {
     }
 
     #[test]
+    fn the_removal_takes_the_store_file_and_its_three_engine_files() {
+        let case = scratch("engine-files");
+        let (run, store) = (case.join("run"), case.join("run").join(STORE));
+        made(&run);
+        made(&store);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            written(&store.join(format!("{FILE_NAME}{suffix}")), b"engine");
+        }
+        remove(&run, identity(&run), Some(identity(&store))).expect("remove the run");
+        assert!(
+            fs::symlink_metadata(&run).is_err(),
+            "the run directory stands"
+        );
+        fs::remove_dir(&case).expect("remove the case's directory");
+    }
+
+    #[test]
     fn a_replaced_run_directory_keeps_its_store() {
         let case = scratch("replaced-run");
         let (run, store) = (case.join("run"), case.join("run").join(STORE));
