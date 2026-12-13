@@ -87,8 +87,9 @@ fn create_with(root: &Path, sync: impl FnOnce(&File) -> io::Result<()>) -> Resul
     if one_of_two(&root)? {
         return Err(Error::Records(tod_store_sqlite::OpenError::PathExists));
     }
-    let parent = File::open(root.join("..")).map_err(root_error)?;
-    sync(&parent).map_err(root_error)?;
+    File::open(root.join(".."))
+        .and_then(|parent| sync(&parent))
+        .map_err(root_error)?;
     let records =
         SqliteStore::create(&root.join(RECORDS), Arc::new(system_clock)).map_err(Error::Records)?;
     check_fault(&records)?;
@@ -325,6 +326,7 @@ fn engine_files(dir: &Path, base: &str) -> impl Iterator<Item = PathBuf> {
 mod tests {
     use std::fs::{self, DirBuilder, File, Permissions};
     use std::io::{ErrorKind, Write};
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
 
@@ -467,6 +469,47 @@ mod tests {
         );
         case.remove(&[file], &[held, case.path().to_path_buf()])
             .expect("the case's names are removed");
+    }
+
+    const ALONE: &str = "stores-alone-child";
+
+    /// The child process runs this case alone, so each open takes the lowest free descriptor number.
+    #[test]
+    fn the_roots_parent_is_closed_before_either_store_is_made() {
+        const CASE: &str = "stores::tests::the_roots_parent_is_closed_before_either_store_is_made";
+        if !std::env::args().any(|arg| arg == ALONE) {
+            let binary = std::env::current_exe().expect("the test binary");
+            let child = std::process::Command::new(binary)
+                .args(["--exact", CASE, "--test-threads=1", ALONE])
+                .output()
+                .expect("the child runs");
+            let out = String::from_utf8_lossy(&child.stdout);
+            let err = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success(), "{out} {err}");
+            return;
+        }
+        let case = scratch("parent");
+        let root = case.path().join("root");
+        let mut parent = None;
+        let made = create_with(&root, |dir| {
+            parent = Some(dir.as_raw_fd());
+            dir.sync_all()
+        })
+        .expect("both stores are made");
+        let fd = parent.expect("the sync ran");
+        let identity = |found: fs::Metadata| (found.dev(), found.ino());
+        let held = fs::metadata(format!("/dev/fd/{fd}")).map(identity);
+        let store = fs::metadata(root.join(RECORDS).join(tod_store_sqlite::FILE_NAME));
+        assert_eq!(
+            held.ok(),
+            Some(identity(store.expect("the record store's file"))),
+            "the record store's file takes the number of the parent's descriptor, closed behind its sync"
+        );
+        drop(made);
+        case.remove_stores(&root, &[])
+            .expect("the stores are removed by name");
+        case.remove(&[], &[case.path().to_path_buf()])
+            .expect("the case's directory is removed");
     }
 
     #[test]
