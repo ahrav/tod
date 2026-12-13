@@ -674,7 +674,7 @@ impl IntakeSpool {
     pub fn left(&self, source: &SourceId) -> Result<u64, PortError> {
         self.run(|connection| {
             let (last, _) = self.range(connection, source)?;
-            Ok(self.base.saturating_add(1 << BASE_SHIFT).abs_diff(last))
+            Ok((self.base.saturating_add(1 << BASE_SHIFT).abs_diff(last), false))
         })
     }
 
