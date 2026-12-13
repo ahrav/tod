@@ -389,6 +389,10 @@ fn read_stat(pid: u32) -> io::Result<Option<(char, u32, u32)>> {
         .next()
         .and_then(|field| field.chars().next())
         .expect("a stat line holds a state");
+    // An `X` stat line can report process group `-1`, which falls outside the `u32` range.
+    if state == 'X' {
+        return Ok(None);
+    }
     let parent = fields
         .next()
         .and_then(|field| field.parse().ok())
