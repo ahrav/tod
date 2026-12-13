@@ -114,10 +114,11 @@ impl fmt::Display for Error {
             Self::Mint => f.write_str("an id of the workload failed to mint"),
             Self::Text(error) => write!(f, "a text of the workload: {error}"),
             Self::Bundle(error) => write!(f, "a bundle of the workload: {error}"),
-            Self::Push(error) => write!(f, "a push failed: {error}"),
+            Self::Push(error) => write!(f, "a push failed: {}", error.kind()),
             Self::Clock(error) => write!(
                 f,
-                "the store's clock failed before the cursors' commit: {error}"
+                "the store's clock failed before the cursors' commit: {}",
+                error.kind()
             ),
             Self::Cursors(error) => {
                 let kind = match error {
@@ -137,7 +138,9 @@ impl fmt::Display for Error {
             }
             Self::Intake(error) => write!(f, "an intake call failed: {error}"),
             Self::Health(error) => write!(f, "a health call failed: {error}"),
-            Self::Read(error) => write!(f, "the read of an acknowledgement failed: {error}"),
+            Self::Read(error) => {
+                write!(f, "the read of an acknowledgement failed: {}", error.kind())
+            }
             Self::Source { delivery } => write!(
                 f,
                 "delivery {delivery} names a source outside the workload's {SOURCES}"
@@ -148,7 +151,11 @@ impl fmt::Display for Error {
             Self::Alias { slot } => write!(f, "source slot {slot} repeats an earlier slot's id"),
             Self::Interval => f.write_str("the host's readings run backwards or span no time"),
             Self::End(error) => {
-                write!(f, "the store's clock failed after the last intake: {error}")
+                write!(
+                    f,
+                    "the store's clock failed after the last intake: {}",
+                    error.kind()
+                )
             }
             Self::Counts { stored, duplicates } => write!(
                 f,
@@ -533,6 +540,7 @@ pub use disk::{bench, bench_into, on_disk, remove};
 mod disk {
     use std::fmt;
     use std::io::{self, ErrorKind, Write};
+    use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     use std::process::ExitCode;
     use std::sync::Arc;
@@ -619,10 +627,14 @@ mod disk {
     }
 
     pub fn bench_into(measure: &str, scratch: &Path, out: &mut dyn Write) -> ExitCode {
-        match run(measure, scratch, out) {
+        report(run(measure, scratch, out), &mut io::stderr())
+    }
+
+    fn report(result: Result<(), Failure>, err: &mut dyn Write) -> ExitCode {
+        match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(failure) => {
-                let _ = writeln!(io::stderr(), "the burst bench failed: {failure}");
+                let _ = writeln!(err, "the burst bench failed: {failure}");
                 ExitCode::FAILURE
             }
         }
@@ -632,21 +644,30 @@ mod disk {
         if !MEASURES.contains(&measure) {
             return Err(Failure::Measure);
         }
+        let failure = |error: io::Error| Failure::Dir(error.kind());
+        let scratch = stores::resolve(scratch).map_err(failure)?;
+        let root = stores::check_private_root(&scratch).map_err(failure)?;
         let workload = Workload::new(SEED)?;
-        let dir = Scratch::new(scratch, &format!("{measure}-{SEED}"))
-            .map_err(|error| Failure::Dir(error.kind()))?;
-        let reading = on_disk(dir.path(), &workload)?;
-        finish(measure, &reading, out, || remove(&dir, &workload))
+        let dir = Scratch::new(&scratch, &format!("{measure}-{SEED}")).map_err(failure)?;
+        if stores::check_private_root(dir.path())
+            .map_err(failure)?
+            .uid()
+            != root.uid()
+        {
+            return Err(Failure::Dir(ErrorKind::PermissionDenied));
+        }
+        let reading = on_disk(dir.path(), &workload);
+        finish(measure, reading, out, || remove(&dir, &workload))
     }
 
     /// `finish` writes the line, then calls `remove` whether or not the write succeeded.
     fn finish(
         measure: &str,
-        reading: &Reading,
+        reading: Result<Reading, Error>,
         out: &mut dyn Write,
         remove: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Failure> {
-        let line = line(measure, reading).ok_or(Failure::Figure)?;
+        let line = line(measure, &reading?).ok_or(Failure::Figure)?;
         let written = writeln!(out, "{line}").and_then(|()| out.flush());
         let removed = remove();
         written.map_err(|error| Failure::Output(error.kind()))?;
@@ -703,6 +724,30 @@ mod disk {
         };
 
         #[test]
+        fn a_failed_push_reports_failure_without_a_measure() {
+            use tod_core::port_error::{PortError, PortErrorKind};
+            use tod_core::ports::wiring::InMemoryPorts;
+
+            let workload = super::Workload::new(super::SEED).expect("the workload builds");
+            let ports = InMemoryPorts::new(super::SEED).ports();
+            let refused = PortError::new(PortErrorKind::Refused, "burst-private-detail");
+            let reading = super::drive(&ports, &workload, &|_, _| Err(refused.clone()), &|| {
+                panic!("timing starts after the pushes")
+            });
+            assert_eq!(reading, Err(Error::Push(refused)));
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let result = finish("burst_intake", reading, &mut out, || {
+                panic!("the failed run stays")
+            });
+            assert_eq!(super::report(result, &mut err), super::ExitCode::FAILURE);
+            assert!(out.is_empty(), "a failed push emits no measure");
+            assert_eq!(
+                String::from_utf8(err).unwrap(),
+                "the burst bench failed: a push failed: refused\n"
+            );
+        }
+
+        #[test]
         fn the_line_stands_before_a_failed_removal() {
             let (bytes, flushes) = (RefCell::new(Vec::new()), Cell::new(0));
             let at_removal = Cell::new((0, 0));
@@ -711,7 +756,7 @@ mod disk {
                 bytes: &bytes,
                 flushes: &flushes,
             };
-            let failed = finish("burst_intake", &WHOLE, &mut out, || {
+            let failed = finish("burst_intake", Ok(WHOLE), &mut out, || {
                 at_removal.set((bytes.borrow().len(), flushes.get()));
                 calls.set(calls.get() + 1);
                 Err(refused(ErrorKind::PermissionDenied))
@@ -739,7 +784,7 @@ mod disk {
                 stored: 64,
                 ..WHOLE
             };
-            let failed = finish("oldest_pending_age", &part, &mut out, || {
+            let failed = finish("oldest_pending_age", Ok(part), &mut out, || {
                 calls.set(calls.get() + 1);
                 Ok(())
             });
@@ -750,7 +795,7 @@ mod disk {
         #[test]
         fn a_failed_write_still_removes_the_run() {
             let calls = Cell::new(0);
-            let failed = finish("burst_intake", &WHOLE, &mut Refusing, || {
+            let failed = finish("burst_intake", Ok(WHOLE), &mut Refusing, || {
                 calls.set(calls.get() + 1);
                 Ok(())
             });

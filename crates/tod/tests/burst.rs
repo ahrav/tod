@@ -497,11 +497,16 @@ mod burst {
         assert_ne!(texts[1], texts[2], "intake and health print apart");
         assert!(texts[1].starts_with("an intake call"), "{}", texts[1]);
         assert!(texts[2].starts_with("a health call"), "{}", texts[2]);
-        let clock = PortError::new(PortErrorKind::Unavailable, "a clock");
-        let before = Error::Clock(clock.clone()).to_string();
-        let after = Error::End(clock).to_string();
-        assert!(before.contains("before the cursors' commit"), "{before}");
-        assert!(after.contains("after the last intake"), "{after}");
+        let port = PortError::new(PortErrorKind::Unavailable, "burst-sentinel-7f3a");
+        for (error, call) in [
+            (Error::Push(port.clone()), "a push failed"),
+            (Error::Clock(port.clone()), "before the cursors' commit"),
+            (Error::Read(port.clone()), "read of an acknowledgement"),
+            (Error::End(port), "after the last intake"),
+        ] {
+            let text = error.to_string();
+            assert!(text.contains(call) && !text.contains("sentinel"), "{text}");
+        }
     }
 
     fn pushing(
@@ -1146,6 +1151,19 @@ mod burst {
             let open = case.path().join("open");
             private(&open);
             fs::set_permissions(&open, Permissions::from_mode(0o770)).expect("the mode is set");
+            let mut out = Vec::new();
+            assert_eq!(
+                burst::bench_into("burst_intake", &open, &mut out),
+                ExitCode::FAILURE
+            );
+            assert!(
+                out.is_empty(),
+                "a refused scratch root published a measurement"
+            );
+            assert!(
+                names(&open).is_empty(),
+                "a refused scratch root holds a run"
+            );
             let run = Scratch::new(&open, "run").expect("a new run directory");
             let spool = run.path().join("spool");
             private(&spool);
