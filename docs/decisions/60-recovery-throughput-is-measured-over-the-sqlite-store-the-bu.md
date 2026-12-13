@@ -17,7 +17,8 @@ The bench target `recovery_throughput` now runs the recovery driver, the public 
 2. 512 arrivals with no correlation id are pushed; `intake` stores 512 pending events, each of a delivery the
    driver pushed, and `bind` makes one task for each. The driver requires the intake's `recovery` source to hold
    no unread delivery before the call and to take arrivals from `push` alone during it.
-3. The first worker claims 256 of the tasks, each claim granting the task it asked for, and makes a parking step for the first 128 of them: the task's event,
+3. The first worker claims 256 of the tasks, each claim granting the task it asked for with the successor of the
+   initial fencing token, and makes a parking step for the first 128 of them: the task's event,
    read `Pending` and bound to the task just before the step, handled; one new wait whose deadline lies one day of
    store time past the lease's expiry; and a park. Then it stops: the driver calls it no more.
 4. The driver checks that 128 tasks stand `Waiting` with their events handled and one open wait each, 128
@@ -31,7 +32,8 @@ The bench target `recovery_throughput` now runs the recovery driver, the public 
    reads around the move and drop before the timed span.
 6. The timed drain: a successor with fresh ports and a new worker id loops over `next_work` with a page of 64,
    and a page that lists more than 64 tasks, a task outside the backlog or one task twice is an error before any
-   claim from it. For each listed task it calls `claim`, `wake_context`
+   claim from it. For each listed task it calls `claim`, whose grant holds the successor of the token of the
+   task's earlier grant or of the initial token, `wake_context`
    (again on `Contended`, at most eight times, counting no item for a `Contended` answer, by the lead's ruling
    for this ticket) and one parking step that handles the context's one pending event and stores one wait. It
    ends at 384 items.
@@ -56,8 +58,10 @@ moving clock raises it in more of its commits. When the span starts, the first w
 successor's handle is open over the store the first worker wrote; the page cache is left as the first worker's
 work left it.
 
-The bench target's main is one call of `recovery::on_disk` with the target's temporary directory, and
-`on_disk` compiles with the feature `store-sqlite`. It names a run directory there by the measure, the process
+The bench target's main is one call of `recovery::bench` with the target's temporary directory. `bench` runs
+`recovery::on_disk` and reports its result: the line alone on standard output with a success status, or one line
+on standard error, nothing on standard output and a failure status. Both compile with the feature
+`store-sqlite`. `on_disk` names a run directory there by the measure, the process
 id and the host time in nanoseconds, and makes it by a call that fails where the name exists; on that failure it
 returns the error and leaves the name as it stands. It opens the run directory, holds the handle to the end, sets
 mode 0700 on it, and makes the store inside it, in `store`, through the adapter's own `create`; where `create`
@@ -102,6 +106,20 @@ name, a standing store name and an entry of another name each keep their files, 
 removes its run, a path with a line break gives a one-line error, and a replaced run or store directory or a
 link at the store's name keeps the files behind it. One case runs `on_disk` itself and checks that the run gives
 its line and leaves its case's directory empty.
+
+The probe stage planted defects in the kernel, the stores and the driver and added a case for each check that no
+case turned red for. A record store wrapper under the crate's `tests/` hands a worker's reads and applied commits
+to a case's fault. Over it the driver refuses a listed parked task, a task listed twice, a page of 65, a due
+wait, a context with two events, with another task's event, with a wait and with an operation, an event unbound
+before its park, a `bind` that answers an earlier task, a stored expiry apart from its grant, a lease expired
+before the stop and a takeover that keeps the token. A `wake_context` that answers `Contended` seven times for
+one item still drains 384 items and counts 384 contexts, and eight such answers end the run. One case brackets
+the driver's elapsed time between readings of its own: it is no shorter than the time from the successor's call
+for its ports to its last commit, and no longer than the time from the clock move to the first read after the
+drain, and the successor commits 768 times, one claim and one parking step for each item. The driver's test pins
+the order of the closure calls and the one clock move of the lease term and one millisecond. Unit cases show
+that `bench` writes the line alone or fails with no line, and that the removal takes the store file and its
+three engine files.
 
 | Measure | Budget it replaces | First five readings on the aarch64 build host (items/s) | Median | Least | Greatest |
 |---|---|---|---|---|---|

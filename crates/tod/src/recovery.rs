@@ -25,7 +25,7 @@ use tod_core::verbs::{Lease, Step, StepEnd, WaitRequest, WakeContext};
 use tod_kernel::{Kernel, KernelError};
 
 #[cfg(feature = "store-sqlite")]
-pub use disk::on_disk;
+pub use disk::{bench, on_disk};
 
 pub const MEASURE: &str = "recovery_throughput";
 pub const TASKS: usize = 512;

@@ -3,9 +3,10 @@
 
 use std::cell::RefCell;
 use std::fs::{self, DirBuilder, File, Permissions};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,6 +38,25 @@ pub fn on_disk(scratch: &Path) -> Result<String, String> {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     let since = since.map_or(0, |since| since.as_nanos());
     run_in(&scratch.join(run_name(std::process::id(), since)), store_in)
+}
+
+/// `bench` runs `on_disk` for the bench target. A run that passes writes its `tod-measure` line to standard
+/// output and returns `ExitCode::SUCCESS`. A run that fails writes one line to standard error, leaves standard
+/// output empty and returns `ExitCode::FAILURE`.
+pub fn bench(scratch: &Path) -> ExitCode {
+    report(on_disk(scratch), &mut io::stdout(), &mut io::stderr())
+}
+
+fn report(run: Result<String, String>, out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
+    let written = match &run {
+        Ok(line) => writeln!(out, "{line}"),
+        Err(error) => writeln!(err, "the bench failed: {error}"),
+    };
+    if run.is_ok() && written.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn run_name(process: u32, nanos: u128) -> String {
@@ -173,11 +193,12 @@ mod tests {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, symlink};
     use std::path::{Path, PathBuf};
+    use std::process::ExitCode;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use tod_store_sqlite::FILE_NAME;
 
-    use super::{STORE, hold, remove, run_in, run_name};
+    use super::{STORE, hold, remove, report, run_in, run_name};
     use crate::recovery::Drained;
 
     const BASE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp");
@@ -221,6 +242,23 @@ mod tests {
             items: 384,
             elapsed: Duration::from_secs(4),
         }
+    }
+
+    #[test]
+    fn the_bench_writes_its_line_alone_or_fails_with_no_line() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let status = report(Ok("the line".into()), &mut out, &mut err);
+        assert_eq!(status, ExitCode::SUCCESS);
+        assert_eq!(
+            (out.as_slice(), err.as_slice()),
+            (&b"the line\n"[..], &b""[..])
+        );
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let status = report(Err("a check failed".into()), &mut out, &mut err);
+        assert_eq!(status, ExitCode::FAILURE);
+        assert_eq!(out, b"", "a failed run writes no line to standard output");
+        assert_eq!(err, b"the bench failed: a check failed\n");
     }
 
     #[test]
