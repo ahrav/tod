@@ -323,6 +323,20 @@ mod tests {
             let (pump, probe) = (0, 2);
             if shape == Shape::Stopped {
                 assert_eq!(slots[pump][0].step(&mut pump_slot), Ok(Did::Idle));
+                for _ in 0..2 {
+                    let slot = SlotId(2);
+                    let call = crate::roles::fixture::before_calls(&rig, slot);
+                    rig.engine
+                        .grant(slot, call, crate::ports::Grant::FailBefore);
+                    assert_eq!(slots[probe][0].step(&mut probe_slot), Ok(Did::Acted));
+                }
+                assert_eq!(slots[probe][0].step(&mut probe_slot), Ok(Did::Idle));
+                assert_eq!(
+                    slots[pump][0].step(&mut pump_slot),
+                    Ok(Did::Idle),
+                    "unavailable reads supplied no health answer"
+                );
+                probe_slot.set_phase(crate::slot::Phase::Liveness);
                 assert_eq!(slots[probe][0].step(&mut probe_slot), Ok(Did::Acted));
                 assert_eq!(slots[probe][0].step(&mut probe_slot), Ok(Did::Acted));
                 assert_eq!(slots[probe][0].step(&mut probe_slot), Ok(Did::Idle));

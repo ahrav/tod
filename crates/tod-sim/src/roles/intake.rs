@@ -9,7 +9,7 @@ use tod_core::records::{Key, SourceCursor, SourceId, Timestamp, WorkerId};
 
 use crate::ports::{Verb, hold};
 use crate::report::Failure;
-use crate::roles::{Class, Did, Role, attempt, classify};
+use crate::roles::{Did, Role, attempt, classify};
 use crate::slot::{Attempt, SlotContext};
 use crate::world::World;
 
@@ -131,14 +131,11 @@ impl Role for Probe {
                     if judged {
                         count_bound(ctx, &source);
                     }
+                    hold(seen, "the probe's last reads").insert(ordinal, now);
                     None
                 }
                 Err(error) => Some(classify(&error, false)?),
             };
-            // After `Class::Contended`, `ctx.tried` blocks the probe while its attempt key stays marked.
-            if class != Some(Class::Contended) {
-                hold(seen, "the probe's last reads").insert(ordinal, now);
-            }
             Ok(class)
         })
     }
