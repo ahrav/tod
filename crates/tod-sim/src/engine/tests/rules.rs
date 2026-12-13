@@ -3,8 +3,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tod_core::ports::record_store::CommitError;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Tally};
-use tod_core::records::{DeliveryId, DeliveryKey, Timestamp};
+use tod_core::records::{DeliveryId, DeliveryKey, Key, Timestamp};
 use tod_core::verbs::{HealthState, IntakeHealth};
 
 use super::{
@@ -13,7 +14,7 @@ use super::{
     scenario, script, source, taken, to, violation, witness,
 };
 use crate::faults::Profile;
-use crate::ports::{Call, Method, Outcome, SlotId, Verb, hold};
+use crate::ports::{Call, Keys, Method, Outcome, SlotId, Verb, hold};
 use crate::report::{Failure, FailureId, Oracle, Report, Word};
 use crate::roles::{Did, Role};
 use crate::scenarios::{Push, Scenario};
@@ -126,46 +127,47 @@ fn a_panic_frees_a_run_whose_slot_table_still_holds_seats() {
 
 #[test]
 fn a_role_after_a_failure_at_the_step_s_last_port_call_is_not_entered() {
-    let (failed, entered) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-    );
+    let flag = || Arc::new(AtomicBool::new(false));
+    let (failed, alive, entered) = (flag(), flag(), flag());
     let mark = Arc::clone(&failed);
     let check: crate::engine::TestCheck = Box::new(move |_, after, _| {
-        if after.sources()[&source(0)].acked == 0 {
+        if after.tasks().next().is_none() {
             return Tally::default();
         }
         mark.store(true, Ordering::Relaxed);
-        violation("T.first-ack")
+        violation("T.first-task")
     });
     let hooks = Hooks {
         check: Some(check),
         ..Hooks::default()
     };
-    let mut inner = pump();
-    let first = script(move |ctx| inner.step(ctx).map(|_| Did::Idle));
+    let (stop, live) = (Arc::clone(&failed), Arc::clone(&alive));
+    let binder = script(move |ctx| {
+        let Some((event, None)) = super::first_event(ctx) else {
+            return Ok(Did::Idle);
+        };
+        let bound = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+        let stopped = stop.load(Ordering::Relaxed);
+        live.store(stopped && !ctx.is_dead(), Ordering::Relaxed);
+        taken(bound.map(|_| ())).map(|_| Did::Idle)
+    });
     let (stop, seen) = (Arc::clone(&failed), Arc::clone(&entered));
-    let second = script(move |ctx| {
-        assert!(
-            !ctx.is_dead(),
-            "the failing step's slot made no call after the failure"
-        );
+    let second = script(move |_| {
         seen.store(stop.load(Ordering::Relaxed), Ordering::Relaxed);
         Ok(Did::Idle)
     });
-    let slots = vec![vec![first, second]];
-    let (report, _) = execute(
-        calm(scenario(slots, one_arrival())),
-        CASE,
-        0,
-        Oracle::On,
-        hooks,
-    );
+    let slots = vec![vec![pump()], vec![binder, second]];
+    let scenario = calm(scenario(slots, one_arrival()));
+    let (report, _) = execute(scenario, CASE, 0, Oracle::On, hooks);
     let failure = report.failure.as_ref().expect("the check fails the run");
-    assert_eq!(failure.id, FailureId::Clause("T.first-ack".to_owned()));
+    assert_eq!(failure.id, FailureId::Clause("T.first-task".to_owned()));
+    assert!(
+        alive.load(Ordering::Relaxed),
+        "the bind's commit is its verb's last port call, so the slot is live behind the failure"
+    );
     assert!(
         !entered.load(Ordering::Relaxed),
-        "the second role ran after the first role's acknowledgement failed the run"
+        "the second role ran behind the first role's failure"
     );
 }
 
@@ -292,12 +294,10 @@ fn episode_2_keeps_the_claim_s_lease_in_the_other_slot_and_counts_no_row_10() {
             let nested = *slot == SlotId(1) && stack.as_slice() == [SlotId(0), SlotId(1)];
             let applied = *method == Method::Commit && *outcome == Outcome::Done;
             match keys {
-                crate::ports::Keys::Puts(puts) if nested && applied => {
-                    puts.iter().find_map(|key| match key {
-                        tod_core::records::Key::Task(task) => Some(*task),
-                        _ => None,
-                    })
-                }
+                Keys::Puts(puts) if nested && applied => puts.iter().find_map(|key| match key {
+                    tod_core::records::Key::Task(task) => Some(*task),
+                    _ => None,
+                }),
                 _ => None,
             }
         });
@@ -315,19 +315,40 @@ fn episode_2_keeps_the_claim_s_lease_in_the_other_slot_and_counts_no_row_10() {
     );
 }
 
-/// Slot 0 holds the task and runs one `intake` of source 1 under the mark of `register_wait` with its lease;
-/// the arrival of source 1 is pushed once that mark is in flight.
-fn unfenced_under_the_mark(episodes: &'static [u8]) -> Scenario {
+/// What slot 0 runs ahead of its `register_wait`, under that verb's mark and lease.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ahead {
+    /// One `intake` of source 1, whose commit carries no fence, and no registration behind it.
+    IntakeAlone,
+    /// The same `intake`, then the registration.
+    Intake,
+    /// A `claim` of the lease's task, whose commit carries no fence, then the registration.
+    Claim,
+}
+
+/// Slot 0 holds the task and runs `ahead` under the mark of `register_wait` with its lease; the arrival of
+/// source 1 is pushed once that mark is in flight.
+fn under_the_mark(episodes: &'static [u8], ahead: Ahead) -> Scenario {
     let mut done = false;
     let role = holder(move |ctx, _, lease| {
         if done {
             return None;
         }
         done = true;
+        let request = super::wait_request(ctx);
         let verb = Verb::RegisterWait(correlation());
-        let taken_in = ctx.call(verb, Some(&lease), |kernel| kernel.intake(&source(1), 1));
-        ctx.drop_lease();
-        Some(taken(taken_in.map(|_| ())))
+        let result = ctx.call(verb, Some(&lease), |kernel| {
+            if ahead == Ahead::Claim {
+                let _ = kernel.claim(lease.task);
+            } else {
+                kernel.intake(&source(1), 1)?;
+            }
+            if ahead == Ahead::IntakeAlone {
+                return Ok(());
+            }
+            kernel.register_wait(&lease, request).map(|_| ())
+        });
+        Some(taken(result))
     });
     let mut arrivals = one_arrival();
     arrivals.push(Push {
@@ -349,17 +370,18 @@ fn unfenced_under_the_mark(episodes: &'static [u8]) -> Scenario {
 
 #[test]
 fn in_episode_2_an_unfenced_commit_under_the_stale_lease_fails_i6_c_and_counts_no_row_13() {
-    let report = run(unfenced_under_the_mark(&[2]), CASE, 17, Oracle::On);
+    let report = run(
+        under_the_mark(&[2], Ahead::IntakeAlone),
+        CASE,
+        17,
+        Oracle::On,
+    );
     let failure = report
         .failure
         .as_ref()
         .expect("the unfenced commit applies under the stale lease");
-    assert_eq!(
-        failure.id,
-        FailureId::Clause("I6.c, I6.d".to_owned()),
-        "{}",
-        failure.detail
-    );
+    let id = FailureId::Clause("I6.c, I6.d".to_owned());
+    assert_eq!(failure.id, id, "{}", failure.detail);
     assert!(
         report.witnesses.get(witness::NESTED_COMMIT) >= Some(&1),
         "{}",
@@ -368,11 +390,83 @@ fn in_episode_2_an_unfenced_commit_under_the_stale_lease_fails_i6_c_and_counts_n
     for name in [witness::ROW_13_REGISTER_WAIT, witness::ROW_10] {
         assert_eq!(report.witnesses.get(name), None, "{}", report.line());
     }
-    let plain = run(unfenced_under_the_mark(&[]), CASE, 17, Oracle::On);
+    let plain = run(
+        under_the_mark(&[], Ahead::IntakeAlone),
+        CASE,
+        17,
+        Oracle::On,
+    );
     passed(&plain);
     assert!(
         plain.premises["i6_c"] >= 1,
         "the commit is judged under its current lease"
+    );
+}
+
+/// The outcomes of slot 0's commits from the other slot's nested claim on, in `scenario` at seed 17.
+fn holder_commits(scenario: Scenario, oracle: Oracle) -> (Report, Vec<Outcome>) {
+    let seen: Arc<Mutex<Vec<(SlotId, Outcome, bool)>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let hooks = Hooks {
+        watch: Some(Box::new(move |slot, call: &Call, outcome, stack| {
+            let task = |key: &Key| matches!(key, Key::Task(_));
+            let claims = matches!(&call.keys, Keys::Puts(puts) if puts.iter().any(task));
+            if call.method == Method::Commit {
+                hold(&sink, "seen").push((slot, outcome.clone(), claims && stack.len() == 2));
+            }
+        })),
+        ..Hooks::default()
+    };
+    let (report, _) = execute(scenario, CASE, 17, oracle, hooks);
+    let seen = hold(&seen, "seen").clone();
+    let claim = seen.iter().position(|(slot, outcome, nested_claim)| {
+        *slot == SlotId(1) && *outcome == Outcome::Done && *nested_claim
+    });
+    let claim = claim.expect("the other slot's claim applies inside the holder's call");
+    let holder = seen[claim..].iter().filter(|(slot, ..)| *slot == SlotId(0));
+    let outcomes = holder.map(|(_, outcome, _)| outcome.clone()).collect();
+    (report, outcomes)
+}
+
+#[test]
+fn row_13_counts_no_fence_behind_a_conflict_whose_transaction_carried_no_fence() {
+    let (report, outcomes) = holder_commits(under_the_mark(&[2], Ahead::Claim), Oracle::On);
+    passed(&report);
+    let [
+        Outcome::Refused(CommitError::Conflict(Key::Task(task))),
+        rest @ ..,
+    ] = outcomes.as_slice()
+    else {
+        panic!("the holder's claim meets a conflict on the task: {outcomes:?}");
+    };
+    assert_eq!(
+        rest.first(),
+        Some(&Outcome::Refused(CommitError::Fenced(*task)))
+    );
+    assert_eq!(
+        report.witnesses.get(witness::ROW_13_REGISTER_WAIT),
+        None,
+        "{}",
+        report.line()
+    );
+}
+
+#[test]
+fn row_13_counts_no_fence_behind_an_applied_commit_of_the_stale_holder() {
+    let (report, outcomes) = holder_commits(under_the_mark(&[2], Ahead::Intake), Oracle::Off);
+    passed(&report);
+    let [Outcome::Done, rest @ ..] = outcomes.as_slice() else {
+        panic!("the holder's intake commit applies: {outcomes:?}");
+    };
+    assert!(
+        matches!(rest.first(), Some(Outcome::Refused(CommitError::Fenced(_)))),
+        "the registration behind it meets the fence: {outcomes:?}"
+    );
+    assert_eq!(
+        report.witnesses.get(witness::ROW_13_REGISTER_WAIT),
+        None,
+        "{}",
+        report.line()
     );
 }
 
@@ -393,7 +487,7 @@ fn row_14_counts_a_cancel_once_at_its_first_applied_commit() {
     assert_eq!(report.failure.as_ref().map(|failure| &failure.id), None);
     let calls = seen.iter().filter(|(.., keys)| {
         let task = |key: &tod_core::records::Key| matches!(key, tod_core::records::Key::Task(_));
-        matches!(keys, crate::ports::Keys::Puts(puts) if puts.iter().any(task))
+        matches!(keys, Keys::Puts(puts) if puts.iter().any(task))
     });
     assert!(
         calls.count() >= 2,

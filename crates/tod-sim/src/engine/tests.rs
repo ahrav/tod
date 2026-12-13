@@ -23,6 +23,7 @@ use crate::world::testing::{arrival, fixture, source, to};
 
 mod recount;
 mod rules;
+mod work;
 
 const CASE: &str = "engine::tests::case";
 
