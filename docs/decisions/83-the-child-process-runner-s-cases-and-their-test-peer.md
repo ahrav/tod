@@ -17,8 +17,9 @@ a peer with signal 9 ends the process that calls it. The support file names no i
 Every port call of an acceptance case runs on a helper thread under a hang guard of 20 seconds, and a paced
 wait polls at 1 ms up to 20,000 idle polls, the same span; the guard turns a call that a wrong adapter blocks
 into a failed case and holds no time the case asserts, two orders of magnitude above the 200 ms grace of every
-launch. No case makes a file or a directory; every child a case starts is reaped by a `stop` or by the drop of
-its adapter value, and the conformance case and `tests/child.rs` read `/proc` for the children of the test
+launch. No case makes a file or a directory; every child a case starts is reaped by the end sequence, in a `stop`,
+the poll or `answer` that first observes an end, the `answer` that refuses a reply, or the drop of its adapter
+value, and the conformance case and `tests/child.rs` read `/proc` for the children of the test
 process; `tests/child.rs` also shows that the poll which observes a peer's exit reaps it with no `stop`. The
 host role of `child_gets_the_allowlist_alone` exits with a status of its own, 7, once its last assertion has
 passed, so a run of the test binary that matches no case fails the case. The acceptance cases draw every byte and length from `TOD_SEED` through SplitMix64: the requests'

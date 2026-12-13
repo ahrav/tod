@@ -96,18 +96,18 @@ impl Run {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn poll(&self) -> RunPoll {
+    pub(crate) fn poll(&self) -> Result<RunPoll, PortError> {
         let mut state = self.lock();
         if let Some(cause) = state.end {
             drop(state);
-            let _ = self.end(cause);
-            return RunPoll::Ended(cause);
+            self.end(cause)?;
+            return Ok(RunPoll::Ended(cause));
         }
         if let Some(request) = &state.outstanding {
-            return RunPoll::Asked {
+            return Ok(RunPoll::Asked {
                 seq: state.asked,
                 request: request.clone(),
-            };
+            });
         }
         if state.written == state.asked
             && let Some(request) = state.parked.take()
@@ -115,20 +115,22 @@ impl Run {
             state.asked += 1;
             state.outstanding = Some(request.clone());
             self.changed.notify_all();
-            return RunPoll::Asked {
+            return Ok(RunPoll::Asked {
                 seq: state.asked,
                 request,
-            };
+            });
         }
-        RunPoll::Idle
+        Ok(RunPoll::Idle)
     }
 
     pub(crate) fn answer(&self, seq: u64, reply: &RunReply) -> Result<(), PortError> {
         let mut state = self.lock();
         if let Some(cause) = state.end {
             drop(state);
-            let _ = self.end(cause);
-            return Err(refused("the run has ended"));
+            return Err(match self.end(cause) {
+                Ok(()) => refused("the run has ended"),
+                Err(_) => refused("the run has ended and its child could not be ended"),
+            });
         }
         if (1..=state.answered()).contains(&seq) {
             return Ok(());
@@ -144,10 +146,10 @@ impl Run {
         }
         self.record(&mut state, RunEnd::Broken);
         drop(state);
-        let _ = self.finish(self.grace);
-        Err(refused(
-            "the reply fails to encode or passes the frame bound",
-        ))
+        Err(match self.finish(self.grace) {
+            Ok(()) => refused("the reply fails to encode or passes the frame bound"),
+            Err(_) => refused("the reply fails to encode, and the child could not be ended"),
+        })
     }
 
     pub(crate) fn end(&self, cause: RunEnd) -> Result<(), PortError> {

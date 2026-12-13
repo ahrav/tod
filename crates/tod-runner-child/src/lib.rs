@@ -6,7 +6,6 @@ mod pump;
 pub mod wire;
 
 use std::collections::BTreeMap;
-use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -24,6 +23,13 @@ use pump::Run;
 ///
 /// The host process must ignore `SIGPIPE`, as the Rust runtime sets before `main`: a write to a child that closed
 /// its input then returns an error, and a host with the default action of `SIGPIPE` ends itself at that write.
+/// The host must also leave the collection of the adapter's children to the adapter for their whole lives: it
+/// keeps the default action of `SIGCHLD`, with no `SA_NOCLDWAIT`, and runs no other waiter on them, since the end
+/// sequence signals a child by its process id.
+///
+/// A poll that observes an end answers `Unavailable` while the system refuses to end the run's child, and the
+/// first cause stays for the poll after a later reap; a failed start and the drop end their children as far as the
+/// system lets them.
 pub struct ChildRunner {
     launch: Mutex<Launch>,
     runs: Mutex<BTreeMap<CorrelationId, Arc<Run>>>,
@@ -76,7 +82,7 @@ impl Runner for ChildRunner {
     }
 
     fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
-        Ok(self.run(run)?.poll())
+        self.run(run)?.poll()
     }
 
     fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError> {
@@ -91,7 +97,7 @@ impl Runner for ChildRunner {
 /// The drop closes every run before it reaps any, so the runs' graces pass side by side.
 impl Drop for ChildRunner {
     fn drop(&mut self) {
-        let runs = mem::take(self.runs.get_mut().unwrap_or_else(PoisonError::into_inner));
+        let runs = self.runs.get_mut().unwrap_or_else(PoisonError::into_inner);
         for run in runs.values() {
             run.close(RunEnd::Stopped);
         }

@@ -739,7 +739,8 @@ pub fn conformance_polls(
         Ok(first.clone()),
         "an Idle poll of a newer run leaves this run's request outstanding"
     );
-    // A repeated `submit` of a live or an ended run leaves that run and an idle live run as they were.
+    // A repeated `submit` of a live or an ended run leaves the polls of that run and of an idle live run as they
+    // were.
     for (run, state, kind) in [
         (stopped, first.clone(), "an asking"),
         (echo, exited, "an exited"),

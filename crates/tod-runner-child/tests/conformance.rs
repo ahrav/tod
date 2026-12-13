@@ -79,14 +79,14 @@ mod conformance {
         /// Each call runs under the hang guard on a helper thread.
         struct Counting {
             inner: Arc<ChildRunner>,
-            new: Arc<Mutex<u32>>,
+            new: Mutex<u32>,
         }
 
         impl Counting {
             fn new(inner: &Arc<ChildRunner>) -> Self {
                 Self {
                     inner: Arc::clone(inner),
-                    new: Arc::new(Mutex::new(0)),
+                    new: Mutex::new(0),
                 }
             }
 

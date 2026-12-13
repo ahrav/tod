@@ -11,8 +11,9 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -286,14 +287,10 @@ pub fn launch_line(line: &str, case: &str, role: &str, seed: u64, grace: Duratio
 
 pub fn kill9_self() {
     let pid = std::process::id();
-    let status = Command::new("/bin/sh")
+    let error = Command::new("/bin/sh")
         .args(["-c", "kill -9 \"$1\"", "sh", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("the kill's shell starts");
-    panic!("kill -9 of the calling process returned: {status}");
+        .exec();
+    panic!("the kill's shell replaces the peer: {error}");
 }
 
 pub fn gone(pid: u32) -> bool {

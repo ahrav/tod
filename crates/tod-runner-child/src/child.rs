@@ -2,7 +2,8 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,8 +15,9 @@ const PACE: Duration = Duration::from_millis(1);
 const ECHILD: i32 = 10;
 
 /// The child runs as the host's user, in the host's working directory and process group. The `exec` closes each
-/// host descriptor marked close-on-exec; a descriptor the host inherited from its parent without that mark reaches
-/// the child. The host must close or mark such descriptors close-on-exec before `start` if they must remain
+/// host descriptor marked close-on-exec; any descriptor open in the host without that mark at a
+/// `ChildRunner::submit`, whether inherited from the host's parent or opened by code outside std, reaches the
+/// child. The host must close or mark such descriptors close-on-exec before every submit if they must remain
 /// private. The end sequence reaps the direct child alone.
 #[derive(Clone)]
 pub struct Launch {
@@ -126,15 +128,27 @@ pub(crate) fn reap(child: &mut Child, grace: Duration) -> io::Result<()> {
         };
     }
     match child.wait() {
-        Err(error) if error.raw_os_error() != Some(ECHILD) => Err(error),
-        _ => Ok(()),
+        Ok(exited) => terminal(exited),
+        Err(error) if error.raw_os_error() == Some(ECHILD) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// `Ok` for an exit code or a terminating signal; a stop or continue status of a traced child is an error, since
+/// std keeps that status and sends the child no later signal.
+fn terminal(exited: ExitStatus) -> io::Result<()> {
+    if exited.code().is_some() || exited.signal().is_some() {
+        Ok(())
+    } else {
+        Err(io::Error::other("the child stopped rather than exited"))
     }
 }
 
 /// `Some` where the child has exited and is collected, or where no such child stands.
 fn status(child: &mut Child) -> io::Result<Option<()>> {
     match child.try_wait() {
-        Ok(exited) => Ok(exited.map(drop)),
+        Ok(Some(exited)) => terminal(exited).map(|()| Some(())),
+        Ok(None) => Ok(None),
         Err(error) if error.raw_os_error() == Some(ECHILD) => Ok(Some(())),
         Err(error) => Err(error),
     }
@@ -143,7 +157,8 @@ fn status(child: &mut Child) -> io::Result<Option<()>> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::process::ExitStatusExt;
-    use std::process::{Command, Stdio};
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
     use super::{Launch, reap};
@@ -155,26 +170,34 @@ mod tests {
 
     #[test]
     fn reap_kills_a_child_alone_where_the_grace_expires() {
-        let mut exits = Command::new("/bin/cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("cat starts");
+        let shell = |line: &str| {
+            Command::new("/bin/sh")
+                .args(["-c", line])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("the shell starts")
+        };
+        let collected = |child: &Child| {
+            !Path::new(&format!("/proc/{}", child.id()))
+                .try_exists()
+                .expect("the lookup in /proc succeeds")
+        };
+        let mut exits = shell("read -r line; exit 0");
         drop(exits.stdin.take());
         reap(&mut exits, Duration::from_millis(200)).expect("the reap of an exiting child");
+        assert!(collected(&exits), "reap collects the exiting child");
         let status = exits.try_wait().expect("the collected status");
         assert_eq!(
             status.map(|status| (status.code(), status.signal())),
             Some((Some(0), None)),
             "a child that exits at its input's end inside the grace receives no kill"
         );
-        let mut stalls = Command::new("/bin/sleep")
-            .arg("60")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("sleep starts");
+        let mut stalls = shell("read -r line");
+        let held = stalls.stdin.take();
         reap(&mut stalls, Duration::ZERO).expect("the reap of a stalling child");
+        assert!(collected(&stalls), "reap collects the killed child");
+        drop(held);
         let status = stalls.try_wait().expect("the collected status");
         assert_eq!(
             status.and_then(|status| status.signal()),
