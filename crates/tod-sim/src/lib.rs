@@ -10,8 +10,8 @@
 //! - `world`: the fixture, the observer's reads, the snapshot builder and the slot fill.
 //! - `slot`: the slot context, the marks around each verb and the two call rules.
 //! - `roles`: the role core and the role steps.
-//! - `engine` and `liveness`: the loop with its nested steps, the oracle after each change, both phases and the
-//!   verdict.
+//! - `engine`: the loop with its nested steps, the oracle after each change and the fault phase.
+//! - `liveness`: the liveness phase, its bound and the verdict.
 //! - `scenarios` and `cases`: the scenarios a case runs and the list of the rig's cases.
 //! - `limbo` holds the LIMBO benchmark harness and `score` the score line that its graded cases print.
 
