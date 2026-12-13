@@ -159,7 +159,7 @@ fn push(planned: Planned) -> Push {
 
 #[cfg(test)]
 mod tests {
-    use super::{DIGEST, I1, I5, I5_PROFILE, cases};
+    use super::{DIGEST, DIGEST_PROFILE, I1, I5, I5_PROFILE, cases};
     use crate::engine::KIND_PUSH;
     use crate::engine::witness::ROW_1_STORED;
     use crate::plan::{Shape, burst};
@@ -176,6 +176,17 @@ mod tests {
     /// lists none.
     #[test]
     fn the_digest_case_enables_the_five_words_at_seed_0() {
+        let enabled: std::collections::BTreeSet<&str> = DIGEST_PROFILE
+            .words(0)
+            .iter()
+            .map(|word| word.name())
+            .collect();
+        let five = ["crash", "duplicate", "reorder", "delay", "skew"];
+        assert_eq!(
+            enabled,
+            five.into_iter().collect(),
+            "the words enabled at seed 0"
+        );
         let digest = report(DIGEST, 0);
         assert!(digest.failure.is_none(), "{:?}", digest.failure_text());
         assert!(!digest.words.is_empty(), "{}", digest.line());
