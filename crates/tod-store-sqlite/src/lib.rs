@@ -10,11 +10,11 @@
 //! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads, commentlint: allow(JUDGE)
 //! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the commentlint: allow(JUDGE)
 //! transaction open, the handle closed its connection, and every later read and `now` on it returns commentlint: allow(JUDGE)
-//! `Unavailable`; a caller reads through another handle. A read of a row above this binary's form level commentlint: allow(JUDGE)
-//! returns `Refused` and quarantines nothing. `put` refuses a body above `MAX_BODY_LEN`, and a stored cell above commentlint: allow(JUDGE)
-//! it, which only a writer outside the adapter can make, is loaded by the engine up to the engine's own bound commentlint: allow(JUDGE)
-//! before the adapter refuses it. `docs/decisions/` records the rules under "SQLite record store", and the second commentlint: allow(JUDGE)
-//! layout step, its refusal and the two general reads under "Tasks, ledger and gate". commentlint: allow(JUDGE)
+//! `Unavailable`; a caller reads through another handle. A malformed key is damage even when the body uses a
+//! newer form. With a valid key, a newer form returns `Refused` and leaves the handle usable.
+//! `put` refuses bodies longer than `MAX_BODY_LEN`. SQLite can load an oversized cell from an external writer
+//! up to the engine's own size limit before the adapter refuses it.
+//! See "SQLite record store" and "Tasks, ledger and gate" in `docs/decisions/` for the storage contracts.
 #![forbid(unsafe_code)]
 
 mod error;

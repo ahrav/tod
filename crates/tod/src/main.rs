@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use tod::cli::{self, USAGE};
+use tod::cli;
 use tod::operator::{self, Exit};
 use tod::stores;
 use tod_core::ports::clock::InMemoryClock;
@@ -17,8 +17,8 @@ use tod_core::records::Timestamp;
 fn main() -> ExitCode {
     let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
     let exit = match cli::parse(std::env::args_os().skip(1)) {
-        Err(_) => {
-            let _ = writeln!(err, "{USAGE}");
+        Err(usage) => {
+            let _ = writeln!(err, "{usage}");
             Exit::Usage
         }
         Ok(command) => match stores::open(command.root()) {
@@ -28,6 +28,11 @@ fn main() -> ExitCode {
             }
             Ok(stores) => {
                 let compute = Arc::new(InMemoryCompute::default());
+                // The four commands read the store's clock and no worker clock, draw no entropy, read no
+                // source and send nothing; `no_command_calls_an_unused_port` counts zero calls on each of
+                // these four ports for the four commands. A command that mints ids from the worker's clock or
+                // entropy needs host ports in their place first, and one that claims a lease needs a worker id
+                // that tells claimants apart, which the fixed id of `operator::run` does not.
                 let ports = Ports {
                     record_store: Arc::new(stores.records),
                     blob_store: Arc::new(stores.blobs),
