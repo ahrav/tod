@@ -87,14 +87,9 @@ fn charges_at_or_below_their_holds_keep_the_sum_under_the_cap() {
                 sum <= cap,
                 "seed {seed}: the sum {sum} passes the cap {cap}"
             );
-            let held: Vec<u128> = open.iter().map(|(draw, _)| *draw).collect();
-            let order: Vec<u128> = spend
-                .holds
-                .iter()
-                .map(|kept| (1..=next).find(|&d| hold(d, 0).correlation == kept.correlation))
-                .map(Option::unwrap)
-                .collect();
-            assert_eq!(order, held, "seed {seed}: holds keep their commit order");
+            let want: Vec<_> = open.iter().map(|(d, _)| hold(*d, 0).correlation).collect();
+            let got: Vec<_> = spend.holds.iter().map(|kept| kept.correlation).collect();
+            assert_eq!(got, want, "seed {seed}: holds keep their commit order");
         }
     }
 }
@@ -146,10 +141,6 @@ fn a_sum_past_the_range_is_over_the_cap_and_a_settled_past_it_overflows() {
     assert_eq!(settled(&spent, 4, 0).settled, cost(u64::MAX));
 }
 
-fn hex(id: NoteId) -> String {
-    id.to_bytes().iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn budget(scope: ScopeId, onset: u64, version: u64) -> Option<NoteId> {
     let onset = at(onset);
     Alert::Budget {
@@ -163,18 +154,13 @@ fn budget(scope: ScopeId, onset: u64, version: u64) -> Option<NoteId> {
 #[test]
 fn budget_alert_ids_are_the_known_answers() {
     let scope = ScopeId::mint(at(1), 1).unwrap();
-    let bytes: String = scope
-        .to_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    assert_eq!(bytes, "00000000000100000000000000000001");
+    assert_eq!(scope.to_string(), "00000000000100000000000000000001");
     let first = budget(scope, ONSET, 1).unwrap();
-    assert_eq!(hex(first), "018bcfe56800c90b2be8b1f631288b7e");
+    assert_eq!(first.to_string(), "018bcfe56800c90b2be8b1f631288b7e");
     let second = budget(scope, ONSET, 2).unwrap();
-    assert_eq!(hex(second), "018bcfe568007867efad03c20621b96c");
+    assert_eq!(second.to_string(), "018bcfe568007867efad03c20621b96c");
     let store = budget(ScopeId::STORE, ONSET, 1).unwrap();
-    assert_eq!(hex(store), "018bcfe56800ff6c9951d0a491fe2e1d");
+    assert_eq!(store.to_string(), "018bcfe56800ff6c9951d0a491fe2e1d");
     let other = ScopeId::mint(at(1), 2).unwrap();
     let later = budget(scope, ONSET + 1, 1).unwrap();
     assert_ne!(budget(other, ONSET, 1).unwrap(), first, "the scope alone");

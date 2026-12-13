@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::PortError;
+use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, IndexEntry, PageLimit, PendingSummary, Record,
     RecordKind, RecordStore, Transaction, Versioned,
@@ -130,10 +131,6 @@ struct Seen {
 pub struct Observer(Arc<Mutex<Seen>>);
 
 impl Observer {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn watch(&self, store: &Hooked) {
         let seen = self.0.clone();
         store.record_commits(move |transaction| judge(&mut locked(&seen), transaction));
@@ -169,46 +166,46 @@ fn judge(seen: &mut Seen, transaction: &Transaction) {
         };
         let empty = Spend::new(row.scope, row.compartment, row.created_at);
         let before = seen.last.get(&row.scope).cloned().unwrap_or(empty);
-        let sum = row.sum().expect("a stored sum inside the range of Cost");
-        let was = before.sum().expect("a stored sum inside the range of Cost");
         if row.holds.len() == before.holds.len() + 1 {
-            assert_eq!(
-                row.holds[..before.holds.len()],
-                before.holds,
-                "a hold is appended last"
-            );
-            assert_eq!(row.settled, before.settled, "a reservation settles nothing");
-            let version = checked_scope(transaction, row.scope);
-            let cap = seen.caps.get(&(row.scope, version));
-            let cap =
-                *cap.unwrap_or_else(|| panic!("the fixture stored a cap at version {version}"));
-            assert!(sum <= cap, "the sum {sum:?} stands at most the cap {cap:?}");
+            judge_reserve(seen, transaction, &before, row);
         } else {
-            assert_eq!(
-                row.holds.len() + 1,
-                before.holds.len(),
-                "a put adds or removes one hold"
-            );
-            let gone = (0..before.holds.len()).find(|&at| {
-                let mut kept = before.holds.clone();
-                kept.remove(at);
-                kept == row.holds
-            });
-            let gone = &before.holds[gone.expect("the other holds keep their order")];
-            let raised = row
-                .settled
-                .billionths()
-                .checked_sub(before.settled.billionths());
-            let raised = raised.expect("a settle raises settled");
-            assert!(
-                raised <= gone.amount.billionths(),
-                "a charge at most its hold"
-            );
-            assert!(sum <= was, "a settle leaves the sum no higher");
+            judge_settle(&before, row);
         }
         seen.last.insert(row.scope, row.clone());
         seen.runs += 1;
     }
+}
+
+fn judge_reserve(seen: &Seen, transaction: &Transaction, before: &Spend, row: &Spend) {
+    let rule = "a hold is appended last";
+    assert_eq!(row.holds[..before.holds.len()], before.holds, "{rule}");
+    assert_eq!(row.settled, before.settled, "a reservation settles nothing");
+    let version = checked_scope(transaction, row.scope);
+    let cap = seen.caps.get(&(row.scope, version));
+    let cap = *cap.unwrap_or_else(|| panic!("the fixture stored a cap at version {version}"));
+    let sum = row.sum().expect("a stored sum inside the range of Cost");
+    assert!(sum <= cap, "the sum {sum:?} stands at most the cap {cap:?}");
+}
+
+fn judge_settle(before: &Spend, row: &Spend) {
+    let rule = "a put adds or removes one hold";
+    assert_eq!(row.holds.len() + 1, before.holds.len(), "{rule}");
+    let mut pairs = before.holds.iter().zip(&row.holds);
+    let at = pairs
+        .position(|(was, is)| was != is)
+        .unwrap_or(row.holds.len());
+    let rule = "the other holds keep their order";
+    assert_eq!(before.holds[..at], row.holds[..at], "{rule}");
+    assert_eq!(before.holds[at + 1..], row.holds[at..], "{rule}");
+    let raised = row
+        .settled
+        .billionths()
+        .checked_sub(before.settled.billionths());
+    let raised = raised.expect("a settle raises settled");
+    let gone = before.holds[at].amount.billionths();
+    assert!(raised <= gone, "a charge at most its hold");
+    let (sum, was) = (row.sum(), before.sum());
+    assert!(sum <= was, "a settle leaves the sum no higher");
 }
 
 pub struct Worker {
@@ -219,11 +216,20 @@ pub struct Worker {
 
 impl Worker {
     pub fn new(rig: &Rig, observer: &Observer) -> Self {
+        Self::with_blobs(rig, observer, |blobs| blobs)
+    }
+
+    pub fn with_blobs(
+        rig: &Rig,
+        observer: &Observer,
+        blobs: impl FnOnce(Arc<dyn BlobStore>) -> Arc<dyn BlobStore>,
+    ) -> Self {
         let ports = rig.ports.worker();
         let store = Logged::over(Hooked::over(rig.worker_store()));
         observer.watch(store.inner());
         let mut wired = ports.ports();
         wired.record_store = store.clone();
+        wired.blob_store = blobs(wired.blob_store);
         let id = WorkerId::mint(rig.at(), rig.draw()).unwrap();
         let kernel = Arc::new(Kernel::new(wired, id));
         Self {
@@ -259,9 +265,19 @@ pub fn scope_of(rig: &Rig, scope: ScopeId) -> (Scope, u64) {
 }
 
 pub fn new_scope(rig: &Rig, observer: &Observer, cap: u64) -> ScopeId {
+    new_scope_in(rig, observer, cap, None)
+}
+
+pub fn new_scope_in(
+    rig: &Rig,
+    observer: &Observer,
+    cap: u64,
+    compartment: Option<CompartmentId>,
+) -> ScopeId {
     let id = ScopeId::mint(rig.at(), rig.draw()).unwrap();
     let mut scope = rig.scope_record(id, None, &[id]);
     scope.budget = Budget::capped_at(Cost::from_billionths(cap));
+    scope.compartment = compartment.unwrap_or(scope.compartment);
     rig.put(Record::Scope(scope));
     observer.cap(id, 1, Cost::from_billionths(cap));
     id

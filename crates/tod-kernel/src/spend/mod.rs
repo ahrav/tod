@@ -8,7 +8,6 @@ use tod_core::records::{
 };
 use tod_core::verbs::Lease;
 
-use crate::gate::expect_of;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
 
 const DENIED: KernelError = KernelError::Denied(DenialKind::Budget);
@@ -42,11 +41,13 @@ impl Kernel {
             let (scope, vs) = self.fetch::<Scope>(scope_key.clone())?;
             let stored = self.load::<Spend>(&Key::Spend(task.scope))?;
             let now = self.now()?;
-            let expect = expect_of(stored.as_ref().map(|(_, version)| *version));
-            let row = stored.map_or_else(
-                || Spend::new(task.scope, scope.compartment, now),
-                |(row, _)| row,
-            );
+            let (row, expect) = match stored {
+                Some((row, version)) => (row, Expect::Version(version)),
+                None => (
+                    Spend::new(task.scope, scope.compartment, now),
+                    Expect::Absent,
+                ),
+            };
             let fenced = Transaction::new()
                 .fence(lease.task, lease.token)
                 .check(scope_key, Expect::Version(vs));
