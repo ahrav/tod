@@ -19,7 +19,10 @@ phase. In the liveness phase the count is the run's applied commits that put at 
 notion of progress in `28-what-counts-as-liveness-progress.md`, so a guard-only commit of any slot spends its
 call, counts as applied for the probes, moves no stamp and releases no held attempt, and an attempt whose own
 commit is guard-only is held unmarked. In the fault phase the count is every applied commit, as ticket 27 laid
-it down. The verdict then holds in either slot order (round three's `C4`): the case
+it down. For the liveness phase this replaces the run's applied commits in the held state of the memory item of
+`27-the-slot-context-marks-each-verb-and-judges-each-probe.md` and of the hold rule of
+`27-the-role-core-s-error-classes-come-from-the-reference-kernel.md`. The verdict then holds in either slot order
+(round three's `C4`): the case
 `a_guard_only_commit_of_another_slot_releases_no_contended_attempt_in_either_slot_order` runs an attempt
 answered `Contended` always beside another slot's guard-only commit in both orders with the oracle on and off,
 and `an_attempt_whose_own_commit_is_guard_only_is_held_in_the_liveness_phase` one whose own commit is

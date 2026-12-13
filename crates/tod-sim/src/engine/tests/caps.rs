@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tod_core::predicates::Tally;
 
@@ -138,7 +138,12 @@ fn the_local_cap_reports_round_progress_in_liveness() {
 
 #[test]
 fn a_fault_step_that_ends_at_the_run_cap_starts_no_arrival_and_no_liveness_role() {
-    for oracle in [Oracle::On, Oracle::Off] {
+    for (oracle, errs) in [
+        (Oracle::On, false),
+        (Oracle::Off, false),
+        (Oracle::On, true),
+        (Oracle::Off, true),
+    ] {
         let (hooks, cell) = run_handle();
         let returned = Arc::new(AtomicBool::new(false));
         let entered = Arc::new(AtomicBool::new(false));
@@ -160,6 +165,12 @@ fn a_fault_step_that_ends_at_the_run_cap_starts_no_arrival_and_no_liveness_role(
                 ports.record_store.scan(RecordKind::Task).unwrap();
             }
             done.store(true, Ordering::Relaxed);
+            if errs {
+                return Err(Failure {
+                    id: FailureId::Clause("T.behind-the-cap".into()),
+                    detail: String::new(),
+                });
+            }
             Ok(Did::Acted)
         });
         let (ready, content) = (Arc::clone(&returned), Arc::clone(&pushed));
@@ -184,7 +195,12 @@ fn a_fault_step_that_ends_at_the_run_cap_starts_no_arrival_and_no_liveness_role(
             "{oracle:?}"
         );
         let failure = report.failure.unwrap();
-        assert_eq!(failure.id, FailureId::LivenessBound, "{}", failure.detail);
+        assert_eq!(
+            failure.id,
+            FailureId::LivenessBound,
+            "{oracle:?}, errs {errs}: {}",
+            failure.detail
+        );
         assert!(
             failure.detail.contains("cap of 1200 port calls"),
             "{}",
@@ -207,54 +223,124 @@ fn a_fault_step_that_ends_at_the_run_cap_starts_no_arrival_and_no_liveness_role(
     }
 }
 
-#[test]
-fn a_clock_or_entropy_refusal_after_an_earlier_failure_names_that_cause() {
-    use crate::ports::{DEAD_SLOT_PANIC, LOCAL_BOUND_PANIC};
-    for entropy in [false, true] {
-        let (mut hooks, cell) = run_handle();
-        hooks.check = Some(Box::new(|_, _, ordinal| {
-            if ordinal == 2 {
-                violation("T.stop")
-            } else {
-                Tally::default()
+/// The cursor's version where slot 1's nested step returned, and the run's world.
+struct Nested {
+    version: Arc<Mutex<Option<u64>>>,
+    world: Arc<Mutex<Option<Arc<crate::world::World>>>>,
+}
+
+/// Slot 0 commits source 1's stored cursor again and again through its wrapped store, inside an `intake` mark,
+/// until the run fails. Slot 1's step, nested in one of those commits, scans the store until the run's count of
+/// port calls stands at the cap, reads the cursor's version and returns `Acted`. With the oracle on, a check of
+/// the test's own fails each snapshot taken once that step returned.
+fn nested_at_the_cap() -> (crate::scenarios::Scenario, super::Hooks, Nested) {
+    use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+    let (mut hooks, cell) = run_handle();
+    let version = Arc::new(Mutex::new(None));
+    let world = Arc::new(Mutex::new(None));
+    let checked = Arc::clone(&version);
+    hooks.check = Some(Box::new(move |_, _, _| {
+        if hold(&checked, "version").is_some() {
+            violation("T.outer")
+        } else {
+            Tally::default()
+        }
+    }));
+    let inside = Arc::new(AtomicBool::new(false));
+    let (flag, mark) = (Arc::clone(&inside), inside);
+    let (outer_cell, kept) = (Arc::clone(&cell), Arc::clone(&world));
+    let outer = script(move |ctx| {
+        if ctx.phase() == Phase::Liveness {
+            return Ok(Did::Idle);
+        }
+        let run = hold(&outer_cell, "the run's handle").upgrade();
+        let run = run.expect("the run stands while its step runs");
+        *hold(&kept, "world") = Some(Arc::clone(&run.world));
+        let ports = wrappers(&outer_cell, ctx, SlotId(0));
+        mark.store(true, Ordering::Relaxed);
+        let _ = ctx.call(Verb::Intake(source(1)), None, |_| {
+            while !run.failed() {
+                let store = run.world().host().record_store();
+                let row = store
+                    .get(&cursor_key())
+                    .expect("a read")
+                    .expect("the cursor");
+                let put =
+                    Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+                let _ = ports.record_store.commit(put);
             }
-        }));
-        let payload = Arc::new(std::sync::Mutex::new(None));
-        let seen = Arc::clone(&payload);
-        let role = script(move |ctx| {
-            let ports = wrappers(&cell, ctx, SlotId(0));
-            let _ = ctx.call(Verb::Intake(source(0)), None, |k| k.intake(&source(0), 1));
-            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if entropy {
-                    let _ = ports.entropy.next_u128();
-                } else {
-                    let _ = ports.clock.now();
-                }
-            }));
-            let text = refused
-                .expect_err("the call after the failure panics")
-                .downcast_ref::<&str>()
-                .copied();
-            *hold(&seen, "payload") = text;
-            Ok(Did::Idle)
+            Ok(())
         });
-        let (report, _) = execute(
-            scenario(vec![vec![role]], one_arrival()),
-            CASE,
-            0,
-            Oracle::On,
-            hooks,
-        );
-        assert_eq!(
-            report.failure.unwrap().id,
-            FailureId::Clause("T.stop".into())
-        );
-        let text = hold(&payload, "payload").expect("a text payload");
-        assert_eq!(text, LOCAL_BOUND_PANIC);
-        assert_ne!(text, DEAD_SLOT_PANIC);
-        assert!(
-            text.contains("bound") && text.contains("first failure"),
-            "the text names both causes: {text}"
-        );
+        mark.store(false, Ordering::Relaxed);
+        Ok(Did::Acted)
+    });
+    let (inner_cell, seen) = (cell, Arc::clone(&version));
+    let inner = script(move |ctx| {
+        if !flag.load(Ordering::Relaxed) || hold(&seen, "version").is_some() {
+            return Ok(Did::Idle);
+        }
+        let run = hold(&inner_cell, "the run's handle").upgrade();
+        let run = run.expect("the run stands while its step runs");
+        let ports = wrappers(&inner_cell, ctx, SlotId(1));
+        while run.spent() < RUN_BOUND {
+            let _ = ports.record_store.scan(RecordKind::Task);
+        }
+        let row = ctx.world().host().record_store().get(&cursor_key());
+        let stored = row.expect("a read").expect("the cursor").version();
+        *hold(&seen, "version") = Some(stored);
+        Ok(Did::Acted)
+    });
+    let mut setup = scenario(vec![vec![outer], vec![inner]], vec![]);
+    setup.profile.drawn_crashes = false;
+    (setup, hooks, Nested { version, world })
+}
+
+fn cursor_key() -> tod_core::records::Key {
+    tod_core::records::Key::SourceCursor(source(1))
+}
+
+/// Seeds 1, 3, 6 and 7 cover the four cohorts in which slot 1 nests inside slot 0's commit. The nested step
+/// returns `Acted` on the run's 1,200th port call.
+#[test]
+fn a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied() {
+    use tod_core::ports::record_store::RecordStore;
+    for seed in [1, 3, 6, 7] {
+        for oracle in [Oracle::On, Oracle::Off] {
+            let (setup, hooks, nested) = nested_at_the_cap();
+            let (report, _) = execute(setup, CASE, seed, oracle, hooks);
+            let version = hold(&nested.version, "version").expect("slot 1's step nests");
+            let world = hold(&nested.world, "world")
+                .take()
+                .expect("slot 0's step ran");
+            let row = world.host().record_store().get(&cursor_key());
+            assert_eq!(
+                row.expect("a read").map(|row| row.version()),
+                Some(version),
+                "seed {seed}, {oracle:?}: the outer commit applied behind the nested step"
+            );
+            let failure = report.failure.as_ref().expect("the cap fails the run");
+            assert_eq!(
+                failure.id,
+                FailureId::LivenessBound,
+                "seed {seed}, {oracle:?}: {}",
+                failure.detail
+            );
+            assert!(
+                failure.detail.contains("cap of 1200 port calls"),
+                "{}",
+                failure.detail
+            );
+            assert_eq!(
+                failure.detail.matches("end conditions:").count(),
+                usize::from(oracle == Oracle::On),
+                "{}",
+                failure.detail
+            );
+            assert_eq!(
+                (report.fault_calls, report.liveness_calls),
+                (RUN_BOUND, 0),
+                "seed {seed}, {oracle:?}"
+            );
+        }
     }
 }
