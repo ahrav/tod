@@ -284,6 +284,7 @@ mod witness {
 
 mod binary {
     use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tod_sim::cli::run;
     use tod_sim::report::{Case, Failure, FailureId, Oracle, Report};
@@ -350,6 +351,23 @@ mod binary {
             case("binary::failing", failing),
             case("binary::panicking", panicking),
         ]
+    }
+
+    /// `CALLS[N]` counts the case runs of `counted::<N>()`.
+    static CALLS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+    fn counting<const N: usize>(seed: u64, oracle: Oracle) -> Report {
+        CALLS[N].fetch_add(1, Ordering::SeqCst);
+        passing(seed, oracle)
+    }
+
+    /// `counted::<N>()` returns the cases of `list()` with the run `counting::<N>`, which increments `CALLS[N]`.
+    fn counted<const N: usize>() -> Vec<Case> {
+        let count = |case: Case| Case {
+            run: counting::<N>,
+            ..case
+        };
+        list().into_iter().map(count).collect()
     }
 
     fn driven(cases: &[Case], args: &[&str]) -> (u8, String) {
@@ -495,7 +513,7 @@ mod binary {
             &["--seeds", "an/absent/seed/file"],
         ];
         for args in refused {
-            let (status, out) = driven(&list(), args);
+            let (status, out) = driven(&counted::<0>(), args);
             assert_eq!(status, 2, "{args:?}");
             assert!(
                 out.ends_with(&format!("{}\n", tod_sim::cli::USAGE)),
@@ -509,20 +527,33 @@ mod binary {
             out.starts_with("tod-sim: the case list is empty\n"),
             "{out}"
         );
-        let twice = [list()[0], list()[0]];
+        let twice = [counted::<0>()[0], counted::<0>()[0]];
         let (status, out) = driven(&twice, &["--seed", "1"]);
         assert_eq!(status, 2, "two cases of one name");
         assert!(out.contains("two cases named binary::passing"), "{out}");
+        assert_eq!(
+            CALLS[0].load(Ordering::SeqCst),
+            0,
+            "a refused command line ran a case"
+        );
     }
 
     #[test]
     fn a_seed_file_that_does_not_parse_returns_2_and_names_its_line() {
         let file = fixture("refused.txt");
-        let (status, out) = driven(&list(), &["--seeds", &file, "--case", "binary::passing"]);
+        let (status, out) = driven(
+            &counted::<1>(),
+            &["--seeds", &file, "--case", "binary::passing"],
+        );
         assert_eq!(status, 2);
         assert!(
             out.contains("line 3: a seed needs a comment after #: 8"),
             "{out}"
+        );
+        assert_eq!(
+            CALLS[1].load(Ordering::SeqCst),
+            0,
+            "seed 7 of the valid prefix ran"
         );
     }
 
