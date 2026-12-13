@@ -2771,18 +2771,25 @@ mod owner_controls {
         assert_eq!(rig.operation(id).receipt, Some(receipt), "{rule}: {id:?}");
     }
 
-    /// A blob store that counts its `get` calls, fails the next one once for each queued kind, and keeps the
-    /// compartment of each `put` in order.
+    /// A blob store that counts its `get` calls and keeps the compartment of each `put` in order. Each queued
+    /// fault makes one `get` return early, leaving hooks pending. After `inner.get` returns `Ok` or `Err`,
+    /// `get` runs the most recently queued hook, if any.
     struct Counted {
         inner: Arc<dyn BlobStore>,
         gets: AtomicUsize,
         puts: Mutex<Vec<CompartmentId>>,
         faults: Mutex<Vec<PortErrorKind>>,
+        hooks: Mutex<Vec<Hook>>,
+        hooks_ran: AtomicUsize,
     }
 
     impl Counted {
         fn puts_since(&self, from: usize) -> Vec<CompartmentId> {
             locked(&self.puts)[from..].to_vec()
+        }
+
+        fn on_get(&self, hook: impl FnOnce() + Send + 'static) {
+            locked(&self.hooks).push(Box::new(hook));
         }
     }
 
@@ -2801,7 +2808,13 @@ mod owner_controls {
             if let Some(kind) = locked(&self.faults).pop() {
                 return Err(PortError::new(kind, "a queued read failure"));
             }
-            self.inner.get(compartment, hash)
+            let bytes = self.inner.get(compartment, hash);
+            let hook = locked(&self.hooks).pop();
+            if let Some(hook) = hook {
+                hook();
+                self.hooks_ran.fetch_add(1, Ordering::SeqCst);
+            }
+            bytes
         }
     }
 
@@ -2812,6 +2825,8 @@ mod owner_controls {
             gets: AtomicUsize::new(0),
             puts: Mutex::default(),
             faults: Mutex::default(),
+            hooks: Mutex::default(),
+            hooks_ran: AtomicUsize::new(0),
         });
         ports.blob_store = blobs.clone();
         ports.destination = rig.destination.clone();
@@ -2890,6 +2905,145 @@ mod owner_controls {
         let comment = kind_of(&mut stream, "comment");
         let tracked = intent_of(&rig, &task, &lease, comment, tracker(), &body);
         sends("a first send to tracker", tracked);
+    }
+
+    /// A peer write to the task row during the payload `get` forces `dispatch` to replan before destination
+    /// lookup.
+    #[test]
+    fn a_send_again_to_owner_looks_up_on_rows_confirmed_behind_its_payload_s_read() {
+        let mut stream = Stream::new(tod_seed(), "a_send_again_to_owner_looks_up_on_rows");
+        let rig = Rig::new();
+        let (kernel, store, blobs) = counted_kernel(&rig);
+        let gets = || blobs.gets.load(Ordering::SeqCst);
+        let hooks_ran = || blobs.hooks_ran.load(Ordering::SeqCst);
+        let (root_name, child_name) = (name_of(&mut stream, "ops"), name_of(&mut stream, "build"));
+        amend_scope(&rig, rig.scope, |scope| scope.name = root_name.clone());
+        let child = child_scope(&rig, &mut stream, rig.scope, &child_name);
+        grant(&rig, &[rig.scope, child], &owner());
+        let (task, lease) = planted(&rig, &mut stream, rig.scope);
+        let label = root_name.as_str().as_bytes();
+        let control = by_hand(task.id, rig.scope, label, b"deploy finished");
+        let state = OperationState::Dispatched;
+        let kind = kind_of(&mut stream, "held");
+        let held = plant(&rig, &task, &kind, rig.scope, state, &control);
+        let destination = rig.ports.destination();
+        destination.deliver(&rig.operation(held), &control).unwrap();
+        let (mut moved, _) = rig.task(task.id);
+        moved.scope = child;
+        let handoff = Handoff::new();
+        let (peer, handed) = (peer_put(&rig, Record::Task(moved)), handoff.clone());
+        let view = rig.worker_store();
+        blobs.on_get(move || {
+            peer();
+            handed.hand(&view);
+        });
+        eprintln!(
+            "rule: a send again looks its write up only over rows that held their versions behind its \
+             payload's read (FD-MARK); row: its write held, a peer moves the task to {child:?} inside \
+             the read, {held:?}"
+        );
+        let (loaded, ran) = (gets(), hooks_ran());
+        let dispatch = || kernel.dispatch(&lease, held);
+        assert_refused_after_hook(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            &handoff,
+            KernelError::Denied(DenialKind::Publish),
+            dispatch,
+        );
+        let rule =
+            "a send again whose task row moved inside its payload's read plans again (FD-MARK)";
+        assert_eq!(hooks_ran(), ran + 1, "{rule}: the peer's put ran");
+        let loads = gets() - loaded;
+        assert_eq!(
+            loads, 2,
+            "{rule}: the payload's loads, one a plan, {held:?}"
+        );
+        let (mut back, _) = rig.task(task.id);
+        back.scope = rig.scope;
+        rig.put(Record::Task(back));
+        let rule = "the send again under its task's own scope confirms by its lookup alone";
+        let logged = rig.destination.calls().len();
+        let sent = kernel.dispatch(&lease, held);
+        assert_eq!(sent, CONFIRMED, "{rule}: {held:?}");
+        let calls = rig.destination.calls().split_off(logged);
+        assert_eq!(calls, lookups(&[held]), "{rule}: the destination's calls");
+        let kind = kind_of(&mut stream, "unheld");
+        let unheld = plant(&rig, &task, &kind, rig.scope, state, &control);
+        let (same, _) = rig.task(task.id);
+        blobs.on_get(peer_put(&rig, Record::Task(same)));
+        let rule = "a send again whose task row moved inside its payload's read looks up once, over the \
+                    rows of its next plan (FD-MARK)";
+        let (loaded, ran, logged) = (gets(), hooks_ran(), rig.destination.calls().len());
+        let sent = kernel.dispatch(&lease, unheld);
+        assert_eq!(sent, CONFIRMED, "{rule}: {unheld:?}");
+        assert_eq!(hooks_ran(), ran + 1, "{rule}: the peer's put ran");
+        let loads = gets() - loaded;
+        assert_eq!(
+            loads, 2,
+            "{rule}: the payload's loads, one a plan, {unheld:?}"
+        );
+        let calls = rig.destination.calls().split_off(logged);
+        let deliver = ("deliver", unheld, control.clone());
+        let want = [lookups(&[unheld]), vec![deliver]].concat();
+        assert_eq!(calls, want, "{rule}: the destination's calls");
+    }
+
+    /// The operation's payload hash refers to a missing blob. A peer puts the task's row between the pass's
+    /// read of the scope row and its load of the payload.
+    #[test]
+    fn a_send_again_to_owner_answers_for_an_absent_payload_ahead_of_any_version_check() {
+        let mut stream = Stream::new(tod_seed(), "a_send_again_to_owner_answers_for_an_absent");
+        let (rig, store) = Rig::over(Hooked::over);
+        let name = name_of(&mut stream, "ops");
+        amend_scope(&rig, rig.scope, |scope| scope.name = name.clone());
+        grant(&rig, &[rig.scope], &owner());
+        let (task, lease) = planted(&rig, &mut stream, rig.scope);
+        let label = name.as_str().as_bytes();
+        let control = by_hand(task.id, rig.scope, label, b"deploy finished");
+        let kind = kind_of(&mut stream, "lost");
+        let state = OperationState::Dispatched;
+        let id = plant(&rig, &task, &kind, rig.scope, state, &control);
+        let absent = ContentHash::of(&body_of(&mut stream, "absent"));
+        amend_operation(&rig, id, |operation| operation.payload_hash = absent);
+        let (same, _) = rig.task(task.id);
+        let handoff = Handoff::new();
+        let (peer, handed) = (peer_put(&rig, Record::Task(same)), handoff.clone());
+        let view = rig.worker_store();
+        store.after_get(Key::Scope(rig.scope), move || {
+            peer();
+            handed.hand(&view);
+        });
+        eprintln!(
+            "rule: a send again to owner whose payload is absent answers PayloadMissing with no version \
+             check ahead of it (F1); row: a peer's put of the task's row behind the scope read, {id:?}"
+        );
+        let (from, ran) = (store.gets().len(), store.ran().after_get);
+        let dispatch = || rig.kernel.dispatch(&lease, id);
+        assert_refused_after_hook(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            &handoff,
+            KernelError::PayloadMissing,
+            dispatch,
+        );
+        let rule = "an absent payload of a send again answers from the plan that met it, over a row that \
+                    moved (F1)";
+        assert_eq!(store.ran().after_get, ran + 1, "{rule}: the peer's put ran");
+        let read = store.gets().split_off(from);
+        let plan = [
+            Key::Task(task.id),
+            Key::Operation(id),
+            Key::Scope(rig.scope),
+        ];
+        assert_eq!(read, plan, "{rule}: the keys the call read, {id:?}");
+        let stored = ContentHash::of(&control);
+        amend_operation(&rig, id, |operation| operation.payload_hash = stored);
+        let rule = "the send again over its stored payload sends once";
+        marked_dispatch(&rig, &lease, id, &format!("{rule}: {id:?}"));
+        assert_eq!(held_writes(&rig, &owner(), id), [control], "{rule}: {id:?}");
     }
 
     /// The task's scope row grants no `owner` and is not well formed: its `scope` names another scope.

@@ -256,10 +256,6 @@ impl Kernel {
         let Some(chain) = granted else {
             return self.denied(&rows);
         };
-        // A lookup before any commit rests on rows that held their versions together.
-        if !first && !self.unchanged(&rows)? {
-            return Ok(Plan::Retry);
-        }
         let loaded = if is_owner_bound(&operation.destination) {
             // The operation's id derives from its task's compartment, so no verb writes it under another.
             if operation.compartment != task.compartment {
@@ -275,6 +271,10 @@ impl Kernel {
             None
         };
         if !first {
+            // If a row this pass read has changed, `dispatch` plans again before the destination's lookup.
+            if !self.unchanged(&rows)? {
+                return Ok(Plan::Retry);
+            }
             let found = self.ports.destination.lookup(&operation);
             if let Some(receipt) = found.map_err(unavailable)? {
                 // The confirmation takes one store version of the operation.

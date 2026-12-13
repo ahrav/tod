@@ -67,6 +67,15 @@ publish denial's own confirmation: the answer stands where the rows the pass rea
 else the pass runs again. Nothing is written, looked up or sent, for a first send and for a send again. The
 bytes handed to the destination are the bytes the check loaded.
 
+**The confirmation of a send again.** A send again confirms that the rows the pass read (the task's, the
+operation's and each scope's of the chain) still hold their versions behind the payload's load and the header
+check and immediately ahead of its lookup; where one changed, the pass runs again and makes no lookup. So a row
+that changes during the payload's read is seen before the lookup, and an absent or unreadable payload answers
+`PayloadMissing` or `Unavailable` with no version check ahead of it, as for a first send. The confirmation first
+stood ahead of the payload's load. There a task moved, or a grant withdrawn, during that load still reached the
+lookup, and a held write then confirmed the operation over rows that no longer admitted the send. A destination
+other than `owner` loads no payload ahead of its lookup and keeps its order.
+
 **Two orders change for `owner`.** A `Dispatched` operation whose write the destination holds and whose payload
 is absent or unreadable answers `PayloadMissing` or `Unavailable` where the held write confirmed it before; a
 reconcile still confirms it. An operation with too few store versions left and such a payload answers those
