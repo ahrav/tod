@@ -629,12 +629,14 @@ mod disk {
     }
 
     pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
-        bench_into(measure, scratch, &mut io::stdout().lock())
+        let millis = system_clock().as_millis();
+        bench_into(measure, scratch, millis, &mut io::stdout().lock())
     }
 
-    /// `bench_into` writes the measure's line to `out` and reports failures on standard error.
-    pub fn bench_into(measure: &str, scratch: &Path, out: &mut dyn Write) -> ExitCode {
-        match run(measure, scratch, out) {
+    /// `bench_into` uses `scratch/<measure>-<pid>-<millis>` as the run directory and writes the measure's line to
+    /// `out`.
+    pub fn bench_into(measure: &str, scratch: &Path, millis: u64, out: &mut dyn Write) -> ExitCode {
+        match run(measure, scratch, millis, out) {
             Ok(()) => ExitCode::SUCCESS,
             Err(failure) => {
                 let _ = writeln!(io::stderr(), "the burst bench failed: {failure}");
@@ -643,12 +645,11 @@ mod disk {
         }
     }
 
-    fn run(measure: &str, scratch: &Path, out: &mut dyn Write) -> Result<(), Failure> {
+    fn run(measure: &str, scratch: &Path, millis: u64, out: &mut dyn Write) -> Result<(), Failure> {
         if !MEASURES.contains(&measure) {
             return Err(Failure::Measure);
         }
         let workload = Workload::new(SEED)?;
-        let millis = system_clock().as_millis();
         let dir = scratch.join(format!("{measure}-{}-{millis}", std::process::id()));
         let made = DirBuilder::new().mode(0o700).create(&dir);
         made.and_then(|()| fs::set_permissions(&dir, Permissions::from_mode(0o700)))

@@ -117,10 +117,11 @@ appends and the stores' creation leave them.
 The workload, the driver, the reading and `line` need no adapter and stand ungated. `burst::on_disk`,
 `burst::remove`, `burst::bench`, `burst::bench_into`, the two bench targets and the tests over the real adapters
 stand behind the feature `intake-spool`, which is on by default, makes `tod-intake-spool` a dependency and turns
-on `store-sqlite` and `blob-fs`. `burst::bench` passes the process's standard output to `burst::bench_into`, which
-takes the output as a parameter: a test reads the line there and, at the write of the line, the run directory's
-name, its mode and the blob store's compartment files. A test of the package's library pins the text of both
-bench mains, one call of `burst::bench` each.
+on `store-sqlite` and `blob-fs`. `burst::bench` passes the host's time in milliseconds and the process's standard
+output to `burst::bench_into`, which takes both as parameters: a test names a run directory that exists and
+sees the bench refuse it, and it reads the line and, at the write of the line, the run directory's name, its
+mode and the blob store's compartment files. A test of the package's library pins the text of both bench mains,
+one call of `burst::bench` each.
 The kernel crate becomes a dependency of the package. A bench makes a new directory under
 `CARGO_TARGET_TMPDIR` named from the measure, the process id and the host's time in milliseconds, with a call that
 fails where the name exists; in it the spool at `spool`, created with the host's time, and the two stores through

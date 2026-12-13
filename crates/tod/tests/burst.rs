@@ -813,6 +813,7 @@ mod burst {
 
         const PREFIX_STORED: usize = 54;
         const PREFIX_REPEATED: usize = 10;
+        const MILLIS: u64 = 1_800_000_000_123;
 
         fn private(dir: &Path) {
             DirBuilder::new()
@@ -884,7 +885,7 @@ mod burst {
                 runs: Vec::new(),
                 bytes: Vec::new(),
             };
-            let exit = burst::bench_into("oldest_pending_age", &scratch, &mut out);
+            let exit = burst::bench_into("oldest_pending_age", &scratch, MILLIS, &mut out);
             assert_eq!(exit, ExitCode::SUCCESS);
             let text = String::from_utf8(out.bytes).expect("the line is text");
             let value = text
@@ -899,12 +900,10 @@ mod burst {
                     out.runs
                 );
             };
-            let millis = name
-                .strip_prefix(&format!("oldest_pending_age-{}-", std::process::id()))
-                .unwrap_or_else(|| panic!("the measure and the process id name the run: {name}"));
-            assert!(
-                millis.len() == 13 && millis.bytes().all(|byte| byte.is_ascii_digit()),
-                "a time in milliseconds ends the run's name: {name}"
+            let named = format!("oldest_pending_age-{}-{MILLIS}", std::process::id());
+            assert_eq!(
+                *name, named,
+                "the measure, the process id and the time name the run"
             );
             assert_eq!(*mode, 0o700, "the run's directory is its owner's alone");
             for scope in workload().scopes {
@@ -920,6 +919,33 @@ mod burst {
             );
             fs::remove_dir(&scratch).expect("the scratch directory is removed");
             fs::remove_dir(&case).expect("the case's directory is removed");
+        }
+
+        #[test]
+        fn a_bench_refuses_a_run_directory_that_exists() {
+            let case = new_dir("burst-exists");
+            let scratch = case.join("scratch");
+            private(&scratch);
+            let name = format!("burst_intake-{}-{MILLIS}", std::process::id());
+            let run = scratch.join(&name);
+            private(&run);
+            let sentinel = run.join("sentinel");
+            plant(&sentinel);
+            let mut out = Vec::new();
+            let exit = burst::bench_into("burst_intake", &scratch, MILLIS, &mut out);
+            assert_eq!(exit, ExitCode::FAILURE);
+            assert!(out.is_empty(), "a refused bench writes no line");
+            assert_eq!(names(&scratch), [OsString::from(&name)]);
+            assert_eq!(
+                names(&run),
+                ["sentinel"],
+                "the bench made nothing in the directory"
+            );
+            assert!(planted(&sentinel));
+            fs::remove_file(&sentinel).expect("the sentinel is removed");
+            for dir in [run, scratch, case] {
+                fs::remove_dir(&dir).expect("a directory is removed");
+            }
         }
 
         #[test]
@@ -1053,7 +1079,7 @@ mod burst {
             private(&scratch);
             for name in ["", "burst", "burst_intakes", "hot_bytes", "../burst_intake"] {
                 let mut out = Vec::new();
-                let exit = burst::bench_into(name, &scratch, &mut out);
+                let exit = burst::bench_into(name, &scratch, MILLIS, &mut out);
                 assert_eq!(exit, ExitCode::FAILURE, "{name:?}");
                 assert!(out.is_empty(), "a refused bench writes no line: {name:?}");
             }
