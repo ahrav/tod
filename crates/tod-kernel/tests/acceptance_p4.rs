@@ -1370,13 +1370,6 @@ mod acceptance {
             assert_eq!(rig.kernel.commit_step(&child_lease, step), Ok(()), "{rule}");
             let child_id = derived_for(&child_task, &stepped, &owner());
             let child_intent = rig.operation(child_id);
-            let rule = "the blob store holds the run's own bytes under no hash (F1)";
-            let blobs = rig.ports.ports().blob_store;
-            for task in [&root_task, &child_task] {
-                let raw = ContentHash::of(body.as_bytes());
-                let raw = blobs.get(task.compartment, &raw).unwrap();
-                assert_eq!(raw, None, "{rule}: after the intent of {:?}", task.id);
-            }
             let sent = [
                 (&root_task, &root_lease, &root_name, root_id, root_intent),
                 (
@@ -1415,6 +1408,13 @@ mod acceptance {
                     (OperationState::Intended, want, want),
                     "{rule}: the Intended and the final row of {id:?}"
                 );
+            }
+            let rule = "the blob store holds the run's own bytes under no hash (F1)";
+            let blobs = rig.ports.ports().blob_store;
+            for task in [&root_task, &child_task] {
+                let raw = ContentHash::of(body.as_bytes());
+                let raw = blobs.get(task.compartment, &raw).unwrap();
+                assert_eq!(raw, None, "{rule}: the compartment of {:?}", task.id);
             }
             let rule = "an intent to the owner reads its task's own scope row once";
             assert_eq!(
