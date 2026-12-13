@@ -61,20 +61,20 @@ scope row and stores the run's bytes.
 
 **A scope row of another compartment.** `bind` gives a task the scope and the compartment of its event, which
 intake copies from the source's cursor, so a task can stand in a compartment other than its scope row's.
-`payload_hash` covers the label, and the task's run reads that hash on the operation, through the record read and
-the wake context. The run knows every other byte of the envelope, so the hash would let it test guesses of a name
-stored in a compartment that its read set may leave out. For such a task the planning function answers
-`Unavailable` behind the scope row's read and ahead of the payload's put, for a new intent and for a replacement,
-through `request_effect` and through a step's effects: no payload is stored, no commit is made, and the wake
-context lists no operation whose payload hash derives from that name. The check compares the two compartment
-fields and walks no chain. The kind is `Unavailable` because the mark answers it for an owner operation whose
-compartment differs from its task's, and the intent for a stored owner row of another compartment, so one kind
-names every compartment mismatch on the path to `owner`. The answer repeats on each call until a host write
-places the task and its scope row in one compartment, so a caller gains nothing by calling again. Weighed:
-`Denied(Read)`, the gate's kind, which a caller does not retry; the gate judges the read set of a chain, which
-this check does not walk, and a task whose chain reads both compartments is refused here too. This check departs
-from the ticket's sentence that the read judges no authority: the decision panel did not hold the decline of the
-review's finding on the hash.
+`payload_hash` covers the label, and the task's run reads that hash on the operation, through the record read
+and the wake context. The run knows every other byte of the envelope, so the hash would let it test guesses of a
+name stored in a compartment that its read set may leave out. For such a task the planning function answers
+`Unavailable` behind the scope row's read and ahead of the payload's put, for a new intent and for a
+replacement, through `request_effect` and through a step's effects: no payload is stored, no commit is made, and
+the wake context lists no operation whose payload hash derives from that name. The check compares the two
+compartment fields and walks no chain. The kind is `Unavailable` because the mark answers it for an owner
+operation whose compartment differs from its task's, and the intent for a stored owner row of another
+compartment, so one kind names every compartment mismatch on the path to `owner`. The limit: the answer repeats
+on each call, since no verb moves a task or a scope row to another compartment, and a caller that retries
+`Unavailable` retries it. Weighed: `Denied(Read)`, the gate's kind, which a caller does not retry; the check
+compares two fields and judges no read set, so a task whose chain reads both compartments would be answered a
+denial it did not earn. The check departs from the ticket's sentence that the read judges no authority, since it
+judges the row's compartment: the decision panel did not hold the decline of the review's finding on the hash.
 
 **At the mark.** `dispatch` keeps its answers in their order through the publish check: the absent task, the
 cancelled task, the fence, the absent operation, another task's operation, the state-only answers, then the
