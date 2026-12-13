@@ -86,6 +86,14 @@ mod tests {
         assert!(granted.can_publish(&tracker) && granted.can_publish(&mail));
         assert!(!granted.can_publish(&destination("Tracker")));
         assert!(!granted.can_publish(&destination("pager")));
+        let listed: Vec<&DestinationId> = granted.publish_set().collect();
+        assert_eq!(
+            listed,
+            [&mail, &tracker],
+            "the publish set of grants added as tracker, then mail"
+        );
+        assert_eq!(read_only.publish_set().next(), None);
+        assert_eq!(Authority::empty().publish_set().next(), None);
         let reordered = Authority::empty()
             .with_read(second)
             .with_read(first)
