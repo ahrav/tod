@@ -1574,6 +1574,10 @@ mod acceptance {
             world.handle(events[backlog - 1]);
             let mut cleared = world.cursor(&source);
             assert!(cleared.last_failure.is_some(), "a failure stands");
+            assert_eq!(
+                cleared.pending_alert_at, stored,
+                "the drained backlog keeps the onset until raise_alerts evaluates it"
+            );
             assert_eq!(world.raise(), vec![], "the end of the episode puts no note");
             cleared.pending_alert_at = None;
             assert_eq!(

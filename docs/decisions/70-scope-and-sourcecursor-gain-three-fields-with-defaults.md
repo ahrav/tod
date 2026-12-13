@@ -3,8 +3,10 @@ Area: Records
 
 `Scope` gains `paused_at: Option<Timestamp>`, the store's time of the pause the scope holds, `None` by default.
 `SourceCursor` gains `pending_after_ms: u64`, the old-work threshold in milliseconds, which takes `PENDING_AFTER_MS`
-(60,000) by default, and `pending_alert_at: Option<Timestamp>`, the onset of the old-work episode that stands,
-`None` by default. Each existing constructor keeps its parameter list and assigns the defaults, so the sealed files,
+(60,000) by default, and `pending_alert_at: Option<Timestamp>`, the old-work onset that `raise_alerts` last stored,
+`None` by default. `raise_alerts` sets it at the evaluation that finds old work beginning and empties it at the
+first evaluation that finds no old work, so the field stays set after a backlog drains until that evaluation runs.
+Each existing constructor keeps its parameter list and assigns the defaults, so the sealed files,
 which build scopes and cursors through their constructors alone, see no change, and no existing field text changes.
 
 Where each field stands: a field that a ticket adds before the first deployment stands behind the last field of the
