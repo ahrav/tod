@@ -1767,6 +1767,7 @@ fn deliver_and_read(
     n: u64,
 ) -> (EventId, Vec<Key>) {
     let before = snapshot(world.observer());
+    let open = world.rig.wait(job);
     let payload = plant("tool-result", n);
     let result = world.rig.ports.sandbox().finish(job, &payload);
     let (event, settled) = world.deliver(job, result);
@@ -1784,7 +1785,15 @@ fn deliver_and_read(
         "the event is handled, bound and correlated"
     );
     assert_payload(world, event, &payload);
-    assert_eq!(world.rig.wait(job).state, WaitState::Completed);
+    let completed = Wait {
+        state: WaitState::Completed,
+        ..open
+    };
+    assert_eq!(
+        world.rig.wait(job),
+        completed,
+        "the wait differs in its state alone"
+    );
     (event, changed(&before, &snapshot(world.observer())))
 }
 
@@ -1821,11 +1830,22 @@ fn exposure_case(label: &str) {
     );
     let file = plant("repository-file", n);
     rig.ports.sandbox().append(job, &file);
+    let (before, commits) = (snapshot(world.observer()), world.caller().commits());
     let read = kernel.job_log(&lease, job, 0, file.len()).unwrap();
     assert_eq!(
         (read.job, read.bytes),
         (job, file),
         "site 3 is read as data"
+    );
+    assert_eq!(
+        snapshot(world.observer()),
+        before,
+        "the log read writes no row"
+    );
+    assert_eq!(
+        world.caller().commits(),
+        commits,
+        "the log read commits nothing"
     );
     let (event, keys) = deliver_and_read(&world, lease.task, job, n);
     let cursor = Key::SourceCursor(rig.source.clone());
