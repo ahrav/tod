@@ -21,10 +21,14 @@ pub enum Phase {
     Liveness,
 }
 
+/// A held attempt waits for this state to change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
+    /// The run's applied commits in the fault phase, and its applied commits with a put in the liveness phase.
     commits: u64,
+    /// The store's time.
     at: Timestamp,
+    /// The world's count of pushes.
     pushes: usize,
     phase: Phase,
 }
@@ -236,8 +240,6 @@ impl SlotContext {
         self.shared.applied.load(Ordering::Relaxed)
     }
 
-    /// The state an attempt sees: the run's applied commits in the fault phase or its applied commits with a put in
-    /// the liveness phase.
     pub fn stamp(&self) -> Stamp {
         let commits = match self.phase {
             Phase::Fault => self.applied(),

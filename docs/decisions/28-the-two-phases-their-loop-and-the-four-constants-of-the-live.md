@@ -8,10 +8,11 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   each crashed slot is refilled. A round takes each slot in slot order and runs its role steps until one idles;
   before each step the engine pushes the arrivals that are ready, as it does inside every `before`. A round that
   applied a commit with at least one put starts another round; a guard-only commit spends its call and starts none
-  (`28-what-counts-as-liveness-progress.md` gives the round's rule). After a round that applied none, the engine
-  pushes each held arrival whose condition holds (the closing sweep); a push made at any point of the round, before
-  a step, inside a `before` or by the closing sweep, read as a move of the world's count of pushes, starts another
-  round. Where none was made and a task that is neither `Done` nor `Cancelled` stores a lease expiry, or an `Open`
+  (`28-what-counts-as-liveness-progress.md` gives the round's rule). After a round whose count of written commits
+  did not move, a round whose only commits were guard-only among them, the engine pushes each held arrival whose
+  condition holds (the closing sweep); a push made at any point of the round, before a step, inside a `before` or
+  by the closing sweep, read as a move of the world's count of pushes, starts another round. Where none was made
+  and a task that is neither `Done` nor `Cancelled` stores a lease expiry, or an `Open`
   wait a deadline, at or after the store's time, the store clock moves one millisecond past the nearest that
   `reachable_past` accepts, one trace record of kind `0x0302` with the target, and another round starts; else the
   phase ends. An instant equal to the store's time counts, since the kernel holds a lease live at its expiry. An
@@ -29,20 +30,23 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   each arrival, with `MIN_ARRIVALS` (2) arrivals at least on each source that receives one, where the expected
   work plans no task. The port calls that reach the engine's gate count, with each step that acted with no port
   call; `Clock::now` and `Entropy::next_u128` reach no gate and count toward no phase bound, and the bound of the
-  next paragraph counts them. The engine checks the count at
-  every gated call of the phase, before the call reaches its adapter, after every step, and after a role that
-  idles before the step tries the next role: a run that reaches the bound fails with `liveness-bound`, and the
-  call at the bound is answered with a crash, so it reaches no adapter and its slot is dead. For a taskless run the
-  bound the engine checks is the greater of `liveness::bound` and the intake cost plus one, which
+  next paragraph counts them. The engine checks the count at every gated call of the phase, before the call
+  reaches its adapter, after every step, after a role that idles before the step tries the next role, and before
+  it records a role's error: a run whose count reaches the bound fails with `liveness-bound` at the next check.
+  The call that brings the count to the bound reaches its adapter, and a call made once the count stands at the
+  bound is answered with a crash, so it reaches no adapter and its slot is dead. For a taskless run the bound the
+  engine checks is the greater of `liveness::bound` and the intake cost plus one, which
   `28-what-counts-as-liveness-progress.md` gives. The end conditions still run once with the oracle on; their
   premise and accepted counts join the report, and the failure's detail holds their violations.
 - **The run's cap.** Decision 14's time budget, `liveness::RUN_BOUND`, 1,200 port calls across both phases,
   holds every run, by the lead's ruling on the engine's and the liveness draft's review rounds: a verb that
   keeps calling a port inside one step reaches no phase bound between steps. The engine checks the cap at every
-  gated call, before the call reaches its adapter, and after every step of either phase
-  (`28-what-counts-as-liveness-progress.md`); a run that reaches it fails with `liveness-bound`, whose detail names
-  the cap, and the call at the cap is answered with a crash. The list of failure ids stays closed. The workload
-  plans of the `burst` and `tasks` scenarios keep the planned liveness bound at or under 600. A taskless run's
+  gated call, before the call reaches its adapter, after every step of either phase and behind a nested step or
+  claim (`28-what-counts-as-liveness-progress.md`); a run that reaches it fails with `liveness-bound`, whose detail
+  names the cap. The 1,200th call reaches its adapter, and a call made once the count stands at 1,200 is answered
+  with a crash, the suspended call behind a nested step or claim among them. The list of failure ids stays closed.
+  The workload plans of the `burst` and `tasks` scenarios keep the planned liveness bound at or under 600. A
+  taskless run's
   bound is the greater of the planned bound and its intake cost plus one (`28-what-counts-as-liveness-progress.md`
   gives the intake cost and the cap's check points), which can pass 600, 631 for 45 single-arrival waves, so a run
   within both phase bounds can still reach the cap, and the cap then fails it with `liveness-bound`. The case

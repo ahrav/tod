@@ -2117,7 +2117,8 @@ fn a_verb_that_keeps_calling_stops_at_the_liveness_bound() {
         assert_eq!(failure.id, FailureId::LivenessBound, "{}", failure.detail);
         assert_eq!(
             report.liveness_calls, 24,
-            "the verb's call at the bound reaches no adapter: {}",
+            "the call that brings the count to the bound of 24 reaches its adapter, and the verb's next call is \
+             answered with a crash: {}",
             failure.detail
         );
         let ends = failure.detail.contains("end conditions: end_intake(I1.e)");
