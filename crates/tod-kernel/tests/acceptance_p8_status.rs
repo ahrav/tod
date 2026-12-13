@@ -66,14 +66,7 @@ impl World {
     }
 
     fn cursor(&self, source: &SourceId) -> SourceCursor {
-        match self
-            .rig
-            .row(&Key::SourceCursor(source.clone()))
-            .into_record()
-        {
-            Record::SourceCursor(cursor) => cursor,
-            other => panic!("{other:?} under a cursor key"),
-        }
+        cursor_of(&self.rig, source)
     }
 
     fn edit(&self, source: &SourceId, edit: impl FnOnce(&mut SourceCursor)) {
@@ -99,6 +92,13 @@ impl World {
         };
         event.status = EventStatus::Handled;
         self.rig.put(Record::Event(event));
+    }
+}
+
+fn cursor_of(rig: &Rig, source: &SourceId) -> SourceCursor {
+    match rig.row(&Key::SourceCursor(source.clone())).into_record() {
+        Record::SourceCursor(cursor) => cursor,
+        other => panic!("{other:?} under a cursor key"),
     }
 }
 
@@ -445,12 +445,7 @@ mod acceptance {
             let (rig, hooked) = Rig::over(Hooked::over);
             rig.observer().advance(10 * STALE_AFTER_MS);
             let now = rig.observer().now().unwrap();
-            let Record::SourceCursor(mut checked) = rig
-                .row(&Key::SourceCursor(rig.source.clone()))
-                .into_record()
-            else {
-                panic!("the rig's cursor")
-            };
+            let mut checked = cursor_of(&rig, &rig.source);
             checked.checked_at = Some(now);
             hooked.after_read(peer_put(&rig, Record::SourceCursor(checked)));
             let status = rig.kernel.status().unwrap();
@@ -464,12 +459,7 @@ mod acceptance {
             let (rig, hooked) = Rig::over(Hooked::over);
             rig.observer().advance(10 * STALE_AFTER_MS);
             let at = rig.observer().now().unwrap();
-            let Record::SourceCursor(mut edge) = rig
-                .row(&Key::SourceCursor(rig.source.clone()))
-                .into_record()
-            else {
-                panic!("the rig's cursor")
-            };
+            let mut edge = cursor_of(&rig, &rig.source);
             edge.checked_at = Some(Timestamp::from_millis(at.as_millis() - STALE_AFTER_MS));
             let pending_at = Timestamp::from_millis(at.as_millis() - edge.pending_after_ms);
             let (source, scope, compartment) = (edge.source.clone(), edge.scope, edge.compartment);
@@ -500,12 +490,7 @@ mod acceptance {
             let (rig, hooked) = Rig::over(Hooked::over);
             rig.observer().advance(10 * STALE_AFTER_MS);
             let now = rig.observer().now().unwrap();
-            let Record::SourceCursor(mut checked) = rig
-                .row(&Key::SourceCursor(rig.source.clone()))
-                .into_record()
-            else {
-                panic!("the rig's cursor")
-            };
+            let mut checked = cursor_of(&rig, &rig.source);
             let later = Timestamp::from_millis(now.as_millis() + STALE_AFTER_MS + 1);
             checked.checked_at = Some(later);
             let (clock, land) = (

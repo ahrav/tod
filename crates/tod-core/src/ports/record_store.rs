@@ -5026,9 +5026,11 @@ fn source_holds_its_rules(
             put(&changed, Expect::Version(version)),
             "a cursor is put again",
         );
-        let held = Versioned::new(changed.clone(), version + 1);
-        let live = "Source: a put that changes a cursor's position, check or failure keeps it in the read, \
-                    read before any scan";
+        let held = Versioned::new(changed, version + 1);
+        let kept =
+            "Source: a put that changes a cursor's position, check or failure keeps it in the read";
+        let live = format!("{kept}, read before any scan");
+        let live = live.as_str();
         let halted = "Source: after a put, the stopped handle pages the changed cursor as the live handle does";
         // Each handle reads first after one of the puts, so neither reads a row the other's read refreshed.
         let probes = [(store, live), (stopped, halted)];
@@ -5048,13 +5050,8 @@ fn source_holds_its_rules(
         let rule = "Source: after a put, the stopped handle's pages at the largest limit equal the live handle's";
         let at_most = read_in_pages(stopped, &read, PageLimit::MAX, |_| {});
         assert_eq!(at_most, indexed, "{rule}");
-        let rule =
-            "Source: a put that changes a cursor's position, check or failure keeps it in the read";
         let rows = source_pages_are_slices(store, &read);
-        assert!(
-            rows.contains(&Versioned::new(changed, version + 1)),
-            "{rule}"
-        );
+        assert!(rows.contains(&held), "{kept}");
     }
 }
 

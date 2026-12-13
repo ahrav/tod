@@ -692,8 +692,7 @@ fn current(mint: &mut Mint, source: &SourceId) -> (Named, Vec<Record>) {
 
 /// A cursor of `source` in the mint's compartment, created at `AT`.
 fn source_cursor(mint: &Mint, source: SourceId) -> SourceCursor {
-    let scope = ScopeId::mint(at(AT), 1).expect("an id");
-    SourceCursor::new(source, 60_000, scope, mint.compartment(), at(AT))
+    SourceCursor::new(source, 60_000, mint.scope, mint.compartment(), at(AT))
 }
 
 /// One history commit, under a task and a subject of its own, whose times stand past `THROUGH`.
