@@ -2614,6 +2614,56 @@ fn job_log_fails_closed_if_the_task_cannot_be_revalidated() {
     assert_eq!(locked(&world.gets.fired).len(), 1);
 }
 
+#[test]
+fn a_lease_token_no_claim_grants_is_not_leased() {
+    let label = "a_lease_token_no_claim_grants_is_not_leased";
+    let ask = || Question::new(Statement::new("which build?").unwrap());
+    let stored = |world: &World, token: u64| {
+        let granted = world.leased();
+        let token = FencingToken::new(token).unwrap();
+        let (mut task, _) = world.rig.task(granted.task);
+        task.fencing_token = token;
+        world.rig.put(Record::Task(task));
+        Lease::new(granted.task, token, granted.expires_at)
+    };
+    for token in [0, u64::MAX] {
+        let world = World::new(label);
+        let kernel = &world.kernel;
+        let lease = stored(&world, token);
+        let (request, job) = (world.input(8), world.rig.correlation());
+        let want = KernelError::NotLeased;
+        world.refused(want.clone(), || kernel.run_tool(&lease, request));
+        world.refused(want.clone(), || kernel.ask_person(&lease, ask()));
+        world.refused(want.clone(), || kernel.job_log(&lease, job, 0, 8));
+        world.refused(want.clone(), || kernel.renew(&lease));
+        world.refused(want, || kernel.request_effect(&lease, effect("comment", 1)));
+    }
+
+    let world = World::new(label);
+    let kernel = &world.kernel;
+    let lease = stored(&world, u64::MAX - 1);
+    let renewed = kernel.renew(&lease).map(|lease| lease.token);
+    assert_eq!(renewed, Ok(lease.token), "the last granted token renews");
+    let job = world.call(&lease, &world.input(8));
+    assert_eq!(world.rig.wait(job).state, WaitState::Open);
+    assert_eq!(kernel.cancel_task(lease.task), Ok(()));
+    let last = FencingToken::new(u64::MAX).unwrap();
+    let (cancelled, _) = world.rig.task(lease.task);
+    assert_eq!(
+        (cancelled.state, cancelled.fencing_token),
+        (TaskState::Cancelled, last),
+        "the cancel takes the last token"
+    );
+    let lease = Lease::new(lease.task, last, lease.expires_at);
+    let request = world.input(8);
+    let want = KernelError::TaskCancelled;
+    world.refused(want.clone(), || kernel.run_tool(&lease, request));
+    world.refused(want, || kernel.renew(&lease));
+    world.refused(KernelError::NotLeased, || {
+        kernel.request_effect(&lease, effect("comment", 2))
+    });
+}
+
 /// The in-memory sandbox's declared recovery of each kind.
 const RECOVERY: [(ResourceKind, Recovery); 3] = [
     (ResourceKind::Job, Recovery::Reattach),

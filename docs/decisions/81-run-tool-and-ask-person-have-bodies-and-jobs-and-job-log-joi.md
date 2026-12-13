@@ -18,7 +18,9 @@ gave them:
 | `tools/` | `job_log` | `&Lease`, `CorrelationId`, `from: u64`, `max: usize` | `JobOutput` |
 
 **The lease check.** `run_tool`, `ask_person` and `job_log` refuse as `renew` does, in its order: `NotFound` of
-the task's key, `TaskCancelled` whatever the token, then `LeaseLost` or `NotLeased` from the fence. The two verbs
+the task's key, `TaskCancelled` whatever the token, then `LeaseLost` or `NotLeased` from the fence; `NotLeased`
+also answers an equal token that no claim grants, by `81-a-lease-token-that-no-claim-grants-is-notleased.md`.
+The two verbs
 then refuse a task that is not `Running` with `IllegalTransition`; `job_log` has no state test.
 
 **`run_tool`**, in order: the lease check, then `Refused` for an input that is empty or not of version 1; the
