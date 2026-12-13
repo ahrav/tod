@@ -613,11 +613,13 @@ mod acceptance {
             run_shape(&ALL_WORDS_SHAPE, ALL_WORDS, seed, oracle)
         }
 
-        /// Two runs of the seed pass: the drawn shape and `REGISTERING_SHAPE`. Between them every function that
-        /// each run of the `tasks` scenario reaches was evaluated: the state and step functions, the end
-        /// conditions and both call rules, the registration rule in the second run. `i5_e` judges probes, which
-        /// no slot of the scenario makes. The case asserts no word, since some seed's schedule reaches none of a
-        /// word's faults.
+        /// Two runs of the seed pass: the drawn shape and `REGISTERING_SHAPE`. Between them each predicate and
+        /// end condition that the `tasks` scenario reaches counts a premise above zero by name, save `i3_a` and
+        /// `i3_d`, whose premises (a correlated event handled, a wait timed out) some seeds' schedules reach in
+        /// neither run and which are evaluated in the first; the `commit_step` call rule is evaluated in the
+        /// first run and the registration rule in the second. `i5_e` judges intake
+        /// probes, which the cases of the intake scenario evaluate and no slot of this scenario makes. The case
+        /// asserts no word, since some seed's schedule reaches none of a word's faults.
         #[test]
         fn every_word_at_once_passes_the_whole_oracle() {
             let case = Case {
@@ -636,33 +638,30 @@ mod acceptance {
             let registering = run_shape(&REGISTERING_SHAPE, ALL_WORDS, seed, Oracle::On);
             let text = registering.failure_text().unwrap_or_default();
             assert_eq!(registering.failure, None, "{text}");
-            let drawn = [
+            let judged = [
                 "i1_a",
                 "i1_b",
-                "i3_a",
-                "i3_c",
-                "i3_d",
-                "i6_h",
-                "i6_c",
                 "i2_a",
-                "commit_step",
+                "i3_c",
+                "i6_c",
+                "i6_h",
                 "end_intake",
                 "end_operations",
                 "end_waits",
                 "end_work",
             ];
-            let missing = drawn
-                .iter()
-                .filter(|name| !report.premises.contains_key(*name))
-                .chain(
-                    ["registration"]
-                        .iter()
-                        .filter(|name| !registering.premises.contains_key(*name)),
-                );
-            let missing: Vec<_> = missing.collect();
+            let count = |name: &str| {
+                let of = |report: &Report| report.premises.get(name).copied().unwrap_or(0);
+                of(&report) + of(&registering)
+            };
+            let mut missing: Vec<_> = judged.into_iter().filter(|name| count(name) == 0).collect();
+            let evaluated = ["commit_step", "i3_a", "i3_d"].into_iter();
+            missing.extend(evaluated.filter(|name| !report.premises.contains_key(name)));
+            let registration = registering.premises.contains_key("registration");
+            missing.extend(["registration"].into_iter().filter(|_| !registration));
             assert!(
                 missing.is_empty(),
-                "never evaluated: {missing:?}\n{}\n{}",
+                "never judged: {missing:?}\n{}\n{}",
                 report.line(),
                 registering.line()
             );

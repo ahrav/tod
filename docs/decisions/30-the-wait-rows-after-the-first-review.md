@@ -58,5 +58,8 @@ and episode 3's held refill keep that interval for some steps.
 its step or set ahead of it by a draw), and a registering shape with two finding-serving tasks, the first holding
 a wait row and an effect row at least, the second the cancel set, and every continuation registered or requested
 ahead of its step. In the second run a `register_wait` puts its wait in every run, and the case requires the
-registration rule there; the other functions it requires come from the first run. `i5_e` judges intake probes,
-which no slot of the `tasks` scenario makes, and stays outside the list.
+registration rule there and the `commit_step` call rule in the first. By the lead's ruling the case asserts, by
+name, a premise count above zero across the two runs for each predicate and end condition it reaches, save
+`i3_a` and `i3_d`: their premises (a correlated event handled, a wait timed out) some seeds' schedules reach in
+neither run, so for them the case asserts that the first run evaluated them. `i5_e` judges intake probes, which
+the cases of the intake scenario evaluate and no slot of the `tasks` scenario makes, and stays outside the list.
