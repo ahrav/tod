@@ -13,5 +13,9 @@ state after the pushes; a crashed slot keeps the phase going until its refill. A
 port call counts one toward the bound, so a step that acts without end ends the phase too. The bound is checked
 between steps and at every port call: a call of the fault phase made once the bound is reached, by the step in
 flight or a step nested in it, takes the plain answer (`Grant::Proceed`, no clock move, no nested step) and draws
-nothing from the plan. Such calls count in the phase's calls, so the report's count of the phase's port calls
-may pass 600 by what the step in flight made.
+nothing from the plan, while the run's count of port calls across both phases stands below the run's cap,
+`liveness::RUN_BOUND`, 1,200, and the run has not failed. Such calls count in the phase's calls, so the report's
+count of the phase's port calls may pass 600 by what the step in flight made, up to the cap: the call that
+brings the run's count to 1,200 reaches its adapter, and a call made once the count stands there, the suspended
+call behind a nested step or claim among them, is answered with a crash, and the run fails with
+`liveness-bound` (`28-the-two-phases-their-loop-and-the-four-constants-of-the-live.md`, under the run's cap).

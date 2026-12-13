@@ -76,9 +76,12 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   with batch 1 takes 8n, and with a batch above one 2n and six for each chunk with one closing chunk. Twice 6 for
   each arrival covers one backlog for every n from 2 on, and the floor of two arrivals for each source with
   arrivals covers one lone intake on each source: 28 port calls for one arrival on each of two sources, under
-  48. The planned bound covers arrivals that reach the phase in at most `6 * n / 7` separate waves, since each wave
-  can end with a closing empty chunk, and the intake cost of `28-what-counts-as-liveness-progress.md` covers every
-  further wave; it promises nothing for roles outside the pump. The floor also gives a scenario with no task and no
+  48. The planned bound alone covers n arrivals that reach the phase in w separate waves of at most one chunk
+  each only while `2 * n + 12 * w` stays below `12 * n`, that is in fewer than `5 * n / 6` waves, since each wave
+  can end with a closing empty chunk: seven arrivals in six waves at a batch of three take 86 port calls against
+  a planned bound of 84. The intake cost of `28-what-counts-as-liveness-progress.md` covers the waves past that,
+  and the engine checks the greater of the planned bound and the intake cost plus one; the intake cost promises
+  nothing for roles outside the pump. The floor also gives a scenario with no task and no
   arrival a bound of 24 that an idle phase does not reach. The `burst` plans of 20 to 50 arrivals over two sources
   keep their planned bound of 240 to 600. The cases
   `one_arrival_held_until_the_liveness_phase_passes_below_the_bound` and
