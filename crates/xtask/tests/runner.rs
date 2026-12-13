@@ -383,13 +383,26 @@ fn a_binary_built_in_another_checkout_is_refused_before_any_probe() {
 
 #[test]
 fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
-    for args in [
-        &["formal", "--record"][..],
-        &["formal", "--row", "model-i2"],
+    for (args, refusal) in [
+        (&["formal", "--record"][..], USAGE_LINE),
+        (
+            &["formal", "--row", "model-i2"],
+            "formal: no lane judges the row model-i2\n",
+        ),
     ] {
+        let command = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+            command
+                .args(args)
+                .env("CARGO_MANIFEST_DIR", env!("CARGO_MANIFEST_DIR"));
+            command
+        };
+        let output = command().output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stderr), refusal, "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
         let read_only = fs::File::open(root().join("Cargo.toml")).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
-            .args(args)
+        let output = command()
             .stdout(Stdio::null())
             .stderr(read_only)
             .output()
