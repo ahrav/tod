@@ -38,12 +38,13 @@ pub use operation::OperationId;
 pub use refs::{EvidenceRef, IntakeFailure, PayloadRef, Serves};
 pub use spend::{Admit, Hold, Settle, Spend};
 pub use states::{
-    CancelRule, ClaimState, EventStatus, OperationState, Origin, TaskState, Trigger, WaitState,
+    CancelRule, ClaimState, EventStatus, OperationState, Origin, ScopeState, TaskState, Trigger,
+    WaitState,
 };
 pub use text::{
-    Alias, CommitId, DeliveryId, DeliveryKey, DestinationId, EffectKind, EventKind,
-    InstructionVersion, LinkKind, Locator, ModelVersion, Receipt, SourceId, Statement, SubjectKind,
-    TextError, TraceKind,
+    Alias, AliasSet, AliasSetError, CommitId, DeliveryId, DeliveryKey, DestinationId, EffectKind,
+    EventKind, InstructionVersion, LinkKind, Locator, ModelVersion, Purpose, Receipt, ScopeName,
+    SourceId, Statement, SubjectKind, TextError, TraceKind, id_text,
 };
 pub use values::{
     Budget, Cost, CounterError, FencingToken, GoalVersion, Position, SchemaVersion, Timestamp,
