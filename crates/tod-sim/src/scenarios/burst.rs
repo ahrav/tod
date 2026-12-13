@@ -567,14 +567,21 @@ mod tests {
         world.push(0, arrival("k5"));
         drain();
         assert_eq!(ready(), (false, false), "one stored, another key");
+        world.push(0, arrival("k6"));
+        drain();
+        assert_eq!(
+            ready(),
+            (true, false),
+            "the length hold opens at exactly two stored"
+        );
         world.push(0, arrival("k0"));
-        assert_eq!(ready(), (false, false), "k0 pushed and not stored");
+        assert_eq!(ready(), (true, false), "k0 pushed and not stored");
         world.push(0, arrival("k7"));
         drain();
         assert_eq!(
             ready(),
             (true, true),
-            "three stored, k0 among them and k7 the last"
+            "four stored, k0 among them and k7 the last"
         );
     }
 }
