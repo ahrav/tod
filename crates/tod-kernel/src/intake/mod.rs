@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use tod_core::ports::intake::COMMIT_BOUND;
-use tod_core::ports::record_store::{Expect, Record, Transaction};
+use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::records::{
     DeliveryId, DeliveryKey, Event, EventId, IntakeFailure, Key, Position, SourceCursor, SourceId,
     TaskId, Timestamp, encode,
@@ -15,31 +15,55 @@ impl Kernel {
     /// position, one commit of its new events with the cursor under the cursor's version, and one
     /// acknowledgement through the stored position, so the acknowledgement follows the durable events. The call
     /// returns after a chunk that consumes no delivery or once it has consumed `max`.
+    ///
+    /// Once a chunk's commit has stored an event or counted a duplicate, the call returns `Ok`, also where an
+    /// acknowledgement or a later chunk fails; it returns an error only where its outcome holds no stored id and
+    /// no duplicate.
+    ///
+    /// See `docs/decisions/171-intake-returns-every-chunk-it-knows-committed.md` for the `intake` contract.
     pub fn intake(&self, source: &SourceId, max: usize) -> Result<IntakeOutcome, KernelError> {
         let mut outcome = IntakeOutcome::new(Vec::new(), 0, Position::START);
         let mut remaining = max;
         loop {
             let chunk = remaining.min(COMMIT_BOUND);
-            let taken = match self.attempt(|| self.take_chunk(source, chunk))? {
-                Ok(taken) => taken,
-                Err((failure, seen)) => {
-                    self.attempt(|| self.store_failure(source, &failure, seen))?;
-                    return Err(KernelError::SourceUnreadable);
+            let consumed = match self.intake_chunk(source, chunk, &mut outcome) {
+                Ok(consumed) => consumed,
+                Err(error) if outcome.stored.is_empty() && outcome.duplicates == 0 => {
+                    return Err(error);
                 }
+                Err(_) => return Ok(outcome),
             };
-            self.ports
-                .intake
-                .ack(source, taken.position)
-                .map_err(unavailable)?;
-            let consumed = taken.stored.len() + taken.duplicates;
-            outcome.stored.extend(taken.stored);
-            outcome.duplicates += taken.duplicates;
-            outcome.position = taken.position;
             remaining = remaining.saturating_sub(consumed);
             if consumed == 0 || remaining == 0 {
                 return Ok(outcome);
             }
         }
+    }
+
+    /// A committed chunk joins `outcome` ahead of its acknowledgement, so a chunk whose acknowledgement fails
+    /// stays in the call's answer.
+    fn intake_chunk(
+        &self,
+        source: &SourceId,
+        chunk: usize,
+        outcome: &mut IntakeOutcome,
+    ) -> Result<usize, KernelError> {
+        let taken = match self.attempt(|| self.take_chunk(source, chunk))? {
+            Ok(taken) => taken,
+            Err((failure, seen)) => {
+                self.attempt(|| self.store_failure(source, &failure, seen))?;
+                return Err(KernelError::SourceUnreadable);
+            }
+        };
+        let consumed = taken.stored.len() + taken.duplicates;
+        outcome.stored.extend(taken.stored);
+        outcome.duplicates += taken.duplicates;
+        outcome.position = taken.position;
+        self.ports
+            .intake
+            .ack(source, taken.position)
+            .map_err(unavailable)?;
+        Ok(consumed)
     }
 
     /// One read of at most `chunk` arrivals and the commit that stores them, with what the chunk stored. The
@@ -199,6 +223,19 @@ impl Kernel {
             health.oldest_pending_at = summary.oldest();
             Ok(Plan::Done(health))
         })
+    }
+
+    /// Returns, once each and ascending by event id, the id of every event of the source that is `Pending` from
+    /// before the call until its return, bound events included. An event committed or handled during the call
+    /// may appear in the result. `pending_events` returns `NotFound` for an unregistered source
+    /// and lists the ids in event id order.
+    ///
+    /// See `docs/decisions/171-pending-events-reads-the-ids-of-a-source-s-pending-events.md` for the
+    /// `pending_events` contract.
+    pub fn pending_events(&self, source: &SourceId) -> Result<Vec<EventId>, KernelError> {
+        self.fetch::<SourceCursor>(Key::SourceCursor(source.clone()))?;
+        let entry = IndexEntry::PendingSource(source.clone());
+        self.holding_as(&entry, |(event, _): (Event, u64)| event.id)
     }
 }
 
