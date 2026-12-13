@@ -6,8 +6,9 @@ than the owner is its own authority. It is denied by default and granted per des
 enforces this much, and S14 adds no authority kind, field or check:
 
 - A publish set starts empty and grows by one exact destination id for each grant.
-- At each `dispatch` the destination id is a member, by byte equality, of the publish set of every scope from
-  the task's scope to the root.
+- At each `dispatch` that reaches the publish check the destination id is a member, by byte equality, of the
+  publish set of every scope from the task's scope to the root. The state-only answers of an `Unknown`,
+  `Confirmed` or `Failed` operation come ahead of that check.
 - A failed check returns `Denied(Publish)` before any lookup, commit or send.
 
 So a grant of `tracker` or of `owner` is a grant of neither `mail` nor any other id, and a grant in the task's own
