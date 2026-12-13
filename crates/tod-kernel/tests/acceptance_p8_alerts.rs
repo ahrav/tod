@@ -1652,8 +1652,17 @@ mod acceptance {
             all.sort();
             assert_eq!(world.note_ids(), all);
             let unregistered = SourceId::new("nobody").unwrap();
+            let before = (world.puts(), world.store.commit_attempts().len());
+            let raised = world.unwritten("an unregistered source", || {
+                world.kernel().raise_alerts(&unregistered)
+            });
+            let after = (world.puts(), world.store.commit_attempts().len());
             assert_eq!(
-                world.kernel().raise_alerts(&unregistered),
+                after, before,
+                "an unregistered source: no text is put and no commit is tried"
+            );
+            assert_eq!(
+                raised,
                 Err(KernelError::NotFound(Key::SourceCursor(unregistered)))
             );
 
