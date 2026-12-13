@@ -7,7 +7,7 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{
-    CommitError, InMemoryRecordStore, PageLimit, Record, RecordKind, RecordStore,
+    CommitError, InMemoryRecordStore, PageLimit, Record, RecordKind, RecordStore, TRANSACTION_BOUND,
 };
 use tod_core::records::{
     Alert, Authority, Budget, CompartmentId, ContentHash, Cost, DeliveryId, DeliveryKey,
@@ -610,6 +610,27 @@ mod acceptance {
                 );
             }
 
+            // This block stands ahead of the cycle below, so a walk that loads the store's row fails here.
+            let world = World::new();
+            world.pause(ScopeId::STORE);
+            world.resume(ScopeId::STORE);
+            let under = world.scope_id();
+            world.put_scope(under, Some(ScopeId::STORE));
+            world.pause(under);
+            for (scope, key) in [(under, "below the store"), (ScopeId::STORE, "in the store")] {
+                let event = world.event_in(scope, key);
+                let task = world.kernel().bind(event).unwrap();
+                assert!(
+                    task.is_some(),
+                    "{key}: a walk that reaches the store's id is unresolved, so only the store's pause counts"
+                );
+            }
+            world.pause(ScopeId::STORE);
+            for (scope, key) in [(under, "below again"), (ScopeId::STORE, "in again")] {
+                let event = world.event_in(scope, key);
+                assert_eq!(world.kernel().bind(event), Ok(None), "{key}");
+            }
+
             for shape in ["an absent parent", "a cycle", "an ill-formed scope"] {
                 let world = World::new();
                 let (leaf, other) = (world.scope_id(), world.scope_id());
@@ -634,26 +655,6 @@ mod acceptance {
                 world.pause(ScopeId::STORE);
                 let event = world.event_in(leaf, "under the store's pause");
                 assert_eq!(world.kernel().bind(event), Ok(None), "{shape}");
-            }
-
-            let world = World::new();
-            world.pause(ScopeId::STORE);
-            world.resume(ScopeId::STORE);
-            let under = world.scope_id();
-            world.put_scope(under, Some(ScopeId::STORE));
-            world.pause(under);
-            for (scope, key) in [(under, "below the store"), (ScopeId::STORE, "in the store")] {
-                let event = world.event_in(scope, key);
-                let task = world.kernel().bind(event).unwrap();
-                assert!(
-                    task.is_some(),
-                    "{key}: a walk that reaches the store's id is unresolved, so only the store's pause counts"
-                );
-            }
-            world.pause(ScopeId::STORE);
-            for (scope, key) in [(under, "below again"), (ScopeId::STORE, "in again")] {
-                let event = world.event_in(scope, key);
-                assert_eq!(world.kernel().bind(event), Ok(None), "{key}");
             }
 
             type Edit = fn(&mut Scope, ScopeId);
@@ -1905,7 +1906,7 @@ mod acceptance {
         #[test]
         fn chain_depth_limits_hold() {
             let mut stream = Stream::new(tod_seed(), "chain_depth_limits_hold");
-            let payloads = [0, 1].map(|n| format!("deep {n} {}", stream.draw()));
+            let payloads = [0, 1, 2].map(|n| format!("deep {n} {}", stream.draw()));
             let short = format!("short {}", stream.draw());
             let held = stream.index(62);
             // `chain(n)` gives `n + 1` scopes with the root: bind takes 61 and refuses 62.
@@ -1937,19 +1938,35 @@ mod acceptance {
                     assert_eq!(bound, Err(KernelError::TooLarge), "after the resume");
                 }
             }
-            // The mark takes 60 scopes and refuses 61.
-            for ((depth, sends), payload) in [(59, true), (60, false)].into_iter().zip(payloads) {
+            // The mark takes 60 scopes and refuses 61. Over 59 scopes its commit holds one entry fewer than
+            // `TRANSACTION_BOUND` and over 60 exactly the bound; both read each scope row once.
+            let depths = [(58, true), (59, true), (60, false)];
+            for ((depth, sends), payload) in depths.into_iter().zip(payloads) {
                 let world = World::new();
-                let leaf = *world.chain(depth).last().unwrap();
+                let chain = world.chain(depth);
+                let leaf = *chain.last().unwrap();
                 let lease = world.kernel().claim(world.task_in(leaf)).unwrap();
                 let request = world.effect("deep", &payload);
                 let operation = world.kernel().request_effect(&lease, request).unwrap();
                 let (before, log) = (world.operation(operation), world.rig.destination.log());
+                let lens = Arc::new(Mutex::new(Vec::new()));
+                let seen = lens.clone();
+                world.store.record_commits(move |transaction| {
+                    locked(&seen).push(transaction.len());
+                });
+                let reads = world.chain_reads(&chain);
                 let sent = world.kernel().dispatch(&lease, operation);
                 if sends {
-                    assert_eq!(sent, Ok(OperationState::Confirmed), "60 scopes");
+                    assert_eq!(sent, Ok(OperationState::Confirmed), "{depth}");
                     let sends = world.rig.ports.destination().sends(&tracker());
                     assert_eq!(sends, vec![operation]);
+                    let mark = TRANSACTION_BOUND + depth - 59;
+                    assert_eq!(locked(&lens)[0], mark, "the mark's entries at {depth}");
+                    assert_eq!(
+                        world.chain_reads(&chain) - reads,
+                        chain.len(),
+                        "a mark that fits reads each scope row once, {depth}"
+                    );
                 } else {
                     assert_eq!(sent, Err(KernelError::TooLarge), "61 scopes");
                     assert_eq!(world.operation(operation), before);
