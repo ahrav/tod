@@ -917,15 +917,33 @@ mod burst {
         }
 
         /// `Looking` observes the run directory before cleanup, while the benchmark writes the measurement line.
+        /// `Looking` skips the scratch entry named by `held`.
         struct Looking<'a> {
             scratch: &'a Path,
+            held: Option<&'a str>,
             runs: Vec<(String, u32, Vec<OsString>)>,
+            stamps: Option<Stamps>,
             bytes: Vec<u8>,
+        }
+
+        impl<'a> Looking<'a> {
+            fn new(scratch: &'a Path, held: Option<&'a str>) -> Self {
+                Self {
+                    scratch,
+                    held,
+                    runs: Vec::new(),
+                    stamps: None,
+                    bytes: Vec::new(),
+                }
+            }
         }
 
         impl Write for Looking<'_> {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 for name in names(self.scratch) {
+                    if self.held.is_some_and(|held| name == held) {
+                        continue;
+                    }
                     let run = self.scratch.join(&name);
                     let mode = fs::symlink_metadata(&run)?.permissions().mode() & 0o7777;
                     let mut blobs = names(&run.join("stores").join("blobs"));
@@ -934,6 +952,9 @@ mod burst {
                     if !self.runs.contains(&seen) {
                         self.runs.push(seen);
                     }
+                    if self.stamps.is_none() {
+                        self.stamps = Some(stamps(&run));
+                    }
                 }
                 self.bytes.extend_from_slice(bytes);
                 Ok(bytes.len())
@@ -941,6 +962,83 @@ mod burst {
 
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
+            }
+        }
+
+        /// `Stamps` captures record-store timestamps in milliseconds during the measurement write: the cursors'
+        /// earliest creation time, the oldest event time, the latest cursor check, and the store's `now`.
+        #[derive(Debug, Clone, Copy)]
+        struct Stamps {
+            created: u64,
+            oldest: u64,
+            checked: u64,
+            now: u64,
+        }
+
+        fn stamps(run: &Path) -> Stamps {
+            let stores = tod::stores::open(&run.join("stores"))
+                .expect("the run's stores reopen at the write of the line");
+            let records = &stores.records;
+            let events = records.scan(RecordKind::Event).expect("the events read");
+            assert_eq!(
+                events.len(),
+                burst::STORED,
+                "the run stored the whole burst"
+            );
+            let mut oldest = u64::MAX;
+            for row in events {
+                let Record::Event(event) = row.into_record() else {
+                    panic!("an event scan returns events");
+                };
+                oldest = oldest.min(event.created_at.as_millis());
+            }
+            let cursors = records
+                .scan(RecordKind::SourceCursor)
+                .expect("the cursors read");
+            assert_eq!(cursors.len(), burst::SOURCES, "one cursor a source");
+            let (mut created, mut checked) = (u64::MAX, 0);
+            for row in cursors {
+                let Record::SourceCursor(cursor) = row.into_record() else {
+                    panic!("a cursor scan returns cursors");
+                };
+                created = created.min(cursor.created_at.as_millis());
+                let at = cursor.checked_at.expect("the take-in checked each cursor");
+                checked = checked.max(at.as_millis());
+            }
+            let now = records.now().expect("the store's clock reads").as_millis();
+            Stamps {
+                created,
+                oldest,
+                checked,
+                now,
+            }
+        }
+
+        fn hold(measure: &str, value: f64, at: Stamps) {
+            match measure {
+                "oldest_pending_age" => {
+                    let age = value * 1_000.0;
+                    assert!(
+                        (age - age.round()).abs() < 1e-6,
+                        "the age counts whole milliseconds: {value}"
+                    );
+                    let (low, high) = (at.checked - at.oldest, at.now - at.oldest);
+                    assert!(
+                        (low as f64..=high as f64).contains(&age.round()),
+                        "the printed age of {age} ms lies outside the run's {low} to {high} ms: {at:?}"
+                    );
+                }
+                "burst_intake" => {
+                    let interval = burst::STORED as f64 * 1_000.0 / value;
+                    let low = (at.checked - at.oldest) as f64 - 2.0;
+                    let high = (at.now - at.created) as f64 + 2.0;
+                    assert!(
+                        (low..=high).contains(&interval),
+                        "the printed rate gives {interval} ms for the take-in, outside the run's {low} to {high} \
+                         ms: {at:?}"
+                    );
+                }
+                _ => panic!("a measure of the burst: {measure}"),
             }
         }
 
@@ -959,14 +1057,12 @@ mod burst {
         #[test]
         fn a_whole_burst_writes_one_line_and_removes_its_run() {
             let case = scratch("burst-whole");
-            let mut out = Looking {
-                scratch: case.path(),
-                runs: Vec::new(),
-                bytes: Vec::new(),
-            };
+            let mut out = Looking::new(case.path(), None);
             let exit = burst::bench_into("oldest_pending_age", case.path(), &mut out);
             assert_eq!(exit, ExitCode::SUCCESS);
-            one_line(out.bytes, "oldest_pending_age");
+            let value = one_line(out.bytes, "oldest_pending_age");
+            let stamps = out.stamps.expect("the line is written beside the run");
+            hold("oldest_pending_age", value, stamps);
             let [(name, mode, blobs)] = &out.runs[..] else {
                 panic!(
                     "the line is written beside one run directory: {:?}",
@@ -1030,10 +1126,18 @@ mod burst {
             private(&held);
             let sentinel = held.join("sentinel");
             plant(&sentinel);
-            let mut out = Vec::new();
+            let mut out = Looking::new(case.path(), Some("burst_intake-0"));
             let exit = burst::bench_into("burst_intake", case.path(), &mut out);
             assert_eq!(exit, ExitCode::SUCCESS);
-            one_line(out, "burst_intake");
+            let value = one_line(out.bytes, "burst_intake");
+            let stamps = out.stamps.expect("the line is written beside the run");
+            hold("burst_intake", value, stamps);
+            assert_eq!(
+                out.runs.len(),
+                1,
+                "one run beside the directory: {:?}",
+                out.runs
+            );
             assert_eq!(
                 names(case.path()),
                 ["burst_intake-0"],
