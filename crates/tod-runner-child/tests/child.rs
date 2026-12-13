@@ -189,6 +189,35 @@ fn a_failed_start_leaves_the_id_free() {
         Vec::new(),
         "the drop reaps the traced child"
     );
+    an_exit_ahead_of_the_tracing_stop_names_the_trace_requirement(&host);
+    assert_eq!(
+        peer::children(),
+        Vec::new(),
+        "the stop reaps the exited child"
+    );
+}
+
+fn an_exit_ahead_of_the_tracing_stop_names_the_trace_requirement(host: &Host) {
+    host.0
+        .set_launch(peer::launch(CASE, "report-then-exit", 0, GRACE));
+    let run = run_id(13);
+    let pid = host.started(run).pid;
+    let failed = std::panic::catch_unwind(move || peer::await_tracing_stop(pid))
+        .expect_err("the wait for a tracing stop of a peer that exits fails");
+    let message = failed
+        .downcast_ref::<String>()
+        .expect("the wait's failure holds its message");
+    assert!(
+        message.contains("exited ahead of a tracing stop") && message.contains("PTRACE_TRACEME"),
+        "the failure names the peer's exit and the trace requirement: {message}"
+    );
+    host.checked(run, 2);
+    assert_eq!(
+        host.stop(run),
+        Ok(()),
+        "stop on the exited peer's run is Ok"
+    );
+    assert!(peer::gone(pid), "the stop reaps the exited peer");
 }
 
 /// The peer made the adapter its tracer and stands in a tracing stop, which the adapter's status wait would

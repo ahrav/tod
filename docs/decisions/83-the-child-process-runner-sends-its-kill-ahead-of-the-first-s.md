@@ -92,6 +92,11 @@ which the kernel stops at its start; the case waits for the state letter `t` in 
 answers `Ok`, that the id is gone and that a poll reads `Ended(Stopped)`, then the same peer under a second
 adapter value whose drop leaves no entry under the id. The peer's one foreign call, `ptrace`, stands in the
 test support file, since std has no call for it and `src/` forbids unsafe code.
+Beside Linux with `/bin/sh` and `/proc`, which every case of the crate needs, the two traced legs need a system
+that grants the peer `PTRACE_TRACEME`; Yama's `ptrace_scope` at 2 or 3, a seccomp filter or an outer tracer
+refuses it. A refused peer exits, and the wait for the tracing stop then fails the case at once, where the
+peer's entry reads `Z` or is gone, with a message that names the requirement; a leg of `tests/child.rs` holds
+that message with a peer that exits ahead of any stop.
 Three unit cases hold the
 pieces: a wait status built with `ExitStatusExt::from_raw` for a stop (`0x137f`, `0x057f`) or a continue
 (`0xffff`) classifies as stopped, and an exit code or a terminating signal as collected; a `stat` line shows an

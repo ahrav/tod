@@ -386,15 +386,19 @@ fn read_stat(pid: u32) -> io::Result<Option<(char, u32, u32)>> {
     Ok(Some((state, parent, group)))
 }
 
-/// `await_tracing_stop` returns on `/proc` state `t` (tracing stop) and panics after `IDLE_BOUND` unsuccessful
-/// checks spaced by `PACE`.
+/// `await_tracing_stop` returns on `/proc` state `t` (tracing stop). The peer needs permission to call
+/// `PTRACE_TRACEME`: when its entry reads `Z` or is gone, the wait panics and names that permission. It also panics
+/// after `IDLE_BOUND` unsuccessful checks spaced by `PACE`.
 #[track_caller]
 pub fn await_tracing_stop(pid: u32) {
     for _ in 0..IDLE_BOUND {
-        if matches!(stat(pid), Some(('t', _, _))) {
-            return;
+        match stat(pid) {
+            Some(('t', _, _)) => return,
+            Some(('Z', _, _)) | None => panic!(
+                "{pid} exited ahead of a tracing stop: the traced cases need a system that grants the peer PTRACE_TRACEME, which Yama's ptrace_scope 2 or 3, a seccomp filter or an outer tracer refuses"
+            ),
+            Some(_) => thread::sleep(PACE),
         }
-        thread::sleep(PACE);
     }
     panic!("{pid} reaches no tracing stop in {IDLE_BOUND} paces");
 }
