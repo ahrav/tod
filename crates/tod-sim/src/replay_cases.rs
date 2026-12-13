@@ -219,7 +219,8 @@ fn edited_values(seed: u64, _: Oracle) -> Report {
 
 /// Runs the edited-value case's body with `evaluate` as its evaluation entry, under the engine's panic
 /// capture. A panic in the setup, in an edit or in an evaluation returns a failed report of this case at
-/// `seed` with the failure id `panic` and the payload's text.
+/// `seed` with the failure id `panic` and the payload's text. The case returns on the first `check_edit`
+/// failure, with the id `acceptance.edit` and an empty word set.
 fn judged(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> bool) -> Report {
     let payload = match capture_panic(|| judge_edits(seed, evaluate)) {
         Ok(report) => return report,
@@ -450,6 +451,7 @@ fn judge_edits(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> boo
         evaluate(&mut report, 1, point);
         check_edit(&mut report, function, clause);
         if report.failure.is_some() {
+            report.words.clear();
             return report;
         }
         *control.witnesses.entry("edits.rejected").or_default() += 1;
@@ -567,6 +569,25 @@ mod tests {
         assert_eq!(failure_id(&report).as_deref(), Some("acceptance.edit"));
         check_failure(&report, "failure: acceptance.edit: expected I1.a: got None");
         assert!(!report.witnesses.contains_key("edits.rejected"));
+    }
+
+    /// Returning `false` at `Point::Probe` makes `I5.e` the first edit to fail.
+    #[test]
+    fn a_failed_edit_report_holds_no_fault_word() {
+        let report = judged(19, |report, ordinal, point| {
+            !matches!(point, Point::Probe { .. }) && evaluate(report, ordinal, point)
+        });
+        assert_eq!(failure_id(&report).as_deref(), Some("acceptance.edit"));
+        check_failure(&report, "failure: acceptance.edit: expected I5.e: got None");
+        assert!(report.words.is_empty(), "{:?}", report.words);
+        let line = report.line();
+        assert!(
+            line.contains(" words=none verdict=fail:acceptance.edit "),
+            "{line}"
+        );
+        let text = report.failure_text().expect("a failed edit");
+        assert!(text.contains("\nwords: none\n"), "{text}");
+        assert_eq!(judged(19, evaluate).failure, None);
     }
 
     #[test]
