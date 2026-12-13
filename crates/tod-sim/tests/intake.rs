@@ -644,6 +644,53 @@ mod binary {
         }
     }
 
+    /// The test uses a FIFO as the seed file for both an unknown case and an invalid flag. A successful nonblocking
+    /// open for writing shows that a reader holds the FIFO open at the time of the probe.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_command_line_never_opens_its_seed_file() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        /// `O_NONBLOCK` of Linux on aarch64 and x86_64.
+        const O_NONBLOCK: i32 = 0o4000;
+        let tmp = env!("CARGO_TARGET_TMPDIR");
+        let dir = format!("{tmp}/seed-fifo-{}", std::process::id());
+        std::fs::create_dir(&dir).expect("a new scratch directory");
+        let fifo = format!("{dir}/seeds.fifo");
+        let made = Command::new("mkfifo").arg(&fifo).status();
+        if !made.as_ref().is_ok_and(|status| status.success()) {
+            std::fs::remove_dir(&dir).expect("remove the scratch directory");
+            panic!("mkfifo {fifo}: {made:?}");
+        }
+        let runs = [["--case", "binary::absent"], ["--sed", "1"]].map(|tail| {
+            let path = fifo.clone();
+            let run = std::thread::spawn(move || {
+                driven(&list(), &["--seeds", path.as_str(), tail[0], tail[1]])
+            });
+            let opened = loop {
+                let finished = run.is_finished();
+                let mut writer = std::fs::OpenOptions::new();
+                let writer = writer.write(true).custom_flags(O_NONBLOCK).open(&fifo);
+                if writer.is_ok() || finished {
+                    break writer.is_ok();
+                }
+                std::thread::yield_now();
+            };
+            (tail, opened, run.join().expect("the run returns"))
+        });
+        std::fs::remove_file(&fifo).expect("remove the FIFO");
+        std::fs::remove_dir(&dir).expect("remove the scratch directory");
+        let expected = [
+            "tod-sim: no case of the list is named binary::absent\n",
+            "tod-sim: unknown argument --sed\n",
+        ];
+        for ((tail, opened, (status, out)), expected) in runs.into_iter().zip(expected) {
+            assert!(!opened, "{tail:?}: the seed file was opened");
+            assert_eq!(status, 2, "{tail:?}");
+            assert!(out.starts_with(expected), "{out}");
+        }
+    }
+
     /// The seed file is read after the flags and the case list are checked: a bad case name or flag beside an
     /// absent file is refused for itself.
     #[test]
