@@ -50,3 +50,10 @@ of its compartment with no fact; that stated limit is the specification's OQ7.
 **Why a fact stands in the row.** The facts stand in the row whose version the dispatch mark checks, so a private
 read committed between a dispatch's admission and its mark fails that mark, and a kernel handle keeps no fact
 between calls. Trace entries were weighed and left, since `read` carries no run id.
+
+**Two rows the gate refuses.** `read` answers `Denied(Read)` for an actor whose task row fails
+`Task::is_well_formed`, one lease field set without the other, before it loads any other row, and the dispatch
+mark answers `WrongTask` for an operation whose `compartment` differs from its leased task's, before any lookup
+or payload read. No kernel verb writes such a row into a store that holds none: `Task::new` sets neither lease
+field, `claim` sets both, `renew` moves the expiry of a row the fence passed, and `plan_effect` alone builds an
+operation, in its task's compartment.
