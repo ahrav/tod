@@ -8,7 +8,11 @@ mod support;
 mod acceptance {
     mod p5 {
         use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
+
+        use tod_core::port_error::PortError;
+        use tod_core::ports::blob_store::BlobStore;
 
         use tod_core::ports::model_access::ModelAccess;
         use tod_core::ports::record_store::{PageLimit, Record, RecordStore, Versioned};
@@ -16,8 +20,9 @@ mod acceptance {
         use tod_core::ports::sandbox::{COMMAND_V1, Submission};
         use tod_core::ports::wiring::InMemoryPorts;
         use tod_core::records::{
-            Budget, CorrelationId, Cost, EffectKind, InstructionVersion, Key, ModelVersion,
-            Statement, TaskId, TaskState, Timestamp, WaitState,
+            Budget, CompartmentId, ContentHash, CorrelationId, Cost, EffectKind,
+            InstructionVersion, Key, ModelVersion, Statement, TaskId, TaskState, Timestamp,
+            WaitState,
         };
         use tod_core::run::{RunRefusal, RunReply, RunRequest};
         use tod_core::verbs::{EffectRequest, ModelPolicy, Question, Step, StepEnd, ToolRequest};
@@ -56,6 +61,32 @@ mod acceptance {
             sent: Vec<Call>,
             submitted: Vec<Submission>,
             calls: usize,
+            puts: usize,
+        }
+
+        /// Counts the blob puts of the worker's kernel and forwards every call.
+        struct Puts {
+            inner: Arc<dyn BlobStore>,
+            count: AtomicUsize,
+        }
+
+        impl BlobStore for Puts {
+            fn put(
+                &self,
+                compartment: CompartmentId,
+                bytes: &[u8],
+            ) -> Result<ContentHash, PortError> {
+                self.count.fetch_add(1, Ordering::SeqCst);
+                self.inner.put(compartment, bytes)
+            }
+
+            fn get(
+                &self,
+                compartment: CompartmentId,
+                hash: &ContentHash,
+            ) -> Result<Option<Vec<u8>>, PortError> {
+                self.inner.get(compartment, hash)
+            }
         }
 
         /// One task's runs over a worker with a model policy and a wait budget, in the rig's scope with a cap
@@ -65,6 +96,7 @@ mod acceptance {
             runner: Arc<InMemoryRunner>,
             peers: Arc<Mutex<VecDeque<Vec<RunRequest>>>>,
             worker: Worker,
+            puts: Arc<Puts>,
             policy: ModelPolicy,
             task: TaskId,
             draws: Stream,
@@ -74,7 +106,7 @@ mod acceptance {
             let model = ModelVersion::new(&format!("model-{}", draws.between(1, 9))).unwrap();
             let rules = InstructionVersion::new("rules-1").unwrap();
             let len = usize::try_from(draws.between(4, 40)).unwrap();
-            let max_output = u32::try_from(draws.between(8, 32)).unwrap();
+            let max_output = u32::try_from(draws.between(33, 64)).unwrap();
             ModelPolicy::new(model, rules, vec![b'r'; len], max_output)
         }
 
@@ -93,6 +125,11 @@ mod acceptance {
                 let mut ports = own.ports();
                 ports.record_store = NoScan::over(rig.worker_store());
                 ports.destination = rig.destination.clone();
+                let puts = Arc::new(Puts {
+                    inner: ports.blob_store.clone(),
+                    count: AtomicUsize::new(0),
+                });
+                ports.blob_store = puts.clone();
                 let runner = Arc::new(InMemoryRunner::default());
                 let peers: Arc<Mutex<VecDeque<Vec<RunRequest>>>> = Arc::default();
                 let queued = peers.clone();
@@ -110,6 +147,7 @@ mod acceptance {
                     runner,
                     peers,
                     worker,
+                    puts,
                     policy,
                     task,
                     draws,
@@ -154,6 +192,7 @@ mod acceptance {
                     sent: self.rig.destination.log(),
                     submitted: self.rig.ports.sandbox().submitted(),
                     calls: self.rig.ports.model_access().calls().len(),
+                    puts: self.puts.count.load(Ordering::SeqCst),
                 }
             }
 
@@ -293,17 +332,22 @@ mod acceptance {
             Cost::from_billionths(billionths)
         }
 
-        /// Legs (i) and (ii): with the budget zero a model call under the run's open wait is quiet and a read is
-        /// served; a wait that an earlier run stored, still `Open`, quiets nothing in the next run.
+        /// Legs (i) and (ii): with the budget zero a model call under the run's open wait is quiet, the state
+        /// stays, so an effect and a read pass; a wait that an earlier run stored, still `Open`, quiets nothing in
+        /// the next run, which names that wait again and stays free of the rule.
         fn zero_budget(seed: u64, route: Route) {
             let mut world = World::new(seed, cost(0));
             let (store, named) = world.store(route);
             let call = world.model_call();
-            world.start(vec![store, call, RunRequest::Read(Key::Task(world.task))]);
+            let effect = RunRequest::RequestEffect(world.effect("send"));
+            let read = RunRequest::Read(Key::Task(world.task));
+            world.start(vec![store, call, effect, read]);
             let id = world.stored(route, named);
             world.quiet(&format!(
                 "{route:?} (i): a model call under the zero budget"
             ));
+            let sent = world.passes("(i): an effect behind a call the limit refused");
+            assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
             let read = world.passes("(i): a read");
             assert!(
                 matches!(read, RunReply::Record(Record::Task(_))),
@@ -312,8 +356,10 @@ mod acceptance {
             assert_eq!(world.ended(), EndCause::PeerGone);
 
             world.past_expiry();
+            let again = RunRequest::RegisterWait(wait_on(id, START + LONG));
             let later = world.model_call();
-            world.start(vec![later]);
+            world.start(vec![again, later]);
+            world.relayed();
             let answer = world.passes(&format!("{route:?} (ii): the next run's model call"));
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
             assert_eq!(
@@ -323,14 +369,23 @@ mod acceptance {
             );
         }
 
+        /// The calls of the twin and the budgeted world up to the third under the wait: one call before the
+        /// wait, the request that stores it, then three calls. Both worlds draw them in this order.
+        fn opening(world: &mut World, route: Route) -> (Vec<RunRequest>, Option<CorrelationId>) {
+            let before = world.model_call();
+            let (store, named) = world.store(route);
+            let calls = vec![world.model_call(), world.model_call(), world.model_call()];
+            ([vec![before, store], calls].concat(), named)
+        }
+
         /// The twin of the budgeted world, with a budget no call reaches: the quotes of its three model calls
         /// under the open wait and the charges of the first two. Its run then parks in read and plan.
         fn twin(seed: u64, route: Route) -> (Vec<u64>, Vec<u64>) {
             let mut world = World::new(seed, cost(u64::MAX));
-            let (store, named) = world.store(route);
-            let calls = vec![world.model_call(), world.model_call(), world.model_call()];
+            let (opening, named) = opening(&mut world, route);
             let park = Step::new(vec![], vec![], vec![], StepEnd::Park);
-            world.start([vec![store], calls, vec![RunRequest::CommitStep(park)]].concat());
+            world.start([opening, vec![RunRequest::CommitStep(park)]].concat());
+            world.passes("the call before the wait");
             world.stored(route, named);
             let mut charges = Vec::new();
             let mut before = world.settled();
@@ -352,26 +407,30 @@ mod acceptance {
                 "the parking step is answered"
             );
             assert_eq!(world.rig.task(world.task).0.state, TaskState::Waiting);
-            let quotes: Vec<u64> = world
+            let quotes = world
                 .quotes()
                 .iter()
                 .map(|quote| quote.billionths())
                 .collect();
-            assert_eq!(quotes.len(), 3, "the twin sent three calls");
             charges.truncate(2);
             (quotes, charges)
         }
 
-        /// Legs (iii) to (vi) with the budget `c1 + q2`, from the twin's quotes and charges.
+        /// Legs (iii) to (vi) with the budget `c1 + q2`, from the twin's quotes and charges, and the return to
+        /// the first column with the charged sum kept.
         fn budgeted(seed: u64, route: Route) {
             let (quotes, charges) = twin(seed, route);
-            let (&[q1, q2, q3], &[c1, c2]) = (&quotes[..], &charges[..]) else {
-                panic!("three quotes and two charges");
+            let (&[_, q1, q2, q3], &[c1, c2]) = (&quotes[..], &charges[..]) else {
+                panic!("four quotes and two charges");
             };
             let budget = c1 + q2;
             assert!(
                 q1 <= budget,
                 "the first call fits the budget: {q1} > {budget}"
+            );
+            assert!(
+                c2 < q2,
+                "a charge below its quote leaves a rest: {c2} >= {q2}"
             );
             assert!(
                 q3 + c2 > q2,
@@ -382,10 +441,10 @@ mod acceptance {
                 "a budget for each wait would admit the third call, so leg (v) can tell them apart"
             );
             let mut world = World::new(seed, cost(budget));
-            let (store, named) = world.store(route);
-            let calls = vec![world.model_call(), world.model_call(), world.model_call()];
-            let third = calls[2].clone();
+            let (mut opening, named) = opening(&mut world, route);
+            let third = opening[4].clone();
             let effect = RunRequest::RequestEffect(world.effect("send"));
+            opening.insert(3, effect.clone());
             let planned = Step::new(
                 vec![],
                 vec![],
@@ -393,8 +452,9 @@ mod acceptance {
                 StepEnd::Continue,
             );
             let plain = Step::new(vec![], vec![], vec![], StepEnd::Continue);
-            let second = world.rig.correlation();
+            let (second, later) = (world.rig.correlation(), world.rig.correlation());
             let last = world.model_call();
+            let after = RunRequest::RequestEffect(world.effect("sent-later"));
             let held = vec![
                 effect.clone(),
                 RunRequest::RunTool(world.tool()),
@@ -405,18 +465,25 @@ mod acceptance {
                 RunRequest::Read(Key::Task(world.task)),
                 RunRequest::CommitStep(plain),
                 RunRequest::RegisterWait(wait_on(second, START + LONG)),
-                third,
+                third.clone(),
                 effect.clone(),
                 effect,
                 last,
+                RunRequest::RegisterWait(wait_on(later, START + LONG)),
+                after,
+                third,
             ];
-            world.start([vec![store], calls, held, tail].concat());
+            world.start([opening, held, tail].concat());
+            world.passes("the call before the wait");
             let first = world.stored(route, named);
 
-            for n in 1..=2 {
-                let answer = world.passes(&format!("{route:?} (iii): call {n} under the budget"));
-                assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
-            }
+            let answer = world.passes(&format!("{route:?} (iii): call 1 under the budget"));
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            world.quiet(&format!(
+                "{route:?} (iv): an effect right after the first budgeted call"
+            ));
+            let answer = world.passes(&format!("{route:?} (iii): call 2 under the budget"));
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
             world.quiet(&format!("{route:?} (iii): the third call passes the rest"));
 
             for what in [
@@ -452,6 +519,16 @@ mod acceptance {
             assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
             let answer = world.passes("(vi): the model call once every wait settled");
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+
+            let wait = world.passes("a third wait");
+            assert_eq!(wait, RunReply::Wait(WaitState::Open));
+            let sent = world.passes(&format!(
+                "{route:?}: the state returned to the first column"
+            ));
+            assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
+            world.quiet(&format!(
+                "{route:?}: the charged sum stands across the return"
+            ));
             assert_eq!(world.ended(), EndCause::PeerGone);
         }
 
