@@ -267,7 +267,7 @@ impl Burst {
         let site = format!("the call on {source:?} with max {max}");
         let from = self.consumed[side];
         let taken = max.min(self.unread(side));
-        let (expected, mut new, end) = self.watch.with(|books| {
+        let (expected, new, end) = self.watch.with(|books| {
             books.active = Some(source.clone());
             let ledger = books.ledger.deliveries(&source);
             let consumed = &ledger[from..from + taken];
@@ -324,16 +324,14 @@ impl Burst {
         let identities: BTreeMap<EventId, &DeliveryId> = events(&snapshot)
             .map(|event| (event.id, &event.delivery_id))
             .collect();
-        let mut returned: Vec<_> = outcome
+        let returned: Vec<_> = outcome
             .stored
             .iter()
             .map(|id| identities[id].clone())
             .collect();
-        new.sort_unstable();
-        returned.sort_unstable();
         assert_eq!(
             returned, new,
-            "the stored ids of {site} name its new deliveries' events"
+            "the stored ids of {site} name its new deliveries' events in the ledger's order"
         );
         self.consumed[side] = from + taken;
         self.checked[side] = Some(self.clock);

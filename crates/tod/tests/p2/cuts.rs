@@ -161,10 +161,9 @@ fn kernel(
     let (records, blobs) = (Arc::new(stores.records), Arc::new(stores.blobs));
     let ports = seam::ports(&seam, records, blobs, Arc::new(spool), stream);
     let kernel = Kernel::new(ports, worker(stream));
-    let mut outcome = kernel
+    let outcome = kernel
         .intake(ci, plan.max)
         .expect("the kernel's intake answers");
-    outcome.stored.sort_unstable();
     kill::report(&format!(
         "returned {} {} {:?}",
         outcome.position.get(),
@@ -432,12 +431,11 @@ impl Run<'_> {
         self.calls(&child, chunk, Row::Ack, &site);
         let line = child.line(&site);
         self.check(chunk, Row::Ack, &site);
-        let mut ids: Vec<_> = chunk
+        let ids: Vec<_> = chunk
             .new
             .iter()
             .map(|arrival| self.stored[arrival.key()].0.id)
             .collect();
-        ids.sort_unstable();
         let duplicates = chunk.taken - ids.len();
         let end = chunk.p1.get();
         assert_eq!(
