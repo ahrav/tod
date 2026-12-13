@@ -50,8 +50,8 @@ pub struct SlotContext {
     phase: Phase,
     changed: BTreeSet<Word>,
     counters: Counts,
-    memory: BTreeMap<Attempt, Stamp>,
-    contended: BTreeSet<Attempt>,
+    /// Per attempt, the stamp it is held on and whether its last answer was `Contended`.
+    memory: BTreeMap<Attempt, (Stamp, bool)>,
     lease: Option<Lease>,
 }
 
@@ -71,7 +71,6 @@ impl SlotContext {
             changed: BTreeSet::new(),
             counters: Counts::new(),
             memory: BTreeMap::new(),
-            contended: BTreeSet::new(),
             lease: None,
         }
     }
@@ -86,7 +85,6 @@ impl SlotContext {
         let engine = Arc::clone(&self.shared.engine);
         self.filled = self.shared.world.fill(self.slot, offset, engine);
         self.memory.clear();
-        self.contended.clear();
         self.lease = None;
     }
 
@@ -234,30 +232,35 @@ impl SlotContext {
     /// `true` where the memory holds `attempt` with the current stamp, so a move of any part of the stamp, by
     /// any slot, releases the attempt.
     pub fn tried(&self, attempt: Attempt) -> bool {
-        self.memory.get(&attempt) == Some(&self.stamp())
+        self.memory
+            .get(&attempt)
+            .is_some_and(|(stamp, _)| *stamp == self.stamp())
     }
 
+    /// Holds `attempt` on `stamp` after an answer other than `Contended`.
     pub fn remember(&mut self, attempt: Attempt, stamp: Stamp) {
-        self.memory.insert(attempt, stamp);
+        self.memory.insert(attempt, (stamp, false));
     }
 
-    /// Records whether the attempt's last answer was `Contended`.
-    pub fn answered(&mut self, attempt: Attempt, contended: bool) {
-        if contended {
-            self.contended.insert(attempt);
-        } else {
-            self.contended.remove(&attempt);
-        }
+    /// Holds `attempt` on `stamp` after the answer `Contended`.
+    pub fn remember_contended(&mut self, attempt: Attempt, stamp: Stamp) {
+        self.memory.insert(attempt, (stamp, true));
     }
 
-    /// The attempts whose last answer was `Contended` and that the memory holds on the current state, in key
-    /// order: each was answered `Contended` at its last opportunity, and nothing has moved since.
+    /// Drops `attempt` from the memory, so the slot may make it again.
+    pub fn forget(&mut self, attempt: Attempt) {
+        self.memory.remove(&attempt);
+    }
+
+    /// The attempts that the memory holds on the current state after the answer `Contended`, in key order: the
+    /// last answer of each was `Contended`, and nothing has moved since.
     pub fn held_contended(&self) -> Vec<Attempt> {
+        let now = self.stamp();
         let held = self
-            .contended
+            .memory
             .iter()
-            .filter(|attempt| self.tried(**attempt));
-        held.copied().collect()
+            .filter(|(_, (stamp, contended))| *contended && *stamp == now);
+        held.map(|(attempt, _)| *attempt).collect()
     }
 
     pub const fn lease(&self) -> Option<&Lease> {
@@ -743,6 +746,47 @@ mod tests {
             seen[seen.len() - 2..],
             expected,
             "a probe's marks carry no lease"
+        );
+    }
+
+    #[test]
+    fn the_memory_holds_a_contended_attempt_until_the_state_moves_or_another_answer_comes() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let key = super::Attempt("test", 0, 0);
+        slot.remember_contended(key, slot.stamp());
+        assert_eq!(
+            slot.held_contended(),
+            [key],
+            "held as Contended on the current state"
+        );
+        rig.shared.world.push(0, arrival("k1"));
+        assert!(
+            !slot.tried(key) && slot.held_contended().is_empty(),
+            "a move of the stamp releases the attempt with no retry"
+        );
+        slot.remember_contended(key, slot.stamp());
+        slot.remember(key, slot.stamp());
+        assert!(
+            slot.tried(key) && slot.held_contended().is_empty(),
+            "an answer other than Contended at the same stamp holds the attempt unmarked"
+        );
+        slot.remember_contended(key, slot.stamp());
+        slot.forget(key);
+        assert!(!slot.tried(key) && slot.held_contended().is_empty());
+        slot.remember_contended(key, slot.stamp());
+        rig.shared.world.push(0, arrival("k2"));
+        slot.remember(key, slot.stamp());
+        assert!(
+            slot.tried(key) && slot.held_contended().is_empty(),
+            "an ordinary hold on a moved stamp carries no earlier Contended mark"
+        );
+        slot.remember_contended(key, slot.stamp());
+        slot.refill(0);
+        slot.remember(key, slot.stamp());
+        assert!(
+            slot.tried(key) && slot.held_contended().is_empty(),
+            "a refill drops the Contended mark with the memory"
         );
     }
 

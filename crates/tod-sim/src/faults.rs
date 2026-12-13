@@ -274,7 +274,12 @@ fn index(value: u64) -> usize {
     usize::try_from(value).expect("a draw below a small bound fits in usize")
 }
 
-fn slot_id(index: usize) -> SlotId {
+/// The slot of a slot number.
+///
+/// # Panics
+///
+/// Where `index` does not fit in `u16`.
+pub(crate) fn slot_id(index: usize) -> SlotId {
     SlotId(u16::try_from(index).expect("a plan holds at most u16::MAX slots"))
 }
 
