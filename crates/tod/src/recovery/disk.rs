@@ -110,6 +110,13 @@ fn run_in(
 }
 
 fn store_in(run: &Path) -> (Option<Held>, Result<Drained, String>) {
+    store_with(run, hold)
+}
+
+fn store_with(
+    run: &Path,
+    open: impl FnOnce(&Path) -> io::Result<Held>,
+) -> (Option<Held>, Result<Drained, String>) {
     let dir = run.join(STORE);
     let now = Arc::new(AtomicU64::new(START));
     let reading = Arc::clone(&now);
@@ -119,12 +126,16 @@ fn store_in(run: &Path) -> (Option<Held>, Result<Drained, String>) {
     if let Err(OpenError::PathExists) = first {
         return (None, Err("create the store: PathExists".into()));
     }
-    let made = hold(&dir).ok();
-    let first = match first {
-        Ok(first) => first,
-        Err(error) => return (made, Err(format!("create the store: {error:?}"))),
+    let made = open(&dir);
+    let (first, made) = match (first, made) {
+        (Ok(first), Ok(made)) => (first, made),
+        (Ok(_), Err(error)) => {
+            let error = format!("open the new store directory {dir:?}: {error}");
+            return (None, Err(error));
+        }
+        (Err(error), made) => return (made.ok(), Err(format!("create the store: {error:?}"))),
     };
-    (made, drive(&dir, first, clock, &now))
+    (Some(made), drive(&dir, first, clock, &now))
 }
 
 /// The first `worker` call takes the handle from `create`; the second takes the handle `open` returned before
@@ -185,17 +196,20 @@ fn unchanged(path: &Path, id: (u64, u64), other: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-    use std::io::Write;
+    use std::io::{self, ErrorKind, Write};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
+    use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use tod_store_sqlite::FILE_NAME;
+    use tod_core::ports::record_store::{RecordKind, RecordStore};
+    use tod_core::records::Timestamp;
+    use tod_store_sqlite::{FILE_NAME, HostClock, SqliteStore};
 
     use super::{STORE, hold, remove, report, run_in};
     use crate::recovery::{Drained, MEASURE};
-    use crate::stores::Scratch;
+    use crate::stores::{ENGINE_SUFFIXES, Scratch};
 
     const BASE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp");
 
@@ -417,6 +431,40 @@ mod tests {
 
         for name in &names {
             fs::remove_file(store.join(name)).expect("remove a sentinel");
+        }
+        fs::remove_dir(&store).expect("remove the store directory");
+        fs::remove_dir(&ran).expect("remove the run directory");
+        fs::remove_dir(&case).expect("remove the case's directory");
+    }
+
+    #[test]
+    fn a_failed_open_of_the_new_store_skips_the_drain_and_keeps_the_store() {
+        let case = scratch("unopened-store");
+        let mut ran = PathBuf::new();
+        let error = run_in(&case, |run| {
+            ran = run.to_path_buf();
+            super::store_with(run, |_| Err(io::Error::other("the open failed")))
+        });
+        let error = error.expect_err("a store directory the run cannot open");
+        let store = ran.join(STORE);
+        let opened = format!("open the new store directory {store:?}: the open failed");
+        assert!(
+            error.contains(&opened) && error.contains("remove the run directory"),
+            "{error}"
+        );
+        assert!(store.join(FILE_NAME).is_file(), "the store's file left");
+        let clock: HostClock = Arc::new(|| Timestamp::from_millis(0));
+        let made = SqliteStore::open(&store, clock).expect("open the store the run made");
+        let scopes = made.scan(RecordKind::Scope).expect("scan the scopes");
+        assert_eq!(scopes.len(), 0, "the drain committed its scope");
+        drop(made);
+
+        for suffix in std::iter::once("").chain(ENGINE_SUFFIXES) {
+            let file = store.join(format!("{FILE_NAME}{suffix}"));
+            match fs::remove_file(&file) {
+                Err(error) if error.kind() != ErrorKind::NotFound => panic!("{file:?}: {error}"),
+                _ => {}
+            }
         }
         fs::remove_dir(&store).expect("remove the store directory");
         fs::remove_dir(&ran).expect("remove the run directory");
