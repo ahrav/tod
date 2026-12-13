@@ -1,9 +1,12 @@
 //! Four bench targets report a budget estimate for their measure. `bytes_per_event` and `hot_bytes` report the
 //! storage footprint of the fixed event mix.
 
+pub mod cli;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod footprint;
 pub mod mix;
+pub mod operator;
+pub mod render;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod stores;
 
