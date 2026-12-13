@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::engine::{Point, STORE_START, capture_panic, evaluate, text};
 use crate::faults::Profile;
@@ -357,11 +357,12 @@ fn judge_edits(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> boo
         step: None,
         registration: None,
     };
-    let edits: Vec<(&str, Point<'_>)> = vec![
-        ("I1.a", change(None, &no_event)),
-        ("I1.b", change(None, &acked)),
-        ("I3.a", change(None, &handled)),
+    let edits: Vec<(&str, &str, Point<'_>)> = vec![
+        ("i1_a", "I1.a", change(None, &no_event)),
+        ("i1_b", "I1.b", change(None, &acked)),
+        ("i3_a", "I3.a", change(None, &handled)),
         (
+            "i5_e",
             "I5.e",
             Point::Probe {
                 at: &b.claimed,
@@ -369,11 +370,12 @@ fn judge_edits(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> boo
                 answer: &quiet,
             },
         ),
-        ("I3.c", change(Some(&b.settled), &rewritten)),
-        ("I3.d", change(Some(&b.open), &early_timeout)),
-        ("I6.h", change(Some(&b.claimed), &cancelled)),
-        ("I2.a", change(Some(&b.settled), &rehomed)),
+        ("i3_c", "I3.c", change(Some(&b.settled), &rewritten)),
+        ("i3_d", "I3.d", change(Some(&b.open), &early_timeout)),
+        ("i6_h", "I6.h", change(Some(&b.claimed), &cancelled)),
+        ("i2_a", "I2.a", change(Some(&b.settled), &rehomed)),
         (
+            "i6_c",
             "I6.c, I6.d",
             Point::Change {
                 before: Some(&b.claimed),
@@ -384,6 +386,7 @@ fn judge_edits(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> boo
             },
         ),
         (
+            "end_intake",
             "end_intake(I1.e)",
             Point::End {
                 last: &unpushed,
@@ -391,6 +394,7 @@ fn judge_edits(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> boo
             },
         ),
         (
+            "end_operations",
             "end_operations(I2.e)",
             Point::End {
                 last: &confirmed,
@@ -398,6 +402,7 @@ fn judge_edits(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> boo
             },
         ),
         (
+            "end_waits",
             "end_waits(end_waits)",
             Point::End {
                 last: &b.open,
@@ -405,6 +410,7 @@ fn judge_edits(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> boo
             },
         ),
         (
+            "end_work",
             "end_work(I6.i)",
             Point::End {
                 last: &b.claimed,
@@ -412,6 +418,7 @@ fn judge_edits(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> boo
             },
         ),
         (
+            "commit_step",
             "I1.f",
             Point::Change {
                 before: None,
@@ -422,6 +429,7 @@ fn judge_edits(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> boo
             },
         ),
         (
+            "registration",
             "I3.b",
             Point::Change {
                 before: None,
@@ -432,11 +440,11 @@ fn judge_edits(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> boo
             },
         ),
     ];
-    for (clause, point) in &edits {
+    for (function, clause, point) in &edits {
         let mut report = Report::new(path, seed);
         report.words = [Word::Crash, Word::Delay].into();
         evaluate(&mut report, 1, point);
-        check_edit(&mut report, clause);
+        check_edit(&mut report, function, clause);
         if report.failure.is_some() {
             return report;
         }
@@ -445,7 +453,12 @@ fn judge_edits(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> boo
     control
 }
 
-fn check_edit(report: &mut Report, clause: &str) {
+/// Holds the failure text of an edit's report to the edit's clause: its id, its header, the seed, the scratch
+/// words and both replay commands. Each violation row, `  <function> <clause>: <state>` at two spaces, names
+/// the pair of `function` and the clause, and the rows differ from one another: one row, and two for the
+/// `end_intake` edit. Every other line that starts with white space fails the edit, apart from a decision
+/// line, which starts with `  #`.
+fn check_edit(report: &mut Report, function: &str, clause: &str) {
     let (seed, path) = (report.seed, report.case);
     let text = report.failure_text().unwrap_or_default();
     let id = report
@@ -456,14 +469,16 @@ fn check_edit(report: &mut Report, clause: &str) {
         .split_once('(')
         .map_or(clause, |(_, rest)| rest.trim_end_matches(')'));
     let rows = usize::from(clause.starts_with("end_intake")) + 1;
-    let label = |line: &&str| {
-        let (_, rest) = line.trim_start().split_once(' ')?;
-        Some(rest.split_once(": ")?.0 == bare)
-    };
+    fn pair(line: &str) -> Option<(&str, &str)> {
+        let (token, rest) = line.strip_prefix("  ")?.split_once(' ')?;
+        Some((token, rest.split_once(": ")?.0))
+    }
     let lines = text
         .lines()
-        .filter(|line| line.starts_with("  ") && !line.starts_with("  #"));
-    let (named, others): (Vec<&str>, Vec<&str>) = lines.partition(|line| label(line) == Some(true));
+        .filter(|line| line.starts_with(char::is_whitespace) && !line.starts_with("  #"));
+    let (named, others): (Vec<&str>, Vec<&str>) =
+        lines.partition(|line| pair(line) == Some((function, bare)));
+    let distinct: BTreeSet<&str> = named.iter().copied().collect();
     let replays = [
         format!("replay: TOD_SEED={seed} cargo test -p tod-sim -- {path} --exact"),
         format!(
@@ -473,14 +488,15 @@ fn check_edit(report: &mut Report, clause: &str) {
     let holds = text.contains(&format!("failed at seed {seed}"))
         && text.contains(&format!("failure: {clause}: "))
         && named.len() == rows
+        && distinct.len() == rows
         && text.contains("words: crash,delay")
         && replays.iter().all(|replay| text.contains(replay));
     if id.as_deref() != Some(clause) || !others.is_empty() || !holds {
         report.failure = Some(Failure {
             id: FailureId::Clause("acceptance.edit".into()),
             detail: format!(
-                "expected {clause}: got {id:?}, {} of {rows} lines, other lines {others:?}; oracle detail: {}",
-                named.len(),
+                "expected {clause}: got {id:?}, {} of {rows} rows of {function}, other lines {others:?}; oracle detail: {}",
+                distinct.len(),
                 report
                     .failure
                     .as_ref()
@@ -527,8 +543,86 @@ mod tests {
     #[test]
     fn an_unrejected_edit_returns_a_failed_report() {
         let mut report = Report::new(EDITED, 19);
-        check_edit(&mut report, "I1.f");
+        check_edit(&mut report, "commit_step", "I1.f");
         check_failure(&report, "I1.f");
+    }
+
+    /// Whether `check_edit` passes a report of the case whose failure `id` lists `rows` as its violation rows.
+    fn passes(id: FailureId, rows: &[&str], function: &str, clause: &str) -> bool {
+        let mut report = Report::new(EDITED, 19);
+        report.words = [Word::Crash, Word::Delay].into();
+        let detail = format!(
+            "{} violation(s) at snapshot 1\n{}",
+            rows.len(),
+            rows.join("\n")
+        );
+        report.failure = Some(Failure { id, detail });
+        check_edit(&mut report, function, clause);
+        let failed = report
+            .failure
+            .as_ref()
+            .map(|failure| failure.id.to_string());
+        assert!(matches!(failed.as_deref(), None | Some("acceptance.edit")));
+        failed.is_none()
+    }
+
+    fn clause(name: &str) -> FailureId {
+        FailureId::Clause(name.into())
+    }
+
+    #[test]
+    fn a_row_listed_twice_is_one_row() {
+        let intake = || FailureId::End {
+            name: "end_intake".into(),
+            clauses: vec!["I1.e".into()],
+        };
+        let (delivery, source) = (
+            "  end_intake I1.e: a delivery",
+            "  end_intake I1.e: a source",
+        );
+        let judged = |rows: &[&str]| passes(intake(), rows, "end_intake", "end_intake(I1.e)");
+        assert!(judged(&[delivery, source]) && judged(&[source, delivery]));
+        assert!(!judged(&[delivery, delivery]), "the delivery's row twice");
+        assert!(!judged(&[source, source]), "the source's row twice");
+        assert!(!judged(&[delivery]) && !judged(&[source]), "one row of two");
+        let row = "  i1_a I1.a: a delivery";
+        assert!(passes(clause("I1.a"), &[row], "i1_a", "I1.a"));
+        assert!(!passes(clause("I1.a"), &[row, row], "i1_a", "I1.a"));
+        assert!(!passes(clause("I1.a"), &[], "i1_a", "I1.a"));
+    }
+
+    #[test]
+    fn a_row_of_another_function_is_unexpected() {
+        let step = |row: &str| passes(clause("I1.f"), &[row], "commit_step", "I1.f");
+        assert!(step("  commit_step I1.f: an event"));
+        assert!(!step("  i1_a I1.f: an event"), "another function");
+        assert!(!step("  commit_step I1.a: an event"), "another clause");
+        let fence = |row: &str| passes(clause("I6.c, I6.d"), &[row], "i6_c", "I6.c, I6.d");
+        assert!(fence("  i6_c I6.c, I6.d: a task"));
+        assert!(!fence("  i6_c I6.c: a task"), "half of the label");
+    }
+
+    #[test]
+    fn a_line_at_another_indent_is_unexpected() {
+        let row = "  i1_a I1.a: a delivery";
+        for other in [
+            " i1_a I1.a: a source",
+            "   i1_a I1.a: a source",
+            "\ti1_a I1.a: a source",
+            " #0 kind=1 slot=0 call=0 value=0",
+            "  a line with no clause",
+        ] {
+            assert!(
+                !passes(clause("I1.a"), &[row, other], "i1_a", "I1.a"),
+                "{other:?}"
+            );
+            assert!(
+                !passes(clause("I1.a"), &[other], "i1_a", "I1.a"),
+                "{other:?}"
+            );
+        }
+        let decision = "  #0 kind=1 slot=0 call=0 value=0";
+        assert!(passes(clause("I1.a"), &[row, decision], "i1_a", "I1.a"));
     }
 
     #[test]

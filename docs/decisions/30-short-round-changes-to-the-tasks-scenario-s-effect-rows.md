@@ -29,3 +29,12 @@ expected work by an ordinal of its tasks, and a plan built by hand can hold the 
 crate builds the roles in `scenarios::tasks::scenario`, over a plan that `TaskPlan::new` drew, and in its own
 unit tests. Another crate names the two types and builds neither, which a doc test of each type holds. The
 fields of `TaskPlan` stay public, since the plan tests of the graded file read them.
+
+**The rows of an edit's failure text.** This amends the paragraph "The graded checks" of
+`30-second-review-changes-to-the-tasks-scenario-s-effect-rows.md`, whose first sentences are corrected in place.
+Each edit of the edited-value case names its function beside its clause: `i1_a` for `I1.a`, `commit_step` for
+`I1.f`, `registration` for `I3.b`, `i6_c` for the label `I6.c, I6.d`, and the end condition's own name for an
+end edit. A violation row stands at two spaces as `<function> <clause>: <state>`, and the check requires each
+row to name the edit's pair. The rows differ from one another, so two copies of one `end_intake` row are one
+row and fail the edit. A line at any other indent, and a line at two spaces that is no row and no decision
+line, fail it too.

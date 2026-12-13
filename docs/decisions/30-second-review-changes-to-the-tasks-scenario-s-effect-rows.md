@@ -53,8 +53,9 @@ decision 12's table, and the unrestricted `row14` here leaves the wait rows' `si
 stand. At the oracle seed the sweep also requires the `end_work` premise of the `sim::i2::` case with the oracle
 on, and the test requires an engine fault counter inside a verb in that run of each case.
 
-**The graded checks.** The edited-value case parses each violation line's clause field and requires every line
-to name the edit's clause, with one line for each edit and two for the `end_intake` edit, whose fixture misses a
-delivery and a source position. The plan test checks the literal limit of two effect rows a task and the names
-`mail` and `tracker`, the accepted edges of the sizes (a goal pair with no finding, and four findings that reach
-eight rows), and draws the all-words plans under that case's own name.
+**The graded checks.** The edited-value case parses each violation row's function and clause, and requires every
+row to name the edit's pair of the two. The rows differ from one another: one row for each edit and two for the
+`end_intake` edit, whose fixture misses a delivery and a source position. Any other line of the failure text
+that starts with white space fails the edit, apart from a decision line. The plan test checks the literal limit
+of two effect rows a task and the names `mail` and `tracker`, the accepted edges of the sizes (a goal pair with
+no finding, and four findings that reach eight rows), and draws the all-words plans under that case's own name.
