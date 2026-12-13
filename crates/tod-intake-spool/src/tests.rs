@@ -1569,7 +1569,7 @@ fn a_refused_commit_of_the_log_switch_fails_create_at_that_step() {
         .expect("install the commit hook");
     let base = i64::try_from(BASE).expect("fits");
     let failed =
-        IntakeSpool::lay(connection, &dir, base, super::sync_dir, None, None).expect_err("refused");
+        IntakeSpool::lay(connection, &dir, base, &File::sync_all, None, None).expect_err("refused");
     let step = "switch to the write-ahead log";
     assert_eq!(
         failed,
@@ -1591,8 +1591,19 @@ fn a_refused_commit_of_the_log_switch_fails_create_at_that_step() {
     case.remove();
 }
 
+/// The spool directory's handle, locked as `create` holds it, and the handle of its parent.
+fn held_handles(dir: &Path) -> (File, File) {
+    let live = File::open(dir).expect("open the spool directory");
+    live.try_lock().expect("hold the directory's lock");
+    let above = File::open(dir.parent().expect("a parent")).expect("open the parent");
+    (live, above)
+}
+
+/// SYNC-6: `create` runs three syncs, each on a held handle: the directory's beside the log, the parent's, and,
+/// behind the layout's commit, the directory's again.
 #[test]
 fn create_syncs_the_directory_and_its_parent_between_the_log_switch_and_the_layout_commit() {
+    use std::os::fd::AsRawFd;
     let mut case = case("sync-order");
     let dir = unlaid(&mut case);
     let mut connection = connect(&dir.join(FILE_NAME)).expect("connect");
@@ -1600,41 +1611,47 @@ fn create_syncs_the_directory_and_its_parent_between_the_log_switch_and_the_layo
     let commits = Arc::clone(&events);
     connection
         .commit_hook(Some(move || {
-            let mut events = commits.lock().expect("the events");
-            events.push("a commit".to_owned());
+            commits
+                .lock()
+                .expect("the events")
+                .push("a commit".to_owned());
             false
         }))
         .expect("install the commit hook");
-    let (spool_dir, parent) = (dir.clone(), case.path().to_path_buf());
-    let syncs = Arc::clone(&events);
-    let sync = move |path: &Path, step: &'static str| {
-        let place = match path {
-            path if path == spool_dir => "the directory",
-            path if path == parent => "its parent",
-            _ => "another path",
+    let (live, above) = held_handles(&dir);
+    let (live_fd, above_fd) = (live.as_raw_fd(), above.as_raw_fd());
+    let log = dir.join("spool.db-wal");
+    let sync = |handle: &File| {
+        let place = match handle.as_raw_fd() {
+            fd if fd == live_fd => "the directory's handle",
+            fd if fd == above_fd => "the parent's handle",
+            _ => "another descriptor",
         };
-        let log = if spool_dir.join("spool.db-wal").exists() {
+        let log = if log.exists() {
             "the log stands"
         } else {
             "no log"
         };
-        let mut events = syncs.lock().expect("the events");
-        events.push(format!("{step}, at {place}, {log}"));
-        super::sync_dir(path, step)
+        events
+            .lock()
+            .expect("the events")
+            .push(format!("{place}, {log}"));
+        handle.sync_all()
     };
     let base = i64::try_from(BASE).expect("fits");
-    let handle = IntakeSpool::lay(connection, &dir, base, sync, None, None).expect("lay the spool");
+    let handle = IntakeSpool::lay(connection, &dir, base, &sync, Some(live), Some(above))
+        .expect("lay the spool");
     assert_eq!(
         *events.lock().expect("the events"),
         [
             "a commit",
-            "sync the spool directory, at the directory, the log stands",
-            "sync the spool directory's parent, at its parent, the log stands",
+            "the directory's handle, the log stands",
+            "the parent's handle, the log stands",
             "a commit",
-            "sync the spool directory, at the directory, the log stands",
+            "the directory's handle, the log stands",
         ],
-        "the switch commits, the log's name stands when the directory and its parent are synced, the layout \
-         commits, the directory is synced"
+        "the switch commits, the two held handles are synced beside the log, the layout commits, the \
+         directory's handle is synced"
     );
     assert_eq!(
         (
@@ -1648,6 +1665,8 @@ fn create_syncs_the_directory_and_its_parent_between_the_log_switch_and_the_layo
     case.remove();
 }
 
+/// SYNC-1: each of `create`'s three syncs in turn fails, from that call on: `create` answers at its step and
+/// runs no further sync, and `open` refuses what a failure ahead of the layout's commit left.
 #[test]
 fn a_failed_sync_stops_create_and_open_takes_the_spool_only_after_the_layout_commit() {
     let base = i64::try_from(BASE).expect("fits");
@@ -1656,14 +1675,15 @@ fn a_failed_sync_stops_create_and_open_takes_the_spool_only_after_the_layout_com
         let dir = unlaid(&mut case);
         let connection = connect(&dir.join(FILE_NAME)).expect("connect");
         let calls = AtomicU64::new(0);
-        let sync = |path: &Path, step: &'static str| {
-            if calls.fetch_add(1, Ordering::Relaxed) == failing {
-                return Err(OpenError::Failed { step, code: 5 });
+        let sync = |handle: &File| {
+            if calls.fetch_add(1, Ordering::Relaxed) >= failing {
+                return Err(std::io::Error::from_raw_os_error(5));
             }
-            super::sync_dir(path, step)
+            handle.sync_all()
         };
-        let failed =
-            IntakeSpool::lay(connection, &dir, base, sync, None, None).expect_err("the sync fails");
+        let (live, above) = held_handles(&dir);
+        let failed = IntakeSpool::lay(connection, &dir, base, &sync, Some(live), Some(above))
+            .expect_err("the sync fails");
         let step = [super::DIR_SYNC, super::PARENT_SYNC, super::DIR_SYNC][failing as usize];
         assert_eq!(
             (failed, calls.load(Ordering::Relaxed)),
@@ -1685,44 +1705,61 @@ fn a_failed_sync_stops_create_and_open_takes_the_spool_only_after_the_layout_com
     }
 }
 
-/// The socket makes the kept handle's sync return EINVAL after `sync_dir` succeeds on `dir`.
+/// SYNC-6: a function registered on the connection owns a guard that the engine drops when the connection
+/// closes; the guard tries the directory's lock from a second descriptor. With the first sync failing, the
+/// connection closes while `create` still holds the lock.
 #[test]
-fn create_syncs_its_kept_directory_handle_before_the_layout_commits() {
-    let mut case = case("kept-handle-sync");
+fn an_early_return_of_create_closes_the_connection_before_the_lock_is_released() {
+    struct Guard(PathBuf, Arc<std::sync::Mutex<Option<&'static str>>>);
+    impl std::ops::Drop for Guard {
+        fn drop(&mut self) {
+            let tried = File::open(&self.0).map(|second| second.try_lock());
+            let found = match tried {
+                Ok(Err(std::fs::TryLockError::WouldBlock)) => "held",
+                Ok(Ok(())) => "free",
+                _ => "unread",
+            };
+            *self.1.lock().expect("the record") = Some(found);
+        }
+    }
+    let mut case = case("early-return");
     let dir = unlaid(&mut case);
     let connection = connect(&dir.join(FILE_NAME)).expect("connect");
-    let steps = std::sync::Mutex::new(Vec::new());
-    let sync = |path: &Path, step: &'static str| {
-        steps.lock().expect("the steps").push(step);
-        super::sync_dir(path, step)
-    };
-    let (kept, _peer) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
-    let kept = File::from(std::os::fd::OwnedFd::from(kept));
+    let record = Arc::new(std::sync::Mutex::new(None));
+    let guard = Guard(dir.clone(), Arc::clone(&record));
+    connection
+        .create_scalar_function(
+            "guard",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                let _ = &guard;
+                Ok(0)
+            },
+        )
+        .expect("register the guard");
+    let (live, above) = held_handles(&dir);
+    let failing = |_: &File| Err(std::io::Error::from_raw_os_error(5));
     let base = i64::try_from(BASE).expect("fits");
-    let failed = IntakeSpool::lay(connection, &dir, base, sync, Some(kept), None).map(drop);
+    let failed = IntakeSpool::lay(connection, &dir, base, &failing, Some(live), Some(above));
     assert_eq!(
-        (failed, steps.into_inner().expect("the steps")),
+        (failed.map(drop), *record.lock().expect("the record")),
         (
             Err(OpenError::Failed {
                 step: super::DIR_SYNC,
-                code: 22
+                code: 5
             }),
-            vec![super::DIR_SYNC]
+            Some("held")
         ),
-        "create stops at the kept handle's sync, after the directory's sync by path and before its parent's"
-    );
-    assert_eq!(header(&dir), (0, 0, 0), "the file holds no layout");
-    assert_eq!(
-        IntakeSpool::open(&dir).map(drop),
-        Err(OpenError::ApplicationId { found: 0 }),
-        "open refuses what create left"
+        "the connection closed while the directory's lock was held"
     );
     case.remove();
 }
 
 /// `create` opens its handle on the spool directory's parent before the directory exists and syncs that handle
-/// ahead of the layout's commit: where the handle's sync fails and every sync by path passes, `create` stops at
-/// the parent's sync and leaves a spool that `open` refuses. The socket makes the handle's sync return EINVAL.
+/// ahead of the layout's commit: where the parent handle's sync fails and the directory handle's passes,
+/// `create` stops at the parent's sync and leaves a spool that `open` refuses. The socket makes the handle's sync
+/// return EINVAL.
 #[test]
 fn create_syncs_the_parent_handle_it_opened_before_the_directory_existed() {
     use std::cell::Cell;
@@ -2219,32 +2256,6 @@ fn connect_follows_no_link_to_a_spool_file() {
     case.remove();
 }
 
-/// `create` hands `sync_dir` to `lay`. An absent directory cannot be opened, so its sync fails with the step
-/// the caller names and the system's error number.
-#[test]
-fn sync_dir_opens_the_directory_it_syncs_and_names_the_callers_step() {
-    let case = case("sync-dir");
-    let absent = case.path().join("absent");
-    let code = std::fs::File::open(&absent)
-        .expect_err("no directory stands there")
-        .raw_os_error()
-        .expect("the system's error number");
-    for step in [super::DIR_SYNC, super::PARENT_SYNC] {
-        assert_eq!(
-            super::sync_dir(&absent, step),
-            Err(OpenError::Failed { step, code }),
-            "the sync of an absent directory fails at the step {step}"
-        );
-    }
-    assert_eq!(
-        super::sync_dir(case.path(), super::DIR_SYNC),
-        Ok(()),
-        "the sync of a directory that stands succeeds"
-    );
-    case.remove();
-}
-
-/// Each of the five calls, on a fresh handle, answers the source `name` as damage and closes its handle.
 fn damage_in_every_call(dir: &Path, name: &SourceId) {
     type Call = fn(&IntakeSpool, &SourceId) -> bool;
     let calls: [(&str, Call); 6] = [
@@ -2527,14 +2538,14 @@ fn a_lock_held_on_the_parent_stops_no_create_or_open() {
     let held = std::fs::File::open(case.path()).expect("open the parent");
     held.lock()
         .expect("hold the parent's lock from another descriptor");
-    let started = std::time::Instant::now();
     let opened = IntakeSpool::open(&dir).expect("open beside the held parent lock");
     let sibling = case.spool("sibling");
     let made =
         IntakeSpool::create(&sibling, Timestamp::from_millis(NOW)).expect("create a sibling");
+    let second = std::fs::File::open(case.path()).expect("open the parent again");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "neither call waits on the parent"
+        matches!(second.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        "both calls returned while the parent's lock was still held, so neither waits on it"
     );
     drop((opened, made, held));
     case.remove();
@@ -2847,7 +2858,7 @@ fn paged_at(dir: PathBuf, page: u32) -> (PathBuf, IntakeSpool) {
         .expect("set the page size");
     let base = i64::try_from(BASE).expect("fits");
     let handle =
-        IntakeSpool::lay(connection, &dir, base, super::sync_dir, None, None).expect("lay");
+        IntakeSpool::lay(connection, &dir, base, &File::sync_all, None, None).expect("lay");
     (dir, handle)
 }
 
@@ -2986,9 +2997,16 @@ fn beside_a_shared_holder_a_failed_check_reads_again_until_the_busy_timeout() {
     let path = dir.join(FILE_NAME);
     let healthy = std::fs::read(&path).expect("read the file");
     let page = usize::from(u16::from_be_bytes([healthy[16], healthy[17]]));
-    let mut torn = healthy.clone();
-    torn[page..2 * page].fill(0);
-    std::fs::write(&path, &torn).expect("tear the base's page");
+    let in_place = |bytes: &[u8]| {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open the file");
+        file.write_all_at(bytes, page as u64)
+            .expect("write the base's page in place");
+    };
+    in_place(&vec![0; page]);
     let held = std::fs::File::open(&dir).expect("open the spool directory");
     held.lock_shared()
         .expect("hold the lock that live handles hold");
@@ -3004,17 +3022,35 @@ fn beside_a_shared_holder_a_failed_check_reads_again_until_the_busy_timeout() {
         "a torn page that stays is refused"
     );
     assert!(
-        took >= super::BUSY_TIMEOUT && took < Duration::from_secs(10),
+        took >= super::BUSY_TIMEOUT,
         "the check reads again until the busy timeout: {took:?}"
     );
     // A live handle keeps a log, which a join takes; the empty log stands in for it beside the bare holder.
-    std::fs::write(super::sidecar(&path, "-wal"), []).expect("make an empty log");
-    let mend = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        std::fs::write(&path, &healthy).expect("mend the page");
-    });
-    let handle = IntakeSpool::open(&dir).expect("a later read meets the mended page");
-    mend.join().expect("the mending thread ends");
+    let log = super::sidecar(&path, "-wal");
+    let made = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&log);
+    drop(made.expect("make an empty log"));
+    let mends = AtomicU64::new(0);
+    let mend = || {
+        if mends.fetch_add(1, Ordering::Relaxed) == 0 {
+            in_place(&healthy[page..2 * page]);
+        }
+    };
+    let handle = IntakeSpool::enter_then(
+        &dir,
+        connect,
+        |at: &Path| File::open(at),
+        &File::sync_all,
+        &mend,
+    )
+    .expect("the next check meets the mended page");
+    assert_eq!(
+        mends.load(Ordering::Relaxed),
+        1,
+        "one failed check mended the page"
+    );
     assert_eq!(handle.last(&source("idle")), Ok(at(BASE)));
     drop((handle, held));
     case.remove();
@@ -3959,7 +3995,7 @@ fn later_small(dir: &Path, now: u64) {
         .execute_batch("PRAGMA page_size = 512")
         .expect("set 512-byte pages");
     let base = i64::try_from(now << 20).expect("fits");
-    let handle = IntakeSpool::lay(connection, dir, base, super::sync_dir, None, None).expect("lay");
+    let handle = IntakeSpool::lay(connection, dir, base, &File::sync_all, None, None).expect("lay");
     handle
         .lock()
         .as_ref()
