@@ -12,6 +12,7 @@ use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
     CommitError, Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction,
 };
+use tod_core::ports::sandbox::COMMAND_V1;
 use tod_core::records::{
     Authority, Budget, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, Cost,
     DeliveryKey, DestinationId, EffectKind, EventId, EventKind, EventStatus, FencingToken,
@@ -261,12 +262,14 @@ struct Answer {
     commits: u64,
 }
 
-const READ_ONLY: [&str; 3] = ["intake_health", "next_work", "wake_context"];
-const REFUSING: [(&str, KernelError); 3] = [
-    ("propose_change", OVERSIGHT),
-    ("run_tool", KernelError::NotBuilt),
-    ("ask_person", KernelError::NotBuilt),
+const READ_ONLY: [&str; 5] = [
+    "intake_health",
+    "next_work",
+    "wake_context",
+    "jobs",
+    "job_log",
 ];
+const REFUSING: [(&str, KernelError); 1] = [("propose_change", OVERSIGHT)];
 
 struct Sweep<'w> {
     world: &'w World,
@@ -294,7 +297,9 @@ impl Sweep<'_> {
 
 /// Runs every rig kernel verb under `task`, a `Pending` task in the rig's scope and home compartment, and
 /// returns the answers in call order. Each verb takes its success path where the task's state and facts allow
-/// one, so a held task's sends are refused.
+/// one, so a held task's sends are refused. `dispatch` runs before `run_tool` exposes the task, and every read
+/// stays in the task's compartment, so a clean task's sends stay admitted. An arrival for the tool call's id and
+/// one for the question's id settle the two waits those verbs open.
 fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
     let (rig, kernel) = (&world.rig, world.kernel());
     let held = world.facts(task) == (true, true);
@@ -383,10 +388,34 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
     let _ = sweep.run("wake_context", || kernel.wake_context(task));
     let change = ChangeRequest::new(Key::Scope(rig.scope), b"widen".to_vec());
     let _ = sweep.run("propose_change", || kernel.propose_change(&lease, change));
-    let tool = ToolRequest::new(b"tool input".to_vec());
-    let _ = sweep.run("run_tool", || kernel.run_tool(&lease, tool));
+    let tool = ToolRequest::new([&[COMMAND_V1][..], b"tool input"].concat());
+    let called = sweep.run("run_tool", || kernel.run_tool(&lease, tool));
+    let called = called.expect("the tool call is admitted");
+    let _ = sweep.run("jobs", || kernel.jobs(task));
+    let _ = sweep.run("job_log", || kernel.job_log(&lease, called, 0, 64));
     let question = Question::new(Statement::new("which build?").unwrap());
-    let _ = sweep.run("ask_person", || kernel.ask_person(&lease, question));
+    let asked = sweep.run("ask_person", || kernel.ask_person(&lease, question));
+    let asked = asked.expect("the question is admitted");
+    for (tag, id) in [("result", called), ("answer", asked)] {
+        let kind = EventKind::new("build").unwrap();
+        let answer = Arrival::new(key(tag), kind, vec![], tag.as_bytes().to_vec());
+        rig.ports
+            .intake()
+            .push(&rig.source, answer.with_correlation_id(id));
+        let taken = sweep.run("intake", || kernel.intake(&rig.source, 8));
+        let [event] = taken.expect("intake stores the arrival").stored[..] else {
+            panic!("intake stores one event")
+        };
+        let _ = sweep.run("bind", || kernel.bind(event));
+        let settlement = Settlement::Completion(event);
+        let settled = sweep.run("settle_wait", || kernel.settle_wait(id, settlement));
+        assert_eq!(
+            settled,
+            Ok(SettleOutcome::Settled),
+            "the {tag} settles its wait"
+        );
+        assert_eq!(rig.wait(id).state, WaitState::Completed, "the {tag}'s wait");
+    }
     let made = made
         .ok()
         .flatten()
@@ -496,7 +525,8 @@ mod acceptance {
                         assert_eq!(answer.commits, 0, "a held send commits nothing");
                     }
                     "claim" | "renew" | "register_wait" | "commit_step" | "request_effect"
-                    | "reserve_spend" | "settle_spend" | "begin_run" | "model_call" => {
+                    | "reserve_spend" | "settle_spend" | "begin_run" | "model_call"
+                    | "run_tool" | "ask_person" => {
                         assert_eq!(answer.answer, Ok(()), "{} succeeds when held", answer.verb);
                         assert!(answer.commits >= 1, "{} commits when held", answer.verb);
                     }
@@ -1584,8 +1614,17 @@ mod acceptance {
                 kept.lock().unwrap().extend(kinds);
             });
             world.raise_cap();
-            let answers = every_verb(&world, world.clean_task());
+            let swept = world.clean_task();
+            let answers = every_verb(&world, swept);
             let (rig, kernel) = (&world.rig, world.kernel());
+            let lease = kernel.claim(swept).unwrap();
+            let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+            assert_eq!(
+                kernel.commit_step(&lease, finish),
+                Ok(()),
+                "the swept task finishes"
+            );
+            assert_eq!(rig.task(swept).0.state, TaskState::Done);
             let parker = kernel.claim(world.clean_task()).unwrap();
             let correlation = rig.correlation();
             let waits = vec![wait_on(correlation, rig.at().as_millis() + 50_000)];
@@ -1633,6 +1672,8 @@ mod acceptance {
                 "settle_spend",
                 "begin_run",
                 "model_call",
+                "jobs",
+                "job_log",
             ];
             for answer in &answers {
                 assert!(verbs.contains(&answer.verb), "{} is listed", answer.verb);
@@ -1672,6 +1713,7 @@ mod acceptance {
                 RecordKind::SourceCursor,
                 RecordKind::Spend,
                 RecordKind::TraceEntry,
+                RecordKind::Note,
             ];
             let puts = puts.lock().unwrap();
             assert!(!puts.is_empty());

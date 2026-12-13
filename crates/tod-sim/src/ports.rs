@@ -1,6 +1,6 @@
 //! A slot's port wrappers. For each fallible port call of a live slot, `Engine::before` selects the grant; a
 //! dead slot's wrappers answer fallible calls themselves, under `DEAD_SLOT_BOUND`. `Clock::now` and
-//! `Entropy::next_u128` call their adapters directly.
+//! `Entropy::next_u128` call their adapters directly, and so do `Sandbox` and `Compute`, which no role calls.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -496,6 +496,8 @@ pub fn slot_ports(
         intake: wrapped(&gate, inner.intake),
         destination: wrapped(&gate, adapters),
         model_access: inner.model_access,
+        sandbox: inner.sandbox,
+        compute: inner.compute,
     };
     (ports, gate)
 }
