@@ -10,9 +10,10 @@ effect rows found each point, and each point names its reason.
 **The slot's role order.** The engine tries a slot's three roles in rotation from the one behind the role
 that acted last, and each host and run step draws the order of its own actions, as the host-and-run entry
 says. The ticket's sentence "each step draws, from the slot's workload stream, the order in which it tries
-them" is built as the order of a role's own actions, by the lead's ruling on request
-`30-wait-rows-review-role-order`: a drawn order of the three roles would shift every schedule of the four
-cases and the entries of the builder's showing, and it stands on the lead's list for the rig's next cycle.
+them" is built as the order of a role's own actions, since the rotation gives the run step its turn after the
+pump or the host acts, which is the end the ticket names for the draw; a drawn order of the three roles would
+shift every schedule of the four cases and the entries of the builder's showing, and it stands on the lead's
+list for the rig's next cycle.
 
 **The kinds.** `0x0500` and `0x0501` hold the Lehmer code of the host's and the run step's action order;
 `0x0502` (bind, task ordinal), `0x0503` (receipt, task ordinal times `MAX_ROWS` plus row), `0x0506` (cancel,
@@ -69,8 +70,8 @@ wait functions (`i3_a`, `i3_c`, `i3_d` and `end_waits`) and `i6_h` were evaluate
 which a seed can lack, since the host's planned cancel runs only while the task is neither `Done` nor
 `Cancelled`. `i5_e` judges intake probes, which the
 `burst` scenario's probe slot makes and no slot of the `tasks` scenario makes, so the `burst` scenario's cases
-evaluate it; this differs from A4's words "every predicate and end condition evaluated", by the lead's ruling
-on request `30-wait-rows-review-role-order`, and a probing role in this case stands on the lead's list. The
+evaluate it; this differs from A4's words "every predicate and end condition evaluated", and a probing role
+in this case stands on the lead's list. The
 registration rule judges a `register_wait`, which the effect rows never make. The edited-value case binds the request event by its delivery, and asserts for each edit the failure header `failure: <clause>: `
 and at least one violation line that names the clause, beside the rules it held. The file's `plan` module
 checks decision 11's sizes by their literal values, the liveness bound of at most 600 port calls and the
