@@ -47,7 +47,8 @@ fn late_completion(step: bool) -> Report {
         Ok(Did::Acted)
     });
     let mut attempted = false;
-    let state = Mutex::new(0);
+    let state = Arc::new(Mutex::new(0));
+    let reached = Arc::clone(&state);
     hooks.watch = Some(Box::new(move |slot, call, _, _| {
         if slot != SlotId(0) || call.method != Method::PendingByCorrelation {
             return;
@@ -105,6 +106,11 @@ fn late_completion(step: bool) -> Report {
     let setup = scenario(vec![vec![pump(), role], vec![peer]], one_arrival());
     let (report, _) = execute(setup, CASE, 0, Oracle::On, hooks);
     assert!(completed.load(Ordering::Relaxed), "{}", report.line());
+    assert_eq!(
+        *hold(&reached, "phase"),
+        2,
+        "the watch pushed the completion and, with the wait stored, moved the task to another holder"
+    );
     report
 }
 
