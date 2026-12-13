@@ -609,12 +609,16 @@ mod tests {
         if !std::env::args().any(|arg| arg == ALONE) {
             let binary = std::env::current_exe().expect("the test binary");
             let child = std::process::Command::new(binary)
-                .args(["--exact", CASE, "--test-threads=1", ALONE])
+                .args(["--exact", CASE, "--nocapture", "--test-threads=1", ALONE])
                 .output()
                 .expect("the child runs");
             let out = String::from_utf8_lossy(&child.stdout);
             let err = String::from_utf8_lossy(&child.stderr);
             assert!(child.status.success(), "{out} {err}");
+            assert!(
+                out.contains(&format!("{ALONE} compared the two files\n")),
+                "the child ran the case to its end: {out} {err}"
+            );
             return;
         }
         let case = scratch("parent");
@@ -639,6 +643,7 @@ mod tests {
             .expect("the stores are removed by name");
         case.remove(&[], &[case.path().to_path_buf()])
             .expect("the case's directory is removed");
+        println!("{ALONE} compared the two files");
     }
 
     #[test]
