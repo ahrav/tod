@@ -8,18 +8,30 @@ trait. After any other `Correlation` reply the peer asks with that id's digest, 
 variant it stays live and idle. The suite answers request 3 with the id of reply 1. A runner that delivers
 reply 1 again in place of reply 3 still passes.
 
-Step 5 of `conformance_polls` starts its second `AskThenHang` run and reads its request 1 before it answers
-the first run, so one answer arrives while two runs have request 1 outstanding. This narrows "The poll suite
-keeps two live runs side by side" (`76-the-poll-suite-keeps-two-live-runs-side-by-side.md`): the second run
-is submitted while the first has its request outstanding. That answer names the older of the two asking runs.
+`conformance_polls` starts its first `AskThenHang` run and reads its request 1 behind step 1, before the first
+accepted answer to the `Echo` run, so each of the `Echo` run's three accepted answers arrives while the
+`AskThenHang` run has request 1 outstanding. The `Echo` peer's requests 2 and 3 carry the digests of replies 1
+and 2 and its exit follows reply 3, so the suite reads from the answered run's own peer that each reply reached
+it, and after the `Echo` run's end it requires request 1 still outstanding on the `AskThenHang` run. Those
+answers name the older of two asking runs. An adapter that delivers an answer to the newest run with the number
+outstanding fails at request 2's digest, and one that delivers it to every such run fails at the poll after
+the `Echo` run's end; two faults of the unit cases' wrapper are those adapters. The second `AskThenHang` run is
+submitted after the first has its answer, as "The poll suite keeps two live runs side by side"
+(`76-the-poll-suite-keeps-two-live-runs-side-by-side.md`) states, so the first run's answer arrives while no
+other run asks.
 The answer to the run under the fourth id names the newer of two: the suite submits the fourth id and reads its
 request 1 while the second `AskThenHang` run has request 1 outstanding, answers the fourth run, and requires
 the older run's request outstanding and the fourth run `Idle`. An adapter that delivers each answer to the
-oldest asking run passes the first of the two answers and fails the second; one fault of the unit cases'
+oldest asking run passes the answers to the `Echo` run and fails this one; one fault of the unit cases'
 wrapper is that adapter and fails the suite at the poll of the older run. The fourth submission and its answer
 stand before the second `AskThenHang` run's `stop`, and that `stop`, the repeated submissions of the stopped
 runs and the fourth run's `stop` follow. The suite keeps its parameters, its four armed submissions in their
 order and every assertion the ticket lists.
+
+What stays unseen, since an `AskThenHang` peer shows nothing after a reply: for the answer that names the
+newer of two asking runs, both runs are `AskThenHang`, so the suite reads the adapter's record of each id and
+not which peer received the reply; and a copy of a reply that an adapter writes to the silent `AskThenHang`
+peer while its record of that run keeps request 1 outstanding passes.
 
 The overlap rule of `submits_once` starts its eight threads through the private `released_together`. The
 starting thread holds a lock until every start has returned, and each started thread reads a flag under that

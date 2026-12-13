@@ -454,8 +454,13 @@ pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
 /// 3 carry the digests of the first replies, and while request 2 is outstanding a repeated `submit` answers
 /// `Duplicate` and a repeat of answer 1 is `Ok`, each leaving request 2 outstanding and equal; after the last
 /// reply the run ends as `Exited` for good, refuses answers, takes `stop` and answers a repeated `submit` with
-/// `Duplicate`; an `AskThenHang` run polls `Idle` after its answer and `Ended(Stopped)` after `stop`. A second
-/// `AskThenHang` run starts before that answer, so both runs have request 1 outstanding when the answer arrives.
+/// `Duplicate`.
+/// An `AskThenHang` run polls `Idle` after its answer and `Ended(Stopped)` after `stop`.
+/// The second `AskThenHang` run starts after the first run receives its answer.
+/// The first run polls `Idle` after the second run's fresh `submit`, while the second run has request 1 outstanding.
+/// The first `AskThenHang` run and the `Echo` run both have request 1 outstanding when the `Echo` run receives
+/// reply 1.
+/// The `Echo` run's requests 2 and 3 show that its own peer received replies 1 and 2 meanwhile.
 /// The second run keeps request 1 outstanding while the first run polls `Idle`, stops, rejects another `answer`
 /// for request 1, and remains `Stopped` after a second `stop`.
 ///
@@ -510,6 +515,10 @@ pub fn conformance_polls(
             "every poll returns the outstanding request again, equal"
         );
     }
+
+    // `hang` has request 1 outstanding at every answer to `echo`.
+    start(SuiteScript::AskThenHang, hang);
+    assert_eq!(wait_for(hang), first, "the first request is number 1");
 
     // Step 2: numbers no poll handed over are refused, and a repeat delivers nothing.
     for seq in [2, 0] {
@@ -605,15 +614,14 @@ pub fn conformance_polls(
         Ok(exited),
         "the repeat restarts nothing and the first cause stays"
     );
+    assert_eq!(
+        runner.poll(hang),
+        Ok(first.clone()),
+        "another run's answers, its end and the calls behind it leave this run's request outstanding"
+    );
 
     // Step 5: a hanging run polls Idle, and stop ends it.
     let stopped_end = RunPoll::Ended(RunEnd::Stopped);
-    start(SuiteScript::AskThenHang, hang);
-    assert_eq!(wait_for(hang), first, "the first request is number 1");
-    // Both runs have request 1 outstanding when the first run's answer arrives. The second run keeps it
-    // outstanding across that answer and the first run's `stop`, refused `answer` and repeated `stop`.
-    start(SuiteScript::AskThenHang, stopped);
-    assert_eq!(wait_for(stopped), first, "the first request is number 1");
     assert_eq!(
         runner.answer(hang, 1, reply(r1)),
         Ok(()),
@@ -623,13 +631,17 @@ pub fn conformance_polls(
         assert_eq!(
             runner.poll(hang),
             Ok(RunPoll::Idle),
-            "another run's request leaves a live run Idle"
+            "a live run that asks nothing new polls Idle"
         );
     }
+    // `hang` still polls `Idle` after `stopped` issues request 1. `stopped` keeps request 1 outstanding
+    // across the `stop`, the refused `answer` and the repeated `stop` of `hang`.
+    start(SuiteScript::AskThenHang, stopped);
+    assert_eq!(wait_for(stopped), first, "the first request is number 1");
     assert_eq!(
-        runner.poll(stopped),
-        Ok(first.clone()),
-        "an answer to one run leaves another run's request outstanding"
+        runner.poll(hang),
+        Ok(RunPoll::Idle),
+        "a fresh submit and its run's request leave an idle live run Idle"
     );
     assert_eq!(runner.stop(hang), Ok(()), "stop on a live run is Ok");
     for _ in 0..2 {

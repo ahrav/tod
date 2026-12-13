@@ -531,6 +531,7 @@ enum Fault {
     PollsTheLatestRun,
     /// A `stop` ends every accepted run.
     StopsEveryRun,
+    StopOfALiveRunStopsEveryRun,
     /// A `stop` of a run that an earlier `stop` named ends every accepted run.
     SecondStopStopsEveryRun,
     /// After a `stop`, an answer under an answered number returns `Ok`.
@@ -559,6 +560,11 @@ enum Fault {
     AnswersEveryAsker,
     /// A repeated `stop` of one id returns `Ok` and keeps the run's state.
     RepeatedStopKeepsTheRun,
+    /// A fresh `submit` ends every accepted run whose log ends with an accepted answer: a live run that polls
+    /// `Idle`.
+    FreshSubmitEndsIdleRuns,
+    /// A poll that returns `Idle` stops its run, so the run's next poll returns `Ended(Stopped)`.
+    IdlePollStopsItsRun,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -666,7 +672,15 @@ impl Runner for Wrong {
         if restarts || !known {
             seen.runs.push((correlation, inner));
         }
+        let earlier: Vec<_> = seen.runs.iter().map(|(_, inner)| *inner).collect();
         drop(seen);
+        if !known && self.fault == Some(Fault::FreshSubmitEndsIdleRuns) {
+            for idle in earlier {
+                if let Some(RunEvent::Answered(..)) = self.inner.log(idle).last() {
+                    let _ = self.inner.stop(idle);
+                }
+            }
+        }
         let answer = self.inner.submit(inner, task)?;
         Ok(if known { Submitted::Duplicate } else { answer })
     }
@@ -684,6 +698,9 @@ impl Runner for Wrong {
                 if stops > 1 {
                     return Ok(RunPoll::Ended(RunEnd::Exited));
                 }
+            }
+            (Some(Fault::IdlePollStopsItsRun), RunPoll::Idle) => {
+                let _ = self.inner.stop(target);
             }
             _ => {}
         }
@@ -748,8 +765,13 @@ impl Runner for Wrong {
         if repeated && self.fault == Some(Fault::RepeatedStopKeepsTheRun) {
             return Ok(());
         }
+        let target = self.target(run, false);
         let every = match self.fault {
             Some(Fault::StopsEveryRun) => true,
+            Some(Fault::StopOfALiveRunStopsEveryRun) => {
+                let ended = |event: &RunEvent| matches!(event, RunEvent::Ended(_));
+                !self.inner.log(target).iter().any(ended)
+            }
             Some(Fault::SecondStopStopsEveryRun) => repeated,
             _ => false,
         };
@@ -758,7 +780,7 @@ impl Runner for Wrong {
                 let _ = self.inner.stop(inner);
             }
         }
-        self.inner.stop(self.target(run, false))
+        self.inner.stop(target)
     }
 }
 
@@ -811,10 +833,14 @@ fn the_poll_suite_fails_the_two_falsifiers_of_its_property() {
 fn the_poll_suite_fails_a_call_that_reaches_another_run() {
     the_poll_suite_fails(
         Fault::PollsTheLatestRun,
-        "another run's request leaves a live run Idle",
+        "request 2 carries the digest of the first reply alone: it was delivered once",
     );
     the_poll_suite_fails(
         Fault::StopsEveryRun,
+        "another run's answers, its end and the calls behind it leave this run's request outstanding",
+    );
+    the_poll_suite_fails(
+        Fault::StopOfALiveRunStopsEveryRun,
         "a stop of another run leaves this run's request outstanding",
     );
     the_poll_suite_fails(
@@ -905,7 +931,7 @@ fn the_poll_suite_fails_a_last_reply_that_reaches_the_peer_as_another_variant() 
 fn the_poll_suite_fails_an_answer_that_reaches_another_asking_run() {
     the_poll_suite_fails(
         Fault::AnswersTheLatestAsker,
-        "another run's request leaves a live run Idle",
+        "request 2 carries the digest of the first reply alone: it was delivered once",
     );
 }
 
@@ -921,7 +947,7 @@ fn the_poll_suite_fails_an_answer_that_reaches_the_oldest_asking_run() {
 fn the_poll_suite_fails_an_answer_that_reaches_every_asking_run() {
     the_poll_suite_fails(
         Fault::AnswersEveryAsker,
-        "an answer to one run leaves another run's request outstanding",
+        "another run's answers, its end and the calls behind it leave this run's request outstanding",
     );
 }
 
@@ -930,6 +956,22 @@ fn the_poll_suite_fails_a_stop_that_keeps_the_run_after_a_refused_stop() {
     the_poll_suite_fails(
         Fault::RepeatedStopKeepsTheRun,
         "a stop under an id that an earlier stop was refused for ends its run",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_a_fresh_submit_that_ends_an_idle_live_run() {
+    the_poll_suite_fails(
+        Fault::FreshSubmitEndsIdleRuns,
+        "a fresh submit and its run's request leave an idle live run Idle",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_an_idle_poll_that_stops_its_run() {
+    the_poll_suite_fails(
+        Fault::IdlePollStopsItsRun,
+        "a live run that asks nothing new polls Idle",
     );
 }
 
