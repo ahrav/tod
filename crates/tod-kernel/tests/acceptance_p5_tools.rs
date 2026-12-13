@@ -780,9 +780,15 @@ fn port_legs(label: &str) {
 
     world.rig.ports.compute().answer_unknown_once();
     let request = world.input(8);
+    let puts = world.blobs.puts();
     world.writes_nothing(KernelError::Unavailable, || {
         kernel.run_tool(&lease, request)
     });
+    assert_eq!(
+        world.blobs.puts(),
+        puts,
+        "an unknown provision stores no blob"
+    );
     let [(owner, standing)] = world.live()[..] else {
         panic!("the unknown provision started one instance")
     };
@@ -1319,9 +1325,21 @@ fn open_call(store: &InMemoryRecordStore, task: TaskId) -> (Wait, u64) {
     }
 }
 
+/// The returned log groups records from subsequent `world.store` commits by transaction in commit order.
+fn applied_rows(world: &World) -> Arc<Mutex<Vec<Vec<Record>>>> {
+    let applied = Arc::new(Mutex::new(Vec::new()));
+    let kept = applied.clone();
+    world.store.record_commits(move |transaction| {
+        let rows = transaction.puts().iter().map(|put| put.record().clone());
+        locked(&kept).push(rows.collect::<Vec<_>>());
+    });
+    applied
+}
+
 fn cancel_race_legs(label: &str) {
     let world = World::new(label);
     let lease = world.leased();
+    let applied = applied_rows(&world);
     let (peer, fired) = (world.rig.other_worker(), Arc::new(AtomicBool::new(false)));
     let (held, flag) = (lease.clone(), fired.clone());
     world.store.before_commit(move || {
@@ -1346,7 +1364,20 @@ fn cancel_race_legs(label: &str) {
     };
     let wait = world.rig.wait(call.correlation);
     assert_eq!(wait.state, WaitState::Cancelled);
-    assert_eq!(world.rig.task(lease.task).0.state, TaskState::Pending);
+    let (woken, _) = world.rig.task(lease.task);
+    assert_eq!(woken.state, TaskState::Pending);
+    let applied = locked(&applied).clone();
+    let [_, cancel] = &applied[..] else {
+        panic!("the call's commit and the cancel's, not {applied:?}")
+    };
+    let mut cancel = cancel.clone();
+    cancel.sort_by_key(Record::key);
+    let mut both = vec![Record::Task(woken), Record::Wait(wait.clone())];
+    both.sort_by_key(Record::key);
+    assert_eq!(
+        cancel, both,
+        "one transaction puts the woken task and the cancelled wait"
+    );
     world.observer().set(wait.deadline);
     let timed = world
         .kernel
