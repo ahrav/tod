@@ -217,7 +217,7 @@ mod tests {
     };
     use crate::ports::entropy::{Entropy, InMemoryEntropy};
     use crate::ports::intake::Arrival;
-    use crate::ports::model_access::ModelRequest;
+    use crate::ports::model_access::{InMemoryModelAccess, ModelAccess, ModelFault, ModelRequest};
     use crate::ports::record_store::{CommitError, Expect, Record, Transaction};
     use crate::records::{
         CompartmentId, ContentHash, CorrelationId, DeliveryKey, DestinationId, EffectKind,
@@ -453,15 +453,33 @@ mod tests {
         };
         let at = Timestamp::from_millis(1);
         let correlation = CorrelationId::mint(at, 4).expect("a time inside the 48-bit range");
-        assert!(first_ports.model_access.call(correlation, &request).is_ok());
+        let answer = first_ports
+            .model_access
+            .call(correlation, &request)
+            .unwrap();
+        let alike = InMemoryModelAccess::new(3)
+            .call(correlation, &request)
+            .unwrap();
+        let other = InMemoryModelAccess::new(4)
+            .call(correlation, &request)
+            .unwrap();
+        assert_eq!(
+            answer.output, alike.output,
+            "the wired stand-in takes the family's seed"
+        );
+        assert_ne!(
+            answer.output, other.output,
+            "another seed answers otherwise"
+        );
         assert_eq!(
             worker.model_access().calls().len(),
             1,
             "a worker's stand-in logs the first worker's call"
         );
         let spent = worker_ports.model_access.call(correlation, &request);
-        assert!(
-            spent.is_err(),
+        assert_eq!(
+            spent.err().map(|error| error.fault()),
+            Some(ModelFault::Invalid),
             "a worker's stand-in holds the first worker's spent ids"
         );
     }

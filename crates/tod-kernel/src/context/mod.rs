@@ -3,10 +3,10 @@
 
 use tod_core::ports::sandbox::Presence;
 use tod_core::records::{CorrelationId, Cost, OperationState, RunId, TraceId, WaitState};
-use tod_core::trace::{TraceContext, TraceLabel, TracePayload, run_entry_id};
+use tod_core::trace::{TraceContext, TraceLabel, run_entry_id};
 use tod_core::verbs::{Lease, WakeContext};
 
-use crate::trace::kind_only;
+use crate::trace::{Written, kind_only};
 use crate::{Kernel, KernelError};
 
 impl Kernel {
@@ -24,16 +24,21 @@ impl Kernel {
     ) -> Result<TraceId, KernelError> {
         let (task, _) = self.running(lease)?;
         let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
-        if self.entry_stands(id)? {
+        if self.run_entry(id, &task, run, TraceLabel::Checkpoint)? {
             return Ok(id);
         }
         let wake = self.wake_context(lease.task)?;
         let zero = Cost::from_billionths(0);
-        let context = TraceContext::new(task.id, run, zero, task.scope, task.compartment);
-        let payload = TracePayload::Bytes(checkpoint(&wake, jobs).into_bytes());
+        let placed = &wake.task;
+        let context = TraceContext::new(placed.id, run, zero, placed.scope, placed.compartment);
+        let bytes = checkpoint(&wake, jobs).into_bytes();
         let kind = TraceLabel::Checkpoint.kind();
-        self.write_entry_at(id, &context, kind, payload)
-            .map_err(kind_only)?;
+        let wrote = self.write_entry_at(id, &context, kind, &bytes, &[]);
+        if wrote.map_err(kind_only)? != Written::New
+            && !self.run_entry(id, &task, run, TraceLabel::Checkpoint)?
+        {
+            return Err(KernelError::Contended);
+        }
         Ok(id)
     }
 }
@@ -126,6 +131,10 @@ const fn operation_state(state: OperationState) -> &'static str {
     }
 }
 
+#[deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
 const fn presence_name(presence: Presence) -> &'static str {
     match presence {
         Presence::Unknown => "Unknown",

@@ -47,7 +47,7 @@ mod trace {
                 run_entry_id(later, TraceLabel::Input, 7),
                 run_entry_id(base_run, TraceLabel::Output, 7),
                 run_entry_id(base_run, TraceLabel::Input, 8),
-                run_entry_id(base_run, TraceLabel::Input, 7 << 32),
+                run_entry_id(base_run, TraceLabel::Input, 7 | (1 << 32)),
             ];
             for (at, id) in changed.iter().enumerate() {
                 assert_ne!(*id, base, "change {at} moves the id");

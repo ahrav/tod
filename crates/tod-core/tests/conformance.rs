@@ -1400,7 +1400,7 @@ mod conformance {
         use tod_core::records::{CorrelationId, InstructionVersion, ModelVersion, Timestamp};
 
         #[test]
-        fn in_memory_serves_offsets_out_of_shape_as_data() {
+        fn in_memory_answers_offsets_out_of_shape_within_the_quote() {
             let model = ModelVersion::new("model-1").unwrap();
             let instructions = InstructionVersion::new("instructions-1").unwrap();
             let request = ModelRequest {
@@ -1417,7 +1417,8 @@ mod conformance {
                 .into_iter()
                 .map(|sent| sent.breakpoints)
                 .collect();
-            assert_eq!(logged, [vec![], vec![16, 0]], "the suite sent both shapes");
+            let shapes = [vec![], vec![0, 16], vec![15, 0], vec![16, 0]];
+            assert_eq!(logged, shapes, "the suite sent each shape");
         }
 
         #[test]

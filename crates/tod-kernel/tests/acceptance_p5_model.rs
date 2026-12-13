@@ -8,15 +8,18 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::model_access::{
     AnswerShape, InMemoryModelAccess, ModelAccess, ModelError, ModelFault, StopReason,
 };
-use tod_core::ports::record_store::{InMemoryRecordStore, Record, RecordKind, RecordStore};
+use tod_core::ports::record_store::{
+    Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction,
+};
 use tod_core::ports::sandbox::Presence;
 use tod_core::ports::secrets::{InMemorySecrets, Secret, Secrets};
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, EffectKind, Event,
-    EventId, EventKind, InstructionVersion, ModelVersion, Operation, OperationId, OperationState,
-    Receipt, RunId, ScopeId, Serves, SourceId, Spend, TaskId, TraceEntry, Wait, encode,
+    EventId, EventKind, EvidenceRef, InstructionVersion, Key, ModelVersion, Operation, OperationId,
+    OperationState, PayloadRef, Receipt, RunId, ScopeId, Serves, SourceId, Spend, TaskId,
+    TaskState, TraceEntry, TraceId, Wait, encode,
 };
-use tod_core::trace::{TraceLabel, run_entry_id};
+use tod_core::trace::{Manifest, TraceLabel, run_entry_id};
 use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy};
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
@@ -304,6 +307,51 @@ fn next_prompt(prefix: &[u8], append: &[u8]) -> Vec<u8> {
     [prefix, append].concat()
 }
 
+fn replace_request(
+    case: &Case,
+    id: TraceId,
+    parts: Vec<EvidenceRef>,
+    breakpoints: Vec<u64>,
+    bytes: &[u8],
+) -> impl FnOnce() + Send + 'static {
+    let (store, blobs) = (case.rig.worker_store(), case.rig.ports.ports().blob_store);
+    let (compartment, len, hash) = (
+        case.compartment(),
+        bytes.len() as u64,
+        ContentHash::of(bytes),
+    );
+    move || {
+        let manifest = Manifest::new(parts, breakpoints, len, hash).unwrap();
+        let stored = blobs
+            .put(compartment, &manifest.to_bytes().unwrap())
+            .unwrap();
+        let row = store
+            .get(&Key::TraceEntry(id))
+            .unwrap()
+            .expect("the request entry stands");
+        let version = row.version();
+        let Record::TraceEntry(mut entry) = row.into_record() else {
+            unreachable!("a trace entry under a trace key")
+        };
+        entry.payload_ref = PayloadRef::Stored(stored);
+        let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Version(version));
+        assert_eq!(store.commit(put), Ok(()), "the replacement commits");
+    }
+}
+
+fn plant_output(case: &Case, position: u64) -> impl FnOnce() + Send + 'static {
+    let mut entry = case
+        .entry(TraceLabel::Input, position)
+        .expect("the input stands");
+    entry.id = run_entry_id(case.run, TraceLabel::Output, position);
+    entry.kind = TraceLabel::Output.kind();
+    let store = case.rig.worker_store();
+    move || {
+        let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
+        assert_eq!(store.commit(put), Ok(()), "the planted output commits");
+    }
+}
+
 mod acceptance {
     mod p5 {
         use super::super::*;
@@ -367,10 +415,9 @@ mod acceptance {
                 closed < wait,
                 "the closed wait's id sorts below the open one"
             );
-            let jobs: Vec<(CorrelationId, Presence)> = probes
-                .iter()
-                .map(|&probe| (rig.correlation(), probe))
-                .collect();
+            let mut ids: Vec<CorrelationId> = probes.iter().map(|_| rig.correlation()).collect();
+            ids.reverse();
+            let jobs: Vec<(CorrelationId, Presence)> = ids.into_iter().zip(probes).collect();
 
             let mut want = Vec::new();
             let groups: [&[OperationState]; 2] = [
@@ -420,7 +467,7 @@ mod acceptance {
                 assert!(id.is_ok(), "the racing begin_run commits first: {id:?}");
                 ran.fetch_add(1, Ordering::SeqCst);
             });
-            let id = first.kernel().begin_run(&lease, case.run, &jobs).unwrap();
+            let id = first.kernel().begin_run(&lease, case.run, &[]).unwrap();
             assert_eq!(
                 raced.load(Ordering::SeqCst),
                 1,
@@ -432,6 +479,25 @@ mod acceptance {
                 "the taken id is returned"
             );
             let stored = case.entry(TraceLabel::Checkpoint, 0).unwrap();
+            let row = rig.row(&tod_core::records::Key::TraceEntry(id));
+            assert_eq!(row.version(), 1, "the racer's checkpoint stands unchanged");
+            let fields = (
+                stored.id,
+                stored.task,
+                stored.run,
+                stored.kind.as_str(),
+                stored.scope,
+                stored.compartment,
+            );
+            let want_fields = (
+                id,
+                task,
+                case.run,
+                TraceLabel::Checkpoint.as_str(),
+                case.scope,
+                case.compartment(),
+            );
+            assert_eq!(fields, want_fields, "the checkpoint entry's fields");
             let checkpoint = String::from_utf8(case.payload(&stored)).unwrap();
             assert_eq!(
                 checkpoint, want,
@@ -567,6 +633,28 @@ mod acceptance {
                 || kernel.begin_run(&stale, run, &[]),
             );
             kernel.begin_run(&lease, case.run, &[]).unwrap();
+            assert_refused(
+                rig.observer(),
+                caller,
+                destination,
+                KernelError::LeaseLost,
+                || kernel.begin_run(&stale, run, &[]),
+            );
+            let intruder = handle.worker.lease(rig, case.scope);
+            assert_refused(
+                rig.observer(),
+                caller,
+                destination,
+                KernelError::WrongTask,
+                || kernel.begin_run(&intruder, run, &[]),
+            );
+            assert_refused(
+                rig.observer(),
+                caller,
+                destination,
+                KernelError::WrongTask,
+                || kernel.model_call(&intruder, run, policy, &appends[0], NO_LIMIT),
+            );
             let first = case.quote(case.first_prefix().len() + appends[0].len());
             let (before, puts) = (snapshot(rig.observer()), handle.blobs.puts().len());
             let below = Cost::from_billionths(first.billionths() - 1);
@@ -666,6 +754,13 @@ mod acceptance {
             assert_eq!(seen.len(), turns, "the hook ran inside each call");
             for (at, (sent, holds)) in seen.iter().enumerate() {
                 assert_eq!(sent, &calls[at], "the hook saw call {at} as logged");
+                let asked = (&sent.model, &sent.instructions, sent.max_output);
+                let policy = &case.policy;
+                let want = (&policy.model, &policy.instructions, policy.max_output);
+                assert_eq!(
+                    asked, want,
+                    "call {at} asks for the policy's model and limits"
+                );
                 let (bytes, offsets) = case.rebuilt(at as u64);
                 assert_eq!(
                     (bytes, offsets),
@@ -745,6 +840,131 @@ mod acceptance {
             assert!(bytes.ends_with(&winner) && !bytes.ends_with(&lost));
             assert!(case.entry(TraceLabel::Output, position).is_some());
             assert_eq!(case.entry(TraceLabel::Input, position + 1), None);
+
+            let moved = Case::new(case.policy.clone(), ROOMY);
+            let rig = &moved.rig;
+            let home = moved.compartment();
+            let elsewhere = CompartmentId::of(new_scope(rig, &moved.observer, ROOMY));
+            let (mut scope, version) = p5::scope_of(rig, moved.scope);
+            scope.authority = scope.authority.with_read(elsewhere);
+            rig.put(Record::Scope(scope));
+            let roomy = Cost::from_billionths(ROOMY);
+            moved.observer.cap(moved.scope, version + 1, roomy);
+            let handle = moved.handle();
+            let lease = handle.worker.lease(rig, moved.scope);
+            type Change = Box<dyn FnOnce(&mut tod_core::records::Task) + Send>;
+            let rewrite = |store: InMemoryRecordStore, task: TaskId, change: Change| {
+                move || {
+                    let row = store.get(&Key::Task(task)).unwrap().unwrap();
+                    let version = row.version();
+                    let Record::Task(mut held) = row.into_record() else {
+                        unreachable!("a task under a task key")
+                    };
+                    change(&mut held);
+                    let put = Transaction::new().put(Record::Task(held), Expect::Version(version));
+                    assert_eq!(store.commit(put), Ok(()), "the task row moves");
+                }
+            };
+            let to =
+                Box::new(move |task: &mut tod_core::records::Task| task.compartment = elsewhere);
+            handle.worker.hooked().after_get(
+                Key::Task(lease.task),
+                rewrite(rig.worker_store(), lease.task, to),
+            );
+            let jobs = [(rig.correlation(), Presence::Live)];
+            handle.kernel().begin_run(&lease, moved.run, &jobs).unwrap();
+            let outcome = handle.call(&moved, &lease, &appends[0]).unwrap();
+            assert!(matches!(outcome, ModelOutcome::Answered { .. }));
+            let blobs = rig.ports.ports().blob_store;
+            let labels = [
+                TraceLabel::Checkpoint,
+                TraceLabel::Input,
+                TraceLabel::Request,
+                TraceLabel::Output,
+            ];
+            for label in labels {
+                let entry = moved.entry(label, 0).expect("the turn's entry stands");
+                assert_eq!(
+                    entry.compartment, elsewhere,
+                    "{label:?}: the task's compartment"
+                );
+                let PayloadRef::Stored(hash) = entry.payload_ref else {
+                    panic!("a stored payload")
+                };
+                let held = (blobs.get(elsewhere, &hash), blobs.get(home, &hash));
+                assert!(
+                    matches!(held, (Ok(Some(_)), Ok(None))),
+                    "{label:?}: the blob stands in the task's compartment alone"
+                );
+            }
+            let instructions = ContentHash::of(&moved.policy.instruction_text);
+            let held = (
+                blobs.get(elsewhere, &instructions),
+                blobs.get(home, &instructions),
+            );
+            assert!(
+                matches!(held, (Ok(Some(_)), Ok(None))),
+                "the instruction text's blob"
+            );
+            assert!(
+                moved.spend().holds.is_empty(),
+                "the scope's row settled the turn"
+            );
+
+            let fled = Case::new(case.policy.clone(), ROOMY);
+            let rig = &fled.rig;
+            let other = new_scope(rig, &fled.observer, ROOMY);
+            let handle = fled.handle();
+            let lease = handle.worker.lease(rig, fled.scope);
+            handle.kernel().begin_run(&lease, fled.run, &[]).unwrap();
+            let to = Box::new(move |task: &mut tod_core::records::Task| task.scope = other);
+            handle.worker.hooked().after_get(
+                Key::Task(lease.task),
+                rewrite(rig.worker_store(), lease.task, to),
+            );
+            let answer = handle.call(&fled, &lease, &appends[0]);
+            assert_eq!(
+                answer,
+                Err(KernelError::Contended),
+                "the task moved under the quote"
+            );
+            for scope in [fled.scope, other] {
+                assert!(spend_of(rig, scope).is_none(), "no scope's row took a hold");
+            }
+            assert!(
+                fled.stand_in().calls().is_empty(),
+                "the moved turn sends nothing"
+            );
+            assert_eq!(fled.entry(TraceLabel::Input, 0), None);
+
+            let parked = Case::new(case.policy.clone(), ROOMY);
+            let rig = &parked.rig;
+            let handle = parked.handle();
+            let lease = handle.worker.lease(rig, parked.scope);
+            let (kernel, caller) = (handle.kernel(), handle.records());
+            let destination = &handle.worker.destination;
+            let states = [
+                (TaskState::Waiting, KernelError::IllegalTransition),
+                (TaskState::Cancelled, KernelError::TaskCancelled),
+            ];
+            for (state, want) in states {
+                let Record::Task(mut task) = rig.row(&Key::Task(lease.task)).into_record() else {
+                    unreachable!("a task under a task key")
+                };
+                task.state = state;
+                rig.put(Record::Task(task));
+                let policy = &parked.policy;
+                assert_refused(rig.observer(), caller, destination, want.clone(), || {
+                    kernel.begin_run(&lease, parked.run, &[])
+                });
+                assert_refused(rig.observer(), caller, destination, want, || {
+                    kernel.model_call(&lease, parked.run, policy, &appends[0], NO_LIMIT)
+                });
+            }
+            assert!(
+                parked.stand_in().calls().is_empty(),
+                "a refused lease sends nothing"
+            );
         }
 
         #[test]
@@ -762,7 +982,12 @@ mod acceptance {
                     (earlier, killed, text(&mut draws, "successor:"))
                 })
                 .collect();
+            let (mut plans_killed, mut plans_successor) = (Vec::new(), Vec::new());
             for (kill, (earlier, killed, successor)) in (1..=5).zip(plans) {
+                if kill == 1 {
+                    plans_killed.clone_from(&killed);
+                    plans_successor.clone_from(&successor);
+                }
                 let case = Case::new(policy.clone(), ROOMY);
                 let rig = &case.rig;
                 let (first, second) = (case.handle(), case.handle());
@@ -837,6 +1062,11 @@ mod acceptance {
                 let ModelOutcome::Answered { .. } = outcome.unwrap() else {
                     panic!("the successor's turn is answered")
                 };
+                assert_eq!(
+                    case.stand_in().calls().len(),
+                    logged + sent + 1,
+                    "kill {kill}: the successor sends once"
+                );
                 let (taken, before) = match kill {
                     1 | 2 => (p, prefix.clone()),
                     3 | 4 => (p + 1, [prefix.clone(), killed.clone()].concat()),
@@ -864,6 +1094,71 @@ mod acceptance {
                 let want: Vec<Cost> = if kill == 1 { vec![] } else { vec![hold] };
                 assert_eq!(left, want, "kill {kill}: the dead turn's hold still counts");
             }
+
+            let late = Case::new(policy.clone(), ROOMY);
+            let (first, second) = (late.handle(), late.handle());
+            let lease = first.worker.lease(&late.rig, late.scope);
+            first.kernel().begin_run(&lease, late.run, &[]).unwrap();
+            let (racer, raced_lease, run) = (second.worker.kernel.clone(), lease.clone(), late.run);
+            let (raced_policy, successor) = (late.policy.clone(), plans_successor.clone());
+            before_commit(&first.worker.store, 4, move || {
+                let outcome =
+                    racer.model_call(&raced_lease, run, &raced_policy, &successor, NO_LIMIT);
+                assert!(outcome.is_ok(), "the next turn is served: {outcome:?}");
+            });
+            let answer = first.call(&late, &lease, &plans_killed);
+            let refused = kind_alone(PortErrorKind::Refused);
+            assert_eq!(answer, Err(refused), "the late output meets the next input");
+            assert_eq!(late.stand_in().calls().len(), 2, "each turn sent once");
+            assert_eq!(
+                late.entry(TraceLabel::Output, 0),
+                None,
+                "the late output stands nowhere"
+            );
+            assert!(
+                late.spend().holds.is_empty(),
+                "the late turn settled by its outcome"
+            );
+            let (next, _) = late.rebuilt(1);
+            let want = next_prompt(
+                &[late.first_prefix(), plans_killed.clone()].concat(),
+                &plans_successor,
+            );
+            assert_eq!(next, want, "the next request leaves the late output out");
+            first.call(&late, &lease, b"third").unwrap();
+            assert!(
+                late.rebuilt(2).0.starts_with(&next),
+                "the third request keeps the second"
+            );
+
+            let planted = Case::new(policy, ROOMY);
+            let (first, second) = (planted.handle(), planted.handle());
+            let lease = first.worker.lease(&planted.rig, planted.scope);
+            first.kernel().begin_run(&lease, planted.run, &[]).unwrap();
+            planted
+                .stand_in()
+                .fail_next(ModelError::new(ModelFault::Server, "a placed fault"));
+            first.call(&planted, &lease, &plans_killed).unwrap();
+            let settled = planted.spend().settled;
+            before_commit(
+                &second.worker.store,
+                INPUT_COMMIT,
+                plant_output(&planted, 0),
+            );
+            let answer = second.call(&planted, &lease, &plans_successor);
+            assert_eq!(
+                answer,
+                Err(KernelError::Contended),
+                "a left-out output landed first"
+            );
+            assert_eq!(
+                planted.stand_in().calls().len(),
+                1,
+                "the refused turn sends nothing"
+            );
+            let spend = planted.spend();
+            assert_eq!((spend.holds.len(), spend.settled), (0, settled));
+            assert_eq!(planted.entry(TraceLabel::Input, 1), None);
         }
 
         #[test]
@@ -980,44 +1275,130 @@ mod acceptance {
             }
 
             // A failed fault write behind the send settles by the outcome, then returns the write's error.
-            let case = Case::new(policy, ROOMY);
+            for fault in [ModelFault::Server, ModelFault::Throttled] {
+                let case = Case::new(policy.clone(), ROOMY);
+                let handle = case.handle();
+                let lease = handle.worker.lease(&case.rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let name = fault.as_str().as_bytes();
+                let detail = "a blob store's own detail";
+                handle
+                    .blobs
+                    .fail_put_of(name, PortError::new(fault_kind, detail));
+                case.stand_in()
+                    .fail_next(ModelError::new(fault, "a placed fault"));
+                let answer = handle.call(&case, &lease, &fault_append);
+                assert_eq!(
+                    answer,
+                    Err(kind_alone(fault_kind)),
+                    "the write's error keeps its kind alone"
+                );
+                assert_eq!(
+                    handle.blobs.refused(),
+                    [ContentHash::of(name)],
+                    "the fault's put failed"
+                );
+                let calls = case.stand_in().calls();
+                assert_eq!(calls.len(), 1, "the turn was sent once");
+                let hold = case.quote(calls[0].prompt.len());
+                let spend = case.spend();
+                assert_eq!(
+                    (spend.holds.len(), spend.settled),
+                    (0, fault.charge(hold)),
+                    "{fault:?} settles at its charge"
+                );
+                let stands = [TraceLabel::Input, TraceLabel::Request, TraceLabel::Fault]
+                    .map(|label| case.entry(label, 0).is_some());
+                assert_eq!(
+                    stands,
+                    [true, true, false],
+                    "the input and the request stand, and no fault entry"
+                );
+            }
+            assert_ne!(
+                ModelFault::Server.charge(Cost::from_billionths(1)),
+                ModelFault::Throttled.charge(Cost::from_billionths(1)),
+                "the two classes charge apart"
+            );
+
+            for leg in ["instructions", "quote"] {
+                let case = Case::new(policy.clone(), ROOMY);
+                let handle = case.handle();
+                let lease = handle.worker.lease(&case.rig, case.scope);
+                let jobs = [(case.rig.correlation(), Presence::Live)];
+                handle.kernel().begin_run(&lease, case.run, &jobs).unwrap();
+                let detail = "a blob store's own detail";
+                let checkpoint = case.entry(TraceLabel::Checkpoint, 0).unwrap();
+                let (kind, want) = if leg == "instructions" {
+                    let text = &case.policy.instruction_text;
+                    handle
+                        .blobs
+                        .fail_put_of(text, PortError::new(put_kind, detail));
+                    (put_kind, ContentHash::of(text))
+                } else {
+                    let want = ContentHash::of(&case.payload(&checkpoint));
+                    handle.blobs.fail_next_get(PortError::new(get_kind, detail));
+                    (get_kind, want)
+                };
+                let answer = handle.call(&case, &lease, &put_append);
+                assert_eq!(answer, Err(kind_alone(kind)), "the {leg} leg");
+                assert_eq!(handle.blobs.refused(), [want], "the {leg} leg's blob");
+                let spend =
+                    spend_of(&case.rig, case.scope).map(|(row, _)| (row.holds, row.settled));
+                let reserved = (leg == "instructions").then_some((vec![], NOTHING));
+                assert_eq!(spend, reserved, "the {leg} leg holds nothing");
+                assert!(
+                    case.stand_in().calls().is_empty(),
+                    "the {leg} leg sends nothing"
+                );
+                assert_eq!(case.entry(TraceLabel::Input, 0), None);
+            }
+            let case = Case::new(policy.clone(), ROOMY);
             let handle = case.handle();
             let lease = handle.worker.lease(&case.rig, case.scope);
-            handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
-            let name = ModelFault::Server.as_str().as_bytes();
             let detail = "a blob store's own detail";
             handle
                 .blobs
-                .fail_put_of(name, PortError::new(fault_kind, detail));
-            case.stand_in()
-                .fail_next(ModelError::new(ModelFault::Server, "a placed fault"));
-            let answer = handle.call(&case, &lease, &fault_append);
-            assert_eq!(
-                answer,
-                Err(kind_alone(fault_kind)),
-                "the write's error keeps its kind alone"
-            );
-            assert_eq!(
-                handle.blobs.refused(),
-                [ContentHash::of(name)],
-                "the fault's put failed"
-            );
-            let calls = case.stand_in().calls();
-            assert_eq!(calls.len(), 1, "the turn was sent once");
-            let hold = case.quote(calls[0].prompt.len());
-            let spend = case.spend();
-            assert_eq!(
-                (spend.holds.len(), spend.settled),
-                (0, hold),
-                "the server fault settles at its hold"
-            );
-            let stands = [TraceLabel::Input, TraceLabel::Request, TraceLabel::Fault]
-                .map(|label| case.entry(label, 0).is_some());
-            assert_eq!(
-                stands,
-                [true, true, false],
-                "the input and the request stand, and no fault entry"
-            );
+                .fail_put_of(b"", PortError::new(put_kind, detail));
+            let begun = handle.kernel().begin_run(&lease, case.run, &[]);
+            assert_eq!(begun, Err(kind_alone(put_kind)), "begin_run keeps the kind");
+            assert_eq!(handle.blobs.refused(), [ContentHash::of(b"")]);
+            assert_eq!(case.entry(TraceLabel::Checkpoint, 0), None);
+
+            for shifted in [false, true] {
+                let case = Case::new(policy.clone(), ROOMY);
+                let handle = case.handle();
+                let lease = handle.worker.lease(&case.rig, case.scope);
+                let jobs = [(case.rig.correlation(), Presence::Live)];
+                handle.kernel().begin_run(&lease, case.run, &jobs).unwrap();
+                let instructions = ContentHash::of(&case.policy.instruction_text);
+                let id = |label| EvidenceRef::Trace(run_entry_id(case.run, label, 0));
+                let (checkpoint, input) = (id(TraceLabel::Checkpoint), id(TraceLabel::Input));
+                let prompt = next_prompt(&case.first_prefix(), &get_append);
+                let mut parts = vec![EvidenceRef::Blob(instructions), checkpoint, input];
+                let (breakpoints, bytes) = if shifted {
+                    (vec![2, 3], prompt)
+                } else {
+                    parts.push(input);
+                    (vec![1, 4], [prompt, get_append.clone()].concat())
+                };
+                let request = run_entry_id(case.run, TraceLabel::Request, 0);
+                let replace = replace_request(&case, request, parts, breakpoints, &bytes);
+                handle
+                    .worker
+                    .hooked()
+                    .before_get(Key::TraceEntry(request), replace);
+                let answer = handle.call(&case, &lease, &get_append);
+                let leg = if shifted {
+                    "a shifted cut"
+                } else {
+                    "a longer request"
+                };
+                assert_eq!(answer, Err(KernelError::Contended), "{leg}");
+                assert!(case.stand_in().calls().is_empty(), "{leg} sends nothing");
+                let spend = case.spend();
+                assert_eq!((spend.holds.len(), spend.settled), (0, NOTHING), "{leg}");
+            }
         }
 
         #[test]

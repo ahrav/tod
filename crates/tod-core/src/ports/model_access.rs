@@ -435,10 +435,12 @@ pub fn conformance(model: &dyn ModelAccess, requests: [&[u8]; 2], run: u64) {
     );
 }
 
-/// Callers supply two distinct `requests` that `model` can answer. The suite calls under the three correlation
-/// ids it mints from `run` with the draws `0x8000`, `0x8001` and `0x8002`, so a caller over a shared adapter
-/// passes a fresh `run` to each invocation of the suite. It also submits under those ids, to check that `submit`
-/// and `call` keep separate histories.
+/// Callers supply two distinct `requests` that `model` can answer, and `model` accepts `requests[0].prompt` as a
+/// payload of `submit`. The suite derives three correlation ids from `run` using draws `0x8000`, `0x8001` and
+/// `0x8002`, so a caller over a shared adapter passes a fresh `run` to each invocation of the suite. It also
+/// submits that payload under each of the three ids. Suite diagnostics use these rule numbers: 1, equal quotes;
+/// 2, a fresh id answered within its quote; 3, a spent id answered `Invalid`; 4, separate histories of `submit`
+/// and `call`.
 ///
 /// # Panics
 ///
@@ -518,25 +520,24 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
     }
 }
 
-/// The suite of the one face of `call`'s point 2 that the trait shows: `model` answers `request`, which it can
-/// answer, once with no breakpoint and once with offsets that pass the prompt and fall, each under a fresh id and
-/// within its quote, and refuses neither. The instruction role itself is outside what a caller observes.
-/// It calls under the two correlation ids it mints from `run` with the draws `0x8100` and `0x8101`, so a caller over
-/// a shared adapter passes a fresh `run` to each invocation.
+/// For an answerable `request`, the suite checks that `call` answers within the quote for four breakpoint shapes:
+/// empty, rising past the prompt's length, falling within a nonempty prompt, and falling after exceeding the
+/// prompt's length. The suite derives ids from `run` using draws starting at `0x8100`, so a caller over a shared
+/// adapter passes a fresh `run` to each invocation.
 ///
 /// # Panics
 ///
 /// `conformance_offsets` panics at the first such request the adapter refuses or answers above its quote.
 pub fn conformance_offsets(model: &dyn ModelAccess, request: &ModelRequest<'_>, run: u64) {
-    let past = request.prompt.len() as u64 + 1;
-    let falling = [past, 0];
-    let shapes: [&[u64]; 2] = [&[], &falling];
-    let quote = model.quote(
-        request.model,
-        request.prompt.len() as u64,
-        request.max_output,
-    );
-    for (draw, breakpoints) in [0x8100, 0x8101].into_iter().zip(shapes) {
+    let len = request.prompt.len() as u64;
+    let (rising_past, falling, mixed) = ([0, len + 1], [len, 0], [len + 1, 0]);
+    let mut shapes: Vec<&[u64]> = vec![&[], &rising_past];
+    if len > 0 {
+        shapes.push(&falling);
+    }
+    shapes.push(&mixed);
+    let quote = model.quote(request.model, len, request.max_output);
+    for (draw, breakpoints) in (0x8100..).zip(shapes) {
         let correlation =
             CorrelationId::mint(Timestamp::from_millis(0), (u128::from(run) << 16) | draw)
                 .expect("time 0 lies inside the id range");
@@ -1038,6 +1039,8 @@ mod tests {
         SharedHistory,
         RefusesUnmarked,
         RefusesIrregular,
+        RefusesFalling,
+        RefusesPast,
     }
 
     struct Flawed {
@@ -1081,7 +1084,9 @@ mod tests {
                 | Flaw::FirstCostAboveQuote
                 | Flaw::SharedHistory
                 | Flaw::RefusesUnmarked
-                | Flaw::RefusesIrregular => ids.contains(&correlation),
+                | Flaw::RefusesIrregular
+                | Flaw::RefusesFalling
+                | Flaw::RefusesPast => ids.contains(&correlation),
                 Flaw::HighestIdSpent => ids.last().is_some_and(|top| correlation <= *top),
                 Flaw::LowestIdSpent => ids.first().is_some_and(|low| correlation >= *low),
                 Flaw::RequestKeyed => prompts.contains(request.prompt),
@@ -1095,14 +1100,15 @@ mod tests {
                 };
                 return Err(ModelError::new(class, "spent"));
             }
-            let marked = request
-                .breakpoints
-                .is_sorted()
-                .then_some(request.breakpoints.last())
-                .is_some_and(|last| last.is_none_or(|&last| last <= request.prompt.len() as u64));
+            let len = request.prompt.len() as u64;
+            let inside = request.breakpoints.iter().all(|&offset| offset <= len);
+            let sorted = request.breakpoints.is_sorted();
+            let marked = sorted && inside;
             let refused = match self.flaw {
                 Flaw::RefusesUnmarked => request.breakpoints.is_empty(),
                 Flaw::RefusesIrregular => !marked,
+                Flaw::RefusesFalling => !sorted && inside,
+                Flaw::RefusesPast => sorted && !inside,
                 _ => false,
             };
             if refused {
@@ -1196,7 +1202,9 @@ mod tests {
         conformance_offsets(&InMemoryModelAccess::default(), &request, 1);
         for (flaw, shape) in [
             (Flaw::RefusesUnmarked, "[]"),
-            (Flaw::RefusesIrregular, "[6, 0]"),
+            (Flaw::RefusesIrregular, "[0, 6]"),
+            (Flaw::RefusesFalling, "[5, 0]"),
+            (Flaw::RefusesPast, "[0, 6]"),
         ] {
             let adapter = flawed(flaw);
             let payload = catch_unwind(AssertUnwindSafe(|| {

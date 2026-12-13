@@ -2,28 +2,54 @@
 Area: Kernel verbs
 
 Decision 13 of the specification in issue 72. `Kernel::model_call(lease, run, policy, append, limit)`, in
-`crates/tod-kernel/src/model/`, is a host verb and the one caller of `ModelAccess::call` and `quote`. A caller
-with no limit passes the largest `Cost`.
+`crates/tod-kernel/src/model/`, is a host verb and the one caller of `ModelAccess::call` and `quote`. It adds one
+verb of the run's side to "Fifteen verbs on one handle, split between the run and the host"
+(`7-fifteen-verbs-on-one-handle-split-between-the-run-and-the-ho.md`): the host calls it under the run's lease,
+whose read comes first. A caller with no limit passes the largest `Cost`.
+
+- **The caller's duties.** The caller mints a fresh `run` for each run of a task, and makes a run's turns one after
+  another. The prefix guarantee of decision 14 holds for such turns under one instruction text: the later request
+  starts with the earlier whole. A changed instruction text changes the request's first part, and the instruction
+  version records the change (the policy's entry). A byte prefix is what the path keeps; whether a provider serves
+  it from a cache is the provider's.
+- **Whose entries.** Every entry the path reads at one of the run's derived ids (the checkpoint, an input, an
+  output) must name the lease's task, the run and the label of its id. An entry there that names another is
+  `WrongTask`, before the quote and before any write.
 
 - **The request.** Its parts are the instruction text, a blob part, then trace entries: the run's checkpoint, each
   earlier turn's input and, where it stands, its output, in order, then the new input. A fault entry is never a
   part. The manifest's breakpoints are the part counts 1 and the part count, so the request that `call` takes
   holds the instruction text's length and the request's length as end offsets.
 - **The steps and their commits.** The lease read comes first, as in `begin_run`; a missing checkpoint is
-  `NotFound` of its key. The position is the first with no input entry, by key reads. The path reads the stored
-  parts once, joins them with the instruction text and `append` for the request's length and hash, and quotes the
-  policy's model, that length and the output limit; above `limit` it returns `OverLimit` with nothing written and
-  no id minted. Then: commit 1, `reserve_spend` under a correlation id minted for the turn, whose refusal is
-  returned as given; commit 2, the input entry, after the instruction text and `append` are put into the task
-  row's compartment; commit 3, the request entry, through a form of `record_model_request` at the derived id with
-  the same checks, then the rebuild of that entry and one send of the rebuilt bytes; commit 4, the output entry
+  `NotFound` of its key. The position is the first with no input entry, by key reads. The path reads each stored
+  part once and feeds the instruction text, the parts and `append` in order to an incremental hash and a checked
+  length sum, so the only whole copy of the request is the rebuild's; it quotes the policy's model, that length and
+  the output limit, and above `limit` it returns `OverLimit` with nothing written and no id minted. Then: commit 1,
+  the reservation under a correlation id minted for the turn, with `reserve_spend`'s refusals returned as given,
+  in the scope of the task row the quote read: each plan of the reservation reads the task again, and a task found
+  in another scope or compartment is `Contended` before any write, so the hold and both settles name one scope;
+  commit 2, the input entry, after the instruction text and `append` are put into the task row's compartment;
+  commit 3, the request entry, through a form of `record_model_request` at the derived id with the same checks,
+  then the rebuild of that entry. The rebuilt prompt is sent once, and only where it is the request the turn
+  quoted: its length, its whole hash, and its cuts at the instruction text's length and the request's length.
+  Otherwise the turn is `Contended`, settles at nothing and sends nothing. This binds the bytes and cuts of this
+  send; trace rows stay writable by a versioned put at the store, which decision 39 leaves to a later port change; commit 4, the output entry
   (the answer's cost, the model that served, the policy's instruction version) or the fault entry (the charge,
   the class's fixed name from `ModelFault::as_str`, the policy's two versions); commit 5, the settle by the charge,
   the answer's cost or `ModelFault::charge` of the hold.
+- **A late output and the next input exclude each other.** The input commit of a turn checks that each output its
+  request leaves out is still absent, and an output commit checks that the next position's input is still absent.
+  Of an output whose commit landed late and the next turn's input, the first to commit stands: an input that meets
+  a left-out output settles at nothing, sends nothing and returns `Contended`, so a new call rebuilds with the
+  output; an output that meets the next input settles by the outcome and returns the refused kind with an empty
+  detail, and that output never enters a later prefix. A fault entry is no part and takes no check.
 - **Every return after commit 1 settles once.** A failed put, write or rebuild before the send settles at nothing
   and returns its error, and the input stays where it was written. A failed output or fault write settles by the
   outcome and then returns the write's error. A failed settle returns the outcome with the hold's amount as its
-  charge, and the hold stays. A kill leaves its hold, which counts until a settle: the store's kill refuses the
+  charge. A settle refused before it applied leaves the hold; a settle answered `Unavailable` may have applied, so
+  the row holds either the hold or the charge, and the outcome's amount is the conservative one in both cases. A
+  hold that an outside writer removed before the settle is settled as no hold, and the outcome reports the
+  charge the outcome asked for. A kill leaves its hold, which counts until a settle: the store's kill refuses the
   handle's own settle too.
 - **The lost position, by design.** A turn whose input id another turn took first has lost its position: it
   settles at nothing, writes no trace entry and returns `Contended`, and a new call takes the next position. It
@@ -32,8 +58,11 @@ with no limit passes the largest `Cost`.
 - **A port error's kind, never its detail (decision 18).** A port failure of a trace write, a part read or a
   rebuild, and every failed blob put or get the two verbs make themselves, is
   `KernelError::Trace(TraceError::Port(PortError::new(kind, "")))`; every other trace refusal stands as the trace
-  gives it. An error of `reserve_spend` or `settle_spend` is returned as that verb gives it. A failed key read of
-  an entry is `Unavailable`, as the kernel's `load` answers. A fault's detail reaches no record, blob, payload or
+  gives it. A refusal of the reservation is returned as `reserve_spend` gives it. A `settle_spend` error never
+  reaches the caller: before the send the path drops it and returns the earlier error, and after the send it
+  becomes the hold's amount as the charge. A failed key read of the checkpoint or of a position's entries is
+  `Unavailable`, as the kernel's `load` answers. The trace's own methods (`record_trace`, `record_model_request`,
+  `rebuild_prompt`) keep returning the adapter's detail; the kind alone is the model path's rule. A fault's detail reaches no record, blob, payload or
   outcome. The base holds no relay, so no relay arm is added.
 - **The host parses no byte a run supplied.** The two verbs decide from their typed arguments, the port's typed
   answer (the stop reason, the cost, the model that served, the fault's class) and stored rows. They hash, measure,

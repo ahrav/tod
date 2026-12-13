@@ -1,11 +1,13 @@
 //! `model_call` is the kernel's one caller of `ModelAccess::call`. It reserves the quoted cost before it sends,
 //! sends the bytes the trace rebuilds from the run's stored entries, and settles the hold after the send.
 
+use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelRequest};
 use tod_core::records::{
-    ContentHash, CorrelationId, Cost, EvidenceRef, Key, RunId, Task, TraceEntry, TraceId,
+    ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Key, RunId, ScopeId, Task,
+    TraceEntry, TraceId,
 };
-use tod_core::trace::{Manifest, TraceContext, TraceError, TraceLabel, TracePayload, run_entry_id};
+use tod_core::trace::{Manifest, TraceContext, TraceError, TraceLabel, run_entry_id};
 use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy};
 
 use crate::trace::{Written, kind_only};
@@ -13,23 +15,68 @@ use crate::{Kernel, KernelError};
 
 const NOTHING: Cost = Cost::from_billionths(0);
 
+struct History {
+    position: u64,
+    parts: Vec<EvidenceRef>,
+    absent: Vec<TraceId>,
+}
+
+fn grown(len: u64, more: usize) -> Result<u64, KernelError> {
+    u64::try_from(more)
+        .ok()
+        .and_then(|more| len.checked_add(more))
+        .ok_or(KernelError::OutOfRange)
+}
+
 impl Kernel {
-    /// One model turn of `run` under the host's `policy`, with `append` as the run's bytes for this turn; a
-    /// caller with no limit passes the largest `Cost`. The lease read of `renew` comes first, in its order, and
-    /// a run with no checkpoint is `NotFound` of the checkpoint's key. The turn takes the first position with no
-    /// input entry, found by key reads. Its request is the instruction text, the checkpoint, each earlier turn's
-    /// input and output in order, then `append`. A quote of the policy's model, the request's length and the
-    /// output limit above `limit` returns `OverLimit` with nothing written.
-    ///
-    /// `reserve_spend` then holds the quote under a correlation id minted for the turn, and its refusal is
-    /// returned as given. The input entry, the request entry and the rebuild of that entry's prompt follow, and
-    /// `call` sends the rebuilt bytes. The output entry holds the answer's cost and the model that served; a
-    /// fault entry holds the class's fixed name and its charge. Each return after the reservation settles the
-    /// hold once: at nothing where `call` did not run, by the outcome where it did. A turn whose input id
-    /// another turn took returns `Contended`, and a failed settle returns the outcome with the hold's amount as
-    /// its charge. A port failure of a write or a read keeps its kind alone, with an empty detail, and a failed
-    /// key read is `Unavailable`. The verb decides from typed values and stored rows: `append`, an output and a
-    /// stored part are bytes it hashes, measures, stores and sends.
+    pub(crate) fn run_entry(
+        &self,
+        id: TraceId,
+        task: &Task,
+        run: RunId,
+        label: TraceLabel,
+    ) -> Result<bool, KernelError> {
+        match self.load::<TraceEntry>(&Key::TraceEntry(id))? {
+            None => Ok(false),
+            Some((entry, _))
+                if entry.task == task.id && entry.run == run && entry.kind == label.kind() =>
+            {
+                Ok(true)
+            }
+            Some(_) => Err(KernelError::WrongTask),
+        }
+    }
+
+    fn history(
+        &self,
+        task: &Task,
+        run: RunId,
+        checkpoint: TraceId,
+    ) -> Result<History, KernelError> {
+        let mut history = History {
+            position: 0,
+            parts: vec![EvidenceRef::Trace(checkpoint)],
+            absent: Vec::new(),
+        };
+        loop {
+            let position = history.position;
+            let input = run_entry_id(run, TraceLabel::Input, position);
+            if !self.run_entry(input, task, run, TraceLabel::Input)? {
+                return Ok(history);
+            }
+            history.parts.push(EvidenceRef::Trace(input));
+            let output = run_entry_id(run, TraceLabel::Output, position);
+            if self.run_entry(output, task, run, TraceLabel::Output)? {
+                history.parts.push(EvidenceRef::Trace(output));
+            } else {
+                history.absent.push(output);
+            }
+            history.position = position.checked_add(1).ok_or(KernelError::OutOfRange)?;
+        }
+    }
+
+    /// If the quote exceeds `limit`, `model_call` returns `ModelOutcome::OverLimit` before it reserves.
+    /// Setting `limit` to the largest `Cost` admits every quote.
     pub fn model_call(
         &self,
         lease: &Lease,
@@ -40,79 +87,53 @@ impl Kernel {
     ) -> Result<ModelOutcome, KernelError> {
         let (task, _) = self.running(lease)?;
         let checkpoint = run_entry_id(run, TraceLabel::Checkpoint, 0);
-        if !self.entry_stands(checkpoint)? {
+        if !self.run_entry(checkpoint, &task, run, TraceLabel::Checkpoint)? {
             return Err(KernelError::NotFound(Key::TraceEntry(checkpoint)));
         }
-        let (position, stored) = self.history(run, checkpoint)?;
-        let mut prompt = policy.instruction_text.clone();
-        for (index, part) in stored.iter().enumerate() {
-            // The instruction text is part 0 of the manifest `Turn::send` builds, so a refusal names part
-            // `index + 1`, as a rebuild of that manifest names it.
+        let history = self.history(&task, run, checkpoint)?;
+        let mut hasher = ContentHasher::default();
+        hasher.update(&policy.instruction_text);
+        let mut len = policy.instruction_text.len() as u64;
+        for (index, part) in history.parts.iter().enumerate() {
+            // The instruction text is part 0 of the manifest, so a refusal names part `index + 1`.
             let bytes = self.read_part(task.compartment, index + 1, part);
-            prompt.extend(bytes.map_err(kind_only)?);
+            let bytes = bytes.map_err(kind_only)?;
+            hasher.update(&bytes);
+            len = grown(len, bytes.len())?;
         }
-        prompt.extend_from_slice(append);
-        let len = prompt.len() as u64;
+        hasher.update(append);
+        let len = grown(len, append.len())?;
         let model = &self.ports.model_access;
         let hold = model.quote(&policy.model, len, policy.max_output);
         if hold > limit {
             return Ok(ModelOutcome::OverLimit);
         }
-        let hash = ContentHash::of(&prompt);
-        drop(prompt);
+        let hash = hasher.finish();
         let correlation = self.mint(CorrelationId::mint)?;
-        self.reserve_spend(lease, correlation, hold)?;
+        let placed = Some((task.scope, task.compartment));
+        let scope = self.reserve_placed(lease, correlation, hold, placed)?;
         let turn = Turn {
             kernel: self,
             task: &task,
             run,
             policy,
-            position,
+            position: history.position,
             correlation,
+            scope,
             hold,
         };
-        match turn.send(stored, append, len, hash) {
+        match turn.send(history, append, len, hash) {
             Ok(sent) => turn.settle(sent),
             Err(error) => {
-                let _ = self.settle_spend(task.scope, correlation, NOTHING);
+                let _ = self.settle_spend(scope, correlation, NOTHING);
                 Err(error)
             }
         }
     }
-
-    /// The turn's position, the first with no input entry, and the stored parts of a request at it: the
-    /// checkpoint, then each earlier turn's input and, where it stands, its output.
-    fn history(
-        &self,
-        run: RunId,
-        checkpoint: TraceId,
-    ) -> Result<(u64, Vec<EvidenceRef>), KernelError> {
-        let mut parts = vec![EvidenceRef::Trace(checkpoint)];
-        let mut position = 0;
-        loop {
-            let input = run_entry_id(run, TraceLabel::Input, position);
-            if !self.entry_stands(input)? {
-                return Ok((position, parts));
-            }
-            parts.push(EvidenceRef::Trace(input));
-            let output = run_entry_id(run, TraceLabel::Output, position);
-            if self.entry_stands(output)? {
-                parts.push(EvidenceRef::Trace(output));
-            }
-            position = position.checked_add(1).ok_or(KernelError::OutOfRange)?;
-        }
-    }
-
-    /// Whether a trace entry stands at `id`, by a key read; a failed read is `Unavailable`.
-    pub(crate) fn entry_stands(&self, id: TraceId) -> Result<bool, KernelError> {
-        Ok(self.load::<TraceEntry>(&Key::TraceEntry(id))?.is_some())
-    }
 }
 
-/// The one send's result: the call ran, and this is its answer or its fault.
 type Reply = Result<ModelAnswer, ModelError>;
 
-/// A turn whose hold stands under `correlation`, with what its entries and its settle need.
 struct Turn<'a> {
     kernel: &'a Kernel,
     task: &'a Task,
@@ -120,6 +141,7 @@ struct Turn<'a> {
     policy: &'a ModelPolicy,
     position: u64,
     correlation: CorrelationId,
+    scope: ScopeId,
     hold: Cost,
 }
 
@@ -136,11 +158,9 @@ impl Turn<'_> {
         run_entry_id(self.run, label, self.position)
     }
 
-    /// Puts the instruction text, writes the input entry and the request entry, rebuilds the request entry's
-    /// prompt and sends those bytes.
     fn send(
         &self,
-        mut parts: Vec<EvidenceRef>,
+        history: History,
         append: &[u8],
         len: u64,
         hash: ContentHash,
@@ -152,8 +172,9 @@ impl Turn<'_> {
             .put(self.task.compartment, &policy.instruction_text)
             .map_err(|error| kind_only(TraceError::Port(error)))?;
         let (input, context) = (self.id(TraceLabel::Input), self.context(NOTHING));
-        let payload = TracePayload::Bytes(append.to_vec());
-        taken(kernel.write_entry_at(input, &context, TraceLabel::Input.kind(), payload))?;
+        let kind = TraceLabel::Input.kind();
+        taken(kernel.write_entry_at(input, &context, kind, append, &history.absent))?;
+        let mut parts = history.parts;
         parts.insert(0, EvidenceRef::Blob(instructions));
         parts.push(EvidenceRef::Trace(input));
         let count = parts.len() as u64;
@@ -162,6 +183,13 @@ impl Turn<'_> {
         let request = self.id(TraceLabel::Request);
         taken(kernel.record_request_at(request, &context, &manifest))?;
         let prompt = kernel.rebuild(request).map_err(kind_only)?;
+        let cut = policy.instruction_text.len() as u64;
+        let quoted = prompt.bytes().len() as u64 == len
+            && prompt.breakpoint_offsets() == [cut, len]
+            && ContentHash::of(prompt.bytes()) == hash;
+        if !quoted {
+            return Err(KernelError::Contended);
+        }
         let sent = ModelRequest {
             prompt: prompt.bytes(),
             breakpoints: prompt.breakpoint_offsets(),
@@ -172,30 +200,43 @@ impl Turn<'_> {
         Ok(kernel.ports.model_access.call(self.correlation, &sent))
     }
 
-    /// Records the output or the fault entry, settles the hold by the outcome, and returns the outcome.
     fn settle(&self, sent: Reply) -> Result<ModelOutcome, KernelError> {
-        let (label, context, payload) = match &sent {
+        let kernel = self.kernel;
+        let next = self.position.checked_add(1);
+        let next: Vec<TraceId> = next
+            .map(|next| run_entry_id(self.run, TraceLabel::Input, next))
+            .into_iter()
+            .collect();
+        let (label, context, payload, absent) = match &sent {
             Ok(answer) => {
                 let mut context = self.context(answer.cost);
                 context.model_version = Some(answer.model.clone());
-                (TraceLabel::Output, context, answer.output.clone())
+                let payload = answer.output.as_slice();
+                (TraceLabel::Output, context, payload, next.as_slice())
             }
             Err(error) => {
                 let fault = error.fault();
-                let name = fault.as_str().as_bytes().to_vec();
+                let context = self.context(fault.charge(self.hold));
                 (
                     TraceLabel::Fault,
-                    self.context(fault.charge(self.hold)),
-                    name,
+                    context,
+                    fault.as_str().as_bytes(),
+                    &[][..],
                 )
             }
         };
-        let (kernel, asked) = (self.kernel, context.cost);
-        let payload = TracePayload::Bytes(payload);
-        let wrote = kernel.write_entry_at(self.id(label), &context, label.kind(), payload);
-        // The hold settles by the outcome whatever the write did, and only then does a failed write return.
-        let settled = kernel.settle_spend(self.task.scope, self.correlation, asked);
-        taken(wrote)?;
+        let asked = context.cost;
+        let wrote = kernel.write_entry_at(self.id(label), &context, label.kind(), payload, absent);
+        // `settle` attempts to charge the hold for the outcome before returning a trace-write error.
+        let settled = kernel.settle_spend(self.scope, self.correlation, asked);
+        match wrote.map_err(kind_only)? {
+            Written::New => {}
+            Written::Taken => return Err(KernelError::Contended),
+            Written::Guarded => {
+                let refused = PortError::new(PortErrorKind::Refused, "");
+                return Err(KernelError::Trace(TraceError::Port(refused)));
+            }
+        }
         let charge = if settled.is_ok() { asked } else { self.hold };
         Ok(match sent {
             Ok(answer) => ModelOutcome::Answered {
@@ -211,10 +252,9 @@ impl Turn<'_> {
     }
 }
 
-/// A write at a derived id that another turn took first is `Contended`; a port failure keeps its kind alone.
 fn taken(written: Result<Written, TraceError>) -> Result<(), KernelError> {
     match written.map_err(kind_only)? {
         Written::New => Ok(()),
-        Written::Taken => Err(KernelError::Contended),
+        Written::Taken | Written::Guarded => Err(KernelError::Contended),
     }
 }

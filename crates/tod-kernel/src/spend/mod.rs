@@ -3,7 +3,8 @@
 
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
-    Admit, Alert, CorrelationId, Cost, Hold, Key, Note, Scope, ScopeId, Settle, Spend,
+    Admit, Alert, CompartmentId, CorrelationId, Cost, Hold, Key, Note, Scope, ScopeId, Settle,
+    Spend,
 };
 use tod_core::verbs::Lease;
 
@@ -29,8 +30,25 @@ impl Kernel {
         correlation: CorrelationId,
         amount: Cost,
     ) -> Result<(), KernelError> {
+        self.reserve_placed(lease, correlation, amount, None)
+            .map(|_| ())
+    }
+
+    /// `reserve_spend`, with each plan's read of the task also checked against `placed`, the scope and the
+    /// compartment the caller quoted from: a task found elsewhere is `Contended` before any write. It returns
+    /// the scope whose spend row took the hold.
+    pub(crate) fn reserve_placed(
+        &self,
+        lease: &Lease,
+        correlation: CorrelationId,
+        amount: Cost,
+        placed: Option<(ScopeId, CompartmentId)>,
+    ) -> Result<ScopeId, KernelError> {
         self.attempt(|| {
             let (task, _) = self.running(lease)?;
+            if placed.is_some_and(|placed| placed != (task.scope, task.compartment)) {
+                return Err(KernelError::Contended);
+            }
             let scope_key = Key::Scope(task.scope);
             let (scope, vs) = self.fetch::<Scope>(scope_key.clone())?;
             if !scope.is_well_formed() {
@@ -52,7 +70,7 @@ impl Kernel {
                 Admit::Held => Err(KernelError::IllegalTransition),
                 Admit::Admitted(grown) => {
                     let put = fenced.put(Record::Spend(grown), expect);
-                    Ok(Plan::Commit(put, Ok(())))
+                    Ok(Plan::Commit(put, Ok(task.scope)))
                 }
                 Admit::OverCap => {
                     let alert = Alert::Budget {

@@ -40,7 +40,7 @@ impl Kernel {
         context: &TraceContext,
         manifest: &Manifest,
     ) -> Result<TraceId, KernelError> {
-        let payload = self.checked_manifest(context, manifest)?;
+        let payload = TracePayload::Bytes(self.checked_manifest(context, manifest)?);
         Ok(self.write_entry(context, TraceLabel::Request.kind(), payload)?)
     }
 
@@ -52,8 +52,8 @@ impl Kernel {
         context: &TraceContext,
         manifest: &Manifest,
     ) -> Result<Written, TraceError> {
-        let payload = self.checked_manifest(context, manifest)?;
-        self.write_entry_at(id, context, TraceLabel::Request.kind(), payload)
+        let bytes = self.checked_manifest(context, manifest)?;
+        self.write_entry_at(id, context, TraceLabel::Request.kind(), &bytes, &[])
     }
 
     /// The manifest's bytes, after every part reads in the context's compartment and the parts' summed length
@@ -62,14 +62,14 @@ impl Kernel {
         &self,
         context: &TraceContext,
         manifest: &Manifest,
-    ) -> Result<TracePayload, TraceError> {
+    ) -> Result<Vec<u8>, TraceError> {
         let bytes = manifest.to_bytes().map_err(TraceError::MalformedManifest)?;
         let mut actual: u128 = 0;
         for (index, part) in manifest.parts().iter().enumerate() {
             actual += self.read_part(context.compartment, index, part)?.len() as u128;
         }
         manifest.check_len(actual)?;
-        Ok(TracePayload::Bytes(bytes))
+        Ok(bytes)
     }
 
     /// Rebuilds a request's prompt from the stores of the entry's own compartment and returns it only when every
@@ -169,20 +169,29 @@ impl Kernel {
         Ok(id)
     }
 
-    /// `record_trace` at `id` in place of a minted id. A conflict on the entry's own key is `Written::Taken`; every
-    /// other failure is refused as `record_trace` refuses it.
+    /// `record_trace` of `bytes` at `id` in place of a minted id, committed with a check that each entry of
+    /// `absent` is still absent. A conflict on the entry's own key is `Written::Taken`, a conflict on an entry
+    /// of `absent` is `Written::Guarded`, and every other failure is refused as `record_trace` refuses it.
     pub(crate) fn write_entry_at(
         &self,
         id: TraceId,
         context: &TraceContext,
         kind: TraceKind,
-        payload: TracePayload,
+        bytes: &[u8],
+        absent: &[TraceId],
     ) -> Result<Written, TraceError> {
-        let payload_ref = self.payload_ref(context, payload)?;
-        let put = self.entry_put(id, context, kind, payload_ref)?;
+        let payload_ref =
+            PayloadRef::Stored(self.ports.blob_store.put(context.compartment, bytes)?);
+        let put = absent.iter().fold(
+            self.entry_put(id, context, kind, payload_ref)?,
+            |put, &guard| put.check(Key::TraceEntry(guard), Expect::Absent),
+        );
         match self.ports.record_store.commit(put) {
             Ok(()) => Ok(Written::New),
             Err(CommitError::Conflict(key)) if key == Key::TraceEntry(id) => Ok(Written::Taken),
+            Err(CommitError::Conflict(Key::TraceEntry(guard))) if absent.contains(&guard) => {
+                Ok(Written::Guarded)
+            }
             Err(error) => Err(commit_refusal(error)),
         }
     }
@@ -227,11 +236,13 @@ impl Kernel {
     }
 }
 
-/// What a write at a given id did: committed the entry, or met the entry's key already taken.
+/// What a write at a given id did: committed the entry, met the entry's key already taken, or met an entry
+/// it checked for absence standing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Written {
     New,
     Taken,
+    Guarded,
 }
 
 /// `Conflict`, `Fenced` and `Invalid` leave every record unchanged, so they are `Refused`. `Unavailable` can be a
