@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -31,28 +30,37 @@ fn cost(billionths: u64) -> Cost {
     Cost::from_billionths(billionths)
 }
 
+fn stream(label: &str) -> Stream {
+    Stream::new(tod_seed(), label)
+}
+
 struct Case {
     rig: Rig,
     observer: Observer,
-    stream: RefCell<Stream>,
 }
 
 impl Case {
-    fn new(label: &str) -> Self {
-        let seed = tod_seed();
+    fn new() -> Self {
         Self {
             rig: Rig::new(),
             observer: Observer::default(),
-            stream: RefCell::new(Stream::new(seed, label)),
         }
-    }
-
-    fn between(&self, low: u64, high: u64) -> u64 {
-        self.stream.borrow_mut().between(low, high)
     }
 
     fn worker(&self) -> Worker {
         Worker::new(&self.rig, &self.observer)
+    }
+
+    fn failing(&self) -> (Worker, Arc<AtomicBool>) {
+        let failed = Arc::new(AtomicBool::new(false));
+        let flag = failed.clone();
+        let worker = Worker::with_blobs(&self.rig, &self.observer, |inner| {
+            Arc::new(FailFirst {
+                inner,
+                failed: flag,
+            })
+        });
+        (worker, failed)
     }
 
     fn spend(&self, scope: ScopeId) -> Spend {
@@ -79,6 +87,13 @@ impl Case {
             })
             .collect()
     }
+
+    fn text_in(&self, compartment: CompartmentId) -> Option<Vec<u8>> {
+        let blobs = self.rig.ports.ports().blob_store;
+        blobs
+            .get(compartment, &ContentHash::of(TEXT.as_bytes()))
+            .unwrap()
+    }
 }
 
 fn pairs(holds: &[Hold]) -> Vec<(CorrelationId, u64)> {
@@ -88,7 +103,7 @@ fn pairs(holds: &[Hold]) -> Vec<(CorrelationId, u64)> {
 
 struct FailFirst {
     inner: Arc<dyn BlobStore>,
-    failed: AtomicBool,
+    failed: Arc<AtomicBool>,
 }
 
 impl BlobStore for FailFirst {
@@ -119,9 +134,28 @@ fn first_attempt(store: &support::Hooked, from: usize) -> Result<(), CommitError
         .expect("the verb attempted a commit")
 }
 
-fn race(case: &Case, present: bool) -> usize {
+struct Over {
+    cap: u64,
+    fill: u64,
+    over: u64,
+    extra: u64,
+}
+
+fn draw_over(draws: &mut Stream) -> Over {
+    let cap = draws.between(10, 1_000);
+    let fill = draws.between(1, cap - 1);
+    let over = draws.between(cap - fill + 1, cap);
+    let extra = draws.between(0, 1_000);
+    Over {
+        cap,
+        fill,
+        over,
+        extra,
+    }
+}
+
+fn race(case: &Case, (cap, amount_a, amount_b): (u64, u64, u64), present: bool) -> usize {
     let rig = &case.rig;
-    let cap = case.between(2, 1_000);
     let scope = new_scope(rig, &case.observer, cap);
     let (a, b) = (case.worker(), case.worker());
     let (lease_a, lease_b) = (a.lease(rig, scope), b.lease(rig, scope));
@@ -134,14 +168,10 @@ fn race(case: &Case, present: bool) -> usize {
     }
     let start = spend_of(rig, scope).map(|(_, version)| version);
     assert_eq!(start.is_some(), present, "the row stands at the start");
-    let amount_a = case.between(cap / 2 + 1, cap);
-    let amount_b = case.between(cap - amount_a + 1, cap);
     let (id_a, id_b) = (rig.correlation(), rig.correlation());
-    let fired = Arc::new(AtomicBool::new(false));
-    let (peer, flag, lease) = (b.kernel.clone(), fired.clone(), lease_b.clone());
+    let (peer, lease) = (b.kernel.clone(), lease_b.clone());
     a.hooked().before_commit(move || {
         assert_eq!(peer.reserve_spend(&lease, id_b, cost(amount_b)), Ok(()));
-        flag.store(true, Ordering::SeqCst);
     });
     a.store.clear();
     b.store.clear();
@@ -152,7 +182,8 @@ fn race(case: &Case, present: bool) -> usize {
         Err(DENIED),
         "A's next plan is refused beside B's hold"
     );
-    assert!(fired.load(Ordering::SeqCst), "the hook ran B's reservation");
+    let ran = a.hooked().ran().before_commit;
+    assert_eq!(ran, 1, "the hook ran B's reservation");
     let key = Key::Spend(scope);
     let refused = Err(CommitError::Conflict(key.clone()));
     assert_eq!(
@@ -166,20 +197,119 @@ fn race(case: &Case, present: bool) -> usize {
     assert_eq!(a.store.reads_of(&key), [start, after_b], "{rule}");
     assert_eq!(b.store.reads_of(&key), [start], "{rule}");
     let expect = start.map_or(Expect::Absent, Expect::Version);
-    let applied: Vec<Expect> = case
-        .observer
-        .applied()
-        .iter()
-        .flat_map(|transaction| transaction.puts().to_vec())
-        .filter(|put| match put.record() {
-            Record::Spend(row) => row.holds.iter().any(|hold| hold.correlation == id_b),
-            _ => false,
-        })
-        .map(|put| put.expect())
-        .collect();
     let rule = "the applied put expects the version its read returned";
-    assert_eq!(applied, [expect], "{rule}");
+    assert_eq!(case.observer.last_expect(scope), Some(expect), "{rule}");
     runs + 1
+}
+
+fn raised_between_reads(case: &Case, plan: &Over, peer: u64) -> usize {
+    let rig = &case.rig;
+    let scope = new_scope(rig, &case.observer, plan.cap);
+    let (a, b) = (case.worker(), case.worker());
+    let (lease_a, lease_b) = (a.lease(rig, scope), b.lease(rig, scope));
+    let fill = a
+        .kernel
+        .reserve_spend(&lease_a, rig.correlation(), cost(plan.fill));
+    assert_eq!(fill, Ok(()), "A fills the cap but for its room");
+    let id = rig.correlation();
+    let refusal = a
+        .kernel
+        .reserve_spend(&lease_a, rig.correlation(), cost(plan.over));
+    assert_eq!(refusal, Err(DENIED), "a first refusal records its note");
+    let version = scope_of(rig, scope).1;
+    assert!(
+        rig.observer()
+            .get(&budget_note(rig, scope, version))
+            .unwrap()
+            .is_some()
+    );
+    let raised = plan.fill + peer + plan.over + plan.extra;
+    let commit = cap_commit(rig, &case.observer, scope, raised);
+    let other = b.kernel.clone();
+    a.hooked().after_get(Key::Scope(scope), move || {
+        commit();
+        assert_eq!(other.reserve_spend(&lease_b, id, cost(peer)), Ok(()));
+    });
+    a.store.clear();
+    let mine = rig.correlation();
+    let answer = a.kernel.reserve_spend(&lease_a, mine, cost(plan.over));
+    let rule = "a refusal judged on a cap that moved before the spend read plans again";
+    assert_eq!(answer, Ok(()), "{rule}");
+    assert_eq!(a.hooked().ran().after_get, 1, "the hook raised the cap");
+    let reads = a.store.reads_of(&Key::Scope(scope));
+    let (was, now) = (Some(version), Some(version + 1));
+    assert_eq!(
+        reads,
+        [was, now, now],
+        "the refusal reads the scope row again"
+    );
+    let holds = pairs(&case.spend(scope).holds);
+    assert_eq!(
+        holds[1..],
+        [(id, peer), (mine, plan.over)],
+        "the request holds"
+    );
+    3
+}
+
+fn raised_before_note(case: &Case, plan: &Over) -> usize {
+    let rig = &case.rig;
+    let scope = new_scope(rig, &case.observer, plan.cap);
+    let w = case.worker();
+    let lease = w.lease(rig, scope);
+    let fill = w
+        .kernel
+        .reserve_spend(&lease, rig.correlation(), cost(plan.fill));
+    assert_eq!(fill, Ok(()), "the fill fits");
+    let version = scope_of(rig, scope).1;
+    let raised = plan.fill + plan.over + plan.extra;
+    let commit = cap_commit(rig, &case.observer, scope, raised);
+    w.hooked().before_commit(commit);
+    let from = w.hooked().commit_attempts().len();
+    let id = rig.correlation();
+    let answer = w.kernel.reserve_spend(&lease, id, cost(plan.over));
+    assert_eq!(answer, Ok(()), "the next plan reads the raised cap");
+    assert_eq!(w.hooked().ran().before_commit, 1, "the hook raised the cap");
+    let refused = Err(CommitError::Conflict(Key::Scope(scope)));
+    let rule = "the note's commit checks the scope row";
+    assert_eq!(first_attempt(w.hooked(), from), refused, "{rule}");
+    let note = rig.observer().get(&budget_note(rig, scope, version));
+    assert_eq!(
+        note.map(|row| row.is_some()),
+        Ok(false),
+        "no note for the old version"
+    );
+    assert_eq!(pairs(&case.spend(scope).holds)[1..], [(id, plan.over)]);
+    2
+}
+
+fn renewed_before_commit(case: &Case, amount: u64) -> usize {
+    let rig = &case.rig;
+    let scope = new_scope(rig, &case.observer, amount);
+    let (w, peer) = (case.worker(), case.worker());
+    let lease = w.lease(rig, scope);
+    let (before, renewing) = (rig.task(lease.task), lease.clone());
+    let other = peer.kernel.clone();
+    w.hooked().before_commit(move || {
+        let renewed = other.renew(&renewing).expect("the lease renews");
+        assert_eq!(renewed.token, renewing.token, "a renewal keeps the token");
+    });
+    let from = w.hooked().commit_attempts().len();
+    let answer = w
+        .kernel
+        .reserve_spend(&lease, rig.correlation(), cost(amount));
+    assert_eq!(answer, Ok(()), "a renewal beside a reservation");
+    assert_eq!(
+        w.hooked().ran().before_commit,
+        1,
+        "the hook renewed the lease"
+    );
+    let rule = "the reservation checks no task version";
+    assert_eq!(first_attempt(w.hooked(), from), Ok(()), "{rule}");
+    let after = rig.task(lease.task);
+    assert!(after.1 > before.1, "the renewal moved the task row");
+    assert_eq!(after.0.fencing_token, before.0.fencing_token);
+    1
 }
 
 mod acceptance {
@@ -188,32 +318,46 @@ mod acceptance {
 
         #[test]
         fn cap_holds_with_holds_in_flight_on_two_workers() {
-            let case = Case::new("cap_holds_with_holds_in_flight_on_two_workers");
+            let mut draws = stream("cap_holds_with_holds_in_flight_on_two_workers");
+            let unit = draws.between(1, 1_000);
+            let fits = draws.between(4, 8);
+            let cap = unit * fits + draws.between(0, unit - 1);
+            let mut amounts = vec![draws.between(unit, 2 * unit)];
+            let mut sum = amounts[0];
+            while sum + 2 * unit <= cap {
+                let amount = draws.between(unit, 2 * unit);
+                sum += amount;
+                amounts.push(amount);
+            }
+            let room = cap - sum;
+            let refused = draws.between(room + 1, room + amounts[0]);
+            let mut order: Vec<usize> = (0..amounts.len()).collect();
+            draws.shuffle(&mut order);
+            let charges: Vec<u64> = order
+                .iter()
+                .map(|&n| draws.between(0, amounts[n]))
+                .collect();
+
+            let case = Case::new();
             let rig = &case.rig;
-            let unit = case.between(1, 1_000);
-            let fits = case.between(4, 8);
-            let cap = unit * fits + case.between(0, unit - 1);
             let scope = new_scope(rig, &case.observer, cap);
             let (a, b) = (case.worker(), case.worker());
             let (lease_a, lease_b) = (a.lease(rig, scope), b.lease(rig, scope));
-            let first = (rig.correlation(), case.between(unit, 2 * unit));
-            let answer = a.kernel.reserve_spend(&lease_a, first.0, cost(first.1));
+            let held: Vec<(CorrelationId, u64)> = amounts
+                .iter()
+                .map(|&amount| (rig.correlation(), amount))
+                .collect();
+            let answer = a.kernel.reserve_spend(&lease_a, held[0].0, cost(held[0].1));
             assert_eq!(answer, Ok(()), "A reserves and does not settle");
-            let (mut held, mut sum) = (vec![first], first.1);
-            let mut ids: Vec<CorrelationId> = (0..16).map(|_| rig.correlation()).collect();
-            while sum + 2 * unit <= cap {
-                let id = ids.pop().expect("an id for each request that fits");
-                let request = (id, case.between(unit, 2 * unit));
-                let answer = b.kernel.reserve_spend(&lease_b, request.0, cost(request.1));
+            for &(id, amount) in &held[1..] {
+                let answer = b.kernel.reserve_spend(&lease_b, id, cost(amount));
                 assert_eq!(answer, Ok(()), "B's request fits beside A's hold");
-                sum += request.1;
-                held.push(request);
             }
             assert!(held.len() > 1, "B holds a hold beside A's");
-            let room = cap - sum;
-            let refused = (rig.correlation(), case.between(room + 1, room + first.1));
             let before = case.spend(scope);
-            let answer = b.kernel.reserve_spend(&lease_b, refused.0, cost(refused.1));
+            let answer = b
+                .kernel
+                .reserve_spend(&lease_b, rig.correlation(), cost(refused));
             assert_eq!(
                 answer,
                 Err(DENIED),
@@ -222,20 +366,16 @@ mod acceptance {
             let rule = "A's hold and B's holds stand in commit order";
             assert_eq!(pairs(&before.holds), held, "{rule}");
             assert_eq!(case.spend(scope), before, "the refusal puts no hold");
-            let mut order = held.clone();
-            case.stream.borrow_mut().shuffle(&mut order);
-            let mut charges = 0;
-            for (n, (id, amount)) in order.into_iter().enumerate() {
-                let charge = case.between(0, amount);
+            for (n, (&at, &charge)) in order.iter().zip(&charges).enumerate() {
                 let settler = if n % 2 == 0 { &a } else { &b };
+                let id = held[at].0;
                 assert_eq!(settler.kernel.settle_spend(scope, id, cost(charge)), Ok(()));
-                charges += charge;
             }
             let end = case.spend(scope);
             assert!(end.holds.is_empty(), "every hold is settled");
             assert_eq!(
                 end.settled,
-                cost(charges),
+                cost(charges.iter().sum()),
                 "settled is the sum of the charges"
             );
             assert_eq!(case.observer.runs(), 2 * held.len());
@@ -243,23 +383,48 @@ mod acceptance {
 
         #[test]
         fn racing_reserves_are_ordered_by_the_row() {
-            let case = Case::new("racing_reserves_are_ordered_by_the_row");
-            let runs = race(&case, true) + race(&case, false);
+            let mut draws = stream("racing_reserves_are_ordered_by_the_row");
+            let mut pair = || {
+                let cap = draws.between(2, 1_000);
+                let amount_a = draws.between(cap / 2 + 1, cap);
+                (cap, amount_a, draws.between(cap - amount_a + 1, cap))
+            };
+            let (present, absent) = (pair(), pair());
+            let (between, peer) = (draw_over(&mut draws), draws.between(1, 1_000));
+            let (before_note, renewal) = (draw_over(&mut draws), draws.between(0, 1_000));
+
+            let case = Case::new();
+            let runs = race(&case, present, true)
+                + race(&case, absent, false)
+                + raised_between_reads(&case, &between, peer)
+                + raised_before_note(&case, &before_note)
+                + renewed_before_commit(&case, renewal);
             assert_eq!(case.observer.runs(), runs);
         }
 
         #[test]
         fn over_cap_is_refused_and_puts_no_hold() {
-            let case = Case::new("over_cap_is_refused_and_puts_no_hold");
+            let mut draws = stream("over_cap_is_refused_and_puts_no_hold");
+            let cap = draws.between(1, 1_000);
+            let over = cost(draws.between(cap + 1, 2 * cap));
+            let fit = draws.between(1, cap);
+            let room = draws.between(2, 1_000);
+            let dead = draws.between(1, room - 1);
+            let expiry = draws.between(LEASE_TERM_MS + 1, 1 << 40);
+
+            let case = Case::new();
             let rig = &case.rig;
-            let cap = case.between(1, 1_000);
             let first = new_scope(rig, &case.observer, cap);
             let w = case.worker();
             let lease = w.lease(rig, first);
-            let before = snapshot(rig.observer());
-            let over = cost(case.between(cap + 1, 2 * cap));
+            let (before, log) = (snapshot(rig.observer()), rig.destination.log());
             let answer = w.kernel.reserve_spend(&lease, rig.correlation(), over);
             assert_eq!(answer, Err(DENIED), "a first request above the cap");
+            assert_eq!(
+                rig.destination.log(),
+                log,
+                "a refusal reaches no destination"
+            );
             let after = snapshot(rig.observer());
             let added: Vec<Key> = after
                 .iter()
@@ -277,7 +442,6 @@ mod acceptance {
 
             let second = new_scope(rig, &case.observer, cap);
             let lease = w.lease(rig, second);
-            let fit = case.between(1, cap);
             assert_eq!(
                 w.kernel.reserve_spend(&lease, rig.correlation(), cost(fit)),
                 Ok(())
@@ -295,16 +459,20 @@ mod acceptance {
                 named,
                 "the helper's snapshot holds the second scope's Spend row"
             );
-            let id = rig.correlation();
-            let call = || w.kernel.reserve_spend(&lease, id, over);
-            let caller = w.hooked().records();
+            let (fresh, failed) = case.failing();
+            let repeat = fresh.lease(rig, second);
+            let (id, tried) = (rig.correlation(), fresh.hooked().commit_attempts().len());
+            let call = || fresh.kernel.reserve_spend(&repeat, id, over);
+            let caller = fresh.hooked().records();
             assert_refused(rig.observer(), caller, &rig.destination, DENIED, call);
+            assert!(!failed.load(Ordering::SeqCst), "a repeat puts no blob");
+            let rule = "a repeat attempts no commit";
+            assert_eq!(fresh.hooked().commit_attempts().len(), tried, "{rule}");
 
-            let room = case.between(2, 1_000);
             let third = new_scope(rig, &case.observer, room);
             let dying = case.worker();
             let lease = dying.lease(rig, third);
-            let (dead, dead_id) = (case.between(1, room - 1), rig.correlation());
+            let dead_id = rig.correlation();
             assert_eq!(
                 dying.kernel.reserve_spend(&lease, dead_id, cost(dead)),
                 Ok(())
@@ -315,8 +483,7 @@ mod acceptance {
             assert_eq!(handle.commit(empty), Err(CommitError::Unavailable));
             assert!(handle.killed(), "the reserving worker's handle is killed");
             let standing = case.spend(third).holds;
-            rig.observer()
-                .advance(case.between(LEASE_TERM_MS + 1, 1 << 40));
+            rig.observer().advance(expiry);
             let taker = case.worker();
             let taken = taker
                 .kernel
@@ -341,12 +508,9 @@ mod acceptance {
             let (racer, thief) = (case.worker(), case.worker());
             let raced = racer.lease(rig, fourth);
             let (peer, clock, task) = (thief.kernel.clone(), rig.worker_store(), raced.task);
-            let fired = Arc::new(AtomicBool::new(false));
-            let flag = fired.clone();
             racer.hooked().before_commit(move || {
                 clock.advance(LEASE_TERM_MS + 1);
                 assert!(peer.claim(task).is_ok(), "a claim lands before the commit");
-                flag.store(true, Ordering::SeqCst);
             });
             let from = racer.hooked().commit_attempts().len();
             let answer = racer
@@ -360,7 +524,8 @@ mod acceptance {
             let fenced = Err(CommitError::Fenced(raced.task));
             let rule = "the store's fence answers";
             assert_eq!(first_attempt(racer.hooked(), from), fenced, "{rule}");
-            assert!(fired.load(Ordering::SeqCst), "the hook ran the claim");
+            let ran = racer.hooked().ran().before_commit;
+            assert_eq!(ran, 1, "the hook ran the claim");
             assert_eq!(
                 spend_of(rig, fourth),
                 None,
@@ -371,18 +536,70 @@ mod acceptance {
             let mut scope = rig.scope_record(late, None, &[late]);
             scope.created_at = Timestamp::from_millis(1 << 48);
             rig.put(Record::Scope(scope));
-            let lease = w.lease(rig, late);
-            let call = || w.kernel.reserve_spend(&lease, rig.correlation(), cost(2));
-            let (caller, want) = (w.hooked().records(), KernelError::OutOfRange);
+            let (fresh, failed) = case.failing();
+            let lease = fresh.lease(rig, late);
+            let tried = fresh.hooked().commit_attempts().len();
+            let call = || {
+                fresh
+                    .kernel
+                    .reserve_spend(&lease, rig.correlation(), cost(2))
+            };
+            let (caller, want) = (fresh.hooked().records(), KernelError::OutOfRange);
             assert_refused(rig.observer(), caller, &rig.destination, want, call);
+            assert!(
+                !failed.load(Ordering::SeqCst),
+                "an onset with no id puts no blob"
+            );
+            assert_eq!(
+                case.text_in(CompartmentId::of(late)),
+                None,
+                "no text stands"
+            );
+            let rule = "an onset with no id attempts no commit";
+            assert_eq!(fresh.hooked().commit_attempts().len(), tried, "{rule}");
+
+            let bent = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+            let mut scope = rig.scope_record(bent, None, &[bent]);
+            scope.scope = late;
+            assert!(!scope.is_well_formed(), "the row names another scope");
+            rig.put(Record::Scope(scope));
+            let (fresh, failed) = case.failing();
+            let lease = fresh.lease(rig, bent);
+            let caller = fresh.hooked().records();
+            for amount in [0, 2] {
+                let call = || {
+                    fresh
+                        .kernel
+                        .reserve_spend(&lease, rig.correlation(), cost(amount))
+                };
+                let want = KernelError::Unavailable;
+                assert_refused(rig.observer(), caller, &rig.destination, want, call);
+            }
+            assert!(
+                !failed.load(Ordering::SeqCst),
+                "an ill-formed scope puts no blob"
+            );
+            assert_eq!(
+                spend_of(rig, bent),
+                None,
+                "an ill-formed scope gains no row"
+            );
             assert_eq!(case.observer.runs(), 3);
         }
 
         #[test]
         fn settle_charges_the_answer_and_an_unknown_outcome_in_full() {
-            let case = Case::new("settle_charges_the_answer_and_an_unknown_outcome_in_full");
+            let mut draws = stream("settle_charges_the_answer_and_an_unknown_outcome_in_full");
+            let cap = draws.between(1_000, 1_000_000);
+            let mut quarter = |low| draws.between(low, cap / 4);
+            let (first, second, third, fourth) = (quarter(2), quarter(1), quarter(1), quarter(0));
+            let (raced, beside) = (quarter(1), quarter(1));
+            let below = draws.between(0, first - 1);
+            let charge = draws.between(0, third);
+            let raced_charge = draws.between(0, raced);
+
+            let case = Case::new();
             let rig = &case.rig;
-            let cap = case.between(1_000, 1_000_000);
             let own = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
             let scope = new_scope_in(rig, &case.observer, cap, Some(own));
             let (w, other) = (case.worker(), case.worker());
@@ -390,8 +607,8 @@ mod acceptance {
             let reserve = |id, amount| {
                 assert_eq!(w.kernel.reserve_spend(&lease, id, cost(amount)), Ok(()));
             };
-            let (one, amount) = (rig.correlation(), case.between(2, cap / 4));
-            reserve(one, amount);
+            let one = rig.correlation();
+            reserve(one, first);
             let (row, now) = (case.spend(scope), rig.observer().now().unwrap());
             assert_eq!(
                 row.compartment, own,
@@ -407,17 +624,17 @@ mod acceptance {
                 row.holds[0].reserved_at, now,
                 "the hold's time is the store's"
             );
-            let (sum, below) = (case.sum(scope), case.between(0, amount - 1));
+            let sum = case.sum(scope);
             assert_eq!(w.kernel.settle_spend(scope, one, cost(below)), Ok(()));
             assert_eq!(
                 case.sum(scope),
-                sum - amount + below,
+                sum - first + below,
                 "a charge below its hold"
             );
-            let (two, amount) = (rig.correlation(), case.between(1, cap / 4));
-            reserve(two, amount);
+            let two = rig.correlation();
+            reserve(two, second);
             let sum = case.sum(scope);
-            assert_eq!(w.kernel.settle_spend(scope, two, cost(amount)), Ok(()));
+            assert_eq!(w.kernel.settle_spend(scope, two, cost(second)), Ok(()));
             assert_eq!(
                 case.sum(scope),
                 sum,
@@ -427,7 +644,7 @@ mod acceptance {
             let (commits, row) = (w.commits(), spend_of(rig, scope));
             let bare = new_scope(rig, &case.observer, cap);
             let settles = [
-                (scope, two, amount),
+                (scope, two, second),
                 (scope, rig.correlation(), 1),
                 (bare, rig.correlation(), 1),
             ];
@@ -442,8 +659,8 @@ mod acceptance {
             assert_eq!(spend_of(rig, scope), row, "the row keeps its version");
             assert_eq!(spend_of(rig, bare), None, "an absent row stays absent");
 
-            let (three, amount) = (rig.correlation(), case.between(1, cap / 4));
-            assert_eq!(w.kernel.reserve_spend(&lease, three, cost(amount)), Ok(()));
+            let three = rig.correlation();
+            assert_eq!(w.kernel.reserve_spend(&lease, three, cost(third)), Ok(()));
             let elsewhere = new_scope(rig, &case.observer, cap);
             let there = other.lease(rig, elsewhere);
             let answer = other
@@ -464,7 +681,7 @@ mod acceptance {
                 taken.token > lease.token,
                 "the second claim raises the token"
             );
-            let (settled, charge) = (case.spend(scope).settled, case.between(0, amount));
+            let settled = case.spend(scope).settled;
             assert_eq!(w.kernel.settle_spend(scope, three, cost(charge)), Ok(()));
             let after = case.spend(scope);
             assert!(
@@ -473,15 +690,65 @@ mod acceptance {
             );
             assert_eq!(after.settled.billionths(), settled.billionths() + charge);
 
-            let (four, amount) = (rig.correlation(), case.between(0, cap / 4));
+            let four = rig.correlation();
             assert_eq!(
-                other.kernel.reserve_spend(&taken, four, cost(amount)),
+                other.kernel.reserve_spend(&taken, four, cost(fourth)),
                 Ok(())
             );
-            let call = || other.kernel.reserve_spend(&taken, four, cost(amount));
+            let call = || other.kernel.reserve_spend(&taken, four, cost(fourth));
             let (caller, want) = (other.hooked().records(), KernelError::IllegalTransition);
             assert_refused(rig.observer(), caller, &rig.destination, want, call);
 
+            let (settler, peer) = (case.worker(), case.worker());
+            let contested = new_scope(rig, &case.observer, cap);
+            let (mine, theirs) = (settler.lease(rig, contested), peer.lease(rig, contested));
+            let (five, six) = (rig.correlation(), rig.correlation());
+            let fill = settler.kernel.reserve_spend(&mine, five, cost(raced));
+            assert_eq!(fill, Ok(()), "the settler's hold");
+            let (version, settled) = (
+                spend_of(rig, contested).unwrap().1,
+                case.spend(contested).settled,
+            );
+            let racer = peer.kernel.clone();
+            settler.hooked().before_commit(move || {
+                assert_eq!(racer.reserve_spend(&theirs, six, cost(beside)), Ok(()));
+            });
+            settler.store.clear();
+            let from = settler.hooked().commit_attempts().len();
+            let answer = settler
+                .kernel
+                .settle_spend(contested, five, cost(raced_charge));
+            assert_eq!(answer, Ok(()), "the settle plans again and applies");
+            assert_eq!(
+                settler.hooked().ran().before_commit,
+                1,
+                "the hook reserved beside"
+            );
+            let refused = Err(CommitError::Conflict(Key::Spend(contested)));
+            assert_eq!(
+                first_attempt(settler.hooked(), from),
+                refused,
+                "the put's version"
+            );
+            let reads = settler.store.reads_of(&Key::Spend(contested));
+            let rule = "each plan reads the row once";
+            assert_eq!(reads, [Some(version), Some(version + 1)], "{rule}");
+            let end = case.spend(contested);
+            assert_eq!(pairs(&end.holds), [(six, beside)], "the peer's hold stands");
+            let charged = settled.billionths() + raced_charge;
+            assert_eq!(end.settled.billionths(), charged, "the charge lands once");
+
+            let full = new_scope(rig, &case.observer, cap);
+            let seven = rig.correlation();
+            let mut row = Spend::new(full, CompartmentId::of(full), rig.at());
+            row.settled = cost(u64::MAX);
+            row.holds = vec![Hold::new(seven, cost(1), rig.at())];
+            rig.put(Record::Spend(row));
+            let call = || settler.kernel.settle_spend(full, seven, cost(1));
+            let (caller, want) = (settler.hooked().records(), KernelError::OutOfRange);
+            assert_refused(rig.observer(), caller, &rig.destination, want, call);
+
+            let caller = other.hooked().records();
             let at = rig.at();
             let refuse = |lease: &Lease, want: KernelError| {
                 let call = || {
@@ -510,35 +777,55 @@ mod acceptance {
             let bare_task = task_in(scope, |_| {});
             let unleased = Lease::new(bare_task, FencingToken::INITIAL, at);
             refuse(&unleased, KernelError::NotLeased);
-            let waiting = task_in(scope, |task| {
+            let orphan = ScopeId::mint(at, rig.draw()).unwrap();
+            let waiting = task_in(orphan, |task| {
                 task.state = TaskState::Waiting;
                 task.lease_holder = Some(WorkerId::mint(task.created_at, 7).unwrap());
                 task.lease_expires_at = Some(task.created_at);
             });
             let waiting = Lease::new(waiting, FencingToken::INITIAL, at);
             refuse(&waiting, KernelError::IllegalTransition);
-            let orphan = ScopeId::mint(at, rig.draw()).unwrap();
             let orphaned = other.kernel.claim(task_in(orphan, |_| {})).unwrap();
             refuse(&orphaned, KernelError::NotFound(Key::Scope(orphan)));
-            assert_eq!(case.observer.runs(), 8);
+            assert_eq!(case.observer.runs(), 11);
         }
 
         #[test]
         fn a_refusal_at_the_cap_alerts_once_a_scope_version() {
-            let case = Case::new("a_refusal_at_the_cap_alerts_once_a_scope_version");
+            let mut draws = stream("a_refusal_at_the_cap_alerts_once_a_scope_version");
+            let cap = draws.between(10, 1_000);
+            let fill = draws.between(1, cap - 1);
+            let mut moves: Vec<u64> = (0..4).map(|_| draws.between(1, 1_000)).collect();
+            let raised = cap + draws.between(1, 1_000);
+
+            let case = Case::new();
             let rig = &case.rig;
-            let (scope, cap) = (rig.scope, case.between(10, 1_000));
+            let scope = rig.scope;
+            let own = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
+            let (mut row, version) = scope_of(rig, scope);
+            row.compartment = own;
+            let moved = Transaction::new().put(Record::Scope(row), Expect::Version(version));
+            assert_eq!(
+                rig.observer().commit(moved),
+                Ok(()),
+                "the scope's compartment"
+            );
             let first_version = set_cap(rig, &case.observer, scope, cap);
             let (a, b) = (case.worker(), case.worker());
             let (lease_a, lease_b) = (a.lease(rig, scope), b.lease(rig, scope));
-            let failing = Worker::with_blobs(rig, &case.observer, |inner| {
-                Arc::new(FailFirst {
-                    inner,
-                    failed: AtomicBool::new(false),
-                })
-            });
+            let home = rig.task(lease_a.task).0.compartment;
+            assert_ne!(
+                own, home,
+                "the scope row's compartment differs from the task's"
+            );
+            assert_ne!(
+                own,
+                CompartmentId::of(scope),
+                "and from the one its id derives"
+            );
+            assert_eq!((case.text_in(own), case.text_in(home)), (None, None));
+            let (failing, _) = case.failing();
             let lease_c = failing.lease(rig, scope);
-            let fill = case.between(1, cap - 1);
             let answer = a
                 .kernel
                 .reserve_spend(&lease_a, rig.correlation(), cost(fill));
@@ -556,22 +843,36 @@ mod acceptance {
                 .kernel
                 .reserve_spend(&lease_c, rig.correlation(), over);
             assert_eq!(answer, Err(DENIED), "the next refusal records the note");
-            rig.observer().advance(case.between(1, 1_000));
+            rig.observer().advance(moves.pop().unwrap());
+            let tried = a.hooked().commit_attempts().len();
             let answer = a.kernel.reserve_spend(&lease_a, rig.correlation(), over);
             assert_eq!(answer, Err(DENIED), "A is refused at the cap");
-            rig.observer().advance(case.between(1, 1_000));
-            a.ports.clock().advance(case.between(1, 1_000));
-            b.ports.clock().advance(case.between(1, 1_000));
+            assert_eq!(
+                a.hooked().commit_attempts().len(),
+                tried,
+                "A attempts no commit"
+            );
+            rig.observer().advance(moves.pop().unwrap());
+            a.ports.clock().advance(moves.pop().unwrap());
+            b.ports.clock().advance(moves.pop().unwrap());
+            let tried = b.hooked().commit_attempts().len();
             let answer = b.kernel.reserve_spend(&lease_b, rig.correlation(), over);
             assert_eq!(answer, Err(DENIED), "B is refused at the cap");
+            assert_eq!(
+                b.hooked().commit_attempts().len(),
+                tried,
+                "B attempts no commit"
+            );
             let first = budget_note(rig, scope, first_version);
             let rule = "two refusals leave one note";
             assert_eq!(case.budget_notes(), std::slice::from_ref(&first), "{rule}");
-            let compartment = scope_of(rig, scope).0.compartment;
-            assert_eq!(compartment, CompartmentId::of(scope));
-            let blobs = rig.ports.ports().blob_store;
-            let text = blobs.get(compartment, &ContentHash::of(TEXT.as_bytes()));
-            assert_eq!(text, Ok(Some(TEXT.as_bytes().to_vec())), "the text stands");
+            let text = Some(TEXT.as_bytes().to_vec());
+            assert_eq!(
+                case.text_in(own),
+                text,
+                "the text stands in the scope row's"
+            );
+            assert_eq!(case.text_in(home), None, "and in no task's compartment");
             let room = cost(cap - fill);
             let answer = b.kernel.reserve_spend(&lease_b, rig.correlation(), room);
             let rule = "a fitting request is admitted beside the refusals";
@@ -587,7 +888,6 @@ mod acceptance {
                 "the note's time is the refusal's"
             );
 
-            let raised = cap + case.between(1, 1_000);
             let second_version = set_cap(rig, &case.observer, scope, raised);
             let reach = cost(raised - cap);
             assert_eq!(
@@ -615,7 +915,7 @@ mod acceptance {
                     [Key::Scope(scope)],
                     "the note cites the scope"
                 );
-                assert_eq!((note.scope, note.compartment), (scope, compartment));
+                assert_eq!((note.scope, note.compartment), (scope, own));
             }
             assert_eq!(scope_of(rig, scope).0.paused_at, None, "no refusal pauses");
             let store = rig.observer().get(&Key::Scope(ScopeId::STORE));
@@ -626,40 +926,53 @@ mod acceptance {
             );
             let lease = rig.leased_task("after-refusals");
             let kind = EffectKind::new("comment").unwrap();
-            let effect = EffectRequest::new(kind, tracker(), b"after".to_vec());
+            let effect = EffectRequest::new(kind.clone(), tracker(), b"after".to_vec());
             let id = rig.kernel.request_effect(&lease, effect).unwrap();
             assert!(
                 rig.kernel.dispatch(&lease, id).is_ok(),
                 "a dispatch after the refusals"
             );
+            let effect = EffectRequest::new(kind, tracker(), b"worker".to_vec());
+            let id = b.kernel.request_effect(&lease_b, effect).unwrap();
+            assert!(
+                b.kernel.dispatch(&lease_b, id).is_ok(),
+                "a worker's dispatch"
+            );
+            let rule = "the rig's log holds a worker's destination call";
+            let log = rig.destination.log();
+            assert!(log.iter().any(|call| call.handle == "worker"), "{rule}");
+            assert!(!b.destination.calls().is_empty(), "{rule}");
             assert_eq!(case.observer.runs(), 3);
         }
 
         #[test]
         fn a_lowered_cap_racing_a_reserve_wins() {
-            let case = Case::new("a_lowered_cap_racing_a_reserve_wins");
+            let mut draws = stream("a_lowered_cap_racing_a_reserve_wins");
+            let cap = draws.between(10, 1_000);
+            let held = draws.between(2, cap / 2);
+            let lowered = draws.between(0, held - 1);
+            let amount = cost(draws.between(1, cap - held));
+            let charge = draws.between(0, held - 1);
+
+            let case = Case::new();
             let rig = &case.rig;
-            let cap = case.between(10, 1_000);
             let scope = new_scope(rig, &case.observer, cap);
             let w = case.worker();
             let lease = w.lease(rig, scope);
-            let (standing, held) = (rig.correlation(), case.between(2, cap / 2));
+            let standing = rig.correlation();
             assert_eq!(w.kernel.reserve_spend(&lease, standing, cost(held)), Ok(()));
-            let lowered = case.between(0, held - 1);
             let commit = cap_commit(rig, &case.observer, scope, lowered);
-            let fired = Arc::new(AtomicBool::new(false));
-            let flag = fired.clone();
-            w.hooked().before_commit(move || {
-                commit();
-                flag.store(true, Ordering::SeqCst);
-            });
+            w.hooked().before_commit(commit);
             let from = w.hooked().commit_attempts().len();
             let version = scope_of(rig, scope).1;
             w.store.clear();
-            let amount = cost(case.between(1, cap - held));
             let answer = w.kernel.reserve_spend(&lease, rig.correlation(), amount);
             assert_eq!(answer, Err(DENIED), "the next plan reads the lowered cap");
-            assert!(fired.load(Ordering::SeqCst), "the hook lowered the cap");
+            assert_eq!(
+                w.hooked().ran().before_commit,
+                1,
+                "the hook lowered the cap"
+            );
             let refused = Err(CommitError::Conflict(Key::Scope(scope)));
             assert_eq!(
                 first_attempt(w.hooked(), from),
@@ -676,7 +989,6 @@ mod acceptance {
             );
             let sum = case.sum(scope);
             assert!(sum > lowered, "the sum stands above the lowered cap");
-            let charge = case.between(0, held - 1);
             assert_eq!(w.kernel.settle_spend(scope, standing, cost(charge)), Ok(()));
             assert!(case.sum(scope) < sum, "the settle lowers the sum");
             assert_eq!(case.observer.runs(), 2);

@@ -223,6 +223,17 @@ fn the_frame_is_the_written_bytes() {
     frame.extend_from_slice(&[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]);
     let paused = id(&pause(ScopeId::STORE, PAUSED, expected));
     assert_eq!(paused.to_bytes()[6..], draw_of(&frame), "a pause's frame");
+    frame[9] = 0x04;
+    let refused = Alert::Budget {
+        scope: ScopeId::STORE,
+        onset: at(PAUSED),
+        version: expected,
+    };
+    assert_eq!(
+        id(&refused).to_bytes()[6..],
+        draw_of(&frame),
+        "a budget alert's frame"
+    );
 
     let name = "s".repeat(256);
     let mut frame = vec![0x01];

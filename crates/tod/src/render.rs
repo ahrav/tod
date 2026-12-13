@@ -194,6 +194,15 @@ mod tests {
             alert(&StandingAlert::new(budget, true)),
             "alert kind=budget subject=00000000000100000000000000000001 onset_ms=6 recorded=yes"
         );
+        let budget = Alert::Budget {
+            scope: ScopeId::STORE,
+            onset: at(7),
+            version: 1,
+        };
+        assert_eq!(
+            alert(&StandingAlert::new(budget, false)),
+            "alert kind=budget subject=store onset_ms=7 recorded=no"
+        );
         let id = TaskId::mint(at(1), 2).unwrap();
         let states = [
             (TaskState::Pending, "pending"),

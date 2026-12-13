@@ -473,7 +473,8 @@ mod acceptance {
                         assert_eq!(answer.answer, Err(PUBLISH), "a held send is deferred");
                         assert_eq!(answer.commits, 0, "a held send commits nothing");
                     }
-                    "claim" | "renew" | "register_wait" | "commit_step" | "request_effect" => {
+                    "claim" | "renew" | "register_wait" | "commit_step" | "request_effect"
+                    | "reserve_spend" | "settle_spend" => {
                         assert_eq!(answer.answer, Ok(()), "{} succeeds when held", answer.verb);
                         assert!(answer.commits >= 1, "{} commits when held", answer.verb);
                     }
@@ -678,6 +679,10 @@ mod acceptance {
                 world.trace_of(home),
                 Key::Link(link),
                 Key::SourceCursor(rig.source.clone()),
+                {
+                    rig.put(Record::Spend(Spend::new(rig.scope, world.home(), at)));
+                    Key::Spend(rig.scope)
+                },
             ];
             for key in &rows {
                 let stored = rig.row(key).into_record();
