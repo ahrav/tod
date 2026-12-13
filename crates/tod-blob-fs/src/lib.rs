@@ -40,7 +40,9 @@
 //! after every handle on it is dropped, into a new directory in the order of the restore paragraph below, before
 //! it commits a record that names a payload put after the failure. A later sync of that directory that passes
 //! shows only that no further error was recorded. A new `open` of the same root returns a handle with no memory
-//! of the failure, so the duty binds the caller.
+//! of the failure, so the duty binds the caller. A `create` again at a root that a failed `create` left standing
+//! is no evidence for the root's entry, so where the caller cannot remove that root it creates the store at
+//! another path.
 //!
 //! In both modes, a restore copies one snapshot of the root into a new directory and places the marker
 //! last, so that a restore cut off before the marker leaves a root that `open` refuses, and it closes every

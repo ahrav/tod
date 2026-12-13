@@ -2869,6 +2869,8 @@ mod directory_sync {
                 (Err(failed(step, 5)), failing + 1),
                 "create stops at the sync that failed and runs no further sync"
             );
+            let reopened = SqliteStore::open(&dir, clock()).map(drop);
+            assert_eq!(reopened, Ok(()), "the layout committed ahead of the syncs");
             remove(&dir);
         }
         let dir = fresh("socket-create-sync");
@@ -2995,27 +2997,30 @@ mod directory_sync {
     /// handle whose fault names `DirectorySync` with the system error's class and number. The handle serves
     /// reads, answers a commit `Unavailable` with no statement, and its drop as the last connection removes
     /// the log, after which a new `open` commits.
-    fn quarantined(adopted: bool, open_fails: bool) {
+    /// `open_fails` names the failed call, the open or the sync, and `code` the system's error number it plants:
+    /// 13 for an open, 28 (no space) or 5 (an I/O error) for a sync.
+    fn quarantined(adopted: bool, open_fails: bool, code: i32) {
         let dir = closed_store("open-fault");
         let open = |path: &Path| {
             if open_fails {
-                return Err(Error::from_raw_os_error(13));
+                return Err(Error::from_raw_os_error(code));
             }
             File::open(path)
         };
         let sync = |handle: &File| {
             handle.sync_all()?;
-            Err(Error::from_raw_os_error(28))
+            Err(Error::from_raw_os_error(code))
         };
         let store = opened(&dir, adopted, &open, &sync);
         let fault = store
             .fault()
             .map(|fault| (fault.phase(), fault.class(), fault.code()));
-        let expected = if open_fails {
-            (Phase::DirectorySync, ErrorClass::Io, 13)
+        let class = if code == 28 {
+            ErrorClass::Full
         } else {
-            (Phase::DirectorySync, ErrorClass::Full, 28)
+            ErrorClass::Io
         };
+        let expected = (Phase::DirectorySync, class, code);
         assert_eq!(fault, Some(expected), "the fault names the directory sync");
         assert!(
             store.get(&subject(1).key()).expect("get").is_some(),
@@ -3054,23 +3059,28 @@ mod directory_sync {
 
     mod a_failed_directory_sync_at_open_gives_a_handle_that_serves_reads_and_answers_every_commit_unavailable {
         #[test]
-        fn open_with_a_failed_sync() {
-            super::quarantined(false, false);
+        fn open_with_a_sync_that_finds_no_space() {
+            super::quarantined(false, false, 28);
+        }
+
+        #[test]
+        fn open_with_a_sync_that_meets_an_io_error() {
+            super::quarantined(false, false, 5);
         }
 
         #[test]
         fn open_with_a_handle_that_cannot_be_opened() {
-            super::quarantined(false, true);
+            super::quarantined(false, true, 13);
         }
 
         #[test]
-        fn from_connection_with_a_failed_sync() {
-            super::quarantined(true, false);
+        fn from_connection_with_a_sync_that_finds_no_space() {
+            super::quarantined(true, false, 28);
         }
 
         #[test]
         fn from_connection_with_a_handle_that_cannot_be_opened() {
-            super::quarantined(true, true);
+            super::quarantined(true, true, 13);
         }
     }
 }

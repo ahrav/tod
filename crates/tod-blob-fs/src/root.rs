@@ -12,7 +12,7 @@ const PRIVATE_MARKER: &str = ".new-LAYOUT";
 pub(crate) const OWNER_DIR: u32 = 0o700;
 pub(crate) const OWNER_FILE: u32 = 0o600;
 const MARKER_BOUND: u64 = 64;
-pub(crate) const ROOT_SYNC: &str = "sync the root";
+const ROOT_SYNC: &str = "sync the root";
 
 /// The function that opens a directory's handle.
 pub(crate) type OpenDir<'a> = &'a dyn Fn(&Path) -> std::io::Result<File>;
@@ -72,9 +72,9 @@ impl FsBlobStore {
         }
         fs::set_permissions(&root, Permissions::from_mode(OWNER_DIR))
             .map_err(OpenError::io("set the root's mode"))?;
-        let handle = open(&root);
+        let held = open(&root);
         above
-            .and_then(|above| sync(&above))
+            .and_then(|handle| sync(&handle))
             .map_err(OpenError::io("sync the root's parent"))?;
         let private = root.join(PRIVATE_MARKER);
         let mut file = match OpenOptions::new()
@@ -103,7 +103,7 @@ impl FsBlobStore {
             linked => linked.map_err(OpenError::io("publish the marker"))?,
         }
         fs::remove_file(&private).map_err(OpenError::io("remove the marker's private name"))?;
-        let handle = handle
+        let handle = held
             .and_then(|handle| sync(&handle).map(|()| handle))
             .map_err(OpenError::io(ROOT_SYNC))?;
         Ok(Self::new(root, durability, Ok(handle)))
@@ -218,8 +218,28 @@ fn absolute(root: &Path) -> Result<PathBuf, OpenError> {
     Ok(root.components().collect())
 }
 
-/// `directory` opens the handle of `path` where `path`, links followed, names a directory, and otherwise answers an
-/// error of class I/O with code 0.
+impl FsBlobStore {
+    /// `sync_root` syncs the root's kept handle, or answers the fault of its failed open, and then compares the
+    /// kept handle's device and inode with the entry at the root's path, no link followed: an absent path answers
+    /// the lookup's error and another entry a fault of class other, each at "sync the root".
+    pub(crate) fn sync_root(&self) -> Result<(), Fault> {
+        let root = self.root_handle.as_ref().map_err(|&fault| fault)?;
+        let io = |error| Fault::io(ROOT_SYNC, &error);
+        root.sync_all().map_err(io)?;
+        let (kept, found) = (
+            root.metadata().map_err(io)?,
+            fs::symlink_metadata(&self.root).map_err(io)?,
+        );
+        if (kept.dev(), kept.ino()) != (found.dev(), found.ino()) {
+            return Err(Fault::other(ROOT_SYNC));
+        }
+        Ok(())
+    }
+}
+
+/// `directory` opens the handle of `path` where `path`, links followed, names a directory. Where it names no
+/// directory, `directory` answers an error of class I/O with code 0, and where its metadata cannot be read, that
+/// read's error.
 fn directory(path: &Path, open: OpenDir<'_>) -> std::io::Result<File> {
     if fs::metadata(path)?.is_dir() {
         open(path)

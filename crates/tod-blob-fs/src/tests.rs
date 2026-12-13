@@ -2228,21 +2228,19 @@ mod directory_sync {
         File::from(OwnedFd::from(kept))
     }
 
-    fn system_open(path: &Path) -> Result<File> {
-        File::open(path)
-    }
-
-    /// A path that `create` opened, whether the directory it makes and the first entry inside it stood then,
-    /// and the descriptor the open returned.
+    /// A path that `create` opened, whether the directory it makes and an entry inside it stood then, and the
+    /// descriptor the open returned.
     type Opened = (PathBuf, bool, bool, i32);
 
     /// Each path that `create` opened at `root`, with whether the root and the marker stood then and the
-    /// descriptor the open returned; each descriptor that `create` synced; and the kept handle's descriptor.
+    /// descriptor the open returned, the marker standing under either name; each descriptor that `create`
+    /// synced; and the kept handle's descriptor.
     fn recorded_create(root: &Path) -> (Vec<Opened>, Vec<i32>, i32) {
         let (opened, synced) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
         let open = |path: &Path| -> Result<File> {
             let handle = File::open(path)?;
-            let found = (root.exists(), root.join(MARKER).exists());
+            let marker = [MARKER, ".new-LAYOUT"].map(|name| root.join(name).exists());
+            let found = (root.exists(), marker.contains(&true));
             let entry = (path.to_path_buf(), found.0, found.1, handle.as_raw_fd());
             opened.borrow_mut().push(entry);
             Ok(handle)
@@ -2330,7 +2328,12 @@ mod directory_sync {
                 }
                 handle.sync_all()
             };
-            let answer = FsBlobStore::make(&root, Durability::Full, &system_open, &sync);
+            let answer = FsBlobStore::make(
+                &root,
+                Durability::Full,
+                &|path: &Path| File::open(path),
+                &sync,
+            );
             assert_eq!(
                 (answer.map(drop), calls.into_inner()),
                 (Err(failed(step, 5)), failing + 1),
@@ -2424,6 +2427,14 @@ mod directory_sync {
         dir.finish();
     }
 
+    /// The compartment `moved` syncs on the handle, and the one it puts into later.
+    fn pair() -> (
+        tod_core::records::CompartmentId,
+        tod_core::records::CompartmentId,
+    ) {
+        (compartment(44), compartment(45))
+    }
+
     /// A store whose handle has synced the root for `synced`, and, where `by_get`, opened `target` by a `get`;
     /// its root is then moved to `away`.
     fn moved(
@@ -2431,7 +2442,7 @@ mod directory_sync {
         durability: Durability,
         by_get: bool,
     ) -> (super::Scratch, PathBuf, FsBlobStore) {
-        let (synced, target) = (compartment(44), compartment(45));
+        let (synced, target) = pair();
         let dir = fresh(name);
         let root = dir.join("root");
         made_store(&dir, &root, &[synced, target]);
@@ -2459,7 +2470,7 @@ mod directory_sync {
     /// at "sync the root" with class other and code 0, a put into the synced compartment is refused too, and a
     /// blob put before still reads. For a compartment not yet open the refused put built its file at the path.
     fn replaced(durability: Durability, by_get: bool) {
-        let (synced, target) = (compartment(44), compartment(45));
+        let (synced, target) = pair();
         let (dir, root, store) = moved("replaced-root", durability, by_get);
         fs::DirBuilder::new()
             .mode(0o700)

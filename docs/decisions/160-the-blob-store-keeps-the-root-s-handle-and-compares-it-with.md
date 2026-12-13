@@ -30,7 +30,9 @@ made it and the caller has had exclusive access since, and creates the store aga
 copies the store, after every handle on it is dropped, into a new directory in the order of the restore
 paragraph, before it commits a record that names a payload put after the failure. A later sync of that directory
 that passes shows only that no further error was recorded. A new `open` of the same root returns a handle with no
-memory of the failure, so the duty binds the caller.
+memory of the failure, so the duty binds the caller. A `create` again at a root that a failed `create` left
+standing is no evidence for the root's entry, so where the caller cannot remove that root it creates the store at
+another path.
 
 The answers that change, as the blob store's row of the specification's list of what is newly refused or
 narrowed has them: the store refuses no file. A handle that `open` returned on a root it could not open for

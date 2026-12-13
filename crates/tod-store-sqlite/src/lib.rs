@@ -167,7 +167,7 @@ impl SqliteStore {
         // `create` reapplies both modes because the umask can clear owner bits.
         fs::set_permissions(dir, Permissions::from_mode(OWNER_DIR))
             .map_err(OpenError::io("set the store directory's mode"))?;
-        let live = open(dir);
+        let held = open(dir);
         let path = dir.join(FILE_NAME);
         let file = OpenOptions::new()
             .write(true)
@@ -195,7 +195,7 @@ impl SqliteStore {
             LAYOUT,
             |guard| layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT)),
         )?;
-        live.and_then(|handle| sync(&handle))
+        held.and_then(|handle| sync(&handle))
             .map_err(OpenError::io("sync the store directory"))?;
         above
             .and_then(|handle| sync(&handle))
@@ -254,8 +254,10 @@ impl SqliteStore {
     ///
     /// `open` opens the store directory's handle behind its checks by name and mode and before its first read
     /// of the file, and syncs it once after its checks and every pending layout step have passed, behind the
-    /// restore of the close checkpoint. The sync covers the entries in the store directory, the log's name among
-    /// them; the directory's own name rests on `create`'s passed sync of the parent. A directory handle's sync
+    /// restore of the close checkpoint. The sync covers the entries the call made in the store directory, the
+    /// log's name where the call's first read made the log; a passed sync is no evidence for an entry that stood
+    /// before the handle opened, an `open` beside a quarantined handle included, and the directory's own name rests
+    /// on `create`'s passed sync of the parent. A directory handle's sync
     /// reports each writeback error of the directory recorded since the handle's open, once. It can also report
     /// one recorded before its open that no descriptor had been told of. It never reports one that another
     /// descriptor was told of before this handle opened. The engine's own directory sync is such a descriptor.
@@ -911,8 +913,9 @@ fn regular(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
     }
 }
 
-/// `directory` opens the handle of `path` where `path`, links followed, names a directory, and otherwise answers an
-/// error of class I/O with code 0.
+/// `directory` opens the handle of `path` where `path`, links followed, names a directory. Where it names no
+/// directory, `directory` answers an error of class I/O with code 0, and where its metadata cannot be read, that
+/// read's error.
 fn directory(path: &Path, open: OpenDir<'_>) -> std::io::Result<File> {
     if fs::metadata(path)?.is_dir() {
         open(path)

@@ -2256,6 +2256,7 @@ fn connect_follows_no_link_to_a_spool_file() {
     case.remove();
 }
 
+/// Each of the six calls, on a fresh handle, answers the source `name` as damage and closes its handle.
 fn damage_in_every_call(dir: &Path, name: &SourceId) {
     type Call = fn(&IntakeSpool, &SourceId) -> bool;
     let calls: [(&str, Call); 6] = [
