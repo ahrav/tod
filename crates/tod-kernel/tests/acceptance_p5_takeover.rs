@@ -7,7 +7,7 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::compute::LiveInstance;
 use tod_core::ports::model_access::{
-    AnswerShape, ModelAccess, ModelError, ModelFault, StopReason,
+    AnswerShape, ModelAccess, ModelError, ModelFault, ModelRecovery, StopReason,
 };
 use tod_core::ports::record_store::{
     CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
@@ -794,6 +794,35 @@ fn model_refused_leg(seed: u64, delivery_fails: bool) {
     assert_eq!(world.rig.task(task).0.state, TaskState::Done);
 }
 
+/// A run whose first 64 model calls end in a fault with no output, each under the transaction's bound of
+/// guards, still has its next call sent and answered.
+fn lost_outputs_leg(seed: u64) {
+    let mut draws = Stream::new(seed, "turn_cap_ends_a_loop_on_tool_calls/lost");
+    let policy = policy(&mut draws);
+    let faults = 64;
+    let bytes = drawn_bytes(&mut draws, 1, 8);
+    let world = World::new();
+    world.set_cap(ROOMY);
+    world.task("lost");
+    let mut hand = world.hand(faults + 8, Some(&policy), |store| store);
+    let mut steps = vec![Step::Ask(RunRequest::ModelCall(bytes)); faults as usize + 1];
+    steps.push(Step::Hang);
+    let asked = Role::once(steps);
+    hand.play(seed, move |_| asked.clone());
+    hand.start();
+    let stand_in = world.rig.ports.model_access();
+    let backoff = RunReply::Refused(RunRefusal::Recover(ModelRecovery::BackOff));
+    for seq in 1..=u64::from(faults) {
+        stand_in.fail_next(ModelError::new(ModelFault::Throttled, "an armed fault"));
+        assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+        assert_eq!(hand.answered(seq), backoff, "request {seq}");
+    }
+    assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+    let answer = hand.answered(u64::from(faults) + 1);
+    assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+    assert_eq!(stand_in.calls().len(), faults as usize + 1, "every call was sent");
+}
+
 /// The payloads of the task's stored model outputs.
 fn outputs(world: &World, task: TaskId) -> Vec<Vec<u8>> {
     let rows = world.rig.observer().scan(RecordKind::TraceEntry).unwrap();
@@ -1005,6 +1034,7 @@ mod acceptance {
             model_stop_leg(seed);
             model_refused_leg(seed, false);
             model_refused_leg(seed, true);
+            lost_outputs_leg(seed);
         }
 
         #[test]
