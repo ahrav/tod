@@ -35,8 +35,9 @@ pub const FILE_NAME: &str = "spool.db";
 /// `append` accepts at most `MAX_SUBJECTS` subjects per arrival; at 16 bytes a subject the bound leaves 4,096
 /// bytes of an event's 1,048,576-byte stored body for the event's other fields.
 pub const MAX_SUBJECTS: usize = 65_280;
-/// When a source's position range is full, `append` returns `Refused` with this detail. The producer keeps the
-/// arrival and appends it to the spool that [`IntakeSpool::replacement`] creates.
+/// `append` returns `Refused` with this detail where the arrival passes the payload and subject bounds and the
+/// source's position range is full. The producer retains the arrival for the spool that
+/// [`IntakeSpool::replacement`] creates.
 pub const EXHAUSTED: &str = "the source has exhausted its position range";
 /// The detail of the `Unavailable` that `append` and an advancing `ack` answer where the log, with the file's
 /// page count and the write's reserve, would pass the count of frames that `open` admits. Before it answers, the
@@ -168,6 +169,9 @@ impl IntakeSpool {
     /// recorded since that handle's open. One transaction writes
     /// the application id, the layout step's tables, the base row and the layout number, and a last sync of `dir`
     /// follows it. `create` holds `dir`'s advisory lock exclusively from its first entry to that last sync.
+    ///
+    /// A host that replaces a spool makes the new spool through [`IntakeSpool::replacement`] on the old spool's
+    /// handle.
     ///
     /// Use a separate, non-nested spool directory with one physical parent. The spool reserves the advisory
     /// lock on `dir`. Close other SQLite clients before opening the first handle or upgrading the adapter.
@@ -553,6 +557,9 @@ impl IntakeSpool {
     /// [`OpenError::NowNotLater`] for a `now` less than 2 milliseconds after this spool's creation time, which
     /// it takes from the base this handle holds in memory. Both answers come before any path is resolved, also
     /// on a failed handle. Otherwise `replacement` returns the result of [`IntakeSpool::create`]`(dir, now)`.
+    /// `replacement` checks `now` against the base held in memory, so even a failed handle can create a
+    /// successor. `dir` follows `create`'s rules for a spool directory and stands outside this spool's
+    /// directory.
     /// A passed call gives a base of this spool's base plus 2^21 or more, above this spool's ceiling, so each
     /// position of the successor stands above every position this spool issued and every cursor a kernel kept
     /// from it. For a spool created in the last two milliseconds under 2^43 the call refuses every `now`.
@@ -562,7 +569,7 @@ impl IntakeSpool {
     /// 1. The host watches [`IntakeSpool::left`] of each source it feeds, or meets a producer's [`EXHAUSTED`],
     ///    or meets a persistent, size-based `append` refusal ([`LOG_FULL`]).
     /// 2. It calls `replacement` on a handle of the newest spool.
-    /// 3. It points every producer at the new handle, and each producer appends its kept arrival there under
+    /// 3. It points every producer at the new spool, and each producer appends its kept arrival there under
     ///    the same key, so that every later append goes to the new spool.
     /// 4. The kernel drains the old spool by its ordinary reads and acknowledgements until `acked` equals
     ///    `last` for each source the host feeds.

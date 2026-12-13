@@ -7,7 +7,7 @@ use tod_core::ports::intake::Intake;
 use tod_core::records::{SourceId, Timestamp};
 
 use super::{BASE, NOW, arrival, at, case, other, source, spool, stored_rows};
-use crate::{EXHAUSTED, IntakeSpool, OpenError};
+use crate::{EXHAUSTED, IntakeSpool, OpenError, absent};
 
 const CEILING: u64 = BASE + (1 << 20);
 
@@ -45,20 +45,33 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
         for path in [&free, &dir] {
             let answer = old.replacement(path, Timestamp::from_millis(millis));
             assert_eq!(answer.expect_err("refused"), refusal, "at {millis} ms");
-            assert!(
-                std::fs::symlink_metadata(&free).is_err(),
-                "no entry at the free path"
-            );
+            assert!(absent(&free), "no entry at the free path");
         }
     }
+    let taken = old.replacement(&dir, Timestamp::from_millis(NOW + 2));
+    assert_eq!(
+        taken.err(),
+        Some(OpenError::PathExists),
+        "past both checks, create answers"
+    );
     let next = old
         .replacement(&case.spool("next"), Timestamp::from_millis(NOW + 2))
         .expect("two milliseconds later passes");
     let first = next.append(&name, &arrival("b")).expect("append");
-    assert_eq!(first, at(((NOW + 2) << 20) + 1));
-    assert!(first > at(CEILING), "above the old spool's ceiling");
+    assert_eq!(
+        first,
+        at(((NOW + 2) << 20) + 1),
+        "above the old spool's ceiling"
+    );
     assert_eq!(stored_rows(&dir), before, "the old spool's rows stand");
-    drop((old, next));
+    let kept = old.read(&name, at(BASE), 4).expect("read the old spool");
+    assert_eq!(kept.arrivals(), [arrival("a")], "the old delivery stands");
+    let later = next
+        .replacement(&case.spool("later"), Timestamp::from_millis(NOW + 5))
+        .expect("a time above the floor passes");
+    let third = later.append(&name, &arrival("c")).expect("append");
+    assert_eq!(third, at(((NOW + 5) << 20) + 1), "the requested time");
+    drop((old, next, later));
     case.remove();
 }
 
@@ -78,14 +91,47 @@ fn a_source_at_its_last_position_is_served_by_the_replacement() {
         (PortErrorKind::Refused, EXHAUSTED),
         "the fourth append meets the ceiling"
     );
+    assert_eq!(
+        old.acked(&name),
+        Ok(at(CEILING - 3)),
+        "the three deliveries are unacknowledged"
+    );
     let next = old
         .replacement(&case.spool("next"), Timestamp::from_millis(NOW + 2))
         .expect("the first time the call admits");
+    let poll = next
+        .read(&name, at(CEILING - 3), 4)
+        .expect("poll the empty replacement");
+    assert!(
+        poll.arrivals().is_empty(),
+        "the replacement holds no delivery"
+    );
+    assert_eq!(
+        poll.position(),
+        at((NOW + 2) << 20),
+        "the replacement's base"
+    );
+    let back = old
+        .read(&name, poll.position(), 4)
+        .expect_err("a read after a position of the new spool");
+    assert_eq!(
+        back.kind(),
+        PortErrorKind::Refused,
+        "the old spool refuses it"
+    );
+    assert_eq!(
+        old.acked(&name),
+        Ok(at(CEILING - 3)),
+        "the refusal moves nothing"
+    );
     let first = next.append(&name, &kept).expect("append the kept arrival");
     let mut cursor = old.acked(&name).expect("acked");
-    for chunk in [2, 1] {
-        let batch = old.read(&name, cursor, chunk).expect("read the old spool");
-        assert_eq!(batch.arrivals().len(), chunk, "a chunk of the drain");
+    let drained = [arrival("a"), arrival("b"), arrival("c")];
+    for chunk in drained.chunks(2) {
+        let batch = old
+            .read(&name, cursor, chunk.len())
+            .expect("read the old spool");
+        assert_eq!(batch.arrivals(), chunk, "a chunk of the drain in order");
         cursor = batch.position();
         old.ack(&name, cursor).expect("ack");
     }
@@ -126,11 +172,44 @@ fn the_reading_gives_a_sources_distance_at_the_start_near_the_end_and_at_the_end
         (PortErrorKind::Refused, EXHAUSTED)
     );
     assert_eq!(handle.left(&full), Ok(0), "after a refused append");
+    let unseen = source("unseen");
+    assert_eq!(
+        handle.left(&fresh),
+        Ok((1 << 20) - 1),
+        "fresh keeps its own count"
+    );
+    assert_eq!(handle.left(&near), Ok(2), "near keeps its own count");
+    assert_eq!(handle.left(&unseen), Ok(1 << 20), "a name with no row");
+    assert_eq!(
+        handle.acked(&full),
+        Ok(at(CEILING - 1)),
+        "the last delivery pends"
+    );
+    let pending = handle
+        .read(&full, at(CEILING - 1), 4)
+        .expect("read the last delivery");
+    assert_eq!(pending.arrivals(), [arrival("b")], "the last delivery");
     handle.ack(&full, through).expect("ack");
+    assert_eq!(handle.acked(&full), Ok(through), "the ack moves the cursor");
     assert_eq!(handle.left(&full), Ok(0), "after an acknowledgement");
     let late = IntakeSpool::create(&case.spool("late"), Timestamp::from_millis((1 << 43) - 1))
         .expect("create in the last millisecond");
     assert_eq!(late.left(&fresh), Ok((1 << 20) - 1), "the last millisecond");
+    let free = case.path().join("late-free");
+    let refusals = [
+        (
+            (1 << 43) - 1,
+            OpenError::NowNotLater {
+                earlier: Timestamp::from_millis((1 << 43) - 1),
+            },
+        ),
+        (1 << 43, OpenError::NowOutOfRange),
+    ];
+    for (millis, refusal) in refusals {
+        let answer = late.replacement(&free, Timestamp::from_millis(millis));
+        assert_eq!(answer.err(), Some(refusal), "the last spool at {millis} ms");
+        assert!(absent(&free), "no entry at the free path");
+    }
     drop((handle, late));
     case.remove();
 }
