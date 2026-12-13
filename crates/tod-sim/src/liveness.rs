@@ -83,7 +83,7 @@ pub(crate) fn run(engine: &Run) {
         let nearest = engine
             .instants(true)
             .into_iter()
-            .filter(|at| *at > now)
+            .filter(|at| *at >= now)
             .min();
         let Some(next) = nearest.and_then(|at| at.as_millis().checked_add(1)) else {
             break;

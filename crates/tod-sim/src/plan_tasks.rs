@@ -1,1 +1,198 @@
-//! The task plan of the `tasks` scenario: its tasks, their rows, effect rows and the cancel set.
+//! The task plan of the `tasks` scenario: its tasks, their rows, effect rows and the cancel set. The plan is a
+//! value computed before the first step from the run's params stream, and it holds the expected work that the
+//! end conditions read.
+
+use tod_core::ports::entropy::InMemoryEntropy;
+use tod_core::ports::intake::Arrival;
+use tod_core::ports::record_store::{Record, RecordStore};
+use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
+use tod_core::records::{
+    DeliveryId, DeliveryKey, DestinationId, EffectKind, EventKind, SourceId, TaskId,
+};
+use tod_core::verbs::EffectRequest;
+
+use crate::faults::Profile;
+use crate::scenarios::{Push, View};
+use crate::seed::{Stream, below, cohort, stream};
+
+/// The fixture's one source and its two destinations, by fixture ordinal.
+pub const SOURCE: &str = "alpha";
+pub const DESTINATIONS: [&str; 2] = ["mail", "tracker"];
+/// No plan holds more rows than this, nor a task more than `MAX_TASK_ROWS`.
+pub const MAX_ROWS: usize = 8;
+pub const MAX_TASK_ROWS: u64 = 3;
+/// A task holds one effect row at most at each destination.
+pub const EFFECT_ROWS: u64 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowPlan {
+    /// An effect row at the destination of this fixture ordinal.
+    Effect(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanTask {
+    /// The fixture ordinal of the finding the task serves; `None` for a goal-serving task.
+    pub finding: Option<usize>,
+    pub rows: Vec<RowPlan>,
+    pub cancelled: bool,
+}
+
+/// The verb that closes a cancelled task's operation with a held write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closing {
+    RecordReceipt,
+    Reconcile,
+}
+
+/// A case's sizes and rules for its plan. `tasks` bounds the count of finding-serving tasks, beside the pair of
+/// goal-serving tasks where `goal_pair` holds. With `cancel` the first finding-serving task is the cancel set
+/// of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    pub slots: (u64, u64),
+    pub tasks: (u64, u64),
+    pub goal_pair: bool,
+    pub cancel: bool,
+    pub profile: Profile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskPlan {
+    pub slots: usize,
+    pub tasks: Vec<PlanTask>,
+    pub closing: Closing,
+    pub findings: usize,
+    pub expected: ExpectedWork,
+}
+
+fn draw_in(params: &InMemoryEntropy, (low, high): (u64, u64)) -> u64 {
+    low + below(params, high - low + 1)
+}
+
+fn key(text: &str) -> DeliveryKey {
+    DeliveryKey::new(text).expect("a valid delivery key")
+}
+
+#[must_use]
+pub fn source() -> SourceId {
+    SourceId::new(SOURCE).expect("a valid source")
+}
+
+#[must_use]
+pub fn destination(ordinal: usize) -> DestinationId {
+    DestinationId::new(DESTINATIONS[ordinal]).expect("a valid destination")
+}
+
+/// The delivery of row `row`'s own arrival in task `task`.
+#[must_use]
+pub fn delivery(task: usize, row: usize) -> DeliveryId {
+    DeliveryId::new(source(), key(&format!("t{task}r{row}")))
+}
+
+/// The task that the first row's event of planned task `task` is bound to, read through the host handle.
+#[must_use]
+pub fn stored_task(view: &View<'_>, task: usize) -> Option<TaskId> {
+    let store = view.world.host().record_store();
+    let row = store.event_by_delivery(&delivery(task, 0));
+    let row = row.expect("the in-memory store answers every read")?;
+    let Record::Event(event) = row.record() else {
+        return None;
+    };
+    event.task
+}
+
+fn arrival(task: usize, row: usize, subjects: Vec<tod_core::records::SubjectId>) -> Arrival {
+    let kind = EventKind::new("request").expect("a valid label");
+    let key = delivery(task, row).key().clone();
+    Arrival::new(key, kind, subjects, b"payload".to_vec())
+}
+
+/// A task's effect rows, at the two destinations in drawn order.
+fn rows_of(params: &InMemoryEntropy, count: u64) -> Vec<RowPlan> {
+    let first = usize::try_from(below(params, 2)).expect("0 or 1");
+    let count = usize::try_from(count).expect("a small count");
+    let at = |row: usize| RowPlan::Effect((first + row) % DESTINATIONS.len());
+    (0..count).map(at).collect()
+}
+
+impl TaskPlan {
+    /// Draws the plan of case `case` at `seed` from the params stream, within `shape`'s sizes and at most
+    /// `MAX_ROWS` rows. A cancelled task's operations close by `record_receipt` in odd cohorts and by
+    /// `reconcile` in even ones.
+    #[must_use]
+    pub fn new(shape: &Shape, case: &str, seed: u64) -> Self {
+        let params = stream(case, seed, Stream::Params);
+        let slots = usize::try_from(draw_in(&params, shape.slots)).expect("a small count");
+        let goal = |_| PlanTask {
+            finding: None,
+            rows: vec![RowPlan::Effect(0)],
+            cancelled: false,
+        };
+        let mut tasks: Vec<PlanTask> = (0..2).filter(|_| shape.goal_pair).map(goal).collect();
+        let count = usize::try_from(draw_in(&params, shape.tasks)).expect("a small count");
+        for finding in 0..count {
+            let used: usize = tasks.iter().map(|task| task.rows.len()).sum();
+            let later = count - finding - 1;
+            let room = u64::try_from(MAX_ROWS - used - later).expect("a small count");
+            let size = draw_in(&params, (1, MAX_TASK_ROWS)).min(room);
+            tasks.push(PlanTask {
+                finding: Some(finding),
+                rows: rows_of(&params, size.min(EFFECT_ROWS)),
+                cancelled: shape.cancel && finding == 0,
+            });
+        }
+        let planned = tasks.iter().enumerate().map(|(at, task)| {
+            let rows = task.rows.iter().enumerate().map(|(row, kind)| {
+                let RowPlan::Effect(to) = kind;
+                Row::new(delivery(at, row), RowKind::Effect(destination(*to)))
+            });
+            PlannedTask::new(rows.collect(), task.cancelled)
+        });
+        let closing = [Closing::Reconcile, Closing::RecordReceipt][usize::from(cohort(seed) % 2)];
+        Self {
+            slots,
+            findings: count,
+            expected: ExpectedWork::new(planned.collect()),
+            tasks,
+            closing,
+        }
+    }
+
+    /// Each row's own arrival. A first row's arrival names its task's finding
+    /// by fixture ordinal, or no subject for a goal-serving task; a later row's names its task and waits until
+    /// the task is stored.
+    #[must_use]
+    pub fn arrivals(&self) -> Vec<Push> {
+        let mut pushes = Vec::new();
+        for (task, planned) in self.tasks.iter().enumerate() {
+            let finding = planned.finding;
+            pushes.push(Push {
+                source: 0,
+                ready: Box::new(|_| true),
+                content: Box::new(move |view| {
+                    let subjects = finding.map(|at| view.world.subject(at)).into_iter();
+                    arrival(task, 0, subjects.collect())
+                }),
+            });
+            for row in 1..planned.rows.len() {
+                pushes.push(Push {
+                    source: 0,
+                    ready: Box::new(move |view| stored_task(view, task).is_some()),
+                    content: Box::new(move |view| {
+                        let id = stored_task(view, task).expect("the task is stored");
+                        arrival(task, row, Vec::new()).with_task(id)
+                    }),
+                });
+            }
+        }
+        pushes
+    }
+}
+
+/// An intent of `kind` `send` at the destination of fixture ordinal `to`, with `payload`.
+#[must_use]
+pub fn request(to: usize, payload: Vec<u8>) -> EffectRequest {
+    let kind = EffectKind::new("send").expect("a valid label");
+    EffectRequest::new(kind, destination(to), payload)
+}
