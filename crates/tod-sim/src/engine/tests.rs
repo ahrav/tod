@@ -1332,3 +1332,52 @@ fn a_nested_commit_lands_reorder_although_its_step_panics() {
         report.line()
     );
 }
+
+#[test]
+fn a_panicking_destructor_of_a_role_or_an_arrival_fails_the_run_inside_the_catch() {
+    let role = || {
+        let capture = on_drop::OnDrop::new(|| panic!("a role's capture fails to drop"));
+        script(move |_| {
+            let _held = &capture;
+            Ok(Did::Idle)
+        })
+    };
+    let (report, weak) = execute(
+        scenario(vec![vec![role()], vec![pump()]], arrivals(2)),
+        CASE,
+        0,
+        Oracle::On,
+        Hooks::default(),
+    );
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("the drop's panic fails the run");
+    assert_eq!(failure.id, FailureId::Panic);
+    assert!(failure.detail.contains("a role's capture fails to drop"));
+    assert!(weak.upgrade().is_none(), "the run frees its adapters");
+    let capture = on_drop::OnDrop::new(|| panic!("a held arrival's capture fails to drop"));
+    let never = Push {
+        source: 0,
+        ready: Box::new(move |_| {
+            let _held = &capture;
+            false
+        }),
+        content: Box::new(|_| arrival("never")),
+    };
+    let report = run(
+        scenario(vec![vec![pump()]], vec![never]),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("the drop's panic fails the run");
+    assert!(
+        failure
+            .detail
+            .contains("a held arrival's capture fails to drop")
+    );
+}

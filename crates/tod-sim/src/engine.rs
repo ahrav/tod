@@ -403,6 +403,7 @@ impl Run {
             self.judge(None, Rules::default());
         }
         self.fault_phase();
+        self.release();
     }
 
     fn offset(&self, slot: SlotId) -> i64 {
@@ -811,23 +812,34 @@ impl Run {
     /// The end of the run: the slots' counters join the report, and the slot table empties, so the run frees
     /// its adapters.
     fn finish(&self) -> Report {
-        let seats = std::mem::take(&mut *hold(&self.seats, SEATS));
+        self.release();
         let mut core = self.core();
-        for seat in seats.iter().flatten() {
-            let counters = seat
-                .ctx
-                .counters()
-                .iter()
-                .map(|(&name, &count)| (name, count));
-            add_all(&mut core.report.witnesses, counters);
-        }
         let mut report = std::mem::take(&mut core.report);
         report.words = core.plan.landed().clone();
         report.fault_calls = core.spent[0];
         report.liveness_calls = core.spent[1];
         drop(core);
-        drop(seats);
         report
+    }
+
+    /// Folds the counters of the seats in the table into the report, then drops the seats and the held
+    /// arrivals. `drive` calls it inside the run's catch, so a destructor's panic there fails the run.
+    fn release(&self) {
+        let seats = std::mem::take(&mut *hold(&self.seats, SEATS));
+        {
+            let mut core = self.core();
+            for seat in seats.iter().flatten() {
+                let counters = seat
+                    .ctx
+                    .counters()
+                    .iter()
+                    .map(|(&name, &count)| (name, count));
+                add_all(&mut core.report.witnesses, counters);
+            }
+        }
+        drop(seats);
+        let arrivals = std::mem::take(&mut *hold(&self.arrivals, ARRIVALS));
+        drop(arrivals);
     }
 }
 

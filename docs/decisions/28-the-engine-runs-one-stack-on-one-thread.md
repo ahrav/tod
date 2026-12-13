@@ -54,4 +54,9 @@ Decision 2 of the simulation rig's specification, as `crates/tod-sim/src/engine.
   the counters of the slots in the table, since a seat that stood on the stack unwound with the panic.
 - **The end of a run.** The top frame takes the slot table empty before `run` returns, which drops every slot's
   kernel and wrappers, so the cycle from a wrapper's gate through the engine to the table breaks and the run
-  frees its adapters. The slots' decision sink holds the engine by a weak reference.
+  frees its adapters. The slots' decision sink holds the engine by a weak reference. Where the fault phase
+  returns, the engine folds the seats' counters into the report and drops the seats and the held arrivals
+  inside the run's catch, so a panicking destructor of a role or an arrival's capture fails the run with
+  `panic`. After a caught panic the same teardown runs outside the catch, so there the destructors of roles,
+  arrival captures and kernels must not panic. The guarantee covers the engine's own seat references: a
+  leaked opaque payload keeps what it owns.
