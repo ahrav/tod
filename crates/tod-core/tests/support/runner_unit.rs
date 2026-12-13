@@ -553,6 +553,8 @@ enum Fault {
     ThirdReplyIsStepped,
     /// When the named run has request `seq` outstanding, the last such run in `Seen::runs` receives the reply.
     AnswersTheLatestAsker,
+    /// When the named run has request `seq` outstanding, the first such run in `Seen::runs` receives the reply.
+    AnswersTheOldestAsker,
     /// When the named run has request `seq` outstanding, every such run in `Seen::runs` receives the reply.
     AnswersEveryAsker,
     /// A repeated `stop` of one id returns `Ok` and keeps the run's state.
@@ -628,14 +630,19 @@ impl Wrong {
         }
     }
 
-    /// Under `AnswersTheLatestAsker` and `AnswersEveryAsker`, when the inner run `own` has request `seq`
-    /// outstanding, `askers` returns the inner ids that have it outstanding, in `Seen::runs` order.
+    /// Under `AnswersTheLatestAsker`, `AnswersTheOldestAsker` and `AnswersEveryAsker`, when the inner run `own`
+    /// has request `seq` outstanding, `askers` returns the inner ids that have it outstanding, in `Seen::runs`
+    /// order.
     fn askers(&self, own: CorrelationId, seq: u64) -> Vec<CorrelationId> {
         let asks =
             |inner: CorrelationId| self.inner.log(inner).last() == Some(&RunEvent::Asked(seq));
         let strays = matches!(
             self.fault,
-            Some(Fault::AnswersTheLatestAsker | Fault::AnswersEveryAsker)
+            Some(
+                Fault::AnswersTheLatestAsker
+                    | Fault::AnswersTheOldestAsker
+                    | Fault::AnswersEveryAsker
+            )
         );
         if !strays || !asks(own) {
             return Vec::new();
@@ -710,8 +717,9 @@ impl Runner for Wrong {
                 let _ = self.inner.answer(*other, seq, reply.clone());
             }
         }
-        let target = match (self.fault, askers.last()) {
-            (Some(Fault::AnswersTheLatestAsker), Some(latest)) => *latest,
+        let target = match (self.fault, askers.first(), askers.last()) {
+            (Some(Fault::AnswersTheOldestAsker), Some(oldest), _) => *oldest,
+            (Some(Fault::AnswersTheLatestAsker), _, Some(latest)) => *latest,
             _ => own,
         };
         let result = self.inner.answer(target, seq, reply);
@@ -898,6 +906,14 @@ fn the_poll_suite_fails_an_answer_that_reaches_another_asking_run() {
     the_poll_suite_fails(
         Fault::AnswersTheLatestAsker,
         "another run's request leaves a live run Idle",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_an_answer_that_reaches_the_oldest_asking_run() {
+    the_poll_suite_fails(
+        Fault::AnswersTheOldestAsker,
+        "an answer to the newer of two asking runs leaves the older run's request outstanding",
     );
 }
 

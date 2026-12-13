@@ -11,8 +11,15 @@ reply 1 again in place of reply 3 still passes.
 Step 5 of `conformance_polls` starts its second `AskThenHang` run and reads its request 1 before it answers
 the first run, so one answer arrives while two runs have request 1 outstanding. This narrows "The poll suite
 keeps two live runs side by side" (`76-the-poll-suite-keeps-two-live-runs-side-by-side.md`): the second run
-is submitted while the first has its request outstanding. The suite keeps its parameters, its four armed
-submissions in their order and every assertion the ticket lists.
+is submitted while the first has its request outstanding. That answer names the older of the two asking runs.
+The answer to the run under the fourth id names the newer of two: the suite submits the fourth id and reads its
+request 1 while the second `AskThenHang` run has request 1 outstanding, answers the fourth run, and requires
+the older run's request outstanding and the fourth run `Idle`. An adapter that delivers each answer to the
+oldest asking run passes the first of the two answers and fails the second; one fault of the unit cases'
+wrapper is that adapter and fails the suite at the poll of the older run. The fourth submission and its answer
+stand before the second `AskThenHang` run's `stop`, and that `stop`, the repeated submissions of the stopped
+runs and the fourth run's `stop` follow. The suite keeps its parameters, its four armed submissions in their
+order and every assertion the ticket lists.
 
 The overlap rule of `submits_once` starts its eight threads through the private `released_together`. The
 starting thread holds a lock until every start has returned, and each started thread reads a flag under that

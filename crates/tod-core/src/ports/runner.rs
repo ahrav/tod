@@ -457,11 +457,14 @@ pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
 /// `Duplicate`; an `AskThenHang` run polls `Idle` after its answer and `Ended(Stopped)` after `stop`. A second
 /// `AskThenHang` run starts before that answer, so both runs have request 1 outstanding when the answer arrives.
 /// The second run keeps request 1 outstanding while the first run polls `Idle`, stops, rejects another `answer`
-/// for request 1, and remains `Stopped` after a second `stop`. Under an id with no accepted work, `poll`,
-/// `answer` and `stop` are `Refused`, and the second run has request 1 outstanding after each of the three. The
-/// second run, stopped with request 1 outstanding, refuses its answer, and a repeated `submit` of a stopped run
-/// answers `Duplicate` and keeps `Stopped`. A later `submit` under the refused id answers `New`; its run hands
-/// over request 1, polls `Idle` after answer 1 and `Ended(Stopped)` after `stop`. On a normal return every run
+/// for request 1, and remains `Stopped` after a second `stop`.
+///
+/// While the fourth id is free, `poll`, `answer` and `stop` under it each return `Refused`, and each call
+/// leaves request 1 outstanding on the second run. A `submit` under the fourth id then answers `New`, and its
+/// run hands over request 1 while the second run has its own request 1 outstanding. The answer to the fourth
+/// run leaves the second run's request outstanding, and the fourth run polls `Idle`. The second run, stopped
+/// with request 1 outstanding, refuses its answer, and a repeated `submit` of a stopped run answers `Duplicate`
+/// and keeps `Stopped`. The fourth run polls `Ended(Stopped)` after its `stop`. On a normal return every run
 /// the suite accepted has ended.
 pub fn conformance_polls(
     runner: &dyn Runner,
@@ -675,6 +678,29 @@ pub fn conformance_polls(
     assert_refused(runner.stop(fresh), "a stop under an id with no run");
     still_asked("stop");
 
+    start(SuiteScript::AskThenHang, fresh);
+    assert_eq!(
+        wait_for(fresh),
+        first,
+        "the refused calls left the id free: its run hands over request 1"
+    );
+    // Both `stopped`, the older run, and `fresh` have request 1 outstanding when this answer arrives.
+    assert_eq!(
+        runner.answer(fresh, 1, reply(r1)),
+        Ok(()),
+        "the refused answer under the free id left number 1 open: answer 1 is accepted"
+    );
+    assert_eq!(
+        runner.poll(stopped),
+        Ok(first.clone()),
+        "an answer to the newer of two asking runs leaves the older run's request outstanding"
+    );
+    assert_eq!(
+        runner.poll(fresh),
+        Ok(RunPoll::Idle),
+        "after its accepted answer the run polls Idle"
+    );
+
     assert_eq!(
         runner.stop(stopped),
         Ok(()),
@@ -701,24 +727,6 @@ pub fn conformance_polls(
             "the repeat restarts nothing and the first cause stays"
         );
     }
-
-    // Step 6: an id with no accepted work refuses every call and stays free.
-    start(SuiteScript::AskThenHang, fresh);
-    assert_eq!(
-        wait_for(fresh),
-        first,
-        "the refused calls left the id free: its run hands over request 1"
-    );
-    assert_eq!(
-        runner.answer(fresh, 1, reply(r1)),
-        Ok(()),
-        "the refused answer under the free id left number 1 open: answer 1 is accepted"
-    );
-    assert_eq!(
-        runner.poll(fresh),
-        Ok(RunPoll::Idle),
-        "after its accepted answer the run polls Idle"
-    );
     assert_eq!(runner.stop(fresh), Ok(()), "stop on a live run is Ok");
     assert_eq!(
         runner.poll(fresh),

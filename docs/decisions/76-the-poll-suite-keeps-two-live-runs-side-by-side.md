@@ -12,6 +12,9 @@ stand before the second run's `stop`, and the suite polls the second run for req
 a refused call that reaches another run fails the suite. The `submit` under that id still follows them and
 answers `New`; its run hands over request 1, polls `Idle` after answer 1 and polls `Ended(Stopped)` after its
 `stop`, so a refused answer that uses up number 1 and a refused `stop` that turns the later `stop` into a call
-with no effect both fail. The suite keeps its parameters, its four armed submissions in their order and every
-assertion the ticket lists; the start of the further run and its first hand-over stand before the first run's
-`stop`. An adapter over real children holds two children at once while the suite runs.
+with no effect both fail. That `submit` and the answer to its run stand before the second run's `stop`, so the
+second run and the run under that id have request 1 outstanding together, and the suite requires that the
+answer to the newer run leaves the older run's request outstanding. The suite keeps its parameters, its four
+armed submissions in their order and every assertion the ticket lists; the start of the further run and its
+first hand-over stand before the first run's `stop`. An adapter over real children holds two children at once
+while the suite runs.
