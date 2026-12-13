@@ -15,7 +15,10 @@ timestamp can therefore release work on a run whose slots have no skew.
 
 For taskless runs, the planned bound remains a floor. The engine budgets eight calls per unacknowledged arrival
 at the phase boundary or later push, plus six calls for each time a source starts with or returns to a nonempty
-backlog. A separate wave can require a separate empty read before the pump returns. The engine takes the greater
+backlog. A source that has no unacknowledged arrival at the phase boundary but still needs the pump, since its
+cursor holds a stored read failure, takes one empty chunk of six calls, which the engine charges there; a
+source with a backlog at the boundary takes no second charge, since its backlog's six calls cover its closing
+empty read. A separate wave can require a separate empty read before the pump returns. The engine takes the greater
 of the planned bound and this intake cost plus one: reaching the bound exactly stops the run. The run-wide cap
 still applies. Two deliveries on one source in separate waves can therefore use their full 28 calls.
 

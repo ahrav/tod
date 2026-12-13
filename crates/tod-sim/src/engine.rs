@@ -1063,6 +1063,9 @@ impl Run {
                 let arrivals = self.unacked(&plan.source);
                 if arrivals > 0 {
                     self.core().intake_cost.add(arrivals, true);
+                } else if self.world.needs_pump(&plan.source) {
+                    // A caught-up source with a stored read failure takes one empty chunk.
+                    self.core().intake_cost.add(0, true);
                 }
             }
         }
