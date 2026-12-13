@@ -51,6 +51,7 @@ pub struct SlotContext {
     changed: BTreeSet<Word>,
     counters: Counts,
     memory: BTreeMap<Attempt, Stamp>,
+    contended: BTreeSet<Attempt>,
     lease: Option<Lease>,
 }
 
@@ -70,6 +71,7 @@ impl SlotContext {
             changed: BTreeSet::new(),
             counters: Counts::new(),
             memory: BTreeMap::new(),
+            contended: BTreeSet::new(),
             lease: None,
         }
     }
@@ -84,6 +86,7 @@ impl SlotContext {
         let engine = Arc::clone(&self.shared.engine);
         self.filled = self.shared.world.fill(self.slot, offset, engine);
         self.memory.clear();
+        self.contended.clear();
         self.lease = None;
     }
 
@@ -236,6 +239,25 @@ impl SlotContext {
 
     pub fn remember(&mut self, attempt: Attempt, stamp: Stamp) {
         self.memory.insert(attempt, stamp);
+    }
+
+    /// Records whether the attempt's last answer was `Contended`.
+    pub fn answered(&mut self, attempt: Attempt, contended: bool) {
+        if contended {
+            self.contended.insert(attempt);
+        } else {
+            self.contended.remove(&attempt);
+        }
+    }
+
+    /// The attempts whose last answer was `Contended` and that the memory holds on the current state, in key
+    /// order: each was answered `Contended` at its last opportunity, and nothing has moved since.
+    pub fn held_contended(&self) -> Vec<Attempt> {
+        let held = self
+            .contended
+            .iter()
+            .filter(|attempt| self.tried(**attempt));
+        held.copied().collect()
     }
 
     pub const fn lease(&self) -> Option<&Lease> {

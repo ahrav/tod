@@ -35,7 +35,7 @@ use crate::report::{Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::{Did, Role};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
-use crate::slot::{Mark, Phase, Shared, SlotContext, commit_step, registration};
+use crate::slot::{Attempt, Mark, Phase, Shared, SlotContext, commit_step, registration};
 use crate::world::World;
 
 pub const KIND_PICK: u16 = 0x0300;
@@ -198,6 +198,7 @@ pub struct Run {
     oracle: Oracle,
     schedule: InMemoryEntropy,
     slots: usize,
+    liveness_bound: u32,
     #[cfg_attr(not(test), allow(dead_code))]
     hooks: Hooks,
 }
@@ -252,6 +253,7 @@ pub(crate) fn execute(
     let streams = Streams::new(case, seed, count);
     let world = Arc::new(World::new(streams.ports, STORE_START, fixture));
     let plan = FaultPlan::new(seed, count, &profile, streams.fault, streams.clock);
+    let liveness_bound = crate::liveness::bound(&expected, arrivals.len());
     let words = plan.enabled().clone();
     let n = slots.len();
     let core = Core {
@@ -290,6 +292,7 @@ pub(crate) fn execute(
         oracle,
         schedule: streams.schedule,
         slots: n,
+        liveness_bound,
         hooks,
     });
     let driven = catch_unwind(AssertUnwindSafe(|| {
@@ -317,6 +320,22 @@ impl Run {
 
     pub(crate) fn failed(&self) -> bool {
         self.core().report.failure.is_some()
+    }
+
+    pub(crate) fn world(&self) -> &World {
+        &self.world
+    }
+
+    pub(crate) const fn slots(&self) -> usize {
+        self.slots
+    }
+
+    pub(crate) const fn liveness_bound(&self) -> u32 {
+        self.liveness_bound
+    }
+
+    pub(crate) const fn oracle(&self) -> Oracle {
+        self.oracle
     }
 
     pub(crate) fn applied(&self) -> u64 {
@@ -374,6 +393,7 @@ impl Run {
             self.judge(None, None);
         }
         self.fault_phase();
+        crate::liveness::run(self);
     }
 
     fn offset(&self, slot: SlotId) -> i64 {
@@ -568,17 +588,23 @@ impl Run {
         rows.into_iter().map(|row| row.record().clone()).collect()
     }
 
-    /// Every stored lease expiry and staleness bound, and the deadline of each `Open` wait.
-    fn instants(&self) -> Vec<Timestamp> {
+    /// Every stored lease expiry and staleness bound, and the deadline of each `Open` wait. With `open` the
+    /// lease expiries of tasks that are neither `Done` nor `Cancelled` alone and no staleness bound.
+    pub(crate) fn instants(&self, open: bool) -> Vec<Timestamp> {
         let mut instants = Vec::new();
         for kind in [RecordKind::Task, RecordKind::Wait, RecordKind::SourceCursor] {
             for record in self.scan(kind) {
                 match record {
-                    Record::Task(task) => instants.extend(task.lease_expires_at),
+                    Record::Task(task) => {
+                        let ended = matches!(task.state, TaskState::Done | TaskState::Cancelled);
+                        if !(open && ended) {
+                            instants.extend(task.lease_expires_at);
+                        }
+                    }
                     Record::Wait(wait) if wait.state == WaitState::Open => {
                         instants.push(wait.deadline);
                     }
-                    Record::SourceCursor(cursor) => {
+                    Record::SourceCursor(cursor) if !open => {
                         let since = cursor.checked_at.unwrap_or(cursor.created_at);
                         let bound = since.as_millis().checked_add(cursor.stale_after_ms);
                         instants.extend(bound.map(Timestamp::from_millis));
@@ -782,6 +808,50 @@ impl Run {
         drop(seats);
         report
     }
+
+    /// The attempts that the slots' memories hold as answered `Contended` on the current state, by slot.
+    pub(crate) fn held_contended(&self) -> Vec<(SlotId, Attempt)> {
+        let seats = hold(&self.seats, SEATS);
+        let mut held = Vec::new();
+        for (at, seat) in seats.iter().enumerate() {
+            let slot = SlotId(u16::try_from(at).expect("a slot number fits in u16"));
+            for attempt in seat.iter().flat_map(|seat| seat.ctx.held_contended()) {
+                held.push((slot, attempt));
+            }
+        }
+        held
+    }
+
+    /// Ends the fault phase: the plan stops every fault, each slot takes the liveness phase, and each crashed
+    /// slot is refilled.
+    pub(crate) fn stop_faults(&self) {
+        let refills = {
+            let mut core = self.core();
+            let refills = core.plan.stop();
+            core.drain();
+            core.phase = Phase::Liveness;
+            refills
+        };
+        for seat in hold(&self.seats, SEATS).iter_mut().flatten() {
+            seat.ctx.set_phase(Phase::Liveness);
+        }
+        for slot in refills {
+            self.refill(slot);
+        }
+    }
+
+    /// The run's final snapshot, judged by the four end conditions with the expected work.
+    pub(crate) fn verdict(&self) -> Report {
+        let last = self.world.snapshot();
+        let ordinal = self.core().snapshots.wrapping_add(1);
+        let mut scratch = Report::new("", 0);
+        let point = Point::End {
+            last: &last,
+            expected: &self.expected,
+        };
+        evaluate(&mut scratch, ordinal, &point);
+        scratch
+    }
 }
 
 /// The call rules a change carries: the `commit_step` mark whose first applied commit it is, and the
@@ -818,7 +888,7 @@ impl Engine for Run {
             _ => false,
         };
         let now = self.world.store_time();
-        let instants = self.instants();
+        let instants = self.instants(false);
         let answer = {
             let mut core = self.core();
             let at = slot_index(slot);

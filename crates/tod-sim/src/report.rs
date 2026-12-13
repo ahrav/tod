@@ -94,8 +94,13 @@ impl Word {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailureId {
     Clause(String),
-    End { name: String, clauses: Vec<String> },
+    End {
+        name: String,
+        clauses: Vec<String>,
+    },
     LivenessBound,
+    /// An attempt answered `Contended` at every opportunity up to the run's end.
+    NotLive,
     DeadSlotBound,
     UnclassifiedError,
     Panic,
@@ -107,6 +112,7 @@ impl fmt::Display for FailureId {
             Self::Clause(clause) => f.write_str(clause),
             Self::End { name, clauses } => write!(f, "{name}({})", clauses.join(",")),
             Self::LivenessBound => f.write_str("liveness-bound"),
+            Self::NotLive => f.write_str("not-live"),
             Self::DeadSlotBound => f.write_str("dead-slot-bound"),
             Self::UnclassifiedError => f.write_str("unclassified-error"),
             Self::Panic => f.write_str("panic"),
@@ -611,6 +617,7 @@ mod tests {
             FailureId::DeadSlotBound => 3,
             FailureId::UnclassifiedError => 4,
             FailureId::Panic => 5,
+            FailureId::NotLive => 6,
         }
     }
 
@@ -627,9 +634,10 @@ mod tests {
             (FailureId::DeadSlotBound, "dead-slot-bound"),
             (FailureId::UnclassifiedError, "unclassified-error"),
             (FailureId::Panic, "panic"),
+            (FailureId::NotLive, "not-live"),
         ];
         let variants: Vec<u8> = ids.iter().map(|(id, _)| variant(id)).collect();
-        assert_eq!(variants, [0, 1, 2, 3, 4, 5], "one id of each variant");
+        assert_eq!(variants, [0, 1, 2, 3, 4, 5, 6], "one id of each variant");
         for (id, text) in ids {
             assert_eq!(id.to_string(), text);
         }

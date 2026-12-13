@@ -14,8 +14,8 @@ An arrival (`scenarios::Push`) names its source by fixture ordinal and holds two
 records by the host handle, the fixture's subjects by ordinal and the world's log of pushes; the count of the
 scenario's arrivals already pushed; and the start marks of the verbs in flight. The engine takes the content at
 push time, since a later row's arrival may name a record that is stored only then. It pushes each held arrival
-whose condition holds, in the scenario's order, before every pick of a slot and inside every `before`, so a push
-can fall inside a running verb. Each push goes through `World::push`, which logs it for the snapshot builder, and
+whose condition holds, in the scenario's order, before every pick of a slot, before every step of the liveness
+phase and inside every `before`, so a push can fall inside a running verb. Each push goes through `World::push`, which logs it for the snapshot builder, and
 is one trace record of kind `0x0301` with the arrival's ordinal.
 
 `cases::all` joins the case lists of the three scenario files in the order `burst`, `tasks`, `waits`; each

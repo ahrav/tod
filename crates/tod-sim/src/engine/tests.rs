@@ -10,8 +10,8 @@ use tod_core::records::{CancelRule, CorrelationId, EventId, Trigger};
 use tod_core::verbs::{EffectRequest, Lease, Step, StepEnd, WaitRequest};
 use tod_kernel::KernelError;
 
-use super::{Hooks, Point, evaluate, execute, run, witness};
-use crate::faults::{KIND_REFILL, Profile};
+use super::{Hooks, KIND_LIVENESS_CLOCK, KIND_PUSH, Point, evaluate, execute, run, witness};
+use crate::faults::{KIND_REFILL, KIND_STOP, Profile};
 use crate::ports::{Call, Method, Outcome, SlotId, Verb, hold};
 use crate::report::{FailureId, Oracle, Report};
 use crate::roles::intake::Pump;
@@ -143,11 +143,12 @@ fn one_seed_gives_one_digest_and_the_oracle_switch_changes_neither_digest_nor_wi
 }
 
 #[test]
-fn every_seed_of_the_pump_scenario_passes_and_a_crashed_slot_is_refilled() {
+fn every_seed_of_the_pump_scenario_passes_and_ends_with_end_intake_holding() {
     let mut refilled = 0;
     for seed in 0..64 {
         let report = run(pumps(2), CASE, seed, Oracle::On);
         passed(&report);
+        assert!(report.premises["end_intake"] > 0, "seed {seed}");
         let refills = report
             .trace
             .records()
@@ -560,6 +561,134 @@ fn a_step_whose_first_applied_commit_leaves_its_wait_unstored_fails_the_call_rul
 }
 
 #[test]
+fn the_fault_bound_ends_its_phase_and_a_held_arrival_is_pushed_in_the_liveness_phase() {
+    const COUNT: usize = 300;
+    let mut pushes: Vec<Push> = (0..COUNT)
+        .map(|at| Push {
+            source: 0,
+            ready: Box::new(|_| true),
+            content: Box::new(move |_| arrival(&format!("k{at}"))),
+        })
+        .collect();
+    pushes.push(Push {
+        source: 0,
+        ready: Box::new(|view| events(view) >= COUNT),
+        content: Box::new(|_| arrival("last")),
+    });
+    let slots = vec![vec![Box::new(Pump {
+        batch: 1..=1,
+        hold: Box::new(|_| false),
+    }) as Box<dyn Role>]];
+    let report = run(scenario(slots, pushes), CASE, 0, Oracle::On);
+    passed(&report);
+    assert!(
+        report.fault_calls >= super::FAULT_BOUND,
+        "{}",
+        report.line()
+    );
+    let records = report.trace.records();
+    let stop = records
+        .iter()
+        .position(|d| d.kind == KIND_STOP)
+        .expect("the fault phase stops");
+    let last = u64::try_from(COUNT).expect("a small count");
+    let held = records
+        .iter()
+        .position(|d| d.kind == KIND_PUSH && d.value == last);
+    assert!(
+        held.is_some_and(|at| at > stop),
+        "the held arrival is pushed after the stop"
+    );
+}
+
+#[test]
+fn a_role_step_that_never_idles_fails_with_liveness_bound_and_the_end_conditions() {
+    let restless = script(|ctx| {
+        let polled = ctx.call(Verb::Intake(source(1)), None, |kernel| {
+            kernel.intake(&source(1), 1)
+        });
+        let _ = polled;
+        Ok(Did::Acted)
+    });
+    let report = run(
+        scenario(vec![vec![restless]], arrivals(2)),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    let failure = report.failure.as_ref().expect("the bound fails the run");
+    assert_eq!(failure.id, FailureId::LivenessBound);
+    assert!(
+        failure.detail.contains("end conditions: end_intake(I1.e)"),
+        "{}",
+        failure.detail
+    );
+    assert!(
+        failure.detail.contains("changed a record version"),
+        "{}",
+        failure.detail
+    );
+}
+
+/// Claims the first event's task, keeps its lease and registers one wait that stays `Open`, so the store holds
+/// a lease expiry and a later wait deadline.
+fn keeper() -> Box<dyn Role> {
+    let mut registered = false;
+    holder(move |ctx, _, lease| {
+        if registered {
+            return None;
+        }
+        registered = true;
+        let request = wait_request(ctx);
+        let verb = Verb::RegisterWait(correlation());
+        let result = ctx.call(verb, Some(&lease), |kernel| {
+            kernel.register_wait(&lease, request)
+        });
+        Some(taken(ctx, result.map(|_| ())))
+    })
+}
+
+#[test]
+fn an_idle_liveness_round_moves_the_store_clock_past_each_nearest_instant_until_none_is_left() {
+    let pushes = vec![
+        Push {
+            source: 0,
+            ready: Box::new(|_| true),
+            content: Box::new(|_| arrival("k0")),
+        },
+        Push {
+            source: 1,
+            ready: Box::new(|_| true),
+            content: Box::new(|_| arrival("k1")),
+        },
+    ];
+    let scenario = Scenario {
+        profile: Profile {
+            drawn_crashes: false,
+            ..profile(&[])
+        },
+        ..scenario(vec![vec![pump(), keeper()]], pushes)
+    };
+    let report = run(scenario, CASE, 0, Oracle::Off);
+    passed(&report);
+    let moves: Vec<u64> = report
+        .trace
+        .records()
+        .iter()
+        .filter(|d| d.kind == KIND_LIVENESS_CLOCK)
+        .map(|d| d.value)
+        .collect();
+    let start = super::STORE_START.as_millis();
+    let (expiry, deadline) = (start + tod_core::verbs::LEASE_TERM_MS, start + 60_000);
+    assert_eq!(
+        moves,
+        [expiry + 1, deadline + 1],
+        "one move past each instant: {}",
+        report.line()
+    );
+}
+
+#[test]
 fn a_panic_inside_a_nested_step_fails_the_run_and_the_next_run_passes() {
     let inside = Arc::new(AtomicBool::new(false));
     let found = (0..64).find_map(|seed| {
@@ -640,6 +769,27 @@ fn after_run_returns_the_slot_table_is_empty_and_the_run_is_freed() {
     let (report, weak) = execute(pumps(3), CASE, 13, Oracle::On, Hooks::default());
     passed(&report);
     assert!(weak.upgrade().is_none(), "no slot keeps the engine alive");
+}
+
+#[test]
+fn an_attempt_answered_contended_at_every_opportunity_fails_as_not_live() {
+    let contender = script(|ctx| {
+        attempt(ctx, Attempt("contend", 0, 0), |ctx| {
+            let answered: Result<(), KernelError> = ctx.call(Verb::Intake(source(0)), None, |_| {
+                Err(KernelError::Contended)
+            });
+            taken(ctx, answered)
+        })
+    });
+    let report = run(
+        scenario(vec![vec![pump(), contender]], arrivals(2)),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    let failure = report.failure.as_ref().expect("the run is not live");
+    assert_eq!(failure.id, FailureId::NotLive);
+    assert!(failure.detail.contains("contend 0 0"), "{}", failure.detail);
 }
 
 #[test]
