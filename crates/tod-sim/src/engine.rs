@@ -185,12 +185,18 @@ pub(crate) type TestCheck = Box<dyn Fn(Option<&Snapshot>, &Snapshot, u64) -> Tal
 #[cfg(test)]
 pub(crate) type TestWatch = Box<dyn Fn(SlotId, &Call, &Outcome, &[SlotId]) + Send + Sync>;
 
+/// A unit test's view of each grant that `before` returns to a call of the fault plan's answer.
+#[cfg(test)]
+pub(crate) type TestGrant = Box<dyn Fn(SlotId, &Call, Grant) + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct Hooks {
     #[cfg(test)]
     pub(crate) check: Option<TestCheck>,
     #[cfg(test)]
     pub(crate) watch: Option<TestWatch>,
+    #[cfg(test)]
+    pub(crate) grant: Option<TestGrant>,
     /// Counts the oracle's snapshots as the engine builds them.
     #[cfg(test)]
     pub(crate) built: Option<Arc<AtomicU64>>,
@@ -1075,6 +1081,10 @@ impl Engine for Run {
             }
             _ => None,
         };
+        #[cfg(test)]
+        if let Some(seen) = &self.hooks.grant {
+            seen(slot, call, answer.grant);
+        }
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant);
         core.positions[slot_index(slot)] = positions;

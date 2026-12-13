@@ -21,6 +21,9 @@ use crate::scenarios::{Push, Scenario};
 use crate::slot::{Attempt, Phase, SlotContext};
 use crate::world::testing::{arrival, fixture, source, to};
 
+mod recount;
+mod rules;
+
 const CASE: &str = "engine::tests::case";
 
 type Stepped = Result<Did, crate::report::Failure>;
@@ -237,6 +240,7 @@ fn in_cohort_0_no_step_nests() {
             "seed {seed}"
         );
         assert_eq!(report.witnesses.get(witness::NESTED_COMMIT), None);
+        assert!(report.words.is_empty(), "seed {seed}: {}", report.line());
     }
 }
 
@@ -1855,6 +1859,11 @@ fn the_liveness_clock_skips_a_finished_task_s_expiry_and_the_staleness_bounds() 
         "the finished task stores a later lease expiry"
     );
     assert_eq!(clock_moves(&report), Vec::<u64>::new(), "{}", report.line());
+    assert_eq!(
+        report.witnesses.get(witness::ROW_2),
+        None,
+        "the step's commit carries no wait and no intent"
+    );
 }
 
 #[test]
