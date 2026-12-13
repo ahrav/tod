@@ -1,4 +1,22 @@
 //! `ChildRunner` starts one child per accepted correlation id.
+//!
+//! ```
+//! let _ = tod_runner_child::Launch::new("/bin/true");
+//! ```
+//!
+//! Each end attempt allows up to 8,000 ms of launch grace and 2,000 ms to kill and reap the child.
+//!
+//! ```compile_fail
+//! let _ = tod_runner_child::END_BOUND;
+//! ```
+//!
+//! ```compile_fail
+//! let _ = tod_runner_child::REAP_BOUND;
+//! ```
+//!
+//! ```compile_fail
+//! let _ = tod_runner_child::MAX_GRACE;
+//! ```
 #![forbid(unsafe_code)]
 
 mod child;
@@ -18,7 +36,8 @@ use tod_core::ports::runner::{RunEnd, RunPoll, Runner, Submitted};
 use tod_core::records::{CorrelationId, TaskId};
 use tod_core::run::RunReply;
 
-pub use child::{END_BOUND, Launch, MAX_GRACE, REAP_BOUND};
+pub use child::Launch;
+use child::REAP_BOUND;
 use pump::Run;
 use reaper::Handed;
 
@@ -32,13 +51,13 @@ use reaper::Handed;
 /// keeps the default action of `SIGCHLD`, with no `SA_NOCLDWAIT`, and runs no other waiter on them, since the end
 /// sequence signals a child by its process id.
 ///
-/// A port call that ends a run returns within `END_BOUND`, 10,000 ms: the run's grace, at most `MAX_GRACE`, then
-/// `REAP_BOUND`, 2,000 ms, for the kill and the reap. A call beside another call's end returns with that end, by
+/// A port call that ends a run returns within 10,000 ms, a third of the core's lease term: the run's grace, at most
+/// 8,000 ms, then 2,000 ms for the kill and the reap. A call beside another call's end returns with that end, by
 /// its deadline. Where the killed child stands at the deadline, the call answers `Unavailable` and a thread of the
 /// adapter waits for the child's exit, so the child is reaped with no further port call; a later call answers
 /// `Unavailable` until that reap and reads the run's end behind it, with no new grace and no second kill. Where the
 /// system refuses the kill or a status wait, the call answers `Unavailable` and the child stays with the run: a
-/// later call waits no grace, sends the kill where none was sent and ends inside `REAP_BOUND`. The first cause
+/// later call waits no grace, sends the kill where none was sent and ends inside 2,000 ms. The first cause
 /// stays for the poll after a later reap; a failed start and the drop end their children as far as the system lets
 /// them.
 pub struct ChildRunner {

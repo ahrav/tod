@@ -12,11 +12,11 @@ use tod_core::verbs::LEASE_TERM_MS;
 
 /// One end attempt of a run takes at most `END_BOUND`, 10,000 ms, a third of the lease term
 /// `tod_core::verbs::LEASE_TERM_MS`: the launch's grace, then `REAP_BOUND` for the kill and the reap.
-pub const END_BOUND: Duration = Duration::from_millis(LEASE_TERM_MS / 3);
+pub(crate) const END_BOUND: Duration = Duration::from_millis(LEASE_TERM_MS / 3);
 /// The kill and the reap behind the grace take at most `REAP_BOUND`, 2,000 ms, of the end bound.
-pub const REAP_BOUND: Duration = Duration::from_millis(2_000);
+pub(crate) const REAP_BOUND: Duration = Duration::from_millis(2_000);
 /// The longest grace a launch takes, 8,000 ms: the end bound less the reap bound.
-pub const MAX_GRACE: Duration = END_BOUND.saturating_sub(REAP_BOUND);
+pub(crate) const MAX_GRACE: Duration = END_BOUND.saturating_sub(REAP_BOUND);
 
 const DEFAULT_GRACE: Duration = Duration::from_secs(2);
 const PACE: Duration = Duration::from_millis(1);
@@ -64,8 +64,8 @@ impl Launch {
     }
 
     /// After closing the child's input, the end sequence waits up to `grace` for exit and kills the child if it
-    /// is still running at expiry. The default `grace` is 2 seconds. A `grace` above `MAX_GRACE` returns
-    /// `Refused`, so the grace and `REAP_BOUND` fit one `END_BOUND`.
+    /// is still running at expiry. The default `grace` is 2 seconds. A `grace` above 8,000 ms returns `Refused`,
+    /// so the grace and the 2,000 ms for the kill and the reap fit the end bound of 10,000 ms.
     pub fn grace(mut self, grace: Duration) -> Result<Self, PortError> {
         if grace > MAX_GRACE {
             return Err(PortError::new(
