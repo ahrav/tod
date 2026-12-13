@@ -98,7 +98,7 @@ pub enum KernelError {
     /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
     /// its state-only answers and its admission, which come first. A payload replacement of an `Intended`
     /// operation that would leave fewer than three is refused the same way. An alert whose onset passes the
-    /// time range of an id is refused by `raise_alerts` with nothing written.
+    /// time range of an id is refused by `raise_alerts` with no record committed.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,

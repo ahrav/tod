@@ -27,8 +27,9 @@ use super::{
 /// `parent` is the delegator's scope and is `None` for a root scope. `authority` is what this scope grants; a
 /// task's effective authority is the intersection of the grants from its scope to the root. `budget` holds the
 /// spend cap. `paused_at` is the store's time of the pause this scope holds, `None` while it holds none: a
-/// scope chain is paused while the store's scope ([`ScopeId::STORE`]) or a scope of the chain holds a time. A
-/// scope's own `scope` field equals its `id` (see [`Scope::is_well_formed`]).
+/// scope chain is paused while the store's scope ([`ScopeId::STORE`]) holds a time, or while the walk resolves
+/// the whole chain and a scope of it holds one. On a chain the walk cannot resolve, the store's pause alone
+/// counts. A scope's own `scope` field equals its `id` (see [`Scope::is_well_formed`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     pub id: ScopeId,
@@ -234,8 +235,9 @@ impl Scope {
     }
 
     /// The store's own scope record at `created_at`: the id [`ScopeId::STORE`], no parent, the empty
-    /// authority, a budget of zero, no pause time and the compartment of its own id. No scope names it as
-    /// parent, so no chain walk loads it.
+    /// authority, a budget of zero, no pause time and the compartment of its own id. The kernel's chain walk
+    /// stops at its id as an unresolved chain before it loads the row. Its writers reserve the key: the pause
+    /// command alone puts a record there, and neither `ScopeId::mint` nor the record's validation enforces it.
     #[must_use]
     pub fn store(created_at: Timestamp) -> Self {
         let id = ScopeId::STORE;

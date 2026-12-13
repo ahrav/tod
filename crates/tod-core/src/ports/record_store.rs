@@ -1085,6 +1085,7 @@ impl Mint {
                     let authority = Authority::empty().with_read(compartment);
                     record.authority = authority.with_publish(destination);
                     record.budget = Budget::capped_at(largest);
+                    record.paused_at = Some(Timestamp::from_millis(u64::MAX - 2));
                 }
                 Record::Scope(record)
             }
@@ -1254,6 +1255,8 @@ impl Mint {
                     let failed_at = Timestamp::from_millis(u64::MAX - 1);
                     cursor.last_failure = Some(IntakeFailure::new(failed_at, failure));
                     cursor.stale_after_ms = u64::MAX;
+                    cursor.pending_after_ms = u64::MAX - 3;
+                    cursor.pending_alert_at = Some(Timestamp::from_millis(u64::MAX - 4));
                 }
                 Record::SourceCursor(cursor)
             }

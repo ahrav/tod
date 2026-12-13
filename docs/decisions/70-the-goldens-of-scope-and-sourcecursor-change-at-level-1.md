@@ -8,7 +8,7 @@ ahead of the four common fields, as `Task`'s two facts do, so a store written be
 
 What changed in `crates/tod-core/src/records/form/tests.rs`: the four goldens `scope_plain`, `scope_full`,
 `source_cursor_plain` and `source_cursor_full` (a plain scope gains the byte `00` after its budget, a full one
-`01f403`, `paused_at` at 500 ms; a plain cursor gains `e0d40300` after its bound, a full one `e0d403019203`,
+`01f403`, `paused_at` at 500 ms; a plain cursor gains `e0d40300` after its bound, a full one `e1d403019203`,
 `pending_alert_at` at 402 ms); the two hand-written goldens, `scope_golden_by_hand` now with 11 fields and
 `source_cursor_golden_by_hand` with 12; `full`, which sets the two new options; `seeded`, which draws the three
 fields; `shape`, whose patterns list every field and which counts the two new options; and

@@ -256,8 +256,9 @@ impl Kernel {
     }
 
     /// The scope records from `scope` to the root with their store versions, or `None` when a scope of the
-    /// chain is absent or ill-formed, or the chain returns to a scope it holds. `rows` gains the key and
-    /// version of each scope the walk loaded, `None` for an absent one.
+    /// chain is absent or ill-formed, the chain returns to a scope it holds, or the walk reaches the store's own
+    /// scope [`ScopeId::STORE`]. `rows` gains the key and version of each scope the walk loaded, `None` for an
+    /// absent one; the walk stops at the store's id before it loads that row.
     pub(crate) fn scope_chain(
         &self,
         scope: ScopeId,
@@ -265,7 +266,7 @@ impl Kernel {
     ) -> Result<Option<Vec<(Scope, u64)>>, KernelError> {
         let (mut chain, mut seen, mut next) = (Vec::new(), BTreeSet::new(), Some(scope));
         while let Some(id) = next {
-            if !seen.insert(id) {
+            if id == ScopeId::STORE || !seen.insert(id) {
                 return Ok(None);
             }
             let key = Key::Scope(id);
@@ -282,7 +283,7 @@ impl Kernel {
     }
 
     /// The store's scope with its store version, `None` where no pause was ever written.
-    pub(crate) fn store_scope(&self) -> Result<Option<(Scope, u64)>, KernelError> {
+    pub(crate) fn load_store_scope(&self) -> Result<Option<(Scope, u64)>, KernelError> {
         self.load::<Scope>(&Key::Scope(ScopeId::STORE))
     }
 

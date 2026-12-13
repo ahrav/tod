@@ -163,7 +163,9 @@ impl Kernel {
     /// outcome) and returns `OutOfRange` with fewer, before any mark or send. It commits the fenced mark with a
     /// guard on each scope version it read before the destination call. The call that meets an outcome it
     /// cannot establish stores `Unknown` and returns it. The mark's commit also checks the store's scope at the
-    /// version read, or as absent, so a pause that lands after the admission fails the mark.
+    /// version read, or as absent, so a pause that lands after the admission fails the mark. The no-lookup promise
+    /// of a denial holds for the attempt that reads the pause: an earlier attempt of a send again may have looked
+    /// the write up before a pause failed its mark. A dispatch that answers `Denied(Publish)` delivers nothing.
     pub fn dispatch(
         &self,
         lease: &Lease,
@@ -214,7 +216,7 @@ impl Kernel {
             (Key::Task(lease.task), Some(task_version)),
             (Key::Operation(id), Some(version)),
         ];
-        let store = self.store_scope()?;
+        let store = self.load_store_scope()?;
         let judged = self.judged_chain(store.as_ref(), task.scope, &mut rows)?;
         let allowed = match admission(judged, &task, &operation.destination) {
             Admission::Allow(chain) => Some(chain),
