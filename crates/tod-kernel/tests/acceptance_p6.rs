@@ -16,8 +16,8 @@ use tod_core::records::{
     Authority, Budget, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, Cost,
     DeliveryKey, DestinationId, EffectKind, EventId, EventKind, EventStatus, FencingToken, Key,
     LinkId, LinkKind, Note, NoteId, OperationId, OperationState, Origin, Receipt, RunId, Scope,
-    ScopeId, Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task,
-    TaskId, TaskState, TraceId, WaitState, WorkerId,
+    ScopeId, Serves, SourceCursor, SourceId, Spend, Statement, Subject, SubjectId, SubjectKind,
+    Task, TaskId, TaskState, TraceId, WaitState, WorkerId,
 };
 use tod_core::verbs::{
     ChangeRequest, EffectRequest, LEASE_TERM_MS, Lease, Question, SettleOutcome, Settlement, Step,
@@ -293,6 +293,13 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
     let lease = sweep.run("claim", || kernel.claim(task));
     let lease = lease.expect("the sweep's task is claimable");
     let lease = sweep.run("renew", || kernel.renew(&lease)).unwrap_or(lease);
+    let (spent, zero) = (rig.correlation(), Cost::from_billionths(0));
+    let _ = sweep.run("reserve_spend", || {
+        kernel.reserve_spend(&lease, spent, zero)
+    });
+    let _ = sweep.run("settle_spend", || {
+        kernel.settle_spend(rig.scope, spent, zero)
+    });
     let correlation = rig.correlation();
     let wait = wait_on(correlation, rig.at().as_millis() + 50_000);
     let _ = sweep.run("register_wait", || kernel.register_wait(&lease, wait));
@@ -380,6 +387,7 @@ fn compartment_of(record: &Record) -> CompartmentId {
         Record::Claim(record) => record.compartment,
         Record::SourceCursor(record) => record.compartment,
         Record::Note(record) => record.compartment,
+        Record::Spend(record) => record.compartment,
     }
 }
 
@@ -1346,6 +1354,10 @@ mod acceptance {
                 world.claim_in(rig.scope, home, false, ClaimState::Verified),
                 Key::SourceCursor(rig.source.clone()),
                 world.note_in(rig.scope, home, vec![finding.clone()]),
+                {
+                    rig.put(Record::Spend(Spend::new(rig.scope, home, at)));
+                    Key::Spend(rig.scope)
+                },
                 absent.clone(),
             ];
             for kind in RecordKind::ALL {
@@ -1589,6 +1601,8 @@ mod acceptance {
                 "propose_change",
                 "run_tool",
                 "ask_person",
+                "reserve_spend",
+                "settle_spend",
             ];
             for answer in &answers {
                 assert!(verbs.contains(&answer.verb), "{} is listed", answer.verb);
@@ -1626,6 +1640,7 @@ mod acceptance {
                 RecordKind::Wait,
                 RecordKind::Operation,
                 RecordKind::SourceCursor,
+                RecordKind::Spend,
             ];
             let puts = puts.lock().unwrap();
             assert!(!puts.is_empty());

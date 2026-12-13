@@ -27,7 +27,8 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
+    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Spend, Task, Timestamp, Wait,
+    WorkerId,
 };
 use tod_core::trace::TraceError;
 
@@ -38,6 +39,7 @@ mod ledger;
 mod operator;
 mod queue;
 mod router;
+mod spend;
 mod tasks;
 mod trace;
 
@@ -114,6 +116,7 @@ pub enum DenialKind {
     Publish,
     /// A run's request to change a scope or a judge record.
     Oversight,
+    Budget,
 }
 
 /// The stages a finishing `commit_step` judges from stored records.
@@ -138,6 +141,7 @@ impl fmt::Display for KernelError {
             Self::Denied(DenialKind::Read) => f.write_str("read denied"),
             Self::Denied(DenialKind::Publish) => f.write_str("publish denied"),
             Self::Denied(DenialKind::Oversight) => f.write_str("the change needs the owner"),
+            Self::Denied(DenialKind::Budget) => f.write_str("budget denied"),
             Self::Unproven(stage) => write!(f, "the finish fails the {stage:?} stage"),
             Self::LeaseLost => f.write_str("the lease is lost"),
             Self::LeaseHeld => f.write_str("another worker holds the lease"),
@@ -151,7 +155,9 @@ impl fmt::Display for KernelError {
             Self::WrongTask => f.write_str("the record is not bound to the call's task"),
             Self::NotCorrelated => f.write_str("the event lacks the wait's correlation id"),
             Self::PayloadMissing => f.write_str("the payload's bytes are missing"),
-            Self::TooLarge => f.write_str("the commit exceeds the transaction bound"),
+            Self::TooLarge => f.write_str(
+                "the commit exceeds the transaction bound or a record's stored body exceeds its bound",
+            ),
             Self::Contended => f.write_str("the records kept changing under the call"),
             Self::OutOfRange => {
                 f.write_str("a clock, a token or an operation's store version is out of range")
@@ -230,7 +236,8 @@ stored!(
     SourceCursor,
     Link,
     Claim,
-    Note
+    Note,
+    Spend
 );
 
 /// A row of another variant under a key of `T::KIND` breaks the store's contract and ends the verb with

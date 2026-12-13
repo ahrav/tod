@@ -6,8 +6,7 @@ use super::{
 };
 
 #[derive(serde::Serialize, serde::Deserialize)]
-/// The identity of one record: one variant for each of the eleven records, holding the record's id, a
-/// `Wait`'s correlation id or a `SourceCursor`'s source.
+/// Each of the twelve record types has one `Key` variant.
 ///
 /// The derived order compares the record kind first, in the order of the variants, and then the identity. A new
 /// record kind takes a new variant at the end, so the order of the existing kinds stays as it is.
@@ -24,4 +23,5 @@ pub enum Key {
     Claim(ClaimId),
     SourceCursor(SourceId),
     Note(NoteId),
+    Spend(ScopeId),
 }

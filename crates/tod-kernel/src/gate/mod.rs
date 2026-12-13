@@ -90,7 +90,8 @@ fn flagged_elsewhere(record: &Record, reader: ScopeId) -> bool {
         | Record::Subject(_)
         | Record::Link(_)
         | Record::SourceCursor(_)
-        | Record::Note(_) => false,
+        | Record::Note(_)
+        | Record::Spend(_) => false,
     }
 }
 
@@ -106,7 +107,8 @@ fn untrusted(record: &Record) -> bool {
         | Record::Subject(_)
         | Record::Link(_)
         | Record::SourceCursor(_)
-        | Record::Note(_) => false,
+        | Record::Note(_)
+        | Record::Spend(_) => false,
     }
 }
 
@@ -124,6 +126,7 @@ fn compartment(record: &Record) -> CompartmentId {
         Record::Claim(record) => record.compartment,
         Record::SourceCursor(record) => record.compartment,
         Record::Note(record) => record.compartment,
+        Record::Spend(record) => record.compartment,
     }
 }
 

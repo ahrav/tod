@@ -14,6 +14,7 @@ pub enum AlertKind {
     OldWork,
     /// The store's pause.
     Pause,
+    Budget,
 }
 
 impl AlertKind {
@@ -24,6 +25,7 @@ impl AlertKind {
             Self::StaleIntake => 1,
             Self::OldWork => 2,
             Self::Pause => 3,
+            Self::Budget => 4,
         }
     }
 
@@ -34,6 +36,7 @@ impl AlertKind {
             Self::StaleIntake => "tod alert v1: stale intake",
             Self::OldWork => "tod alert v1: old work",
             Self::Pause => "tod alert v1: pause",
+            Self::Budget => "tod alert v1: budget",
         }
     }
 }
@@ -56,6 +59,11 @@ pub enum Alert {
         onset: Timestamp,
         expected: u64,
     },
+    Budget {
+        scope: ScopeId,
+        onset: Timestamp,
+        version: u64,
+    },
 }
 
 impl Alert {
@@ -65,6 +73,7 @@ impl Alert {
             Self::StaleIntake { .. } => AlertKind::StaleIntake,
             Self::OldWork { .. } => AlertKind::OldWork,
             Self::Pause { .. } => AlertKind::Pause,
+            Self::Budget { .. } => AlertKind::Budget,
         }
     }
 
@@ -75,7 +84,7 @@ impl Alert {
             Self::StaleIntake { source, .. } | Self::OldWork { source, .. } => {
                 Key::SourceCursor(source.clone())
             }
-            Self::Pause { scope, .. } => Key::Scope(*scope),
+            Self::Pause { scope, .. } | Self::Budget { scope, .. } => Key::Scope(*scope),
         }
     }
 
@@ -85,7 +94,8 @@ impl Alert {
         match self {
             Self::StaleIntake { onset, .. }
             | Self::OldWork { onset, .. }
-            | Self::Pause { onset, .. } => *onset,
+            | Self::Pause { onset, .. }
+            | Self::Budget { onset, .. } => *onset,
         }
     }
 
@@ -113,8 +123,10 @@ impl Alert {
         let mut keyed = vec![subject.kind().code()];
         keyed.extend_from_slice(&subject.to_bytes());
         field(&keyed);
-        if let Self::Pause { expected, .. } = self {
-            field(&expected.to_le_bytes());
+        match self {
+            Self::Pause { expected, .. } => field(&expected.to_le_bytes()),
+            Self::Budget { version, .. } => field(&version.to_le_bytes()),
+            Self::StaleIntake { .. } | Self::OldWork { .. } => {}
         }
         let digest = hasher.finalize();
         let mut head = [0; 16];

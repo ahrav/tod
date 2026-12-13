@@ -132,16 +132,23 @@ fn no_id_past_the_id_range() {
 }
 
 #[test]
-fn the_three_kinds_keep_their_codes_and_texts() {
+fn the_four_kinds_keep_their_codes_and_texts() {
     let kinds = [
         (AlertKind::StaleIntake, 1, "tod alert v1: stale intake"),
         (AlertKind::OldWork, 2, "tod alert v1: old work"),
         (AlertKind::Pause, 3, "tod alert v1: pause"),
+        (AlertKind::Budget, 4, "tod alert v1: budget"),
     ];
+    let budget = Alert::Budget {
+        scope: ScopeId::mint(at(1), 1).unwrap(),
+        onset: at(ONSET),
+        version: 1,
+    };
     let alerts = [
         stale("ci", ONSET),
         old("ci", ONSET),
         pause(ScopeId::STORE, ONSET, 0),
+        budget,
     ];
     for ((kind, code, text), alert) in kinds.into_iter().zip(alerts) {
         assert_eq!((kind.code(), kind.text()), (code, text));

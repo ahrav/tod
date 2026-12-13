@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::records::{Alert, TaskId, TaskState, Timestamp};
+use tod_core::records::{Alert, ScopeId, TaskId, TaskState, Timestamp};
 use tod_kernel::{FleetStatus, SourceStatus, StandingAlert};
 
 /// `escape` keeps a source's name on one line and inside its field.
@@ -69,6 +69,8 @@ pub fn alert(standing: &StandingAlert) -> String {
         Alert::StaleIntake { source, .. } => ("stale", escape(source.as_str())),
         Alert::OldWork { source, .. } => ("pending", escape(source.as_str())),
         Alert::Pause { .. } => ("pause", "store".to_owned()),
+        Alert::Budget { scope, .. } if *scope == ScopeId::STORE => ("budget", "store".to_owned()),
+        Alert::Budget { scope, .. } => ("budget", scope.to_string()),
     };
     let recorded = if standing.recorded { "yes" } else { "no" };
     format!(
@@ -182,6 +184,15 @@ mod tests {
         assert_eq!(
             alert(&StandingAlert::new(pause, false)),
             "alert kind=pause subject=store onset_ms=5 recorded=no"
+        );
+        let budget = Alert::Budget {
+            scope: ScopeId::mint(at(1), 1).unwrap(),
+            onset: at(6),
+            version: 2,
+        };
+        assert_eq!(
+            alert(&StandingAlert::new(budget, true)),
+            "alert kind=budget subject=00000000000100000000000000000001 onset_ms=6 recorded=yes"
         );
         let id = TaskId::mint(at(1), 2).unwrap();
         let states = [
