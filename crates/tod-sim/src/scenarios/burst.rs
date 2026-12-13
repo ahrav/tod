@@ -7,12 +7,13 @@ use tod_core::records::{DeliveryId, DeliveryKey, EventKind};
 use crate::engine;
 use crate::faults::Profile;
 use crate::plan::{BurstPlan, Hold, Planned, Shape, burst};
-use crate::ports::Verb;
+use crate::ports::{Verb, hold};
 use crate::report::{Case, Oracle, Report, Word};
 use crate::roles::Role;
-use crate::roles::intake::{Probe, Pump, cursor};
+use crate::roles::intake::{LastProbes, Probe, Pump, cursor};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Stream, stream};
+use crate::slot::SlotContext;
 
 /// Case I1: 20 to 50 arrivals with the pumps running, on both sources in half the plans and on the first source
 /// alone in the other half, repeats inside a read and across reads,
@@ -71,7 +72,8 @@ fn play(case: &'static str, shape: Shape, profile: Profile, seed: u64, oracle: O
 }
 
 /// The scenario of `plan`: slots 0 and 1 pump every source and rest while fewer than `plan.rest` pushes stand,
-/// and slot 2 probes both sources.
+/// and slot 2 probes both sources. In a stopped plan the pumps also rest while `unread_failure` holds, so the
+/// probe slot reads a stored failure before a pump's retry clears it.
 fn scenario(plan: BurstPlan, profile: Profile) -> Scenario {
     let BurstPlan {
         fixture,
@@ -81,13 +83,17 @@ fn scenario(plan: BurstPlan, profile: Profile) -> Scenario {
         expected,
         decisions,
     } = plan;
+    let probe = Probe::new(vec![0, 1]);
+    let seen = probe.seen.clone();
     let pump = || -> Box<dyn Role> {
+        let seen = seen.clone();
+        let stopped = move |ctx: &SlotContext| rest > 0 && unread_failure(ctx, &seen);
         Box::new(Pump {
             batch: batch.clone(),
-            hold: Box::new(move |ctx| ctx.world().pushed() < rest),
+            hold: Box::new(move |ctx| ctx.world().pushed() < rest || stopped(ctx)),
         })
     };
-    let probe: Box<dyn Role> = Box::new(Probe::new(vec![0, 1]));
+    let probe: Box<dyn Role> = Box::new(probe);
     Scenario {
         slots: vec![vec![pump()], vec![pump()], vec![probe]],
         decisions,
@@ -96,6 +102,17 @@ fn scenario(plan: BurstPlan, profile: Profile) -> Scenario {
         expected,
         profile,
     }
+}
+
+/// `true` where a source's cursor holds a failure that the probe slot has not read at the run's present count of
+/// applied commits and store time, which `seen` holds for the probe's last read of each source.
+fn unread_failure(ctx: &SlotContext, seen: &LastProbes) -> bool {
+    let now = (ctx.applied(), ctx.world().store_time());
+    let seen = hold(seen, "the probe's last reads");
+    let failed =
+        |source| cursor(ctx.world(), source).is_some_and(|held| held.last_failure.is_some());
+    let mut sources = ctx.world().fixture().sources.iter().enumerate();
+    sources.any(|(ordinal, plan)| failed(&plan.source) && seen.get(&ordinal) != Some(&now))
 }
 
 fn key(planned: &Planned) -> DeliveryKey {
@@ -250,6 +267,119 @@ mod tests {
             unread > 0,
             "a plan of seeds 0 to 63 leaves the second source unread"
         );
+    }
+
+    /// Stores a failure on the cursor of source 0 through the host handle, which raises no count of the run.
+    fn fail_source(world: &crate::world::World) {
+        use tod_core::port_error::{PortError, PortErrorKind};
+        use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+        use tod_core::records::{IntakeFailure, Key};
+
+        let store = world.host().record_store();
+        let key = Key::SourceCursor(crate::world::testing::source(0));
+        let row = store.get(&key).expect("a read").expect("the cursor");
+        let Record::SourceCursor(mut cursor) = row.record().clone() else {
+            panic!("a cursor under its key");
+        };
+        let reason = PortError::new(PortErrorKind::Unavailable, "a failed read");
+        cursor.last_failure = Some(IntakeFailure::new(world.store_time(), reason));
+        let put =
+            Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(row.version()));
+        store.commit(put).expect("the cursor takes the failure");
+    }
+
+    /// With the burst pushed and a failure stored on source 0: a pump of a stopped plan rests until the probe
+    /// slot has read both sources at the present state, then takes the failed source up; a pump of an interleaved
+    /// plan takes it up at once.
+    #[test]
+    fn a_pump_of_a_stopped_plan_rests_on_a_failure_until_the_probe_slot_read_it() {
+        use crate::ports::SlotId;
+        use crate::roles::Did;
+        use crate::scenarios::Scenario;
+        use crate::world::testing::{A, arrival, rig};
+
+        for shape in [Shape::Stopped, Shape::Interleaved] {
+            let plan = burst(&stream(I5, 0, Stream::Params), shape, false);
+            let pushes = plan.arrivals.len();
+            let Scenario { mut slots, .. } = super::scenario(plan, I5_PROFILE);
+            let rig = rig();
+            for at in 0..pushes {
+                rig.shared.world.push(0, arrival(&format!("k{at}")));
+            }
+            fail_source(&rig.shared.world);
+            let mut pump_slot = rig.slot(A, 0);
+            let mut probe_slot = rig.slot(SlotId(2), 0);
+            let (pump, probe) = (0, 2);
+            if shape == Shape::Stopped {
+                assert_eq!(slots[pump][0].step(&mut pump_slot), Ok(Did::Idle));
+                assert_eq!(slots[probe][0].step(&mut probe_slot), Ok(Did::Acted));
+                assert_eq!(slots[probe][0].step(&mut probe_slot), Ok(Did::Acted));
+                assert_eq!(slots[probe][0].step(&mut probe_slot), Ok(Did::Idle));
+            }
+            assert_eq!(
+                slots[pump][0].step(&mut pump_slot),
+                Ok(Did::Acted),
+                "{shape:?}"
+            );
+        }
+    }
+
+    /// Case I5's scenario at the eight seeds of cohort 0, which injects no fault, with the first source read
+    /// failed: the probe slot is picked ahead of the pump's retry and its probe of the failed source is judged
+    /// inside the bound, so the run counts `PROBE_FAILURE_STORED` once; and the pumps take the source up again
+    /// inside the fault phase, so the liveness phase makes no port call. With no failed read the run counts
+    /// none.
+    #[test]
+    fn a_failed_read_of_a_stopped_burst_is_probed_ahead_of_the_pump_s_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::engine::witness::FAILED_SOURCE_READ;
+        use crate::engine::{Hooks, execute};
+        use crate::ports::{Call, Grant, Method};
+        use crate::roles::intake::PROBE_FAILURE_STORED;
+
+        let run = |seed: u64, fail: bool| {
+            let plan = burst(&stream(I5, seed, Stream::Params), Shape::Stopped, false);
+            let failed = AtomicBool::new(!fail);
+            let hooks = Hooks {
+                forced: Some(Box::new(move |_, call: &Call| {
+                    let first =
+                        call.method == Method::Read && !failed.swap(true, Ordering::Relaxed);
+                    first.then_some(Grant::FailBefore)
+                })),
+                ..Hooks::default()
+            };
+            let scenario = super::scenario(plan, I5_PROFILE);
+            let (report, _) = execute(scenario, I5, seed, Oracle::On, hooks);
+            assert!(report.failure.is_none(), "{:?}", report.failure_text());
+            report
+        };
+        let count = |report: &Report, name| report.witnesses.get(name).copied().unwrap_or(0);
+        for seed in (0..64).step_by(8) {
+            let failed = run(seed, true);
+            let line = failed.line();
+            assert_eq!(count(&failed, FAILED_SOURCE_READ), 1, "{line}");
+            assert_eq!(count(&failed, PROBE_FAILURE_STORED), 1, "{line}");
+            assert_eq!(failed.liveness_calls, 0, "{line}");
+            let picks: Vec<u16> = failed
+                .trace
+                .records()
+                .iter()
+                .map(|record| record.kind)
+                .filter(|kind| [PUMP, PROBE].contains(kind))
+                .collect();
+            let pumped = picks.iter().position(|kind| *kind == PUMP);
+            let pumped = pumped.expect("a pump's pick");
+            assert_eq!(
+                picks[pumped + 1],
+                PROBE,
+                "seed {seed}: after the failed intake"
+            );
+            let plain = run(seed, false);
+            assert_eq!(count(&plain, FAILED_SOURCE_READ), 0, "{}", plain.line());
+            assert_eq!(count(&plain, PROBE_FAILURE_STORED), 0, "{}", plain.line());
+            assert_eq!(plain.liveness_calls, 0, "{}", plain.line());
+        }
     }
 
     /// The registered digest case at seeds 0 and 64, which share their cohort and their episode digit, records two

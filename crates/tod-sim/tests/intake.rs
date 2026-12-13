@@ -134,15 +134,16 @@ mod witness {
         SPLIT_READ,
     };
     use tod_sim::report::Oracle;
-    use tod_sim::roles::intake::{ROW_8_AT_BOUND, ROW_8_PAST_BOUND};
+    use tod_sim::roles::intake::{PROBE_FAILURE_STORED, ROW_8_AT_BOUND, ROW_8_PAST_BOUND};
 
     /// A9's list for this file: rows 1 and 8 of decision 12 with two counters each, row 7, a failed store read
     /// inside `intake`, a failed source read, a failed acknowledgement, and an acknowledgement lost after its
     /// commit that a later `intake` makes again; beside them, five profile items of the first case: a crash
     /// between a commit and the port call after it, a crash between an `intake` commit and its `ack`, a read the
-    /// kernel cut at the commit bound, and a repeated delivery inside one read and across reads. Each may occur
-    /// in any case of the file; `I1_PROFILE` checks the profile items in the first case alone.
-    const WITNESSES: [(&str, Option<&str>); 14] = [
+    /// kernel cut at the commit bound, and a repeated delivery inside one read and across reads; and the
+    /// witness of I5.f, a judged probe inside the staleness bound of a source with a stored failure. Each may
+    /// occur in any case of the file; `I1_PROFILE` and `I5_PROFILE` check the items each case reaches alone.
+    const WITNESSES: [(&str, Option<&str>); 15] = [
         (ROW_1_STORED, None),
         (ROW_1_ACKED, None),
         (ROW_7, None),
@@ -157,6 +158,7 @@ mod witness {
         (SPLIT_READ, None),
         (REPEAT_INSIDE, None),
         (REPEAT_ACROSS, None),
+        (PROBE_FAILURE_STORED, None),
     ];
 
     /// The witnesses that case I1's own runs over seeds 0 to 63 reach: row 1's two counters, its profile's
@@ -176,11 +178,12 @@ mod witness {
     ];
 
     /// The witnesses that case I5's own runs over seeds 0 to 63 reach: row 7's counter, row 8's two counters,
-    /// and its profile's failed source read and read cut at the commit bound.
-    const I5_PROFILE: [&str; 5] = [
+    /// the witness of I5.f, and its profile's failed source read and read cut at the commit bound.
+    const I5_PROFILE: [&str; 6] = [
         ROW_7,
         ROW_8_AT_BOUND,
         ROW_8_PAST_BOUND,
+        PROBE_FAILURE_STORED,
         FAILED_SOURCE_READ,
         SPLIT_READ,
     ];

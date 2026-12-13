@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
+use std::sync::{Arc, Mutex};
 
 use tod_core::ports::record_store::{Record, RecordStore};
 use tod_core::records::{Key, SourceCursor, SourceId, Timestamp, WorkerId};
 
-use crate::ports::Verb;
+use crate::ports::{Verb, hold};
 use crate::report::Failure;
 use crate::roles::{Class, Did, Role, attempt, classify};
 use crate::slot::{Attempt, SlotContext};
@@ -23,6 +24,12 @@ pub const PROBE: u16 = 0x0400;
 pub const ROW_8_AT_BOUND: &str = "row8.at_bound";
 /// Row 8's witness: a judged probe one millisecond past the source's staleness bound with no failure stored.
 pub const ROW_8_PAST_BOUND: &str = "row8.past_bound";
+/// The witness of I5.f: a judged probe inside the staleness bound of a source whose cursor holds a failure.
+pub const PROBE_FAILURE_STORED: &str = "probe.failure_stored";
+
+/// The run's count of applied commits and the store's time at the probe slot's last probe of each source, by
+/// fixture ordinal. The probe step writes it, and a pump's hold reads it.
+pub(crate) type LastProbes = Arc<Mutex<BTreeMap<usize, (u64, Timestamp)>>>;
 
 /// `intake` on a source that is unread, unacknowledged or failed, for a batch size drawn from `batch`: at least
 /// 1 and at most the range's end, or 1 where the end is 0, and an inverted range takes its end. The pick of the
@@ -75,11 +82,14 @@ impl Role for Pump {
 /// and the step takes one by a draw on the slot's workload stream. The pick is recorded under `PROBE`. The step reads the count through the slot context, so it decides alike with the oracle on and
 /// off. For a judged probe of a source whose cursor holds no failure it counts `ROW_8_AT_BOUND` with the
 /// store's time at the staleness bound, the good check or the cursor's creation plus `stale_after_ms`, and
-/// `ROW_8_PAST_BOUND` one millisecond past it. A refill gives a fresh worker, which has probed nothing.
+/// `ROW_8_PAST_BOUND` one millisecond past it; for a judged probe of a source whose cursor holds a failure it
+/// counts `PROBE_FAILURE_STORED` with the store's time at or before that bound. A refill gives a fresh worker,
+/// which has probed nothing.
 pub struct Probe {
     sources: Vec<usize>,
     worker: Option<WorkerId>,
-    seen: BTreeMap<usize, (u64, Timestamp)>,
+    /// What the worker saw at its last probe of each source. A hold that waits for a probe shares it.
+    pub(crate) seen: LastProbes,
 }
 
 impl Probe {
@@ -90,7 +100,7 @@ impl Probe {
         Self {
             sources,
             worker: None,
-            seen: BTreeMap::new(),
+            seen: LastProbes::default(),
         }
     }
 }
@@ -99,13 +109,14 @@ impl Role for Probe {
     fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
         if self.worker != Some(ctx.worker()) {
             self.worker = Some(ctx.worker());
-            self.seen.clear();
+            hold(&self.seen, "the probe's last reads").clear();
         }
         let now = (ctx.applied(), ctx.world().store_time());
         let mut candidates = Vec::new();
+        let last = hold(&self.seen, "the probe's last reads").clone();
         for &ordinal in &self.sources {
             let key = Attempt("probe", ordinal, 0);
-            if self.seen.get(&ordinal) != Some(&now) && !ctx.tried(key) {
+            if last.get(&ordinal) != Some(&now) && !ctx.tried(key) {
                 candidates.push((ordinal, (ordinal, key)));
             }
         }
@@ -113,7 +124,7 @@ impl Role for Probe {
             return Ok(Did::Idle);
         };
         let source = ctx.world().fixture().sources[ordinal].source.clone();
-        let seen = &mut self.seen;
+        let seen = &self.seen;
         attempt(ctx, key, |ctx| {
             let class = match ctx.probe(&source) {
                 Ok((_, judged)) => {
@@ -126,7 +137,7 @@ impl Role for Probe {
             };
             // After `Class::Contended`, `ctx.tried` blocks the probe while its attempt key stays marked.
             if class != Some(Class::Contended) {
-                seen.insert(ordinal, now);
+                hold(seen, "the probe's last reads").insert(ordinal, now);
             }
             Ok(class)
         })
@@ -147,11 +158,11 @@ pub fn cursor(world: &World, source: &SourceId) -> Option<SourceCursor> {
     }
 }
 
-/// Counts row 8's witnesses for a judged probe of `source`, from its cursor as the store holds it after the
-/// probe, which moved neither the store nor its time.
+/// Counts the witnesses of a judged probe of `source`, from its cursor as the store holds it after the probe,
+/// which moved neither the store nor its time: `PROBE_FAILURE_STORED` where the cursor holds a failure, else
+/// row 8's two.
 fn count_bound(ctx: &mut SlotContext, source: &SourceId) {
-    let Some(cursor) = cursor(ctx.world(), source).filter(|cursor| cursor.last_failure.is_none())
-    else {
+    let Some(cursor) = cursor(ctx.world(), source) else {
         return;
     };
     let since = cursor.checked_at.unwrap_or(cursor.created_at).as_millis();
@@ -159,7 +170,11 @@ fn count_bound(ctx: &mut SlotContext, source: &SourceId) {
         return;
     };
     let at = ctx.world().store_time().as_millis();
-    if at == bound {
+    if cursor.last_failure.is_some() {
+        if at <= bound {
+            ctx.count(PROBE_FAILURE_STORED);
+        }
+    } else if at == bound {
         ctx.count(ROW_8_AT_BOUND);
     } else if bound.checked_add(1) == Some(at) {
         ctx.count(ROW_8_PAST_BOUND);
@@ -489,7 +504,7 @@ mod tests {
         assert_eq!(pump.step(&mut slot), Ok(Did::Idle));
     }
 
-    use super::{PROBE, Probe, ROW_8_AT_BOUND, ROW_8_PAST_BOUND};
+    use super::{PROBE, PROBE_FAILURE_STORED, Probe, ROW_8_AT_BOUND, ROW_8_PAST_BOUND};
     use tod_core::records::Timestamp;
 
     fn probes(rig: &crate::world::testing::Rig) -> Vec<SourceIdOf> {
@@ -565,6 +580,12 @@ mod tests {
     /// Probes source 0 with the store's time `past` milliseconds past its staleness bound, from the cursor's
     /// creation, and returns the slot's counts of row 8's two witnesses.
     fn bound_witnesses(past: i64, failed: bool, nested_move: bool) -> (u64, u64) {
+        let (at, beyond, _) = probe_witnesses(past, failed, nested_move);
+        (at, beyond)
+    }
+
+    /// `bound_witnesses` with the slot's count of `PROBE_FAILURE_STORED` as the third value.
+    fn probe_witnesses(past: i64, failed: bool, nested_move: bool) -> (u64, u64, u64) {
         let rig = rig();
         let mut slot = rig.slot(A, 0);
         let stale = rig.shared.world.fixture().sources[0].stale_after_ms;
@@ -587,7 +608,27 @@ mod tests {
         let mut probe = Probe::new(vec![0]);
         assert_eq!(probe.step(&mut slot), Ok(Did::Acted));
         let count = |name| slot.counters().get(name).copied().unwrap_or(0);
-        (count(ROW_8_AT_BOUND), count(ROW_8_PAST_BOUND))
+        (
+            count(ROW_8_AT_BOUND),
+            count(ROW_8_PAST_BOUND),
+            count(PROBE_FAILURE_STORED),
+        )
+    }
+
+    /// A judged probe of a source whose cursor holds a failure counts `PROBE_FAILURE_STORED` with the store's
+    /// time at or before the staleness bound, and nothing past it. A probe of a source with no stored failure
+    /// and a probe that is not judged count nothing.
+    #[test]
+    fn a_judged_probe_of_a_failed_source_counts_up_to_its_staleness_bound() {
+        assert_eq!(probe_witnesses(-1, true, false), (0, 0, 1));
+        assert_eq!(probe_witnesses(0, true, false), (0, 0, 1), "at the bound");
+        assert_eq!(probe_witnesses(1, true, false), (0, 0, 0), "past the bound");
+        assert_eq!(probe_witnesses(-1, false, false), (0, 0, 0), "no failure");
+        assert_eq!(
+            probe_witnesses(-2, true, true),
+            (0, 0, 0),
+            "the store's time moved inside the call to one millisecond before the bound: not judged"
+        );
     }
 
     /// After a good read at `read_at`, the bound runs from the cursor's check time and no longer from its

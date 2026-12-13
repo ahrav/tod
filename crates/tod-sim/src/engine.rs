@@ -1541,8 +1541,16 @@ impl Engine for Run {
     }
 
     fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>) {
+        let cursor = |source| crate::roles::intake::cursor(&self.world, source);
+        let failed = |source| cursor(source).is_some_and(|held| held.last_failure.is_some());
+        // A role's hold may wait for the probe of a failed source, so that probe's end counts as a change: the
+        // fault phase asks the slots that idled once more.
+        let probed_failure = matches!(verb, Verb::IntakeHealth(source) if failed(source));
         let last = {
             let mut core = self.core();
+            if probed_failure {
+                core.changed();
+            }
             core.flights.remove(&slot);
             core.acks.ended(slot);
             if core
