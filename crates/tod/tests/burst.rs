@@ -17,7 +17,7 @@ mod burst {
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
         CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind, Key,
-        Locator, Position, SourceCursor, SourceId, Timestamp,
+        Locator, Position, SourceCursor, SourceId, TaskId, Timestamp,
     };
     use tod_kernel::KernelError;
 
@@ -497,15 +497,69 @@ mod burst {
         assert_ne!(texts[1], texts[2], "intake and health print apart");
         assert!(texts[1].starts_with("an intake call"), "{}", texts[1]);
         assert!(texts[2].starts_with("a health call"), "{}", texts[2]);
-        let port = PortError::new(PortErrorKind::Unavailable, "burst-sentinel-7f3a");
-        for (error, call) in [
-            (Error::Push(port.clone()), "a push failed"),
-            (Error::Clock(port.clone()), "before the cursors' commit"),
-            (Error::Read(port.clone()), "read of an acknowledgement"),
-            (Error::End(port), "after the last intake"),
+        assert_eq!(
+            texts,
+            [
+                "the commit of the cursors met a conflict",
+                "an intake call found a record of the source absent",
+                "a health call found a record of the source absent",
+            ],
+            "each text names its call and its kind alone"
+        );
+        let fenced = TaskId::mint(Timestamp::from_millis(1_800_000_000_000), 7).expect("a task id");
+        for (error, exact) in [
+            (CommitError::Fenced(fenced), "a fence"),
+            (CommitError::Invalid, "an invalid transaction"),
+            (CommitError::Unavailable, "an unavailable store"),
         ] {
-            let text = error.to_string();
-            assert!(text.contains(call) && !text.contains("sentinel"), "{text}");
+            let text = Error::Cursors(error).to_string();
+            assert_eq!(text, format!("the commit of the cursors met {exact}"));
+        }
+        for (error, exact) in [
+            (
+                Error::Intake(KernelError::Unavailable),
+                "an intake call failed",
+            ),
+            (
+                Error::Health(KernelError::Unavailable),
+                "a health call failed",
+            ),
+        ] {
+            assert_eq!(error.to_string(), format!("{exact}: a port is unavailable"));
+        }
+        let kinds = [
+            (PortErrorKind::Unavailable, "unavailable"),
+            (PortErrorKind::Refused, "refused"),
+            (PortErrorKind::OutcomeUnknown, "outcome unknown"),
+        ];
+        for (kind, named) in kinds {
+            let port = PortError::new(kind, "burst-sentinel-7f3a");
+            for (error, call, exact) in [
+                (Error::Push(port.clone()), "a push failed", "a push failed"),
+                (
+                    Error::Clock(port.clone()),
+                    "before the cursors' commit",
+                    "the store's clock failed before the cursors' commit",
+                ),
+                (
+                    Error::Read(port.clone()),
+                    "read of an acknowledgement",
+                    "the read of an acknowledgement failed",
+                ),
+                (
+                    Error::End(port),
+                    "after the last intake",
+                    "the store's clock failed after the last intake",
+                ),
+            ] {
+                let text = error.to_string();
+                assert!(text.contains(call) && !text.contains("sentinel"), "{text}");
+                assert_eq!(
+                    text,
+                    format!("{exact}: {named}"),
+                    "the call and the kind alone"
+                );
+            }
         }
     }
 
