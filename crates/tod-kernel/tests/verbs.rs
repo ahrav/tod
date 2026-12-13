@@ -4909,6 +4909,16 @@ fn a_replacement_at_its_version_bound_answers_out_of_range_ahead_of_the_owner_gu
             let rule = "with room for a replacement the owner guard refuses the row";
             let guarded = plan(&rig.kernel, &lease, by_step, request(b"y"));
             assert_eq!(guarded, Err(KernelError::Unavailable), "{rule}: {case}");
+            let Record::Scope(bare) = rig.row(&Key::Scope(rig.scope)).into_record() else {
+                panic!("a record other than a scope under the root's key");
+            };
+            let mut granted = bare.clone();
+            granted.authority = granted.authority.with_publish(owner.clone());
+            rig.put(Record::Scope(granted));
+            let rule = "under a chain that grants owner the owner guard refuses the row";
+            let guarded = plan(&rig.kernel, &lease, by_step, request(b"y"));
+            assert_eq!(guarded, Err(KernelError::Unavailable), "{rule}: {case}");
+            rig.put(Record::Scope(bare));
             let (store, destination, kernel) = timed_puts(&rig, operation, u64::MAX - 3);
             assert_eq!(store.version(), u64::MAX - 3, "{case}");
             let before = snapshot(rig.observer());

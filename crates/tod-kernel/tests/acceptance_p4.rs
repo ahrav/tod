@@ -2466,6 +2466,32 @@ mod owner_controls {
         amend_operation(&rig, id, |operation| operation.compartment = foreign);
         let body = body_of(&mut stream, "body");
         let request = || EffectRequest::new(kind.clone(), owner(), body.clone());
+        grant(&rig, &[rig.scope], &owner());
+        eprintln!(
+            "rule: an owner row of another compartment than its task's takes no replacement (L-3); \
+             row: {id:?}, under a chain that grants owner"
+        );
+        let (reads, puts_from) = (scope_reads(), locked(&counted.puts).len());
+        let ask = || rig.kernel.request_effect(&lease, request());
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            unavailable.clone(),
+            ask,
+        );
+        let step = || stepped(&rig, &lease, request());
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            unavailable.clone(),
+            step,
+        );
+        let rule = "a replacement refused under a chain that grants owner reads no scope row and puts no bytes";
+        let seen = (scope_reads(), counted.puts_since(puts_from));
+        assert_eq!(seen, (reads, Vec::<CompartmentId>::new()), "{rule}: {id:?}");
+        amend_scope(&rig, rig.scope, |scope| scope.authority = ungranted.clone());
         eprintln!(
             "rule: an owner row of another compartment than its task's takes no replacement (L-3); \
              row: {id:?}"
