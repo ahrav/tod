@@ -629,6 +629,7 @@ fn words(words: &[&str]) -> Vec<OsString> {
 struct Case {
     scratch: stores::Scratch,
     roots: Vec<PathBuf>,
+    empty: Vec<PathBuf>,
 }
 
 impl Case {
@@ -636,8 +637,12 @@ impl Case {
         let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let scratch = stores::Scratch::new(tmp, &format!("p8-{name}"));
         let scratch = scratch.expect("a new case directory");
-        let roots = Vec::new();
-        Self { scratch, roots }
+        let (roots, empty) = (Vec::new(), Vec::new());
+        Self {
+            scratch,
+            roots,
+            empty,
+        }
     }
 
     fn stores(&mut self, name: &str) -> (PathBuf, stores::Stores) {
@@ -645,6 +650,14 @@ impl Case {
         let stores = stores::create(&root).expect("the two stores");
         self.roots.push(root.clone());
         (root, stores)
+    }
+
+    fn empty(&mut self, name: &str) -> PathBuf {
+        let root = self.scratch.path().join(name);
+        let made = DirBuilder::new().mode(0o700).create(&root);
+        made.expect("an empty root");
+        self.empty.push(root.clone());
+        root
     }
 
     fn run(root: &Path, word: &str, id: Option<&str>) -> (i32, String, String) {
@@ -663,9 +676,10 @@ impl Case {
             let removed = self.scratch.remove_stores(root, &compartments);
             removed.expect("the store files are removed by name");
         }
-        let dir = self.scratch.path().to_path_buf();
-        let removed = self.scratch.remove(&[], &[dir]);
-        removed.expect("the case directory is removed");
+        let mut dirs = self.empty.clone();
+        dirs.push(self.scratch.path().to_path_buf());
+        let removed = self.scratch.remove(&[], &dirs);
+        removed.expect("the case's directories are removed by name");
     }
 }
 
@@ -1534,11 +1548,7 @@ mod acceptance {
             let rule = "a source whose reads fail never prints as an idle one";
             assert_ne!(nameless(&lines[3]), nameless(&lines[0]), "{rule}");
 
-            let empty = case.scratch.path().join("empty");
-            DirBuilder::new()
-                .mode(0o700)
-                .create(&empty)
-                .expect("an empty root");
+            let empty = case.empty("empty");
             let (code, out, err) = Case::run(&empty, "status", None);
             assert_eq!(
                 (code, out.as_str()),
@@ -1552,7 +1562,8 @@ mod acceptance {
             assert_eq!(err, "tod status: the stores did not open\n", "{rule}");
             assert!(!err.contains(empty.to_str().unwrap()), "{rule}: {err}");
             assert!(!err.contains("empty"), "{rule}: {err}");
-            fs::remove_dir(&empty).expect("the empty root is removed");
+            let stands = fs::symlink_metadata(&empty).map(|found| found.is_dir());
+            assert_eq!(stands.ok(), Some(true), "the empty root stands");
             let (bare, stores) = case.stores("no-source");
             drop(stores);
             let (code, out, _) = Case::run(&bare, "status", None);
@@ -1562,7 +1573,7 @@ mod acceptance {
             case.remove(&[scope]);
         }
 
-        fn sqlite_pause_leaves_a_version_for_resume() {
+        fn sqlite_pause_leaves_a_version_for_resume() -> Case {
             let mut case = Case::new("pause-version");
             for remaining in [1, 0, 2] {
                 let (root, stores) = case.stores(&format!("remaining-{remaining}"));
@@ -1609,12 +1620,12 @@ mod acceptance {
                     );
                 }
             }
-            case.remove(&[]);
+            case
         }
 
         #[test]
         fn pause_status_and_resume() {
-            sqlite_pause_leaves_a_version_for_resume();
+            let versions = sqlite_pause_leaves_a_version_for_resume();
             let mut stream = Stream::new("pause_status_and_resume");
             let pending = stream.between(1, 3);
             let back = stream.between(2 * HOUR, 12 * HOUR);
@@ -1710,6 +1721,7 @@ mod acceptance {
             assert_eq!(out.lines().nth(3), Some(alert.as_str()), "{rule}");
             assert_eq!(out.lines().last(), Some(old.as_str()), "{rule}");
             case.remove(&[scope]);
+            versions.remove(&[]);
         }
 
         #[test]
