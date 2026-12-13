@@ -383,6 +383,16 @@ mod tests {
         let spawned = format!("spawned by {}", std::os::unix::process::parent_id());
         match std::env::var_os(CHILD) {
             Some(role) if role == spawned.as_str() => {
+                let probe = Path::new("umask-probe");
+                let made = DirBuilder::new().mode(0o777).create(probe);
+                made.expect("make the probe directory");
+                let bits = fs::symlink_metadata(probe).map(|found| found.permissions().mode());
+                fs::remove_dir(probe).expect("remove the probe directory");
+                assert_eq!(
+                    bits.expect("read the probe directory") & 0o777,
+                    0,
+                    "a directory made at mode 0777 keeps bits that umask 0777 clears"
+                );
                 let line = run_in(Path::new("."), |run| {
                     let mode = fs::metadata(run).unwrap().permissions().mode();
                     assert_eq!(mode & 0o777, 0o700);
