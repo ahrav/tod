@@ -307,7 +307,9 @@ fn after_fault(
             "nothing of the failed transaction is visible"
         );
     }
-    refuse(model, "the handle refuses a commit behind its reads");
+    for _ in 0..refusals {
+        refuse(model, "the handle refuses a commit behind its reads");
+    }
 }
 
 /// A child commits the subject the parent names by its number, through a handle of its own.
