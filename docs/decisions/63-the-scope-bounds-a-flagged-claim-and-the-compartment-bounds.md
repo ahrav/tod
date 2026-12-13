@@ -1,8 +1,9 @@
 # The scope bounds a flagged claim, and the compartment bounds a completion
 Area: Tasks, ledger and gate
 
-Decision 16 of the tasks, ledger and gate specification adds two bounds. It replaces the sentences on `read` and
-`settle_wait` in "The reference kernel's verb bodies" where they differ. It narrows "`bind` returns an optional
+Decision 16 of the tasks, ledger and gate specification adds two bounds. It replaces the sentences on `read`,
+`register_wait` and `settle_wait` in "The reference kernel's verb bodies" where they differ: an early completion
+of `register_wait` also needs the event's compartment to be the wait's, which is the registering task's. It narrows "`bind` returns an optional
 task id": its case of a correlated event bound to its wait's task now holds only where the event's compartment is
 the wait's. It extends the entries
 "Two refusals the integrity cases add to `dispatch` and `read`" and "The staged finish, a completion beside its

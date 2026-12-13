@@ -23,7 +23,10 @@ kernel's verb bodies" that `dispatch` checks the publish set of the task's effec
   the mark read are read again with their versions unchanged, as the block did before; the attempt that answers
   writes, looks up and sends nothing. An earlier attempt of the same call may have admitted a `Dispatched` send,
   looked its write up and then failed its mark on a fact committed after that lookup, so the call's destination
-  log can hold that lookup; the call sends nothing. A held task's `Confirmed` operation still answers `Confirmed`
+  log can hold that lookup; the call sends nothing. The specification's words promise no lookup for the denied
+  call; this entry reads that promise for the attempt that answers, by the lead's ruling, because a lookup
+  changes nothing at the destination and the earlier attempt looked up while the chain and the facts still
+  admitted the send. A held task's `Confirmed` operation still answers `Confirmed`
   from its state.
 - **What tests no fact.** `reconcile`, `reconcile_task` and `record_receipt` test no fact, and `request_effect`
   judges no authority, so it stays admitted for a held task. A parker's lease still dispatches an intent of its
