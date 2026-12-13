@@ -320,6 +320,21 @@ impl World {
         });
     }
 
+    #[track_caller]
+    fn held_unbound(&self, event: EventId, label: &str) {
+        let (row, rows) = (self.event_row(event), support::snapshot(self.observer()));
+        let (draws, commits) = (self.draws(), self.caller().commits());
+        assert_eq!(self.kernel().bind(event), Ok(None), "{label}");
+        assert_eq!(self.event_row(event), row, "{label}: the event stays");
+        assert_eq!(
+            support::snapshot(self.observer()),
+            rows,
+            "{label}: no row moves"
+        );
+        assert_eq!(self.draws(), draws, "{label}: a paused bind draws nothing");
+        assert_eq!(self.caller().commits(), commits, "{label}: no commit");
+    }
+
     fn raise(&self) -> Vec<NoteId> {
         self.kernel().raise_alerts(&self.rig.source).unwrap()
     }
@@ -628,7 +643,7 @@ mod acceptance {
             world.pause(ScopeId::STORE);
             for (scope, key) in [(under, "below again"), (ScopeId::STORE, "in again")] {
                 let event = world.event_in(scope, key);
-                assert_eq!(world.kernel().bind(event), Ok(None), "{key}");
+                world.held_unbound(event, key);
             }
 
             for shape in ["an absent parent", "a cycle", "an ill-formed scope"] {
@@ -654,7 +669,7 @@ mod acceptance {
                 );
                 world.pause(ScopeId::STORE);
                 let event = world.event_in(leaf, "under the store's pause");
-                assert_eq!(world.kernel().bind(event), Ok(None), "{shape}");
+                world.held_unbound(event, shape);
             }
 
             type Edit = fn(&mut Scope, ScopeId);
