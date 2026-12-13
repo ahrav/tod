@@ -4,7 +4,7 @@ use tod_core::ports::record_store::{
     DueIndex, Expect, IndexEntry, PageLimit, Record, Transaction, Versioned, index_entries,
 };
 use tod_core::records::{
-    CorrelationId, Event, EventId, EventStatus, Key, Position, Task, TaskState, Wait,
+    CorrelationId, Event, EventId, EventStatus, Key, Position, Task, TaskState, Timestamp, Wait,
 };
 use tod_core::verbs::{IntakeOutcome, SettleOutcome, Settlement};
 
@@ -64,19 +64,8 @@ impl Worker {
         done: &mut TakeIn,
     ) -> Result<(), KernelError> {
         let page = self.limits.page;
-        let store = &self.kernel.ports.record_store;
         let index = DueIndex::OpenWaitDeadline;
-        let through = self.kernel.now()?;
-        let rows = store
-            .records_due(index, through, self.due_after.as_ref(), page)
-            .map_err(crate::unavailable)?;
-        let due = |row: &Record| {
-            let at = index.time_of(row).filter(|at| *at <= through)?;
-            Some((at, row.key()))
-        };
-        if !in_contract(&rows, self.due_after.as_ref(), page, due) {
-            return Err(Unavailable);
-        }
+        let rows = due_page(&self.kernel, index, self.due_after.as_ref(), page)?;
         let last = rows.len() < page.get();
         for row in rows {
             let (wait, _) = unpack::<Wait>(row)?;
@@ -134,6 +123,28 @@ fn in_contract<T: Ord>(
             last = next;
             rises
         })
+}
+
+pub(super) fn due_page(
+    kernel: &Kernel,
+    index: DueIndex,
+    after: Option<&(Timestamp, Key)>,
+    page: PageLimit,
+) -> Result<Vec<Versioned>, KernelError> {
+    let through = kernel.now()?;
+    let store = &kernel.ports.record_store;
+    let rows = store
+        .records_due(index, through, after, page)
+        .map_err(crate::unavailable)?;
+    let due = |row: &Record| {
+        let at = index.time_of(row).filter(|at| *at <= through)?;
+        Some((at, row.key()))
+    };
+    if in_contract(&rows, after, page, due) {
+        Ok(rows)
+    } else {
+        Err(Unavailable)
+    }
 }
 
 fn take_event(kernel: &Kernel, event: &Event, done: &mut TakeIn) -> Option<CorrelationId> {

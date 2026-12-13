@@ -2138,6 +2138,108 @@ mod acceptance {
         }
 
         #[test]
+        fn seeking_passes_claim_behind_a_full_page_of_refused_claims() {
+            let seed = tod_seed();
+            let name = "seeking_passes_claim_behind_a_full_page_of_refused_claims";
+            let mut stream = Stream::new(seed, name);
+            for page in [1, stream.between(2, 4)] {
+                let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                let at = fx.rig.at();
+                for n in 0..page + 2 {
+                    fx.task(&format!("listed-{n}"));
+                }
+                let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+                let Some((&healthy, refused)) = listed.split_last() else {
+                    panic!("a listed task behind the refused ones")
+                };
+                assert_eq!(
+                    refused.len() as u64,
+                    page + 1,
+                    "the other tasks fill one page and open the next"
+                );
+                for (n, &task) in refused.iter().enumerate() {
+                    let mut half = fx.rig.task(task).0;
+                    if n % 2 == 0 {
+                        half.lease_holder = Some(WorkerId::mint(at, fx.rig.draw()).unwrap());
+                    } else {
+                        half.lease_expires_at = Some(Timestamp::from_millis(START - 2));
+                    }
+                    fx.rig.put(Record::Task(half));
+                }
+                let rows = |fx: &Fixture| -> Vec<_> {
+                    let rows = refused.iter().map(|&task| fx.rig.task(task));
+                    rows.collect()
+                };
+                let halves = rows(&fx);
+                let relisted = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+                assert_eq!(
+                    relisted.last(),
+                    Some(&healthy),
+                    "{page}: every half lease stays listed ahead of the claimable task"
+                );
+                let rival = fx.rig.other_worker();
+                for &task in refused {
+                    assert_eq!(rival.claim(task), Err(KernelError::NotLeased), "{page}");
+                }
+
+                // A page of one holds each half lease alone, so two full pages are refused before the claim.
+                let full = if page == 1 { 2 } else { 1 };
+                for _ in 0..full {
+                    assert_eq!(
+                        fx.did(),
+                        PassKind::Idle,
+                        "{page}: every claim of a full page is refused"
+                    );
+                }
+                assert_eq!(
+                    fx.did(),
+                    PassKind::Claimed,
+                    "{page}: a seeking pass reads behind the refused pages"
+                );
+                let claimed = fx.rig.task(healthy).0;
+                assert_eq!(
+                    (claimed.state, claimed.lease_holder.is_some()),
+                    (TaskState::Running, true),
+                    "{page}: the worker claims the task behind the refused rows"
+                );
+                assert_eq!(
+                    rows(&fx),
+                    halves,
+                    "{page}: each half lease stands as stored"
+                );
+
+                fx.runner
+                    .fail_next(FailedCall::SubmitDropped, PortErrorKind::Refused);
+                assert_eq!(fx.did(), PassKind::Ended(EndCause::NotStarted), "{page}");
+                for _ in 0..=full {
+                    assert_eq!(
+                        fx.did(),
+                        PassKind::Idle,
+                        "{page}: the refused pages again, and a short page behind them ends the walk"
+                    );
+                }
+                let mut repaired = fx.rig.task(refused[0]).0;
+                repaired.lease_expires_at = Some(Timestamp::from_millis(START - 3));
+                assert!(
+                    repaired.is_well_formed(),
+                    "{page}: an expired lease of another holder"
+                );
+                fx.rig.put(Record::Task(repaired));
+                assert_eq!(
+                    fx.did(),
+                    PassKind::Claimed,
+                    "{page}: the walk starts again at the first page and claims the repaired task"
+                );
+                let claimed = fx.rig.task(refused[0]).0;
+                assert_eq!(
+                    (claimed.state, claimed.lease_holder.is_some()),
+                    (TaskState::Running, true),
+                    "{page}"
+                );
+            }
+        }
+
+        #[test]
         fn relay_answers_a_refused_step_and_goes_on() {
             let seed = tod_seed();
             let mut stream = Stream::new(seed, "relay_answers_a_refused_step_and_goes_on");

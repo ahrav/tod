@@ -9,13 +9,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::record_store::PageLimit;
+use tod_core::ports::record_store::{DueIndex, PageLimit, Record};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{CorrelationId, Key, SourceId, Timestamp, WorkerId};
+use tod_core::records::{CorrelationId, Key, SourceId, Task, TaskId, Timestamp, WorkerId};
 use tod_core::verbs::{LEASE_TERM_MS, Lease};
 
-use crate::{Kernel, KernelError};
+use crate::{Kernel, KernelError, unpack};
 
 mod inbox;
 mod relay;
@@ -144,6 +144,7 @@ pub struct Worker {
     sources: Vec<(SourceId, Option<(Key, usize)>)>,
     due_after: Option<(Timestamp, Key)>,
     completion_after: Option<(CorrelationId, tod_core::records::EventId)>,
+    claim_after: Option<(Timestamp, Key)>,
     limits: RunLimits,
     phase: Phase,
     held: Cell<Option<CorrelationId>>,
@@ -192,6 +193,7 @@ impl Worker {
             sources: sources.map(|source| (source, None)).collect(),
             due_after: None,
             completion_after: None,
+            claim_after: None,
             limits,
             phase: Phase::Seeking,
             held: Cell::new(None),
@@ -255,16 +257,38 @@ impl Worker {
     fn seek(&mut self) -> (Phase, PassKind) {
         self.stop();
         self.take_in();
-        if let Ok(work) = self.kernel.next_work(self.limits.page) {
-            for task in work.claimable {
-                match self.kernel.claim(task) {
-                    Ok(lease) => return (Phase::Waking { lease, retry: None }, PassKind::Claimed),
-                    Err(KernelError::Unavailable) => break,
-                    Err(_) => {}
-                }
+        let page = self.limits.page;
+        let listed = match self.claim_after.take() {
+            None => self.kernel.next_work(page).map(|work| work.claimable),
+            Some(after) => self.claimable_behind(&after),
+        };
+        let Ok(listed) = listed else {
+            return (Phase::Seeking, PassKind::Idle);
+        };
+        for &task in &listed {
+            match self.kernel.claim(task) {
+                Ok(lease) => return (Phase::Waking { lease, retry: None }, PassKind::Claimed),
+                Err(KernelError::Unavailable) => return (Phase::Seeking, PassKind::Idle),
+                Err(_) => {}
             }
         }
+        let last = listed.last().filter(|_| listed.len() == page.get());
+        self.claim_after = last.and_then(|&task| self.listed_at(task));
         (Phase::Seeking, PassKind::Idle)
+    }
+
+    fn claimable_behind(&self, after: &(Timestamp, Key)) -> Result<Vec<TaskId>, KernelError> {
+        let index = DueIndex::ClaimableFrom;
+        let rows = inbox::due_page(&self.kernel, index, Some(after), self.limits.page)?;
+        let ids = rows.into_iter().map(|row| Ok(unpack::<Task>(row)?.0.id));
+        ids.collect()
+    }
+
+    fn listed_at(&self, task: TaskId) -> Option<(Timestamp, Key)> {
+        let key = Key::Task(task);
+        let (row, _) = self.kernel.load::<Task>(&key).ok()??;
+        let at = DueIndex::ClaimableFrom.time_of(&Record::Task(row))?;
+        Some((at, key))
     }
 
     fn wake(

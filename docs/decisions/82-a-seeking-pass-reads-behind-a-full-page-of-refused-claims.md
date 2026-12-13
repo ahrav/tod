@@ -1,0 +1,35 @@
+# A seeking pass reads behind a full page of refused claims
+Area: Worker loop
+
+This adds one item to the state the worker keeps across passes, as
+`82-the-worker-keeps-the-submitted-run-and-each-source-s-scan.md` lists it, and replaces the sentence "The refusal
+belongs to the row, so the worker's seeking pass goes on to the next listed task" of
+`82-a-claim-refuses-a-task-that-holds-one-lease-field-alone.md`, which held only inside one page. Two seats of the
+decision panel held the decline of review finding C10 of the third review round on pull request 151 and named this
+change; the third seat passed the decline as a stated limit.
+
+`next_work` reads the first page of `DueIndex::ClaimableFrom` on every call. A claim that refuses a row for a lasting
+reason leaves the row listed, so a first page filled with such rows left every seeking pass `Idle` and hid each
+claimable task behind it. The worker now keeps a private claim cursor, the pair of a task's `ClaimableFrom` time
+and its key. A seeking pass with no cursor calls `next_work(limits.page)`, as before. Where that page is full and
+every claim of it is refused, the pass sets the cursor to the pair of the page's last task, read from the task's row
+as it then stands. A seeking pass with a cursor reads one page of `ClaimableFrom` behind it, judged against the
+store's contract as the due page is, and claims in listed order. A full page of refused claims moves the cursor on.
+Every other outcome ends the walk, so the next seeking pass starts at the first page and reaches a row repaired or
+newly listed before the cursor: a page shorter than the limit, an empty one among them, a grant, a failed read, a
+claim answered `Unavailable`, and a last row that no longer holds a `ClaimableFrom` time. Each seeking pass still
+reads one page of claimable tasks and stops at its first grant. `Kernel::next_work` is unchanged.
+
+The limit: among the kernel's verbs none writes a row that `claim` refuses for good. A task row with one lease field
+alone, or with a fencing token that cannot rise, comes from a writer outside those verbs, so the cursor answers a
+store that such a writer has touched. The cursor is the worker's own memory: a fresh worker starts at the first
+page. Rows that move between two pages of a walk can be read twice or not at all in that walk, as the port says for
+`records_due`, and the next walk reads them.
+
+The case `seeking_passes_claim_behind_a_full_page_of_refused_claims` of
+`crates/tod-kernel/tests/acceptance_p5_loop.rs` lists one row more than a page of tasks that hold one lease field
+alone, in both forms, ahead of one claimable task, at a page of one and at a page drawn from the seed. The seeking
+passes are `Idle` for each full page of refused claims, the next pass claims the task behind them, and each half
+lease stands as stored. After that wake ends, the passes meet the refused pages again and then a short page, which
+ends the walk, and the next pass claims a task of the first page whose row the case has given a whole, expired
+lease.

@@ -17,7 +17,8 @@ The refusal belongs to the row, so the worker's seeking pass goes on to the next
 
 What this costs: no kernel verb writes one lease field alone, and none repairs such a row. A task in that shape stays
 listed and unclaimed until its row is put right from outside the kernel, or until the task is cancelled, which needs
-no lease. The decline's ground was that decision 2 of #52 makes a task with no stored expiry claimable; under this
+no lease. A page filled with such rows hides no task behind it from the worker:
+`82-a-seeking-pass-reads-behind-a-full-page-of-refused-claims.md` gives the seeking pass a cursor of its own. The decline's ground was that decision 2 of #52 makes a task with no stored expiry claimable; under this
 entry that holds for a row with neither lease field.
 
 The case `a_claim_over_half_a_lease_is_refused_and_writes_nothing` of `crates/tod-kernel/tests/verbs.rs` stands beside
