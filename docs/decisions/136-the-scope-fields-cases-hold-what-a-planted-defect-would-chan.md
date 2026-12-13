@@ -6,7 +6,7 @@ This entry adds to "`Scope` gains four fields in its level 1 shape"
 and a field changes by a store commit" (`136-the-default-name-is-the-text-of-the-scope-s-own-id-and-a-fie.md`).
 A probe planted defects one at a time in the code of the four fields, in the stored form's decode and in the
 two record stores, and ran the workspace's cases against each. At the head before this entry the cases of the
-four fields caught 146 of 163. The cases below are the ones a faulty build passed without.
+four fields caught 149 of 166. The cases below are the ones a faulty build passed without.
 
 - **An alias set compares its members byte for byte.** The set's unit case builds a set from `ci`, `CI `, ` CI`
   and `CI` and holds four members in byte order, and the stored form's case reads the same four back from a
