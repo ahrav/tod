@@ -1358,6 +1358,29 @@ fn applied_rows(world: &World) -> Arc<Mutex<Vec<Vec<Record>>>> {
     applied
 }
 
+#[track_caller]
+fn assert_one_call_commit(
+    world: &World,
+    applied: &Mutex<Vec<Vec<Record>>>,
+    task: TaskId,
+    kind: CallKind,
+    call: CorrelationId,
+) {
+    let commits = locked(applied).clone();
+    let [rows] = &commits[..] else {
+        panic!("one applied transaction, not {commits:?}")
+    };
+    let created = world.rig.wait(call).created_at;
+    let note = call_note_id(kind, call, created).expect("a note id");
+    let keys: BTreeSet<Key> = rows.iter().map(Record::key).collect();
+    let want = BTreeSet::from([Key::Task(task), Key::Wait(call), Key::Note(note)]);
+    assert_eq!(
+        (rows.len(), keys),
+        (3, want),
+        "one transaction puts the task, the wait and the note"
+    );
+}
+
 fn cancel_race_legs(label: &str) {
     let world = World::new(label);
     let lease = world.leased();
@@ -2061,7 +2084,9 @@ fn question_case(label: &str) {
     let lease = world.leased();
     let (before, version) = rig.task(lease.task);
     let now = world.now();
+    let applied = applied_rows(&world);
     let id = kernel.ask_person(&lease, ask(&text)).unwrap();
+    assert_one_call_commit(&world, &applied, lease.task, CallKind::Question, id);
     let wait = rig.wait(id);
     assert_eq!(
         (wait.state, wait.task, wait.deadline),
@@ -2544,10 +2569,12 @@ fn limit_case(label: &str) {
     world.observer().advance(1_000);
     let (exposed, version) = rig.task(lease.task);
     assert!(exposed.exposed, "the first call exposed the task");
+    let applied = applied_rows(&world);
     let second = world.call(&lease, &world.input(8));
     let (kept, later) = rig.task(lease.task);
     assert_eq!(kept, exposed, "the task row keeps its contents");
-    assert!(later > version, "the call puts the exposed task again");
+    assert_eq!(later, version + 1, "the call puts the exposed task once");
+    assert_one_call_commit(&world, &applied, lease.task, CallKind::Tool, second);
     assert_eq!(world.live().len(), 1, "a second call takes the instance");
     assert_eq!(world.submits_of(second)[0].instance, held.instance);
     assert_eq!(
