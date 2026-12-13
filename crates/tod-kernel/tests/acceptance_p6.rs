@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
-    CommitError, Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction,
+    CommitError, Expect, Guard, InMemoryRecordStore, Record, RecordKind, RecordStore,
+    TRANSACTION_BOUND, Transaction,
 };
 use tod_core::records::{
     Authority, Budget, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, Cost,
@@ -363,9 +364,37 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
         .ok()
         .flatten()
         .expect("bind makes a task of the goal event");
+    let facts = world.facts(made);
     let _ = sweep.run("cancel_task", || kernel.cancel_task(made));
+    assert_eq!(
+        rig.task(made).0.state,
+        TaskState::Cancelled,
+        "the cancel landed"
+    );
+    assert_eq!(
+        world.facts(made),
+        facts,
+        "the cancel keeps both facts of the task it cancels"
+    );
     sweep.answers
 }
+
+fn all_but(
+    rows: Vec<tod_core::ports::record_store::Versioned>,
+    key: &Key,
+) -> Vec<tod_core::ports::record_store::Versioned> {
+    rows.into_iter()
+        .filter(|row| row.record().key() != *key)
+        .collect()
+}
+
+const PUT_KINDS: [RecordKind; 5] = [
+    RecordKind::Task,
+    RecordKind::Event,
+    RecordKind::Wait,
+    RecordKind::Operation,
+    RecordKind::SourceCursor,
+];
 
 fn compartment_of(record: &Record) -> CompartmentId {
     match record {
@@ -441,14 +470,31 @@ mod acceptance {
 
             let held = world.task_in(rig.scope, world.home(), (true, true));
             let lowered = Arc::new(AtomicBool::new(false));
+            let (kinds, dropped) = (
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(Mutex::new(Vec::new())),
+            );
             let (flag, watched) = (lowered.clone(), held);
+            let (put_kinds, drops) = (kinds.clone(), dropped.clone());
+            let mut raised = vec![(held, (true, true))];
             world.store.record_commits(move |transaction| {
                 for put in transaction.puts() {
-                    if let Record::Task(task) = put.record()
-                        && task.id == watched
-                        && !(task.exposed && task.read_private)
-                    {
+                    put_kinds.lock().unwrap().push(put.record().kind());
+                    let Record::Task(task) = put.record() else {
+                        continue;
+                    };
+                    if task.id == watched && !(task.exposed && task.read_private) {
                         flag.store(true, Ordering::SeqCst);
+                    }
+                    let facts = (task.exposed, task.read_private);
+                    match raised.iter_mut().find(|(id, _)| *id == task.id) {
+                        Some((_, prior)) => {
+                            if (prior.0 && !facts.0) || (prior.1 && !facts.1) {
+                                drops.lock().unwrap().push(task.id);
+                            }
+                            *prior = (prior.0 || facts.0, prior.1 || facts.1);
+                        }
+                        None => raised.push((task.id, facts)),
                     }
                 }
             });
@@ -457,6 +503,19 @@ mod acceptance {
                 !lowered.load(Ordering::SeqCst),
                 "no put of the held task lowers a fact"
             );
+            assert_eq!(
+                dropped.lock().unwrap().clone(),
+                Vec::<TaskId>::new(),
+                "no put of the held sweep lowers a fact an earlier put of its task set"
+            );
+            let kinds = kinds.lock().unwrap().clone();
+            assert!(!kinds.is_empty(), "the held sweep puts rows");
+            for kind in &kinds {
+                assert!(
+                    PUT_KINDS.contains(kind),
+                    "a verb of the held sweep puts a {kind:?}"
+                );
+            }
             let dispatches = answers.iter().filter(|answer| answer.verb == "dispatch");
             assert_eq!(dispatches.count(), 4, "the sweep dispatches four times");
             for answer in &answers {
@@ -512,30 +571,29 @@ mod acceptance {
             assert_eq!(world.kernel().cancel_task(held), Ok(()));
             assert_eq!(world.facts(held), (true, true), "a cancel keeps both facts");
 
-            let claimed = world.clean_task();
-            let fired = Arc::new(AtomicBool::new(false));
-            let peer = rig.other_worker();
-            world
-                .store
-                .before_commit(read_in_hook(peer, claimed, private.clone(), &fired));
-            let lease = world
-                .kernel()
-                .claim(claimed)
-                .expect("the claim commits on its next attempt");
-            assert!(
-                fired.load(Ordering::SeqCst),
-                "the fact commit landed inside the claim"
-            );
-            let (task, _) = rig.task(claimed);
-            assert_eq!(
-                (task.state, task.fencing_token),
-                (TaskState::Running, lease.token)
-            );
-            assert_eq!(
-                world.facts(claimed),
-                (false, true),
-                "the claim keeps the fact"
-            );
+            let seen = world.event_in(&rig.source, EventStatus::Pending, None);
+            for (key, facts) in [(&private, (false, true)), (&seen, (true, false))] {
+                let claimed = world.clean_task();
+                let fired = Arc::new(AtomicBool::new(false));
+                let peer = rig.other_worker();
+                world
+                    .store
+                    .before_commit(read_in_hook(peer, claimed, key.clone(), &fired));
+                let lease = world
+                    .kernel()
+                    .claim(claimed)
+                    .expect("the claim commits on its next attempt");
+                assert!(
+                    fired.load(Ordering::SeqCst),
+                    "the fact commit landed inside the claim"
+                );
+                let (task, _) = rig.task(claimed);
+                assert_eq!(
+                    (task.state, task.fencing_token),
+                    (TaskState::Running, lease.token)
+                );
+                assert_eq!(world.facts(claimed), facts, "the claim keeps the fact");
+            }
 
             let kernel = world.kernel();
             let raced = |verb: &str, task: TaskId, key: &Key, call: &dyn Fn()| {
@@ -548,50 +606,92 @@ mod acceptance {
                     "{verb}: the fact commit landed inside the call"
                 );
             };
-            let renewed = kernel.claim(world.clean_task()).unwrap();
-            raced("renew", renewed.task, &private, &|| {
-                assert!(kernel.renew(&renewed).is_ok());
-            });
-            let intending = kernel.claim(world.clean_task()).unwrap();
-            raced("request_effect", intending.task, &private, &|| {
-                world.intend(&intending, world.home(), world.effect("raced", &tracker()));
-            });
-            let parking = kernel.claim(world.clean_task()).unwrap();
-            let correlation = rig.correlation();
-            raced("commit_step", parking.task, &private, &|| {
-                let deadline = world.observer().now().unwrap().as_millis() + 100;
-                let waits = vec![wait_on(correlation, deadline)];
-                let park = Step::new(vec![], waits, vec![], StepEnd::Park);
-                assert_eq!(kernel.commit_step(&parking, park), Ok(()));
-            });
-            let cancelled = world.clean_task();
-            raced("cancel_task", cancelled, &private, &|| {
-                assert_eq!(kernel.cancel_task(cancelled), Ok(()));
-            });
-            for (verb, task, state) in [
-                ("renew", renewed.task, TaskState::Running),
-                ("request_effect", intending.task, TaskState::Running),
-                ("commit_step", parking.task, TaskState::Waiting),
-                ("cancel_task", cancelled, TaskState::Cancelled),
-            ] {
-                assert_eq!(rig.task(task).0.state, state, "{verb} landed");
-                assert_eq!(
-                    world.facts(task),
-                    (false, true),
-                    "{verb} keeps the fact committed under it"
-                );
+            let race_writers = |key: &Key| {
+                let renewed = kernel.claim(world.clean_task()).unwrap();
+                raced("renew", renewed.task, key, &|| {
+                    assert!(kernel.renew(&renewed).is_ok());
+                });
+                let intending = kernel.claim(world.clean_task()).unwrap();
+                raced("request_effect", intending.task, key, &|| {
+                    world.intend(&intending, world.home(), world.effect("raced", &tracker()));
+                });
+                let parking = kernel.claim(world.clean_task()).unwrap();
+                let correlation = rig.correlation();
+                raced("commit_step", parking.task, key, &|| {
+                    let deadline = world.observer().now().unwrap().as_millis() + 100;
+                    let waits = vec![wait_on(correlation, deadline)];
+                    let park = Step::new(vec![], waits, vec![], StepEnd::Park);
+                    assert_eq!(kernel.commit_step(&parking, park), Ok(()));
+                });
+                let cancelled = world.clean_task();
+                raced("cancel_task", cancelled, key, &|| {
+                    assert_eq!(kernel.cancel_task(cancelled), Ok(()));
+                });
+                let rows = [
+                    ("renew", renewed.task, TaskState::Running),
+                    ("request_effect", intending.task, TaskState::Running),
+                    ("commit_step", parking.task, TaskState::Waiting),
+                    ("cancel_task", cancelled, TaskState::Cancelled),
+                ];
+                (rows, parking.task, correlation)
+            };
+            let (private_rows, parking, correlation) = race_writers(&private);
+            let (exposed_rows, exposing, exposed_wait) = race_writers(&seen);
+            for (rows, facts) in [(private_rows, (false, true)), (exposed_rows, (true, false))] {
+                for (verb, task, state) in rows {
+                    assert_eq!(rig.task(task).0.state, state, "{verb} landed");
+                    assert_eq!(
+                        world.facts(task),
+                        facts,
+                        "{verb} keeps the fact committed under it"
+                    );
+                }
             }
             let taken_in = world.event_in(&rig.source, EventStatus::Pending, None);
             world.observer().advance(200);
-            raced("settle_wait", parking.task, &taken_in, &|| {
+            raced("settle_wait", parking, &taken_in, &|| {
                 let settled = kernel.settle_wait(correlation, Settlement::Timeout);
                 assert_eq!(settled, Ok(SettleOutcome::Settled));
             });
-            assert_eq!(rig.task(parking.task).0.state, TaskState::Pending);
+            assert_eq!(rig.task(parking).0.state, TaskState::Pending);
             assert_eq!(
-                world.facts(parking.task),
+                world.facts(parking),
                 (true, true),
                 "the waking settle keeps both facts"
+            );
+            raced("settle_wait", exposing, &private, &|| {
+                let settled = kernel.settle_wait(exposed_wait, Settlement::Timeout);
+                assert_eq!(settled, Ok(SettleOutcome::Settled));
+            });
+            assert_eq!(rig.task(exposing).0.state, TaskState::Pending);
+            assert_eq!(
+                world.facts(exposing),
+                (true, true),
+                "the waking settle keeps the private fact committed under it"
+            );
+
+            let reading = world.clean_task();
+            let fired = Arc::new(AtomicBool::new(false));
+            let exposing_read = read_in_hook(rig.other_worker(), reading, seen.clone(), &fired);
+            world.store.before_commit(exposing_read);
+            let (want, attempts) = (
+                rig.row(&private).into_record(),
+                world.store.commit_attempts().len(),
+            );
+            assert_eq!(kernel.read(reading, &private), Ok(want));
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "the peer's exposing commit landed inside the read"
+            );
+            assert_eq!(
+                world.store.commit_attempts()[attempts..],
+                [Err(CommitError::Conflict(Key::Task(reading))), Ok(())],
+                "the read's first fact commit conflicts and its retry commits"
+            );
+            assert_eq!(
+                world.facts(reading),
+                (true, true),
+                "the read's retry keeps the peer's fact beside its own"
             );
 
             let reader = world.clean_task();
@@ -720,15 +820,10 @@ mod acceptance {
                     "{key:?} exposes its reader"
                 );
                 let moved = Key::Task(task);
-                let others = |rows: Vec<tod_core::ports::record_store::Versioned>| {
-                    let rows = rows.into_iter();
-                    rows.filter(|row| row.record().key() != moved)
-                        .collect::<Vec<_>>()
-                };
                 let after = snapshot(world.observer());
                 assert_eq!(
-                    others(after),
-                    others(before),
+                    all_but(after, &moved),
+                    all_but(before, &moved),
                     "the read puts its task row alone"
                 );
             }
@@ -737,11 +832,19 @@ mod acceptance {
             let kept = commits.clone();
             world.store.record_commits(move |transaction| {
                 let kinds = transaction.puts().iter().map(|put| put.record().kind());
-                let guards = transaction.guards().len();
+                let guards = transaction.guards().to_vec();
                 kept.lock()
                     .unwrap()
                     .push((kinds.collect::<Vec<_>>(), guards));
             });
+            let held_chain = |chain: &[ScopeId]| -> Vec<Guard> {
+                let held = chain.iter().rev().map(|&id| {
+                    let key = Key::Scope(id);
+                    let version = rig.row(&key).version();
+                    Guard::Check(key, Expect::Version(version))
+                });
+                held.collect()
+            };
             let contended = world.clean_task();
             let fired = Arc::new(AtomicBool::new(false));
             world
@@ -763,22 +866,27 @@ mod acceptance {
             assert!(conflict, "one conflict, then the fact commit: {tried:?}");
             assert_eq!(world.facts(contended), (false, true));
             let fact_commit = commits.lock().unwrap().clone();
-            let one_put = (vec![RecordKind::Task], 0);
+            let one_put = (vec![RecordKind::Task], held_chain(&[rig.scope]));
             assert_eq!(
                 fact_commit,
                 [one_put],
-                "one put of the task row and no guard"
+                "one put of the task row beside a check of the chain's one scope"
             );
 
             let starved = world.clean_task();
             let ran = world.store.ran().before_commit;
             let attempt_bound = 8;
+            let behind = Arc::new(Mutex::new(None));
             for _ in 0..attempt_bound {
                 let fired = Arc::new(AtomicBool::new(false));
-                world
-                    .store
-                    .before_commit(touch(rig.worker_store(), starved, &fired));
+                let touched = touch(rig.worker_store(), starved, &fired);
+                let (kept, peer_view) = (behind.clone(), rig.worker_store());
+                world.store.before_commit(move || {
+                    touched();
+                    *kept.lock().unwrap() = Some(snapshot(&peer_view));
+                });
             }
+            let (applied, log) = (world.caller().commits(), rig.destination.log());
             let refused = world.kernel().read(starved, &private);
             assert_eq!(
                 refused,
@@ -786,6 +894,23 @@ mod acceptance {
                 "a conflict on every attempt"
             );
             assert_eq!(world.store.ran().before_commit - ran, attempt_bound);
+            let behind = behind.lock().unwrap().take();
+            let behind = behind.expect("the last conflicting commit took its snapshot");
+            assert_eq!(
+                snapshot(world.observer()),
+                behind,
+                "a contended read writes nothing behind the conflicting commits"
+            );
+            assert_eq!(
+                world.caller().commits(),
+                applied,
+                "a contended read commits nothing"
+            );
+            assert_eq!(
+                rig.destination.log(),
+                log,
+                "a contended read reaches no destination"
+            );
             assert_eq!(
                 world.facts(starved),
                 (false, false),
@@ -807,7 +932,7 @@ mod acceptance {
             let both_commit = commits.lock().unwrap().clone();
             assert_eq!(
                 both_commit,
-                [(vec![RecordKind::Task], 0)],
+                [(vec![RecordKind::Task], held_chain(&[rig.scope]))],
                 "both facts go in one put"
             );
 
@@ -844,6 +969,82 @@ mod acceptance {
             );
             assert_eq!(world.facts(revoked), (false, true));
 
+            let scoped = world.clean_task();
+            let narrowed = rig.scope_record(rig.scope, None, &[rig.scope]);
+            let narrow = peer_put(rig, Record::Scope(narrowed));
+            let (handoff, peer_view) = (Handoff::new(), rig.worker_store());
+            let hand = handoff.clone();
+            let (ran, attempts) = (
+                world.store.ran().before_commit,
+                world.store.commit_attempts().len(),
+            );
+            world.store.before_commit(move || {
+                narrow();
+                hand.hand(&peer_view);
+            });
+            let call = || world.kernel().read(scoped, &private);
+            assert_refused_after_hook(observer, caller, &rig.destination, &handoff, READ, call);
+            assert_eq!(
+                world.store.ran().before_commit - ran,
+                1,
+                "the revoke of the scope row alone landed ahead of the fact commit"
+            );
+            assert_eq!(
+                world.store.commit_attempts()[attempts..],
+                [Err(CommitError::Conflict(Key::Scope(rig.scope)))],
+                "the fact commit's check of the scope row refused it"
+            );
+            assert_eq!(
+                world.facts(scoped),
+                (false, false),
+                "a fact commit whose scope row moved stores no fact"
+            );
+            world.put_scope(rig.scope, None, &[world.home(), world.far()], true);
+            assert_eq!(
+                world.kernel().read(scoped, &private),
+                Ok(rig.row(&private).into_record()),
+                "the restored grant serves the read"
+            );
+            assert_eq!(world.facts(scoped), (false, true));
+
+            let holding = world.task_in(rig.scope, world.home(), (false, true));
+            let narrowed = rig.scope_record(rig.scope, None, &[rig.scope]);
+            let narrow = peer_put(rig, Record::Scope(narrowed));
+            let (handoff, peer_view) = (Handoff::new(), rig.worker_store());
+            let hand = handoff.clone();
+            let actor = Key::Task(holding);
+            // The empty hook defers the revoke to the second load of the actor's row, after the judgment.
+            world.store.before_get(actor.clone(), || {});
+            world.store.before_get(actor, move || {
+                narrow();
+                hand.hand(&peer_view);
+            });
+            let ran = world.store.ran().before_get;
+            let call = || world.kernel().read(holding, &private);
+            assert_refused_after_hook(observer, caller, &rig.destination, &handoff, READ, call);
+            assert_eq!(
+                world.store.ran().before_get - ran,
+                2,
+                "the revoke of the scope row alone landed behind the judgment"
+            );
+            assert_eq!(
+                world.facts(holding),
+                (false, true),
+                "a read that sets no fact keeps the row as it stood"
+            );
+            world.put_scope(rig.scope, None, &[world.home(), world.far()], true);
+            let before = world.state();
+            assert_eq!(
+                world.kernel().read(holding, &private),
+                Ok(rig.row(&private).into_record()),
+                "the restored grant serves the read"
+            );
+            assert_eq!(
+                world.state(),
+                before,
+                "a read whose facts the row holds commits nothing"
+            );
+
             let overlapped = world.clean_task();
             let narrowed = rig.scope_record(rig.scope, None, &[rig.scope]);
             let narrow = peer_put(rig, Record::Scope(narrowed));
@@ -872,6 +1073,55 @@ mod acceptance {
                 "the restored grant serves the read"
             );
             assert_eq!(world.facts(overlapped), (false, true));
+
+            let reads = [world.home(), world.far()];
+            let mut chain = vec![rig.scope];
+            while chain.len() < TRANSACTION_BOUND - 1 {
+                let id = world.scope_id();
+                world.put_scope(id, chain.last().copied(), &reads, true);
+                chain.push(id);
+            }
+            commits.lock().unwrap().clear();
+            let deep = world.task_in(chain[chain.len() - 1], world.home(), (false, false));
+            assert_eq!(
+                world.kernel().read(deep, &private),
+                Ok(rig.row(&private).into_record()),
+                "a read under a chain of one scope fewer than the bound is served"
+            );
+            assert_eq!(world.facts(deep), (false, true));
+            let deep_commit = commits.lock().unwrap().clone();
+            assert_eq!(
+                deep_commit,
+                [(vec![RecordKind::Task], held_chain(&chain))],
+                "the fact commit checks every scope of the chain, the task's own first"
+            );
+            assert_eq!(
+                deep_commit[0].1.len() + 1,
+                TRANSACTION_BOUND,
+                "the deepest chain's fact commit fills the transaction bound"
+            );
+
+            let id = world.scope_id();
+            world.put_scope(id, chain.last().copied(), &reads, true);
+            let deeper = world.task_in(id, world.home(), (false, false));
+            let attempts = world.store.commit_attempts().len();
+            let call = || world.kernel().read(deeper, &private);
+            let unavailable = KernelError::Unavailable;
+            assert_refused(observer, caller, &rig.destination, unavailable, call);
+            assert_eq!(
+                world.store.commit_attempts()[attempts..],
+                [Err(CommitError::Invalid)],
+                "the store refuses a fact commit past the transaction bound"
+            );
+            assert_eq!(world.facts(deeper), (false, false));
+            let holding = world.task_in(id, world.home(), (false, true));
+            let before = world.state();
+            assert_eq!(
+                world.kernel().read(holding, &private),
+                Ok(rig.row(&private).into_record()),
+                "a read that sets no fact is served under the deeper chain"
+            );
+            assert_eq!(world.state(), before, "and commits nothing");
         }
 
         #[test]
@@ -950,11 +1200,15 @@ mod acceptance {
                     "{what}: another scope's row in the home compartment"
                 );
                 assert_eq!(world.state(), before, "{what}: a home read sets nothing");
-                assert_eq!(
-                    world.kernel().read(task, &key),
-                    Ok(rig.row(&key).into_record())
-                );
+                let (want, before) = (rig.row(&key).into_record(), snapshot(world.observer()));
+                assert_eq!(world.kernel().read(task, &key), Ok(want));
                 assert_eq!(world.facts(task), (false, true), "{what} is private");
+                let actor = Key::Task(task);
+                assert_eq!(
+                    all_but(snapshot(world.observer()), &actor),
+                    all_but(before, &actor),
+                    "{what}: the read puts its task row alone"
+                );
                 world.stream.borrow_mut().shuffle(&mut homes);
             }
 
@@ -971,9 +1225,10 @@ mod acceptance {
                 row.state = state;
                 rig.put(Record::Task(row.clone()));
                 let event = world.event_in(&rig.source, EventStatus::Pending, None);
+                let (want, before) = (rig.row(&event).into_record(), snapshot(world.observer()));
                 assert_eq!(
                     world.kernel().read(task, &event),
-                    Ok(rig.row(&event).into_record()),
+                    Ok(want),
                     "a {state:?} reader is served"
                 );
                 (row.exposed, row.read_private) = (true, true);
@@ -981,6 +1236,12 @@ mod acceptance {
                     rig.task(task).0,
                     row,
                     "a {state:?} reader's row gains both facts and keeps every other field"
+                );
+                let actor = Key::Task(task);
+                assert_eq!(
+                    all_but(snapshot(world.observer()), &actor),
+                    all_but(before, &actor),
+                    "a {state:?} reader's read puts its task row alone"
                 );
             }
         }
@@ -1064,24 +1325,140 @@ mod acceptance {
             );
             let fired = Arc::new(AtomicBool::new(false));
             let read = read_in_hook(rig.other_worker(), lease.task, private.clone(), &fired);
-            world.store.before_commit(read);
+            let behind = Arc::new(Mutex::new(None));
+            let (kept, peer_view) = (behind.clone(), rig.worker_store());
+            world.store.before_commit(move || {
+                read();
+                *kept.lock().unwrap() = Some(snapshot(&peer_view));
+            });
             let calls = |verb: &str| {
                 let log = rig.destination.log().into_iter();
                 log.filter(|call| call.operation == id && call.verb == verb)
                     .count()
             };
-            assert_eq!(kernel.dispatch(&lease, id), Err(PUBLISH));
+            let (commits, mut log) = (world.caller().commits(), rig.destination.log());
+            assert_eq!(
+                kernel.dispatch(&lease, id),
+                Err(KernelError::Contended),
+                "a mark that conflicts behind the call's lookup answers Contended"
+            );
             assert!(
                 fired.load(Ordering::SeqCst),
                 "the private read landed after the lookup"
             );
+            let behind = behind.lock().unwrap().take();
+            let behind = behind.expect("the peer's read took its snapshot");
+            assert_eq!(
+                snapshot(world.observer()),
+                behind,
+                "the raced resend writes nothing behind the peer's read"
+            );
+            assert_eq!(
+                world.caller().commits(),
+                commits,
+                "the raced resend commits nothing"
+            );
+            log.push(Call {
+                handle: "rig",
+                verb: "lookup",
+                operation: id,
+                payload: vec![],
+            });
+            assert_eq!(
+                rig.destination.log(),
+                log,
+                "the raced resend's one destination call is its lookup"
+            );
             assert_eq!(world.facts(lease.task), (true, true));
+            assert_eq!(rig.operation(id).state, OperationState::Dispatched);
+            let call = || kernel.dispatch(&lease, id);
+            assert_refused(observer, caller, &rig.destination, PUBLISH, call);
             assert_eq!(rig.operation(id).state, OperationState::Dispatched);
             assert_eq!(
                 (calls("lookup"), calls("deliver")),
                 (1, 1),
-                "the raced attempt's lookup stands in the log, and nothing is sent again"
+                "the raced call's lookup stands in the log, and nothing is sent again"
             );
+
+            let (lease, id) = sent("contended");
+            rig.destination
+                .fail_next(tod_core::port_error::PortErrorKind::Unavailable);
+            assert_eq!(kernel.dispatch(&lease, id), Err(KernelError::Unavailable));
+            assert_eq!(rig.operation(id).state, OperationState::Dispatched);
+            let fired = Arc::new(AtomicBool::new(false));
+            let touched = touch(rig.worker_store(), lease.task, &fired);
+            let behind = Arc::new(Mutex::new(None));
+            let (kept, peer_view) = (behind.clone(), rig.worker_store());
+            world.store.before_commit(move || {
+                touched();
+                *kept.lock().unwrap() = Some(snapshot(&peer_view));
+            });
+            let (commits, mut log) = (world.caller().commits(), rig.destination.log());
+            assert_eq!(
+                kernel.dispatch(&lease, id),
+                Err(KernelError::Contended),
+                "with both facts as they stood, a mark that conflicts behind a lookup answers Contended"
+            );
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "the unchanged put landed after the lookup"
+            );
+            let behind = behind.lock().unwrap().take();
+            let behind = behind.expect("the peer's put took its snapshot");
+            assert_eq!(
+                snapshot(world.observer()),
+                behind,
+                "the contended resend writes nothing behind the peer's put"
+            );
+            assert_eq!(
+                world.caller().commits(),
+                commits,
+                "the contended resend commits nothing"
+            );
+            log.push(Call {
+                handle: "rig",
+                verb: "lookup",
+                operation: id,
+                payload: vec![],
+            });
+            assert_eq!(
+                rig.destination.log(),
+                log,
+                "the contended resend's one destination call is its lookup"
+            );
+            assert_eq!(world.facts(lease.task), (true, false));
+            assert_eq!(rig.operation(id).state, OperationState::Dispatched);
+            let landed = || {
+                let sends = rig.ports.destination().sends(&tracker()).into_iter();
+                sends.filter(|sent| *sent == id).count()
+            };
+            assert_eq!(landed(), 0, "no call has reached the destination");
+            assert_eq!(
+                kernel.dispatch(&lease, id),
+                Ok(OperationState::Confirmed),
+                "the next call sends where the chain still grants"
+            );
+            let after: Vec<_> = rig.destination.log()[log.len()..]
+                .iter()
+                .map(|call| (call.verb, call.operation))
+                .collect();
+            assert_eq!(
+                after,
+                [("lookup", id), ("deliver", id)],
+                "the next call looks the write up, then sends it"
+            );
+            assert_eq!(
+                landed(),
+                1,
+                "the destination takes one delivery of the operation"
+            );
+            let writes = rig.ports.destination().writes(&tracker()).into_iter();
+            assert_eq!(
+                writes.filter(|write| write.operation_id() == id).count(),
+                1,
+                "the destination holds one write of the operation"
+            );
+            assert_eq!(rig.operation(id).state, OperationState::Confirmed);
         }
 
         #[test]
@@ -1197,16 +1574,34 @@ mod acceptance {
                 );
             };
             let calls = rig.destination.log().len();
-            assert_eq!(
-                kernel.dispatch(&held, failed),
-                Ok(OperationState::Failed),
-                "a held task's Failed operation answers from its state"
-            );
-            assert_eq!(
-                kernel.dispatch(&held, *swept),
-                Err(KernelError::OutcomeUnknown),
-                "a held task's Unknown operation answers from its state"
-            );
+            let unmoved = |what: &str, call: &dyn Fn()| {
+                let (before, log) = (world.state(), rig.destination.log());
+                call();
+                assert_eq!(
+                    world.state(),
+                    before,
+                    "{what}: a state-only answer writes and commits nothing"
+                );
+                assert_eq!(
+                    rig.destination.log(),
+                    log,
+                    "{what}: a state-only answer reaches no destination"
+                );
+            };
+            unmoved("Failed", &|| {
+                assert_eq!(
+                    kernel.dispatch(&held, failed),
+                    Ok(OperationState::Failed),
+                    "a held task's Failed operation answers from its state"
+                );
+            });
+            unmoved("OutcomeUnknown", &|| {
+                assert_eq!(
+                    kernel.dispatch(&held, *swept),
+                    Err(KernelError::OutcomeUnknown),
+                    "a held task's Unknown operation answers from its state"
+                );
+            });
             assert_eq!(
                 rig.destination.log().len(),
                 calls,
@@ -1228,10 +1623,12 @@ mod acceptance {
             assert_eq!(kernel.reconcile_task(held.task), Ok(()));
             settled(swept, swept_receipt);
             assert_eq!(delivers(), sent, "no recovery verb delivers again");
-            assert_eq!(
-                kernel.dispatch(&held, confirmed),
-                Ok(OperationState::Confirmed)
-            );
+            unmoved("Confirmed", &|| {
+                assert_eq!(
+                    kernel.dispatch(&held, confirmed),
+                    Ok(OperationState::Confirmed)
+                );
+            });
             let later = world.intend(&held, home, world.effect("later", &tracker()));
             assert_eq!(rig.operation(later).state, OperationState::Intended);
 
@@ -1307,7 +1704,13 @@ mod acceptance {
                 Ok(WaitState::Open)
             );
             let event = rig.take_in(arrival(&format!("event-{}", world.draw())));
+            let fixture = rig.row(&finding).into_record();
             let read_before = kernel.read(task, &finding);
+            assert_eq!(
+                read_before,
+                Ok(fixture),
+                "the first authorized read answers the fixture's subject"
+            );
             let unread = CompartmentId::of(world.scope_id());
             let outside = world.subject_in(rig.scope, unread);
             let call = || kernel.read(task, &outside);
@@ -1620,17 +2023,10 @@ mod acceptance {
                 world.caller().commits(),
                 "the record saw every commit"
             );
-            let allowed = [
-                RecordKind::Task,
-                RecordKind::Event,
-                RecordKind::Wait,
-                RecordKind::Operation,
-                RecordKind::SourceCursor,
-            ];
             let puts = puts.lock().unwrap();
             assert!(!puts.is_empty());
             for kind in puts.iter() {
-                assert!(allowed.contains(kind), "a verb puts a {kind:?}");
+                assert!(PUT_KINDS.contains(kind), "a verb puts a {kind:?}");
             }
         }
 

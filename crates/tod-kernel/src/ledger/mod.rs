@@ -9,7 +9,7 @@ use tod_core::verbs::{EffectRequest, Lease, Question};
 
 use crate::gate::{Admission, admission, expect_of};
 use crate::leases::guarded;
-use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
+use crate::{DenialKind, Kernel, KernelError, Plan, commit_error, unavailable};
 
 /// The store versions of its operation a send needs: the mark, the outcome, and the receipt or lookup that
 /// settles an `Unknown` outcome.
@@ -166,6 +166,9 @@ impl Kernel {
     /// version read, or as absent, so a pause that lands after the admission fails the mark. The no-lookup promise
     /// of a denial holds for the attempt that reads the pause: an earlier attempt of a send again may have looked
     /// the write up before a pause failed its mark. A dispatch that answers `Denied(Publish)` delivers nothing.
+    ///
+    /// A conflict of the mark's commit after the lookup answers `Contended`, and a conflict before any lookup
+    /// plans the mark again. `dispatch` returns `Denied(Publish)` before any lookup, send, or commit.
     pub fn dispatch(
         &self,
         lease: &Lease,
@@ -266,10 +269,16 @@ impl Kernel {
             return Ok(Plan::Retry);
         }
         let put = Record::Operation(operation);
-        Ok(Plan::Commit(
-            transaction.put(put, Expect::Version(version)),
-            send,
-        ))
+        let transaction = transaction.put(put, Expect::Version(version));
+        if first {
+            return Ok(Plan::Commit(transaction, send));
+        }
+        // A send again commits its mark here, after its lookup: a conflict ends the call as `Contended`.
+        self.ports
+            .record_store
+            .commit(transaction)
+            .map_err(commit_error)?;
+        Ok(Plan::Done(send))
     }
 
     /// Stores the outcome a destination call established, under the operation's version and with no fence, as

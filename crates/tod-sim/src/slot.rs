@@ -308,9 +308,9 @@ pub fn commit_step(mark: &Mark, after: &Snapshot) -> Tally {
     tally
 }
 
-/// I3.b for a `register_wait` mark with a lease: where `start` holds no wait under the mark's correlation id and
-/// holds a `Pending` completion of it, unbound or bound to the lease's task, the wait that `after` holds under
-/// that id is not `Open`. Each such call counts one premise. `start` is the last snapshot before the slot's start
+/// Registration must settle the new wait if, at registration start, a `Pending` event matches the wait's
+/// correlation id and compartment and is unbound or bound to the lease's task.
+/// Each such call counts one premise. `start` is the last snapshot before the slot's start
 /// mark and `after` the snapshot after the call's own commit; the engine picks that commit, the one whose puts
 /// hold the wait's key.
 pub fn registration(mark: &Mark, start: &Snapshot, after: &Snapshot) -> Tally {
@@ -323,6 +323,7 @@ pub fn registration(mark: &Mark, start: &Snapshot, after: &Snapshot) -> Tally {
     };
     let completion = start.events().any(|event| {
         event.correlation_id == Some(correlation)
+            && event.compartment == wait.compartment
             && event.status == EventStatus::Pending
             && event.task.is_none_or(|task| task == lease.task)
     });
@@ -1057,6 +1058,21 @@ mod tests {
                 slot: SlotId(0),
                 verb: Verb::RegisterWait(correlation()),
                 lease: Some(lease),
+            }
+        }
+
+        #[test]
+        fn registration_ignores_pending_events_in_another_compartment() {
+            let mut foreign = event(5, "c1");
+            foreign.correlation_id = Some(correlation());
+            foreign.compartment = CompartmentId::of(ScopeId::mint(START, 8).expect("an id"));
+            let open = snapshot(vec![Record::Wait(wait(WaitState::Open))]);
+            for binding in [None, Some(task())] {
+                foreign.task = binding;
+                let start = snapshot(vec![Record::Event(foreign.clone())]);
+                let tally = registration(&wait_mark(), &start, &open);
+                assert!(tally.is_clean(), "{:?}", tally.violations);
+                assert_eq!(tally.premise_count("registration"), 0);
             }
         }
 
