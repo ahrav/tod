@@ -380,7 +380,13 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
         };
         let _ = sweep.run("bind", || kernel.bind(event));
         let settlement = Settlement::Completion(event);
-        let _ = sweep.run("settle_wait", || kernel.settle_wait(id, settlement));
+        let settled = sweep.run("settle_wait", || kernel.settle_wait(id, settlement));
+        assert_eq!(
+            settled,
+            Ok(SettleOutcome::Settled),
+            "the {tag} settles its wait"
+        );
+        assert_eq!(rig.wait(id).state, WaitState::Completed, "the {tag}'s wait");
     }
     let made = made
         .ok()

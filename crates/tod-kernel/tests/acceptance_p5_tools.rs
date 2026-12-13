@@ -2,7 +2,7 @@
 //! shared test support. Each case draws its choices from `TOD_SEED` and its label.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,17 +12,18 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::compute::{Compute, Instance, LiveInstance};
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
-    CommitError, DueIndex, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary, Record,
-    RecordKind, RecordStore, Transaction, Versioned,
+    CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary,
+    Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::sandbox::{
-    COMMAND_V1, Presence, Recovery, ResourceHandle, ResourceKind, Submission, Submitted,
+    COMMAND_V1, JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox, Submission,
+    Submitted,
 };
 use tod_core::records::{
-    Authority, Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey,
-    EffectKind, EventId, EventKind, EventStatus, FencingToken, Key, Note, OperationState, Scope,
-    ScopeId, Serves, SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState,
-    Timestamp, WaitState, WorkerId, encode,
+    Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
+    DeliveryKey, EffectKind, EventId, EventKind, EventStatus, FencingToken, Key, Note,
+    OperationState, Scope, ScopeId, Serves, SourceId, Statement, Subject, SubjectId, SubjectKind,
+    Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
 };
 use tod_core::verbs::{
     CallKind, EffectRequest, JobReport, LEASE_TERM_MS, Lease, QUESTION_TERM_MS, Question,
@@ -152,6 +153,122 @@ impl BlobStore for FailingBlobs {
     }
 }
 
+/// `WatchedSandbox` forwards every call to `inner` and records each submit's instance, id and command bytes
+/// and the count of `log` calls. An armed job's probe answers `Unknown`, and an armed log fault answers the
+/// next `log` call with its kind.
+struct WatchedSandbox {
+    inner: Arc<dyn Sandbox>,
+    commands: Mutex<Vec<(Instance, CorrelationId, Vec<u8>)>>,
+    logs: Mutex<usize>,
+    unknown: Mutex<Option<CorrelationId>>,
+    log_fault: Mutex<Option<PortErrorKind>>,
+    log_fired: Mutex<Vec<PortErrorKind>>,
+}
+
+impl WatchedSandbox {
+    fn over(inner: Arc<dyn Sandbox>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            commands: Mutex::new(Vec::new()),
+            logs: Mutex::new(0),
+            unknown: Mutex::new(None),
+            log_fault: Mutex::new(None),
+            log_fired: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn commands_of(&self, job: CorrelationId) -> Vec<(Instance, Vec<u8>)> {
+        let commands = locked(&self.commands);
+        let of = commands.iter().filter(|(_, id, _)| *id == job);
+        of.map(|(instance, _, bytes)| (*instance, bytes.clone()))
+            .collect()
+    }
+
+    fn logs(&self) -> usize {
+        *locked(&self.logs)
+    }
+
+    fn read_unknown(&self, job: CorrelationId) {
+        *locked(&self.unknown) = Some(job);
+    }
+
+    fn fail_next_log(&self, kind: PortErrorKind) {
+        *locked(&self.log_fault) = Some(kind);
+    }
+
+    fn log_fired(&self) -> Vec<PortErrorKind> {
+        locked(&self.log_fired).clone()
+    }
+}
+
+impl Sandbox for WatchedSandbox {
+    fn submit(
+        &self,
+        sandbox: Instance,
+        correlation: CorrelationId,
+        command: &[u8],
+    ) -> Result<Submitted, PortError> {
+        locked(&self.commands).push((sandbox, correlation, command.to_vec()));
+        self.inner.submit(sandbox, correlation, command)
+    }
+
+    fn log(&self, job: CorrelationId, from: u64, max: usize) -> Result<JobLog, PortError> {
+        *locked(&self.logs) += 1;
+        if let Some(kind) = locked(&self.log_fault).take() {
+            locked(&self.log_fired).push(kind);
+            return Err(PortError::new(kind, "the log read failed as armed"));
+        }
+        self.inner.log(job, from, max)
+    }
+
+    fn recovery(&self, kind: ResourceKind) -> Recovery {
+        self.inner.recovery(kind)
+    }
+
+    fn probe(&self, handle: ResourceHandle) -> Presence {
+        if *locked(&self.unknown) == Some(handle_job(handle)) {
+            return Presence::Unknown;
+        }
+        self.inner.probe(handle)
+    }
+}
+
+fn handle_job(handle: ResourceHandle) -> CorrelationId {
+    match handle {
+        ResourceHandle::Job(job) => job,
+        other => panic!("the tool path probes jobs alone, not {other:?}"),
+    }
+}
+
+/// The draws a world takes from its case's stream, all before the world's first write.
+const WORKLOAD: usize = 4096;
+
+/// A world's seeded workload, drawn from `TOD_SEED` and the case's label before the rig's first write.
+struct Pool {
+    draws: VecDeque<u64>,
+}
+
+impl Pool {
+    fn drawn(mut stream: Stream) -> Self {
+        let draws = (0..WORKLOAD).map(|_| stream.draw()).collect();
+        Self { draws }
+    }
+
+    fn draw(&mut self) -> u64 {
+        self.draws
+            .pop_front()
+            .expect("the case draws within its workload")
+    }
+
+    fn index(&mut self, len: usize) -> usize {
+        (self.draw() % len as u64) as usize
+    }
+
+    fn chance(&mut self) -> bool {
+        self.draw() >> 63 == 1
+    }
+}
+
 /// `FailingGet` answers the first `get` of its armed key with the armed error, records it, and forwards every
 /// call to the hooked store.
 struct FailingGet {
@@ -247,13 +364,14 @@ struct World {
     compute: Arc<FailingCompute>,
     blobs: Arc<FailingBlobs>,
     gets: Arc<FailingGet>,
+    sandbox: Arc<WatchedSandbox>,
     kernel: Kernel,
-    stream: RefCell<Stream>,
+    stream: RefCell<Pool>,
 }
 
 impl World {
     fn new(label: &str) -> Self {
-        let stream = RefCell::new(Stream::new(tod_seed(), label));
+        let stream = RefCell::new(Pool::drawn(Stream::new(tod_seed(), label)));
         let (rig, store) = Rig::over(Hooked::over);
         let mut ports = rig.ports.ports();
         let compute = FailingCompute::over(ports.compute.clone());
@@ -266,6 +384,8 @@ impl World {
         ports.record_store = gets.clone();
         ports.compute = compute.clone();
         ports.blob_store = blobs.clone();
+        let sandbox = WatchedSandbox::over(ports.sandbox.clone());
+        ports.sandbox = sandbox.clone();
         ports.destination = rig.destination.clone();
         let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
         Self {
@@ -274,6 +394,7 @@ impl World {
             compute,
             blobs,
             gets,
+            sandbox,
             kernel,
             stream,
         }
@@ -510,6 +631,7 @@ fn recovery_leg(world: &World, count: usize, end: End) {
             log[10..],
             "the read goes on from the earlier offset"
         );
+        assert_eq!(read.next, log.len() as u64, "next is the log's end");
     }
 
     let [(_, held)] = world.live()[..] else {
@@ -543,7 +665,9 @@ fn refusal_legs(label: &str) {
     let kernel = &world.kernel;
     for (lease, want) in world.lease_refusals() {
         let request = world.input(8);
-        world.refused(want, || kernel.run_tool(&lease, request));
+        world.refused(want.clone(), || kernel.run_tool(&lease, request));
+        let bad = ToolRequest::new(vec![]);
+        world.refused(want, || kernel.run_tool(&lease, bad));
     }
     let lease = world.leased();
     for kind in KINDS {
@@ -574,6 +698,8 @@ fn refusal_legs(label: &str) {
     other.refused(KernelError::OutOfRange, || {
         other.kernel.run_tool(&lease, request)
     });
+    let bad = ToolRequest::new(vec![COMMAND_V1 + 1]);
+    other.refused(KernelError::Refused, || other.kernel.run_tool(&lease, bad));
 
     let minted = World::new(label);
     let lease = minted.leased();
@@ -638,7 +764,8 @@ fn port_legs(label: &str) {
         });
     }
     assert_eq!(world.blobs.fired(), KINDS.to_vec(), "each put fault fired");
-    let job = world.call(&lease, &world.input(8));
+    let request = ToolRequest::new([vec![COMMAND_V1, 0, 0xff], world.bytes(8)].concat());
+    let job = world.call(&lease, &request);
     let [submitted] = world.submitted()[..] else {
         panic!("one submit")
     };
@@ -646,6 +773,11 @@ fn port_legs(label: &str) {
         (submitted.correlation, submitted.instance),
         (job, standing.instance),
         "the next call starts its job in the instance held lists"
+    );
+    assert_eq!(
+        world.sandbox.commands_of(job),
+        [(standing.instance, request.input)],
+        "the submit carries every byte of the input"
     );
     assert_eq!(world.live().len(), 1, "the live set holds one");
 }
@@ -702,10 +834,12 @@ fn commit_legs(label: &str) {
 
     let world = World::new(label);
     let lease = world.leased();
-    let (task, _) = world.rig.task(lease.task);
+    let (mut task, _) = world.rig.task(lease.task);
+    task.read_private = true;
     world
         .store
         .before_commit(peer_put(&world.rig, Record::Task(task)));
+    let puts = world.blobs.puts();
     let job = world.call(&lease, &world.input(8));
     assert_eq!(world.store.ran().before_commit, 1, "the peer's write fired");
     let attempts = world.store.commit_attempts();
@@ -717,10 +851,102 @@ fn commit_legs(label: &str) {
         panic!("one submit")
     };
     assert_eq!(submitted.answer, Ok(Submitted::New));
-    assert!(
-        world.rig.task(lease.task).0.exposed,
-        "the second plan exposes"
+    assert_eq!(world.blobs.puts(), puts + 1, "one blob put across the call");
+    let (stored, _) = world.rig.task(lease.task);
+    assert_eq!(
+        (stored.exposed, stored.read_private),
+        (true, true),
+        "the second plan exposes the task as the peer left it"
     );
+
+    let world = World::new(label);
+    let lease = world.leased();
+    let request = world.input(8);
+    moved_compartment(&world, &lease, &request.input, || {
+        world.kernel.run_tool(&lease, request.clone())
+    });
+
+    let world = World::new(label);
+    let lease = world.leased();
+    let request = world.input(8);
+    finished_before_commit(&world, &lease, || world.kernel.run_tool(&lease, request));
+}
+
+/// A peer's write moves the leased task to another compartment before the call's first commit, keeping its
+/// token and its state. The call answers `Contended` with one blob put, in the task's first compartment, and
+/// commits no wait and no note and submits nothing.
+fn moved_compartment<T: Debug>(
+    world: &World,
+    lease: &Lease,
+    bytes: &[u8],
+    call: impl FnOnce() -> Result<T, KernelError>,
+) {
+    let rig = &world.rig;
+    let (mut task, _) = rig.task(lease.task);
+    let away = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
+    task.compartment = away;
+    world.store.before_commit(peer_put(rig, Record::Task(task)));
+    let kinds = |kind| world.observer().scan(kind).unwrap().len();
+    let (waits, notes, puts) = (
+        kinds(RecordKind::Wait),
+        kinds(RecordKind::Note),
+        world.blobs.puts(),
+    );
+    let answer = call().map(drop);
+    assert_eq!(
+        answer,
+        Err(KernelError::Contended),
+        "a moved task commits no call"
+    );
+    assert_eq!(world.store.ran().before_commit, 1, "the peer's write fired");
+    assert_eq!(
+        (kinds(RecordKind::Wait), kinds(RecordKind::Note)),
+        (waits, notes)
+    );
+    assert_eq!(world.blobs.puts(), puts + 1, "one blob put");
+    assert!(world.submitted().is_empty(), "nothing submits");
+    let blobs = rig.ports.ports().blob_store;
+    let hash = ContentHash::of(bytes);
+    assert_eq!(blobs.get(world.home(), &hash), Ok(Some(bytes.to_vec())));
+    assert_eq!(
+        blobs.get(away, &hash),
+        Ok(None),
+        "no copy in the new compartment"
+    );
+}
+
+/// A peer finishes the leased task under the same lease before the call's first commit. The call answers
+/// `IllegalTransition` with the store as the finish left it, and submits nothing.
+fn finished_before_commit<T: Debug>(
+    world: &World,
+    lease: &Lease,
+    call: impl FnOnce() -> Result<T, KernelError>,
+) {
+    let (peer, observer) = (world.rig.other_worker(), world.rig.worker_store());
+    let (handoff, fired) = (Handoff::new(), Arc::new(AtomicBool::new(false)));
+    let (held, handed, flag) = (lease.clone(), handoff.clone(), fired.clone());
+    world.store.before_commit(move || {
+        let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+        assert_eq!(peer.commit_step(&held, finish), Ok(()), "the peer finishes");
+        flag.store(true, Ordering::SeqCst);
+        handed.hand(&observer);
+    });
+    let destination = &world.rig.destination;
+    let want = KernelError::IllegalTransition;
+    assert_refused_after_hook(
+        world.observer(),
+        world.caller(),
+        destination,
+        &handoff,
+        want,
+        call,
+    );
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "the finish landed before the commit"
+    );
+    assert_eq!(world.rig.task(lease.task).0.state, TaskState::Done);
+    assert!(world.submitted().is_empty(), "nothing submits");
 }
 
 /// Row 8 of `run_tool`: an unknown submit that applied and one that was dropped each return the id with the
@@ -743,6 +969,11 @@ fn submit_legs(label: &str) {
     let (_, settled) = world.deliver(job, result);
     assert_eq!(settled, Ok(SettleOutcome::Settled));
     assert_eq!(world.rig.wait(job).state, WaitState::Completed);
+    assert_eq!(
+        world.kernel.jobs(lease.task),
+        Ok(vec![]),
+        "a completed wait leaves the listing"
+    );
     let read = world.kernel.job_log(&lease, job, 0, 8);
     assert_eq!(
         read.map(|log| log.job),
@@ -753,6 +984,7 @@ fn submit_legs(label: &str) {
     let world = World::new(label);
     let lease = world.leased();
     let earlier = world.call(&lease, &world.input(8));
+    world.rig.ports.clock().advance(1);
     world
         .rig
         .ports
@@ -760,9 +992,12 @@ fn submit_legs(label: &str) {
         .fail_next_submit(PortErrorKind::OutcomeUnknown);
     let request = world.input(8);
     let job = world.call(&lease, &request);
+    world.rig.ports.clock().advance(1);
+    let third = world.call(&lease, &world.input(8));
+    world.sandbox.read_unknown(third);
     assert!(
-        earlier < job,
-        "the dropped job's id sorts after the live one's"
+        earlier < job && job < third,
+        "the ids sort live, gone, unknown by their mint times"
     );
     let order = world.kernel.jobs(lease.task).unwrap();
     let order: Vec<_> = order
@@ -771,12 +1006,23 @@ fn submit_legs(label: &str) {
         .collect();
     assert_eq!(
         order,
-        [(job, Presence::Gone), (earlier, Presence::Live)],
-        "gone sorts before live whatever the ids"
+        [
+            (third, Presence::Unknown),
+            (job, Presence::Gone),
+            (earlier, Presence::Live)
+        ],
+        "unknown, then gone, then live, whatever the ids"
     );
     assert_eq!(world.answers_of(job), [unknown]);
     let probe = world.probe(job);
     assert_eq!(probe, Presence::Gone, "the dropped job reads gone");
+    for live in [earlier, third] {
+        let result = world.rig.ports.sandbox().finish(live, b"done");
+        assert_eq!(world.deliver(live, result).1, Ok(SettleOutcome::Settled));
+    }
+    let open = world.kernel.jobs(lease.task).unwrap();
+    let open: Vec<_> = open.iter().map(|report| report.job).collect();
+    assert_eq!(open, [job], "the dropped job's wait is the only open one");
     let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
     let kernel = &world.kernel;
     world.refused(KernelError::IllegalTransition, || {
@@ -791,6 +1037,11 @@ fn submit_legs(label: &str) {
     let timed = kernel.settle_wait(job, Settlement::Timeout);
     assert_eq!(timed, Ok(SettleOutcome::Settled));
     assert_eq!(world.rig.wait(job).state, WaitState::TimedOut);
+    assert_eq!(
+        kernel.jobs(lease.task),
+        Ok(vec![]),
+        "a timed out wait leaves the listing"
+    );
     let lease = kernel.renew(&lease).unwrap();
     let again = world.call(&lease, &request);
     assert_eq!(world.answers_of(again), [Ok(Submitted::New)]);
@@ -850,6 +1101,11 @@ fn cancel_legs(label: &str) {
         assert_eq!(call.answer, Err(kind));
         let job = call.correlation;
         assert_eq!(world.rig.wait(job).state, WaitState::Cancelled);
+        assert_eq!(
+            world.kernel.jobs(lease.task),
+            Ok(vec![]),
+            "a cancelled wait leaves the listing"
+        );
         assert!(
             world.rig.task(lease.task).0.exposed,
             "the exposed task stays"
@@ -915,6 +1171,142 @@ fn cancel_legs(label: &str) {
         panic!("one submit")
     };
     assert_eq!(world.rig.wait(call.correlation).state, WaitState::Open);
+    cancel_race_legs(label);
+}
+
+/// The wait of `task`'s one open call, read through `store`.
+fn open_call(store: &InMemoryRecordStore, task: TaskId) -> (Wait, u64) {
+    let rows = store
+        .open_waits_of_task(task, None, PageLimit::MAX)
+        .unwrap();
+    let [row] = &rows[..] else {
+        panic!("one open wait, not {rows:?}")
+    };
+    match row.record() {
+        Record::Wait(wait) => (wait.clone(), row.version()),
+        other => panic!("{other:?} under a wait key"),
+    }
+}
+
+/// Row 9's cancel against a writer that lands between its read and its commit: a park under the same lease
+/// leaves the wait `Open` for its timeout, a timeout's settlement stands at the version it wrote, and a wait
+/// moved to another task is `WrongTask` with the moved row kept.
+fn cancel_race_legs(label: &str) {
+    let world = World::new(label);
+    let lease = world.leased();
+    let (peer, fired) = (world.rig.other_worker(), Arc::new(AtomicBool::new(false)));
+    let (held, flag) = (lease.clone(), fired.clone());
+    world.store.before_commit(move || {
+        let park = Step::new(vec![], vec![], vec![], StepEnd::Park);
+        assert_eq!(peer.commit_step(&held, park), Ok(()), "the park commits");
+        flag.store(true, Ordering::SeqCst);
+    });
+    world.store.before_commit(|| {});
+    world
+        .rig
+        .ports
+        .sandbox()
+        .fail_next_submit(PortErrorKind::Unavailable);
+    let answer = world.kernel.run_tool(&lease, world.input(8));
+    assert_eq!(answer, Err(KernelError::Unavailable), "the submit's error");
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "the park landed before the cancel"
+    );
+    let (wait, _) = open_call(world.observer(), lease.task);
+    assert_eq!(world.rig.task(lease.task).0.state, TaskState::Waiting);
+    world.observer().set(wait.deadline);
+    let timed = world
+        .kernel
+        .settle_wait(wait.correlation_id, Settlement::Timeout);
+    assert_eq!(timed, Ok(SettleOutcome::Settled), "the wait times out");
+    assert_eq!(
+        world.rig.task(lease.task).0.state,
+        TaskState::Pending,
+        "the timeout wakes the parked task"
+    );
+
+    let world = World::new(label);
+    let lease = world.leased();
+    let (peer, observer) = (world.rig.other_worker(), world.rig.worker_store());
+    let (settled, kept) = (Arc::new(Mutex::new(None)), lease.task);
+    let wrote = settled.clone();
+    world.store.before_commit(move || {
+        let (wait, _) = open_call(&observer, kept);
+        observer.set(wait.deadline);
+        let timed = peer.settle_wait(wait.correlation_id, Settlement::Timeout);
+        assert_eq!(
+            timed,
+            Ok(SettleOutcome::Settled),
+            "the peer times the wait out"
+        );
+        let row = observer.get(&Key::Wait(wait.correlation_id)).unwrap();
+        *locked(&wrote) = row.map(|row| row.version());
+    });
+    world.store.before_commit(|| {});
+    world
+        .rig
+        .ports
+        .sandbox()
+        .fail_next_submit(PortErrorKind::Refused);
+    let attempts = world.store.commit_attempts().len();
+    let answer = world.kernel.run_tool(&lease, world.input(8));
+    assert_eq!(answer, Err(KernelError::Refused), "the submit's error");
+    let tail = world.store.commit_attempts()[attempts..].to_vec();
+    assert!(
+        matches!(tail[..], [Ok(()), Err(CommitError::Conflict(_))]),
+        "row 7 applies and the cancel conflicts once: {tail:?}"
+    );
+    let [call] = world.submitted()[..] else {
+        panic!("one submit")
+    };
+    let row = world.rig.row(&Key::Wait(call.correlation));
+    assert_eq!(
+        Some(row.version()),
+        *locked(&settled),
+        "the timeout's row stands"
+    );
+    assert_eq!(world.rig.wait(call.correlation).state, WaitState::TimedOut);
+
+    let world = World::new(label);
+    let (lease, other) = (world.leased(), world.task());
+    let (observer, moved) = (world.rig.worker_store(), Arc::new(Mutex::new(None)));
+    let (wrote, kept) = (moved.clone(), lease.task);
+    world.store.before_commit(move || {
+        let (mut wait, version) = open_call(&observer, kept);
+        let key = Key::Wait(wait.correlation_id);
+        wait.task = other;
+        let put = Transaction::new().put(Record::Wait(wait), Expect::Version(version));
+        assert_eq!(observer.commit(put), Ok(()), "the wait moves");
+        *locked(&wrote) = observer.get(&key).unwrap().map(|row| row.version());
+    });
+    world.store.before_commit(|| {});
+    world
+        .rig
+        .ports
+        .sandbox()
+        .fail_next_submit(PortErrorKind::Refused);
+    let answer = world.kernel.run_tool(&lease, world.input(8));
+    assert_eq!(
+        answer,
+        Err(KernelError::WrongTask),
+        "the cancel's own error"
+    );
+    let [call] = world.submitted()[..] else {
+        panic!("one submit")
+    };
+    let row = world.rig.row(&Key::Wait(call.correlation));
+    let wait = world.rig.wait(call.correlation);
+    assert_eq!(
+        (wait.state, wait.task),
+        (WaitState::Open, other),
+        "the moved wait stays"
+    );
+    assert_eq!(
+        Some(row.version()),
+        *locked(&moved),
+        "at the version the move wrote"
+    );
 }
 
 /// The reads of `job_log` that refuse after the lease check: an absent wait, another task's wait, and a wait
@@ -923,7 +1315,10 @@ fn job_log_legs(label: &str) {
     let world = World::new(label);
     let kernel = &world.kernel;
     let (mine, theirs) = (world.leased(), world.leased());
-    let job = world.call(&theirs, &world.input(8));
+    let late = world.rig.correlation();
+    let request = world.input(8);
+    let job = world.call(&theirs, &request);
+    let logs = world.sandbox.logs();
     let absent = world.rig.correlation();
     let missing = KernelError::NotFound(Key::Wait(absent));
     world.refused(missing, || kernel.job_log(&mine, absent, 0, 8));
@@ -934,8 +1329,46 @@ fn job_log_legs(label: &str) {
     let tool_note = call_note_id(CallKind::Tool, asked, created).unwrap();
     let missing = KernelError::NotFound(Key::Note(tool_note));
     world.refused(missing, || kernel.job_log(&mine, asked, 0, 8));
+    let foreign = KernelError::WrongTask;
+    world.refused(foreign, || kernel.job_log(&theirs, asked, 0, 8));
+    let past_range = Timestamp::from_millis(1 << 48);
+    let deadline = Timestamp::from_millis(past_range.as_millis() + 1_000);
+    let wait = Wait::new(
+        late,
+        theirs.task,
+        Trigger::CompletionEvent,
+        deadline,
+        CancelRule::WithTask,
+        world.rig.scope,
+        world.home(),
+        past_range,
+    );
+    world.rig.put(Record::Wait(wait));
+    assert!(late < job, "the wait with no note id sorts first");
+    let no_id = KernelError::NotFound(Key::Wait(late));
+    world.refused(no_id, || kernel.job_log(&theirs, late, 0, 8));
+    assert_eq!(
+        world.sandbox.logs(),
+        logs,
+        "no refusal before the port reads a log"
+    );
     let past = KernelError::Refused;
     world.refused(past, || kernel.job_log(&theirs, job, 1, 8));
+    assert_eq!(
+        world.sandbox.logs(),
+        logs + 1,
+        "the port's own refusal reads it"
+    );
+    world.sandbox.fail_next_log(PortErrorKind::OutcomeUnknown);
+    world.refused(KernelError::Unavailable, || {
+        kernel.job_log(&theirs, job, 0, 8)
+    });
+    assert_eq!(
+        world.sandbox.log_fired(),
+        [PortErrorKind::OutcomeUnknown],
+        "the log fault fired"
+    );
+    let logs = world.sandbox.logs();
     let failed = Key::Task(mine.task);
     world
         .gets
@@ -961,11 +1394,21 @@ fn job_log_legs(label: &str) {
         }
         world.refused(want, || kernel.job_log(&lease, own, 0, 8));
     }
+    assert_eq!(
+        world.sandbox.logs(),
+        logs + 1,
+        "the lease refusals read no log"
+    );
 
     let nobody = TaskId::mint(world.rig.at(), world.rig.draw()).unwrap();
     assert_eq!(kernel.jobs(nobody), Ok(vec![]), "an absent task has no job");
     let reads = world.store.reads(&Key::Task(theirs.task));
-    assert_eq!(kernel.jobs(theirs.task).map(|jobs| jobs.len()), Ok(1));
+    let report = JobReport::new(job, ContentHash::of(&request.input), Presence::Live);
+    assert_eq!(
+        kernel.jobs(theirs.task),
+        Ok(vec![report]),
+        "jobs passes over the wait with no note id"
+    );
     assert_eq!(
         world.store.reads(&Key::Task(theirs.task)),
         reads,
@@ -1018,7 +1461,7 @@ fn changed_event_and_cursor(world: &World, before: &[Versioned], event: EventId)
 fn letters(world: &World, count: usize) -> String {
     let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut stream = world.stream.borrow_mut();
-    let index = |stream: &mut Stream| stream.index(alphabet.len());
+    let index = |stream: &mut Pool| stream.index(alphabet.len());
     (0..count)
         .map(|_| char::from(alphabet[index(&mut stream)]))
         .collect()
@@ -1059,11 +1502,8 @@ fn deliver_and_read(
     n: u64,
 ) -> (EventId, Vec<Key>) {
     let before = snapshot(world.observer());
-    let result = world
-        .rig
-        .ports
-        .sandbox()
-        .finish(job, &plant("tool-result", n));
+    let payload = plant("tool-result", n);
+    let result = world.rig.ports.sandbox().finish(job, &payload);
     let (event, settled) = world.deliver(job, result);
     assert_eq!(settled, Ok(SettleOutcome::Settled));
     assert!(matches!(
@@ -1076,8 +1516,25 @@ fn deliver_and_read(
         (EventStatus::Handled, Some(task), Some(job)),
         "the event is handled, bound and correlated"
     );
+    assert_payload(world, event, &payload);
     assert_eq!(world.rig.wait(job).state, WaitState::Completed);
     (event, changed(&before, &snapshot(world.observer())))
+}
+
+/// Asserts that the stored event `event` names `payload` by its hash, and that the blob store holds those bytes
+/// in the event's compartment.
+#[track_caller]
+fn assert_payload(world: &World, event: EventId, payload: &[u8]) {
+    let stored = world.rig.event(event);
+    let hash = ContentHash::of(payload);
+    assert_eq!(stored.payload_hash, hash, "the event names its payload");
+    let blobs = world.rig.ports.ports().blob_store;
+    let bytes = blobs.get(stored.compartment, &hash);
+    assert_eq!(
+        bytes,
+        Ok(Some(payload.to_vec())),
+        "the payload's bytes stand"
+    );
 }
 
 fn exposure_case(label: &str) {
@@ -1219,7 +1676,8 @@ fn private_case(label: &str) {
         }
     }
     world.observer().advance(LEASE_TERM_MS + 1);
-    let (ports, handle) = rig.worker_ports();
+    let (mut ports, handle) = rig.worker_ports();
+    ports.destination = rig.destination.clone();
     let fresh = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
     for &(task, id) in &operations {
         let lease = fresh.claim(task).unwrap();
@@ -1334,6 +1792,7 @@ fn question_case(label: &str) {
 
     let (event, settled) = world.deliver(id, world.answer(id, b"the person's answer"));
     assert_eq!(settled, Ok(SettleOutcome::Settled));
+    assert_payload(&world, event, b"the person's answer");
     assert_eq!(rig.wait(id).state, WaitState::Completed);
     assert!(!rig.task(lease.task).0.exposed, "the delivery sets no fact");
     assert!(kernel.read(lease.task, &Key::Event(event)).is_ok());
@@ -1405,6 +1864,7 @@ fn question_commit_legs(label: &str) {
     world
         .store
         .before_commit(peer_put(&world.rig, Record::Task(task)));
+    let puts = world.blobs.puts();
     let asked = kernel.ask_person(&lease, ask()).unwrap();
     assert_eq!(world.store.ran().before_commit, 1, "the peer's write fired");
     let attempts = world.store.commit_attempts();
@@ -1413,6 +1873,7 @@ fn question_commit_legs(label: &str) {
         "the task check conflicts and the call plans again: {attempts:?}"
     );
     assert_eq!(world.rig.wait(asked).state, WaitState::Open);
+    assert_eq!(world.blobs.puts(), puts + 1, "one blob put across the call");
 
     let lease = world.leased();
     let (peer, observer) = (world.rig.other_worker(), world.rig.worker_store());
@@ -1437,6 +1898,139 @@ fn question_commit_legs(label: &str) {
         fired.load(Ordering::SeqCst),
         "the cancel landed before the commit"
     );
+
+    let world = World::new(label);
+    let lease = world.leased();
+    moved_compartment(&world, &lease, b"which build?", || {
+        world.kernel.ask_person(&lease, ask())
+    });
+
+    let world = World::new(label);
+    let lease = world.leased();
+    finished_before_commit(&world, &lease, || world.kernel.ask_person(&lease, ask()));
+    question_contention_legs(label);
+}
+
+/// Seven plans of `ask_person` conflict under the same token, and a cancel or a takeover lands before the
+/// eighth commit: the call answers that refusal and commits no wait and no note. Eight conflicts alone answer
+/// `Contended`.
+fn question_contention_legs(label: &str) {
+    let ask = || Question::new(Statement::new("which build?").unwrap());
+    let wants = [
+        KernelError::TaskCancelled,
+        KernelError::LeaseLost,
+        KernelError::Contended,
+    ];
+    for want in wants {
+        let world = World::new(label);
+        let lease = world.leased();
+        let (rig, task) = (&world.rig, lease.task);
+        let fired = Arc::new(AtomicBool::new(false));
+        let (peer, observer, flag) = (rig.other_worker(), rig.worker_store(), fired.clone());
+        if want == KernelError::TaskCancelled {
+            world.store.before_commit(move || {
+                assert_eq!(peer.cancel_task(task), Ok(()), "the host cancels the task");
+                flag.store(true, Ordering::SeqCst);
+            });
+        } else if want == KernelError::LeaseLost {
+            world.store.before_commit(move || {
+                observer.advance(LEASE_TERM_MS + 1);
+                assert!(peer.claim(task).is_ok(), "the peer claims past the lease");
+                flag.store(true, Ordering::SeqCst);
+            });
+        } else {
+            let put = peer_put(rig, Record::Task(rig.task(task).0));
+            world.store.before_commit(move || {
+                put();
+                flag.store(true, Ordering::SeqCst);
+            });
+        }
+        for _ in 0..7 {
+            let put = peer_put(rig, Record::Task(rig.task(task).0));
+            world.store.before_commit(put);
+        }
+        let kinds = |kind| world.observer().scan(kind).unwrap().len();
+        let (waits, notes) = (kinds(RecordKind::Wait), kinds(RecordKind::Note));
+        assert_eq!(world.kernel.ask_person(&lease, ask()), Err(want.clone()));
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "{want:?}: the last write fired"
+        );
+        assert_eq!(world.store.ran().before_commit, 8, "eight plans conflicted");
+        let stored = (kinds(RecordKind::Wait), kinds(RecordKind::Note));
+        assert_eq!(stored, (waits, notes), "{want:?}: no wait and no note");
+    }
+}
+
+/// Both verbs on a task outside its scope's home compartment, at a store time apart from the worker's clock:
+/// each wait and note takes the task's scope and compartment and the store's time, each note cites its wait
+/// alone, and each blob stands in the task's compartment alone.
+fn fields_legs(label: &str) {
+    let world = World::new(label);
+    let rig = &world.rig;
+    let far = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    let away = CompartmentId::of(far);
+    let authority = Authority::empty()
+        .with_read(world.home())
+        .with_read(away)
+        .with_publish(tracker());
+    let budget = Budget::capped_at(Cost::from_billionths(1));
+    let scope = Scope::new(rig.scope, authority, budget, world.home(), rig.at());
+    rig.put(Record::Scope(scope));
+    let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    rig.put(Record::Task(Task::new(
+        id,
+        Serves::Goal,
+        rig.scope,
+        away,
+        rig.at(),
+    )));
+    world.observer().advance(5_000);
+    let lease = world.kernel.claim(id).unwrap();
+    let now = world.now();
+    assert_ne!(
+        now,
+        rig.at(),
+        "the store time stands apart from the worker clock's"
+    );
+    let (request, text) = (world.input(16), letters(&world, 16));
+    let job = world.call(&lease, &request);
+    let question = Question::new(Statement::new(&text).unwrap());
+    let asked = world.kernel.ask_person(&lease, question).unwrap();
+    let blobs = rig.ports.ports().blob_store;
+    let calls = [
+        (CallKind::Tool, job, request.input.clone()),
+        (CallKind::Question, asked, text.clone().into_bytes()),
+    ];
+    for (kind, call, bytes) in calls {
+        let wait = rig.wait(call);
+        assert_eq!(
+            (wait.scope, wait.compartment, wait.created_at),
+            (rig.scope, away, now),
+            "{kind:?}: the wait takes the task's scope and compartment and the store's time"
+        );
+        let note = world.note(kind, call).expect("a call note");
+        assert_eq!(
+            (note.scope, note.compartment, note.created_at),
+            (wait.scope, wait.compartment, wait.created_at),
+            "{kind:?}: the note takes its wait's fields"
+        );
+        let hash = ContentHash::of(&bytes);
+        assert_eq!(
+            (note.sources, note.subjects, note.body),
+            (vec![Key::Wait(call)], vec![], hash)
+        );
+        assert_eq!(
+            blobs.get(away, &hash),
+            Ok(Some(bytes)),
+            "{kind:?}: the blob stands"
+        );
+        assert_eq!(
+            blobs.get(world.home(), &hash),
+            Ok(None),
+            "{kind:?}: none at home"
+        );
+    }
 }
 
 fn limit_case(label: &str) {
@@ -1460,9 +2054,15 @@ fn limit_case(label: &str) {
         until,
         "the limit is the wait's deadline"
     );
+    world.observer().advance(1_000);
     let second = world.call(&lease, &world.input(8));
     assert_eq!(world.live().len(), 1, "a second call takes the instance");
     assert_eq!(world.submits_of(second)[0].instance, held.instance);
+    assert_eq!(
+        rig.wait(second).deadline,
+        until,
+        "a reused instance's limit is the wait's deadline"
+    );
 
     world.observer().set(until);
     assert_eq!(
@@ -1502,6 +2102,21 @@ fn session_case(label: &str) {
     let (first, second) = (world.bytes(20), world.bytes(20));
     let request = world.input(16);
     let lease = world.leased();
+    let deadline = Timestamp::from_millis(rig.at().as_millis() + SANDBOX_TERM_MS);
+    for _ in 0..PageLimit::MAX.get() {
+        let wait = Wait::new(
+            rig.correlation(),
+            lease.task,
+            Trigger::CompletionEvent,
+            deadline,
+            CancelRule::WithTask,
+            rig.scope,
+            world.home(),
+            rig.at(),
+        );
+        rig.put(Record::Wait(wait));
+    }
+    rig.ports.clock().advance(1);
     let job = world.call(&lease, &request);
     rig.ports.sandbox().append(job, &first);
     let read = world.kernel.job_log(&lease, job, 0, 64).unwrap();
@@ -1519,9 +2134,12 @@ fn session_case(label: &str) {
     );
     let rest = b.job_log(&taken, job, read.next, 64).unwrap();
     assert_eq!(rest.bytes, second, "B reads on from A's offset");
+    let end = (first.len() + second.len()) as u64;
+    assert_eq!(rest.next, end, "next is the log's end");
     assert_eq!([read.bytes, rest.bytes].concat(), [first, second].concat());
     assert_eq!(world.answers_of(job), [Ok(Submitted::New)]);
     let destination = &rig.destination;
+    let logs = world.sandbox.logs();
     assert_refused(
         world.observer(),
         world.caller(),
@@ -1529,6 +2147,7 @@ fn session_case(label: &str) {
         KernelError::LeaseLost,
         || world.kernel.job_log(&lease, job, 0, 8),
     );
+    assert_eq!(world.sandbox.logs(), logs, "a lost lease reads no log");
     assert_eq!(store.records().commits(), 1, "B committed its claim alone");
 }
 
@@ -1576,6 +2195,7 @@ mod acceptance {
             submit_legs(label);
             cancel_legs(label);
             job_log_legs(label);
+            fields_legs(label);
         }
 
         #[test]

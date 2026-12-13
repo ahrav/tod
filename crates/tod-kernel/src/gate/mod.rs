@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, DestinationId, Key, Note, Scope, ScopeId, Task,
-    TaskId, TaskState,
+    TaskId,
 };
 use tod_core::verbs::{ChangeRequest, Lease, NOTE_CHAIN_DEPTH};
 
@@ -346,14 +346,7 @@ impl Kernel {
         request: ChangeRequest,
     ) -> Result<CorrelationId, KernelError> {
         drop(request);
-        let held = self.fetch::<Task>(Key::Task(lease.task))?;
-        if held.0.state == TaskState::Cancelled {
-            return Err(KernelError::TaskCancelled);
-        }
-        let (task, _) = self.fenced(lease, held)?;
-        if task.state != TaskState::Running {
-            return Err(KernelError::IllegalTransition);
-        }
+        self.running(lease)?;
         Err(KernelError::Denied(DenialKind::Oversight))
     }
 }

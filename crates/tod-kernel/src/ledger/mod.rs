@@ -188,11 +188,7 @@ impl Kernel {
     }
 
     fn mark(&self, lease: &Lease, id: OperationId) -> Result<Plan<Mark>, KernelError> {
-        let held = self.fetch::<Task>(Key::Task(lease.task))?;
-        if held.0.state == TaskState::Cancelled {
-            return Err(KernelError::TaskCancelled);
-        }
-        let (task, task_version) = self.fenced(lease, held)?;
+        let (task, task_version) = self.lease_held(lease)?;
         let (mut operation, version) = self.fetch::<Operation>(Key::Operation(id))?;
         if operation.task != task.id || operation.compartment != task.compartment {
             return Err(KernelError::WrongTask);

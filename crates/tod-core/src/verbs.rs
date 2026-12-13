@@ -438,7 +438,15 @@ mod tests {
     #[test]
     fn the_call_codes_stand_apart_from_the_alert_codes() {
         use crate::records::AlertKind;
-        let alerts = [AlertKind::StaleIntake, AlertKind::OldWork, AlertKind::Pause];
+        macro_rules! every_alert {
+            ($($kind:ident),+) => {{
+                let listed = |kind: AlertKind| match kind {
+                    $(AlertKind::$kind)|+ => kind,
+                };
+                [$(listed(AlertKind::$kind)),+]
+            }};
+        }
+        let alerts = every_alert!(StaleIntake, OldWork, Pause);
         for call in [CallKind::Tool, CallKind::Question] {
             for alert in alerts {
                 assert_ne!(call.code(), alert.code(), "{call:?} and {alert:?}");

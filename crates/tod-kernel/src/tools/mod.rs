@@ -1,11 +1,11 @@
 use tod_core::machines;
-use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::compute::LiveInstance;
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::ports::sandbox::{COMMAND_V1, ResourceHandle, Submitted};
 use tod_core::records::{
-    CancelRule, ContentHash, CorrelationId, Key, Note, NoteId, Task, TaskId, TaskState, Timestamp,
-    Trigger, Wait, WaitState,
+    CancelRule, CompartmentId, ContentHash, CorrelationId, Key, Note, NoteId, Task, TaskId,
+    TaskState, Timestamp, Trigger, Wait, WaitState,
 };
 use tod_core::verbs::{
     CallKind, JobOutput, JobReport, Lease, QUESTION_TERM_MS, Question, SANDBOX_TERM_MS,
@@ -13,18 +13,13 @@ use tod_core::verbs::{
 };
 
 use crate::leases::guarded;
-use crate::{Kernel, KernelError, Plan, unavailable};
+use crate::{Kernel, KernelError, Plan, unavailable, unpack};
 
-fn term_after(now: Timestamp, term: u64) -> Result<Timestamp, KernelError> {
+fn call_deadline(now: Timestamp, term: u64) -> Result<Timestamp, KernelError> {
+    NoteId::mint(now, 0).ok_or(KernelError::OutOfRange)?;
     now.as_millis()
         .checked_add(term)
         .map(Timestamp::from_millis)
-        .ok_or(KernelError::OutOfRange)
-}
-
-fn note_time(now: Timestamp) -> Result<(), KernelError> {
-    NoteId::mint(now, 0)
-        .map(drop)
         .ok_or(KernelError::OutOfRange)
 }
 
@@ -47,8 +42,8 @@ fn open_wait(task: &Task, correlation: CorrelationId, deadline: Timestamp, now: 
     )
 }
 
-fn sandbox_error(error: &PortError) -> KernelError {
-    if error.kind() == PortErrorKind::Refused {
+fn sandbox_error(kind: PortErrorKind) -> KernelError {
+    if kind == PortErrorKind::Refused {
         KernelError::Refused
     } else {
         KernelError::Unavailable
@@ -56,20 +51,31 @@ fn sandbox_error(error: &PortError) -> KernelError {
 }
 
 impl Kernel {
-    fn lease_held(&self, lease: &Lease) -> Result<(Task, u64), KernelError> {
-        let held = self.fetch::<Task>(Key::Task(lease.task))?;
-        if held.0.state == TaskState::Cancelled {
-            return Err(KernelError::TaskCancelled);
-        }
-        self.fenced(lease, held)
+    fn replanned(
+        &self,
+        lease: &Lease,
+        compartment: CompartmentId,
+    ) -> Result<Option<(Task, u64)>, KernelError> {
+        let (task, version) = self.running(lease)?;
+        Ok((task.compartment == compartment).then_some((task, version)))
     }
 
-    fn running(&self, lease: &Lease) -> Result<(Task, u64), KernelError> {
-        let (task, version) = self.lease_held(lease)?;
-        if task.state != TaskState::Running {
-            return Err(KernelError::IllegalTransition);
+    fn after_contention<T>(
+        &self,
+        lease: &Lease,
+        result: Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        match result {
+            Err(KernelError::Contended) => match self.lease_held(lease) {
+                Err(
+                    error @ (KernelError::TaskCancelled
+                    | KernelError::LeaseLost
+                    | KernelError::NotLeased),
+                ) => Err(error),
+                _ => Err(KernelError::Contended),
+            },
+            other => other,
         }
-        Ok((task, version))
     }
 
     pub fn run_tool(
@@ -82,21 +88,24 @@ impl Kernel {
             return Err(KernelError::Refused);
         }
         let now = self.now()?;
-        let limit = term_after(now, SANDBOX_TERM_MS)?;
-        note_time(now)?;
+        let limit = call_deadline(now, SANDBOX_TERM_MS)?;
         let instance = self.sandbox_of(task.id, now, limit)?;
+        let compartment = task.compartment;
         let body = self
             .ports
             .blob_store
-            .put(task.compartment, &request.input)
+            .put(compartment, &request.input)
             .map_err(unavailable)?;
         let correlation = self.mint(CorrelationId::mint)?;
         let id = call_note_id(CallKind::Tool, correlation, now).ok_or(KernelError::OutOfRange)?;
         let mut read = Some((task, version));
-        self.attempt(|| {
+        let committed = self.attempt(|| {
             let (mut task, version) = match read.take() {
                 Some(first) => first,
-                None => self.running(lease)?,
+                None => match self.replanned(lease, compartment)? {
+                    Some(fresh) => fresh,
+                    None => return Ok(Plan::Retry),
+                },
             };
             let wait = open_wait(&task, correlation, instance.until, now);
             let note = call_note(id, &wait, body);
@@ -107,24 +116,18 @@ impl Kernel {
                 .put(Record::Wait(wait), Expect::Absent)
                 .put(Record::Note(note), Expect::Absent);
             Ok(Plan::Commit(transaction, ()))
-        })?;
+        });
+        self.after_contention(lease, committed)?;
         let submitted = self
             .ports
             .sandbox
             .submit(instance.instance, correlation, &request.input);
         match submitted.map_err(|error| error.kind()) {
-            Ok(Submitted::New | Submitted::Duplicate) | Err(PortErrorKind::OutcomeUnknown) => {
-                Ok(correlation)
-            }
-            Err(PortErrorKind::Unavailable) => {
+            Err(kind @ (PortErrorKind::Unavailable | PortErrorKind::Refused)) => {
                 self.cancel_call(lease, correlation)?;
-                Err(KernelError::Unavailable)
+                Err(sandbox_error(kind))
             }
-            Err(PortErrorKind::Refused) => {
-                self.cancel_call(lease, correlation)?;
-                Err(KernelError::Refused)
-            }
-            Err(_) => Ok(correlation),
+            Ok(Submitted::New | Submitted::Duplicate) | Err(_) => Ok(correlation),
         }
     }
 
@@ -161,10 +164,16 @@ impl Kernel {
             if wait.state != WaitState::Open {
                 return Ok(Plan::Done(()));
             }
+            if wait.task != lease.task {
+                return Err(KernelError::WrongTask);
+            }
+            let (task, task_version) = self.lease_held(lease)?;
+            if task.state != TaskState::Running {
+                return Ok(Plan::Done(()));
+            }
             wait.state = machines::wait(wait.state, WaitState::Cancelled)?;
-            let transaction = Transaction::new()
-                .fence(lease.task, lease.token)
-                .put(Record::Wait(wait), Expect::Version(version));
+            let transaction =
+                guarded(lease, task_version).put(Record::Wait(wait), Expect::Version(version));
             Ok(Plan::Commit(transaction, ()))
         })
     }
@@ -176,22 +185,25 @@ impl Kernel {
     ) -> Result<CorrelationId, KernelError> {
         let (task, version) = self.running(lease)?;
         let now = self.now()?;
-        let deadline = term_after(now, QUESTION_TERM_MS)?;
-        note_time(now)?;
+        let deadline = call_deadline(now, QUESTION_TERM_MS)?;
+        let compartment = task.compartment;
         let text = question.text.as_str().as_bytes();
         let body = self
             .ports
             .blob_store
-            .put(task.compartment, text)
+            .put(compartment, text)
             .map_err(unavailable)?;
         let correlation = self.mint(CorrelationId::mint)?;
         let id =
             call_note_id(CallKind::Question, correlation, now).ok_or(KernelError::OutOfRange)?;
         let mut read = Some((task, version));
-        self.attempt(|| {
+        let asked = self.attempt(|| {
             let (task, version) = match read.take() {
                 Some(first) => first,
-                None => self.running(lease)?,
+                None => match self.replanned(lease, compartment)? {
+                    Some(fresh) => fresh,
+                    None => return Ok(Plan::Retry),
+                },
             };
             let wait = open_wait(&task, correlation, deadline, now);
             let note = call_note(id, &wait, body);
@@ -199,24 +211,24 @@ impl Kernel {
                 .put(Record::Wait(wait), Expect::Absent)
                 .put(Record::Note(note), Expect::Absent);
             Ok(Plan::Commit(transaction, correlation))
-        })
+        });
+        self.after_contention(lease, asked)
     }
 
-    /// `jobs` returns one report per open wait for `task` that has a matching tool call note.
     pub fn jobs(&self, task: TaskId) -> Result<Vec<JobReport>, KernelError> {
         let entry = IndexEntry::OpenWaitTask(task);
-        let waits = self.holding_as(&entry, |(wait, _): (Wait, u64)| wait)?;
-        let mut reports = Vec::new();
-        for wait in waits {
+        let mut reports = self.select_indexed(&entry, |row| {
+            let (wait, _) = unpack::<Wait>(row)?;
             let job = wait.correlation_id;
             let Some(id) = call_note_id(CallKind::Tool, job, wait.created_at) else {
-                continue;
+                return Ok(None);
             };
-            if let Some((note, _)) = self.load::<Note>(&Key::Note(id))? {
-                let presence = self.ports.sandbox.probe(ResourceHandle::Job(job));
-                reports.push(JobReport::new(job, note.body, presence));
-            }
-        }
+            let Some((note, _)) = self.load::<Note>(&Key::Note(id))? else {
+                return Ok(None);
+            };
+            let presence = self.ports.sandbox.probe(ResourceHandle::Job(job));
+            Ok(Some(JobReport::new(job, note.body, presence)))
+        })?;
         reports.sort_by_key(|report| (report.presence, report.job));
         Ok(reports)
     }
@@ -241,7 +253,7 @@ impl Kernel {
             .ports
             .sandbox
             .log(job, from, max)
-            .map_err(|error| sandbox_error(&error))?;
+            .map_err(|error| sandbox_error(error.kind()))?;
         Ok(JobOutput::new(job, log.bytes, log.next))
     }
 }
