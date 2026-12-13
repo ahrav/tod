@@ -19,6 +19,12 @@ carries the wait's correlation id and names the row's task:
 - late: released once the wait is stored;
 - never: no completion, so the wait times out.
 
+An early completion is the `reorder` form "a completion taken in before its wait registers", and a racing or late
+completion behind a deadline of 0 or 1 ms reaches the form "or after the wait settled". The plan draws the
+early class, and the short deadlines for a racing or late row, only where the run enables `reorder`, and a
+registration that finds its early completion and a completion offered to a timed-out wait report `reorder`.
+The all-words case's forced early row stands in a run that enables every word.
+
 A racing or late completion is also released once its task reads `Cancelled`, since a cancelled task may never
 register the wait and the liveness phase fails a planned arrival that stays unpushed. A case's `Waits` value
 names its rows: effect rows alone (the effect-row cases, drawn as before), wait rows alone, or mixed. In a mixed
@@ -35,7 +41,8 @@ the same way, so the digests of every case of the scenario moved once with this 
 four actions. The action does one enabled thing of: `settle_wait` with the completion, for a `Pending`
 completion whose wait is stored in any state, and in the fault phase also where no wait is stored; `settle_wait`
 with a timeout for an `Open` wait at or past its deadline; and in the fault phase a timeout for an `Open` wait one
-millisecond before its deadline. The pick is recorded under kind `0x0510`.
+millisecond before its deadline, and in the fault phase a due timeout to a completed wait. The pick is recorded
+under kind `0x0510`.
 
 **The run step.** The step for a wait row handles the row's own arrival and names the wait: inside the step, or
 registered ahead with `register_wait` and named again in the step, as the kernel refuses a continuing step that
@@ -43,7 +50,7 @@ marks an event handled and names no wait of its own task and no intent. The form
 for an effect row. Once every row's event is handled and a wait of the task stands `Open`, the step parks the task
 and drops the lease value; a settlement returns the task to `Pending` and a later claim takes it up. Where the run
 enables `duplicate`, the repeated request also repeats a stored registration with a deadline one millisecond later,
-once a row, and reports `duplicate` where the wait's store version moved.
+once a row, and reports `duplicate` where the wait's stored deadline moved.
 
 **The three cases** follow decision 11 of issue 17. `sim::i3::` runs two to three slots over wait rows alone,
 with drawn crashes and no episode. `sim::i6::two_workers_crash_one_other_finishes` runs exactly two slots over
@@ -56,16 +63,18 @@ slots over mixed rows registered and requested ahead, a cancel set of one, no dr
 - `row5.no_wait`: a completion offered where no wait is stored, answered `NotRegistered`;
 - `row5.register`: a `register_wait` ahead of its step answered `Ok` whose slot read the completion `Pending` and
   no wait stored;
-- `row6`: a completion offered to a timed-out wait, or a due timeout to a completed one, answered as settled;
+- `row6.after_timeout`: a completion offered to a timed-out wait, answered as settled; `row6.after_completion`:
+  a due timeout offered to a completed wait, answered as settled;
 - `row12.store`: a timeout one millisecond before the deadline answered `NotDue` with the store's time below the
   deadline after the call; `row12.slot_clock`: such an attempt by a slot whose own clock read at or past it.
 
 **The sweep** of `crates/tod-sim/tests/tasks.rs` asks, beside the first part's list, the three counters of row
-5 and row 6 in any case, the two counters of row 12 in `sim::i3::`, the three counters of row 13 and row 14 in
+5 and both of row 6 in any case, the two counters of row 12 in `sim::i3::`, the three counters of row 13 and row 14 in
 `sim::i6::`, and a premise of `i6_c` in each `sim::i6::` case. Rows 11 and 13 stand for episodes 1 and 2;
 episodes 3 and 4 keep their own counters. The sweep compares the oracle on and off at seed 0, the plan's reading
-for this ticket; the comparison also runs at the eight seeds of cohort 7, and each case must meet a fault inside
-a verb at one of them, which keeps the first part's check that the comparison passes through a fault path.
+for this ticket; the comparison also runs at the eight seeds of cohort 7, 7 to 63, where each run must pass and
+each case must meet a fault inside a verb at one of them, which keeps the first part's check that the comparison
+passes through a fault path.
 
 **The all-words case** gains mixed rows with the first wait row early and registered ahead, so each seed makes a
 `register_wait` that starts with its completion pending, and it asserts the registration rule evaluated with a
