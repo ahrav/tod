@@ -844,11 +844,7 @@ mod binary {
             .stderr(full)
             .output()
             .expect("the binary runs");
-        assert_eq!(
-            output.status.code(),
-            Some(i32::from(tod_sim::cli::FAILED)),
-            "{output:?}"
-        );
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
         let out = String::from_utf8(output.stdout).expect("the report line is text");
         assert!(out.starts_with(&format!("tod-sim case={I5} ")), "{out}");
         assert!(
