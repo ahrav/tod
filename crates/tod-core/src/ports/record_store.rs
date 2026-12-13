@@ -1986,6 +1986,26 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
             }
             holds(store, &state, version, "a conflict changes nothing");
         }
+        if let Some(Record::Task(last)) = states_the_fixtures_leave_out(now).pop() {
+            let flips = [
+                Task {
+                    exposed: !last.exposed,
+                    ..last.clone()
+                },
+                Task {
+                    exposed: !last.exposed,
+                    read_private: !last.read_private,
+                    ..last.clone()
+                },
+            ];
+            for flipped in flips.map(Record::Task) {
+                let rule = "a Task keeps the facts of a put that leaves its state";
+                lands(store, put(&flipped, Expect::Version(version)), rule);
+                version += 1;
+                holds(store, &flipped, version, rule);
+                scans(store, &flipped, version, rule);
+            }
+        }
     }
     let (task, subject) = mint.twins();
     assert_eq!(
@@ -6277,6 +6297,7 @@ mod tests {
         JudgesGuardsBeforeSize,
         SizesOnlyInserts,
         TaskKeepsItsFirst(Kept),
+        TaskKeepsItsFactsBesideItsState,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6798,6 +6819,23 @@ mod tests {
                                 Kept::Exposed => task.exposed = old.exposed,
                                 Kept::ReadPrivate => task.read_private = old.read_private,
                             }
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(keeping).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::TaskKeepsItsFactsBesideItsState => {
+                    let keeping = |put: &Put| {
+                        let mut put = put.clone();
+                        let old = held(&put.key()).map(Versioned::into_record);
+                        if let (Record::Task(task), Some(Record::Task(old))) =
+                            (&mut put.record, old)
+                            && task.state == old.state
+                        {
+                            (task.exposed, task.read_private) = (old.exposed, old.read_private);
                         }
                         put
                     };
@@ -7724,6 +7762,12 @@ mod tests {
     #[should_panic(expected = "a Task keeps the state it was put in")]
     fn the_first_suite_catches_a_task_that_keeps_its_first_read_private() {
         run_first_faulty(Fault::TaskKeepsItsFirst(Kept::ReadPrivate));
+    }
+
+    #[test]
+    #[should_panic(expected = "a Task keeps the facts of a put that leaves its state")]
+    fn the_first_suite_catches_a_task_that_keeps_its_facts_beside_its_state() {
+        run_first_faulty(Fault::TaskKeepsItsFactsBesideItsState);
     }
 
     #[test]
