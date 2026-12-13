@@ -14,7 +14,7 @@ mod acceptance {
         use tod_core::port_error::PortError;
         use tod_core::ports::blob_store::BlobStore;
 
-        use tod_core::ports::model_access::ModelAccess;
+        use tod_core::ports::model_access::{ModelAccess, ModelError, ModelFault, ModelRecovery};
         use tod_core::ports::record_store::{PageLimit, Record, RecordStore, Versioned};
         use tod_core::ports::runner::{InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
         use tod_core::ports::sandbox::{COMMAND_V1, Submission};
@@ -26,7 +26,7 @@ mod acceptance {
         };
         use tod_core::run::{RunRefusal, RunReply, RunRequest};
         use tod_core::verbs::{EffectRequest, ModelPolicy, Question, Step, StepEnd, ToolRequest};
-        use tod_kernel::{EndCause, PassKind, RunLimits, Turn, Worker};
+        use tod_kernel::{DenialKind, EndCause, KernelError, PassKind, RunLimits, Turn, Worker};
 
         use crate::support::{
             Call, NoScan, Rig, START, Stream, arrival, locked, snapshot, tod_seed, tracker, wait_on,
@@ -532,12 +532,73 @@ mod acceptance {
             assert_eq!(world.ended(), EndCause::PeerGone);
         }
 
+        /// The run of a faulted call under the open wait, with `budget`: the request that stores the wait, the call
+        /// that the stand-in fails with a fault of the class `Server`, which charges its hold, a second call, then an
+        /// effect. Returns the world after the fault's pass.
+        fn fault_run(seed: u64, route: Route, budget: Cost) -> World {
+            let mut world = World::new(seed, budget);
+            let (store, named) = world.store(route);
+            let calls = [world.model_call(), world.model_call()];
+            let effect = RunRequest::RequestEffect(world.effect("send"));
+            world.start(vec![store, calls[0].clone(), effect, calls[1].clone()]);
+            world.stored(route, named);
+            let fault = ModelError::new(ModelFault::Server, "an armed fault");
+            world.rig.ports.model_access().fail_next(fault);
+            let turn = world.relayed();
+            assert_eq!(turn.refused, None, "{route:?}: the fault is the call's outcome");
+            let retry = RunRefusal::Recover(ModelRecovery::Retry);
+            assert_eq!(world.reply(), RunReply::Refused(retry), "{route:?}");
+            world
+        }
+
+        /// A faulted call under the open wait joins the charged sum with its hold and starts read and plan. The
+        /// budget `q1 + q2 - 1`, from a twin's quotes, admits the second call only where the fault's hold did not
+        /// join the sum.
+        fn faulted(seed: u64, route: Route) {
+            let mut twin = fault_run(seed, route, cost(u64::MAX));
+            twin.quiet(&format!("{route:?}: an effect behind the faulted call"));
+            let answer = twin.passes("the twin's second call");
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            let quotes = twin.quotes();
+            let [q1, q2] = quotes[..] else {
+                panic!("two quotes: {quotes:?}");
+            };
+            let (q1, q2) = (q1.billionths(), q2.billionths());
+            assert!(q2 > 0, "the second quote leaves a budget below it");
+            let mut world = fault_run(seed, route, cost(q1 + q2 - 1));
+            assert_eq!(world.settled(), q1, "{route:?}: the fault charged its hold");
+            world.quiet(&format!("{route:?}: an effect behind the faulted call"));
+            world.quiet(&format!("{route:?}: the second call passes the rest"));
+            assert_eq!(world.rig.ports.model_access().calls().len(), 1, "one call sent");
+        }
+
+        /// A reservation that the scope's cap refuses under the open wait starts read and plan.
+        fn denied(seed: u64, route: Route) {
+            let mut world = World::new(seed, cost(u64::MAX));
+            let (store, named) = world.store(route);
+            let call = world.model_call();
+            let effect = RunRequest::RequestEffect(world.effect("send"));
+            world.start(vec![store, call, effect]);
+            world.stored(route, named);
+            let mut scope = world.rig.scope_record(world.rig.scope, None, &[world.rig.scope]);
+            scope.budget = Budget::capped_at(cost(0));
+            world.rig.put(Record::Scope(scope));
+            let turn = world.relayed();
+            let refused = Some(KernelError::Denied(DenialKind::Budget));
+            assert_eq!(turn.refused, refused, "{route:?}: the cap refuses the hold");
+            assert_eq!(world.reply(), RunReply::Refused(RunRefusal::Denied));
+            assert!(world.rig.ports.model_access().calls().is_empty(), "no call sent");
+            world.quiet(&format!("{route:?}: an effect behind the refused hold"));
+        }
+
         #[test]
         fn wait_budget_reads_and_plans_only() {
             let seed = tod_seed();
             for route in ROUTES {
                 zero_budget(seed, route);
                 budgeted(seed, route);
+                faulted(seed, route);
+                denied(seed, route);
             }
         }
     }

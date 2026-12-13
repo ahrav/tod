@@ -6,19 +6,22 @@ use std::sync::{Arc, Mutex};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::compute::LiveInstance;
-use tod_core::ports::model_access::{ModelAccess, ModelError, ModelFault};
+use tod_core::ports::model_access::{
+    AnswerShape, ModelAccess, ModelError, ModelFault, StopReason,
+};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
     Transaction, Versioned,
 };
-use tod_core::ports::runner::{InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
+use tod_core::ports::runner::{FailedCall, InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
 use tod_core::ports::sandbox::{COMMAND_V1, Presence, Submission, Submitted};
 use tod_core::records::{
     Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EffectKind, EventId,
-    InstructionVersion, Key, ModelVersion, ScopeId, Serves, SourceId, Spend, Task, TaskId,
+    InstructionVersion, Key, ModelVersion, PayloadRef, ScopeId, Serves, SourceId, Spend, Task, TaskId,
     TaskState, Timestamp, Wait, WaitState, WorkerId,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
+use tod_core::trace::TraceLabel;
 use tod_core::verbs::{ModelPolicy, Step as Committed, StepEnd, ToolRequest};
 use tod_kernel::{
     DenialKind, EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, Worker,
@@ -734,6 +737,82 @@ fn model_stop_leg(seed: u64) {
     assert_eq!(world.rig.task(task).0.state, TaskState::Done);
 }
 
+/// The stand-in's refused answer reaches the runner and then ends the run as `ModelRefused`. With the answer's
+/// delivery failed, the run ends as `AnswerFailed`. Either way the task stays under its lease.
+fn model_refused_leg(seed: u64, delivery_fails: bool) {
+    let mut draws = Stream::new(seed, "turn_cap_ends_a_loop_on_tool_calls/refused");
+    let policy = policy(&mut draws);
+    let bytes = drawn_bytes(&mut draws, 1, 40);
+    let world = World::new();
+    world.set_cap(ROOMY);
+    let task = world.task("refused");
+    let mut hand = world.hand(64, Some(&policy), |store| store);
+    let asked = Role::once(vec![Step::Ask(RunRequest::ModelCall(bytes)), Step::Hang]);
+    hand.play(
+        seed,
+        move |run| if run == 0 { asked.clone() } else { finisher() },
+    );
+    hand.start();
+    let stand_in = world.rig.ports.model_access();
+    stand_in.shape_next(AnswerShape {
+        stop: Some(StopReason::Refused),
+        ..AnswerShape::default()
+    });
+    if delivery_fails {
+        hand.runner
+            .fail_next(FailedCall::Answer, PortErrorKind::Unavailable);
+    }
+    let lease = world.rig.task(task).0;
+    let ended = if delivery_fails {
+        EndCause::AnswerFailed
+    } else {
+        EndCause::ModelRefused
+    };
+    assert_eq!(hand.did(), PassKind::Ended(ended));
+    assert_eq!(stand_in.calls().len(), 1, "the refused call was sent once");
+    let outputs = outputs(&world, task);
+    assert_eq!(outputs.len(), 1, "the refused answer is stored as the turn's output");
+    if delivery_fails {
+        assert_eq!(hand.reply(1), None, "the failed delivery left no answer");
+    } else {
+        let reply = Some(RunReply::Model(outputs[0].clone()));
+        assert_eq!(hand.reply(1), reply, "the runner had the stored output");
+        let log = hand.log();
+        let answered = log.iter().position(|e| matches!(e, RunEvent::Answered(1, _)));
+        let stopped = log.iter().position(|e| *e == RunEvent::Stopped);
+        assert!(answered < stopped, "the answer precedes the stop");
+    }
+    assert_eq!(hand.stops(), 1, "one stop");
+    let stored = world.rig.task(task).0;
+    assert_eq!(stored.state, TaskState::Running, "the task stays running");
+    assert_eq!(stored.fencing_token, lease.fencing_token, "under its lease");
+    assert_eq!(stored.lease_holder, lease.lease_holder, "under its holder");
+    world.at(world.expiry(task) + 1);
+    hand.start();
+    assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+    assert_eq!(hand.did(), PassKind::Ended(EndCause::Finished));
+    assert_eq!(world.rig.task(task).0.state, TaskState::Done);
+}
+
+/// The payloads of the task's stored model outputs.
+fn outputs(world: &World, task: TaskId) -> Vec<Vec<u8>> {
+    let rows = world.rig.observer().scan(RecordKind::TraceEntry).unwrap();
+    let blobs = world.rig.ports.ports().blob_store;
+    rows.into_iter()
+        .filter_map(|row| match row.into_record() {
+            Record::TraceEntry(entry)
+                if entry.task == task && entry.kind == TraceLabel::Output.kind() =>
+            {
+                let PayloadRef::Stored(hash) = entry.payload_ref else {
+                    panic!("an output is stored");
+                };
+                Some(blobs.get(entry.compartment, &hash).unwrap().expect("its payload"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Task B's job, with `log` in its log, made through a further worker's kernel under B's lease.
 fn foreign_job(world: &World, task: TaskId, input: &ToolRequest, log: &[u8]) -> CorrelationId {
     let (kernel, _, _) = world.second();
@@ -924,6 +1003,8 @@ mod acceptance {
             assert_eq!(fresh.did(), PassKind::Ended(EndCause::Finished));
             assert_eq!(world.rig.task(task).0.state, TaskState::Done);
             model_stop_leg(seed);
+            model_refused_leg(seed, false);
+            model_refused_leg(seed, true);
         }
 
         #[test]
