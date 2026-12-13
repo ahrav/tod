@@ -82,7 +82,11 @@ mod acceptance {
             let (_, again) = written(&name, seed.clone());
             assert_eq!(line, again, "two runs of one seed");
             let next = seed.map(|seed| seed.wrapping_add(1));
-            let (after, _) = written(&name, next);
+            let (after, after_line) = written(&name, next);
+            for (report, text) in [(&first, &line), (&first, &again), (&after, &after_line)] {
+                assert_eq!(*text, format!("{}\n", report.line()), "one report line");
+                assert_eq!(text.lines().count(), 1, "{text:?}");
+            }
             assert_ne!(
                 first.digest(),
                 after.digest(),
