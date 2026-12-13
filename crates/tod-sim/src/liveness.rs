@@ -18,7 +18,7 @@ pub const PER_WAIT_ROW: u32 = 31;
 pub const PER_EFFECT_ROW: u32 = 20;
 /// The liveness bound's port calls for each arrival, where the scenario plans no task.
 pub const PER_ARRIVAL: u32 = 6;
-/// When `expected.tasks` is empty, `MIN_ARRIVALS` gives the liveness phase a budget of at least 24 port calls.
+/// The arrivals counted for each source that receives one, where the scenario plans no task.
 pub const MIN_ARRIVALS: usize = 2;
 
 fn times(count: usize, each: u32) -> u32 {
@@ -27,11 +27,15 @@ fn times(count: usize, each: u32) -> u32 {
         .saturating_mul(each)
 }
 
-/// `bound` returns the liveness phase's port-call budget.
+/// `bound` returns the liveness phase's port-call budget, twice a sum. Where `expected` plans a task the sum
+/// takes `PER_TASK` for each task, `PER_WAIT_ROW` for each wait row and `PER_EFFECT_ROW` for each effect row,
+/// and the arrivals count for nothing. Else it takes `PER_ARRIVAL` for each of `arrivals`, and for
+/// `MIN_ARRIVALS` on each of the `sources` that receive one at least, one source counted where none does.
 #[must_use]
-pub fn bound(expected: &ExpectedWork, arrivals: usize) -> u32 {
+pub fn bound(expected: &ExpectedWork, arrivals: usize, sources: usize) -> u32 {
     let sum = if expected.tasks.is_empty() {
-        times(arrivals.max(MIN_ARRIVALS), PER_ARRIVAL)
+        let floor = MIN_ARRIVALS.saturating_mul(sources.max(1));
+        times(arrivals.max(floor), PER_ARRIVAL)
     } else {
         let rows = expected.tasks.iter().flat_map(|task| &task.rows);
         let waits = rows
@@ -45,19 +49,22 @@ pub fn bound(expected: &ExpectedWork, arrivals: usize) -> u32 {
     sum.saturating_mul(2)
 }
 
-/// `next_move` targets one millisecond past the earliest supplied instant at or after `now`. It returns `None`
-/// when all instants precede `now` or the nearest eligible instant is `u64::MAX`.
+/// `next_move` targets one millisecond past the earliest supplied instant at or after `now`, and `u64::MAX` for
+/// an instant at `u64::MAX`. It returns `None` when all instants precede `now` or the target is not past `now`.
 fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
     let nearest = instants.iter().filter(|at| **at >= now).min()?;
-    nearest.as_millis().checked_add(1)
+    let target = nearest.as_millis().saturating_add(1);
+    (target > now.as_millis()).then_some(target)
 }
 
 /// The liveness phase and the verdict. A round takes each slot in slot order and runs its role steps until it
-/// has nothing enabled. After a round that applied no commit and pushed no arrival, the engine pushes each held
-/// arrival whose condition holds; where none is pushed and a task that is neither `Done` nor `Cancelled` stores
-/// a lease expiry, or an `Open` wait a deadline, that the store's time has not passed, the store clock moves one
-/// millisecond past the nearest; else the phase ends. `exhausted` checks the phase's spend against its bound at
-/// every port call and after every step. A run that ends with an attempt whose last answer was `Contended` and
+/// has nothing enabled. A round that applied a commit starts another round. After one that applied none, the
+/// engine pushes each held arrival whose condition holds, and a push made at any point of the round, this
+/// closing sweep included, starts another round. Where none was made and a task that is neither `Done` nor
+/// `Cancelled` stores a lease expiry, or an `Open` wait a deadline, that the store's time has not passed, the
+/// store clock moves one millisecond past the nearest, which also starts another round; else the phase ends.
+/// `fail_at_bound` checks the phase's spend against its bound at every port call that reaches the engine and
+/// after every step. A run that ends with an attempt whose last answer was `Contended` and
 /// that nothing has moved since fails as `not-live`. With the oracle on, the end conditions run once on the
 /// final snapshot.
 pub(crate) fn run(engine: &Run) {
@@ -67,16 +74,13 @@ pub(crate) fn run(engine: &Run) {
     engine.stop_faults();
     let mut last = None;
     loop {
-        let (applied, pushed) = (engine.applied(), engine.pushed());
+        let (applied, pushed) = (engine.applied(), engine.world().pushed());
         engine.begin_round(applied, last);
-        if exhausted(engine) {
-            return;
-        }
         for at in 0..engine.slots() {
             loop {
                 engine.push_ready();
                 let did = engine.step(slot_id(at));
-                if engine.failed() || exhausted(engine) {
+                if fail_at_bound(engine) {
                     return;
                 }
                 if did == Did::Idle {
@@ -86,7 +90,11 @@ pub(crate) fn run(engine: &Run) {
         }
         let changed = engine.applied() != applied;
         last = Some(changed);
-        if changed || engine.push_ready() > 0 || engine.pushed() != pushed {
+        if changed {
+            continue;
+        }
+        engine.push_ready();
+        if engine.world().pushed() != pushed {
             continue;
         }
         let now = engine.world().store_time();
@@ -114,11 +122,15 @@ fn yes(changed: bool) -> &'static str {
     if changed { "yes" } else { "no" }
 }
 
-/// In the liveness phase, `true` where the phase's port calls, with each role step that acted with no port
-/// call, reached the bound; the first time it fails the run with `liveness-bound`. The engine asks it at every
-/// port call before the call reaches its adapter, so a verb that keeps calling stops at the bound.
-pub(crate) fn exhausted(engine: &Run) -> bool {
-    if !engine.in_liveness() || engine.failed() {
+/// `true` where the run has failed. In the liveness phase it first fails the run with `liveness-bound` where
+/// the phase's port calls, with each role step that acted with no port call, reached the bound. The engine
+/// asks it at every port call before the call reaches its adapter, so the call at the bound is answered with a
+/// crash and reaches no adapter.
+pub(crate) fn fail_at_bound(engine: &Run) -> bool {
+    if engine.failed() {
+        return true;
+    }
+    if !engine.in_liveness() {
         return false;
     }
     let bound = engine.liveness_bound();
@@ -179,20 +191,31 @@ mod tests {
             PlannedTask::new(vec![row(RowKind::Effect(to(1)))], true),
         ]);
         // 2 * (2 * 8 + 1 * 31 + 2 * 20): the arrivals do not count where tasks are planned.
-        assert_eq!(bound(&plan, 3), 174);
-        assert_eq!(bound(&plan, 40), 174);
+        assert_eq!(bound(&plan, 3, 1), 174);
+        assert_eq!(bound(&plan, 40, 2), 174);
         let swapped = ExpectedWork::new(vec![PlannedTask::new(
             vec![row(wait()), row(wait()), row(RowKind::Effect(to(0)))],
             false,
         )]);
         // 2 * (8 + 2 * 31 + 20).
-        assert_eq!(bound(&swapped, 0), 180);
+        assert_eq!(bound(&swapped, 0, 0), 180);
         let none = ExpectedWork::new(Vec::new());
-        assert_eq!(bound(&none, 5), 60, "2 * 5 * 6");
-        assert_eq!(bound(&none, 50), 600, "the burst plan's largest size");
-        assert_eq!(bound(&none, 1), 24, "one arrival counts as two");
+        assert_eq!(bound(&none, 5, 1), 60, "2 * 5 * 6");
         assert_eq!(
-            bound(&none, 0),
+            bound(&none, 5, 2),
+            60,
+            "2 * 5 * 6, above two for each of two sources"
+        );
+        assert_eq!(bound(&none, 50, 2), 600, "the burst plan's largest size");
+        assert_eq!(bound(&none, 20, 2), 240, "the burst plan's smallest size");
+        assert_eq!(bound(&none, 1, 1), 24, "one arrival counts as two");
+        assert_eq!(
+            bound(&none, 2, 2),
+            48,
+            "one arrival on each of two sources counts as four"
+        );
+        assert_eq!(
+            bound(&none, 0, 0),
             24,
             "a scenario with nothing planned has a bound above 0"
         );
@@ -204,7 +227,12 @@ mod tests {
         assert_eq!(next_move(at(100), &[at(100), at(300)]), Some(101));
         assert_eq!(next_move(at(101), &[at(100), at(300)]), Some(301));
         assert_eq!(next_move(at(301), &[at(100), at(300)]), None);
-        assert_eq!(next_move(at(0), &[at(u64::MAX)]), None);
+        assert_eq!(
+            next_move(at(0), &[at(u64::MAX)]),
+            Some(u64::MAX),
+            "a deadline at the end of the range is reached on itself"
+        );
+        assert_eq!(next_move(at(u64::MAX), &[at(u64::MAX)]), None);
         assert_eq!(next_move(at(0), &[]), None);
     }
 }

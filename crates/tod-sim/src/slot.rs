@@ -782,10 +782,10 @@ mod tests {
             "an ordinary hold on a moved stamp carries no earlier Contended mark"
         );
         slot.remember_contended(key, slot.stamp());
+        assert_eq!(slot.held_contended(), [key]);
         slot.refill(0);
-        slot.remember(key, slot.stamp());
         assert!(
-            slot.tried(key) && slot.held_contended().is_empty(),
+            !slot.tried(key) && slot.held_contended().is_empty(),
             "a refill drops the Contended mark with the memory"
         );
     }

@@ -264,7 +264,8 @@ pub(crate) fn execute(
     let streams = Streams::new(case, seed, count);
     let world = Arc::new(World::new(streams.ports, STORE_START, fixture));
     let plan = FaultPlan::new(seed, count, &profile, streams.fault, streams.clock);
-    let liveness_bound = crate::liveness::bound(&expected, arrivals.len());
+    let sources: BTreeSet<usize> = arrivals.iter().map(|push| push.source).collect();
+    let liveness_bound = crate::liveness::bound(&expected, arrivals.len(), sources.len());
     let words = plan.enabled().clone();
     let n = slots.len();
     let core = Core {
@@ -344,11 +345,6 @@ impl Run {
 
     pub(crate) const fn liveness_bound(&self) -> u32 {
         self.liveness_bound
-    }
-
-    /// The count of the scenario's arrivals pushed so far.
-    pub(crate) fn pushed(&self) -> usize {
-        self.core().pushed
     }
 
     /// `true` in the liveness phase.
@@ -475,6 +471,7 @@ impl Run {
         for turn in 0..count {
             let role = (seat.next + turn) % count;
             match seat.roles[role].step(&mut seat.ctx) {
+                Ok(Did::Idle) if crate::liveness::fail_at_bound(self) => break,
                 Ok(Did::Idle) => {}
                 Ok(Did::Acted) => {
                     seat.next = role + 1;
@@ -906,7 +903,7 @@ struct Rules {
 
 impl Engine for Run {
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
-        if self.failed() || crate::liveness::exhausted(self) {
+        if crate::liveness::fail_at_bound(self) {
             return Grant::Crash;
         }
         self.push_ready();

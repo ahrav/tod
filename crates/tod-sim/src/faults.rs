@@ -194,7 +194,9 @@ impl Holder<'_> {
     }
 }
 
-/// What the plan reads at one port call of a live slot, as plain values the engine supplies.
+/// What the plan reads at one port call of a live slot, as plain values the engine supplies. After `stop` the
+/// plan reads `slot` and `stack` alone, and the engine fills the holder's stored fields, `cancel_planned`,
+/// `from_intended` and `instants` with no store read.
 #[derive(Debug, Clone, Copy)]
 pub struct CallContext<'a> {
     pub slot: SlotId,

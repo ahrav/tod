@@ -700,22 +700,37 @@ fn restless(writes: bool) -> Box<dyn Role> {
     })
 }
 
-/// Runs `slots` over two arrivals with the oracle on and off, and returns the failure's detail of each run
-/// that the bound fails, in that order.
-fn bound_failures(slots: impl Fn() -> Vec<Vec<Box<dyn Role>>>) -> [Report; 2] {
+/// Runs `scenario`'s fresh copies with the oracle on and off, asserts that the bound fails each run with the
+/// round words `rounds`, and that the end conditions' line follows the oracle switch, and returns the two
+/// reports, oracle on first.
+fn bound_failures(scenario: impl Fn() -> Scenario, rounds: [&str; 2]) -> [Report; 2] {
+    let [current, completed] = rounds;
+    let words = format!(
+        "the round in progress changed a record version: {current}; the last completed round changed a \
+         record version: {completed}"
+    );
     [Oracle::On, Oracle::Off].map(|oracle| {
-        let report = run(scenario(slots(), arrivals(2)), CASE, 0, oracle);
+        let report = run(scenario(), CASE, 0, oracle);
         let failure = report.failure.as_ref().expect("the bound fails the run");
         assert_eq!(failure.id, FailureId::LivenessBound, "{oracle:?}");
         let ends = failure.detail.contains("end conditions: ");
         assert_eq!(ends, oracle == Oracle::On, "{oracle:?}: {}", failure.detail);
+        assert!(
+            failure.detail.contains(&words),
+            "{oracle:?}: {}",
+            failure.detail
+        );
         report
     })
 }
 
+fn two_arrivals(slots: Vec<Vec<Box<dyn Role>>>) -> Scenario {
+    scenario(slots, arrivals(2))
+}
+
 #[test]
 fn a_role_step_that_never_idles_fails_with_liveness_bound_and_the_end_conditions() {
-    let [on, off] = bound_failures(|| vec![vec![restless(true)]]);
+    let [on, off] = bound_failures(|| two_arrivals(vec![vec![restless(true)]]), ["yes", "none"]);
     let detail = &on.failure.as_ref().expect("a failure").detail;
     assert!(
         detail.contains("end conditions: end_intake(I1.e)"),
@@ -728,14 +743,6 @@ fn a_role_step_that_never_idles_fails_with_liveness_bound_and_the_end_conditions
     );
     assert!(off.premises.is_empty());
     for report in [&on, &off] {
-        let detail = &report.failure.as_ref().expect("a failure").detail;
-        assert!(
-            detail.contains(
-                "the round in progress changed a record version: yes; the last completed round changed a \
-                 record version: none"
-            ),
-            "{detail}"
-        );
         assert_eq!(
             report.liveness_calls, 24,
             "the bound of two arrivals, and no call past it"
@@ -745,16 +752,8 @@ fn a_role_step_that_never_idles_fails_with_liveness_bound_and_the_end_conditions
 
 #[test]
 fn a_role_step_that_acts_with_no_port_call_fails_with_liveness_bound_and_no_record_change() {
-    let [on, off] = bound_failures(|| vec![vec![restless(false)]]);
+    let [on, off] = bound_failures(|| two_arrivals(vec![vec![restless(false)]]), ["no", "none"]);
     for report in [&on, &off] {
-        let detail = &report.failure.as_ref().expect("a failure").detail;
-        assert!(
-            detail.contains(
-                "the round in progress changed a record version: no; the last completed round changed a \
-                 record version: none"
-            ),
-            "{detail}"
-        );
         assert_eq!(
             report.liveness_calls, 0,
             "the bound counts acting steps with no port call"
@@ -762,34 +761,57 @@ fn a_role_step_that_acts_with_no_port_call_fails_with_liveness_bound_and_no_reco
     }
 }
 
+/// A role step that idles through the fault phase and its first `idle` liveness steps, then acts with no port
+/// call without end.
+fn late(idle: u32) -> Box<dyn Role> {
+    let mut liveness_steps = 0_u32;
+    script(move |ctx| {
+        if ctx.phase() == Phase::Fault {
+            return Ok(Did::Idle);
+        }
+        liveness_steps += 1;
+        Ok(if liveness_steps <= idle {
+            Did::Idle
+        } else {
+            Did::Acted
+        })
+    })
+}
+
 #[test]
 fn the_bound_names_a_completed_round_that_wrote_apart_from_the_round_in_progress() {
-    let slots = || {
-        let mut liveness_steps = 0_u32;
-        let late = script(move |ctx| {
-            if ctx.phase() == Phase::Fault {
-                return Ok(Did::Idle);
-            }
-            liveness_steps += 1;
-            Ok(if liveness_steps == 1 {
-                Did::Idle
-            } else {
-                Did::Acted
-            })
-        });
-        vec![vec![held_pump(1..=1)], vec![late]]
+    let slots = || vec![vec![held_pump(1..=1)], vec![late(1)]];
+    bound_failures(|| two_arrivals(slots()), ["no", "yes"]);
+}
+
+#[test]
+fn the_bound_names_the_last_completed_round_and_not_an_earlier_one_that_wrote() {
+    // Round 1 stores the arrival and claims its task, round 2 writes nothing and ends with a clock move, and
+    // round 3 acts without end. One planned task gives the phase a bound of 2 * (8 + 31) port calls.
+    let row = tod_core::predicates::Row::new(
+        tod_core::records::DeliveryId::new(
+            source(0),
+            tod_core::records::DeliveryKey::new("k0").expect("a key"),
+        ),
+        tod_core::predicates::RowKind::Wait(correlation()),
+    );
+    let planned = tod_core::predicates::PlannedTask::new(vec![row], false);
+    let build = || Scenario {
+        expected: ExpectedWork::new(vec![planned.clone()]),
+        profile: Profile {
+            drawn_crashes: false,
+            ..profile(&[])
+        },
+        ..scenario(
+            vec![vec![held_pump(1..=1), keeper(45_000)], vec![late(2)]],
+            one_arrival(),
+        )
     };
-    let [on, off] = bound_failures(slots);
-    for report in [&on, &off] {
-        let detail = &report.failure.as_ref().expect("a failure").detail;
-        assert!(
-            detail.contains(
-                "the round in progress changed a record version: no; the last completed round changed a \
-                 record version: yes"
-            ),
-            "{detail}"
-        );
-    }
+    let [on, _] = bound_failures(build, ["no", "no"]);
+    assert!(
+        !clock_moves(&on).is_empty(),
+        "a clock move starts the cut round"
+    );
 }
 
 /// Claims the first event's task, keeps its lease and registers one wait that stays `Open`, `deadline_ms`
@@ -944,10 +966,12 @@ fn after_run_returns_the_slot_table_is_empty_and_the_run_is_freed() {
     assert!(weak.upgrade().is_none(), "no slot keeps the engine alive");
 }
 
-/// A role step whose attempt is answered `Contended` while `contended` holds, and else returns `Ok`.
+/// A role step whose attempt is answered `Contended` while `contended` holds, and else returns `Ok`. Each
+/// attempt counts `test.contend` through the slot context.
 fn contender(mut contended: impl FnMut() -> bool + Send + 'static) -> Box<dyn Role> {
     script(move |ctx| {
         attempt(ctx, Attempt("contend", 0, 0), |ctx| {
+            ctx.count("test.contend");
             let answer = if contended() {
                 Err(KernelError::Contended)
             } else {
@@ -962,11 +986,19 @@ fn contender(mut contended: impl FnMut() -> bool + Send + 'static) -> Box<dyn Ro
 #[test]
 fn an_attempt_answered_contended_at_every_opportunity_fails_as_not_live() {
     for oracle in [Oracle::On, Oracle::Off] {
-        let slots = vec![vec![pump(), contender(|| true)]];
+        let slots = vec![vec![pump()], vec![contender(|| true)]];
         let report = run(scenario(slots, arrivals(2)), CASE, 0, oracle);
         let failure = report.failure.as_ref().expect("the run is not live");
         assert_eq!(failure.id, FailureId::NotLive, "{oracle:?}");
-        assert!(failure.detail.contains("contend 0 0"), "{}", failure.detail);
+        assert!(
+            failure.detail.contains("slot 1: the attempt contend 0 0"),
+            "{}",
+            failure.detail
+        );
+        assert!(
+            report.witnesses.get("test.contend").is_some_and(|n| *n > 0),
+            "the seats return to the slot table after the contention check"
+        );
         let ends = failure.detail.contains("end conditions: none");
         assert_eq!(ends, oracle == Oracle::On, "{}", failure.detail);
         let counted = report.premises.get("end_intake").copied();
@@ -978,8 +1010,10 @@ fn an_attempt_answered_contended_at_every_opportunity_fails_as_not_live() {
 fn an_attempt_answered_contended_once_and_then_done_passes() {
     let mut first = true;
     let once = move || std::mem::replace(&mut first, false);
-    let slots = vec![vec![pump(), contender(once)]];
-    passed(&run(scenario(slots, arrivals(2)), CASE, 0, Oracle::On));
+    let slots = vec![vec![pump()], vec![contender(once)]];
+    let report = run(scenario(slots, arrivals(2)), CASE, 0, Oracle::On);
+    passed(&report);
+    assert!(report.witnesses.get("test.contend").is_some_and(|n| *n > 1));
 }
 
 #[test]
@@ -1188,31 +1222,44 @@ fn a_scenario_with_no_task_and_no_arrival_passes() {
 
 #[test]
 fn a_verb_that_keeps_calling_stops_at_the_liveness_bound() {
-    let calling = script(|ctx| {
-        if ctx.phase() == Phase::Fault {
-            return Ok(Did::Idle);
-        }
-        let polled = ctx.call(Verb::Intake(source(1)), None, |kernel| {
-            for _ in 0..1_000 {
-                kernel.intake(&source(1), 1)?;
+    for oracle in [Oracle::On, Oracle::Off] {
+        let version = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&version);
+        let calling = script(move |ctx| {
+            if ctx.phase() == Phase::Fault {
+                return Ok(Did::Idle);
             }
-            Ok(())
+            let polled = ctx.call(Verb::Intake(source(1)), None, |kernel| {
+                for _ in 0..1_000 {
+                    kernel.intake(&source(1), 1)?;
+                }
+                Ok(())
+            });
+            // The adapter's own state after the verb: the version of source 1's stored cursor.
+            let store = ctx.world().host().record_store();
+            let cursor = store.get(&tod_core::records::Key::SourceCursor(source(1)));
+            *hold(&seen, "version") = cursor.ok().flatten().map(|row| row.version());
+            taken(ctx, polled).map(|_| Did::Acted)
         });
-        taken(ctx, polled).map(|_| Did::Acted)
-    });
-    let report = run(
-        scenario(vec![vec![calling]], arrivals(2)),
-        CASE,
-        0,
-        Oracle::Off,
-    );
-    let failure = report.failure.as_ref().expect("the bound fails the run");
-    assert_eq!(failure.id, FailureId::LivenessBound, "{}", failure.detail);
-    assert_eq!(
-        report.liveness_calls, 24,
-        "the verb's call at the bound reaches no adapter: {}",
-        failure.detail
-    );
+        let report = run(scenario(vec![vec![calling]], arrivals(2)), CASE, 0, oracle);
+        let failure = report.failure.as_ref().expect("the bound fails the run");
+        assert_eq!(failure.id, FailureId::LivenessBound, "{}", failure.detail);
+        assert_eq!(
+            report.liveness_calls, 24,
+            "the verb's call at the bound reaches no adapter: {}",
+            failure.detail
+        );
+        let ends = failure.detail.contains("end conditions: end_intake(I1.e)");
+        assert_eq!(ends, oracle == Oracle::On, "{}", failure.detail);
+        let counted = report.premises.get("end_intake").copied();
+        assert_eq!(counted, (oracle == Oracle::On).then_some(2), "{oracle:?}");
+        let stored = hold(&version, "version").expect("the cursor of source 1 is stored");
+        // The fixture stores the cursor at version 1, and each empty intake of six port calls commits it once.
+        assert_eq!(
+            stored, 5,
+            "the store applied the commits of 24 port calls and none past them"
+        );
+    }
 }
 
 #[test]
@@ -1363,23 +1410,29 @@ fn an_end_condition_fails_a_run_that_ends_below_its_bound() {
     passed(&reports[1]);
 }
 
-/// One liveness step of a slot as `witnessing` saw it: its worker, and whether its intake returned `Ok`.
-type Witnessed = Arc<Mutex<Vec<(tod_core::records::WorkerId, bool)>>>;
+/// One step of a slot as `witnessing` saw it: its worker, its phase, and in the liveness phase whether its
+/// intake returned `Ok`.
+type Witnessed = Arc<Mutex<Vec<(tod_core::records::WorkerId, Phase, bool)>>>;
 
-/// Pumps. In the liveness phase each worker first makes one intake of source 1 and records it in `seen`.
+/// Pumps, and records each fault-phase step's worker. In the liveness phase each worker first makes one intake
+/// of source 1 and records it in `seen`.
 fn witnessing(seen: Witnessed) -> Box<dyn Role> {
     let mut pump = pump();
     let mut done = Vec::new();
     script(move |ctx| {
         let worker = ctx.worker();
-        if ctx.phase() == Phase::Fault || done.contains(&worker) {
+        if ctx.phase() == Phase::Fault {
+            hold(&seen, "seen").push((worker, Phase::Fault, true));
+            return pump.step(ctx);
+        }
+        if done.contains(&worker) {
             return pump.step(ctx);
         }
         done.push(worker);
         let polled = ctx.call(Verb::Intake(source(1)), None, |kernel| {
             kernel.intake(&source(1), 1)
         });
-        hold(&seen, "seen").push((worker, polled.is_ok()));
+        hold(&seen, "seen").push((worker, Phase::Liveness, polled.is_ok()));
         taken(ctx, polled.map(|_| ())).map(|_| Did::Acted)
     })
 }
@@ -1414,16 +1467,237 @@ fn a_slot_crashed_at_the_fault_bound_is_refilled_at_the_stop_and_works_in_the_li
     };
     // Seed 77 is the first of 0 to 3999 whose fault phase ends at its bound with a slot crashed.
     let seed = 77;
-    assert!(
-        refilled_at_the_stop(&case(seed).0).is_some(),
-        "seed {seed} leaves a slot crashed at the fault bound"
-    );
     let (report, seen) = case(seed);
     passed(&report);
-    let slot = refilled_at_the_stop(&report).expect("the refill at the stop");
-    let steps = &seen[usize::from(slot)];
     assert!(
-        steps.iter().any(|(_, ok)| *ok),
+        report.fault_calls >= super::FAULT_BOUND,
+        "{}",
+        report.line()
+    );
+    let slot =
+        refilled_at_the_stop(&report).expect("seed 77 leaves a slot crashed at the fault bound");
+    let steps = &seen[usize::from(slot)];
+    let crashed = steps
+        .iter()
+        .rev()
+        .find(|(_, phase, _)| *phase == Phase::Fault)
+        .map(|(worker, ..)| *worker)
+        .expect("the slot stepped in the fault phase");
+    assert!(
+        steps
+            .iter()
+            .any(|(worker, phase, ok)| *phase == Phase::Liveness && *ok && *worker != crashed),
         "seed {seed}: slot {slot}'s new worker completes a call in the liveness phase: {steps:?}"
     );
+}
+
+#[test]
+fn one_arrival_on_each_of_two_sources_held_until_the_liveness_phase_passes_below_the_bound() {
+    let pushes = (0..2)
+        .map(|source| Push {
+            source,
+            ready: Box::new(|_| true),
+            content: Box::new(move |_| arrival(&format!("k{source}"))),
+        })
+        .collect();
+    let report = run(
+        scenario(vec![vec![held_pump(2..=2)]], pushes),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    passed(&report);
+    assert_eq!(
+        report.liveness_calls, 28,
+        "one lone intake of 14 port calls on each source"
+    );
+    assert_eq!(report.premises.get("end_intake"), Some(&2));
+}
+
+#[test]
+fn a_role_after_one_that_idles_at_the_bound_is_not_entered() {
+    let entered = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&entered);
+    let calling = script(|ctx| {
+        if ctx.phase() == Phase::Fault {
+            return Ok(Did::Idle);
+        }
+        let polled = ctx.call(Verb::Intake(source(1)), None, |kernel| {
+            for _ in 0..1_000 {
+                kernel.intake(&source(1), 1)?;
+            }
+            Ok(())
+        });
+        let _ = polled;
+        Ok(Did::Idle)
+    });
+    let sibling = script(move |ctx| {
+        if ctx.phase() == Phase::Liveness {
+            seen.store(true, Ordering::Relaxed);
+        }
+        Ok(Did::Idle)
+    });
+    let report = run(
+        scenario(vec![vec![calling, sibling]], arrivals(2)),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    let failure = report.failure.as_ref().expect("the bound fails the run");
+    assert_eq!(failure.id, FailureId::LivenessBound, "{}", failure.detail);
+    assert!(
+        !entered.load(Ordering::Relaxed),
+        "the sibling role is not entered"
+    );
+}
+
+#[test]
+fn a_push_by_a_later_slot_with_no_commit_starts_another_round() {
+    let mut pushed = false;
+    let direct = script(move |ctx| {
+        if ctx.phase() == Phase::Fault || pushed {
+            return Ok(Did::Idle);
+        }
+        pushed = true;
+        ctx.world().push(0, arrival("direct"));
+        Ok(Did::Acted)
+    });
+    let report = run(
+        scenario(vec![vec![pump()], vec![direct]], Vec::new()),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    passed(&report);
+    assert_eq!(
+        report.premises.get("end_intake"),
+        Some(&1),
+        "the earlier slot stores the push"
+    );
+}
+
+#[test]
+fn an_arrival_that_the_last_idle_step_readies_is_pushed_by_the_closing_sweep() {
+    let ready = Arc::new(AtomicBool::new(false));
+    let opened = Arc::clone(&ready);
+    let opener = script(move |ctx| {
+        if ctx.phase() == Phase::Liveness {
+            opened.store(true, Ordering::Relaxed);
+        }
+        Ok(Did::Idle)
+    });
+    let pushes = vec![Push {
+        source: 0,
+        ready: Box::new(move |view| view.in_flight.is_empty() && ready.load(Ordering::Relaxed)),
+        content: Box::new(|_| arrival("closing")),
+    }];
+    let report = run(
+        scenario(vec![vec![pump()], vec![opener]], pushes),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    passed(&report);
+    assert_eq!(report.premises.get("end_intake"), Some(&1));
+    let records = report.trace.records();
+    let stop = records.iter().position(|d| d.kind == KIND_STOP);
+    let push = records
+        .iter()
+        .position(|d| d.kind == KIND_PUSH && d.value == 0);
+    assert!(
+        stop.is_some() && push > stop,
+        "the push falls in the liveness phase"
+    );
+}
+
+/// Acts with no port call for `silent` liveness steps, then probes source 1 once and idles; in the fault phase
+/// it idles. `probed` records whether the probe answered.
+fn silent_then_probe(silent: u32, probed: Arc<AtomicBool>) -> Box<dyn Role> {
+    let mut steps = 0_u32;
+    script(move |ctx| {
+        if ctx.phase() == Phase::Fault || steps > silent {
+            return Ok(Did::Idle);
+        }
+        steps += 1;
+        if steps <= silent {
+            return Ok(Did::Acted);
+        }
+        let answered = ctx.probe(&source(1));
+        probed.store(answered.is_ok(), Ordering::Relaxed);
+        Ok(Did::Idle)
+    })
+}
+
+#[test]
+fn a_step_that_reaches_the_bound_and_idles_fails_with_liveness_bound() {
+    let probed = Arc::new(AtomicBool::new(false));
+    let control = run(
+        scenario(
+            vec![vec![silent_then_probe(0, Arc::clone(&probed))]],
+            Vec::new(),
+        ),
+        CASE,
+        0,
+        Oracle::Off,
+    );
+    passed(&control);
+    assert!(probed.load(Ordering::Relaxed));
+    let probe = control.liveness_calls;
+    assert!(probe > 0 && probe < 24, "a probe's port calls: {probe}");
+    for oracle in [Oracle::On, Oracle::Off] {
+        let probed = Arc::new(AtomicBool::new(false));
+        let role = silent_then_probe(24 - probe, Arc::clone(&probed));
+        let report = run(scenario(vec![vec![role]], Vec::new()), CASE, 0, oracle);
+        let failure = report.failure.as_ref().expect("the bound fails the run");
+        assert_eq!(
+            failure.id,
+            FailureId::LivenessBound,
+            "{oracle:?}: {}",
+            failure.detail
+        );
+        assert!(
+            probed.load(Ordering::Relaxed),
+            "the last call within the bound answered"
+        );
+        assert_eq!(report.liveness_calls, probe, "no call past the bound");
+    }
+}
+
+#[test]
+fn the_liveness_clock_skips_a_cancelled_task_s_expiry() {
+    let stored = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&stored);
+    let mut cancelled = false;
+    let canceller = holder(move |ctx, _, lease| {
+        if cancelled {
+            return None;
+        }
+        cancelled = true;
+        let verb = Verb::CancelTask(lease.task);
+        let result = ctx.call(verb, None, |kernel| kernel.cancel_task(lease.task));
+        let store = ctx.world().host().record_store();
+        let held = store.get(&tod_core::records::Key::Task(lease.task));
+        if let Ok(Some(row)) = held
+            && let tod_core::ports::record_store::Record::Task(task) = row.record()
+        {
+            *hold(&seen, "stored") = Some((task.state, task.lease_expires_at));
+        }
+        Some(taken(ctx, result))
+    });
+    let scenario = Scenario {
+        profile: Profile {
+            drawn_crashes: false,
+            ..profile(&[])
+        },
+        ..scenario(vec![vec![pump(), canceller]], one_arrival())
+    };
+    let report = run(scenario, CASE, 0, Oracle::Off);
+    passed(&report);
+    let (state, expiry) = hold(&stored, "stored").expect("the task was cancelled");
+    assert_eq!(state, tod_core::records::TaskState::Cancelled);
+    assert!(
+        expiry.is_some_and(|at| at > super::STORE_START),
+        "the cancelled task stores a later lease expiry"
+    );
+    assert_eq!(clock_moves(&report), Vec::<u64>::new(), "{}", report.line());
 }
