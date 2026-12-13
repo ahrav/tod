@@ -504,6 +504,14 @@ fn tool_wait_leg(seed: u64) {
     fresh.play_with(taker);
     world.at(lease.expires_at.as_millis() + 1);
     fresh.start();
+    let line = format!("job {job} Gone\n");
+    let checkpoints = payloads(&world, task, TraceLabel::Checkpoint);
+    assert!(
+        checkpoints
+            .iter()
+            .any(|text| text.windows(line.len()).any(|at| at == line.as_bytes())),
+        "the fresh run's checkpoint holds the job's probe"
+    );
     assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
     assert_eq!(fresh.did(), PassKind::Ended(EndCause::Parked));
     assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
@@ -770,7 +778,7 @@ fn model_refused_leg(seed: u64, delivery_fails: bool) {
     };
     assert_eq!(hand.did(), PassKind::Ended(ended));
     assert_eq!(stand_in.calls().len(), 1, "the refused call was sent once");
-    let outputs = outputs(&world, task);
+    let outputs = payloads(&world, task, TraceLabel::Output);
     assert_eq!(
         outputs.len(),
         1,
@@ -833,17 +841,55 @@ fn lost_outputs_leg(seed: u64) {
     );
 }
 
-/// The payloads of the task's stored model outputs.
-fn outputs(world: &World, task: TaskId) -> Vec<Vec<u8>> {
+/// A model call after the scope's read grant of the task's compartment is revoked sends nothing and is denied,
+/// on the same lease, and a call after the grant returns is sent.
+fn revoked_read_leg(seed: u64) {
+    let mut draws = Stream::new(seed, "turn_cap_ends_a_loop_on_tool_calls/revoked");
+    let policy = policy(&mut draws);
+    let bytes = drawn_bytes(&mut draws, 1, 16);
+    let world = World::new();
+    world.set_cap(ROOMY);
+    world.task("revoked");
+    let mut hand = world.hand(64, Some(&policy), |store| store);
+    let mut steps = vec![Step::Ask(RunRequest::ModelCall(bytes)); 3];
+    steps.push(Step::Hang);
+    let asked = Role::once(steps);
+    hand.play(seed, move |_| asked.clone());
+    hand.start();
+    let stand_in = world.rig.ports.model_access();
+    assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+    let grant = |reads: &[ScopeId]| {
+        let rig = &world.rig;
+        let mut scope = rig.scope_record(rig.scope, None, reads);
+        scope.budget = Budget::capped_at(Cost::from_billionths(ROOMY));
+        rig.put(Record::Scope(scope));
+    };
+    grant(&[]);
+    let before = world.spend();
+    let denied = turn(hand.did(), RequestKind::ModelCall).refused;
+    assert_eq!(denied, Some(KernelError::Denied(DenialKind::Read)));
+    assert_eq!(hand.answered(2), RunReply::Refused(RunRefusal::Denied));
+    assert_eq!(stand_in.calls().len(), 1, "the denied call sends nothing");
+    assert_eq!(world.spend(), before, "the denied call holds nothing");
+    grant(&[world.rig.scope]);
+    assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+    assert!(matches!(hand.answered(3), RunReply::Model(_)));
+    assert_eq!(
+        stand_in.calls().len(),
+        2,
+        "the restored grant sends the call"
+    );
+}
+
+/// The payloads of the task's stored trace entries of `label`.
+fn payloads(world: &World, task: TaskId, label: TraceLabel) -> Vec<Vec<u8>> {
     let rows = world.rig.observer().scan(RecordKind::TraceEntry).unwrap();
     let blobs = world.rig.ports.ports().blob_store;
     rows.into_iter()
         .filter_map(|row| match row.into_record() {
-            Record::TraceEntry(entry)
-                if entry.task == task && entry.kind == TraceLabel::Output.kind() =>
-            {
+            Record::TraceEntry(entry) if entry.task == task && entry.kind == label.kind() => {
                 let PayloadRef::Stored(hash) = entry.payload_ref else {
-                    panic!("an output is stored");
+                    panic!("a trace payload is stored");
                 };
                 Some(
                     blobs
@@ -1050,6 +1096,7 @@ mod acceptance {
             model_refused_leg(seed, false);
             model_refused_leg(seed, true);
             lost_outputs_leg(seed);
+            revoked_read_leg(seed);
         }
 
         #[test]

@@ -463,6 +463,7 @@ mod acceptance {
             ];
             let tail = vec![
                 RunRequest::Read(Key::Task(world.task)),
+                RunRequest::WakeContext,
                 RunRequest::CommitStep(plain),
                 RunRequest::RegisterWait(wait_on(second, START + LONG)),
                 third.clone(),
@@ -499,6 +500,8 @@ mod acceptance {
                 matches!(read, RunReply::Record(Record::Task(_))),
                 "{read:?}"
             );
+            let context = world.passes("(iv): a wake context");
+            assert!(matches!(context, RunReply::WakeContext(_)), "{context:?}");
             assert_eq!(
                 world.passes("(iv): a step with no effect"),
                 RunReply::Stepped

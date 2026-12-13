@@ -4,7 +4,6 @@
 //!
 //! The including test file mounts `peer.rs` as `crate::peer` and this file as `crate::world`; its role map
 //! uses `world::role` as its fallback.
-#![allow(dead_code, reason = "each wired case uses a part of the world")]
 
 #[path = "../../../tod-kernel/tests/support/script.rs"]
 pub mod script;
@@ -980,10 +979,10 @@ impl Bare {
     pub fn finish_all(&mut self) {
         let bound = 8 * self.world.tasks.len() * usize::from(self.world.shape.wakes);
         for _ in 0..bound {
-            self.take_in();
             if self.world.all_done() {
                 return;
             }
+            self.take_in();
             let work = self.kernel.next_work(limits().page).expect("next_work");
             let Some(&task) = work.claimable.first() else {
                 let rows: Vec<_> = self
@@ -1080,7 +1079,6 @@ impl Bare {
                     other => other.map(|()| RunReply::Stepped),
                 }
             }
-            RunRequest::RegisterWait(wait) => kernel.register_wait(lease, wait).map(RunReply::Wait),
             RunRequest::RequestEffect(effect) => {
                 kernel.request_effect(lease, effect).and_then(|id| {
                     let Some(Record::Operation(operation)) = self.world.row(&Key::Operation(id))
@@ -1115,23 +1113,8 @@ impl Bare {
                         ModelOutcome::OverLimit => RunReply::Refused(RunRefusal::Quiet),
                     })
             }
-            RunRequest::JobRead { job, from, max: 0 } => {
-                let _ = from;
-                kernel.jobs(task).map(|jobs| {
-                    let found = jobs.into_iter().find(|report| report.job == job);
-                    found.map_or(RunReply::Refused(RunRefusal::Invalid), |report| {
-                        RunReply::Presence(report.presence)
-                    })
-                })
-            }
-            RunRequest::JobRead { job, from, max } => {
-                let max = usize::try_from(max).unwrap_or(usize::MAX);
-                kernel
-                    .job_log(lease, job, from, max)
-                    .map(|read| RunReply::JobLog {
-                        bytes: read.bytes,
-                        next: read.next,
-                    })
+            RunRequest::RegisterWait(_) | RunRequest::JobRead { .. } => {
+                panic!("the task script asks no wait registration and no job read")
             }
         };
         Ok(answered.unwrap_or_else(|error| RunReply::Refused(refusal(&error))))

@@ -10,8 +10,9 @@ use tod_core::records::{
 use tod_core::trace::{Manifest, TraceContext, TraceError, TraceLabel, run_entry_id};
 use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy};
 
+use crate::gate::chain_reads;
 use crate::trace::{Written, kind_only};
-use crate::{Kernel, KernelError};
+use crate::{DenialKind, Kernel, KernelError};
 
 const NOTHING: Cost = Cost::from_billionths(0);
 
@@ -115,6 +116,10 @@ impl Kernel {
         charged: &mut Cost,
     ) -> Result<ModelOutcome, KernelError> {
         let (task, _) = self.running(lease)?;
+        let chain = self.scope_chain(task.scope, &mut Vec::new())?;
+        if !chain.is_some_and(|chain| chain_reads(&chain, task.compartment)) {
+            return Err(KernelError::Denied(DenialKind::Read));
+        }
         let checkpoint = run_entry_id(run, TraceLabel::Checkpoint, 0);
         if !self.run_entry(checkpoint, &task, run, TraceLabel::Checkpoint)? {
             return Err(KernelError::NotFound(Key::TraceEntry(checkpoint)));
