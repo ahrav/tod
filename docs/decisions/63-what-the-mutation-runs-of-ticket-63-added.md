@@ -36,10 +36,14 @@ caught, 96 missed, 6 timed out, 133 unviable.
   fields `state`, `exposed` and `read_private` deleted from its task. Three wrong stores,
   `Fault::TaskKeepsItsFirst` over `Kept::State`, `Kept::Exposed` and `Kept::ReadPrivate`, keep one field of a
   held task at its first value, and the first suite refuses each at that fixture.
-- Five are equivalent: each deletes one arm of `IndexEntry::rows`, which gives `State::matching` the least key
+- Ten are equivalent. Five delete one arm of `IndexEntry::rows`, which gives `State::matching` the least key
   of the entry's kind as the start of its walk. With no start the walk begins at the store's first key, and
-  `skip_while` drops every key of an earlier kind, so `matching` yields the same rows in the same order.
-- Ninety-one stand in the code of the two record store suites, between `conformance` and the file's test
+  `skip_while` drops every key of an earlier kind, so `matching` yields the same rows in the same order. Five
+  read `|` as `^` between operands that share no bit: `Mint::draw` joins a run shifted left by 16 bits with a
+  `u16` count of draws, and four fixtures join 1 or 2 with `1 << 32` (`put_under_version`,
+  `check_guards_a_key_it_does_not_write`, `fence_passes_the_current_token_only`,
+  `unknown_schema_version_is_invalid`, where `SchemaVersion::INITIAL` is 1).
+- Eighty-six stand in the code of the two record store suites, between `conformance` and the file's test
   module, on lines the ticket leaves as they were. They sit in the functions that mint a suite's rows and
   compute a fixture's bounds, where a mutant changes what a suite puts and a wrong store that the changed suite
   passes would catch it. This ticket diagnosed none of them one by one. They went to the lead with the six
