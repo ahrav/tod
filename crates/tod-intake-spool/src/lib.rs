@@ -169,11 +169,6 @@ impl IntakeSpool {
     /// the application id, the layout step's tables, the base row and the layout number, and a last sync of `dir`
     /// follows it. `create` holds `dir`'s advisory lock exclusively from its first entry to that last sync.
     ///
-    /// A later spool replaces this one for producers once no producer appends here and every source is
-    /// acknowledged through its last position; its `now` must be later than this one's, so its base stands at
-    /// or above every position this spool issued and every cursor a kernel kept from it, and its first
-    /// delivery stands past each.
-    ///
     /// Use a separate, non-nested spool directory with one physical parent. The spool reserves the advisory
     /// lock on `dir`. Close other SQLite clients before opening the first handle or upgrading the adapter.
     /// `create` and `open` resolve the links of `dir`'s parent once and then name each file by its path; the
@@ -565,7 +560,7 @@ impl IntakeSpool {
     /// # The host's order
     ///
     /// 1. The host watches [`IntakeSpool::left`] of each source it feeds, or meets a producer's [`EXHAUSTED`],
-    ///    or meets a refusal of `append` that lasts because of the file's size.
+    ///    or meets a persistent, size-based `append` refusal ([`LOG_FULL`]).
     /// 2. It calls `replacement` on a handle of the newest spool.
     /// 3. It points every producer at the new handle, and each producer appends its kept arrival there under
     ///    the same key, so that every later append goes to the new spool.
@@ -599,8 +594,9 @@ impl IntakeSpool {
         }
         let earlier = self.base.unsigned_abs() >> BASE_SHIFT;
         if millis < earlier.saturating_add(2) {
-            let earlier = Timestamp::from_millis(earlier);
-            return Err(OpenError::NowNotLater { earlier });
+            return Err(OpenError::NowNotLater {
+                earlier: Timestamp::from_millis(earlier),
+            });
         }
         Self::create(dir, now)
     }

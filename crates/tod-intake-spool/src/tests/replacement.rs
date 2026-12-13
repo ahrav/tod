@@ -92,9 +92,10 @@ fn a_source_at_its_last_position_is_served_by_the_replacement() {
     assert_eq!(cursor, at(CEILING), "the drain reaches the ceiling");
     assert_eq!(
         old.acked(&name),
-        old.last(&name),
-        "the old spool is drained"
+        Ok(at(CEILING)),
+        "acked reaches the ceiling"
     );
+    assert_eq!(old.last(&name), Ok(at(CEILING)), "acked equals last");
     assert_eq!(old.left(&name), Ok(0), "the source is exhausted");
     let batch = next.read(&name, cursor, 4).expect("read the replacement");
     assert_eq!(batch.arrivals(), [kept], "the kept arrival alone");
