@@ -19,8 +19,8 @@ use tod_core::predicates::{
     Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    FencingToken, Key, OperationId, OperationState, SourceId, Task, TaskId, TaskState, Timestamp,
-    WaitState, WorkerId,
+    FencingToken, Key, OperationId, OperationState, Position, SourceId, Task, TaskId, TaskState,
+    Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease};
 
@@ -45,6 +45,8 @@ pub const FAULT_BOUND: u32 = 600;
 pub const STORE_START: Timestamp = Timestamp::from_millis(MAX_CLOCK_OFFSET_MS + 1);
 
 pub mod witness {
+    /// An applied commit advances a source's stored cursor to or before its last push, so the advance covers a
+    /// delivery.
     pub const ROW_1_STORED: &str = "row1.stored";
     pub const ROW_1_ACKED: &str = "row1.acked";
     pub const ROW_2: &str = "row2";
@@ -194,6 +196,9 @@ pub(crate) struct Hooks {
     /// Counts the oracle's snapshots as the engine builds them.
     #[cfg(test)]
     pub(crate) built: Option<Arc<AtomicU64>>,
+    /// Tests can upgrade the `Weak<Run>` before the run's first step.
+    #[cfg(test)]
+    pub(crate) run: Option<Arc<Mutex<Weak<Run>>>>,
 }
 
 /// The engine of one run: the one value behind every wrapper of the run's slots.
@@ -267,7 +272,6 @@ pub(crate) fn execute(
     oracle: Oracle,
     hooks: Hooks,
 ) -> (Report, Weak<Run>) {
-    eprintln!("tod-sim: case {case} seed {seed}");
     let Scenario {
         slots,
         fixture,
@@ -322,7 +326,13 @@ pub(crate) fn execute(
         liveness_bound,
         hooks,
     });
+    #[cfg(test)]
+    if let Some(handle) = &run.hooks.run {
+        *hold(handle, "the test's run handle") = Arc::downgrade(&run);
+    }
     let driven = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        // If `eprintln!` fails to write the banner to stderr, the report records `FailureId::Panic`.
+        eprintln!("tod-sim: case {case} seed {seed}");
         run.drive(slots, streams.workloads, words);
     }));
     if let Err(payload) = driven {
@@ -714,6 +724,16 @@ impl Run {
                 lone && event.correlation_id.is_none() && event.task == Some(task)
             })
         })
+    }
+
+    /// The in-memory intake numbers each source's pushes from 1, so the delivery count through `position` equals
+    /// `position` exactly when that push exists.
+    fn delivered(&self, source: &SourceId, position: u64) -> bool {
+        let Some(at) = Position::new(position) else {
+            return false;
+        };
+        let through = self.world.host().intake().delivered_through(source, at);
+        u64::try_from(through.len()).is_ok_and(|count| count == position)
     }
 
     /// The source positions that the call may move, read just before it reaches its adapter.
@@ -1124,7 +1144,14 @@ impl Engine for Run {
         let lone = intake
             && puts.iter().any(|key| matches!(key, Key::Event(_)))
             && self.scan(RecordKind::Task).is_empty();
-        let positions = self.positions(call);
+        let positions: Vec<_> = self
+            .positions(call)
+            .into_iter()
+            .map(|(source, now)| {
+                let delivered = call.method != Method::Ack && self.delivered(&source, now);
+                (source, now, delivered)
+            })
+            .collect();
         let (fence, rules) = {
             let mut core = self.core();
             core.plan.outcome(slot, outcome);
@@ -1143,7 +1170,7 @@ impl Engine for Run {
             }
             core.committed[at] = applied;
             let earlier = std::mem::take(&mut core.positions[at]);
-            for (source, now) in positions {
+            for (source, now, delivered) in positions {
                 let moved = earlier
                     .iter()
                     .any(|(seen, then)| *seen == source && *then < now);
@@ -1155,7 +1182,7 @@ impl Engine for Run {
                     if core.lost_acks.remove(&source) {
                         core.count(witness::ACK_AGAIN);
                     }
-                } else {
+                } else if delivered {
                     core.count(witness::ROW_1_STORED);
                 }
             }
