@@ -1273,25 +1273,29 @@ mod tests {
             ..Week::default()
         };
         assert_eq!(wakes(&week, false), steps);
-        let heartbeat = wakes(&week, true);
-        let day_0: Vec<u64> = heartbeat.iter().copied().take(5).collect();
-        let minutes = [OPEN, 7 * 60 + 30, 8 * 60, 8 * 60 + 30, 8 * 60 + 40];
-        assert_eq!(day_0, minutes.map(|m| at(0, m)));
+        let beats = [
+            450, 480, 510, 540, 570, 600, 630, 660, 690, 720, 750, 780, 810, 840, 870, 900, 930,
+            960, 990, 1020, 1050, 1080, 1110, 1140, 1170, 1200, 1230, 1260, 1290, 1320,
+        ];
+        let day_0 = [
+            420, 450, 480, 510, 520, 540, 570, 600, 630, 660, 690, 720, 750, 780, 810, 840, 870,
+            900, 930, 960, 990, 1020, 1050, 1080, 1110, 1140, 1170, 1200, 1230, 1260, 1290, 1320,
+        ];
+        let day_3 = [
+            450, 480, 510, 540, 570, 600, 630, 660, 690, 720, 750, 780, 810, 840, 870, 900, 930,
+            960, 990, 1020, 1050, 1080, 1110, 1140, 1170, 1200, 1230, 1260, 1290, 1315, 1320,
+        ];
+        let days: [&[u64]; 7] = [&day_0, &beats, &beats, &day_3, &beats, &beats, &beats];
+        let merged: Vec<u64> = (0..)
+            .zip(days)
+            .flat_map(|(day, minutes)| minutes.iter().map(move |&minute| at(day, minute)))
+            .collect();
         assert_eq!(
-            heartbeat.len(),
-            4 + 30 * DAYS as usize - 1,
-            "07:30 to 22:00 is 30 beats a day; 08:30 is a step too"
+            wakes(&week, true),
+            merged,
+            "30 beats a day from 07:30 to 22:00, with the steps at 07:00 and 08:40 of day 0 and at 21:55 of \
+             day 3; 08:30 of day 0 is a step and a beat"
         );
-        assert_eq!(heartbeat.last(), Some(&at(DAYS - 1, CLOSE)));
-        assert!(heartbeat.windows(2).all(|pair| pair[0] < pair[1]));
-        for day in 0..DAYS {
-            for minute in (OPEN + 30..=CLOSE).step_by(30) {
-                assert!(
-                    heartbeat.contains(&at(day, minute)),
-                    "a beat at {minute} of day {day}"
-                );
-            }
-        }
     }
 
     #[test]
