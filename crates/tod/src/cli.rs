@@ -36,7 +36,15 @@ impl Command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Usage;
 
-pub const USAGE: &str = "usage: tod status|pause|resume <root> | tod cancel <root> <task id>";
+pub const USAGE: &str = "usage: tod status|pause|resume <root> | tod cancel <root> <task id of 32 lowercase hexadecimal digits>";
+
+impl std::fmt::Display for Usage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(USAGE)
+    }
+}
+
+impl std::error::Error for Usage {}
 
 /// `parse` takes the arguments after the program's name.
 ///
@@ -67,7 +75,6 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Usage>
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
     use std::path::PathBuf;
 
     use tod_core::records::{TaskId, Timestamp};
@@ -98,9 +105,28 @@ mod tests {
         for (line, command) in cases {
             assert_eq!(parse(line), Ok(command));
         }
+    }
+
+    /// A root outside UTF-8 parses as it stands; a command word or an id outside UTF-8 is usage.
+    #[cfg(unix)]
+    #[test]
+    fn raw_arguments_keep_their_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
         let raw = PathBuf::from(OsString::from_vec(vec![b'r', 0xff]));
         let line = vec![OsString::from("status"), raw.clone().into_os_string()];
         assert_eq!(parse(line), Ok(Command::Status { root: raw }));
+        let lines = [
+            vec![OsString::from_vec(vec![0xff]), OsString::from("r")],
+            vec![
+                OsString::from("cancel"),
+                OsString::from("r"),
+                OsString::from_vec(vec![0xff; 32]),
+            ],
+        ];
+        for line in lines {
+            assert_eq!(parse(line.clone()), Err(Usage), "{line:?}");
+        }
     }
 
     #[test]
@@ -119,12 +145,6 @@ mod tests {
             args(&["cancel", "r", &id[1..]]),
             args(&["cancel", "r", &id.to_uppercase()]),
             args(&["cancel", "r", &id, "x"]),
-            vec![OsString::from_vec(vec![0xff]), OsString::from("r")],
-            vec![
-                OsString::from("cancel"),
-                OsString::from("r"),
-                OsString::from_vec(vec![0xff; 32]),
-            ],
         ];
         for line in lines {
             assert_eq!(parse(line.clone()), Err(Usage), "{line:?}");
