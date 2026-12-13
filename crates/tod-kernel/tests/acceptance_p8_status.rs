@@ -172,8 +172,11 @@ mod acceptance {
                 world.pending(&healthy, &format!("held {n}"), world.ago(n));
             }
             let failure = IntakeFailure::new(world.ago(failed), PortError::new(kind, "down"));
-            world.edit(&failing, |cursor| cursor.last_failure = Some(failure));
             let last = world.ago(STALE_AFTER_MS + late);
+            world.edit(&failing, |cursor| {
+                cursor.last_failure = Some(failure);
+                cursor.checked_at = Some(last);
+            });
             world.edit(&stale, |cursor| cursor.checked_at = Some(last));
             let mut store = Scope::store(world.now());
             store.paused_at = Some(world.now());
@@ -189,19 +192,28 @@ mod acceptance {
                 onset: world.now(),
                 expected,
             };
+            let onset = Timestamp::from_millis(last.as_millis() + STALE_AFTER_MS);
+            let down = Alert::StaleIntake {
+                source: failing.clone(),
+                onset,
+            };
             let late = Alert::StaleIntake {
                 source: stale.clone(),
-                onset: Timestamp::from_millis(last.as_millis() + STALE_AFTER_MS),
+                onset,
             };
             let alerts = vec![
                 StandingAlert::new(pause(0), false),
+                StandingAlert::new(down.clone(), false),
                 StandingAlert::new(late.clone(), false),
             ];
-            assert_eq!(status.alerts, alerts, "the pause's alert stands first");
+            let rule = "the pause's alert stands first, and a source whose reads fail after an old good check \
+                        reads unreadable beside its stale-intake alert";
+            assert_eq!(status.alerts, alerts, "{rule}");
             world.rig.put(Record::Scope(Scope::store(world.now())));
             world.rig.put(Record::Scope(store));
             let alerts = vec![
                 StandingAlert::new(pause(2), false),
+                StandingAlert::new(down, false),
                 StandingAlert::new(late, false),
             ];
             let rule = "the pause's alert takes the stored version less one";
@@ -225,12 +237,33 @@ mod acceptance {
             .map(|(name, scope)| world.source(name, scope));
             let status = world.status();
             assert_eq!(status.paused_at, None, "a chain's pause is no store pause");
+            assert_eq!(status.alerts, Vec::new(), "a chain's pause raises no alert");
             for source in [&inside, &below] {
                 let rule = "a pause on the cursor's scope or an ancestor reads paused";
                 assert_eq!(find(&status, source).state, SourceState::Paused, "{rule}");
             }
             for source in [&outside, &world.rig.source] {
                 assert_eq!(find(&status, source).state, SourceState::Quiet);
+            }
+            let missing = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let lost = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let mut adrift = world.rig.scope_record(lost, Some(missing), &[lost]);
+            adrift.paused_at = Some(world.now());
+            world.rig.put(Record::Scope(adrift));
+            let unresolved = [("orphan", missing), ("adrift", lost)]
+                .map(|(name, scope)| world.source(name, scope));
+            let status = world.status();
+            let rule = "a chain the walk cannot resolve is listed and pauses nothing of its own";
+            for source in &unresolved {
+                assert_eq!(find(&status, source).state, SourceState::Quiet, "{rule}");
+            }
+            let mut store = Scope::store(world.now());
+            store.paused_at = Some(world.now());
+            world.rig.put(Record::Scope(store));
+            let status = world.status();
+            let rule = "the store's pause reaches a chain the walk cannot resolve";
+            for source in &unresolved {
+                assert_eq!(find(&status, source).state, SourceState::Paused, "{rule}");
             }
             let (stale, unreadable, busy, quiet) = (
                 HealthState::Stale,
@@ -310,6 +343,50 @@ mod acceptance {
                     "each condition follows the store's time"
                 );
             }
+
+            let (rig, hooked) = Rig::over(Hooked::over);
+            rig.observer().advance(10 * STALE_AFTER_MS);
+            let now = rig.observer().now().unwrap();
+            let Record::SourceCursor(mut checked) = rig
+                .row(&Key::SourceCursor(rig.source.clone()))
+                .into_record()
+            else {
+                panic!("the rig's cursor")
+            };
+            checked.checked_at = Some(now);
+            hooked.after_read(peer_put(&rig, Record::SourceCursor(checked)));
+            let status = rig.kernel.status().unwrap();
+            let rule = "a good check that lands after the page read judges the stale condition";
+            assert_eq!(hooked.ran().after_read, 1, "{rule}");
+            let one = find(&status, &rig.source);
+            assert_eq!(one.health.checked_at, Some(now), "{rule}");
+            assert_eq!(one.state, SourceState::Quiet, "{rule}");
+            assert_eq!(status.alerts, Vec::new(), "{rule}");
+
+            let (rig, hooked) = Rig::over(Hooked::over);
+            rig.observer().advance(10 * STALE_AFTER_MS);
+            let at = rig.observer().now().unwrap();
+            let Record::SourceCursor(mut edge) = rig
+                .row(&Key::SourceCursor(rig.source.clone()))
+                .into_record()
+            else {
+                panic!("the rig's cursor")
+            };
+            edge.checked_at = Some(Timestamp::from_millis(at.as_millis() - STALE_AFTER_MS));
+            rig.put(Record::SourceCursor(edge));
+            let clock = rig.worker_store();
+            hooked.before_read(move || clock.advance(1));
+            let status = rig.kernel.status().unwrap();
+            let rule = "every condition is judged at the one reading taken first";
+            assert_eq!(hooked.ran().before_read, 1, "{rule}");
+            assert_eq!(status.at, at, "{rule}");
+            let one = find(&status, &rig.source);
+            assert_eq!(
+                one.health.state,
+                HealthState::Stale,
+                "{rule}: the health answer reads later"
+            );
+            assert_eq!(status.alerts, Vec::new(), "{rule}");
         }
 
         #[test]
@@ -351,7 +428,7 @@ mod acceptance {
             let first = world.pending(&source, "first", world.now());
             let onset = Timestamp::from_millis(world.now().as_millis() + threshold);
             world.observer().advance(gap);
-            world.pending(&source, "second", world.now());
+            let second = world.pending(&source, "second", world.now());
             world.observer().advance(threshold + 1);
             let raised = world.rig.kernel.raise_alerts(&source).unwrap();
             let note = Alert::OldWork {
@@ -367,6 +444,14 @@ mod acceptance {
                 status.alerts, standing,
                 "the onset stored on the cursor, as recorded"
             );
+            assert_eq!(world.commits(), commits, "the read commits nothing");
+            world.handle(second);
+            let commits = world.commits();
+            let status = world.status();
+            let rule = "a stored onset whose backlog has drained raises no alert";
+            assert_eq!(status.alerts, Vec::new(), "{rule}");
+            assert!(world.cursor(&source).pending_alert_at.is_some(), "{rule}");
+            assert_eq!(find(&status, &source).health.pending, 0, "{rule}");
             assert_eq!(world.commits(), commits, "the read commits nothing");
 
             let world = World::new(STALE_AFTER_MS);
@@ -409,9 +494,9 @@ mod acceptance {
                     format!("{head}-{n}")
                 })
                 .collect();
-            let world = World::new(0);
             let mut order = names.clone();
             stream.shuffle(&mut order);
+            let world = World::new(0);
             for name in &order {
                 world.source(name, world.rig.scope);
             }

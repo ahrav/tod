@@ -7,6 +7,8 @@
 //! valid commit on the handle return `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/decisions/` records the rules
 //! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate". commentlint: allow(JUDGE)
 
+use std::borrow::Cow;
+
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, named_params, params};
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -67,6 +69,8 @@ const ENTRY_PARAMS: [&str; 12] = [
     ":claimable_from",
     ":open_wait_deadline",
 ];
+/// The page of `IndexEntry::Source`, which every cursor holds, answered from the primary key. It binds the same
+/// five values as a column's page, so `?1` stands unused and `?2` to `?5` keep their roles.
 const SOURCES: &str = "SELECT key, version, body FROM main.record WHERE kind = ?2 AND ?3 <= ?2 AND key > ?4 \
     ORDER BY key LIMIT ?5";
 const RAISE_MARK: &str = "UPDATE main.meta SET clock_mark = ?1 WHERE id = 1 AND clock_mark < ?1";
@@ -80,7 +84,9 @@ struct Columns {
 }
 
 /// The named parameter of `entry`'s column and the value it stores. A time column holds the 8 big-endian bytes
-/// of its milliseconds, so byte order is time order.
+/// of its milliseconds, so byte order is time order. `None` names an entry that every record of its kind holds,
+/// `IndexEntry::Source`: a put stores no column for it, and a read pages the primary key of the kind, since
+/// `checked` answers a returned row that lacks the entry as damage.
 fn column(entry: &IndexEntry) -> Option<(&'static str, Vec<u8>)> {
     Some(match entry {
         IndexEntry::Delivery(delivery) => (":delivery", delivery.to_bytes()),
@@ -567,6 +573,17 @@ fn after_bytes(after: Option<Key>) -> Vec<u8> {
     after.map(|key| key.to_bytes()).unwrap_or_default()
 }
 
+/// `sql` with its key bound made inclusive where `after` is zero-length, so a first page starts at the least key
+/// and a stored zero-length key reaches `checked`, which answers it as damage. A key of the read's kind is never
+/// zero-length, so a continuation keeps its exclusive bound.
+fn from_after<'a>(sql: &'a str, after: &[u8]) -> Cow<'a, str> {
+    if after.is_empty() {
+        Cow::Owned(sql.replacen(" key > ?", " key >= ?", 1))
+    } else {
+        Cow::Borrowed(sql)
+    }
+}
+
 fn limit(limit: PageLimit) -> i64 {
     i64::try_from(limit.get()).unwrap_or(i64::MAX)
 }
@@ -623,8 +640,9 @@ impl RecordStore for SqliteStore {
         let after = after_bytes(after.map(Key::Event));
         let bound = params![correlation.to_bytes(), kind.code(), after, limit(page)];
         let wanted = IndexEntry::PendingCorrelation(correlation);
+        let sql = from_after(BY_CORRELATION, &after);
         self.settled()
-            .rows(kind, BY_CORRELATION, bound, Wanted::Entry(&wanted))
+            .rows(kind, &sql, bound, Wanted::Entry(&wanted))
     }
 
     fn open_waits_of_task(
@@ -635,17 +653,19 @@ impl RecordStore for SqliteStore {
     ) -> Result<Vec<Versioned>, PortError> {
         let kind = RecordKind::Wait;
         let after = after_bytes(after.map(Key::Wait));
+        let sql = from_after(OPEN_WAITS, &after);
         let bound = params![task.to_bytes(), kind.code(), after, limit(page)];
         self.settled().rows(
             kind,
-            OPEN_WAITS,
+            &sql,
             bound,
             Wanted::Entry(&IndexEntry::OpenWaitTask(task)),
         )
     }
 
-    /// `entry`'s column and index answer the read. The cursor compares by kind first: one of an earlier kind
-    /// binds a zero-length key, which every key follows, and one of a later kind fails `?3 <= ?2`.
+    /// `entry`'s column and index answer the read, and the primary key answers `IndexEntry::Source`, which has
+    /// no column. The cursor compares by kind first: one of an earlier kind binds a zero-length key under an
+    /// inclusive bound, which every key meets, and one of a later kind fails `?3 <= ?2`.
     fn records_with(
         &self,
         entry: &IndexEntry,
@@ -669,6 +689,7 @@ impl RecordStore for SqliteStore {
             Some(key) => (key.kind().code(), Vec::new()),
             None => (kind.code(), Vec::new()),
         };
+        let sql = from_after(&sql, &after_key);
         let bound = params![value, kind.code(), after_kind, after_key, limit(page)];
         self.settled().rows(kind, &sql, bound, Wanted::Entry(entry))
     }

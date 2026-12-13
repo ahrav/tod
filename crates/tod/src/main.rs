@@ -25,6 +25,10 @@ fn main() -> ExitCode {
                 Exit::Failed
             }
             Ok(stores) => {
+                // The four commands read the store's clock and no worker clock, draw no entropy, read no
+                // source and send nothing; `no_command_calls_an_unused_port` counts zero calls on each of
+                // these four ports for the four commands. A command that mints ids from the worker's clock or
+                // entropy, or claims a lease, needs host ports in their place first.
                 let ports = Ports {
                     record_store: Arc::new(stores.records),
                     blob_store: Arc::new(stores.blobs),

@@ -16,8 +16,9 @@ The read, in order: the store's clock once, which is `at` and judges every age a
 once, for `paused_at` and the pause's alert, built with `expected` set to the stored record's version less one; every
 page of `IndexEntry::Source`; then for each cursor in name order `intake_health` as it stands, the chain's pause
 through `judged_chain`, the helper `bind` uses, with the store's scope as read once, and the two cursor conditions
-through `conditions`, the function `raise_alerts` uses, from the page's row and the health answer's oldest pending
-time; then, for each condition that holds, a read of the note at its id, where an id out of range reads as not
+through `conditions`, the function `raise_alerts` uses, from the health answer's last good check and oldest pending
+time and the page's row for the cursor's creation, its two bounds and its stored old-work onset, so the alert and the
+printed check age rest on one check; then, for each condition that holds, a read of the note at its id, where an id out of range reads as not
 recorded. An old-work alert takes the onset stored in `pending_alert_at` where it is set. `alerts` holds the pause's
 alert first, then each source's stale-intake and old-work alerts in name order. The read commits nothing and calls no
 `scan`.

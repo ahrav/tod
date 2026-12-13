@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 autobenches = false
-description = "Tod's binary and library: the wiring of the two stores, the fixed event mix, the footprint it takes in, and the bench targets of the six measures."
+description = "Tod's binary and library: the operator's commands status, pause, resume and cancel, the wiring of the two stores, the fixed event mix, the footprint it takes in, and the bench targets of the six measures."
 
 [package.metadata.tod]
 layer = "bin"

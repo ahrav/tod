@@ -25,8 +25,9 @@ use tod_core::records::{
     Alert, Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost,
     DeliveryId, DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, IntakeFailure,
     Key, Note, Operation, OperationId, Position, Receipt, Scope, ScopeId, Serves, SourceCursor,
-    SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
+    SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
+use tod_kernel::Kernel;
 
 fn seed() -> u64 {
     match std::env::var("TOD_SEED") {
@@ -67,15 +68,76 @@ impl Stream {
 
 type Hook = Box<dyn FnOnce() + Send>;
 
-struct NoScan(InMemoryRecordStore, std::sync::Mutex<Option<Hook>>);
+/// The read faults a `NoScan` handle holds: the count of calls to pass before a `get`, or a read of
+/// `IndexEntry::Source`, answers `Unavailable`, and the count of faults that fired.
+#[derive(Default)]
+struct Faults {
+    gets: Option<usize>,
+    sources: Option<usize>,
+    fired: usize,
+}
+
+/// `true` where the armed count has run out, which disarms it; each passed call lowers it by one.
+fn due(armed: &mut Option<usize>) -> bool {
+    match armed {
+        Some(0) => {
+            *armed = None;
+            true
+        }
+        Some(left) => {
+            *left -= 1;
+            false
+        }
+        None => false,
+    }
+}
+
+/// A handle whose `scan` fails the case, with one hook that runs before its next commit, one that runs before
+/// its next `get`, and its read faults.
+struct NoScan(
+    InMemoryRecordStore,
+    std::sync::Mutex<Option<Hook>>,
+    std::sync::Mutex<Option<Hook>>,
+    std::sync::Mutex<Faults>,
+);
 
 impl NoScan {
     fn over(handle: InMemoryRecordStore) -> Self {
-        Self(handle, std::sync::Mutex::new(None))
+        Self(
+            handle,
+            std::sync::Mutex::new(None),
+            std::sync::Mutex::new(None),
+            std::sync::Mutex::new(Faults::default()),
+        )
+    }
+
+    fn fail_get_after(&self, passed: usize) {
+        self.3.lock().unwrap().gets = Some(passed);
+    }
+
+    fn fail_source_read_after(&self, passed: usize) {
+        self.3.lock().unwrap().sources = Some(passed);
+    }
+
+    fn faults_fired(&self) -> usize {
+        self.3.lock().unwrap().fired
+    }
+
+    fn fault(&self, pick: fn(&mut Faults) -> &mut Option<usize>) -> Result<(), PortError> {
+        let mut faults = self.3.lock().unwrap();
+        if due(pick(&mut faults)) {
+            faults.fired += 1;
+            return Err(PortError::new(PortErrorKind::Unavailable, "an armed fault"));
+        }
+        Ok(())
     }
 
     fn before_commit(&self, hook: impl FnOnce() + Send + 'static) {
         *self.1.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn before_get(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.2.lock().unwrap() = Some(Box::new(hook));
     }
 }
 
@@ -85,6 +147,11 @@ impl RecordStore for NoScan {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        let hook = self.2.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.fault(|faults| &mut faults.gets)?;
         self.0.get(key)
     }
 
@@ -125,6 +192,9 @@ impl RecordStore for NoScan {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        if *entry == IndexEntry::Source {
+            self.fault(|faults| &mut faults.sources)?;
+        }
         self.0.records_with(entry, after, limit)
     }
 
@@ -215,6 +285,31 @@ fn scope_record(id: ScopeId, at: Timestamp) -> Scope {
     let authority = Authority::empty().with_read(compartment);
     let budget = Budget::capped_at(Cost::from_billionths(1));
     Scope::new(id, authority, budget, compartment, at)
+}
+
+/// Standard output that refuses every write, or that takes each write and refuses the flush.
+struct Broken {
+    flush: bool,
+}
+
+impl std::io::Write for Broken {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.flush {
+            Ok(bytes.len())
+        } else {
+            Err(std::io::Error::other("the write is refused"))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::other("the flush is refused"))
+    }
+}
+
+fn paused_scope(at: Timestamp) -> Scope {
+    let mut scope = Scope::store(at);
+    scope.paused_at = Some(at);
+    scope
 }
 
 fn cursor(name: &str, scope: ScopeId, at: Timestamp) -> SourceCursor {
@@ -563,6 +658,70 @@ mod acceptance {
             for line in &lines[3..] {
                 assert_eq!(field(line, "recorded"), "no", "no alert's record stands");
             }
+
+            let far = Timestamp::from_millis((1 << 48) + 2 * HOUR);
+            let mixed = Memory::new(far);
+            let scope = ScopeId::mint(at, 1).unwrap();
+            let mut first = cursor("a-far", scope, at);
+            first.checked_at = Some(Timestamp::from_millis(1 << 48));
+            let mut second = cursor("b-near", scope, at);
+            second.checked_at = Some(Timestamp::from_millis((1 << 48) - 2 * HOUR));
+            let records = vec![
+                Record::Scope(scope_record(scope, at)),
+                Record::SourceCursor(first),
+                Record::SourceCursor(second),
+            ];
+            put(&mixed.records, records);
+            let (exit, out, _) = run(&mixed.ports(mixed.records.worker()), &command);
+            let rule = "a raise that fails for one source stops no later one";
+            assert_eq!(exit, Exit::Failed, "{rule}");
+            let lines: Vec<&str> = out.lines().collect();
+            assert_eq!(lines.len(), 5, "{rule}: {out}");
+            let alerts: Vec<(&str, &str)> = lines[3..]
+                .iter()
+                .map(|line| (field(line, "subject"), field(line, "recorded")))
+                .collect();
+            assert_eq!(alerts, [("a-far", "no"), ("b-near", "yes")], "{rule}");
+            assert_eq!(
+                notes(&mixed.records).len(),
+                1,
+                "{rule}: the later note stands"
+            );
+
+            for passed in [0, 1] {
+                let failing = Memory::new(at);
+                let mut stale = cursor("stale", scope, at);
+                stale.checked_at = Some(earlier(at, HOUR + late));
+                let records = vec![
+                    Record::Scope(scope_record(scope, at)),
+                    Record::SourceCursor(stale),
+                ];
+                put(&failing.records, records);
+                let reading = Arc::new(NoScan::over(failing.records.worker()));
+                reading.fail_source_read_after(passed);
+                let mut ports = failing.ports(failing.records.worker());
+                ports.record_store = reading.clone();
+                let (exit, out, err) = run(&ports, &command);
+                let rule = format!("a status read that fails after {passed} reads prints no line");
+                assert_eq!(reading.faults_fired(), 1, "{rule}");
+                assert_eq!(exit, Exit::Failed, "{rule}");
+                assert_eq!(out, "", "{rule}");
+                assert_eq!(err, "tod status: the status read failed\n", "{rule}");
+                let rule = format!("{rule}, and a note the run committed first stands");
+                assert_eq!(notes(&failing.records).len(), passed, "{rule}");
+            }
+
+            for flush in [false, true] {
+                let quiet = Memory::new(at);
+                let mut broken = Broken { flush };
+                let mut err = Vec::new();
+                let ports = quiet.ports(quiet.records.worker());
+                let exit = operator::run(&command, &ports, &mut broken, &mut err);
+                let rule = format!("a failed write to standard output, at the flush: {flush}");
+                assert_eq!(exit, Exit::Failed, "{rule}");
+                let err = String::from_utf8(err).unwrap();
+                assert_eq!(err, "tod status: standard output failed\n", "{rule}");
+            }
         }
 
         #[test]
@@ -622,47 +781,65 @@ mod acceptance {
             let at = Timestamp::from_millis(stream.between(1, 1 << 47));
             let step = stream.between(1, HOUR);
             let memory = Memory::new(at);
-            let handle = memory.records.worker();
+            let handle = NoScan::over(memory.records.worker());
             let paused = Header {
                 at,
                 paused_at: Some(at),
             };
-            let pause = |handle: &InMemoryRecordStore| operator::pause(handle, &*memory.blobs);
+            let pause = |handle: &NoScan| operator::pause(handle, &*memory.blobs);
             let alert = |expected| Alert::Pause {
                 scope: ScopeId::STORE,
                 onset: at,
                 expected,
             };
+            let text = alert(0).text().as_bytes();
+            let compartment = CompartmentId::of(ScopeId::STORE);
+            let hash = ContentHash::of(text);
+            let (blobs, seen) = (memory.blobs.clone(), Arc::new(AtomicUsize::new(0)));
+            let saw = seen.clone();
+            handle.before_commit(move || {
+                let stored = blobs.get(compartment, &ContentHash::of(text)).unwrap();
+                assert_eq!(
+                    stored,
+                    Some(text.to_vec()),
+                    "the text stands before the commit"
+                );
+                saw.fetch_add(1, Ordering::SeqCst);
+            });
             assert_eq!(pause(&handle), Ok(paused));
+            assert_eq!(seen.load(Ordering::SeqCst), 1, "the commit's hook ran");
             assert_eq!(
-                handle.commits(),
+                handle.0.commits(),
                 1,
                 "the pause and its alert are one commit"
             );
             let (store, version) = record(&memory.records, Key::Scope(ScopeId::STORE), as_scope);
             assert_eq!((store.paused_at, version), (Some(at), 1));
-            let ids: Vec<_> = notes(&memory.records).iter().map(|note| note.id).collect();
+            let stored = notes(&memory.records);
+            let ids: Vec<_> = stored.iter().map(|note| note.id).collect();
             let rule = "the alert's note under the expected version 0";
             assert_eq!(ids, vec![alert(0).id().unwrap()], "{rule}");
-            let text = alert(0).text().as_bytes();
-            let compartment = CompartmentId::of(ScopeId::STORE);
-            let stored = memory.blobs.get(compartment, &ContentHash::of(text));
+            let rule = "the note names the text's compartment and hash";
             assert_eq!(
-                stored.unwrap(),
-                Some(text.to_vec()),
-                "the alert's text stands"
+                (stored[0].compartment, stored[0].body),
+                (compartment, hash),
+                "{rule}"
             );
 
             let rule = "a pause while paused prints the stored time";
             assert_eq!(pause(&handle), Ok(paused), "{rule}");
-            assert_eq!(handle.commits(), 1, "a pause while paused makes no commit");
+            assert_eq!(
+                handle.0.commits(),
+                1,
+                "a pause while paused makes no commit"
+            );
             let resumed = Header {
                 at,
                 paused_at: None,
             };
             assert_eq!(operator::resume(&handle), Ok(resumed));
             assert_eq!(pause(&handle), Ok(paused), "a pause after a resume");
-            assert_eq!(handle.commits(), 3);
+            assert_eq!(handle.0.commits(), 3);
             let mut ids: Vec<_> = notes(&memory.records).iter().map(|note| note.id).collect();
             let mut expected = vec![alert(0).id().unwrap(), alert(2).id().unwrap()];
             ids.sort();
@@ -676,32 +853,102 @@ mod acceptance {
                 paused_at: Some(at),
             };
             assert_eq!(pause(&handle), Ok(stored), "{rule}");
-            assert_eq!(handle.commits(), 3, "{rule}");
+            assert_eq!(handle.0.commits(), 3, "{rule}");
+            handle.0.kill_after(0);
+            let rule = "a resume whose commit the store refuses fails and the pause stands";
+            assert!(operator::resume(&handle).is_err(), "{rule}");
+            let (store, _) = record(&memory.records, Key::Scope(ScopeId::STORE), as_scope);
+            assert_eq!(store.paused_at, Some(at), "{rule}");
+
+            for advance in [0, step] {
+                let raced = Memory::new(at);
+                let racing = NoScan::over(raced.records.worker());
+                let peer = NoScan::over(raced.records.worker());
+                let (blobs, clock) = (raced.blobs.clone(), raced.records.worker());
+                racing.before_commit(move || {
+                    clock.advance(advance);
+                    assert!(
+                        operator::pause(&peer, &*blobs).is_ok(),
+                        "the other pause lands"
+                    );
+                });
+                let won = Header {
+                    at: later(at, advance),
+                    paused_at: Some(later(at, advance)),
+                };
+                let rule = format!(
+                    "a pause that loses to another {advance} ms later reads again and prints the stored time"
+                );
+                assert_eq!(operator::pause(&racing, &*raced.blobs), Ok(won), "{rule}");
+                assert_eq!(racing.0.commits(), 0, "{rule}");
+                assert_eq!(notes(&raced.records).len(), 1, "{rule}");
+                let (store, version) = record(&raced.records, Key::Scope(ScopeId::STORE), as_scope);
+                assert_eq!((store.paused_at, version), (won.paused_at, 1), "{rule}");
+            }
+
+            for resumes in [true, false] {
+                let skewed = Memory::new(at);
+                let reading = NoScan::over(skewed.records.worker());
+                let peer = NoScan::over(skewed.records.worker());
+                let blobs = skewed.blobs.clone();
+                reading.before_get(move || {
+                    peer.0.advance(step);
+                    assert!(operator::pause(&peer, &*blobs).is_ok(), "the peer pauses");
+                    if resumes {
+                        assert!(operator::resume(&peer).is_ok(), "the peer resumes");
+                    }
+                });
+                let now = later(at, step);
+                let rule = format!(
+                    "a pause reads the store's time after the scope it updates, the peer resumed: {resumes}"
+                );
+                let header = operator::pause(&reading, &*skewed.blobs).unwrap();
+                assert_eq!(
+                    header,
+                    Header {
+                        at: now,
+                        paused_at: Some(now)
+                    },
+                    "{rule}"
+                );
+                let (store, version) =
+                    record(&skewed.records, Key::Scope(ScopeId::STORE), as_scope);
+                let (versions, commits) = if resumes { (3, 1) } else { (1, 0) };
+                assert_eq!((store.paused_at, version), (Some(now), versions), "{rule}");
+                assert_eq!(reading.0.commits(), commits, "{rule}");
+                let onsets: Vec<_> = notes(&skewed.records)
+                    .iter()
+                    .map(|note| note.created_at)
+                    .collect();
+                assert!(
+                    onsets.iter().all(|onset| *onset >= now),
+                    "{rule}: {onsets:?}"
+                );
+            }
 
             let raced = Memory::new(at);
             let racing = NoScan::over(raced.records.worker());
-            let (peer, blobs) = (raced.records.worker(), raced.blobs.clone());
-            let clock = raced.records.worker();
+            assert!(operator::pause(&racing, &*raced.blobs).is_ok());
+            let peer = NoScan::over(raced.records.worker());
+            let blobs = raced.blobs.clone();
             racing.before_commit(move || {
-                clock.advance(step);
+                assert!(operator::resume(&peer).is_ok(), "the peer resumes");
                 assert!(
                     operator::pause(&peer, &*blobs).is_ok(),
-                    "the other pause lands"
+                    "the peer pauses again"
                 );
             });
-            let won = Header {
-                at: later(at, step),
-                paused_at: Some(later(at, step)),
-            };
-            let rule = "a pause that loses to another reads again and prints the stored time";
-            assert_eq!(operator::pause(&racing, &*raced.blobs), Ok(won), "{rule}");
-            assert_eq!(notes(&raced.records).len(), 1, "{rule}");
+            let rule =
+                "a resume that loses to another writer reads again and lifts the newer pause";
+            assert_eq!(operator::resume(&racing), Ok(resumed), "{rule}");
+            let (store, version) = record(&raced.records, Key::Scope(ScopeId::STORE), as_scope);
+            assert_eq!((store.paused_at, version), (None, 4), "{rule}");
 
             let taken = Memory::new(at);
             let first = alert(0).note(ScopeId::STORE, CompartmentId::of(ScopeId::STORE), at);
             put(&taken.records, vec![Record::Note(first.unwrap())]);
             let before = every_record(&taken.records);
-            let handle = taken.records.worker();
+            let handle = NoScan::over(taken.records.worker());
             let refused = operator::pause(&handle, &*taken.blobs).unwrap_err();
             let rule = "a note at the alert's id ends the pause at once";
             assert_eq!(
@@ -719,30 +966,77 @@ mod acceptance {
                 } else {
                     scope.scope = ScopeId::mint(at, 9).unwrap();
                 }
-                scope.paused_at = Some(at);
-                put(&odd.records, vec![Record::Scope(scope)]);
+                put(&odd.records, vec![Record::Scope(scope.clone())]);
                 let before = every_record(&odd.records);
-                let handle = odd.records.worker();
-                let rule = "a record at the store's scope key that is no store scope is refused";
+                let handle = NoScan::over(odd.records.worker());
+                let rule = "a pause on a record at the store's scope key that is no store scope";
                 assert!(operator::pause(&handle, &*odd.blobs).is_err(), "{rule}");
-                assert!(operator::resume(&handle).is_err(), "{rule}");
                 assert_eq!(
                     every_record(&odd.records),
                     before,
                     "{rule}: nothing is written"
                 );
+                scope.paused_at = Some(at);
+                put(&odd.records, vec![Record::Scope(scope.clone())]);
+                let rule = "a resume lifts every pause the kernel honours";
+                assert_eq!(operator::resume(&handle), Ok(resumed), "{rule}");
+                let (held, _) = record(&odd.records, Key::Scope(ScopeId::STORE), as_scope);
+                scope.paused_at = None;
+                assert_eq!(held, scope, "{rule}, with every other field as stored");
+                let worker = WorkerId::mint(at, 1).unwrap();
+                let status = Kernel::new(odd.ports(odd.records.worker()), worker).status();
+                assert_eq!(status.unwrap().paused_at, None, "{rule}");
             }
 
+            let far = Timestamp::from_millis(1 << 48);
+            let beyond = Memory::new(far);
+            let handle = NoScan::over(beyond.records.worker());
+            let rule = "a pause at a store time past the range of an id writes nothing";
+            assert!(operator::pause(&handle, &*beyond.blobs).is_err(), "{rule}");
+            assert_eq!(every_record(&beyond.records), Vec::new(), "{rule}");
+            let text = Alert::Pause {
+                scope: ScopeId::STORE,
+                onset: far,
+                expected: 0,
+            }
+            .text();
+            let blob = beyond
+                .blobs
+                .get(compartment, &ContentHash::of(text.as_bytes()));
+            assert_eq!(blob.unwrap(), None, "{rule}");
+
             let fresh = Memory::new(at);
-            let other = fresh.records.worker();
+            let other = NoScan::over(fresh.records.worker());
             let rule = "a resume with no pause makes no commit";
             assert_eq!(operator::resume(&other), Ok(resumed), "{rule}");
-            assert_eq!(other.commits(), 0, "{rule}");
-            other.kill_after(0);
+            assert_eq!(other.0.commits(), 0, "{rule}");
+            other.0.kill_after(0);
             let refused = operator::pause(&other, &*fresh.blobs);
-            assert!(refused.is_err(), "the killed store refuses the commit");
+            let unknown = refused
+                .expect_err("the killed store refuses the commit")
+                .to_string();
             let rule = "neither record stands";
             assert_eq!(every_record(&fresh.records), Vec::new(), "{rule}");
+            let rule = "a commit whose outcome is unknown takes its own reason";
+            let named =
+                "the commit's outcome is unknown; tod status shows whether the store is paused";
+            assert_eq!(unknown, named, "{rule}");
+            let killed = NoScan::over(fresh.records.worker());
+            killed.0.kill_after(0);
+            put(&fresh.records, vec![Record::Scope(paused_scope(at))]);
+            let lifted =
+                operator::resume(&killed).expect_err("the killed store refuses the commit");
+            assert_eq!(lifted.to_string(), named, "{rule}");
+            let unread = NoScan::over(fresh.records.worker());
+            unread.fail_get_after(0);
+            let failed = operator::pause(&unread, &*fresh.blobs)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(unread.faults_fired(), 1, "{rule}");
+            assert_eq!(
+                failed, "a store is unavailable",
+                "{rule}: a read before any commit"
+            );
         }
 
         #[test]
@@ -829,6 +1123,12 @@ mod acceptance {
             assert!(!err.contains(empty.to_str().unwrap()), "{rule}: {err}");
             assert!(!err.contains("empty"), "{rule}: {err}");
             fs::remove_dir(&empty).expect("the empty root is removed");
+            let (bare, stores) = case.stores("no-source");
+            drop(stores);
+            let (code, out, _) = Case::run(&bare, "status", None);
+            let rule = "a store with no cursor prints its header alone and exits 0";
+            assert_eq!((code, out.lines().count()), (0, 1), "{rule}: {out}");
+            assert_eq!(field(out.trim_end(), "sources"), "0", "{rule}");
             case.remove(&[scope]);
         }
 

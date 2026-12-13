@@ -849,6 +849,35 @@ fn a_cancel_refuses_an_absent_root_and_a_live_task_at_the_last_token() {
     refused(KernelError::OutOfRange, root);
 }
 
+/// A parent cycle that stored rows hold, a task that is its own parent and two tasks that are each other's
+/// parent, ends the cancel walk with every reached task `Cancelled`. The second read of a root's row panics, so
+/// a walk that comes back to a node fails the case at once.
+#[test]
+fn a_cancel_ends_on_a_stored_parent_cycle() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let created = rig.observer().now().unwrap();
+    let compartment = CompartmentId::of(rig.scope);
+    let mint = || TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let (own, first, second) = (mint(), mint(), mint());
+    let task = |id: TaskId, parent: TaskId| {
+        let mut task = Task::new(id, Serves::Goal, rig.scope, compartment, created);
+        task.parent_task = Some(parent);
+        Record::Task(task)
+    };
+    rig.put(task(own, own));
+    rig.put(task(first, second));
+    rig.put(task(second, first));
+    for root in [own, first] {
+        let key = Key::Task(root);
+        store.before_get(key.clone(), || {});
+        store.before_get(key, move || panic!("the walk reads {root} a second time"));
+        assert_eq!(rig.kernel.cancel_task(root), Ok(()));
+    }
+    for id in [own, first, second] {
+        assert_eq!(rig.task(id).0.state, TaskState::Cancelled, "{id}");
+    }
+}
+
 #[test]
 fn a_token_that_no_claim_granted_is_refused() {
     let rig = Rig::new();

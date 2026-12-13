@@ -8,9 +8,12 @@ read pages it to its end with no `scan`: its work grows with the count of source
 follows the rule of every other entry for a cursor of another kind: a key of an earlier kind starts at the first
 cursor, and one of a later kind returns no record.
 
-The in-memory adapter answers the entry through the walk that answers every entry. The SQLite adapter answers it from
+The in-memory adapter answers the entry through the walk that answers every entry, which starts a first page, and
+the page behind a cursor of an earlier kind, at the least cursor key, the one-byte name `\0`, so the page seeks past
+the rows of earlier kinds; the other in-memory entries still walk their whole kind. The SQLite adapter answers it from
 the primary key `(kind, key)` of the record table: the rows of the cursor kind with a key past the page's cursor, in
-key order, up to the limit. It gains no column, no index and no layout step, and a put stores no column for the
+key order, up to the limit; a first page takes every key of the kind, a zero-length one included, so a damaged key
+reads as damage. It gains no column, no index and no layout step, and a put stores no column for the
 entry; the statement binds the same five values as a column's read, the first of them unused.
 
 The record store's public suite gains one rule function for the entry, since a read of `Source` returns every cursor

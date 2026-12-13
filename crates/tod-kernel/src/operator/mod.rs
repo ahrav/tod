@@ -1,4 +1,5 @@
-//! `raise_alerts` records one note for each observed onset of stale intake or old work.
+//! `raise_alerts` records one note for each observed onset of stale intake or old work, and `Kernel::status`
+//! reads the fleet's states and standing alerts and writes nothing.
 
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{Alert, Key, Note, NoteId, SourceCursor, SourceId, Timestamp};

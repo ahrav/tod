@@ -12,11 +12,11 @@ use rusqlite::Connection;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{
-    CommitError, Expect, PageLimit, Record, RecordKind, RecordStore, Transaction,
+    CommitError, Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore, Transaction,
 };
 use tod_core::records::{
-    CompartmentId, CorrelationId, DeliveryId, DeliveryKey, SchemaVersion, ScopeId, SourceId,
-    Subject, SubjectId, SubjectKind, TaskId, Timestamp,
+    CompartmentId, CorrelationId, DeliveryId, DeliveryKey, Key, SchemaVersion, ScopeId,
+    SourceCursor, SourceId, Subject, SubjectId, SubjectKind, TaskId, Timestamp,
 };
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
 
@@ -406,4 +406,50 @@ fn an_interrupted_read_leaves_the_handle_usable() {
     assert_eq!(store.commit(put(subject(2))), Ok(()), "the handle commits");
     drop(store);
     remove(&dir);
+}
+
+/// A cursor row whose stored key is zero-length answers the first page of `Source`, and the page behind a cursor of
+/// an earlier kind, as damage: `Unavailable` with the handle quarantined, the reply `scan` gives the same row.
+#[test]
+fn an_empty_cursor_key_reads_as_damage() {
+    let at = Timestamp::from_millis(1_700_000_000_000);
+    let scope = ScopeId::mint(at, 1).expect("an id time inside the id range");
+    let source = SourceId::new("feed").expect("a valid source name");
+    let cursor = SourceCursor::new(source, 60_000, scope, CompartmentId::of(scope), at);
+    let earlier = Key::Scope(scope);
+    assert!(
+        earlier.kind() < RecordKind::SourceCursor,
+        "a cursor of an earlier kind"
+    );
+    for after in [None, Some(&earlier)] {
+        let dir = fresh("empty-cursor-key");
+        let (store, _) = adopt(&dir, clock());
+        assert_eq!(
+            store.commit(put(Record::SourceCursor(cursor.clone()))),
+            Ok(())
+        );
+        let page = store.records_with(&IndexEntry::Source, after, PageLimit::MAX);
+        assert_eq!(page.map(|rows| rows.len()), Ok(1), "the stored cursor");
+        drop(store);
+        let code = RecordKind::SourceCursor.code();
+        Connection::open(dir.join(FILE_NAME))
+            .and_then(|peer| {
+                peer.execute_batch(&format!("UPDATE record SET key = x'' WHERE kind = {code}"))
+            })
+            .expect("empty the cursor's key");
+        let (store, _) = adopt(&dir, clock());
+        let read = store
+            .records_with(&IndexEntry::Source, after, PageLimit::MAX)
+            .expect_err("a zero-length key is damage");
+        assert_eq!(read.kind(), PortErrorKind::Unavailable);
+        assert!(store.fault().is_some(), "the damage quarantines the handle");
+        let (scanned, _) = adopt(&dir, clock());
+        let scan = scanned.scan(RecordKind::SourceCursor);
+        assert_eq!(
+            scan.map_err(|error| error.kind()),
+            Err(PortErrorKind::Unavailable)
+        );
+        drop((store, scanned));
+        remove(&dir);
+    }
 }

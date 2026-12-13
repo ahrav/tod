@@ -7,7 +7,8 @@ path, the directory that `stores::open` takes.
 
 Exit 0: the command ran, whatever states it printed. Exit 1: the stores did not open, the task is absent or `Done`, a
 verb failed, or a write to standard output failed, with one line on standard error that names the command and a fixed
-reason, with the id's text for `cancel`; the line holds no path, payload byte or engine text. Exit 2: usage, with
+reason, with the id's text where `cancel` fails at its task (an absent or `Done` task, a failed walk, the read
+after it); the line holds no path, payload byte or engine text. Exit 2: usage, with
 nothing on standard output and the usage line on standard error: no argument, an unknown word, a missing root, an
 extra argument, an id where none is taken, `cancel` with no id, a malformed id, and a word or an id outside UTF-8.
 
@@ -33,9 +34,13 @@ it puts the alert's text into the blob store in the compartment of the store's s
 store's scope with `paused_at` at the store's time, under `Absent` or the version read, and the pause's alert note,
 built by the core's builder with that expected version (0 where the record is absent), under `Absent`. A paused store
 prints the stored time and writes nothing, and a commit that loses to another writer of the store's scope reads again;
-a note that already stands at the alert's id ends the command with exit 1. `resume` refuses the same records as
-`pause`, commits the store's scope with no pause time under the version read, and on a store that is not paused, or
-never was, it writes nothing and exits 0. `cancel <task>` calls `cancel_task`, then reads the task and prints its
+a note that already stands at the alert's id ends the command with exit 1. `resume` reads the store's scope as the
+kernel does, so it lifts every pause the kernel honours, a record that `pause` refuses included, and commits the
+record with no pause time and every other field as stored under the version read; it refuses a record of another
+kind. Each attempt of both reads the store's scope before the store's time, so a pause time is no earlier than a
+pause the read saw. `resume` on a store that is not paused, or
+never was, writes nothing and exits 0. `cancel <task>` calls `cancel_task`, then reads the task and prints its
 line; an absent and a `Done` task leave standard output empty and the store unchanged, and an already `Cancelled`
-task exits 0. A commit whose outcome the store leaves unknown ends `pause` or `resume` with exit 1 and no second
-read; a second `tod pause` prints the stored time where the first one landed.
+task exits 0. A commit whose outcome the store leaves unknown ends `pause` or `resume` with exit 1, no second read and its own
+reason, which names `tod status` as the way to see the pause; a cancel walk that stops on an unavailable store
+or on contention says that it may stand in part; a second `tod pause` prints the stored time where the first one landed.

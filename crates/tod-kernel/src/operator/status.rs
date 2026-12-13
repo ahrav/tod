@@ -101,20 +101,32 @@ impl FleetStatus {
 }
 
 impl Kernel {
-    /// `status` uses one clock reading to evaluate stale-intake and old-work conditions for all sources, and
-    /// leaves stored state unchanged. An old-work alert uses `cursor.pending_alert_at` when set and the onset
-    /// from `conditions` otherwise.
+    /// `status` reads the store's clock once, first, as `at`, judges every stale-intake and old-work condition
+    /// at `at`, and leaves stored state unchanged. `paused_at` is the store's own scope's pause; a pause on a
+    /// scope of a cursor's chain shows in that source's `state` alone. `sources` holds every cursor in the byte
+    /// order of its name, each page as that page's read found it. Each `health` is `intake_health`'s answer from
+    /// its own later reads, and `state` is `SourceState::of` that answer and the chain's pause. The stale
+    /// condition takes the last good check from `health` and the cursor's creation, bound and stored old-work
+    /// onset from the page's row; the old-work onset is `pending_alert_at` where set. The parts come from
+    /// separate reads, so a state word and an alert condition can disagree when a writer commits between them.
+    /// `alerts` holds the store's pause first, then for each source stale intake before old work. `recorded`
+    /// says that the later lookup found a note at the alert's id; an id out of range reads as not recorded.
     ///
     /// # Errors
     ///
-    /// `status` propagates errors from fallible calls, including `intake_health`, and returns
-    /// `KernelError::Unavailable` when `SourceState::of(health.state, judged.paused)` returns `None`.
+    /// The first error of any source ends the read. `Unavailable` for a failed port read, a stored record that
+    /// does not decode, a page whose keys do not rise, or a health state that `SourceState::of` does not know;
+    /// `Contended` where `intake_health` exhausts its retries; `NotFound` where a listed cursor reads absent
+    /// at `intake_health`'s read. A stored intake failure is part of `health`, never an error.
     pub fn status(&self) -> Result<FleetStatus, KernelError> {
         let at = self.now()?;
         let store = self.store_scope()?;
         let paused_at = store.as_ref().and_then(|(scope, _)| scope.paused_at);
         let mut alerts = Vec::new();
         if let (Some(onset), Some((_, version))) = (paused_at, &store) {
+            // `pause` in the package `tod` commits a pause at the version it read plus one, and `resume`
+            // clears it in a further commit, so a standing pause sits one version past the `expected` its id
+            // took. A writer of the store's scope keeps that rule while the pause stands.
             let expected = version.saturating_sub(1);
             let scope = ScopeId::STORE;
             alerts.push(Alert::Pause {
@@ -130,10 +142,12 @@ impl Kernel {
         let mut sources = Vec::with_capacity(cursors.len());
         for cursor in cursors {
             let health = self.intake_health(&cursor.source)?;
-            let judged = self.judged_chain(store.as_ref(), cursor.scope, &mut Vec::new())?;
-            let state = SourceState::of(health.state, judged.paused);
+            let chain = self.judged_chain(store.as_ref(), cursor.scope, &mut Vec::new())?;
+            let state = SourceState::of(health.state, chain.paused);
             let state = state.ok_or(KernelError::Unavailable)?;
-            let held = conditions(&cursor, health.oldest_pending_at, at);
+            let mut judged = cursor.clone();
+            judged.checked_at = health.checked_at;
+            let held = conditions(&judged, health.oldest_pending_at, at);
             let source = cursor.source;
             if let Some(onset) = held.stale {
                 let source = source.clone();
