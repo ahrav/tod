@@ -11,7 +11,8 @@ behind each reply, the file's own function over the raw helpers, or a host role.
 id, environment, arguments, descriptors, working directory and process group, travels in the bytes of a `ModelCall` as the `postcard` form of one
 tuple, decoded to a value that uses every byte. A peer writes only to a descriptor 3 that is a pipe. A scripted
 peer whose reply is missing or fails to decode writes a header of kind 0, so its run ends as `Broken` where the
-script's own exit ends it as `Exited`, and a stalled peer returns once its parent changes. The helper that ends
+script's own exit ends it as `Exited`, and a stalled peer returns once its parent changes or ten
+hang guards of paced sleeps passed. The helper that ends
 a peer with signal 9 ends the process that calls it. The support file names no item of `tod-kernel`.
 
 Every port call of an acceptance case runs on a helper thread under a hang guard of 20 seconds, and a paced

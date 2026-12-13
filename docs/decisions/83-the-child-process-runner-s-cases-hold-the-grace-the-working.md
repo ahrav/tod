@@ -49,3 +49,8 @@ process's exit ends the value's children. The reader of the frame's unit cases g
 frame reader that reads on behind the end of its stream fails the case where it used to spin, and the same
 reader with an error as its end holds that a read error counts as the end of the stream: ahead of a frame's
 first byte it is the peer's end, and inside a frame it is a fault.
+
+A peer left behind. A scratch run of an earlier step left a stalled peer that had run for four hours on the
+host: its host process died before the peer read its parent's id, so the peer recorded the process that
+adopted it, and its stall, which waits for a change of parent, had no end. The stall now also ends behind ten
+hang guards of paced sleeps, a span that no passing case reaches.

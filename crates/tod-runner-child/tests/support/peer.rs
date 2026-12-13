@@ -185,9 +185,14 @@ impl Peer {
         let _ = io::copy(&mut self.input, &mut io::sink());
     }
 
-    /// Reparenting releases the stalled peer on its next parent-id check.
+    /// Reparenting releases the stalled peer on its next parent-id check. A peer whose host died ahead of the
+    /// peer's first parent-id read sees no later change, so the stall also ends behind ten hang guards of paced
+    /// sleeps.
     pub fn stall(&mut self) {
-        while std::os::unix::process::parent_id() == self.parent {
+        for _ in 0..10 * IDLE_BOUND {
+            if std::os::unix::process::parent_id() != self.parent {
+                return;
+            }
             thread::sleep(PACE);
         }
     }
