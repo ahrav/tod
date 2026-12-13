@@ -16,7 +16,7 @@ harness = false
 [[bench]]
 name = "recovery_throughput"
 harness = false
-required-features = ["store-sqlite"]
+required-features = ["store-sqlite", "blob-fs"]
 
 [[bench]]
 name = "oldest_pending_age"

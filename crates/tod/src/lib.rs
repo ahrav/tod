@@ -245,11 +245,10 @@ mod tests {
                     "a measured bench target needs both store features: {name}"
                 );
             } else if name == recovery::MEASURE {
-                let required = list(required.expect("the drain's bench target needs a feature"));
-                let record_store: BTreeSet<&str> = ["store-sqlite"].into();
+                let required = list(required.expect("the drain's bench target needs features"));
                 assert_eq!(
-                    required, record_store,
-                    "the drain's bench target needs the record store's feature: {name}"
+                    required, both,
+                    "the drain's bench target needs both store features for stores::Scratch: {name}"
                 );
             } else {
                 assert_eq!(

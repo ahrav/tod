@@ -4,7 +4,7 @@
 //! target of `recovery_throughput` runs the driver over the SQLite record store on disk, and the driver's test
 //! over the in-memory ports; both run the same checks.
 
-#[cfg(feature = "store-sqlite")]
+#[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 mod disk;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,7 +24,7 @@ use tod_core::records::{
 use tod_core::verbs::{Lease, Step, StepEnd, WaitRequest, WakeContext};
 use tod_kernel::{Kernel, KernelError};
 
-#[cfg(feature = "store-sqlite")]
+#[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub use disk::{bench, on_disk};
 
 pub const MEASURE: &str = "recovery_throughput";

@@ -963,21 +963,40 @@ mod recovery {
         );
     }
 
-    #[cfg(feature = "store-sqlite")]
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
     mod on_disk {
-        use std::fs;
-        use std::path::PathBuf;
+        use std::fs::{self, DirBuilder, Permissions};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+        use std::path::{Path, PathBuf};
         use std::time::{SystemTime, UNIX_EPOCH};
 
         use tod::recovery::on_disk;
 
-        #[test]
-        fn a_run_on_disk_gives_its_line_and_leaves_no_directory() {
+        /// `case` makes a new directory of mode 0700 under the build's scratch root.
+        fn case(name: &str) -> PathBuf {
             let since = SystemTime::now().duration_since(UNIX_EPOCH);
             let since = since.map_or(0, |since| since.as_nanos());
-            let name = format!("recovery-fresh-{}-{since}", std::process::id());
+            let name = format!("recovery-{name}-{}-{since}", std::process::id());
             let case = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-            fs::create_dir(&case).expect("make the case's directory");
+            made(&case);
+            case
+        }
+
+        fn made(dir: &Path) {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("make a new directory");
+            fs::set_permissions(dir, Permissions::from_mode(0o700)).expect("set the mode 0700");
+        }
+
+        fn entries(dir: &Path) -> usize {
+            fs::read_dir(dir).expect("read the directory").count()
+        }
+
+        #[test]
+        fn a_run_on_disk_gives_its_line_and_leaves_no_directory() {
+            let case = case("fresh");
             let line = on_disk(&case).expect("the run on disk passes its checks");
             let start = r#"tod-measure {"measure": "recovery_throughput", "value": "#;
             let value = line
@@ -986,6 +1005,43 @@ mod recovery {
             let value: f64 = value.and_then(|value| value.parse().ok()).expect(&line);
             assert!(value.is_finite() && value > 0.0, "{line}");
             fs::remove_dir(&case).expect("the run left its case's directory empty");
+        }
+
+        #[test]
+        fn a_scratch_root_a_group_can_write_gets_no_run() {
+            let case = case("group-root");
+            let root = case.join("root");
+            made(&root);
+            fs::set_permissions(&root, Permissions::from_mode(0o770))
+                .expect("open the root to its group");
+
+            let error = on_disk(&root).expect_err("a root that a group can write");
+            assert!(error.contains(&format!("{root:?}")), "{error}");
+            assert_eq!(entries(&root), 0, "the run made an entry under the root");
+            let mode = fs::symlink_metadata(&root)
+                .expect("read the root")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o770, "the run changed the root's mode");
+
+            fs::remove_dir(&root).expect("remove the root");
+            fs::remove_dir(&case).expect("remove the case's directory");
+        }
+
+        #[test]
+        fn a_scratch_root_that_is_a_link_gets_no_run() {
+            let case = case("linked-root");
+            let (target, link) = (case.join("target"), case.join("link"));
+            made(&target);
+            symlink(&target, &link).expect("make the link");
+
+            let error = on_disk(&link).expect_err("a root that is a link");
+            assert!(error.contains(&format!("{link:?}")), "{error}");
+            assert_eq!(entries(&target), 0, "the run made an entry behind the link");
+
+            fs::remove_file(&link).expect("remove the link");
+            fs::remove_dir(&target).expect("remove the link's target");
+            fs::remove_dir(&case).expect("remove the case's directory");
         }
     }
 }

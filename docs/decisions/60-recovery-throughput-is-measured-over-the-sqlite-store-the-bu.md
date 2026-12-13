@@ -62,10 +62,14 @@ work left it.
 
 The bench target's main is one call of `recovery::bench` with the target's temporary directory. `bench` runs
 `recovery::on_disk` and reports its result: the line alone on standard output with a success status, or one line
-on standard error, nothing on standard output and a failure status. Both compile with the feature
-`store-sqlite`. `on_disk` names a run directory there by the measure, the process
-id and the host time in nanoseconds, and makes it by a call that fails where the name exists; on that failure it
-returns the error and leaves the name as it stands. It reads the new directory's device and inode, restores mode
+on standard error, nothing on standard output and a failure status. Both compile with the features
+`store-sqlite` and `blob-fs`. `on_disk` reads the scratch root with the wiring's `stores::check_private_root`, a directory and
+no link that no group and no other user can write, and where the read fails it returns an error that names the
+root and makes nothing; it makes the run directory with `stores::Scratch::new`, named by the measure, the process
+id, the host time in nanoseconds and a count, by a call that fails where the name exists, and removes what the
+run made through `Scratch::remove`, which first reads each directory from a removed path's parent up to the
+scratch root, the root included, by the same rule and for the user that owns the run directory, so the rule
+reaches from the scratch root down and the directories above it stay the caller's. It reads the new directory's device and inode, restores mode
 0700 before opening it so a restrictive umask cannot prevent access, and checks the opened handle against that
 identity. It holds the handle through cleanup and makes `store` inside the directory with the adapter's `create`; where `create`
 answers `PathExists`, the standing entry stays out of the removal. The successor's handle comes from the
@@ -80,8 +84,8 @@ keeping `scratch` and every directory above it in place and writable by the owne
 Nothing is removed before the run. The bench target reads no environment variable at run time. Where the driver
 returns an error, the removal fails or `drained_line` returns `None`, it prints no `tod-measure` line, one line
 on standard error that names the failed step (both errors where the run and the removal both fail, with each path
-in its escaped form), and exits with a failure. The target takes `required-features = ["store-sqlite"]`, since the blob store, the intake
-and the destination stay in memory. Since each run has a name of its own, this target takes no scratch lock: the
+in its escaped form), and exits with a failure. The target takes `required-features = ["store-sqlite", "blob-fs"]`: the blob store, the intake
+and the destination stay in memory, and `on_disk` reaches its scratch check through the module `stores`, which the library compiles only with both features, by the lead's ruling for the step that brought the check. Since each run has a name of its own, this target takes no scratch lock: the
 lock of "The footprint takes the mix in as intake will, and its counting rule" stays with the two footprint
 targets.
 
@@ -92,7 +96,7 @@ shortest decimal form of the `f64`. `MEASURED` keeps its two names, and `recover
 measured target. The unit test `budget_lines_match_decision_12` loses the row of `recovery_throughput`, reads no
 budget line for it and gains two known answers for `drained_line` with its refusals; the unit test
 `each_measure_has_a_bench_target` compares the manifest's bench targets with the three rows, the two names of
-`MEASURED` and `recovery::MEASURE`, and requires the feature `store-sqlite` alone on the drain's target.
+`MEASURED` and `recovery::MEASURE`, and requires both store features on the drain's target.
 `tod-kernel` moves from the package's dev-dependencies, where "A model request is a trace entry whose payload is
 a manifest blob" put it, to its dependencies. The lock file and the set of 21 external packages under `tod` stay as
 they were; `cargo tree -p tod -e normal` now lists 25 packages under `tod`, the four workspace crates `tod-core`,
