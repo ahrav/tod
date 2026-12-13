@@ -22,7 +22,10 @@ use tod_kernel::Kernel;
 pub const ALL_WORDS: &str = "acceptance::p10::every_word_at_once_passes_the_whole_oracle";
 const EDITED: &str = "acceptance::p10::each_edited_value_is_rejected_by_exactly_its_clause";
 
+/// The effect rows with all four episodes and the five words, and one slot that probes the source's intake
+/// health, so the run evaluates `i5_e` on a judged answer.
 pub const ALL_WORDS_SHAPE: Shape = Shape {
+    probe: true,
     profile: Profile {
         episodes: &[1, 2, 3, 4],
         drawn_crashes: true,
@@ -59,6 +62,7 @@ fn check_coverage(report: &mut Report) {
         "i1_b",
         "i6_c",
         "i2_a",
+        "i5_e",
         "commit_step",
         "end_intake",
         "end_operations",
@@ -511,7 +515,7 @@ mod tests {
     fn missing_premises_return_a_failed_report() {
         let clean = all_words(19, Oracle::On);
         assert!(clean.failure.is_none(), "{}", clean.line());
-        for name in ["end_work", "end_waits"] {
+        for name in ["end_work", "end_waits", "i5_e"] {
             let mut report = clean.clone();
             if name == "end_work" {
                 report.premises.insert(name, 0);
@@ -526,7 +530,11 @@ mod tests {
 
     #[test]
     fn a_cohort_only_profile_fails_even_when_premises_hold() {
-        let mut report = run_shape(&I2_SHAPE, ALL_WORDS, 0, Oracle::On);
+        let probing = Shape {
+            probe: true,
+            ..I2_SHAPE
+        };
+        let mut report = run_shape(&probing, ALL_WORDS, 0, Oracle::On);
         assert!(report.failure.is_none());
         check_coverage(&mut report);
         let text = report.failure_text().expect("missing enabled words");

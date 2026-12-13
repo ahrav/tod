@@ -46,13 +46,15 @@ pub enum Closing {
 
 /// A case's sizes and rules for its plan. `tasks` bounds the count of finding-serving tasks, beside the pair of
 /// goal-serving tasks where `goal_pair` holds. With `cancel` the first finding-serving task is the cancel set
-/// of one.
+/// of one. With `probe` the scenario holds one slot beside the plan's slots, which probes the source's intake
+/// health; the plan draws the same tasks with it and without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
     pub slots: (u64, u64),
     pub tasks: (u64, u64),
     pub goal_pair: bool,
     pub cancel: bool,
+    pub probe: bool,
     pub profile: Profile,
 }
 

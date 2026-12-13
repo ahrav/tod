@@ -8,7 +8,7 @@ use crate::faults::Profile;
 use crate::plan_tasks::{DESTINATIONS, Shape, TaskPlan, destination, source};
 use crate::report::{Case, Oracle, Report};
 use crate::roles::Role;
-use crate::roles::intake::Pump;
+use crate::roles::intake::{Probe, Pump};
 use crate::roles::tasks::{Host, Run, Sending, Slot};
 use crate::scenarios::Scenario;
 use crate::world::{Fixture, FixtureSource};
@@ -22,6 +22,7 @@ pub const I2_SHAPE: Shape = Shape {
     tasks: (1, 2),
     goal_pair: true,
     cancel: true,
+    probe: false,
     profile: Profile {
         episodes: &[1, 3, 4],
         drawn_crashes: true,
@@ -30,8 +31,9 @@ pub const I2_SHAPE: Shape = Shape {
 };
 
 /// The scenario of `plan`: each slot holds one role, which at each step draws the order of its pump, host and
-/// run steps over one source and two destinations.
-fn scenario(plan: &TaskPlan, profile: Profile) -> Scenario {
+/// run steps over one source and two destinations. Where `shape.probe` holds, one more slot behind the plan's
+/// slots probes the source's intake health, as the `burst` scenario's probe slot does.
+fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
     let plan = Arc::new(plan.clone());
     let sending = Sending::default();
     let slot = |_| -> Vec<Box<dyn Role>> {
@@ -47,8 +49,12 @@ fn scenario(plan: &TaskPlan, profile: Profile) -> Scenario {
         source: source(),
         stale_after_ms: 60_000,
     };
+    let probe = || -> Vec<Box<dyn Role>> { vec![Box::new(Probe::new(vec![0]))] };
     Scenario {
-        slots: (0..plan.slots).map(slot).collect(),
+        slots: (0..plan.slots)
+            .map(slot)
+            .chain(shape.probe.then(probe))
+            .collect(),
         decisions: Vec::new(),
         fixture: Fixture {
             sources: vec![source],
@@ -57,14 +63,14 @@ fn scenario(plan: &TaskPlan, profile: Profile) -> Scenario {
         },
         arrivals: plan.arrivals(),
         expected: plan.expected.clone(),
-        profile,
+        profile: shape.profile,
     }
 }
 
 /// Runs case `case` at `seed` over the plan that `shape` draws.
 pub fn run_shape(shape: &Shape, case: &'static str, seed: u64, oracle: Oracle) -> Report {
     let plan = TaskPlan::new(shape, case, seed);
-    run(scenario(&plan, shape.profile), case, seed, oracle)
+    run(scenario(&plan, shape), case, seed, oracle)
 }
 
 fn i2(seed: u64, oracle: Oracle) -> Report {
@@ -126,7 +132,7 @@ mod tests {
     /// of each of its steps.
     fn watched(seed: u64) -> (Report, Vec<Vec<bool>>) {
         let plan = TaskPlan::new(&I2_SHAPE, I2, seed);
-        let mut scenario = scenario(&plan, I2_SHAPE.profile);
+        let mut scenario = scenario(&plan, &I2_SHAPE);
         let mut notes = Vec::new();
         for roles in &mut scenario.slots {
             let bindable = Arc::new(Mutex::new(Vec::new()));
