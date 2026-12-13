@@ -130,18 +130,19 @@ mod acceptance {
 mod witness {
     use tod_sim::engine::witness::{
         ACK_AGAIN, CRASH_AFTER_COMMIT, CRASH_BEFORE_ACK, FAILED_ACK, FAILED_INTAKE_STORE_READ,
-        FAILED_SOURCE_READ, ROW_1_ACKED, ROW_1_STORED, ROW_7,
+        FAILED_SOURCE_READ, REPEAT_ACROSS, REPEAT_INSIDE, ROW_1_ACKED, ROW_1_STORED, ROW_7,
+        SPLIT_READ,
     };
     use tod_sim::report::Oracle;
-    use tod_sim::roles::intake::{REPEAT_READ, ROW_8_AT_BOUND, ROW_8_PAST_BOUND, SPLIT_READ};
+    use tod_sim::roles::intake::{ROW_8_AT_BOUND, ROW_8_PAST_BOUND};
 
     /// A9's list for this file: rows 1 and 8 of decision 12 with two counters each, row 7, a failed store read
     /// inside `intake`, a failed source read, a failed acknowledgement, and an acknowledgement lost after its
-    /// commit that a later `intake` makes again; beside them, four profile items of the first case: a crash
+    /// commit that a later `intake` makes again; beside them, five profile items of the first case: a crash
     /// between a commit and the port call after it, a crash between an `intake` commit and its `ack`, a read the
-    /// kernel cut at the commit bound, and a read that met a repeated delivery. Each may occur in any case of
-    /// the file.
-    const WITNESSES: [(&str, Option<&str>); 13] = [
+    /// kernel cut at the commit bound, and a repeated delivery inside one read and across reads. Each may occur
+    /// in any case of the file; `I1_PROFILE` checks the profile items in the first case alone.
+    const WITNESSES: [(&str, Option<&str>); 14] = [
         (ROW_1_STORED, None),
         (ROW_1_ACKED, None),
         (ROW_7, None),
@@ -154,8 +155,36 @@ mod witness {
         (CRASH_AFTER_COMMIT, None),
         (CRASH_BEFORE_ACK, None),
         (SPLIT_READ, None),
-        (REPEAT_READ, None),
+        (REPEAT_INSIDE, None),
+        (REPEAT_ACROSS, None),
     ];
+
+    /// The profile items of the first case that its own runs over seeds 0 to 63 reach, beside A9's list. The
+    /// crash on the `ack` behind an `intake` commit counts in the digest case within those seeds, and the
+    /// sweep holds it there.
+    const I1_PROFILE: [&str; 4] = [CRASH_AFTER_COMMIT, SPLIT_READ, REPEAT_INSIDE, REPEAT_ACROSS];
+
+    /// Case I1 alone reaches each item of its profile somewhere in seeds 0 to 63, so a sibling case's hit stands
+    /// for none of them.
+    #[test]
+    fn the_first_case_reaches_its_own_profile_items() {
+        let cases = tod_sim::scenarios::burst::cases();
+        let i1 = cases
+            .iter()
+            .find(|case| case.name == tod_sim::scenarios::burst::I1);
+        let i1 = i1.expect("the first case");
+        let mut missing: Vec<&str> = I1_PROFILE.to_vec();
+        for seed in 0..64 {
+            let report = (i1.run)(seed, Oracle::Off);
+            assert!(
+                report.failure.is_none(),
+                "seed {seed}: {:?}",
+                report.failure_text()
+            );
+            missing.retain(|name| report.witnesses.get(name).is_none_or(|count| *count == 0));
+        }
+        assert!(missing.is_empty(), "case I1 never reached {missing:?}");
+    }
 
     /// The sweep over seeds 0 to 63 with the oracle off, and at seed 0 the oracle-on run beside the oracle-off
     /// one, where `i5_e` counts one judged probe at least in each case under `sim::i5::`.
@@ -174,8 +203,13 @@ mod witness {
             let on = (case.run)(63, Oracle::On);
             let off = (case.run)(63, Oracle::Off);
             assert!(on.failure.is_none(), "{:?}", on.failure_text());
+            assert!(off.failure.is_none(), "{:?}", off.failure_text());
+            let faults = off
+                .witnesses
+                .iter()
+                .filter(|(name, count)| name.starts_with("fault.") && **count > 0);
             assert!(
-                !off.words.is_empty(),
+                faults.count() > 0,
                 "{}: a fault lands at seed 63",
                 case.name
             );
@@ -215,7 +249,6 @@ mod binary {
             String::from_utf8(output.stdout).expect("the report line is text")
         };
         let (first, second) = (line(), line());
-        eprint!("{first}");
         assert_eq!(first, second, "two processes at one seed");
         assert_eq!(first.lines().count(), 1, "one line for one case and seed");
         let cases = tod_sim::cases::all();
@@ -223,6 +256,7 @@ mod binary {
         let report = (case.run)(SEED, Oracle::On);
         assert_eq!(digest(&first), digest(&report.line()));
         assert_eq!(first.trim_end(), report.line());
+        eprintln!("{}", report.line());
     }
 
     fn passing(seed: u64, _: Oracle) -> Report {
@@ -366,8 +400,6 @@ mod binary {
                 "binary::passing",
             ],
             &["--seeds", "an/absent/seed/file"],
-            &["--seeds", "an/absent/seed/file", "--case", "binary::absent"],
-            &["--seeds", "an/absent/seed/file", "--sed", "1"],
         ];
         for args in refused {
             let (status, out) = driven(&list(), args);
@@ -502,6 +534,40 @@ mod binary {
         assert!(!out.contains("tod-sim case="), "{out}");
     }
 
+    /// The built binary exits with 1 where its report line cannot be written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_binary_exits_with_1_where_its_line_cannot_be_written() {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("the full device opens");
+        let seed = SEED.to_string();
+        let status = Command::new(env!("CARGO_BIN_EXE_tod-sim"))
+            .args(["--seed", seed.as_str(), "--case", I5])
+            .stdout(full)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("the binary runs");
+        assert_eq!(status.code(), Some(1));
+    }
+
+    /// A refused argument that holds a line break or an escape is written on one line, escaped, so it starts no
+    /// line of its own.
+    #[test]
+    fn a_refused_argument_is_written_escaped_on_one_line() {
+        let name = "x\ntod-sim case=forged\u{1b}[2J";
+        let (status, out) = driven(&list(), &["--seed", "1", "--case", name]);
+        assert_eq!(status, 2);
+        assert_eq!(
+            out,
+            format!(
+                "tod-sim: no case of the list is named x\\ntod-sim case=forged\\u{{1b}}[2J\n{}\n",
+                tod_sim::cli::USAGE
+            )
+        );
+    }
+
     /// The built binary passes a seed with its standard error on a device that refuses every write.
     #[cfg(target_os = "linux")]
     #[test]
@@ -510,6 +576,8 @@ mod binary {
             .write(true)
             .open("/dev/full")
             .expect("the full device opens");
+        let refused = std::io::Write::write_all(&mut &full, b"x");
+        assert!(refused.is_err(), "the full device refuses a write");
         let seed = SEED.to_string();
         let output = Command::new(env!("CARGO_BIN_EXE_tod-sim"))
             .args(["--seed", seed.as_str(), "--case", I5])

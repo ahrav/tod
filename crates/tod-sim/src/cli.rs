@@ -7,7 +7,7 @@
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::engine::{dispose, text};
+use crate::engine::panic_text;
 use crate::report::{Case, duplicate, replay, run_case};
 use crate::seed::parse_seed;
 
@@ -23,13 +23,13 @@ pub const USAGE: &str = "usage: tod-sim (--seeds <file> | --seed <n>) [--case <n
 
 /// Runs the command line `args`, the arguments after the program's name, over `cases`, writes each run's
 /// report line to `out`, and returns the exit status: `PASSED`, `FAILED` or `REFUSED`. Where the arguments are
-/// refused, `out` holds the reason and `USAGE`, and no case runs. Every seed and case runs, also after a
+/// refused, `out` holds the reason, its control characters escaped, and `USAGE`, and no case runs. Every seed and case runs, also after a
 /// failure.
 pub fn run(cases: &[Case], args: &[String], out: &mut dyn Write) -> u8 {
     let (seeds, chosen) = match plan(cases, args) {
         Ok(plan) => plan,
         Err(reason) => {
-            let _ = writeln!(out, "tod-sim: {reason}\n{USAGE}");
+            let _ = writeln!(out, "tod-sim: {}\n{USAGE}", escaped(&reason));
             return REFUSED;
         }
     };
@@ -52,8 +52,7 @@ fn one(cases: &[Case], name: &str, seed: u64, out: &mut dyn Write) -> bool {
         Ok(Ok(_)) => return true,
         Ok(Err(text)) => text,
         Err(payload) => {
-            let said = text(payload.as_ref());
-            dispose(payload);
+            let said = panic_text(payload);
             format!(
                 "tod-sim: case {name} failed at seed {seed}\nfailure: panic: {said}\n\
                  words, digest and decisions: the panic ended the run ahead of its report\n{}",
@@ -68,10 +67,16 @@ fn one(cases: &[Case], name: &str, seed: u64, out: &mut dyn Write) -> bool {
     false
 }
 
+/// The seed of `--seed`, or the path of `--seeds`, which `plan` reads once the flags and the case list pass.
+enum Seeds<'a> {
+    One(u64),
+    File(&'a str),
+}
+
 /// The seeds and the case names that `args` select. The flags and the case list are checked before the seed
 /// file is read.
 fn plan(cases: &[Case], args: &[String]) -> Result<(Vec<u64>, Vec<&'static str>), String> {
-    let mut seeds: Option<Result<u64, &str>> = None;
+    let mut seeds: Option<Seeds<'_>> = None;
     let mut case: Option<&str> = None;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
@@ -85,9 +90,9 @@ fn plan(cases: &[Case], args: &[String]) -> Result<(Vec<u64>, Vec<&'static str>)
                 let value = value?;
                 let seed =
                     parse_seed(Some(value)).map_err(|error| format!("--seed {value}: {error}"))?;
-                seeds = Some(Ok(seed));
+                seeds = Some(Seeds::One(seed));
             }
-            "--seeds" => seeds = Some(Err(value?)),
+            "--seeds" => seeds = Some(Seeds::File(value?)),
             "--case" if case.is_some() => return Err("give --case once".to_owned()),
             "--case" => case = Some(value?),
             other => return Err(format!("unknown argument {other}")),
@@ -112,8 +117,8 @@ fn plan(cases: &[Case], args: &[String]) -> Result<(Vec<u64>, Vec<&'static str>)
         }
     };
     let seeds = match seeds {
-        Ok(seed) => vec![seed],
-        Err(path) => {
+        Seeds::One(seed) => vec![seed],
+        Seeds::File(path) => {
             let text = std::fs::read_to_string(path)
                 .map_err(|error| format!("--seeds {path}: {error}"))?;
             parse_seeds(&text).map_err(|error| format!("{path}: {error}"))?
@@ -127,15 +132,15 @@ fn plan(cases: &[Case], args: &[String]) -> Result<(Vec<u64>, Vec<&'static str>)
 ///
 /// # Errors
 ///
-/// The 1-based line number with the line, its control characters escaped, and the reason, for a line that holds
-/// a control character other than a tab or a line or paragraph separator, a line with no comment, a negative
-/// value, a value past 64 bits or a value that is not decimal digits; and for a list that holds no seed.
+/// The 1-based line number with the line, its hidden characters escaped, and the reason, for a line that holds a
+/// hidden character (a line or paragraph separator, or a control character other than a tab), a line with no
+/// comment, a negative value, a value past 64 bits or a value that is not decimal digits; and for a list that
+/// holds no seed.
 pub fn parse_seeds(text: &str) -> Result<Vec<u64>, String> {
     let mut seeds = Vec::new();
     for (at, line) in text.lines().enumerate() {
         let refused = |reason: &str| format!("line {}: {reason}: {}", at + 1, escaped(line));
-        let stray = |c: char| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}');
-        if line.chars().any(stray) {
+        if line.chars().any(|c| hidden(c) && c != '\t') {
             return Err(refused("a line holds no control character"));
         }
         let trimmed = line.trim();
@@ -166,17 +171,22 @@ pub fn parse_seeds(text: &str) -> Result<Vec<u64>, String> {
     Ok(seeds)
 }
 
-/// `line` with each control character and each line or paragraph separator in its escaped form.
-fn escaped(line: &str) -> String {
-    line.chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                c.escape_default().to_string()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
+/// A control character, or a line or paragraph separator: a character that a refusal shows escaped.
+fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// `text` with each hidden character in its escaped form.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hidden(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -71,7 +71,9 @@ fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
 /// ahead of the verdict, so a workload that stood short of its plan never passes on the end conditions; with the
 /// oracle on, the failure's detail adds the end conditions' finding on the final snapshot. A phase that ends at
 /// its bound fails as `liveness-bound`, whose diagnostic end conditions may read a workload short of its plan.
-/// With the oracle on, the end conditions run once on the final snapshot.
+/// With every arrival pushed, a slot that still holds an attempt last answered `Contended` on the final state
+/// fails the run as `not-live`, ahead of the verdict. Else, with the oracle on, the end conditions run once on
+/// the final snapshot.
 pub(crate) fn run(engine: &Run) {
     if engine.failed() {
         return;

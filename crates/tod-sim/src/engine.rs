@@ -32,7 +32,6 @@ use crate::ports::{
     Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, Outcome, Port, Probe, SlotId, Verb, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
-use crate::roles::intake::{REPEAT_READ, SPLIT_READ};
 use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
@@ -69,6 +68,14 @@ pub mod witness {
     pub const FAILED_SOURCE_READ: &str = "fault.failed_source_read";
     pub const FAILED_ACK: &str = "fault.failed_ack";
     pub const ACK_AGAIN: &str = "fault.ack_again";
+    /// An `intake` commit that moved its cursor after an earlier commit of the same verb took exactly
+    /// `COMMIT_BOUND` deliveries out of a backlog of more than `COMMIT_BOUND` at its read; counted once a verb.
+    pub const SPLIT_READ: &str = "workload.split_read";
+    /// An applied `intake` commit whose consumed deliveries repeat a key among themselves, one count a commit.
+    pub const REPEAT_INSIDE: &str = "workload.repeat_read.inside";
+    /// An applied `intake` commit that consumed a delivery whose key a push ahead of its read holds, one count a
+    /// commit.
+    pub const REPEAT_ACROSS: &str = "workload.repeat_read.across";
 }
 
 /// The verb in flight of a slot, recorded at its start mark and cleared at its end mark.
@@ -86,6 +93,8 @@ struct Flight {
     full: bool,
     /// `true` once this `intake` counted `SPLIT_READ`.
     split: bool,
+    /// For an `intake`, the deliveries its source held past the stored cursor at its last source read.
+    backlog: u64,
 }
 
 /// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
@@ -99,39 +108,33 @@ struct Acks {
 }
 
 impl Acks {
-    fn committed(
-        &mut self,
-        slot: SlotId,
-        source: SourceId,
-        position: u64,
-        acked: u64,
-        reported: bool,
-    ) {
+    /// `slot`'s `intake` commit moved `source`'s cursor to `position` while the adapter acknowledged through
+    /// `acked`: the position is pending for the slot where it lies past `acked`.
+    fn committed(&mut self, slot: SlotId, source: SourceId, position: u64, acked: u64) {
         self.pending.remove(&slot);
-        if position <= acked {
-            return;
-        }
-        if reported {
+        if position > acked {
             self.pending.insert(slot, (source, position));
-        } else {
-            self.lost.entry(source).or_default().insert(position);
         }
     }
 
-    /// A fault cut or refused `slot`'s acknowledgement: `cut` records the slot's pending position as lost where
-    /// it lies past `acked`.
-    fn cut(&mut self, slot: SlotId, acked: u64) {
-        if let Some((source, position)) = self.pending.remove(&slot)
-            && position > acked
-        {
+    /// A fault cut or refused `slot`'s acknowledgement, or applied its commit and reported it unavailable:
+    /// `cut` records the slot's pending position as lost where it lies past `acked`, and returns whether it did.
+    fn cut(&mut self, slot: SlotId, acked: u64) -> bool {
+        let Some((source, position)) = self.pending.remove(&slot) else {
+            return false;
+        };
+        let lost = position > acked;
+        if lost {
             self.lost.entry(source).or_default().insert(position);
         }
+        lost
     }
 
     /// `slot`'s acknowledgement of `source` returned; `moved` holds the adapter's new position if it advanced.
     /// `answered` retires the lost positions of `source` through the new position, and returns `true` where it
     /// retired at least one, the new position is at or below the position stored at the `intake`'s start mark
-    /// (`held`), and no other slot's `intake` of the source holds a pending position.
+    /// (`held`), and no other slot's `intake` of the source holds a pending position at or past the highest
+    /// retired one.
     fn answered(
         &mut self,
         slot: SlotId,
@@ -143,16 +146,19 @@ impl Acks {
         let (Some(now), Some(lost)) = (moved, self.lost.get_mut(source)) else {
             return false;
         };
-        let later = now
-            .checked_add(1)
-            .map_or_else(BTreeSet::new, |next| lost.split_off(&next));
-        let retired = !lost.is_empty();
-        *lost = later;
-        let peer = self.pending.values().any(|(pending, _)| pending == source);
-        retired && held.is_some_and(|held| now <= held) && !peer
+        let retired = lost.iter().copied().filter(|at| *at <= now).max();
+        lost.retain(|at| *at > now);
+        let Some(highest) = retired else {
+            return false;
+        };
+        let peer = self
+            .pending
+            .values()
+            .any(|(pending, at)| pending == source && *at >= highest);
+        held.is_some_and(|held| now <= held) && !peer
     }
 
-    /// `ended` clears `slot`'s pending position when its verb ends and when the slot refills.
+    /// `ended` clears `slot`'s pending position when its verb ends.
     fn ended(&mut self, slot: SlotId) {
         self.pending.remove(&slot);
     }
@@ -266,12 +272,18 @@ pub(crate) type TestCheck = Box<dyn Fn(Option<&Snapshot>, &Snapshot, u64) -> Tal
 #[cfg(test)]
 pub(crate) type TestWatch = Box<dyn Fn(SlotId, &Call, &Outcome, &[SlotId]) + Send + Sync>;
 
+/// A unit test's grant in place of the fault plan's at a port call, where it returns one.
+#[cfg(test)]
+pub(crate) type TestGrant = Box<dyn Fn(SlotId, &Call) -> Option<Grant> + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct Hooks {
     #[cfg(test)]
     pub(crate) check: Option<TestCheck>,
     #[cfg(test)]
     pub(crate) watch: Option<TestWatch>,
+    #[cfg(test)]
+    pub(crate) grant: Option<TestGrant>,
     /// Counts the oracle's snapshots as the engine builds them.
     #[cfg(test)]
     pub(crate) built: Option<Arc<AtomicU64>>,
@@ -317,28 +329,20 @@ fn reachable_past(at: Timestamp) -> bool {
         .is_some()
 }
 
-/// The text of a panic's payload: a `&str` or `String` payload as it is, else a fixed sentence.
-#[must_use]
-pub(crate) fn text(payload: &(dyn Any + Send)) -> String {
-    payload.downcast_ref::<&str>().map_or_else(
-        || {
-            payload
-                .downcast_ref::<String>()
-                .cloned()
-                .unwrap_or_else(|| "a panic payload that is not text".to_owned())
-        },
-        |text| (*text).to_owned(),
-    )
-}
-
-/// `dispose` drops `&str` and `String` payloads of a caught panic and leaks all others, since another type's
-/// destructor can panic outside the catch.
-pub(crate) fn dispose(payload: Box<dyn Any + Send>) {
-    if payload.is::<&str>() || payload.is::<String>() {
-        drop(payload);
+/// The text of a caught panic's payload, which `panic_text` takes: a `&str` or `String` payload as it is, else a
+/// fixed sentence. A text payload is dropped, and every other is leaked, since another type's destructor can
+/// panic outside the catch.
+pub(crate) fn panic_text(payload: Box<dyn Any + Send>) -> String {
+    let text = if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
     } else {
         std::mem::forget(payload);
-    }
+        return "a panic payload that is not text".to_owned();
+    };
+    drop(payload);
+    text
 }
 
 /// Runs `scenario` as case `case` at `seed` and returns its report. The first failure ends the run, and a panic
@@ -363,7 +367,7 @@ pub(crate) fn execute(
     {
         use std::io::Write as _;
         // The run continues if writing the case and seed to stderr fails.
-        let _ = writeln!(std::io::stderr().lock(), "tod-sim: case {case} seed {seed}");
+        let _ = writeln!(std::io::stderr(), "tod-sim: case {case} seed {seed}");
     }
     let Scenario {
         slots,
@@ -427,14 +431,13 @@ pub(crate) fn execute(
         run.drive(slots, streams.workloads, words);
     }));
     if let Err(payload) = driven {
-        let detail = text(payload.as_ref());
+        let detail = panic_text(payload);
         let id = if detail == DEAD_SLOT_PANIC {
             FailureId::DeadSlotBound
         } else {
             FailureId::Panic
         };
         run.core().fail(Failure { id, detail });
-        dispose(payload);
     }
     let report = run.finish();
     let weak = Arc::downgrade(&run);
@@ -558,7 +561,6 @@ impl Run {
         seat.ctx.refill(offset);
         let mut core = self.core();
         core.workers[slot_index(slot)] = Some(seat.ctx.worker());
-        core.acks.ended(slot);
         core.changed();
         drop(core);
         self.put(slot, seat);
@@ -895,14 +897,21 @@ impl Run {
         });
     }
 
-    /// `consumed` is the cursor's advance in deliveries by one applied `intake` commit of `slot`, and `events`
-    /// counts the new events the commit stored. A commit that consumed more than it stored counts `REPEAT_READ`
-    /// and lands `duplicate`; a commit that moved the cursor after an earlier commit of the verb took
-    /// `COMMIT_BOUND` counts `SPLIT_READ`, once for the verb.
-    fn consumed(core: &mut Core, slot: SlotId, consumed: u64, events: usize) {
-        if consumed > u64::try_from(events).unwrap_or(u64::MAX) {
+    /// One applied `intake` commit of `slot` moved its cursor by `consumed` deliveries; `repeats` tells whether
+    /// those deliveries repeat a key among themselves and whether one repeats a key pushed ahead of the read.
+    /// Either repeat lands `duplicate` and counts `REPEAT_INSIDE` or `REPEAT_ACROSS`. A commit that moved the
+    /// cursor after an earlier commit of the verb took exactly `COMMIT_BOUND` out of a larger backlog counts
+    /// `SPLIT_READ`, once for the verb.
+    fn consumed(core: &mut Core, slot: SlotId, consumed: u64, repeats: (bool, bool)) {
+        let (inside, across) = repeats;
+        if inside {
+            core.count(witness::REPEAT_INSIDE);
+        }
+        if across {
+            core.count(witness::REPEAT_ACROSS);
+        }
+        if inside || across {
             core.plan.land(Word::Duplicate);
-            core.count(REPEAT_READ);
         }
         let bound = u64::try_from(COMMIT_BOUND).unwrap_or(u64::MAX);
         let Some(flight) = core.flights.get_mut(&slot) else {
@@ -910,9 +919,9 @@ impl Run {
         };
         let split = consumed > 0 && flight.full && !flight.split;
         flight.split |= split;
-        flight.full |= consumed == bound;
+        flight.full |= consumed == bound && flight.backlog > bound;
         if split {
-            core.count(SPLIT_READ);
+            core.count(witness::SPLIT_READ);
         }
     }
 
@@ -932,17 +941,14 @@ impl Run {
                 if after_commit {
                     core.count(witness::CRASH_AFTER_COMMIT);
                 }
-                if method == Method::Ack {
-                    if after_commit {
-                        core.count(witness::CRASH_BEFORE_ACK);
-                    }
-                    core.acks.cut(slot, acked);
+                if method == Method::Ack && core.acks.cut(slot, acked) && after_commit {
+                    core.count(witness::CRASH_BEFORE_ACK);
                 }
             }
             (Grant::FailBefore, Method::Read) => core.count(witness::FAILED_SOURCE_READ),
             (Grant::FailBefore, Method::Ack) => {
                 core.count(witness::FAILED_ACK);
-                core.acks.cut(slot, acked);
+                let _ = core.acks.cut(slot, acked);
             }
             (Grant::FailBefore, method)
                 if method.port() == Port::RecordStore && method != Method::Commit =>
@@ -1193,6 +1199,16 @@ impl Engine for Run {
                 answer
             }
         };
+        #[cfg(test)]
+        let answer = match self
+            .hooks
+            .grant
+            .as_ref()
+            .and_then(|grant| grant(slot, call))
+        {
+            Some(grant) => Answer { grant, ..answer },
+            None => answer,
+        };
         if let Some(at) = answer.clock {
             self.move_store(at);
         }
@@ -1207,6 +1223,17 @@ impl Engine for Run {
             return Grant::Crash;
         }
         let positions = self.positions(call);
+        let backlog = match (verb, &call.keys) {
+            (Some(Verb::Intake(_)), Keys::Source(source)) if call.method == Method::Read => {
+                let stored = match self.read(&Key::SourceCursor(source.clone())) {
+                    Some(Record::SourceCursor(cursor)) => cursor.position.get(),
+                    _ => 0,
+                };
+                let pushed = u64::try_from(self.world.pushed_on(source)).unwrap_or(u64::MAX);
+                Some(pushed.saturating_sub(stored))
+            }
+            _ => None,
+        };
         let predecessor = match verb {
             Some(Verb::Claim(task)) if call.method == Method::Commit => {
                 self.task(*task).and_then(|held| held.lease_holder)
@@ -1215,6 +1242,9 @@ impl Engine for Run {
         };
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant, &positions);
+        if let (Some(backlog), Some(flight)) = (backlog, core.flights.get_mut(&slot)) {
+            flight.backlog = backlog;
+        }
         core.positions[slot_index(slot)] = positions;
         core.predecessors[slot_index(slot)] = predecessor;
         answer.grant
@@ -1264,14 +1294,26 @@ impl Engine for Run {
             && self.scan(RecordKind::Task).is_empty();
         let positions = self.positions(call);
         let intake_host = self.world.host().intake();
-        let acked: Vec<u64> = positions
+        let adapter_acked: Vec<u64> = positions
             .iter()
             .map(|(source, _)| intake_host.acked(source).get())
             .collect();
-        let events = puts
+        let earlier = if intake {
+            self.core().positions[at].clone()
+        } else {
+            Vec::new()
+        };
+        let repeats: Vec<(bool, bool)> = positions
             .iter()
-            .filter(|key| matches!(key, Key::Event(_)))
-            .count();
+            .map(|(source, now)| {
+                let then = earlier.iter().find(|(seen, _)| seen == source);
+                let Some(&(_, then)) = then.filter(|(_, then)| then < now) else {
+                    return (false, false);
+                };
+                let ordinal = |at: u64| usize::try_from(at).unwrap_or(usize::MAX);
+                self.world.repeats(source, ordinal(then), ordinal(*now))
+            })
+            .collect();
         let (fence, rules) = {
             let mut core = self.core();
             core.plan.outcome(slot, outcome);
@@ -1290,7 +1332,9 @@ impl Engine for Run {
             }
             core.committed[at] = applied;
             let earlier = std::mem::take(&mut core.positions[at]);
-            for ((source, now), acked) in positions.into_iter().zip(acked) {
+            for (((source, now), adapter_acked), repeats) in
+                positions.into_iter().zip(adapter_acked).zip(repeats)
+            {
                 let then = earlier
                     .iter()
                     .find(|(seen, _)| *seen == source)
@@ -1310,12 +1354,14 @@ impl Engine for Run {
                     }
                     continue;
                 }
-                if intake {
-                    let reported = core.grants[at] != Grant::ApplyAndFail;
+                if intake && moved {
                     core.acks
-                        .committed(slot, source.clone(), now, acked, reported);
+                        .committed(slot, source.clone(), now, adapter_acked);
+                    if core.grants[at] == Grant::ApplyAndFail {
+                        let _ = core.acks.cut(slot, adapter_acked);
+                    }
                     let consumed = now.saturating_sub(then.unwrap_or(now));
-                    Self::consumed(&mut core, slot, consumed, events);
+                    Self::consumed(&mut core, slot, consumed, repeats);
                 }
                 if moved {
                     core.count(witness::ROW_1_STORED);
@@ -1421,6 +1467,7 @@ impl Engine for Run {
             stored: position,
             full: false,
             split: false,
+            backlog: 0,
         };
         core.flights.insert(slot, flight);
     }

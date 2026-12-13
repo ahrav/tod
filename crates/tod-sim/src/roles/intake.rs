@@ -19,8 +19,6 @@ pub const BATCH: u16 = 0x0202;
 /// The decision kind of the probe's pick: the candidate count and the chosen source's fixture ordinal.
 pub const PROBE: u16 = 0x0400;
 
-pub const SPLIT_READ: &str = "workload.split_read";
-pub const REPEAT_READ: &str = "workload.repeat_read";
 /// Row 8's witness: a judged probe with the store's time at the source's staleness bound and no failure stored.
 pub const ROW_8_AT_BOUND: &str = "row8.at_bound";
 /// Row 8's witness: a judged probe one millisecond past the source's staleness bound with no failure stored.
@@ -70,8 +68,11 @@ impl Role for Pump {
 }
 
 /// `intake_health` on one of `sources`, fixture ordinals, where the run's count of applied commits or the
-/// store's time differs from what the slot's worker saw at its last probe of that source. The pick is recorded
-/// under `PROBE`. The step reads the count through the slot context, so it decides alike with the oracle on and
+/// store's time differs from what the slot's worker saw at its last probe of that source answered other than
+/// `Contended`. A probe answered `Contended` stays in the slot's attempt memory on the stamp it ended on, and
+/// the source is a candidate again once that stamp moves: a commit, a move of the store's time, a push or the
+/// change of phase. `Probe::new` sorts `sources` and drops repeats, so the candidates stand in fixture order,
+/// and the step takes one by a draw on the slot's workload stream. The pick is recorded under `PROBE`. The step reads the count through the slot context, so it decides alike with the oracle on and
 /// off. For a judged probe of a source whose cursor holds no failure it counts `ROW_8_AT_BOUND` with the
 /// store's time at the staleness bound, the good check or the cursor's creation plus `stale_after_ms`, and
 /// `ROW_8_PAST_BOUND` one millisecond past it. A refill gives a fresh worker, which has probed nothing.
@@ -105,15 +106,15 @@ impl Role for Probe {
         for &ordinal in &self.sources {
             let key = Attempt("probe", ordinal, 0);
             if self.seen.get(&ordinal) != Some(&now) && !ctx.tried(key) {
-                candidates.push((ordinal, ordinal));
+                candidates.push((ordinal, (ordinal, key)));
             }
         }
-        let Some(ordinal) = ctx.pick(PROBE, candidates) else {
+        let Some((ordinal, key)) = ctx.pick(PROBE, candidates) else {
             return Ok(Did::Idle);
         };
         let source = ctx.world().fixture().sources[ordinal].source.clone();
         let seen = &mut self.seen;
-        attempt(ctx, Attempt("probe", ordinal, 0), |ctx| {
+        attempt(ctx, key, |ctx| {
             let class = match ctx.probe(&source) {
                 Ok((_, judged)) => {
                     if judged {
@@ -684,6 +685,24 @@ mod tests {
             let held = slot.held_contended().len();
             assert_eq!(held, usize::from(again), "again: {again}");
             assert_eq!(probe.step(&mut slot), Ok(Did::Idle));
+        }
+    }
+
+    /// `Probe::new` sorts and deduplicates its list: `[1, 0, 1]` gives the pick of `[0, 1]`, two candidates in
+    /// fixture order indexed by the slot stream's first draw.
+    #[test]
+    fn the_probe_picks_among_its_sorted_distinct_sources_by_the_first_draw() {
+        let reference = InMemoryEntropy::new(u64::from(A.0));
+        let drawn = below(&reference, 2);
+        for list in [vec![0, 1], vec![1, 0, 1]] {
+            let rig = rig();
+            let mut slot = rig.slot(A, 0);
+            let mut probe = Probe::new(list.clone());
+            assert_eq!(probe.step(&mut slot), Ok(Did::Acted));
+            assert_eq!(picks(&rig), [(2 << 32) | drawn], "{list:?}");
+            let probed: Vec<_> = probes(&rig).into_iter().map(|(source, _)| source).collect();
+            let ordinal = usize::try_from(drawn).expect("an ordinal");
+            assert_eq!(probed, [source(ordinal)], "{list:?}");
         }
     }
 

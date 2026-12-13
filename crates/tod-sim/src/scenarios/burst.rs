@@ -223,4 +223,74 @@ mod tests {
                 .any(|record| record.kind == KIND_PUSH)
         );
     }
+
+    /// The registered digest case at seeds 0 and 64, which share their cohort and their episode digit, records two
+    /// different plans: the case's params stream follows the seed, for this sampled pair.
+    #[test]
+    fn the_digest_case_draws_its_plan_from_the_seed() {
+        let plan = |seed| {
+            let run = report(DIGEST, seed);
+            let records = run.trace.records().iter();
+            let planned = records.filter(|record| (0x0410..=0x0415).contains(&record.kind));
+            planned
+                .map(|record| (record.kind, record.value))
+                .collect::<Vec<_>>()
+        };
+        let (first, second) = (plan(0), plan(64));
+        assert!(!first.is_empty());
+        assert_ne!(first, second);
+    }
+
+    /// A stored-length hold opens once its own source has stored that many deliveries, and an event hold once
+    /// its own delivery's event is stored; the peer source and another key leave both shut.
+    #[test]
+    fn each_hold_opens_on_its_own_source_and_its_own_delivery() {
+        use crate::plan::{Hold, Planned};
+        use crate::roles::fixture::always;
+        use crate::roles::{Did, Role};
+        use crate::scenarios::View;
+        use crate::world::testing::{A, arrival, rig};
+
+        let rig = rig();
+        let world = &rig.shared.world;
+        let mut slot = rig.slot(A, 0);
+        let mut pump = always();
+        let mut drain = || while pump.step(&mut slot) == Ok(Did::Acted) {};
+        let stored = super::push(Planned {
+            source: 0,
+            key: 9,
+            hold: Hold::Stored(2),
+            repeat: false,
+        });
+        let event = super::push(Planned {
+            source: 0,
+            key: 0,
+            hold: Hold::Event,
+            repeat: true,
+        });
+        let ready = || {
+            let view = View {
+                world,
+                pushed: 0,
+                in_flight: &[],
+            };
+            ((stored.ready)(&view), (event.ready)(&view))
+        };
+        assert_eq!(ready(), (false, false));
+        world.push(1, arrival("k0"));
+        world.push(1, arrival("k1"));
+        drain();
+        assert_eq!(
+            ready(),
+            (false, false),
+            "the peer source stored two, k0 among them"
+        );
+        world.push(0, arrival("k5"));
+        drain();
+        assert_eq!(ready(), (false, false), "one stored, another key");
+        world.push(0, arrival("k0"));
+        assert_eq!(ready(), (false, false), "k0 pushed and not stored");
+        drain();
+        assert_eq!(ready(), (true, true), "two stored, k0 among them");
+    }
 }

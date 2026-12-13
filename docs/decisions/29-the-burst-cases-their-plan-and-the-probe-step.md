@@ -27,12 +27,13 @@ pumps' batch range, a start of 2 to 5 and an end of 31 to 60, on both sides of t
 Where the second source receives arrivals, each distinct key draws its source, and where every key drew one
 source, the last key takes the other, so both sources receive keys. Repeats enter where the run enables
 `duplicate`, as the fault table's form "a delivery key pushed again inside one read and across reads". A repeat
-inside a read stands right behind its original with the original's hold, so both go in one push, and the first
+inside a read stands right behind its original with the original's hold, so the two are pushed one behind the
+other in the same readiness pass, each a push of its own, and the first
 such repeat's original is key 0, the first push of its source: a read from the source's start takes at least
 the smallest batch of 2, so the original and its twin meet in one read. A repeat across reads waits until the
 store holds its original's event; it is a planned arrival, so where its original is stored only in the liveness
-phase, the repeat is pushed there too. The engine reports `duplicate` at an applied `intake` commit that moved
-its cursor past more deliveries than it stored events, which is where the repeat met a stored event.
+phase, the repeat is pushed there too. The engine reports `duplicate` at an applied `intake` commit whose
+consumed deliveries, read from the world's log of the source's pushes, repeat a key.
 The case's words come from `faults::Profile::words`, the one rule the fault plan reads too. At most 50 pushes
 keep the liveness bound, twelve port calls for each arrival, at or under 600.
 
@@ -61,7 +62,8 @@ applied commits or the store's time differs from what the slot's worker saw at i
 A probe answered `Contended` leaves that record as it was and stays in the slot's attempt memory, which holds it
 until the slot's stamp moves: a commit, a move of the store's time, a push or the change of phase. So the
 liveness phase probes once more a source last answered `Contended` in the fault phase, on its unchanged state,
-and a second `Contended` answer there holds the attempt on the run's final state, where the not-live check of
+and a second `Contended` answer there holds the attempt on the run's final state, where the not-live check,
+which runs once every planned arrival stands pushed, of
 `28-a-run-that-answers-contended-without-end-is-not-live.md` reads it. This extends the ticket's enabling
 rule, the count of applied commits or the store's time, by the phase for a `Contended` answer alone, so that a
 kernel that answers `Contended` without end fails as not-live also where nothing commits after the fault phase.
@@ -74,13 +76,16 @@ cursor holds no failure it counts row 8's two witnesses of decision 12: `row8.at
 equals the staleness bound (the good check, or the cursor's creation, plus `stale_after_ms`), and
 `row8.past_bound` one millisecond past it.
 
-**The workload's counters.** The engine counts both at an applied `intake` commit, from the cursor's move and
-the commit's new events, so a later call of the verb that fails takes nothing back. `workload.split_read`
-counts an `intake` once where a commit moved its cursor after an earlier commit of the same verb moved it by
-exactly the commit bound of 30: the kernel cut the read at the bound and read on, the profile's batch past the
-commit bound at work. A read that returned fewer than 30 deliveries and a later one count nothing.
-`workload.repeat_read` counts a commit that moved its cursor past more deliveries than it stored events, a read
-that met a repeated delivery, and lands `duplicate` with it.
+**The workload's counters.** The engine counts them at an applied `intake` commit that moved its cursor, so a
+later call of the verb that fails takes nothing back. `workload.split_read` counts an `intake` once where a
+commit moved its cursor after an earlier commit of the same verb took exactly the commit bound of 30 deliveries
+while its read found more than 30 unread past the stored cursor, a backlog the engine measures at the source
+read the adapter receives, after any nested step: the kernel cut the read at the bound and read on, the
+profile's batch past the commit bound at work. A first read of fewer than 30, or of exactly the 30 that stood,
+counts nothing. `workload.repeat_read.inside` counts a commit whose consumed deliveries repeat a key among
+themselves, and `workload.repeat_read.across` one that consumed a delivery whose key a push ahead of its read
+holds; the engine reads both from the world's log of the source's pushes, and either lands `duplicate`. A
+cursor that moves past deliveries the commit leaves unstored counts neither, which `I1.a` judges.
 
 **The engine's counters.** Three changes to the table of `28-the-engine-s-witness-counters.md`, each so that a
 witness of A9's list counts only where its wrong kernel would stand:
@@ -89,25 +94,29 @@ witness of A9's list counts only where its wrong kernel would stand:
   is `intake`, beside `fault.failed_store_read`, which counts such a grant in any verb. A9's list names a failed
   store read inside `intake`, and the probe's reads would meet the wider counter alone.
 - `fault.ack_again` counts an acknowledgement that re-made a lost one. The engine keeps, for each source, the
-  positions whose acknowledgement a fault lost, and for each slot the position its `intake` committed past the
-  adapter's acknowledged position and has yet to acknowledge. A position is lost where a fail-before grant
-  refused the `ack` that follows its commit, a crash grant cut that `ack`, or the commit applied under an
-  apply-and-fail grant, so the verb returned before its `ack`; a commit or an `ack` at a position already
-  acknowledged loses nothing. An acknowledgement that moves the source's position retires every lost position
-  at or below its own, and counts once where it retired one, its position stays at or below the stored position
-  the `intake` found at its start mark, and no other slot's `intake` of the source holds a pending position.
+  positions whose acknowledgement a fault lost, and for each slot the position that an `intake` commit moving its
+  cursor wrote past the adapter's acknowledged position and that the slot has yet to acknowledge. The kernel's
+  `ack` covers exactly the position its chunk's commit wrote, so that pending position is the `ack`'s target. A
+  position is lost where a fail-before grant refused the `ack`, a crash grant cut it, or the commit applied
+  under an apply-and-fail grant, so the verb returned before its `ack`, each where the position still lies past
+  the adapter's acknowledged position read after any nested step. A commit that left its cursor where it stood,
+  such as a failure record or an empty read, owes and loses nothing. An acknowledgement that moves the source's
+  position retires every lost position at or below its own, and counts once where it retired one, its position
+  stays at or below the stored position the `intake` found at its start mark, and no other slot's `intake` of
+  the source holds a pending position at or past the highest retired one, which that slot's own `ack` covers.
   So the later `intake` acknowledges what was already stored, also where its read returned nothing new. An
   acknowledgement of new deliveries, an older acknowledgement below a later loss, and an `intake` nested ahead
   of a peer's pending `ack` count nothing, and in those schedules a kernel that acknowledges only after a chunk
   that consumed something passes.
-- `fault.crash_before_ack` counts a crash grant on the `ack` right behind the same slot's applied commit, the
-  cut between an `intake` commit and its `ack`, beside `fault.crash_after_commit`, which counts a crash on the
-  port call after any applied commit.
+- `fault.crash_before_ack` counts a crash grant on the `ack` right behind the same slot's applied commit where
+  the crash loses that commit's pending position, the cut between an `intake` commit and its `ack`, beside
+  `fault.crash_after_commit`, which counts a crash on the port call after any applied commit. Within seeds 0 to
+  63 it counts in the digest case; the first case's own runs reach `fault.crash_after_commit`.
 
 **An arrival that is never pushed.** A run whose liveness phase ends at quiescence with a planned arrival unpushed
-fails as `arrival-held`, ahead of the verdict, and with the oracle on its detail adds the end conditions'
-finding on the final snapshot, so the failure names the clause that a short workload breaks. A phase that ends
-at its bound fails as `liveness-bound` instead. `arrival-held` is a failure id this unit adds to the closed list
+fails as `arrival-held`, ahead of the not-live check and the verdict, and with the oracle on its detail adds
+the end conditions' finding on the final snapshot over the deliveries already pushed, which is `none` where
+those all stood stored and acknowledged. A phase that ends at its bound fails as `liveness-bound` instead. `arrival-held` is a failure id this unit adds to the closed list
 of `25-a-run-is-named-by-commit-case-and-seed-and-its-digest-covers.md`, and it fails the run with the oracle on
 and off. The end
 conditions read the pushes that happened, so without it a stopped burst that no probe released, because the

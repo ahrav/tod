@@ -1376,7 +1376,12 @@ fn a_panicking_destructor_of_a_role_or_an_arrival_fails_the_run_inside_the_catch
     assert_eq!(failure.id, FailureId::Panic);
     assert!(failure.detail.contains("a role's capture fails to drop"));
     assert!(weak.upgrade().is_none(), "the run frees its adapters");
-    let capture = on_drop::OnDrop::new(|| panic!("a held arrival's capture fails to drop"));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&dropped);
+    let capture = on_drop::OnDrop::new(move || {
+        seen.store(true, Ordering::Relaxed);
+        panic!("a held arrival's capture fails to drop")
+    });
     let never = Push {
         source: 0,
         ready: Box::new(move |_| {
@@ -1401,6 +1406,10 @@ fn a_panicking_destructor_of_a_role_or_an_arrival_fails_the_run_inside_the_catch
         "the held arrival's failure stands first, and its capture's panic at the drop stays inside the catch, \
          since the run returned: {}",
         failure.detail
+    );
+    assert!(
+        dropped.load(Ordering::Relaxed),
+        "the held arrival's capture was dropped inside the run"
     );
 }
 
@@ -2282,16 +2291,23 @@ fn a_run_that_ends_with_an_arrival_held_fails_as_arrival_held_with_either_oracle
     }
 }
 
-/// One pump slot over `keys` pushed at once on source 0, with the batch `batch`, at seed 0, which enables no
-/// word, so no fault lands.
-fn one_pump(keys: &[String], batch: std::ops::RangeInclusive<usize>) -> Report {
+/// `keys` on source 0, each ready once the store holds `after[i]` events, for one pump slot with the batch
+/// `batch`, at seed 0, which enables no word, so the fault plan lands no fault; `grant` stands in for the plan's
+/// grant at the calls it names.
+fn pumped(
+    keys: &[String],
+    after: &[usize],
+    batch: std::ops::RangeInclusive<usize>,
+    grant: Option<super::TestGrant>,
+) -> Report {
     let pushes = keys
         .iter()
-        .map(|key| {
+        .zip(after)
+        .map(|(key, &after)| {
             let key = key.clone();
             Push {
                 source: 0,
-                ready: Box::new(|_| true),
+                ready: Box::new(move |view| events(view) >= after),
                 content: Box::new(move |_| arrival(&key)),
             }
         })
@@ -2300,64 +2316,240 @@ fn one_pump(keys: &[String], batch: std::ops::RangeInclusive<usize>) -> Report {
         batch,
         hold: Box::new(|_| false),
     });
-    let report = run(scenario(vec![vec![pump]], pushes), CASE, 0, Oracle::On);
+    let hooks = Hooks {
+        grant,
+        ..Hooks::default()
+    };
+    let (report, _) = execute(
+        scenario(vec![vec![pump]], pushes),
+        CASE,
+        0,
+        Oracle::On,
+        hooks,
+    );
     passed(&report);
     report
+}
+
+fn one_pump(keys: &[String], batch: std::ops::RangeInclusive<usize>) -> Report {
+    pumped(keys, &vec![0; keys.len()], batch, None)
 }
 
 fn counted(report: &Report, name: &str) -> u64 {
     report.witnesses.get(name).copied().unwrap_or(0)
 }
 
+fn keys(count: usize) -> Vec<String> {
+    (0..count).map(|at| format!("k{at}")).collect()
+}
+
+/// `grant` at the `nth` call of `method`, counted from 0 over the run's calls of that method.
+fn at_nth(method: Method, nth: usize, grant: crate::ports::Grant) -> Option<super::TestGrant> {
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    Some(Box::new(move |_, call: &Call| {
+        if call.method != method {
+            return None;
+        }
+        let at = seen.fetch_add(1, Ordering::Relaxed);
+        (at == nth).then_some(grant)
+    }))
+}
+
 /// `workload.split_read` counts an intake whose second chunk moved the cursor after a first chunk of the
-/// commit bound, and nothing for a read of the bound alone.
+/// commit bound taken from a larger backlog, and nothing where the backlog at the first read held the bound
+/// alone, or the first chunk took less.
 #[test]
-fn split_read_counts_a_second_chunk_behind_one_of_the_commit_bound() {
-    use crate::roles::intake::SPLIT_READ;
+fn split_read_counts_a_second_chunk_behind_one_cut_at_the_commit_bound() {
+    use super::witness::SPLIT_READ;
     use tod_core::ports::intake::COMMIT_BOUND;
 
-    let keys: Vec<String> = (0..=COMMIT_BOUND).map(|at| format!("k{at}")).collect();
     let wide = COMMIT_BOUND + 1;
-    let report = one_pump(&keys, wide..=wide);
+    let report = one_pump(&keys(wide), wide..=wide);
     assert_eq!(counted(&report, SPLIT_READ), 1, "{}", report.line());
-    let report = one_pump(&keys[..COMMIT_BOUND], wide..=wide);
+    let report = one_pump(&keys(COMMIT_BOUND), wide..=wide);
     assert_eq!(
         counted(&report, SPLIT_READ),
         0,
         "a bound's read, then an empty one"
     );
-    let report = one_pump(&keys, COMMIT_BOUND..=COMMIT_BOUND);
+    let report = one_pump(&keys(wide), COMMIT_BOUND..=COMMIT_BOUND);
     assert_eq!(
         counted(&report, SPLIT_READ),
         0,
         "two intakes of one chunk each"
     );
+    let mut after = vec![0; COMMIT_BOUND];
+    after.push(COMMIT_BOUND);
+    let report = pumped(&keys(wide), &after, wide..=wide, None);
+    assert_eq!(
+        counted(&report, SPLIT_READ),
+        0,
+        "the last delivery came after the first chunk"
+    );
+    let mut after = vec![0; 27];
+    after.extend([27; 9]);
+    let report = pumped(&keys(36), &after, 36..=36, None);
+    assert_eq!(
+        counted(&report, SPLIT_READ),
+        0,
+        "27, then 9 inside one intake"
+    );
+    let picks = report
+        .trace
+        .records()
+        .iter()
+        .filter(|record| record.kind == crate::roles::intake::PUMP);
+    assert_eq!(picks.count(), 1, "one intake took both chunks");
 }
 
-/// A read that meets a repeated delivery counts `workload.repeat_read` and lands `duplicate`, from the
-/// applied commit; distinct deliveries count and land neither.
+/// A read whose deliveries repeat a key among themselves counts `REPEAT_INSIDE`, one that meets a key a push
+/// ahead of it holds counts `REPEAT_ACROSS`; both land `duplicate`, from the applied commit. Distinct deliveries
+/// count and land neither.
 #[test]
-fn a_commit_that_consumed_a_repeat_counts_repeat_read_and_lands_duplicate() {
+fn a_commit_that_consumed_a_repeat_counts_its_form_and_lands_duplicate() {
+    use super::witness::{REPEAT_ACROSS, REPEAT_INSIDE};
     use crate::report::Word;
-    use crate::roles::intake::REPEAT_READ;
 
-    let keys = |list: [&str; 3]| list.map(str::to_owned);
-    let report = one_pump(&keys(["k0", "k0", "k1"]), 3..=3);
-    assert_eq!(counted(&report, REPEAT_READ), 1, "{}", report.line());
+    let list = |list: &[&str]| list.iter().map(|&key| key.to_owned()).collect::<Vec<_>>();
+    let report = one_pump(&list(&["k0", "k0", "k1"]), 3..=3);
+    assert_eq!(counted(&report, REPEAT_INSIDE), 1, "{}", report.line());
+    assert_eq!(counted(&report, REPEAT_ACROSS), 0);
     assert!(report.words.contains(&Word::Duplicate));
-    let report = one_pump(&keys(["k0", "k1", "k2"]), 3..=3);
-    assert_eq!(counted(&report, REPEAT_READ), 0);
+    let report = pumped(&list(&["k0", "k1", "k0"]), &[0, 0, 2], 2..=2, None);
+    assert_eq!(counted(&report, REPEAT_INSIDE), 0, "{}", report.line());
+    assert_eq!(counted(&report, REPEAT_ACROSS), 1);
+    assert!(report.words.contains(&Word::Duplicate));
+    let report = one_pump(&list(&["k0", "k1", "k2"]), 3..=3);
+    assert_eq!(
+        counted(&report, REPEAT_INSIDE) + counted(&report, REPEAT_ACROSS),
+        0
+    );
     assert!(!report.words.contains(&Word::Duplicate));
+}
+
+/// The repeat and the split count at the applied commit, so a refused `ack` behind it, and the recovery after,
+/// take nothing back.
+#[test]
+fn a_refused_ack_behind_the_commit_keeps_its_repeat_and_its_split() {
+    use super::witness::{ACK_AGAIN, FAILED_ACK, REPEAT_INSIDE, SPLIT_READ};
+    use crate::ports::Grant;
+    use crate::report::Word;
+    use tod_core::ports::intake::COMMIT_BOUND;
+
+    let list = ["k0", "k0", "k1"].map(str::to_owned);
+    let report = pumped(
+        &list,
+        &[0; 3],
+        3..=3,
+        at_nth(Method::Ack, 0, Grant::FailBefore),
+    );
+    assert_eq!(counted(&report, FAILED_ACK), 1, "{}", report.line());
+    assert_eq!(counted(&report, REPEAT_INSIDE), 1);
+    assert!(report.words.contains(&Word::Duplicate));
+    let wide = COMMIT_BOUND + 1;
+    let report = pumped(
+        &keys(wide),
+        &vec![0; wide],
+        wide..=wide,
+        at_nth(Method::Ack, 1, Grant::FailBefore),
+    );
+    assert_eq!(counted(&report, FAILED_ACK), 1, "{}", report.line());
+    assert_eq!(counted(&report, SPLIT_READ), 1);
+    assert_eq!(
+        counted(&report, ACK_AGAIN),
+        1,
+        "the empty retry acknowledges the lost 31"
+    );
+}
+
+/// `grants` stand in for the fault plan's grant at the `nth` call of each method, counted from 0 over the run's
+/// calls of that method.
+fn scripted(grants: Vec<(Method, usize, crate::ports::Grant)>) -> Option<super::TestGrant> {
+    let seen = Mutex::new(BTreeMap::<String, usize>::new());
+    Some(Box::new(move |_, call: &Call| {
+        let mut seen = hold(&seen, "seen");
+        let count = seen.entry(format!("{:?}", call.method)).or_insert(0);
+        let at = *count;
+        *count += 1;
+        grants
+            .iter()
+            .find(|(method, nth, _)| *method == call.method && *nth == at)
+            .map(|(_, _, grant)| *grant)
+    }))
+}
+
+/// Through the engine's own hooks: an acknowledgement lost by a refused `ack` or by a commit applied and
+/// reported unavailable counts once where the empty retry makes it again; a retry that consumes new deliveries,
+/// and a failure-record commit reported unavailable, count nothing.
+#[test]
+fn ack_again_counts_a_lost_acknowledgement_made_again_by_the_empty_retry_alone() {
+    use super::witness::{ACK_AGAIN, APPLIED_UNAVAILABLE, FAILED_ACK, FAILED_SOURCE_READ};
+    use crate::ports::Grant;
+
+    let refused = pumped(
+        &keys(3),
+        &[0; 3],
+        3..=3,
+        scripted(vec![(Method::Ack, 0, Grant::FailBefore)]),
+    );
+    assert_eq!(counted(&refused, FAILED_ACK), 1, "{}", refused.line());
+    assert_eq!(counted(&refused, ACK_AGAIN), 1);
+    let unavailable = pumped(
+        &keys(3),
+        &[0; 3],
+        3..=3,
+        scripted(vec![(Method::Commit, 0, Grant::ApplyAndFail)]),
+    );
+    assert_eq!(
+        counted(&unavailable, APPLIED_UNAVAILABLE),
+        1,
+        "{}",
+        unavailable.line()
+    );
+    assert_eq!(counted(&unavailable, ACK_AGAIN), 1);
+    let consuming = pumped(
+        &keys(3),
+        &[0, 0, 2],
+        2..=2,
+        scripted(vec![(Method::Ack, 0, Grant::FailBefore)]),
+    );
+    assert_eq!(counted(&consuming, FAILED_ACK), 1, "{}", consuming.line());
+    assert_eq!(
+        counted(&consuming, ACK_AGAIN),
+        0,
+        "the retry consumed a new delivery"
+    );
+    let failure_record = pumped(
+        &keys(3),
+        &[0; 3],
+        3..=3,
+        scripted(vec![
+            (Method::Read, 0, Grant::FailBefore),
+            (Method::Commit, 0, Grant::ApplyAndFail),
+        ]),
+    );
+    assert_eq!(
+        counted(&failure_record, FAILED_SOURCE_READ),
+        1,
+        "{}",
+        failure_record.line()
+    );
+    assert_eq!(counted(&failure_record, APPLIED_UNAVAILABLE), 1);
+    assert_eq!(
+        counted(&failure_record, ACK_AGAIN),
+        0,
+        "a failure record owes no ack"
+    );
 }
 
 /// The pump and the probe share a scenario over seeds 0 to 63: every failed store read inside `intake` is a
 /// failed store read, and a failed store read of the probe's `intake_health` counts under the general counter
-/// alone.
+/// alone. The probe alone on slot 0, the pump's slot in the other runs, counts no intake read.
 #[test]
 fn the_intake_store_read_counter_counts_reads_inside_intake_alone() {
     use crate::roles::intake::Probe;
 
-    let (mut outside, mut inside) = (0, 0);
+    let (mut outside, mut inside, mut probed) = (0, 0, 0);
     for seed in 0..64 {
         let probe: Box<dyn Role> = Box::new(Probe::new(vec![0, 1]));
         let report = run(
@@ -2379,11 +2571,63 @@ fn the_intake_store_read_counter_counts_reads_inside_intake_alone() {
             counted(&pumps, witness::FAILED_STORE_READ),
             "seed {seed}: a pump's store reads all stand inside intake"
         );
+        let probe: Box<dyn Role> = Box::new(Probe::new(vec![0, 1]));
+        let alone = run(
+            scenario(vec![vec![probe]], Vec::new()),
+            CASE,
+            seed,
+            Oracle::Off,
+        );
+        passed(&alone);
+        assert_eq!(
+            counted(&alone, witness::FAILED_INTAKE_STORE_READ),
+            0,
+            "seed {seed}"
+        );
+        probed += counted(&alone, witness::FAILED_STORE_READ);
     }
     assert!(
         inside > 0 && outside > 0,
         "{inside} inside, {outside} outside"
     );
+    assert!(probed > 0, "the probe alone met a failed store read");
+}
+
+/// A delivery pushed and never stored, and a second held until the store holds an event: the run fails as
+/// `arrival-held`, and with the oracle on its detail names the end condition the pushed delivery breaks.
+#[test]
+fn an_arrival_held_failure_names_the_broken_end_condition_with_the_oracle_on() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let pushes = vec![
+            Push {
+                source: 0,
+                ready: Box::new(|_| true),
+                content: Box::new(|_| arrival("k0")),
+            },
+            Push {
+                source: 0,
+                ready: Box::new(|view| events(view) >= 1),
+                content: Box::new(|_| arrival("k1")),
+            },
+        ];
+        let idle = script(|_| Ok(Did::Idle));
+        let report = run(scenario(vec![vec![idle]], pushes), CASE, 0, oracle);
+        let failure = report.failure.expect("the held arrival fails the run");
+        assert_eq!(failure.id, FailureId::ArrivalHeld, "{oracle:?}");
+        assert!(
+            failure.detail.contains("ordinals [1]"),
+            "{}",
+            failure.detail
+        );
+        let named = failure
+            .detail
+            .contains("\nend conditions: end_intake(I1.e)");
+        assert_eq!(named, oracle == Oracle::On, "{}", failure.detail);
+        assert_eq!(
+            failure.detail.contains("end conditions"),
+            oracle == Oracle::On
+        );
+    }
 }
 
 mod acks {
@@ -2401,18 +2645,13 @@ mod acks {
     #[test]
     fn a_lost_acknowledgement_made_again_by_a_later_intake_counts_once() {
         let mut acks = Acks::default();
-        acks.committed(A, source(0), 3, 0, true);
-        acks.cut(A, 0);
-        assert!(acks.answered(B, &source(0), Some(3), Some(3)), "a cut ack");
+        acks.committed(A, source(0), 3, 0);
+        assert!(acks.cut(A, 0), "a cut ack");
+        assert!(acks.answered(B, &source(0), Some(3), Some(3)));
         assert!(!acks.answered(C, &source(0), Some(3), Some(3)), "retired");
         let mut acks = Acks::default();
-        acks.committed(A, source(0), 3, 0, false);
-        assert!(
-            acks.answered(B, &source(0), Some(3), Some(3)),
-            "unavailable"
-        );
-        let mut acks = Acks::default();
-        acks.committed(A, source(0), 3, 0, false);
+        acks.committed(A, source(0), 3, 0);
+        assert!(acks.cut(A, 0), "reported unavailable");
         assert!(
             !acks.answered(B, &source(0), Some(5), Some(3)),
             "new deliveries"
@@ -2420,51 +2659,64 @@ mod acks {
         assert!(!acks.answered(C, &source(0), Some(5), Some(5)), "retired");
     }
 
-    /// A commit at the acknowledged position, reported unavailable or cut at its ack, loses nothing; nor does a
-    /// cut ack whose position a peer already acknowledged.
+    /// A commit at the acknowledged position loses nothing, nor does a cut ack whose position a peer already
+    /// acknowledged, nor a cut of a slot that holds no pending position.
     #[test]
     fn an_acknowledgement_already_made_is_never_lost() {
         let mut acks = Acks::default();
-        acks.committed(A, source(0), 3, 3, false);
-        acks.committed(B, source(0), 3, 3, true);
-        acks.cut(B, 3);
+        acks.committed(A, source(0), 3, 3);
+        assert!(!acks.cut(A, 3));
+        assert!(!acks.cut(B, 0), "nothing pending");
         assert!(!acks.answered(C, &source(0), Some(4), Some(4)));
         let mut acks = Acks::default();
-        acks.committed(A, source(0), 3, 0, true);
+        acks.committed(A, source(0), 3, 0);
         assert!(
             !acks.answered(B, &source(0), Some(3), Some(3)),
-            "a peer owes it"
+            "nothing lost"
         );
-        acks.cut(A, 3);
+        assert!(!acks.cut(A, 3), "covered by the peer");
         assert!(!acks.answered(C, &source(0), Some(4), Some(4)));
     }
 
     /// An older loss at 2, then a commit through 5 whose ack is pending: an empty intake nested inside that
-    /// ack covers both and earns nothing, and the pending ack retires nothing more.
+    /// ack covers both and earns nothing, since the peer's pending ack covers the loss too.
     #[test]
-    fn an_intake_nested_ahead_of_a_peer_s_pending_ack_earns_nothing() {
+    fn an_intake_nested_ahead_of_a_peer_s_covering_ack_earns_nothing() {
         let mut acks = Acks::default();
-        acks.committed(A, source(0), 2, 0, false);
-        acks.committed(C, source(0), 5, 0, true);
+        acks.committed(A, source(0), 2, 0);
+        assert!(acks.cut(A, 0));
+        acks.committed(C, source(0), 5, 0);
         assert!(!acks.answered(B, &source(0), Some(5), Some(5)));
         assert!(!acks.answered(C, &source(0), None, Some(0)));
         assert!(!acks.answered(A, &source(0), Some(6), Some(6)), "retired");
     }
 
+    /// A peer whose pending position lies below the loss covers none of it: the retry at the loss counts once.
+    #[test]
+    fn a_peer_pending_below_the_loss_leaves_the_retry_its_count() {
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 4, 0);
+        assert!(acks.cut(A, 0));
+        acks.committed(C, source(0), 2, 0);
+        assert!(acks.answered(B, &source(0), Some(4), Some(4)));
+    }
+
     /// Two pumps on one source: the outer ack of 2 waits while a nested pump loses its ack of 4. The outer ack
-    /// retires nothing past 2, and a later retry at 4 counts once.
+    /// retires nothing past 2; an ack of another source, at the same position, neither counts nor retires the
+    /// loss; and a retry at 4 counts once, beside a pending position on the other source.
     #[test]
     fn an_older_acknowledgement_leaves_a_later_loss_outstanding() {
         let mut acks = Acks::default();
-        acks.committed(A, source(0), 2, 0, true);
-        acks.committed(B, source(0), 4, 0, true);
-        acks.cut(B, 0);
+        acks.committed(A, source(0), 2, 0);
+        acks.committed(B, source(0), 4, 0);
+        assert!(acks.cut(B, 0));
         assert!(!acks.answered(A, &source(0), Some(2), Some(0)));
-        assert!(acks.answered(C, &source(0), Some(4), Some(4)));
-        assert!(!acks.answered(C, &source(0), Some(4), Some(4)));
         assert!(
             !acks.answered(A, &source(1), Some(4), Some(4)),
             "another source"
         );
+        acks.committed(B, source(1), 6, 0);
+        assert!(acks.answered(C, &source(0), Some(4), Some(4)));
+        assert!(!acks.answered(C, &source(0), Some(4), Some(4)));
     }
 }

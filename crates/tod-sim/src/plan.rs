@@ -31,15 +31,15 @@ pub const PUSHES: RangeInclusive<u64> = 20..=50;
 /// The most repeats of each of the two kinds, inside a read and across reads.
 pub const MAX_REPEATS: u64 = 3;
 /// The source draws of a plan, one for each key ordinal the most pushes can hold.
-const SOURCE_DRAWS: usize = 50;
+const SOURCE_DRAWS: usize = *PUSHES.end() as usize;
 /// The original draws of a plan, one for each repeat of the two kinds.
-const ORIGINAL_DRAWS: usize = 6;
+const ORIGINAL_DRAWS: usize = 2 * MAX_REPEATS as usize;
 const _: () = {
-    assert!(SOURCE_DRAWS as u64 == *PUSHES.end());
-    assert!(ORIGINAL_DRAWS as u64 == 2 * MAX_REPEATS);
+    assert!(*PUSHES.start() <= *PUSHES.end() && MAX_REPEATS >= 1);
+    assert!(SOURCE_DRAWS as u64 == *PUSHES.end() && ORIGINAL_DRAWS as u64 == 2 * MAX_REPEATS);
     assert!(
-        *PUSHES.start() > 2 * MAX_REPEATS,
-        "the fewest pushes leave a distinct key"
+        *PUSHES.start() >= 2 * MAX_REPEATS + 2,
+        "the fewest pushes leave two distinct keys, one for each source of a shared plan"
     );
 };
 /// The staleness bound of the first source, which receives arrivals in every plan.
@@ -154,13 +154,7 @@ pub fn burst(params: &InMemoryEntropy, shape: Shape, repeats: bool) -> BurstPlan
     let original_draws: [u64; ORIGINAL_DRAWS] = std::array::from_fn(|_| below(params, width));
     let start = 2 + index(below(params, 4));
     let end = COMMIT_BOUND + 1 + index(below(params, 30));
-    let mut sources: Vec<usize> = source_draws[..distinct]
-        .iter()
-        .map(|&drawn| if shared { index(drawn) } else { 0 })
-        .collect();
-    if shared {
-        spread(&mut sources);
-    }
+    let sources = assign(&source_draws[..distinct], shared);
     let mut originals: Vec<usize> = original_draws[..inside + across]
         .iter()
         .map(|&drawn| index(drawn))
@@ -201,14 +195,22 @@ pub fn burst(params: &InMemoryEntropy, shape: Shape, repeats: bool) -> BurstPlan
     }
 }
 
-/// Where every key of a shared plan drew one source, the last key takes the other, so both sources receive keys.
-fn spread(sources: &mut [usize]) {
-    if let Some((last, rest)) = sources.split_last_mut()
+/// The source of each distinct key from its draw: the first source where the plan is not shared, else the drawn
+/// one, and where every key of a shared plan drew one source, the last key takes the other, so both sources
+/// receive keys.
+fn assign(draws: &[u64], shared: bool) -> Vec<usize> {
+    let mut sources: Vec<usize> = draws
+        .iter()
+        .map(|&drawn| if shared { index(drawn) } else { 0 })
+        .collect();
+    if shared
+        && let Some((last, rest)) = sources.split_last_mut()
         && !rest.is_empty()
         && rest.iter().all(|source| source == last)
     {
         *last = 1 - *last;
     }
+    sources
 }
 
 /// The pushes in the scenario's order: each distinct key with its hold, and right behind it each repeat inside
@@ -277,8 +279,8 @@ mod tests {
     use tod_core::ports::intake::COMMIT_BOUND;
 
     use super::{
-        BurstPlan, Hold, KIND_BATCH, KIND_PUSHES, KIND_REPEATS, KIND_SPLIT, PUSHES, Shape, burst,
-        packed, spread,
+        BurstPlan, Hold, KIND_BATCH, KIND_PUSHES, KIND_REPEATS, KIND_SPLIT, PUSHES, Shape, assign,
+        burst, packed,
     };
     use crate::scenarios::burst::{I1, I5};
     use crate::seed::{Stream, stream};
@@ -416,14 +418,13 @@ mod tests {
     #[test]
     fn a_shared_plan_puts_keys_on_both_sources() {
         for drawn in [0, 1] {
-            let mut sources = vec![drawn; 14];
-            spread(&mut sources);
-            assert_eq!(sources.iter().filter(|&&s| s == drawn).count(), 13);
-            assert_eq!(sources[13], 1 - drawn);
+            let sources = assign(&[drawn; 14], true);
+            let first = usize::try_from(drawn).expect("an ordinal");
+            assert_eq!(sources[..13], [first; 13]);
+            assert_eq!(sources[13], 1 - first);
+            assert_eq!(assign(&[drawn; 14], false), [0; 14], "an unshared plan");
         }
-        let mut mixed = vec![0, 1, 0];
-        spread(&mut mixed);
-        assert_eq!(mixed, [0, 1, 0], "a mixed draw stands");
+        assert_eq!(assign(&[0, 1, 0], true), [0, 1, 0], "a mixed draw stands");
         for (seed, shape, _, plan) in plans() {
             let shared = plan.decisions[2] == (KIND_SPLIT, 1);
             let second = plan.arrivals.iter().any(|a| a.source == 1);
@@ -466,8 +467,8 @@ mod tests {
         }
     }
 
-    /// The plan of a seed and the plan of the seed 64 past it, which shares its cohort and its episode digit,
-    /// differ, so the digest case's two digests differ by more than the cohort's record.
+    /// For the sampled seeds 0 to 7, the plan of a seed and the plan of the seed 64 past it, which shares its
+    /// cohort and its episode digit, differ.
     #[test]
     fn two_seeds_of_one_cohort_and_episode_digit_draw_different_plans() {
         for case in [I1, I5] {

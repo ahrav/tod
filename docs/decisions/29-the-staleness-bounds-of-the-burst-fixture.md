@@ -8,7 +8,7 @@ the `delay` cohorts, which go one millisecond before, onto and past the nearest 
 fixed bound first; a later move reaches `alpha`'s bound, which each good read moves on. No planned clock move is
 built.
 
-With these values the runs of seeds 0 to 63 counted `row8.at_bound` in 16 seeds of the first case, 11 of the
+With these values the runs of seeds 0 to 63 at commit `a983578` counted `row8.at_bound` in 16 seeds of the first case, 11 of the
 second and 25 of the digest case, and `row8.past_bound` in 10, 12 and 20 seeds. Each case's largest count of
 liveness port calls over those seeds was 125, 101 and 150, under the smallest bound of 240 that a plan of 20
 pushes gives.

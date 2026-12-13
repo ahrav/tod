@@ -223,6 +223,29 @@ impl World {
         pushes.values().map(Vec::len).sum()
     }
 
+    /// The count of the pushes logged on `source`.
+    pub(crate) fn pushed_on(&self, source: &SourceId) -> usize {
+        let pushes = hold(&self.pushes, "the world's pushes");
+        pushes.get(source).map_or(0, Vec::len)
+    }
+
+    /// For the pushes logged on `source` at the 0-based ordinals `from..to`: whether one of them repeats the key of
+    /// an earlier push in that range, and whether one repeats the key of a push ahead of `from`.
+    pub(crate) fn repeats(&self, source: &SourceId, from: usize, to: usize) -> (bool, bool) {
+        let pushes = hold(&self.pushes, "the world's pushes");
+        let log = pushes.get(source).map_or(&[][..], Vec::as_slice);
+        let to = to.min(log.len());
+        let from = from.min(to);
+        let before: std::collections::BTreeSet<_> = log[..from].iter().collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let (mut inside, mut across) = (false, false);
+        for key in &log[from..to] {
+            across |= before.contains(key);
+            inside |= !seen.insert(key);
+        }
+        (inside, across)
+    }
+
     /// Fills `slot` with a fresh worker whose clock stands `offset` milliseconds from the store clock, and whose
     /// wrappers ask `engine` for their grants.
     ///

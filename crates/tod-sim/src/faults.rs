@@ -392,8 +392,8 @@ impl FaultPlan {
     }
 
     /// Records a word whose fault, or whose role action, changed an event: the engine passes each word a role
-    /// step reports, and `Word::Reorder` for an ordered nested step, `Order::Step` or `Order::Claim`, that
-    /// changed one.
+    /// step reports, `Word::Reorder` for an ordered nested step, `Order::Step` or `Order::Claim`, that changed
+    /// one, and `Word::Duplicate` for an applied `intake` commit whose consumed deliveries repeat a key.
     pub fn land(&mut self, word: Word) {
         self.landed.insert(word);
     }
