@@ -437,14 +437,22 @@ struct Script {
     payloads: [String; 4],
 }
 
+/// Each `reads` entry pairs a verb with its scope-row read counts in `[ScopeId::STORE, world.rig.scope]` order,
+/// counted since the preceding answer, or since the initial `pause_reads()` sample for the first. `pinned` holds
+/// the paused scope's row and version as the pause wrote them.
+struct Told {
+    answers: Vec<String>,
+    reads: Vec<(String, [usize; 2])>,
+    pinned: Option<(Scope, u64)>,
+}
+
 /// Runs `script` on tasks that the fixture commits and returns each call's answer in `Debug` form, in call
 /// order. One operation is marked by a handle killed after the mark's commit; then `pause` is committed, and
 /// every later call runs under it. The later calls hold no creating `bind` and no `dispatch`.
-fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Vec<String> {
+fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
     let kernel = world.kernel();
     let (scope, source) = (world.rig.scope, world.rig.source.clone());
-    let mut answers = Vec::new();
-    let mut say = |verb: &str, answer: String| answers.push(format!("{verb}: {answer}"));
+    let (mut answers, mut reads) = (Vec::new(), Vec::new());
     let task = world.task_in(scope);
     let first = kernel.claim(task).expect("a lease before the pause");
     let effect = world.effect("held", &script.payloads[0]);
@@ -459,9 +467,18 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Vec<St
     assert_eq!(killer.dispatch(&first, held), Err(KernelError::Unavailable));
     assert_eq!(world.rig.operation(held).state, OperationState::Dispatched);
     assert_eq!(kernel.cancel_task(task), Ok(()));
-    if let Some(held) = pause {
+    let pinned = pause.and_then(|held| {
         world.pause(held);
-    }
+        world.scope(held)
+    });
+    let pause_reads = || [ScopeId::STORE, scope].map(|id| world.store.reads(&Key::Scope(id)));
+    let mut last = pause_reads();
+    let mut say = |verb: &str, answer: String| {
+        let now = pause_reads();
+        reads.push((verb.to_owned(), [0, 1].map(|n| now[n] - last[n])));
+        last = now;
+        answers.push(format!("{verb}: {answer}"));
+    };
 
     let task = world.task_in(scope);
     let work = kernel.next_work(PageLimit::MAX);
@@ -548,7 +565,11 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Vec<St
     let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
     let finished = kernel.commit_step(&other.expect("a third lease"), finish);
     say("a finishing step", format!("{finished:?}"));
-    answers
+    Told {
+        answers,
+        reads,
+        pinned,
+    }
 }
 
 mod acceptance {
@@ -1337,18 +1358,41 @@ mod acceptance {
             };
             let open = World::new();
             let told = other_verbs(&open, &script, None);
-            let refusal = told.iter().find(|answer| answer.contains("Err("));
+            let refusal = told.answers.iter().find(|answer| answer.contains("Err("));
             assert_eq!(refusal, None, "the open store answers every call");
             let confirmed = "the held write: Confirmed".to_owned();
-            assert!(told.contains(&confirmed), "{told:?}");
+            assert!(told.answers.contains(&confirmed), "{:?}", told.answers);
+            assert_eq!(told.reads.len(), told.answers.len());
+            // Only a creating bind and the dispatch mark consult the pause state.
+            for (verb, [store, _]) in &told.reads {
+                assert_eq!(*store, 0, "{verb} reads the store's scope row");
+            }
             for held in [ScopeId::STORE, open.rig.scope] {
                 let paused = World::new();
+                let under = other_verbs(&paused, &script, Some(held));
                 assert_eq!(
-                    other_verbs(&paused, &script, Some(held)),
-                    told,
+                    under.answers, told.answers,
                     "{held:?}: each answer under the pause"
                 );
+                assert_eq!(
+                    under.reads, told.reads,
+                    "{held:?}: each verb reads the store's scope row and the root's row as on the open store"
+                );
                 assert!(paused.scope(held).unwrap().0.paused_at.is_some());
+                let (mut fields, version) = paused.scope(held).unwrap();
+                assert_eq!(
+                    under.pinned,
+                    Some((fields.clone(), version)),
+                    "{held:?}: the paused row stands, each field and the version, as the pause wrote it"
+                );
+                fields.paused_at = None;
+                match open.scope(held) {
+                    Some((row, open_version)) => {
+                        assert_eq!(fields, row, "{held:?}: the fields beside paused_at");
+                        assert_eq!(version, open_version + 1, "{held:?}: the pause's one put");
+                    }
+                    None => assert_eq!(fields, Scope::store(fields.created_at), "{held:?}"),
+                }
                 assert_eq!(
                     state(&paused, held),
                     state(&open, held),
