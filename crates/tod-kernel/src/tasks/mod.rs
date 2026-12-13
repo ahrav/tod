@@ -76,11 +76,13 @@ impl Kernel {
     /// the park's witness or the finish's wait check and stages, all before any payload is stored. A park whose
     /// new wait is born `Completed` lists that completion as handled. A wait this commit stores `Open` takes one
     /// further look for its completion after the commit.
+    /// After the commit, `commit_step` rechecks each newly `Open` wait for completion under `lease`. It returns
+    /// `Ok` regardless of the recheck results.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         let planned = self.attempt(|| self.plan_step(lease, &step));
         let opened = self.size_under(lease, planned)?;
         for wait in &opened {
-            self.look_again(wait);
+            self.look_again(lease, wait);
         }
         Ok(())
     }
@@ -275,6 +277,8 @@ impl Kernel {
     /// `Open` takes one further look for its completion after the commit, and the call returns the state the
     /// look leaves. A correlation id registered by the lease's task changes nothing and returns the stored
     /// state; one registered by another task is refused with `WrongTask`. A new wait needs a `Running` task.
+    /// When `register_wait` stores a new `Open` wait, it returns the result of `look_again`.
+    /// Lease loss aborts the settlement transaction.
     pub fn register_wait(
         &self,
         lease: &Lease,
@@ -294,7 +298,7 @@ impl Kernel {
         Ok(match self.size_under(lease, registration)? {
             Registration::Found(state) => state,
             Registration::Stored(stored) if stored.state == WaitState::Open => {
-                self.look_again(&stored)
+                self.look_again(lease, &stored)
             }
             Registration::Stored(stored) => stored.state,
         })
@@ -355,16 +359,15 @@ impl Kernel {
         Ok((wait, completion))
     }
 
-    /// The further look for a wait that its creating call stored `Open`: the id's pending events are read to
-    /// the end, and a completion the matching helper returns settles the wait as `settle_wait` does. Returns
-    /// the wait's state after the look, or `Open`, the state the creating commit stored, where the look's read
-    /// or its settling commit fails; the host's poll then settles the stored wait.
-    fn look_again(&self, wait: &Wait) -> WaitState {
+    /// When `completion_of` finds a completion, `settle_under` guards the settlement commit with the lease fence.
+    /// `look_again` returns the settlement state on success and `Open` on a read or commit failure.
+    /// Lease loss aborts the settlement transaction.
+    fn look_again(&self, lease: &Lease, wait: &Wait) -> WaitState {
         let Ok(Some((event, _))) = self.completion_of(wait, Reach::ToEnd) else {
             return WaitState::Open;
         };
         let completion = Settlement::Completion(event.id);
-        match self.settle_wait(wait.correlation_id, completion) {
+        match self.settle_under(Some(lease), wait.correlation_id, completion) {
             Ok(SettleOutcome::Settled) => WaitState::Completed,
             Ok(SettleOutcome::AlreadySettled(state)) => state,
             _ => WaitState::Open,
@@ -442,12 +445,25 @@ impl Kernel {
         correlation_id: CorrelationId,
         settlement: Settlement,
     ) -> Result<SettleOutcome, KernelError> {
+        self.settle_under(None, correlation_id, settlement)
+    }
+
+    /// With `Some(lease)`, `settle_under` adds the lease fence as the first guard of each transaction.
+    fn settle_under(
+        &self,
+        lease: Option<&Lease>,
+        correlation_id: CorrelationId,
+        settlement: Settlement,
+    ) -> Result<SettleOutcome, KernelError> {
         self.attempt(|| {
             let Some((mut wait, version)) = self.load::<Wait>(&Key::Wait(correlation_id))? else {
                 return Ok(Plan::Done(SettleOutcome::NotRegistered));
             };
             let settled = SettleOutcome::AlreadySettled(wait.state);
             let mut transaction = Transaction::new();
+            if let Some(lease) = lease {
+                transaction = transaction.fence(lease.task, lease.token);
+            }
             let to = match settlement {
                 Settlement::Completion(id) => {
                     let (mut event, event_version) = self.fetch::<Event>(Key::Event(id))?;
