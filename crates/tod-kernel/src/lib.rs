@@ -69,9 +69,15 @@ pub enum KernelError {
     OutcomeUnknown,
     SourceUnreadable,
     /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown. A
-    /// stored operation that breaks the store's contract for `owner` also answers it, and answers it again on
-    /// each call while the row stands: an `Intended` row a request would replace on the other side of `owner`,
-    /// or an owner row of another compartment than its task's at an intent or a dispatch.
+    /// compartment or destination mismatch on the path to `owner` also returns it, on each call that reaches
+    /// the same check over the same rows. An operation id derives from its destination and its task's
+    /// compartment. Planning a replacement of an `Intended` operation, through `request_effect` or a continuing
+    /// or parking step, returns it after the `OutOfRange` check where exactly one of the request and the stored
+    /// operation names `owner`, or both name `owner` and the stored compartment differs from the task's.
+    /// Planning a new or replacement intent to `owner` then returns it where the compartment of the task's own
+    /// scope row differs from the task's. `dispatch` of an `Intended` or `Dispatched` operation to `owner`
+    /// returns it after the publish check and before the payload read where the operation's compartment differs
+    /// from its task's.
     Unavailable,
     /// The record a call names is absent from the store. Planning a new or replacement intent to `owner`,
     /// through `request_effect` or a continuing or parking step, also returns it with the key of the leased
