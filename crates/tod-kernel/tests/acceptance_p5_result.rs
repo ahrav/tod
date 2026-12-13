@@ -7,9 +7,9 @@ use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
 use tod_core::ports::sandbox::{COMMAND_V1, JobLog, Sandbox};
 use tod_core::records::CorrelationId;
-use tod_core::run::{RunReply, RunRequest};
+use tod_core::run::{MAX_RESULT_STORED_LEN, RunReply, RunRequest, render_tool_result};
 use tod_core::verbs::ToolRequest;
-use tod_kernel::{EndCause, PassKind, RequestKind, RunLimits, Turn, Worker};
+use tod_kernel::{EndCause, PassKind, RequestKind, RunLimits, Worker};
 
 mod support;
 
@@ -85,9 +85,38 @@ impl ScriptedPeer for Reader {
     }
 }
 
-fn relayed(pass: PassKind, request: RequestKind) -> Turn {
+struct Pager {
+    command: Vec<u8>,
+    job: Option<CorrelationId>,
+    reads: u32,
+}
+
+impl ScriptedPeer for Pager {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        let from = match reply {
+            None => {
+                return PeerMove::Ask(RunRequest::RunTool(ToolRequest::new(self.command.clone())));
+            }
+            Some(RunReply::Correlation(job)) => {
+                self.job = Some(*job);
+                0
+            }
+            Some(RunReply::JobLog { next, .. }) if self.reads < 3 => *next,
+            Some(_) => return PeerMove::Exit,
+        };
+        self.reads += 1;
+        let job = self.job.expect("the tool call's id");
+        PeerMove::Ask(RunRequest::JobRead {
+            job,
+            from,
+            max: u32::MAX,
+        })
+    }
+}
+
+fn relayed(pass: PassKind, request: RequestKind) {
     match pass {
-        PassKind::Relayed(turn) if turn.request == request && turn.refused.is_none() => turn,
+        PassKind::Relayed(turn) if turn.request == request && turn.refused.is_none() => {}
         other => panic!("a pass relays a {request:?} request with no refusal, got {other:?}"),
     }
 }
@@ -155,6 +184,79 @@ mod acceptance {
                 next: len,
             };
             assert_eq!(stored, kept, "the sandbox keeps the tool's own bytes");
+        }
+
+        /// Each `JobRead` returns a rendering of at most `MAX_RESULT_STORED_LEN` stored bytes. The peer reads on
+        /// from each `next`. At the log's end, `JobRead` returns the header and footer and leaves `next` at the
+        /// end offset.
+        #[test]
+        fn a_long_log_is_read_in_cut_pages() {
+            let mut stream = Stream::new(
+                tod_seed(),
+                "acceptance::p5::a_long_log_is_read_in_cut_pages",
+            );
+            let rest = usize::try_from(stream.between(1, 16)).unwrap();
+            let mut body = vec![b'<'; MAX_RESULT_STORED_LEN];
+            body.extend(std::iter::repeat_n(b'>', rest));
+            let rig = Rig::new();
+            let (ports, _) = rig.worker_ports();
+            let runner = Arc::new(InMemoryRunner::default());
+            runner.on_submit(Box::new(|_| {
+                let command = vec![COMMAND_V1];
+                Box::new(Pager {
+                    command,
+                    job: None,
+                    reads: 0,
+                })
+            }));
+            let limits = RunLimits::new(200, 600_000, PageLimit::new(8).unwrap());
+            let mut worker = Worker::new(ports, runner.clone(), vec![], limits).unwrap();
+            let event = rig.take_in(arrival("mail"));
+            rig.kernel.bind(event).unwrap().expect("a new task");
+
+            assert_eq!(worker.pass().did, PassKind::Claimed);
+            assert_eq!(worker.pass().did, PassKind::Started);
+            relayed(worker.pass().did, RequestKind::RunTool);
+            let run = *runner.runs().last().expect("an accepted run");
+            let [RunReply::Correlation(job)] = answers(&runner, run)[..] else {
+                panic!("the tool call's reply: {:?}", answers(&runner, run));
+            };
+            rig.ports.sandbox().append(job, &body);
+            for _ in 0..3 {
+                relayed(worker.pass().did, RequestKind::JobRead);
+            }
+            assert_eq!(worker.pass().did, PassKind::Ended(EndCause::PeerGone));
+
+            let cut = MAX_RESULT_STORED_LEN;
+            let end = cut + rest;
+            let pages = [
+                (&body[..cut], cut),
+                (&body[cut..], end),
+                (&body[end..], end),
+            ];
+            let replies = answers(&runner, run);
+            assert_eq!(
+                replies.len(),
+                1 + pages.len(),
+                "a tool call and three reads"
+            );
+            for (index, (reply, (stored, next))) in replies[1..].iter().zip(pages).enumerate() {
+                let RunReply::JobLog { bytes, next: got } = reply else {
+                    panic!("read {index} answered {reply:?}");
+                };
+                let want = render_tool_result(job, stored);
+                assert!(
+                    *bytes == want,
+                    "read {index} renders {} bytes of {}",
+                    bytes.len(),
+                    want.len()
+                );
+                assert_eq!(
+                    *got,
+                    u64::try_from(next).unwrap(),
+                    "read {index} ends at the stored offset"
+                );
+            }
         }
     }
 }

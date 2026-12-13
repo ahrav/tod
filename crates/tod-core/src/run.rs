@@ -30,9 +30,16 @@ pub const MAX_FRAME_BODY_LEN: usize = records::MAX_BODY_LEN + RECORD_REPLY_ENVEL
 /// (16 bytes) and the reply's envelope (14 bytes).
 pub const MAX_RESULT_STORED_LEN: usize = (MAX_FRAME_BODY_LEN - 90) / 4;
 
+/// The header line is `<tool_result source="job <id>">`, where `<id>` is the 32 lowercase hexadecimal digits
+/// of `job`. The body encodes `<` as `&lt;` and `>` as `&gt;` and copies every other byte, `&` and non-UTF-8
+/// bytes included, so the stored inputs `<` and `&lt;` both render as `&lt;`. A line feed separates the body
+/// from the footer line `</tool_result>`. Empty input renders the header and the footer. For inputs up to
+/// `MAX_RESULT_STORED_LEN` stored bytes, the rendered result fits in one `RunReply::JobLog` frame.
 #[must_use]
 pub fn render_tool_result(job: CorrelationId, stored: &[u8]) -> Vec<u8> {
+    const FOOTER: &[u8] = b"\n</tool_result>\n";
     let mut result = format!("<tool_result source=\"job {job}\">\n").into_bytes();
+    result.reserve(stored.len() + FOOTER.len());
     for &byte in stored {
         match byte {
             b'<' => result.extend_from_slice(b"&lt;"),
@@ -40,7 +47,7 @@ pub fn render_tool_result(job: CorrelationId, stored: &[u8]) -> Vec<u8> {
             other => result.push(other),
         }
     }
-    result.extend_from_slice(b"\n</tool_result>\n");
+    result.extend_from_slice(FOOTER);
     result
 }
 
@@ -85,8 +92,10 @@ pub enum RunReply {
     Effect(OperationId, OperationState),
     Correlation(CorrelationId),
     Model(Vec<u8>),
-    /// `bytes` contains the output of `render_tool_result` for this read. `next` is the stored offset where the
-    /// following read starts.
+    /// `bytes` contains the output of `render_tool_result` for this read, so it always holds the tool result's
+    /// header and footer, and one stored byte renders to up to four bytes. `next` is the stored offset where the
+    /// following read starts. A run detects new output when `next` exceeds the read's `from`. A running job can
+    /// append output after a read returns `next == from`.
     JobLog {
         bytes: Vec<u8>,
         next: u64,
@@ -539,27 +548,39 @@ mod tests {
         let want: &[u8] = b"<tool_result source=\"job 00000000000400000000000000000007\">\n\
             a &lt;b&gt; & &lt; \xFF &lt;/tool_result&gt;\n</tool_result>\n";
         assert_eq!(render_tool_result(job, stored), want);
+        let empty: &[u8] =
+            b"<tool_result source=\"job 00000000000400000000000000000007\">\n\n</tool_result>\n";
+        assert_eq!(
+            render_tool_result(job, b""),
+            empty,
+            "no text keeps both lines"
+        );
     }
 
     #[test]
     fn the_longest_job_read_renders_into_one_frame() {
-        let stored = vec![b'<'; MAX_RESULT_STORED_LEN];
-        let reply = RunReply::JobLog {
-            bytes: render_tool_result(correlation(7), &stored),
-            next: u64::MAX,
-        };
-        let bytes = postcard::to_allocvec(&reply).expect("the reply encodes");
-        assert!(fits_a_frame(&bytes), "{} bytes pass the frame", bytes.len());
-        let over = vec![b'<'; MAX_RESULT_STORED_LEN + 1];
-        let reply = RunReply::JobLog {
-            bytes: render_tool_result(correlation(7), &over),
-            next: u64::MAX,
-        };
-        let bytes = postcard::to_allocvec(&reply).expect("the reply encodes");
-        assert!(
-            !fits_a_frame(&bytes),
-            "one stored byte more passes the frame"
-        );
+        let widest = render_tool_result(correlation(7), b"<").len();
+        assert_eq!(widest, 76 + 4, "the header and the footer take 76 bytes");
+        for byte in 0..=u8::MAX {
+            let len = render_tool_result(correlation(7), &[byte]).len();
+            assert!(len <= widest, "the byte {byte:#04x} renders to {len} bytes");
+        }
+        for (stored_len, fits) in [
+            (MAX_RESULT_STORED_LEN, true),
+            (MAX_RESULT_STORED_LEN + 1, false),
+        ] {
+            let reply = RunReply::JobLog {
+                bytes: render_tool_result(correlation(7), &vec![b'<'; stored_len]),
+                next: u64::MAX,
+            };
+            let bytes = postcard::to_allocvec(&reply).expect("the reply encodes");
+            assert_eq!(
+                fits_a_frame(&bytes),
+                fits,
+                "{stored_len} stored bytes encode to {} bytes against the frame's {MAX_FRAME_BODY_LEN}",
+                bytes.len()
+            );
+        }
     }
 
     fn varint_len(number: usize) -> usize {

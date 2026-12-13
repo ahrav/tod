@@ -1,9 +1,12 @@
 # A job's output reaches a run as a tool result
 Area: Worker loop
 
-**The rule.** Third-party text reaches a run only inside a tool result that the host writes, labeled with its
-source, with its angle brackets escaped. This applies the rule of the owner's addition on async tool calls to
-work package 5 (#158, under the specification #72), with that addition's test W2. It adds to
+**The rule.** The owner's addition on async tool calls reads: "Third-party text reaches the model only inside a
+tool result, labeled with its source, with angle brackets escaped unless the text must be exact." On this head a
+job's output reaches a run only inside a tool result that the host writes, labeled with the job and with its
+angle brackets escaped; the typed row fields of the table below still cross without rendering, and the front
+that turns a reply into text for a model owes them. This applies the rule to work package 5 (#158, under the
+specification #72), with that addition's test W2. It adds to
 `82-the-worker-is-a-value-its-caller-steps-and-its-relay-answers.md`, which gives the relay's arms, and to
 `76-the-frame-s-body-bound-is-the-largest-stored-body-plus-a-rec.md`, which gives the frame's bound. It is the
 addition that `81-run-tool-and-ask-person-have-bodies-and-jobs-and-job-log-joi.md` waits for under "A job's log
@@ -36,8 +39,8 @@ rendering and this cut of `max`.
 **The bound of one read.** `MAX_RESULT_STORED_LEN` is `(MAX_FRAME_BODY_LEN - 90) / 4`, 262,122 bytes. A stored
 byte renders to at most four bytes, and 90 bytes cover the header (60 bytes), the footer (16) and the envelope of
 a `JobLog` reply (14: one byte of the variant's number, three of the bytes' length and ten of `next`). So the
-reply to any read fits one frame, whatever bytes the job stored. This cut stands in place of the frame bound less
-16 bytes.
+reply to any read fits one frame, whatever bytes the job stored. This cut stands in place of the cut that #84's
+text proposes for a job read, the frame bound less 16 bytes.
 
 **Every place where bytes of a tool, a person or an arrival reach a run,** on this head. Beside the task's id at
 `submit`, the host hands a run nothing but the relay's replies.
@@ -46,9 +49,9 @@ reply to any read fits one frame, whatever bytes the job stored. This cut stands
 |---|---|---|
 | The relay's answer to a job read | a job's output: any bytes a tool wrote, up to the bound of one read | yes |
 | `job_log`, called by the host | the same bytes, with the job's id beside them | it answers the host; the relay's arm is its one caller that answers a run |
-| The relay's answers to `Read` and to `WakeContext` | stored rows, each text a typed field with its bound: an event's delivery key (at most 256 bytes) and kind label, an operation's receipt (at most 1,024 bytes), a claim's statement (at most 4,096 bytes), a subject's aliases (at most 256 bytes each) and kind label, a link's checked commit (at most 256 bytes) and kind label, and a trace entry's locator (at most 2,048 bytes), which the host verb `record_trace` alone writes. Every kind label is at most 64 bytes of lowercase letters, digits, `_`, `-` and `.`, so it holds no angle bracket | no: a row crosses as its kind code and stored body |
-| An arrival's payload: a tool's result event, a person's answer, every other event | a blob of its source's compartment | it reaches no run: no request serves a blob's bytes (decision 10) |
-| A source cursor's stored failure | the port error's text | it reaches no run: the relay empties the detail (decision 18) |
+| The relay's answers to `Read` and to `WakeContext` | stored rows, each text a typed field with its bound: an event's delivery key (at most 256 bytes) and kind label, an operation's receipt (at most 1,024 bytes), a claim's statement (at most 4,096 bytes), a subject's aliases (at most 256 bytes each) and kind label, a link's checked commit (at most 256 bytes) and kind label, and a trace entry's locator (at most 2,048 bytes), which the host verb `record_trace` alone writes. Every kind label is at most 64 bytes of lowercase letters, digits, `_`, `-` and `.`, so it holds no angle bracket | no: `Read` carries a row as its kind code and stored body; `WakeContext` carries the task, its goal versions, operations and waits as typed fields, and its pending events as ids |
+| An arrival's payload: a tool's result event, a person's answer, every other event | a blob of its source's compartment | it reaches no run: no request serves a blob's bytes (decision 10 of #72) |
+| A source cursor's stored failure | the port error's text | it reaches no run: the relay empties the detail (decision 18 of #72) |
 | The replies `Stepped`, `Wait`, `Effect`, `Correlation` and `Refused` | ids, states and unit tags | they hold no byte of a third party |
 | The reply `Model` | a model's output | no arm of this head builds it; the relay answers a model call as the refusal invalid |
 
@@ -59,9 +62,11 @@ seats of three).
 **Named limits.** The label and the escape help a model read a result as data; they are no boundary. The
 boundaries stay the task's exposure fact, which `run_tool` sets at the call, the gate at the dispatch mark and
 rule S15. The escape leaves `&` as stored and is not reversible: where the stored text holds `&lt;` or `&gt;`, a
-run cannot tell it from an escaped angle bracket. No way to a job's stored bytes stands for a run yet. A read
-whose `max` is 0, or whose `from` is the log's end, is answered with a tool result of no text and with `next`
-equal to `from`; a run tells new output by `next`.
+run cannot tell it from an escaped angle bracket. No way to a job's stored bytes stands for a run yet. A
+successful read whose `max` is 0, or whose `from` is the log's end, is answered with a tool result of no text and
+with `next` equal to `from`; a run tells new output by `next`. Such a read passes the same lease, owner, grant
+and offset checks as any other, and a `from` past the log's end is refused. On this head a read whose `max` is 0
+is no presence probe.
 
 **What waits,** each with what brings it forward:
 
