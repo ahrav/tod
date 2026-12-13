@@ -1694,6 +1694,12 @@ mod acceptance {
             assert!(!err.contains("empty"), "{rule}: {err}");
             let stands = fs::symlink_metadata(&empty).map(|found| found.is_dir());
             assert_eq!(stands.ok(), Some(true), "the empty root stands");
+            let entries = fs::read_dir(&empty).expect("the empty root is read");
+            let names: Vec<OsString> = entries
+                .map(|entry| entry.expect("an entry of the empty root").file_name())
+                .collect();
+            let rule = "a status of a root with no store leaves the root with no entry";
+            assert_eq!(names, Vec::<OsString>::new(), "{rule}");
             let (bare, stores) = case.stores("no-source");
             drop(stores);
             let (code, out, _) = Case::run(&bare, "status", None);
