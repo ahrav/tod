@@ -1,12 +1,12 @@
 use super::{
-    Alias, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId, CompartmentId,
-    ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
-    EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion, InstructionVersion,
-    IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note, NoteId, Operation,
-    OperationId, OperationState, Origin, PayloadRef, Position, Receipt, RunId, SchemaVersion,
-    Scope, ScopeId, Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind,
-    Task, TaskId, TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState,
-    WorkerId,
+    Alias, AliasSet, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId,
+    CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId,
+    EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion,
+    InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note,
+    NoteId, Operation, OperationId, OperationState, Origin, PayloadRef, Position, Purpose, Receipt,
+    RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves, SourceCursor, SourceId,
+    Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, TraceEntry,
+    TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId, id_text,
 };
 use crate::port_error::{PortError, PortErrorKind};
 
@@ -44,12 +44,17 @@ fn scope_builds_empty_and_full() {
         goal_version: GoalVersion::INITIAL,
         authority,
         budget,
+        name: ScopeName::of(id),
+        aliases: AliasSet::empty(),
+        purpose: None,
+        state: ScopeState::Active,
         scope: id,
         compartment,
         created_at,
         schema_version: SchemaVersion::INITIAL,
     };
     assert_eq!(scope, expected);
+    assert_eq!(scope.name.as_str(), id_text(id.to_bytes()));
     assert!(scope.is_well_formed());
     let bare = Scope::new(id, Authority::empty(), budget, compartment, created_at);
     assert_eq!(bare.authority, Authority::empty());
@@ -57,6 +62,30 @@ fn scope_builds_empty_and_full() {
     scope.parent = Some(parent);
     assert_eq!(scope.parent, Some(parent));
     assert!(scope.is_well_formed());
+}
+
+/// The four fields grant nothing: a scope with each set and `Archived` is well-formed, and stays ill-formed where
+/// its `scope` differs from its `id`.
+#[test]
+fn a_full_archived_scope_is_well_formed() {
+    let (other, compartment, created_at) = common();
+    let id = ScopeId::mint(at(1), 7).unwrap();
+    let budget = Budget::capped_at(Cost::from_billionths(5));
+    let scope = Scope {
+        parent: Some(ScopeId::mint(at(0), 9).unwrap()),
+        name: ScopeName::new("builds").unwrap(),
+        aliases: AliasSet::new([Alias::new("CI").unwrap(), Alias::new("nightly").unwrap()])
+            .unwrap(),
+        purpose: Some(Purpose::new("Keep the build green.").unwrap()),
+        state: ScopeState::Archived,
+        ..Scope::new(id, Authority::empty(), budget, compartment, created_at)
+    };
+    assert!(scope.is_well_formed());
+    let elsewhere = Scope {
+        scope: other,
+        ..scope
+    };
+    assert!(!elsewhere.is_well_formed());
 }
 
 #[test]

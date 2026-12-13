@@ -1,4 +1,4 @@
-//! The closed state enums and the one-variant trigger and cancel rule of a wait.
+//! The closed state enums, a scope's among them, and the one-variant trigger and cancel rule of a wait.
 
 #[derive(serde::Serialize, serde::Deserialize)]
 /// The state of a wait. `Open` is the only state that settles, once, into one of the others.
@@ -67,6 +67,17 @@ pub enum EventStatus {
     Pending,
     /// A step continued the event, or the event completed a wait.
     Handled,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+/// The state of a scope. A write may set either state; no rule orders the two, and neither changes what the
+/// scope grants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScopeState {
+    /// In use.
+    Active,
+    /// Kept for its record.
+    Archived,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

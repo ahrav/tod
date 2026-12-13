@@ -5,25 +5,35 @@
 //! derive line, and the field names and type texts freeze at the seal. At stored-form level 1 every record ends
 //! with the four common fields: `scope` and `compartment` place it, `created_at` is the store's time of its first
 //! write, and `schema_version` is the version of its form. A field added at a later level stands after
-//! `schema_version`, as "The rules that keep stored bytes stable" in `docs/decisions/` has it. Each `new` follows the rule under "What a record's constructor
-//! takes" in `docs/decisions/`.
+//! `schema_version`, as "The rules that keep stored bytes stable" in `docs/decisions/` has it; the four fields of
+//! `Scope` behind `budget` joined its level 1 shape before the first deployment, as "`Scope` gains four fields in
+//! its level 1 shape" there has it. Each `new` follows the rule under "What a record's constructor takes" in
+//! `docs/decisions/`.
 
 use super::{
-    Alias, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,
+    Alias, AliasSet, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,
     ContentHash, CorrelationId, Cost, DeliveryId, DestinationId, EventId, EventKind, EventStatus,
     EvidenceRef, FencingToken, GoalVersion, InstructionVersion, LinkId, LinkKind, ModelVersion,
-    OperationId, OperationState, Origin, PayloadRef, Receipt, RunId, SchemaVersion, ScopeId,
-    Serves, Statement, SubjectId, SubjectKind, TaskId, TaskState, Timestamp, TraceId, TraceKind,
-    Trigger, WaitState, WorkerId,
+    OperationId, OperationState, Origin, PayloadRef, Purpose, Receipt, RunId, SchemaVersion,
+    ScopeId, ScopeName, ScopeState, Serves, Statement, SubjectId, SubjectKind, TaskId, TaskState,
+    Timestamp, TraceId, TraceKind, Trigger, WaitState, WorkerId,
 };
 
 #[derive(serde::Serialize, serde::Deserialize)]
-/// A scope: the bound of a goal, the authority it grants and the budget it may spend.
+/// A scope: the bound of a goal, the authority it grants and the budget it may spend, with what it is called
+/// and what it is for.
 ///
 /// `parent` is the delegator's scope and is `None` for a root scope. `authority` is what this scope grants; a
 /// task's effective authority is the intersection of the grants from its scope to the root. `budget` holds the
 /// spend cap. A scope's own `scope`
 /// field equals its `id` (see [`Scope::is_well_formed`]).
+///
+/// `name` is what the scope is called, `aliases` its other names, `purpose` one line on what it is for, and
+/// `state` whether it is `Active` or `Archived`. The four grant nothing: the gate reads `authority` alone, and
+/// no rule ties the four to each other or to another field. A name or an alias is unique across no set of
+/// scopes and resolves nothing, and an alias keeps its exact bytes. A host changes one of them by a store commit
+/// that puts the scope as read, with that field changed, under the version read; it never builds the scope anew
+/// with [`Scope::new`], which would drop its parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     pub id: ScopeId,
@@ -31,6 +41,10 @@ pub struct Scope {
     pub goal_version: GoalVersion,
     pub authority: Authority,
     pub budget: Budget,
+    pub name: ScopeName,
+    pub aliases: AliasSet,
+    pub purpose: Option<Purpose>,
+    pub state: ScopeState,
     pub scope: ScopeId,
     pub compartment: CompartmentId,
     pub created_at: Timestamp,
@@ -199,7 +213,9 @@ pub struct Claim {
 
 impl Scope {
     /// Builds a root scope: `parent` is `None` and `scope` is `id`. A delegated scope is built the same way and
-    /// then given its `parent`.
+    /// then given its `parent`. The scope is `Active`, named [`ScopeName::of`] its `id`, with no alias and no
+    /// purpose; a scope built from another scope's fields under a new id carries that scope's name until its
+    /// builder sets one.
     #[must_use]
     pub fn new(
         id: ScopeId,
@@ -214,6 +230,10 @@ impl Scope {
             goal_version: GoalVersion::INITIAL,
             authority,
             budget,
+            name: ScopeName::of(id),
+            aliases: AliasSet::empty(),
+            purpose: None,
+            state: ScopeState::Active,
             scope: id,
             compartment,
             created_at,

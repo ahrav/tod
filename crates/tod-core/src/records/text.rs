@@ -1,6 +1,9 @@
-//! The kind labels, the bounded text types and the delivery id.
+//! The labels, the bounded text types, a scope's aliases and purpose, the text of an id and the delivery id.
 
+use std::collections::BTreeSet;
 use std::fmt;
+
+use super::ScopeId;
 
 /// Why a text was refused as a label or a bounded text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,6 +14,8 @@ pub enum TextError {
     TooLong,
     /// A label holds a byte other than a lowercase ASCII letter, a digit, `_`, `-` or `.`.
     BadLabelByte,
+    /// A purpose holds a character of the hidden set that [`Purpose`] refuses.
+    HiddenPurposeChar,
 }
 
 impl fmt::Display for TextError {
@@ -19,13 +24,14 @@ impl fmt::Display for TextError {
             Self::Empty => "the text is empty",
             Self::TooLong => "the text is longer than its bound",
             Self::BadLabelByte => "a label holds a byte outside a-z, 0-9, '_', '-' and '.'",
+            Self::HiddenPurposeChar => "a purpose holds a hidden character",
         })
     }
 }
 
 impl std::error::Error for TextError {}
 
-/// The longest kind label, in bytes.
+/// The longest label, in bytes.
 const LABEL_MAX_LEN: usize = 64;
 
 fn check_bound(text: &str, max: usize) -> Result<(), TextError> {
@@ -49,7 +55,7 @@ fn check_label(text: &str) -> Result<(), TextError> {
     }
 }
 
-/// Defines the kind labels: open sets of values, each a short lowercase name.
+/// Defines the labels: open sets of values, each a short lowercase name.
 macro_rules! kind_label {
     ($($(#[$doc:meta])* $name:ident;)+) => {$(
         #[derive(serde::Serialize, serde::Deserialize)]
@@ -97,6 +103,25 @@ kind_label! {
     LinkKind;
     /// The kind of an effect on a destination.
     EffectKind;
+    /// The name of a scope. [`Scope::new`](super::Scope::new) gives a scope the default name [`ScopeName::of`]
+    /// its id.
+    ScopeName;
+}
+
+/// The text of an id's 16 bytes, as [`ScopeId::to_bytes`] and every other id type's `to_bytes` give them: 32
+/// lowercase hexadecimal digits, most significant first, leading zeros kept.
+#[must_use]
+pub fn id_text(bytes: [u8; 16]) -> String {
+    format!("{:032x}", u128::from_be_bytes(bytes))
+}
+
+impl ScopeName {
+    /// The default name of the scope `id`: the [`id_text`] of its bytes. Its 32 digits of `0` to `9` and `a` to
+    /// `f` are always a valid label.
+    #[must_use]
+    pub fn of(id: ScopeId) -> Self {
+        Self(id_text(id.to_bytes()))
+    }
 }
 
 /// Defines the bounded text types: opaque text of 1 to `MAX_LEN` bytes, compared byte for byte.
@@ -159,6 +184,141 @@ bounded_text! {
     Statement, at most 4096 bytes;
 }
 
+/// Why an [`AliasSet`] was refused: more than [`AliasSet::MAX_MEMBERS`] distinct aliases remain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AliasSetError;
+
+impl fmt::Display for AliasSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the set holds more distinct aliases than its bound")
+    }
+}
+
+impl std::error::Error for AliasSetError {}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "Vec<Alias>")]
+/// The other names of a scope: at most [`AliasSet::MAX_MEMBERS`] distinct aliases, each held once.
+///
+/// Its members stand in ascending byte order of their texts, and its stored form is a count and each alias as a
+/// text in that order. A decode refuses a stored list of more distinct members than the bound, and the stored
+/// form refuses a list out of order or with a repeat as not canonical, as it refuses an [`Authority`]'s sets.
+///
+/// [`Authority`]: super::Authority
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AliasSet(BTreeSet<Alias>);
+
+impl AliasSet {
+    /// The most distinct aliases a set holds.
+    pub const MAX_MEMBERS: usize = 16;
+
+    /// The set that holds no alias.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(BTreeSet::new())
+    }
+
+    /// The set of `aliases`, taken in any order, with one of equal aliases kept, or `AliasSetError` where more
+    /// than `MAX_MEMBERS` distinct aliases remain. It stops reading `aliases` at the first alias past the bound.
+    pub fn new(aliases: impl IntoIterator<Item = Alias>) -> Result<Self, AliasSetError> {
+        let mut set = BTreeSet::new();
+        for alias in aliases {
+            set.insert(alias);
+            if set.len() > Self::MAX_MEMBERS {
+                return Err(AliasSetError);
+            }
+        }
+        Ok(Self(set))
+    }
+
+    /// The members, in ascending byte order of their texts.
+    pub fn iter(&self) -> impl Iterator<Item = &Alias> {
+        self.0.iter()
+    }
+}
+
+impl TryFrom<Vec<Alias>> for AliasSet {
+    type Error = AliasSetError;
+
+    fn try_from(aliases: Vec<Alias>) -> Result<Self, AliasSetError> {
+        Self::new(aliases)
+    }
+}
+
+/// `true` exactly for a character of the hidden set: every control character (U+0000 to U+001F and U+007F to
+/// U+009F); U+2028 and U+2029; every code point of the Default_Ignorable_Code_Point property of Unicode 18.0.0;
+/// and U+FFF9 to U+FFFB. Line feed and tab are in the set. Adjacent ranges stand as one: U+2028 to U+202E holds
+/// the two separators and the bidirectional controls U+202A to U+202E, and U+FFF0 to U+FFFB holds U+FFF0 to
+/// U+FFF8 and the interlinear annotation characters U+FFF9 to U+FFFB.
+pub(crate) const fn is_hidden(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+fn check_purpose(text: &str) -> Result<(), TextError> {
+    check_bound(text, Purpose::MAX_LEN)?;
+    if text.chars().any(is_hidden) {
+        Err(TextError::HiddenPurposeChar)
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String")]
+/// What a scope is for: one line of 1 to 256 bytes with no character of the hidden set (see `is_hidden`), compared
+/// byte for byte. A scope with no purpose holds `None`.
+///
+/// `new` and the decode's conversion judge the text empty first, then its length in bytes against `MAX_LEN`,
+/// then each character, and keep every other character as given: letters of every script, combining marks and
+/// a space at either end.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Purpose(String);
+
+impl Purpose {
+    /// The longest purpose, in bytes.
+    pub const MAX_LEN: usize = 256;
+
+    /// The purpose `text`, or the reason it is refused.
+    pub fn new(text: &str) -> Result<Self, TextError> {
+        check_purpose(text).map(|()| Self(text.to_owned()))
+    }
+
+    /// The purpose's text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Purpose {
+    type Error = TextError;
+
+    fn try_from(text: String) -> Result<Self, TextError> {
+        check_purpose(&text).map(|()| Self(text))
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 /// One delivery of a source: the source and the source's own key for the delivery.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -190,10 +350,12 @@ impl DeliveryId {
 #[cfg(test)]
 mod tests {
     use super::{
-        Alias, CommitId, DeliveryId, DeliveryKey, DestinationId, EffectKind, EventKind,
-        InstructionVersion, LinkKind, Locator, ModelVersion, Receipt, SourceId, Statement,
-        SubjectKind, TextError, TraceKind,
+        Alias, AliasSet, AliasSetError, CommitId, DeliveryId, DeliveryKey, DestinationId,
+        EffectKind, EventKind, InstructionVersion, LinkKind, Locator, ModelVersion, Purpose,
+        Receipt, ScopeName, SourceId, Statement, SubjectKind, TextError, TraceKind, id_text,
+        is_hidden,
     };
+    use crate::records::ScopeId;
 
     #[test]
     fn label_refuses_empty_long_and_uppercase() {
@@ -237,7 +399,8 @@ mod tests {
             TraceKind = 64,
             SubjectKind = 64,
             LinkKind = 64,
-            EffectKind = 64
+            EffectKind = 64,
+            ScopeName = 64
         );
         holds!(
             SourceId = 256,
@@ -251,7 +414,7 @@ mod tests {
             Alias = 256,
             Receipt = 1024
         );
-        holds!(Locator = 2048, Statement = 4096);
+        holds!(Locator = 2048, Statement = 4096, Purpose = 256);
     }
 
     #[test]
@@ -289,6 +452,140 @@ mod tests {
             TextError::BadLabelByte.to_string(),
             "a label holds a byte outside a-z, 0-9, '_', '-' and '.'"
         );
+        assert_eq!(
+            TextError::HiddenPurposeChar.to_string(),
+            "a purpose holds a hidden character"
+        );
+    }
+
+    #[test]
+    fn a_scope_s_default_name_is_the_text_of_its_id() {
+        let counting: [u8; 16] = core::array::from_fn(|i| i as u8 + 1);
+        let mut last = [0; 16];
+        last[15] = 1;
+        for (bytes, expected) in [
+            (counting, "0102030405060708090a0b0c0d0e0f10"),
+            ([0; 16], "00000000000000000000000000000000"),
+            (last, "00000000000000000000000000000001"),
+            ([0xff; 16], "ffffffffffffffffffffffffffffffff"),
+        ] {
+            assert_eq!(id_text(bytes), expected);
+            let name = ScopeName::of(ScopeId::from_bytes(bytes));
+            assert_eq!(name.as_str(), expected);
+            assert_eq!(ScopeName::new(expected), Ok(name), "{expected}");
+        }
+        assert_eq!(ScopeName::new("Tod"), Err(TextError::BadLabelByte));
+    }
+
+    #[test]
+    fn an_alias_set_keeps_each_alias_once_in_byte_order_up_to_its_bound() {
+        let alias = |text: &str| Alias::new(text).unwrap();
+        let shuffled = AliasSet::new(["nightly", "CI", "build", "CI"].map(alias)).unwrap();
+        let sorted = AliasSet::new(["CI", "build", "nightly"].map(alias)).unwrap();
+        assert_eq!(shuffled, sorted);
+        let members: Vec<&str> = shuffled.iter().map(Alias::as_str).collect();
+        assert_eq!(members, ["CI", "build", "nightly"]);
+        assert_eq!(AliasSet::new([]), Ok(AliasSet::empty()));
+        assert_eq!(AliasSet::empty().iter().count(), 0);
+        assert_eq!(AliasSet::MAX_MEMBERS, 16);
+        let names: Vec<Alias> = (0..17).map(|i| alias(&format!("alias {i:02}"))).collect();
+        let sixteen_and_a_repeat = [&names[..16], &names[5..6]].concat();
+        assert_eq!(sixteen_and_a_repeat.len(), 17);
+        for kept in [
+            AliasSet::new(sixteen_and_a_repeat.clone()),
+            AliasSet::try_from(sixteen_and_a_repeat),
+        ] {
+            let kept: Vec<Alias> = kept.unwrap().iter().cloned().collect();
+            assert_eq!(kept, names[..16]);
+        }
+        assert_eq!(AliasSet::new(names.clone()), Err(AliasSetError));
+        assert_eq!(AliasSet::try_from(names), Err(AliasSetError));
+        assert_eq!(
+            AliasSetError.to_string(),
+            "the set holds more distinct aliases than its bound"
+        );
+    }
+
+    /// The hidden set as decision 4 of the specification lists it, range by range.
+    const HIDDEN: [(u32, u32); 21] = [
+        (0x0000, 0x001f),
+        (0x007f, 0x009f),
+        (0x2028, 0x2029),
+        (0x00ad, 0x00ad),
+        (0x034f, 0x034f),
+        (0x061c, 0x061c),
+        (0x115f, 0x1160),
+        (0x17b4, 0x17b5),
+        (0x180b, 0x180f),
+        (0x200b, 0x200f),
+        (0x202a, 0x202e),
+        (0x2060, 0x206f),
+        (0x3164, 0x3164),
+        (0xfe00, 0xfe0f),
+        (0xfeff, 0xfeff),
+        (0xffa0, 0xffa0),
+        (0xfff0, 0xfff8),
+        (0x1bca0, 0x1bca3),
+        (0x1d173, 0x1d17a),
+        (0xe0000, 0xe0fff),
+        (0xfff9, 0xfffb),
+    ];
+
+    /// The walk over every `char` holds both ends of each range and the characters just outside them.
+    #[test]
+    fn the_hidden_set_is_exactly_its_listed_ranges() {
+        let mut hidden = 0;
+        for c in '\0'..=char::MAX {
+            let code = u32::from(c);
+            let listed = HIDDEN
+                .iter()
+                .any(|&(low, high)| (low..=high).contains(&code));
+            assert_eq!(is_hidden(c), listed, "U+{code:04X}");
+            hidden += usize::from(listed);
+        }
+        assert_eq!(hidden, 4244);
+    }
+
+    #[test]
+    fn a_purpose_refuses_a_hidden_character_and_keeps_every_other() {
+        let purpose = |text: &str| [Purpose::new(text), Purpose::try_from(text.to_owned())];
+        for refused in [
+            "two\nlines",
+            "a\tb",
+            "csi\u{9b}",
+            "joined\u{200d}",
+            "selected\u{fe0f}",
+            "\u{202e}",
+        ] {
+            for read in purpose(refused) {
+                assert_eq!(read, Err(TextError::HiddenPurposeChar), "{refused:?}");
+            }
+        }
+        for kept in [
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd}",
+            "e\u{301}",
+            " Keep the build green. ",
+            "   ",
+        ] {
+            for read in purpose(kept) {
+                assert_eq!(read.map(|p| p.as_str().to_owned()), Ok(kept.to_owned()));
+            }
+        }
+        for read in purpose("") {
+            assert_eq!(read, Err(TextError::Empty));
+        }
+        let long_with_a_line_feed = format!("{}\n", "x".repeat(Purpose::MAX_LEN));
+        assert_eq!(long_with_a_line_feed.len(), 257);
+        for read in purpose(&long_with_a_line_feed) {
+            assert_eq!(read, Err(TextError::TooLong));
+        }
+        let at_bound = "\u{e9}".repeat(Purpose::MAX_LEN / 2);
+        for read in purpose(&at_bound) {
+            assert_eq!(read.map(|p| p.as_str().len()), Ok(Purpose::MAX_LEN));
+        }
+        for read in purpose(&format!("{at_bound}x")) {
+            assert_eq!(read, Err(TextError::TooLong));
+        }
     }
 
     #[test]

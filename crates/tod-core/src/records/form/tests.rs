@@ -5,14 +5,14 @@ use super::{FormError, decode, encode, whole};
 use crate::port_error::{PortError, PortErrorKind};
 use crate::ports::record_store::{Record, RecordKind};
 use crate::records::{
-    Alias, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId, CompartmentId,
-    ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
-    EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion, InstructionVersion,
-    IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note, NoteId, Operation,
-    OperationId, OperationState, Origin, PayloadRef, Position, Receipt, RunId, SchemaVersion,
-    Scope, ScopeId, Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind,
-    Task, TaskId, TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState,
-    WorkerId,
+    Alias, AliasSet, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId,
+    CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId,
+    EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion,
+    InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note,
+    NoteId, Operation, OperationId, OperationState, Origin, PayloadRef, Position, Purpose, Receipt,
+    RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves, SourceCursor, SourceId,
+    Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, TraceEntry,
+    TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
 
 fn hex(text: &str) -> Vec<u8> {
@@ -168,6 +168,11 @@ fn full(kind: RecordKind) -> Record {
                 .with_publish(text(DestinationId::new, "mail"));
             scope.parent = Some(parent_scope());
             scope.goal_version = GoalVersion::new(3).unwrap();
+            scope.name = text(ScopeName::new, "builds");
+            let aliases = [text(Alias::new, "nightly"), text(Alias::new, "CI")];
+            scope.aliases = AliasSet::new(aliases).unwrap();
+            scope.purpose = Some(text(Purpose::new, "Keep the build green."));
+            scope.state = ScopeState::Archived;
         }
         Record::Event(event) => {
             event.subjects = vec![other_subject(), subject_id()];
@@ -364,12 +369,15 @@ macro_rules! goldens {
 }
 
 goldens! {
-    scope_plain: Scope, plain, "0153636f7065206964203030303030303100010000ac0253636f706520696420\
-        30303030303031436f6d706172746d656e742030303033c80101";
+    scope_plain: Scope, plain, "0153636f7065206964203030303030303100010000ac02203533363336663730\
+        36353230363936343230333033303330333033303330333100000053636f7065\
+        2069642030303030303031436f6d706172746d656e742030303033c80101";
     scope_full: Scope, full, "0153636f706520696420303030303030310153636f7065206964203030303030\
         30320302436f6d706172746d656e742030303033436f6d706172746d656e7420\
-        3030303402046d61696c07747261636b6572ac0253636f706520696420303030\
-        30303031436f6d706172746d656e742030303033c80101";
+        3030303402046d61696c07747261636b6572ac02066275696c64730202434907\
+        6e696768746c7901154b65657020746865206275696c6420677265656e2e0153\
+        636f70652069642030303030303031436f6d706172746d656e742030303033c8\
+        0101";
     event_plain: Event, plain, "014576656e7420696420303030303030350263690572756e2d37000c6275696c\
         642e6661696c6564101112131415161718191a1b1c1d1e1f2021222324252627\
         28292a2b2c2d2e2f00000053636f70652069642030303030303031436f6d7061\
@@ -477,7 +485,7 @@ fn every_shape_of_every_kind_has_a_golden() {
 /// <https://postcard.rs/wire/1.1/spec.html>.
 #[test]
 fn scope_golden_by_hand() {
-    let fields: [&[u8]; 10] = [
+    let fields: [&[u8]; 14] = [
         &[1],                                      // tag: the varint of level 1
         b"Scope id 0000001",                       // id: 16 bytes, no length
         &[&[1][..], b"Scope id 0000002"].concat(), // parent: Some, then the id
@@ -493,11 +501,15 @@ fn scope_golden_by_hand() {
             b"tracker",
         ]
         .concat(),
-        &[0xac, 0x02],       // budget.cap: 300 as a two-byte varint
-        b"Scope id 0000001", // scope
-        b"Compartment 0003", // compartment
-        &[0xc8, 0x01],       // created_at: 200
-        &[1],                // schema_version
+        &[0xac, 0x02],                   // budget.cap: 300 as a two-byte varint
+        &[&[6][..], b"builds"].concat(), // name: a label with its length
+        &[&[2, 2][..], b"CI", &[7], b"nightly"].concat(), // aliases: 2 members, sorted by their bytes
+        &[&[1, 21][..], b"Keep the build green."].concat(), // purpose: Some, then the text with its length
+        &[1],                                               // state: Archived, variant 1
+        b"Scope id 0000001",                                // scope
+        b"Compartment 0003",                                // compartment
+        &[0xc8, 0x01],                                      // created_at: 200
+        &[1],                                               // schema_version
     ];
     assert_eq!(encode(&full(RecordKind::Scope)), Ok(fields.concat()));
 }
@@ -647,6 +659,10 @@ variants!(task_state_variants: TaskState {
 variants!(event_status_variants: EventStatus {
     EventStatus::Pending => EventStatus::Pending => "00",
     EventStatus::Handled => EventStatus::Handled => "01",
+});
+variants!(scope_state_variants: ScopeState {
+    ScopeState::Active => ScopeState::Active => "00",
+    ScopeState::Archived => ScopeState::Archived => "01",
 });
 variants!(origin_variants: Origin {
     Origin::Extractor => Origin::Extractor => "00",
@@ -848,6 +864,25 @@ impl Draws {
         text(make, &out)
     }
 
+    /// A purpose of up to `Purpose::MAX_LEN` bytes, at times past 127 so its length takes two bytes. It draws
+    /// from characters of one to four bytes that `Purpose` keeps, a right-to-left letter and a combining mark
+    /// among them, since the shared text draw yields a line feed and a NUL.
+    fn purpose(&mut self) -> Purpose {
+        let goal = if self.below(4) == 0 {
+            100 + self.below(200)
+        } else {
+            1 + self.below(12)
+        };
+        let mut out = String::new();
+        while (out.len() as u64) < goal {
+            out.push(self.pick(&['a', 'Z', ' ', '\u{5d0}', '\u{301}', '\u{20ac}', '\u{1f600}']));
+        }
+        while out.len() > Purpose::MAX_LEN {
+            out.pop();
+        }
+        text(Purpose::new, &out)
+    }
+
     fn list<T>(&mut self, mut draw: impl FnMut(&mut Self) -> T) -> Vec<T> {
         (0..self.below(4)).map(|_| draw(self)).collect()
     }
@@ -894,12 +929,21 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
                 authority =
                     authority.with_publish(d.text(DestinationId::MAX_LEN, DestinationId::new));
             }
+            let parent = set(0).then(|| d.id());
+            let goal_version = GoalVersion::new(d.number().max(1)).unwrap();
+            let budget = Budget::capped_at(Cost::from_billionths(d.number()));
+            let name = d.label(ScopeName::new);
+            let aliases = d.list(|d| d.text(Alias::MAX_LEN, Alias::new));
             Record::Scope(Scope {
                 id: scope,
-                parent: set(0).then(|| d.id()),
-                goal_version: GoalVersion::new(d.number().max(1)).unwrap(),
+                parent,
+                goal_version,
                 authority,
-                budget: Budget::capped_at(Cost::from_billionths(d.number())),
+                budget,
+                name,
+                aliases: AliasSet::new(aliases).expect("at most three aliases"),
+                purpose: set(1).then(|| d.purpose()),
+                state: d.pick(&[ScopeState::Active, ScopeState::Archived]),
                 scope,
                 compartment,
                 created_at: created,
@@ -1075,7 +1119,7 @@ fn authority_sizes(authority: &Authority) -> Vec<usize> {
 }
 
 /// Whether each optional field of `record` is set, and the length of each list, in field order, with an
-/// `Authority`'s two sets counted as lists. Each pattern
+/// `Authority`'s two sets and an `AliasSet` counted as lists. Each pattern
 /// names every field, so a field added to a record fails the build here until it is listed as an option, a
 /// list or neither.
 fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
@@ -1086,11 +1130,18 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             goal_version: _,
             authority,
             budget: _,
+            name: _,
+            aliases,
+            purpose,
+            state: _,
             scope: _,
             compartment: _,
             created_at: _,
             schema_version: _,
-        }) => (vec![parent.is_some()], authority_sizes(authority)),
+        }) => (
+            vec![parent.is_some(), purpose.is_some()],
+            [authority_sizes(authority), vec![aliases.iter().count()]].concat(),
+        ),
         Record::Event(Event {
             id: _,
             delivery_id: _,
@@ -1407,7 +1458,11 @@ fn an_option_holding_zero_bytes_stays_set() {
     for kind in RecordKind::ALL {
         let mut record = plain(kind);
         match &mut record {
-            Record::Scope(scope) => scope.parent = Some(ScopeId::from_bytes([0; 16])),
+            // A purpose holds no zero byte, so the scope's purpose is one space.
+            Record::Scope(scope) => {
+                scope.parent = Some(ScopeId::from_bytes([0; 16]));
+                scope.purpose = Some(text(Purpose::new, " "));
+            }
             Record::Event(event) => {
                 event.task = Some(TaskId::from_bytes([0; 16]));
                 event.correlation_id = Some(CorrelationId::from_bytes([0; 16]));
@@ -1437,7 +1492,10 @@ fn an_option_holding_zero_bytes_stays_set() {
         assert_eq!(decode(kind, &body), Ok(record), "{kind:?}");
         checked += options.len();
     }
-    assert_eq!(checked, 8, "the eight optional ids, times and failures");
+    assert_eq!(
+        checked, 9,
+        "the eight optional ids, times and failures, and a purpose of one space"
+    );
 }
 
 #[test]
@@ -1689,7 +1747,14 @@ fn each_text_type_refuses_an_invalid_value_beside_one_at_its_bound() {
             assert_eq!(whole::<$name>(&stored(&across)), Err(FormError::InvalidValue));
         )+};
     }
-    labels!(EventKind, TraceKind, SubjectKind, LinkKind, EffectKind);
+    labels!(
+        EventKind,
+        TraceKind,
+        SubjectKind,
+        LinkKind,
+        EffectKind,
+        ScopeName
+    );
     opaque!(
         SourceId,
         DeliveryKey,
@@ -1697,7 +1762,7 @@ fn each_text_type_refuses_an_invalid_value_beside_one_at_its_bound() {
         ModelVersion,
         InstructionVersion
     );
-    opaque!(CommitId, Alias, Receipt, Locator, Statement);
+    opaque!(CommitId, Alias, Receipt, Locator, Statement, Purpose);
 }
 
 #[test]
@@ -1708,6 +1773,7 @@ fn the_bounds_of_stored_texts_are_the_level_1_bounds() {
         ("SubjectKind", SubjectKind::MAX_LEN, 64),
         ("LinkKind", LinkKind::MAX_LEN, 64),
         ("EffectKind", EffectKind::MAX_LEN, 64),
+        ("ScopeName", ScopeName::MAX_LEN, 64),
         ("SourceId", SourceId::MAX_LEN, 256),
         ("DeliveryKey", DeliveryKey::MAX_LEN, 256),
         ("DestinationId", DestinationId::MAX_LEN, 256),
@@ -1718,6 +1784,7 @@ fn the_bounds_of_stored_texts_are_the_level_1_bounds() {
         ("Receipt", Receipt::MAX_LEN, 1024),
         ("Locator", Locator::MAX_LEN, 2048),
         ("Statement", Statement::MAX_LEN, 4096),
+        ("Purpose", Purpose::MAX_LEN, 256),
         ("PortError detail", PortError::MAX_DETAIL_LEN, 1024),
     ];
     for (name, bound, level_1) in bounds {
@@ -1745,7 +1812,14 @@ fn each_label_type_reads_its_39_bytes_and_refuses_every_other_ascii_byte() {
             }
         )+};
     }
-    labels!(EventKind, TraceKind, SubjectKind, LinkKind, EffectKind);
+    labels!(
+        EventKind,
+        TraceKind,
+        SubjectKind,
+        LinkKind,
+        EffectKind,
+        ScopeName
+    );
 }
 
 /// Each public conversion that a decode runs returns its own error, which the stored form reports as
@@ -2034,6 +2108,92 @@ fn a_body_other_than_the_record_s_own_is_not_canonical() {
     assert_eq!(
         decode(RecordKind::Scope, &publish),
         Err(FormError::NotCanonical)
+    );
+}
+
+/// The bytes of the default name in the plain scope's body: its length, then the 32 digits of its id's text.
+/// Its empty alias set, its absent purpose and its state follow, each as one byte 0.
+fn plain_name() -> Vec<u8> {
+    let name = ScopeName::of(scope_id());
+    [&[32][..], name.as_str().as_bytes()].concat()
+}
+
+/// The plain scope's body with its empty alias set replaced by the stored list of `names`.
+fn scope_with_aliases(names: &[String]) -> Vec<u8> {
+    let name = plain_name();
+    let old = [&name[..], &[0]].concat();
+    edited(
+        RecordKind::Scope,
+        plain,
+        &old,
+        &[name, stored(names)].concat(),
+    )
+}
+
+#[test]
+fn a_stored_alias_set_is_bounded_sorted_and_free_of_repeats() {
+    let alias = |name: &str| text(Alias::new, name);
+    let one = AliasSet::new([alias("nightly"), alias("CI"), alias("nightly")]).unwrap();
+    let other = AliasSet::new([alias("CI"), alias("nightly")]).unwrap();
+    let expected: &[u8] = &[&[2, 2][..], b"CI", &[7], b"nightly"].concat();
+    assert_eq!(stored(&one), expected);
+    assert_eq!(stored(&other), expected);
+    // `alias 00` to `alias 16` stand in ascending byte order.
+    let names: Vec<String> = (0..17).map(|i| format!("alias {i:02}")).collect();
+    let Record::Scope(mut sixteen) = plain(RecordKind::Scope) else {
+        unreachable!("plain(Scope) is a scope");
+    };
+    sixteen.aliases = AliasSet::new(names[..16].iter().map(|name| alias(name))).unwrap();
+    assert_eq!(
+        decode(RecordKind::Scope, &scope_with_aliases(&names[..16])),
+        Ok(Record::Scope(sixteen))
+    );
+    let mut repeated_at_its_place = names[..16].to_vec();
+    repeated_at_its_place.insert(1, names[0].clone());
+    let out_of_order = [names[1].clone(), names[0].clone()];
+    let repeated = [names[0].clone(), names[0].clone()];
+    for (case, list, refusal) in [
+        ("17 distinct", &names[..], FormError::InvalidValue),
+        (
+            "16 distinct and a repeat",
+            &repeated_at_its_place,
+            FormError::NotCanonical,
+        ),
+        ("out of order", &out_of_order, FormError::NotCanonical),
+        ("a repeat", &repeated, FormError::NotCanonical),
+    ] {
+        let body = scope_with_aliases(list);
+        assert_eq!(decode(RecordKind::Scope, &body), Err(refusal), "{case}");
+    }
+}
+
+#[test]
+fn a_stored_purpose_reads_as_its_type_judges_it() {
+    let name = plain_name();
+    let with = |purpose: &[u8]| {
+        let old = [&name[..], &[0, 0]].concat();
+        let new = [&name[..], &[0], purpose].concat();
+        edited(RecordKind::Scope, plain, &old, &new)
+    };
+    let empty = with(&[1, 0]);
+    assert_eq!(
+        decode(RecordKind::Scope, &empty),
+        Err(FormError::InvalidValue)
+    );
+    let two_lines = with(&[&[1][..], &stored("two\nlines")].concat());
+    assert_eq!(
+        decode(RecordKind::Scope, &two_lines),
+        Err(FormError::InvalidValue)
+    );
+    let kept = " \u{5d0}e\u{301} ";
+    let one_line = with(&[&[1][..], &stored(kept)].concat());
+    let Record::Scope(mut expected) = plain(RecordKind::Scope) else {
+        unreachable!("plain(Scope) is a scope");
+    };
+    expected.purpose = Some(text(Purpose::new, kept));
+    assert_eq!(
+        decode(RecordKind::Scope, &one_line),
+        Ok(Record::Scope(expected))
     );
 }
 
