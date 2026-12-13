@@ -2949,6 +2949,20 @@ mod owner_controls {
         }
     }
 
+    fn finding_task(
+        rig: &Rig,
+        stream: &mut Stream,
+        subject: SubjectId,
+        scope: ScopeId,
+    ) -> (Task, Lease) {
+        let id = TaskId::mint(rig.at(), u128::from(stream.draw())).unwrap();
+        let compartment = CompartmentId::of(rig.scope);
+        let task = Task::new(id, Serves::Finding(subject), scope, compartment, rig.at());
+        rig.put(Record::Task(task.clone()));
+        let lease = claimed(&rig.kernel, id);
+        (task, lease)
+    }
+
     /// A host write moves the task to a child scope between two requests of one effect.
     #[test]
     fn a_replacement_builds_the_envelope_again_from_the_requesting_task() {
@@ -2986,7 +3000,39 @@ mod owner_controls {
         let want = by_hand(task.id, child, child_name.as_str().as_bytes(), &body);
         let hash = rig.operation(id).payload_hash;
         assert_eq!(hash, ContentHash::of(&want), "{rule}: {id:?}");
+        let stored = rig.operation(id);
+        let seen = (stored.task, stored.scope);
+        assert_eq!(seen, (task.id, child), "{rule}: the stored task and scope");
         marked_dispatch(&rig, &lease, id, &format!("{rule}: {id:?}"));
         assert_eq!(held_writes(&rig, &owner(), id), [want], "{rule}: {id:?}");
+        let subject = SubjectId::mint(rig.at(), u128::from(stream.draw())).unwrap();
+        let (first, first_lease) = finding_task(&rig, &mut stream, subject, rig.scope);
+        let (next, next_lease) = finding_task(&rig, &mut stream, subject, child);
+        let noticed = kind_of(&mut stream, "finding");
+        let opening = body_of(&mut stream, "first");
+        let to = owner();
+        let shared = intent_of(&rig, &first, &first_lease, noticed.clone(), to, &opening);
+        let rule = "the tasks of one finding share the id of one effect (L-3)";
+        assert_eq!(derived_for(&next, &noticed, &owner()), shared, "{rule}");
+        let body = body_of(&mut stream, "next");
+        let request = EffectRequest::new(noticed, owner(), body.clone());
+        let rule = "a replacement requested by another task of the chain takes that task and its scope (F1)";
+        let replaced = rig.kernel.request_effect(&next_lease, request);
+        assert_eq!(replaced, Ok(shared), "{rule}: {shared:?}");
+        let want = by_hand(next.id, child, child_name.as_str().as_bytes(), &body);
+        let stored = rig.operation(shared);
+        let seen = (stored.task, stored.scope, stored.payload_hash);
+        let fixture = (next.id, child, ContentHash::of(&want));
+        assert_eq!(seen, fixture, "{rule}: the stored task, scope and hash");
+        let dispatch = || rig.kernel.dispatch(&first_lease, shared);
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            KernelError::WrongTask,
+            dispatch,
+        );
+        marked_dispatch(&rig, &next_lease, shared, &format!("{rule}: {shared:?}"));
+        assert_eq!(held_writes(&rig, &owner(), shared), [want], "{rule}");
     }
 }
