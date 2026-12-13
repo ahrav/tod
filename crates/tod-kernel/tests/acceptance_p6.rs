@@ -298,7 +298,10 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
     let _ = sweep.run("register_wait", || kernel.register_wait(&lease, wait));
     let key = |tag: &str| DeliveryKey::new(&format!("{tag}-{}", world.draw())).unwrap();
     let kind = EventKind::new("build").unwrap();
-    let goal = Arrival::new(key("goal"), kind.clone(), vec![], b"goal".to_vec());
+    let Key::Subject(named) = world.subject_in(rig.scope, world.home()) else {
+        unreachable!("a subject key")
+    };
+    let goal = Arrival::new(key("goal"), kind.clone(), vec![named], b"goal".to_vec());
     let completion = Arrival::new(key("done"), kind, vec![], b"done".to_vec());
     let completion = completion.with_correlation_id(correlation);
     rig.ports.intake().push(&rig.source, goal);
@@ -537,6 +540,63 @@ mod acceptance {
                 world.facts(claimed),
                 (false, true),
                 "the claim keeps the fact"
+            );
+
+            let kernel = world.kernel();
+            let raced = |verb: &str, task: TaskId, key: &Key, call: &dyn Fn()| {
+                let fired = Arc::new(AtomicBool::new(false));
+                let read = read_in_hook(rig.other_worker(), task, key.clone(), &fired);
+                world.store.before_commit(read);
+                call();
+                assert!(
+                    fired.load(Ordering::SeqCst),
+                    "{verb}: the fact commit landed inside the call"
+                );
+            };
+            let renewed = kernel.claim(world.clean_task()).unwrap();
+            raced("renew", renewed.task, &private, &|| {
+                assert!(kernel.renew(&renewed).is_ok());
+            });
+            let intending = kernel.claim(world.clean_task()).unwrap();
+            raced("request_effect", intending.task, &private, &|| {
+                world.intend(&intending, world.home(), world.effect("raced", &tracker()));
+            });
+            let parking = kernel.claim(world.clean_task()).unwrap();
+            let correlation = rig.correlation();
+            raced("commit_step", parking.task, &private, &|| {
+                let deadline = world.observer().now().unwrap().as_millis() + 100;
+                let waits = vec![wait_on(correlation, deadline)];
+                let park = Step::new(vec![], waits, vec![], StepEnd::Park);
+                assert_eq!(kernel.commit_step(&parking, park), Ok(()));
+            });
+            let cancelled = world.clean_task();
+            raced("cancel_task", cancelled, &private, &|| {
+                assert_eq!(kernel.cancel_task(cancelled), Ok(()));
+            });
+            for (verb, task, state) in [
+                ("renew", renewed.task, TaskState::Running),
+                ("request_effect", intending.task, TaskState::Running),
+                ("commit_step", parking.task, TaskState::Waiting),
+                ("cancel_task", cancelled, TaskState::Cancelled),
+            ] {
+                assert_eq!(rig.task(task).0.state, state, "{verb} landed");
+                assert_eq!(
+                    world.facts(task),
+                    (false, true),
+                    "{verb} keeps the fact committed under it"
+                );
+            }
+            let taken_in = world.event_in(&rig.source, EventStatus::Pending, None);
+            world.observer().advance(200);
+            raced("settle_wait", parking.task, &taken_in, &|| {
+                let settled = kernel.settle_wait(correlation, Settlement::Timeout);
+                assert_eq!(settled, Ok(SettleOutcome::Settled));
+            });
+            assert_eq!(rig.task(parking.task).0.state, TaskState::Pending);
+            assert_eq!(
+                world.facts(parking.task),
+                (true, true),
+                "the waking settle keeps both facts"
             );
 
             let reader = world.clean_task();
@@ -788,6 +848,35 @@ mod acceptance {
                 "the restored grant serves the read"
             );
             assert_eq!(world.facts(revoked), (false, true));
+
+            let overlapped = world.clean_task();
+            let narrowed = rig.scope_record(rig.scope, None, &[rig.scope]);
+            let narrow = peer_put(rig, Record::Scope(narrowed));
+            let (handoff, fired) = (Handoff::new(), Arc::new(AtomicBool::new(false)));
+            let (hand, peer_view, flag) = (handoff.clone(), rig.worker_store(), fired.clone());
+            world.store.after_get(private.clone(), move || {
+                narrow();
+                hand.hand(&peer_view);
+                flag.store(true, Ordering::SeqCst);
+            });
+            let call = || world.kernel().read(overlapped, &private);
+            assert_refused_after_hook(observer, caller, &rig.destination, &handoff, READ, call);
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "the revoking commit landed after the pass read the private row"
+            );
+            assert_eq!(
+                world.facts(overlapped),
+                (false, false),
+                "a pass whose scope row moved stores no fact"
+            );
+            world.put_scope(rig.scope, None, &[world.home(), world.far()], true);
+            assert_eq!(
+                world.kernel().read(overlapped, &private),
+                Ok(rig.row(&private).into_record()),
+                "the restored grant serves the read"
+            );
+            assert_eq!(world.facts(overlapped), (false, true));
         }
 
         #[test]
@@ -832,6 +921,18 @@ mod acceptance {
                 ("the root's scope row", Key::Scope(rig.scope)),
                 ("a compartment two projects read", foreign.clone()),
                 (
+                    "a note over a note over a foreign row",
+                    world.note_in(
+                        project,
+                        own,
+                        vec![world.note_in(project, own, vec![foreign.clone()])],
+                    ),
+                ),
+                (
+                    "a note of another compartment over a home row",
+                    world.note_in(sibling, shared, vec![world.subject_in(project, own)]),
+                ),
+                (
                     "a note over a foreign row",
                     world.note_in(project, own, vec![foreign]),
                 ),
@@ -860,6 +961,32 @@ mod acceptance {
                 );
                 assert_eq!(world.facts(task), (false, true), "{what} is private");
                 world.stream.borrow_mut().shuffle(&mut homes);
+            }
+
+            let states = [
+                TaskState::Pending,
+                TaskState::Running,
+                TaskState::Waiting,
+                TaskState::Done,
+                TaskState::Cancelled,
+            ];
+            for state in states {
+                let task = world.task_in(project, own, (false, false));
+                let (mut row, _) = rig.task(task);
+                row.state = state;
+                rig.put(Record::Task(row.clone()));
+                let event = world.event_in(&rig.source, EventStatus::Pending, None);
+                assert_eq!(
+                    world.kernel().read(task, &event),
+                    Ok(rig.row(&event).into_record()),
+                    "a {state:?} reader is served"
+                );
+                (row.exposed, row.read_private) = (true, true);
+                assert_eq!(
+                    rig.task(task).0,
+                    row,
+                    "a {state:?} reader's row gains both facts and keeps every other field"
+                );
             }
         }
 
@@ -911,6 +1038,22 @@ mod acceptance {
                 fired.load(Ordering::SeqCst),
                 "the unchanged put landed inside the mark"
             );
+
+            let (lease, id) = sent("after");
+            let fired = Arc::new(AtomicBool::new(false));
+            let read = read_in_hook(rig.other_worker(), lease.task, private.clone(), &fired);
+            rig.destination.on_deliver(read);
+            assert_eq!(
+                kernel.dispatch(&lease, id),
+                Ok(OperationState::Confirmed),
+                "a private read after the mark's commit does not stop that send"
+            );
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "the private read landed inside the destination call"
+            );
+            assert_eq!(world.facts(lease.task), (true, true));
+            assert_eq!(rig.operation(id).state, OperationState::Confirmed);
 
             let (lease, id) = sent("resend");
             rig.destination
@@ -972,6 +1115,14 @@ mod acceptance {
             );
             assert_eq!(rig.operation(dispatched).state, OperationState::Dispatched);
             let intended = world.intend(&held, home, world.effect("intended", &tracker()));
+            let failed = world.intend(&held, home, world.effect("failed", &tracker()));
+            rig.destination
+                .fail_next(tod_core::port_error::PortErrorKind::Refused);
+            assert_eq!(
+                kernel.dispatch(&held, failed),
+                Ok(OperationState::Failed),
+                "the definite refusal fired"
+            );
             let mut lost = Vec::new();
             for tag in ["reconciled", "receipted", "swept"] {
                 let id = world.intend(&held, home, world.effect(tag, &tracker()));
@@ -1030,39 +1181,57 @@ mod acceptance {
             };
             let sent = delivers();
             let [
-                (reconciled, _),
+                (reconciled, reconciled_receipt),
                 (receipted, receipt),
                 (swept, swept_receipt),
             ] = &lost[..]
             else {
                 panic!("three lost responses")
             };
-            assert_eq!(kernel.reconcile(*reconciled), Ok(OperationState::Confirmed));
-            assert_eq!(
-                kernel.record_receipt(*receipted, receipt.clone()),
-                Ok(OperationState::Confirmed)
-            );
-            assert_eq!(world.facts(held.task), (true, true));
-            assert_eq!(kernel.reconcile_task(held.task), Ok(()));
-            for (id, want) in [
-                (reconciled, None),
-                (receipted, Some(receipt)),
-                (swept, Some(swept_receipt)),
-            ] {
+            let settled = |id: &OperationId, want: &Receipt| {
                 let stored = rig.operation(*id);
                 assert_eq!(
                     stored.state,
                     OperationState::Confirmed,
                     "{id:?} is confirmed"
                 );
-                if let Some(want) = want {
-                    assert_eq!(
-                        stored.receipt.as_ref(),
-                        Some(want),
-                        "{id:?} holds the issued receipt"
-                    );
-                }
-            }
+                assert_eq!(
+                    stored.receipt.as_ref(),
+                    Some(want),
+                    "{id:?} holds the issued receipt"
+                );
+            };
+            let calls = rig.destination.log().len();
+            assert_eq!(
+                kernel.dispatch(&held, failed),
+                Ok(OperationState::Failed),
+                "a held task's Failed operation answers from its state"
+            );
+            assert_eq!(
+                kernel.dispatch(&held, *swept),
+                Err(KernelError::OutcomeUnknown),
+                "a held task's Unknown operation answers from its state"
+            );
+            assert_eq!(
+                rig.destination.log().len(),
+                calls,
+                "a state-only answer reaches no destination"
+            );
+            assert_eq!(kernel.reconcile(*reconciled), Ok(OperationState::Confirmed));
+            settled(reconciled, reconciled_receipt);
+            assert_eq!(
+                kernel.record_receipt(*receipted, receipt.clone()),
+                Ok(OperationState::Confirmed)
+            );
+            settled(receipted, receipt);
+            assert_eq!(
+                rig.operation(*swept).state,
+                OperationState::Unknown,
+                "the sweep's row is open"
+            );
+            assert_eq!(world.facts(held.task), (true, true));
+            assert_eq!(kernel.reconcile_task(held.task), Ok(()));
+            settled(swept, swept_receipt);
             assert_eq!(delivers(), sent, "no recovery verb delivers again");
             assert_eq!(
                 kernel.dispatch(&held, confirmed),
@@ -1070,6 +1239,46 @@ mod acceptance {
             );
             let later = world.intend(&held, home, world.effect("later", &tracker()));
             assert_eq!(rig.operation(later).state, OperationState::Intended);
+
+            let waiting = world.intend(&clean, home, world.effect("waiting", &tracker()));
+            let woken = world.intend(&clean, home, world.effect("woken", &tracker()));
+            let park = |lease: &Lease| {
+                let correlation = rig.correlation();
+                let deadline = observer.now().unwrap().as_millis() + 100;
+                let waits = vec![wait_on(correlation, deadline)];
+                let step = Step::new(vec![], waits, vec![], StepEnd::Park);
+                assert_eq!(kernel.commit_step(lease, step), Ok(()));
+                assert_eq!(rig.task(lease.task).0.state, TaskState::Waiting);
+                correlation
+            };
+            let parked = [park(&clean), park(&held)];
+            assert_eq!(
+                kernel.dispatch(&clean, waiting),
+                Ok(OperationState::Confirmed),
+                "a parker's lease sends a clean Waiting task's intent"
+            );
+            let call = || kernel.dispatch(&held, later);
+            assert_refused(observer, caller, &rig.destination, PUBLISH, call);
+            observer.advance(200);
+            for correlation in parked {
+                let settled = kernel.settle_wait(correlation, Settlement::Timeout);
+                assert_eq!(settled, Ok(SettleOutcome::Settled));
+            }
+            for lease in [&clean, &held] {
+                assert_eq!(rig.task(lease.task).0.state, TaskState::Pending);
+            }
+            assert_eq!(
+                kernel.dispatch(&clean, woken),
+                Ok(OperationState::Confirmed),
+                "a parker's lease sends a clean woken task's intent"
+            );
+            let call = || kernel.dispatch(&held, intended);
+            assert_refused(observer, caller, &rig.destination, PUBLISH, call);
+            assert_eq!(
+                world.facts(held.task),
+                (true, true),
+                "a park and a wake keep the hold"
+            );
         }
 
         #[test]
@@ -1167,6 +1376,18 @@ mod acceptance {
                     .get(home, &ContentHash::of(&bytes));
                 assert_eq!(blob, Ok(None), "{target:?}: the payload is stored nowhere");
             }
+            let fill = u8::try_from(world.draw() % 251).unwrap();
+            for bytes in [Vec::new(), vec![fill; 70_000]] {
+                let call = || propose(&lease, Key::Scope(rig.scope), bytes.clone());
+                assert_refused(observer, caller, &rig.destination, OVERSIGHT, call);
+                let blobs = &rig.ports.ports().blob_store;
+                assert_eq!(
+                    blobs.get(home, &ContentHash::of(&bytes)),
+                    Ok(None),
+                    "a payload of {} bytes is stored nowhere",
+                    bytes.len()
+                );
+            }
 
             let refused = |lease: &Lease, want: KernelError| {
                 let bytes = payload(&Key::Task(lease.task));
@@ -1195,6 +1416,8 @@ mod acceptance {
             let parked = park(&first);
             refused(&first, KernelError::IllegalTransition);
             wake(parked);
+            assert_eq!(rig.task(first.task).0.state, TaskState::Pending);
+            refused(&first, KernelError::IllegalTransition);
             let second = kernel.claim(first.task).unwrap();
             let parked = park(&second);
             refused(&first, KernelError::LeaseLost);
@@ -1217,61 +1440,104 @@ mod acceptance {
             );
             assert_eq!(kernel.dispatch(&lease, sent), Ok(OperationState::Confirmed));
 
-            let Key::Subject(audited) = world.subject_in(rig.scope, home) else {
-                unreachable!("a subject key")
+            let proofs = Arc::new(Mutex::new(Vec::new()));
+            let kept = proofs.clone();
+            world.store.record_commits(move |transaction| {
+                let rests_on = |kind: RecordKind| {
+                    let guards = transaction.guards().iter();
+                    let on_kind = guards.filter(|guard| match guard {
+                        tod_core::ports::record_store::Guard::Check(key, _) => key.kind() == kind,
+                        tod_core::ports::record_store::Guard::Fence(..) => false,
+                    });
+                    on_kind.count()
+                };
+                let rests = (rests_on(RecordKind::Link), rests_on(RecordKind::Claim));
+                kept.lock().unwrap().push(rests);
+            });
+            let judged_by = |links: &[(Origin, &[u8])]| {
+                let Key::Subject(audited) = world.subject_in(rig.scope, home) else {
+                    unreachable!("a subject key")
+                };
+                let Key::Subject(check) = world.subject_in(rig.scope, home) else {
+                    unreachable!("a subject key")
+                };
+                for &(origin, copy) in links {
+                    let id = LinkId::mint(at, rig.draw()).unwrap();
+                    let kind = LinkKind::new("judges").unwrap();
+                    let (scope, compartment) = (rig.scope, home);
+                    let link = tod_core::records::Link::new(
+                        id,
+                        check,
+                        audited,
+                        kind,
+                        origin,
+                        scope,
+                        compartment,
+                        at,
+                    );
+                    let evidence =
+                        vec![tod_core::records::EvidenceRef::Blob(ContentHash::of(copy))];
+                    rig.put(Record::Link(tod_core::records::Link { evidence, ..link }));
+                }
+                let builder = TaskId::mint(at, rig.draw()).unwrap();
+                let serves = Serves::Finding(audited);
+                rig.put(Record::Task(Task::new(
+                    builder, serves, rig.scope, home, at,
+                )));
+                (audited, kernel.claim(builder).unwrap())
             };
-            let Key::Subject(check) = world.subject_in(rig.scope, home) else {
-                unreachable!("a subject key")
-            };
-            let judges_link = |origin: Origin, copy: &[u8]| {
-                let id = LinkId::mint(at, rig.draw()).unwrap();
-                let kind = LinkKind::new("judges").unwrap();
-                let (scope, compartment) = (rig.scope, home);
-                let link = tod_core::records::Link::new(
-                    id,
-                    check,
-                    audited,
-                    kind,
-                    origin,
-                    scope,
-                    compartment,
-                    at,
+            let verify = |audited: SubjectId, copy: &[u8]| {
+                let id = ClaimId::mint(at, rig.draw()).unwrap();
+                let statement = Statement::new("the check passes").unwrap();
+                let run = RunId::mint(at, 2).unwrap();
+                let mut result = tod_core::records::Claim::new(
+                    id, audited, statement, run, false, rig.scope, home, at,
                 );
-                let evidence = vec![tod_core::records::EvidenceRef::Blob(ContentHash::of(copy))];
-                rig.put(Record::Link(tod_core::records::Link { evidence, ..link }));
+                result.state = ClaimState::Verified;
+                let copy = ContentHash::of(copy);
+                result.evidence = vec![tod_core::records::EvidenceRef::Blob(copy)];
+                rig.put(Record::Claim(result));
             };
-            let protected = format!("the protected copy {}", world.draw()).into_bytes();
-            let altered = format!("the run's altered copy {}", world.draw()).into_bytes();
-            judges_link(Origin::Owner, &protected);
-            judges_link(Origin::Agent, &altered);
-            let builder = TaskId::mint(at, rig.draw()).unwrap();
-            let serves = Serves::Finding(audited);
-            rig.put(Record::Task(Task::new(
-                builder, serves, rig.scope, home, at,
-            )));
-            let building = kernel.claim(builder).unwrap();
-            let finish = || {
+            let finish = |building: &Lease| {
                 let step = Step::new(vec![], vec![], vec![], StepEnd::Finish);
-                kernel.commit_step(&building, step)
+                kernel.commit_step(building, step)
             };
-            let unproven = KernelError::Unproven(tod_kernel::CheckStage::ProtectedCheck);
-            assert_refused(observer, caller, &rig.destination, unproven, finish);
-            let id = ClaimId::mint(at, rig.draw()).unwrap();
-            let statement = Statement::new("the protected check passes").unwrap();
-            let run = RunId::mint(at, 2).unwrap();
-            let mut result = tod_core::records::Claim::new(
-                id, audited, statement, run, false, rig.scope, home, at,
-            );
-            result.state = ClaimState::Verified;
-            let copy = ContentHash::of(&protected);
-            result.evidence = vec![tod_core::records::EvidenceRef::Blob(copy)];
-            rig.put(Record::Claim(result));
-            assert_eq!(
-                finish(),
-                Ok(()),
-                "a judges link of the run's own origin judges nothing"
-            );
-            assert_eq!(rig.task(builder).0.state, TaskState::Done);
+            let finished = |building: &Lease, rests: (usize, usize), what: &str| {
+                assert_eq!(finish(building), Ok(()), "{what}");
+                assert_eq!(rig.task(building.task).0.state, TaskState::Done);
+                let last = proofs.lock().unwrap().last().copied();
+                assert_eq!(
+                    last,
+                    Some(rests),
+                    "{what}: the link rows and result rows the finishing commit checks"
+                );
+            };
+            let unproven = || KernelError::Unproven(tod_kernel::CheckStage::ProtectedCheck);
+            let copy = |what: &str| format!("{what} {}", world.draw()).into_bytes();
+            let (protected, altered) = (copy("the protected copy"), copy("the altered copy"));
+
+            let (audited, building) =
+                judged_by(&[(Origin::Owner, &protected), (Origin::Agent, &altered)]);
+            let call = || finish(&building);
+            assert_refused(observer, caller, &rig.destination, unproven(), call);
+            verify(audited, &protected);
+            let what = "a judges link of the run's own origin judges nothing";
+            finished(&building, (1, 1), what);
+
+            let (audited, building) =
+                judged_by(&[(Origin::Agent, &altered), (Origin::Owner, &protected)]);
+            verify(audited, &altered);
+            let call = || finish(&building);
+            assert_refused(observer, caller, &rig.destination, unproven(), call);
+            verify(audited, &protected);
+            let what = "the owner's result lifts the refusal that the agent's Verified result left";
+            finished(&building, (1, 1), what);
+
+            let (audited, building) = judged_by(&[(Origin::Agent, &altered)]);
+            verify(audited, &altered);
+            let what =
+                "a finding whose only judges link is the agent's is not proven by its result";
+            finished(&building, (0, 0), what);
         }
 
         #[test]
@@ -1284,6 +1550,29 @@ mod acceptance {
                 kept.lock().unwrap().extend(kinds);
             });
             let answers = every_verb(&world, world.clean_task());
+            let (rig, kernel) = (&world.rig, world.kernel());
+            let parker = kernel.claim(world.clean_task()).unwrap();
+            let correlation = rig.correlation();
+            let waits = vec![wait_on(correlation, rig.at().as_millis() + 50_000)];
+            let park = Step::new(vec![], waits, vec![], StepEnd::Park);
+            assert_eq!(kernel.commit_step(&parker, park), Ok(()));
+            let key = DeliveryKey::new(&format!("wake-{}", world.draw())).unwrap();
+            let kind = EventKind::new("build").unwrap();
+            let done = Arrival::new(key, kind, vec![], b"wake".to_vec());
+            let done = rig.take_in(done.with_correlation_id(correlation));
+            assert_eq!(
+                kernel.settle_wait(correlation, Settlement::Completion(done)),
+                Ok(SettleOutcome::Settled)
+            );
+            assert_eq!(
+                rig.task(parker.task).0.state,
+                TaskState::Pending,
+                "the settling commit woke the parked task"
+            );
+            let again = kernel.claim(parker.task).unwrap();
+            let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+            assert_eq!(kernel.commit_step(&again, finish), Ok(()));
+            assert_eq!(rig.task(parker.task).0.state, TaskState::Done);
             let verbs = [
                 "intake",
                 "intake_health",
@@ -1379,9 +1668,12 @@ mod acceptance {
                 let flagged = world.twin_of(subject, owner, claimed_at, true, state);
                 let twin = world.twin_of(subject, owner, claimed_at, false, state);
                 let task = world.task_in(reader, reading_at, (false, false));
+                let cited = world.note_in(reader, reading_at, vec![flagged.clone()]);
                 let mut denied = [
                     flagged.clone(),
-                    world.note_in(reader, reading_at, vec![flagged]),
+                    cited.clone(),
+                    world.note_in(reader, reading_at, vec![cited]),
+                    world.note_in(owner, claimed_at, vec![flagged]),
                 ];
                 world.stream.borrow_mut().shuffle(&mut denied);
                 for key in denied {
@@ -1429,6 +1721,37 @@ mod acceptance {
                 (true, true),
                 "the same prefix owes both facts"
             );
+
+            let child = world.scope_id();
+            world.put_scope(child, Some(owner), &reads, true);
+            let mut kin = [
+                ("a child of the claim's scope", child),
+                ("the parent of the claim's scope", rig.scope),
+            ];
+            world.stream.borrow_mut().shuffle(&mut kin);
+            for (what, scope) in kin {
+                let state = states[world.stream.borrow_mut().index(states.len())];
+                let Key::Subject(subject) = world.subject_in(owner, own) else {
+                    unreachable!("a subject key")
+                };
+                let flagged = world.twin_of(subject, owner, own, true, state);
+                let twin = world.twin_of(subject, owner, own, false, state);
+                let task = world.task_in(scope, own, (false, false));
+                for key in [flagged.clone(), world.note_in(scope, own, vec![flagged])] {
+                    let call = || kernel.read(task, &key);
+                    assert_refused(observer, caller, &rig.destination, READ, call);
+                }
+                assert_eq!(
+                    kernel.read(task, &twin),
+                    Ok(rig.row(&twin).into_record()),
+                    "{what}: the unflagged twin"
+                );
+                assert_eq!(
+                    world.facts(task),
+                    (false, false),
+                    "{what}: the twin stands in the reader's compartment"
+                );
+            }
         }
 
         #[test]
