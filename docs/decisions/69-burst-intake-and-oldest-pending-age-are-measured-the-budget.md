@@ -56,7 +56,8 @@ seed 0. Its figures are estimates, which the first deployment's readings replace
 - The tags are the ASCII texts `burstsco`, `burstslo` and `burstbnd` as 64-bit integers.
 - The test pins the BLAKE3 digest `163479542a1439f33cd670e368ba2d45e0e24ccaa15815d6a5a905d730c515de` over the
   delivery list (each delivery as its source byte, its key behind a 16-bit little-endian length and its payload
-  behind a 32-bit one), and the payloads' sum, 980,945 bytes, a mean of 383 bytes.
+  behind a 32-bit one), and the payloads' sum, 980,945 bytes, a mean of 383 bytes. It also pins the four scope ids
+  of seed 0, and shows that seed 1 shares no key and no scope with seed 0.
 
 ## The driver and the two figures
 
@@ -114,9 +115,13 @@ appends and the stores' creation leave them.
 ## Wiring and the feature
 
 The workload, the driver, the reading and `line` need no adapter and stand ungated. `burst::on_disk`,
-`burst::remove`, `burst::bench`, the two bench targets and the test over the real adapters stand behind the feature
-`intake-spool`, which is on by default, makes `tod-intake-spool` a dependency and turns on `store-sqlite` and
-`blob-fs`. The kernel crate becomes a dependency of the package. A bench makes a new directory under
+`burst::remove`, `burst::bench`, `burst::bench_into`, the two bench targets and the tests over the real adapters
+stand behind the feature `intake-spool`, which is on by default, makes `tod-intake-spool` a dependency and turns
+on `store-sqlite` and `blob-fs`. `burst::bench` passes the process's standard output to `burst::bench_into`, which
+takes the output as a parameter: a test reads the line there and, at the write of the line, the run directory's
+name, its mode and the blob store's compartment files. A test of the package's library pins the text of both
+bench mains, one call of `burst::bench` each.
+The kernel crate becomes a dependency of the package. A bench makes a new directory under
 `CARGO_TARGET_TMPDIR` named from the measure, the process id and the host's time in milliseconds, with a call that
 fails where the name exists; in it the spool at `spool`, created with the host's time, and the two stores through
 `stores::create` at `stores`, at their production sync levels; the core's in-memory clock, entropy and

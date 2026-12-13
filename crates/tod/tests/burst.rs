@@ -276,7 +276,17 @@ mod burst {
     fn driver_over_the_in_memory_ports() {
         let workload = workload();
         let memory = Arc::new(InMemoryPorts::new(burst::SEED));
-        let ports = acks(&memory, 1, |_, through| Some(through));
+        let (order, last) = (workload.sources.clone(), AtomicUsize::new(0));
+        let ports = acks(&memory, 1, move |source, through| {
+            let at = order.iter().position(|id| id == source);
+            let at = at.expect("an acknowledgement names a source of the workload");
+            let before = last.swap(at, Ordering::Relaxed);
+            assert!(
+                before <= at,
+                "the take-in reaches source {at} after source {before}"
+            );
+            Some(through)
+        });
         let thirty = Position::new(30).expect("a position");
         let probe = |call: usize| {
             let acked: Vec<Position> = workload
