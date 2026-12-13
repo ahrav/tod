@@ -2302,7 +2302,7 @@ mod acceptance {
             }
         }
 
-        /// A peer's cancel at the further look's commit advances the task's `fencing_token` past the lease's.
+        /// If a peer cancels the task at the further look's commit, `register_wait` still returns `Ok(WaitState::Open)`.
         fn look_meets_a_cancel(n: u64) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
@@ -2592,6 +2592,7 @@ mod acceptance {
             AheadOfReads,
         }
 
+        /// The verb answers from its own commit, and the store keeps the claim's snapshot after the refused look.
         fn look_under_lost_lease(n: u64, registration: bool, at: ClaimAt) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
@@ -2602,20 +2603,18 @@ mod acceptance {
             let worker = WorkerId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
             let (ports, _) = fx.rig.worker_ports();
             let successor = Kernel::new(ports, worker);
-            let (granted, handed) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
-            let (grant, hand) = (granted.clone(), handed.clone());
-            let (clock, observer) = (fx.rig.worker_store(), fx.rig.worker_store());
+            let claimed = Arc::new(Mutex::new(None));
+            let (grant, store, task) = (claimed.clone(), fx.rig.worker_store(), lease.task);
             let past = Timestamp::from_millis(lease.expires_at.as_millis() + 1);
-            let task = lease.task;
             let claim = move || {
-                clock.set(past);
-                let claimed = successor
+                store.set(past);
+                let granted = successor
                     .claim(task)
                     .expect("the successor claims the task");
-                *grant.lock().unwrap() = Some(claimed);
-                *hand.lock().unwrap() = Some(snapshot(&observer));
+                *grant.lock().unwrap() = Some((granted, snapshot(&store)));
             };
             let mut ahead = match at {
+                // `Hooked::commit` pops the last-queued hook first: this claim runs at the look's commit.
                 ClaimAt::LookCommit => {
                     hooked.before_commit(claim);
                     None
@@ -2632,7 +2631,7 @@ mod acceptance {
             });
             let taken = Arc::new(Mutex::new(vec![]));
             completions_in_between(&fx, &hooked, &[correlation], &key, &taken);
-            let request = wait_on(correlation, DEADLINE);
+            let request = wait_on(correlation, past.as_millis() + 50);
             let answer = if registration {
                 kernel.register_wait(&lease, request).map(Some)
             } else {
@@ -2644,8 +2643,8 @@ mod acceptance {
                 ClaimAt::AheadOfReads => 1,
             };
             assert_eq!(hooked.ran().before_commit, hooks, "{key}: every hook ran");
-            let claimed = granted.lock().unwrap().clone();
-            let claimed = claimed.unwrap_or_else(|| panic!("{key}: the claim left its lease"));
+            let claimed = claimed.lock().unwrap().take();
+            let (granted, handed) = claimed.unwrap_or_else(|| panic!("{key}: the claim ran"));
             let open = registration.then_some(WaitState::Open);
             assert_eq!(
                 answer,
@@ -2660,9 +2659,6 @@ mod acceptance {
                 matches!(&applied[..], [own] if own.contains(&fence)),
                 "{key}: one applied commit, the verb's own, which holds the fence: {applied:?}"
             );
-            let handed = handed.lock().unwrap().take();
-            let handed =
-                handed.unwrap_or_else(|| panic!("{key}: the claim's hook took its snapshot"));
             assert_eq!(
                 snapshot(fx.observer()),
                 handed,
@@ -2678,9 +2674,15 @@ mod acceptance {
             let (row, _) = fx.rig.task(task);
             assert_eq!(
                 (row.lease_holder, row.fencing_token, row.lease_expires_at),
-                (Some(worker), claimed.token, Some(claimed.expires_at)),
+                (Some(worker), granted.token, Some(granted.expires_at)),
                 "{key}: the task row is the claim's"
             );
+            host_settles_unfenced(&fx, correlation, id, &key);
+            completed_by(&fx, id, correlation, task);
+        }
+
+        /// After the refused look, `settle_wait` can still settle the pending wait in one applied commit.
+        fn host_settles_unfenced(fx: &Fx, correlation: CorrelationId, id: EventId, key: &str) {
             let (host, watched) = fx.hooked();
             let settling = Arc::new(Mutex::new(vec![]));
             let log = settling.clone();
@@ -2699,9 +2701,10 @@ mod acceptance {
                 matches!(&applied[..], [one] if !one.iter().any(fenced)),
                 "{key}: the host's settlement is one commit with no fence: {applied:?}"
             );
-            completed_by(&fx, id, correlation, task);
         }
 
+        /// If another worker claims the lease before the reads or at the look's commit, the look writes nothing for
+        /// either a step or a registration.
         #[test]
         fn a_look_under_a_lost_lease_writes_nothing() {
             let n = Stream::new(tod_seed(), LOST).between(0, u64::from(u32::MAX));

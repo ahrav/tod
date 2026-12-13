@@ -76,8 +76,7 @@ impl Kernel {
     /// the park's witness or the finish's wait check and stages, all before any payload is stored. A park whose
     /// new wait is born `Completed` lists that completion as handled. A wait this commit stores `Open` takes one
     /// further look for its completion after the commit.
-    /// After the commit, `commit_step` rechecks each newly `Open` wait for completion under `lease`. It returns
-    /// `Ok` regardless of the recheck results.
+    /// `Ok(())` reports step success regardless of whether `look_again` finds a completion.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         let planned = self.attempt(|| self.plan_step(lease, &step));
         let opened = self.size_under(lease, planned)?;
@@ -274,11 +273,10 @@ impl Kernel {
 
     /// A pending event that already carries the correlation id completes the wait in the registering commit
     /// and is marked handled there, so an early completion stays observable until then. A wait this call stores
-    /// `Open` takes one further look for its completion after the commit, and the call returns the state the
-    /// look leaves. A correlation id registered by the lease's task changes nothing and returns the stored
-    /// state; one registered by another task is refused with `WrongTask`. A new wait needs a `Running` task.
-    /// When `register_wait` stores a new `Open` wait, it returns the result of `look_again`.
-    /// Lease loss aborts the settlement transaction.
+    /// `Open` takes one further look for a completion after the commit, under the fence of `lease`.
+    /// The call returns the state that look settles or finds, or `Open` where the look's read or commit fails.
+    /// If the lease fence rejects the settlement commit, the transaction aborts and `register_wait` returns `Open`.
+    /// After a restart, the lease's task recovers its wait's state by registering the same `correlation_id` again.
     pub fn register_wait(
         &self,
         lease: &Lease,
