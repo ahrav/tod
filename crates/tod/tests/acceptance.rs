@@ -1233,6 +1233,99 @@ mod acceptance {
                 let ports = InMemoryPorts::new(seed);
                 scenario(seed, &mut || ports.ports());
             }
+
+            #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+            #[test]
+            fn on_disk() {
+                use std::io::ErrorKind;
+                use std::path::Path;
+
+                use tod::stores;
+                use tod_blob_fs::{Durability, FsBlobStore};
+                use tod_store_sqlite::SqliteStore;
+
+                let seed = seed();
+                let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+                let root = scratch.join(format!("prompt-rebuilt-exactly-on-disk-{seed}"));
+                let fresh = root.join("fresh-blobs");
+                let compartments = [context(1).compartment, context(2).compartment];
+                let absent_is_removed = |result: std::io::Result<()>| match result {
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    other => other.expect("a name of the case is removed"),
+                };
+                let remove = || {
+                    absent_is_removed(std::fs::remove_file(fresh.join("LAYOUT")));
+                    absent_is_removed(std::fs::remove_dir(&fresh));
+                    stores::remove(&root, &compartments).expect("the stores are removed by name");
+                };
+                remove();
+
+                let memory = InMemoryPorts::new(seed);
+                let mut held: Option<(Arc<SqliteStore>, Arc<FsBlobStore>)> = None;
+                scenario(seed, &mut || {
+                    let opened = match held.take() {
+                        None => stores::create(&root).expect("both stores are made"),
+                        Some((records, blobs)) => {
+                            assert_eq!(
+                                Arc::strong_count(&records),
+                                1,
+                                "a record store reference is alive"
+                            );
+                            assert_eq!(
+                                Arc::strong_count(&blobs),
+                                1,
+                                "a blob store reference is alive"
+                            );
+                            drop((records, blobs));
+                            stores::open(&root).expect("both stores open again")
+                        }
+                    };
+                    let records = Arc::new(opened.records);
+                    let blobs = Arc::new(opened.blobs);
+                    held = Some((Arc::clone(&records), Arc::clone(&blobs)));
+                    Ports {
+                        record_store: records,
+                        blob_store: blobs,
+                        ..memory.ports()
+                    }
+                });
+                drop(held);
+
+                let records = SqliteStore::open(
+                    &root.join(stores::RECORDS),
+                    Arc::new(tod_store_sqlite::system_clock),
+                )
+                .expect("the record store opens again");
+                let blobs =
+                    FsBlobStore::create(&fresh, Durability::Full).expect("a new blob store");
+                let ports = Ports {
+                    record_store: Arc::new(records),
+                    blob_store: Arc::new(blobs),
+                    ..memory.ports()
+                };
+                let requests: Vec<TraceId> = ports
+                    .record_store
+                    .scan(RecordKind::TraceEntry)
+                    .expect("the entries scan")
+                    .into_iter()
+                    .filter_map(|row| match row.into_record() {
+                        Record::TraceEntry(entry)
+                            if entry.kind == TraceLabel::Request.kind()
+                                && matches!(entry.payload_ref, PayloadRef::Stored(_)) =>
+                        {
+                            Some(entry.id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert!(requests.len() >= 16, "the session's requests are stored");
+                for id in requests {
+                    let rebuilt = kernel(ports.clone()).rebuild_prompt(id);
+                    assert_eq!(trace_error(rebuilt), TraceError::MissingManifest);
+                }
+                drop(ports);
+                remove();
+            }
         }
     }
 }
