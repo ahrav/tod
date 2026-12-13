@@ -438,8 +438,7 @@ pub fn conformance(model: &dyn ModelAccess, requests: [&[u8]; 2], run: u64) {
 /// Callers supply two distinct `requests` that `model` can answer. The suite calls under the three correlation
 /// ids it mints from `run` with the draws `0x8000`, `0x8001` and `0x8002`, so a caller over a shared adapter
 /// passes a fresh `run` to each invocation of the suite. It also submits under those ids, to check that `submit`
-/// and `call` keep separate histories, and it sends the first request once with no breakpoint and once with
-/// offsets that fall and pass the prompt, which the adapter serves as data.
+/// and `call` keep separate histories.
 ///
 /// # Panics
 ///
@@ -472,7 +471,7 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
     let fresh = |at: usize, request: &ModelRequest<'_>, quote: Cost| {
         let answer = model
             .call(ids[at], request)
-            .expect("rule 2: a call under a fresh correlation id answers, with any breakpoints");
+            .expect("rule 2: a call under a fresh correlation id answers");
         assert!(
             answer.cost <= quote,
             "rule 2: an answer costs at most its request's quote"
@@ -495,27 +494,17 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
             "rule 4: submit and call keep separate histories of their ids"
         );
     };
-    let unmarked = ModelRequest {
-        breakpoints: &[],
-        ..*requests[0]
-    };
-    let past = requests[0].prompt.len() as u64 + 1;
-    let falling = [past, 0];
-    let irregular = ModelRequest {
-        breakpoints: &falling,
-        ..*requests[0]
-    };
     // The suite checks that `ids[0]` stays fresh after `model` spends `ids[1]`, that `submit` takes both spent
     // ids as new, and that `ids[2]` stays fresh for `call` after `model` spends both lower ids and `submit`
     // takes it.
     fresh(1, requests[1], quotes[1]);
     spent(ids[1], requests[0]);
-    fresh(0, &unmarked, quotes[0]);
+    fresh(0, requests[0], quotes[0]);
     spent(ids[0], requests[0]);
     for id in [ids[1], ids[0], ids[2]] {
         submitted(id);
     }
-    fresh(2, &irregular, quotes[0]);
+    fresh(2, requests[0], quotes[0]);
     spent(ids[1], requests[1]);
     spent(ids[0], requests[1]);
     spent(ids[2], requests[1]);
@@ -529,12 +518,47 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
     }
 }
 
+/// The suite of the fail-closed rule of `call`'s point 2: `model` serves `request`, which it can answer, once with
+/// no breakpoint and once with offsets that pass the prompt and fall, each under a fresh id and within its quote.
+/// It calls under the two correlation ids it mints from `run` with the draws `0x8100` and `0x8101`, so a caller over
+/// a shared adapter passes a fresh `run` to each invocation.
+///
+/// # Panics
+///
+/// `conformance_offsets` panics at the first request the adapter does not serve as data.
+pub fn conformance_offsets(model: &dyn ModelAccess, request: &ModelRequest<'_>, run: u64) {
+    let past = request.prompt.len() as u64 + 1;
+    let falling = [past, 0];
+    let shapes: [&[u64]; 2] = [&[], &falling];
+    let quote = model.quote(
+        request.model,
+        request.prompt.len() as u64,
+        request.max_output,
+    );
+    for (draw, breakpoints) in [0x8100, 0x8101].into_iter().zip(shapes) {
+        let correlation =
+            CorrelationId::mint(Timestamp::from_millis(0), (u128::from(run) << 16) | draw)
+                .expect("time 0 lies inside the id range");
+        let unmarked = ModelRequest {
+            breakpoints,
+            ..*request
+        };
+        let answer = model.call(correlation, &unmarked).unwrap_or_else(|error| {
+            panic!("a request with offsets {breakpoints:?} is served as data: {error:?}")
+        });
+        assert!(
+            answer.cost <= quote,
+            "a request with offsets {breakpoints:?} costs at most its quote"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         AnswerShape, InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelFault,
         ModelRecovery, ModelRequest, Sent, StopReason, Submitted, Usage, conformance,
-        conformance_calls,
+        conformance_calls, conformance_offsets,
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{CorrelationId, Cost, InstructionVersion, ModelVersion, Timestamp};
@@ -1141,8 +1165,6 @@ mod tests {
             (Flaw::SpentAnswersUnknown, "rule 3"),
             (Flaw::FirstCostAboveQuote, "rule 2"),
             (Flaw::SharedHistory, "rule 4"),
-            (Flaw::RefusesUnmarked, "rule 2"),
-            (Flaw::RefusesIrregular, "rule 2"),
         ] {
             for requests in [[&first, &second], [&second, &first]] {
                 let message = failure(flaw, requests);
@@ -1151,6 +1173,38 @@ mod tests {
         }
         let message = failure(Flaw::Sound, [&first, &first]);
         assert!(message.contains("two distinct requests"), "{message}");
+    }
+
+    #[test]
+    fn the_offsets_suite_fails_an_adapter_that_refuses_offsets_out_of_shape() {
+        let model = ModelVersion::new("model-1").unwrap();
+        let instructions = InstructionVersion::new("instructions-1").unwrap();
+        let request = ModelRequest {
+            prompt: b"first",
+            breakpoints: &[2, 5],
+            model: &model,
+            instructions: &instructions,
+            max_output: 8,
+        };
+        let flawed = |flaw| Flawed {
+            flaw,
+            seen: Mutex::default(),
+            quotes: AtomicU64::new(0),
+        };
+        conformance_offsets(&flawed(Flaw::Sound), &request, 1);
+        conformance_offsets(&InMemoryModelAccess::default(), &request, 1);
+        for (flaw, shape) in [
+            (Flaw::RefusesUnmarked, "[]"),
+            (Flaw::RefusesIrregular, "[6, 0]"),
+        ] {
+            let adapter = flawed(flaw);
+            let payload = catch_unwind(AssertUnwindSafe(|| {
+                conformance_offsets(&adapter, &request, 1);
+            }))
+            .expect_err("the suite fails an adapter that refuses offsets out of shape");
+            let message = payload.downcast::<String>().unwrap();
+            assert!(message.contains(shape), "{flaw:?}: {message}");
+        }
     }
 
     #[test]

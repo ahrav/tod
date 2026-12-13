@@ -24,17 +24,20 @@ lead's rulings for the port's first caller after the review of the port's pull r
    takes the pending shape only where no fault was pending, so a fault leaves the shape armed. It then runs the hook
    with the lock released. A fresh `call` made from inside the hook is sent as any other call: it logs after the
    outer call and runs the hook again, so a hook that makes one ends its own nesting. A unit test pins each rule.
-4. **The suite's new steps.** `conformance_calls` keeps its three ids. It submits under each of them, two after
-   `call` spent them and one before `call` sends it, and each submit answers `New` (rule 4: `submit` and `call`
-   keep separate histories). It sends the first request once with no breakpoint and once with offsets that pass the
-   prompt and fall, and each is answered within its quote (rule 2), which holds an adapter to serving such a request
-   as data.
+4. **The suite's new steps.** `conformance_calls` keeps its three ids and sends the caller's requests as given, so
+   the log that `conformance::model_access::in_memory` pins stays as it was. It submits under each of the three ids,
+   two after `call` spent them and one before `call` sends it, and each submit answers `New` (rule 4: `submit` and
+   `call` keep separate histories). A second suite, `conformance_offsets(model, request, run)`, holds an adapter to
+   the fail-closed rule: it sends the caller's request once with no breakpoint and once with offsets that pass the
+   prompt and fall, each under a fresh id it mints from `run` with the draws `0x8100` and `0x8101`, and each must
+   be answered within its quote. The case `conformance::model_access::in_memory_serves_offsets_out_of_shape_as_data`
+   runs it over the stand-in.
 5. **The flawed adapters.** The unit test `the_call_suite_fails_each_flawed_adapter` runs the suite over an adapter
    that treats every id at or above its lowest spent id as spent, which the third id fails; over one that shares
-   its spent ids with `submit`; and over two that refuse a request with no breakpoint or with offsets out of shape.
-   The sentence of that entry on the unit test thus reads: an adapter that keys spent calls by request, treats every
-   id up to its highest or from its lowest spent id as spent, forgets an id after one `Invalid`, shares the ids of
-   `submit` or refuses a request whose offsets are out of shape fails a single run.
+   its spent ids with `submit`. The sentence of that entry on the unit test thus reads: an adapter that keys spent
+   calls by request, treats every id up to its highest or from its lowest spent id as spent, forgets an id after
+   one `Invalid` or shares the ids of `submit` fails a single run. A further unit test runs `conformance_offsets`
+   over two adapters that refuse a request with no breakpoint or with offsets out of shape, and each fails it.
 
 The kernel's model path uses the shape control in the case `model_call_is_charged_to_its_task`, where the answer
 comes from another model than the policy asks, one answer is refused and each holds a cached count; the ticket's

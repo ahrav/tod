@@ -1395,9 +1395,30 @@ mod conformance {
 
         use tod_core::ports::model_access::{
             InMemoryModelAccess, ModelAccess, ModelError, ModelFault, ModelRequest, Sent,
-            conformance, conformance_calls,
+            conformance, conformance_calls, conformance_offsets,
         };
         use tod_core::records::{CorrelationId, InstructionVersion, ModelVersion, Timestamp};
+
+        #[test]
+        fn in_memory_serves_offsets_out_of_shape_as_data() {
+            let model = ModelVersion::new("model-1").unwrap();
+            let instructions = InstructionVersion::new("instructions-1").unwrap();
+            let request = ModelRequest {
+                prompt: b"first\0\xff request",
+                breakpoints: &[5, 10],
+                model: &model,
+                instructions: &instructions,
+                max_output: 8,
+            };
+            let adapter = InMemoryModelAccess::default();
+            conformance_offsets(&adapter, &request, 1);
+            let logged: Vec<Vec<u64>> = adapter
+                .calls()
+                .into_iter()
+                .map(|sent| sent.breakpoints)
+                .collect();
+            assert_eq!(logged, [vec![], vec![16, 0]], "the suite sent both shapes");
+        }
 
         #[test]
         fn in_memory() {
