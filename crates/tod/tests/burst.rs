@@ -871,10 +871,10 @@ mod burst {
 
         use super::{hex, workload};
 
-        /// The record store's file and the `spool` directory in the list of the removal's first call, behind
-        /// the spool's file and its three engine names.
+        /// `burst::remove` reports the failing path's `Place` in `Unremoved`.
         const RECORD_FILE: Place = Place::Named(4);
-        const SPOOL_DIR: Place = Place::Named(5);
+        const LAYOUT_FILE: Place = Place::Named(5);
+        const SPOOL_DIR: Place = Place::Named(6);
 
         const PREFIX_STORED: usize = 54;
         const PREFIX_REPEATED: usize = 10;
@@ -1426,6 +1426,7 @@ mod burst {
             let workload = workload();
             let case = scratch("burst-links");
             let store = |run: &Path| run.join("stores").join("records");
+            let blobs = |run: &Path| run.join("stores").join("blobs");
             let spooled = |run: &Path| run.join("spool").join(tod_intake_spool::FILE_NAME);
             let recorded = |run: &Path| store(run).join(tod_store_sqlite::FILE_NAME);
             let target = case.path().join("target");
@@ -1434,12 +1435,25 @@ mod burst {
                 target.join("spool"),
                 target.join("stores"),
                 store(&target),
+                blobs(&target),
             ] {
                 private(&dir);
             }
             plant(&spooled(&target));
             plant(&recorded(&target));
+            plant(&blobs(&target).join("LAYOUT"));
             let made = |name: &str| Scratch::new(case.path(), name).expect("a new run directory");
+            let blobbed = made("blobbed");
+            for dir in [
+                blobbed.path().join("spool"),
+                blobbed.path().join("stores"),
+                store(blobbed.path()),
+            ] {
+                private(&dir);
+            }
+            plant(&spooled(blobbed.path()));
+            plant(&recorded(blobbed.path()));
+            symlink(blobs(&target), blobs(blobbed.path())).expect("the blobs link is made");
             let run = made("run");
             for dir in [run.path().join("stores"), store(run.path())] {
                 private(&dir);
@@ -1458,17 +1472,20 @@ mod burst {
             let sentinels = [
                 spooled(&target),
                 recorded(&target),
+                blobs(&target).join("LAYOUT"),
+                spooled(blobbed.path()),
+                recorded(blobbed.path()),
                 recorded(run.path()),
                 spooled(other.path()),
             ];
             let refusals = [
+                (&blobbed, LAYOUT_FILE),
                 (&run, SPOOL_DIR),
                 (&other, RECORD_FILE),
                 (&linked, Place::Run),
             ];
             for (dir, at) in refusals {
-                let refused = Error::Cleanup(Unremoved(at, ErrorKind::NotADirectory));
-                assert_eq!(burst::remove(dir, &workload), Err(refused));
+                let removed = burst::remove(dir, &workload);
                 for sentinel in &sentinels {
                     assert!(
                         planted(sentinel),
@@ -1476,20 +1493,28 @@ mod burst {
                         dir.path()
                     );
                 }
+                let refused = Error::Cleanup(Unremoved(at, ErrorKind::NotADirectory));
+                assert_eq!(removed, Err(refused), "{:?}", dir.path());
             }
             let links = [
+                blobs(blobbed.path()),
                 run.path().join("spool"),
                 other.path().join("stores"),
                 linked.path().to_path_buf(),
             ];
             case.remove(&links, &[]).expect("the links are removed");
             let dirs = [
+                store(blobbed.path()),
+                blobbed.path().join("stores"),
+                blobbed.path().join("spool"),
+                blobbed.path().to_path_buf(),
                 store(run.path()),
                 run.path().join("stores"),
                 run.path().to_path_buf(),
                 other.path().join("spool"),
                 other.path().to_path_buf(),
                 store(&target),
+                blobs(&target),
                 target.join("stores"),
                 target.join("spool"),
                 target,

@@ -555,7 +555,7 @@ mod disk {
     use tod_store_sqlite::system_clock;
 
     use super::{Error, MEASURES, Reading, SEED, Workload, drive, line};
-    use crate::stores::{self, ENGINE_SUFFIXES, RECORDS, Scratch};
+    use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, RECORDS, Scratch};
 
     const SPOOL: &str = "spool";
     const STORES: &str = "stores";
@@ -588,6 +588,7 @@ mod disk {
         let mut first = vec![spool.join(base)];
         first.extend(ENGINE_SUFFIXES.map(|suffix| spool.join(format!("{base}{suffix}"))));
         first.push(stores.join(RECORDS).join(tod_store_sqlite::FILE_NAME));
+        first.push(stores.join(BLOBS).join("LAYOUT"));
         let compartments = workload.scopes.map(CompartmentId::of);
         scratch
             .remove(&first, &[spool])
