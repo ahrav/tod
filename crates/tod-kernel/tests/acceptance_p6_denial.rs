@@ -2,14 +2,13 @@
 //! the first scope that lacks the grant and the destinations the whole chain allows.
 //!
 //! The case seeds its choice stream with `TOD_SEED` and its label. Each row uses a fresh rig backed by
-//! `NoScan`, so a `scan` call fails the case. Each row prints its name, the seed and its chain's scope ids
-//! before the refusal helper runs. Row 5 places a peer's commit inside a pass of the read through a kernel over
-//! a hooked store, whose `scan` panics as well.
+//! `Hooked`.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
 use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, DestinationId, EffectKind, Key, OperationId,
     OperationState, Scope, ScopeId, Serves, Task, TaskId, TaskState,
@@ -34,13 +33,15 @@ fn destination(name: &str) -> DestinationId {
     DestinationId::new(name).unwrap()
 }
 
-/// `chain` lists scope ids from the task's own scope at index 0 to the root.
+/// `chain` lists scope ids from the task's own scope at index 0 to the root. `puts` lists peer-committed
+/// records in commit order.
 struct Row {
     name: &'static str,
     seed: u64,
     rig: Rig,
-    store: Arc<NoScan>,
+    store: Arc<Hooked>,
     chain: Vec<ScopeId>,
+    puts: Arc<Mutex<Vec<Record>>>,
 }
 
 impl Row {
@@ -50,7 +51,7 @@ impl Row {
 
     /// A row whose chain holds `more` scopes beyond the four to six of `new`.
     fn deeper(name: &'static str, seed: u64, stream: &mut Stream, more: usize) -> Self {
-        let (rig, store) = Rig::over(NoScan::over);
+        let (rig, store) = Rig::over(Hooked::over);
         let len = 4 + stream.index(3) + more;
         let mut chain: Vec<ScopeId> = (0..len)
             .map(|_| ScopeId::mint(rig.at(), rig.draw()).unwrap())
@@ -62,6 +63,7 @@ impl Row {
             rig,
             store,
             chain,
+            puts: Arc::default(),
         };
         eprintln!("{}", row.at());
         row
@@ -93,18 +95,19 @@ impl Row {
     /// A peer's one transaction that puts each of `records` under its stored version, through a handle of its
     /// own.
     fn peer(&self, records: Vec<Record>) -> Hook {
-        let (store, at) = (self.rig.worker_store(), self.at());
+        let (store, puts, at) = (self.rig.worker_store(), self.puts.clone(), self.at());
         Box::new(move || {
             let mut put = Transaction::new();
-            for record in records {
+            for record in &records {
                 let expect = match store.get(&record.key()).unwrap() {
                     Some(row) => Expect::Version(row.version()),
                     None => Expect::Absent,
                 };
-                put = put.put(record, expect);
+                put = put.put(record.clone(), expect);
             }
             let committed = store.commit(put);
             assert_eq!(committed, Ok(()), "{at}: the peer's commit lands");
+            locked(&puts).extend(records);
         })
     }
 
@@ -188,12 +191,13 @@ impl Row {
         self.assert_answer(rule, task, to, Ok(want));
     }
 
-    /// The read answers `want`, an error among the answers, and writes and sends nothing.
+    /// The read returns `want`, including when `want` is an error, and preserves the reading handle's commit
+    /// count and commit attempts, the destination log and the versioned store snapshot.
     fn assert_answer(&self, rule: &str, task: TaskId, to: &DestinationId, want: Answer) {
         let (observer, caller, at) = (self.rig.observer(), self.store.records(), self.at());
         let state = || {
-            let log = self.rig.destination.log();
-            (caller.commits(), log, snapshot(observer))
+            let (log, attempts) = (self.rig.destination.log(), self.store.commit_attempts());
+            (caller.commits(), attempts, log, snapshot(observer))
         };
         let before = state();
         let got = self.rig.kernel.publish_denial(task, to);
@@ -209,6 +213,8 @@ impl Row {
     /// `moves` runs once, after a read of its key returns, so a peer's commit lands inside a pass. The read
     /// answers `want`, commits nothing through its handle, reaches no destination and makes no indexed read:
     /// the store fails the first one.
+    /// The reading handle's commit-attempt count stays constant across the read. The store's versioned rows
+    /// after the read equal the rows before it with the peers' puts applied in commit order.
     fn assert_read_across(
         &self,
         rule: &str,
@@ -223,21 +229,34 @@ impl Row {
             store.after_get(key, hook);
         }
         store.fail_next_read(PortErrorKind::Unavailable);
-        let state = || (store.records().commits(), self.rig.destination.log());
-        let before = state();
+        let observer = self.rig.observer();
+        let state = || {
+            let (log, attempts) = (self.rig.destination.log(), store.commit_attempts());
+            (store.records().commits(), attempts, log)
+        };
+        let (before, rows) = (state(), snapshot(observer));
+        locked(&self.puts).clear();
         let got = kernel.publish_denial(task, to);
         let (at, ran) = (self.at(), store.ran().after_get);
         assert_eq!(
             got, want,
-            "{at}: {rule}: the read for {to:?} answered {got:?} across {ran} peer commits"
+            "{at}: {rule}: the read for {to:?} answered {got:?} across {ran} hooks"
         );
-        assert!(ran > 0, "{at}: {rule}: no peer commit ran inside the read");
+        assert!(ran > 0, "{at}: {rule}: no hook ran inside the read");
         let indexed = store.ran().read_faults;
         assert_eq!(
             indexed, 0,
             "{at}: {rule}: the read for {to:?} made an indexed read"
         );
-        let rule = format!("{at}: {rule}: the read for {to:?} commits and sends nothing");
+        let puts = std::mem::take(&mut *locked(&self.puts));
+        let (stored, expected) = (by_key(snapshot(observer)), with_puts(rows, puts));
+        let held = format!(
+            "{at}: {rule}: the rows after the read for {to:?} are the rows before it and the peers' puts"
+        );
+        assert_eq!(stored, expected, "{held}");
+        let rule = format!(
+            "{at}: {rule}: the read for {to:?} commits nothing, attempts no commit and sends nothing"
+        );
         assert_eq!(state(), before, "{rule}");
     }
 
@@ -278,6 +297,22 @@ impl Row {
 }
 
 type Answer = Result<Option<Denial>, KernelError>;
+
+fn by_key(rows: Vec<Versioned>) -> BTreeMap<Key, Versioned> {
+    rows.into_iter()
+        .map(|row| (row.record().key(), row))
+        .collect()
+}
+
+fn with_puts(rows: Vec<Versioned>, puts: Vec<Record>) -> BTreeMap<Key, Versioned> {
+    let mut rows = by_key(rows);
+    for record in puts {
+        let key = record.key();
+        let version = rows.get(&key).map_or(1, |row| row.version() + 1);
+        rows.insert(key, Versioned::new(record, version));
+    }
+    rows
+}
 
 /// `never` represents a destination outside every scope's grant set.
 struct Names {
@@ -346,6 +381,7 @@ fn publish_row(row: &Row, stream: &mut Stream, lacking: &[usize], named: usize) 
 /// Row 3: a missing ancestor yields `Denial::Chain` for both `asked` and `never`, whatever the stored scopes
 /// grant, and `Denial::Hold` for a task that holds both facts. On the repaired chain an ill-formed scope and a
 /// parent that names a scope at or below its child each yield `Denial::Chain`.
+/// A peer's commit stores the missing ancestor.
 fn chain_row(row: &Row, stream: &mut Stream) {
     let Names { asked, never, .. } = Names::draw(stream);
     let absent = row.ancestor(stream);
@@ -361,7 +397,10 @@ fn chain_row(row: &Row, stream: &mut Stream) {
     let held = row.plant((true, true));
     let rule = "both facts hold every send, ahead of a broken chain";
     row.assert_read(rule, held, &asked, Some(Denial::Hold));
-    row.put_scope(absent, std::slice::from_ref(&asked));
+    let stored = Record::Scope(row.scope(absent, std::slice::from_ref(&asked)));
+    let moves = vec![(Key::Scope(row.chain[absent]), row.peer(vec![stored]))];
+    let rule = "the absent scope stored behind the read's sample of it";
+    row.assert_read_across(rule, moves, lease.task, &asked, Ok(None));
     row.assert_read("the repaired chain", lease.task, &asked, None);
     row.assert_sent("the repaired chain", &lease, id, &asked);
     row.put_scope(0, std::slice::from_ref(&never));
@@ -476,11 +515,25 @@ fn moved_row(row: &Row, stream: &mut Stream) {
 
     let starved = row.plant((false, false));
     let stored = Record::Task(row.rig.task(starved).0);
-    let touch = || -> Hook { Box::new(peer_put(&row.rig, stored.clone())) };
+    let touch = || row.peer(vec![stored.clone()]);
     let moves = (0..MOVES).map(|_| (Key::Task(starved), touch()));
     let rule = "a task row that moves inside every pass";
     let contended = Err(KernelError::Contended);
     row.assert_read_across(rule, moves.collect(), starved, &asked, contended);
+    let plans = 8;
+    let bound = format!("the kernel's {plans} plans, `ATTEMPTS` in crates/tod-kernel/src/lib.rs");
+    let passes = |count: usize| -> Vec<(Key, Hook)> {
+        // A pass reads the task row to load it and again to confirm it. The commit lands behind the load and
+        // the empty hook takes the confirming read, so each of the `count` commits moves the row in its own pass.
+        let still: fn() -> Hook = || Box::new(|| {});
+        let pass = |_| [(Key::Task(starved), touch()), (Key::Task(starved), still())];
+        (0..count).flat_map(pass).collect()
+    };
+    let rule = format!("the task row moves in one pass fewer than {bound}");
+    row.assert_read_across(&rule, passes(plans - 1), starved, &asked, Ok(None));
+    let rule = format!("the task row moves in each of {bound}");
+    let contended = Err(KernelError::Contended);
+    row.assert_read_across(&rule, passes(plans), starved, &asked, contended);
     row.assert_read("the moves ended", starved, &asked, None);
 }
 
