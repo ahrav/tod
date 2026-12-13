@@ -50,4 +50,8 @@ reason, which names `tod status` as the way to see the pause; a cancel walk that
 or on contention says that it may stand in part; a second `tod pause` prints the stored time while a pause stands, whichever writer made it, and records a new pause
 and note after a resume. Each of `pause` and `resume` makes at most 8 attempts, and losing every one to another
 writer of the store's scope ends it with exit 1 and no record committed, though a pause's alert text can stand in
-the blob store; a store time past the range of an id ends a new pause with exit 1 and nothing written.
+the blob store; a store time past the range of an id ends a new pause with exit 1 and nothing written. A new pause
+of a store scope that stands at one of the two largest versions ends with exit 1, its own reason and nothing written,
+before any text or record is put: its put would leave the resume that lifts it no store version. A pause takes two
+versions, its own and its resume's, counted against the largest version as the ledger counts the three of a send, so
+a pause the command commits always leaves its resume a version.

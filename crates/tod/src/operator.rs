@@ -44,6 +44,11 @@ const UNKNOWN: &str =
 
 const ATTEMPTS: usize = 8;
 
+/// The store versions of the store's scope that a new pause takes: its own put and the put of the resume that
+/// lifts it, counted against the largest version as the ledger counts a send's.
+const PAUSE_VERSIONS: u64 = 2;
+const NO_VERSION: &str = "the store's scope has no version left for its resume";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
     pub at: Timestamp,
@@ -119,7 +124,8 @@ fn status(kernel: &Kernel, out: &mut dyn Write) -> Result<(), Failure> {
 /// of `Scope::store`'s shape; `pause` then returns the unavailable store's `Failure` before it puts any text or
 /// record, so the alert's text and note take the store's own compartment. `pause` also returns `Failure` on a
 /// store error, a timestamp outside the note id range, a note key conflict, or `ATTEMPTS` consecutive scope key
-/// conflicts. A commit the store answers `Unavailable` takes its own reason, since its outcome is unknown: a
+/// conflicts. A scope whose version leaves fewer than `PAUSE_VERSIONS` store versions returns its own `Failure`
+/// before any text or record is put, so a standing pause always has a version left for its resume. A commit the store answers `Unavailable` takes its own reason, since its outcome is unknown: a
 /// later `tod status` shows the store's pause as it stands, and the alert's text can stand in the blob store
 /// either way.
 pub fn pause(ports: &Ports) -> Result<Header, Failure> {
@@ -132,6 +138,9 @@ pub fn pause(ports: &Ports) -> Result<Header, Failure> {
             Some((scope, _)) if scope.paused_at.is_some() => {
                 let paused_at = scope.paused_at;
                 return Ok(Header { at, paused_at });
+            }
+            Some((_, version)) if version.checked_add(PAUSE_VERSIONS).is_none() => {
+                return Err(failure(NO_VERSION));
             }
             Some((scope, version)) => (scope, Expect::Version(version), version),
         };

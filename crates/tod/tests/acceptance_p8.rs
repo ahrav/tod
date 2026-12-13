@@ -5,7 +5,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Output};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use tod::cli::Command;
 use tod::operator::{self, Exit, Header};
@@ -17,8 +17,8 @@ use tod_core::ports::destination::{Destination, InMemoryDestination};
 use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::intake::{Batch, InMemoryIntake, Intake};
 use tod_core::ports::record_store::{
-    CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary,
-    Record, RecordKind, RecordStore, Transaction, Versioned,
+    CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
+    PendingSummary, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
@@ -93,12 +93,13 @@ fn due(armed: &mut Option<usize>) -> bool {
 }
 
 /// A handle whose `scan` fails the case, with one hook that runs before its next commit, one that runs before
-/// its next `get`, and its read faults.
+/// its next `get`, its read faults, and the count of versions it shows the store's scope above its stored one.
 struct NoScan(
     InMemoryRecordStore,
     std::sync::Mutex<Option<Hook>>,
     std::sync::Mutex<Option<Hook>>,
     std::sync::Mutex<Faults>,
+    AtomicU64,
 );
 
 impl NoScan {
@@ -108,7 +109,30 @@ impl NoScan {
             std::sync::Mutex::new(None),
             std::sync::Mutex::new(None),
             std::sync::Mutex::new(Faults::default()),
+            AtomicU64::new(0),
         )
+    }
+
+    /// From now on the handle shows the store's scope, which stands at its stored version now, at `version`, so
+    /// a case puts the row near the largest version. A put on the row under `Version(u64::MAX)` conflicts, as
+    /// the store's contract has it for every key.
+    fn show_store_scope_at(&self, version: u64) {
+        let stored = self.0.get(&Key::Scope(ScopeId::STORE)).unwrap().unwrap();
+        self.4.store(version - stored.version(), Ordering::SeqCst);
+    }
+
+    /// The stored expectation for a shown one; a version below the offset, and a put under `u64::MAX`, take
+    /// `u64::MAX`, which no stored row of the inner handle holds.
+    fn stored(&self, key: &Key, expect: Expect, put: bool) -> Expect {
+        let offset = self.4.load(Ordering::SeqCst);
+        match expect {
+            Expect::Version(version) if *key == Key::Scope(ScopeId::STORE) => {
+                let below = version.checked_sub(offset);
+                let below = below.filter(|_| !put || version < u64::MAX);
+                Expect::Version(below.unwrap_or(u64::MAX))
+            }
+            expect => expect,
+        }
     }
 
     fn fail_get_after(&self, passed: usize) {
@@ -152,7 +176,15 @@ impl RecordStore for NoScan {
             hook();
         }
         self.fault(|faults| &mut faults.gets)?;
-        self.0.get(key)
+        let offset = self.4.load(Ordering::SeqCst);
+        let shown = |row: Versioned| match row.record().key() == Key::Scope(ScopeId::STORE) {
+            true => {
+                let version = row.version() + offset;
+                Versioned::new(row.into_record(), version)
+            }
+            false => row,
+        };
+        Ok(self.0.get(key)?.map(shown))
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -213,7 +245,20 @@ impl RecordStore for NoScan {
         if let Some(hook) = hook {
             hook();
         }
-        self.0.commit(transaction)
+        let mut stored = Transaction::new();
+        for guard in transaction.guards() {
+            stored = match guard {
+                Guard::Check(key, expect) => {
+                    stored.check(key.clone(), self.stored(key, *expect, false))
+                }
+                Guard::Fence(task, token) => stored.fence(*task, *token),
+            };
+        }
+        for put in transaction.puts() {
+            let expect = self.stored(&put.key(), put.expect(), true);
+            stored = stored.put(put.record().clone(), expect);
+        }
+        self.0.commit(stored)
     }
 }
 
@@ -1190,6 +1235,44 @@ mod acceptance {
                             assert_eq!(blob, None, "{rule}: no alert's text is put");
                         }
                     }
+                }
+            }
+
+            for (shown, room) in [(u64::MAX - 2, true), (u64::MAX - 1, false)] {
+                let top = Memory::new(at);
+                put(&top.records, vec![Record::Scope(Scope::store(at))]);
+                let handle = Arc::new(NoScan::over(top.records.worker()));
+                handle.show_store_scope_at(shown);
+                let ports = top.over(&handle);
+                let (before, commits) = (every_record(&top.records), handle.0.commits());
+                let key = Key::Scope(ScopeId::STORE);
+                let hash = ContentHash::of(alert(shown).text().as_bytes());
+                let rule = format!("a pause of the store's scope at version {shown}");
+                if room {
+                    assert_eq!(operator::pause(&ports), Ok(paused), "{rule}");
+                    let (store, version) = record(&*handle, key.clone(), as_scope);
+                    assert_eq!(
+                        (store.paused_at, version),
+                        (Some(at), u64::MAX - 1),
+                        "{rule}"
+                    );
+                    let ids: Vec<_> = notes(&top.records).iter().map(|note| note.id).collect();
+                    assert_eq!(ids, vec![alert(shown).id().unwrap()], "{rule}");
+                    let rule = format!("{rule}: the resume takes the last version");
+                    assert_eq!(operator::resume(&ports), Ok(resumed), "{rule}");
+                    let (store, version) = record(&*handle, key, as_scope);
+                    assert_eq!((store.paused_at, version), (None, u64::MAX), "{rule}");
+                } else {
+                    let rule = format!("{rule} leaves the resume no version, so it writes nothing");
+                    let refused = operator::pause(&ports).unwrap_err();
+                    let reason = "the store's scope has no version left for its resume";
+                    assert_eq!(refused.to_string(), reason, "{rule}");
+                    assert_eq!(handle.0.commits(), commits, "{rule}");
+                    assert_eq!(every_record(&top.records), before, "{rule}");
+                    let blob = top.blobs.get(compartment, &hash).unwrap();
+                    assert_eq!(blob, None, "{rule}: no alert's text is put");
+                    let (_, version) = record(&*handle, key, as_scope);
+                    assert_eq!(version, shown, "{rule}");
                 }
             }
 
