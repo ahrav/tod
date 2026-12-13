@@ -1336,6 +1336,70 @@ mod acceptance {
                 "the fenced step's pass tries no answer"
             );
             assert_eq!(fx.rig.task(task), rows, "the refused step commits nothing");
+
+            let legs = [(true, false), (false, false), (true, true), (false, true)];
+            for (holder, renewal) in legs {
+                let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                let task = fx.task("half-lease-mid-run");
+                let step = tod_core::verbs::Step::new(vec![], vec![], vec![], StepEnd::Continue);
+                let steps = vec![
+                    Step::Ask(RunRequest::Read(Key::Task(task))),
+                    Step::Ask(RunRequest::CommitStep(step)),
+                ];
+                fx.play(seed, move |_| Role::once(steps.clone()));
+                let granted = fx.start() - START;
+                assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
+                let mut half = fx.rig.task(task).0;
+                let token = half.fencing_token;
+                if holder {
+                    half.lease_holder = None;
+                } else {
+                    half.lease_expires_at = None;
+                }
+                fx.rig.put(Record::Task(half));
+                if renewal {
+                    fx.at(granted + LEASE_TERM_MS / 3);
+                }
+                let rows = fx.rig.task(task);
+                assert_eq!(
+                    rows.0.fencing_token, token,
+                    "the row keeps the lease's token"
+                );
+                let (attempts, polls) = (fx.store.commit_attempts().len(), fx.polls());
+                let answers = locked(&fx.logged.answers).len();
+                let pass = fx.pass();
+                assert_eq!(
+                    (pass.renewed, pass.did),
+                    (renewal, PassKind::Ended(EndCause::LeaseLost)),
+                    "{holder} {renewal}: NotLeased ends the run"
+                );
+                assert_eq!(
+                    (fx.polls() - polls, fx.log().contains(&RunEvent::Asked(2))),
+                    (usize::from(!renewal), !renewal),
+                    "{holder} {renewal}: the step is handed over, and no poll follows a failed renewal"
+                );
+                assert_eq!(
+                    fx.store.commit_attempts()[attempts..],
+                    [],
+                    "{holder} {renewal}: the half lease is refused before any commit"
+                );
+                assert_eq!(
+                    locked(&fx.logged.answers).len(),
+                    answers,
+                    "{holder} {renewal}: the pass tries no answer"
+                );
+                assert_eq!(
+                    *locked(&fx.logged.stops),
+                    [fx.run()],
+                    "{holder} {renewal}: one stop of the run"
+                );
+                assert_eq!(fx.stops(), 1, "{holder} {renewal}");
+                assert_eq!(
+                    fx.rig.task(task),
+                    rows,
+                    "{holder} {renewal}: the half lease stands as stored"
+                );
+            }
         }
 
         #[test]
@@ -1778,7 +1842,7 @@ mod acceptance {
                     fx.store.after_get(Key::Task(doomed), put);
                 }
                 let shapes = Arc::new(Mutex::new(Vec::new()));
-                if !hooked && !raced {
+                if !raced {
                     let seen = shapes.clone();
                     fx.store.record_commits(move |transaction| {
                         let retires = transaction.puts().iter().any(|put| {
@@ -1807,7 +1871,7 @@ mod acceptance {
                     handled,
                     "the retire changes the event's status alone"
                 );
-                if !hooked && !raced {
+                if !raced {
                     let shapes = locked(&shapes).clone();
                     let [retire] = &shapes[..] else {
                         panic!("one retire commit: {shapes:?}");
@@ -1820,10 +1884,20 @@ mod acceptance {
                     assert_eq!(
                         puts,
                         [(Key::Event(trigger), Expect::Version(version))],
-                        "the put expects the event's version read before the take-in"
+                        "{hooked}: the put expects the event's version read before the take-in"
                     );
-                    let check = Guard::Check(Key::Task(doomed), Expect::Version(task_version));
-                    assert_eq!(retire.guards(), [check], "one check on the task");
+                    let checked = fx.rig.task(doomed).1;
+                    assert_eq!(
+                        checked,
+                        task_version + u64::from(hooked),
+                        "the hook's rewrite alone moves the task's row"
+                    );
+                    let check = Guard::Check(Key::Task(doomed), Expect::Version(checked));
+                    assert_eq!(
+                        retire.guards(),
+                        [check],
+                        "{hooked}: one check on the task, at the version its row holds at the commit"
+                    );
                 }
                 let tried = &fx.store.commit_attempts()[attempts..];
                 let conflicts: Vec<_> = tried
