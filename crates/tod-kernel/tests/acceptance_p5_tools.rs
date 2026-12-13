@@ -3017,7 +3017,109 @@ fn revalidation_legs(label: &str) {
         [bytes[..8].to_vec()],
         "the one read's bytes are discarded"
     );
+    row_legs(label);
     log_contention_legs(label);
+}
+
+fn log_row(world: &World, lease: &Lease, job: CorrelationId, kind: RecordKind) -> Key {
+    let created = world.rig.wait(job).created_at;
+    match kind {
+        RecordKind::Task => Key::Task(lease.task),
+        RecordKind::Wait => Key::Wait(job),
+        RecordKind::Note => Key::Note(call_note_id(CallKind::Tool, job, created).unwrap()),
+        _ => Key::Scope(world.rig.scope),
+    }
+}
+
+fn row_legs(label: &str) {
+    for kind in [RecordKind::Wait, RecordKind::Note, RecordKind::Scope] {
+        let (world, lease, job, bytes) = logged(label);
+        let key = log_row(&world, &lease, job, kind);
+        let (gets, again) = (world.gets.clone(), key.clone());
+        world.store.after_get(key, move || {
+            gets.fail_next_get(again, PortErrorKind::Unavailable)
+        });
+        world.refused(KernelError::Unavailable, || {
+            world.kernel.job_log(&lease, job, 0, 8)
+        });
+        assert_eq!(
+            locked(&world.gets.fired).len(),
+            1,
+            "{kind:?}: the row's second read failed"
+        );
+        assert_eq!(
+            world.sandbox.served(),
+            [bytes[..8].to_vec()],
+            "{kind:?}: the sandbox served the bytes ahead of the failed read"
+        );
+    }
+
+    let (world, lease, job, bytes) = logged(label);
+    let rig = &world.rig;
+    let parent = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    rig.put(Record::Scope(rig.scope_record(parent, None, &[rig.scope])));
+    let leaf = rig.scope_record(rig.scope, Some(parent), &[rig.scope]);
+    rig.put(Record::Scope(leaf));
+    let (_, version) = rig.task(lease.task);
+    let withheld = Record::Scope(rig.scope_record(parent, None, &[]));
+    let (handoff, observer, revoke) = (Handoff::new(), rig.worker_store(), peer_put(rig, withheld));
+    let handed = handoff.clone();
+    world.sandbox.during_log(move || {
+        revoke();
+        handed.hand(&observer);
+    });
+    assert_refused_after_hook(
+        world.observer(),
+        world.caller(),
+        &rig.destination,
+        &handoff,
+        KernelError::Denied(DenialKind::Read),
+        || world.kernel.job_log(&lease, job, 0, 8),
+    );
+    assert_eq!(
+        world.sandbox.served(),
+        [bytes[..8].to_vec()],
+        "the bytes read under the parent's grant are discarded"
+    );
+    assert_eq!(rig.task(lease.task).1, version, "the task row stands");
+
+    for kind in [RecordKind::Wait, RecordKind::Note] {
+        let (world, lease, job, bytes) = logged(label);
+        let rig = &world.rig;
+        let row = rig.row(&log_row(&world, &lease, job, kind)).into_record();
+        let (more, ports, write) = (world.bytes(8), rig.ports.worker(), peer_put(rig, row));
+        let (moved, observer, suffix) =
+            (Arc::new(Mutex::new(None)), rig.worker_store(), more.clone());
+        let kept = moved.clone();
+        world.sandbox.during_log(move || {
+            write();
+            ports.sandbox().append(job, &suffix);
+            *locked(&kept) = Some(snapshot(&observer));
+        });
+        let (commits, version) = (world.caller().commits(), rig.task(lease.task).1);
+        let read = world.kernel.job_log(&lease, job, 0, 64).unwrap();
+        let full = [bytes.clone(), more].concat();
+        assert_eq!(
+            (read.next, &read.bytes),
+            (full.len() as u64, &full),
+            "{kind:?}: the second read's bytes and offset"
+        );
+        assert_eq!(
+            world.sandbox.served(),
+            [bytes, full],
+            "{kind:?}: a moved row discards the first read"
+        );
+        assert_eq!(
+            Some(snapshot(world.observer())),
+            locked(&moved).take(),
+            "{kind:?}: the read writes no row after the peer's write"
+        );
+        assert_eq!(
+            (world.caller().commits(), rig.task(lease.task).1),
+            (commits, version),
+            "{kind:?}: the read commits nothing and the task row stands"
+        );
+    }
 }
 
 fn log_contention_legs(label: &str) {
