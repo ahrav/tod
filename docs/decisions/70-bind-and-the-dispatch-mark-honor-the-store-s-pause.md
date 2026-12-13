@@ -17,9 +17,9 @@ it did before this change. `bind` judges from the rows it read with no second pa
 the walk can read as paused once; the event then stays unbound.
 
 The dispatch mark reads the store's scope before the chain through the same helper, onto the rows that its check of
-unchanged rows covers, and the gate's admission takes the pause as one more input that blocks. So the mark
-attempt that reads a paused chain answers `Denied(Publish)` before any lookup, commit or destination call, for a
-first send and a send again, with the operation unchanged. A pause that fails a first send's mark plans the mark
+unchanged rows covers, and the mark hands a paused chain to the gate's admission as `None`, which blocks; admission
+reads no pause. So the mark attempt that reads a paused chain answers `Denied(Publish)` before any lookup, commit or
+destination call, for a first send and a send again, with the operation unchanged. A pause that fails a first send's mark plans the mark
 again, and the next attempt reads the pause and answers the denial. A send again whose mark a pause fails behind
 its lookup answers `Contended`, by "A send again raced behind its lookup answers `Contended`"
 (`63-a-send-again-raced-behind-its-lookup-answers-contended.md`): the call writes and sends nothing, and its one
