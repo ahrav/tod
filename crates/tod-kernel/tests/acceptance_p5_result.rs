@@ -6,10 +6,10 @@ use std::sync::Arc;
 use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
 use tod_core::ports::sandbox::{COMMAND_V1, JobLog, Sandbox};
-use tod_core::records::{CorrelationId, Timestamp};
-use tod_core::run::{MAX_RESULT_STORED_LEN, RunReply, RunRequest};
+use tod_core::records::{CorrelationId, Key, Timestamp};
+use tod_core::run::{MAX_RESULT_STORED_LEN, RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::ToolRequest;
-use tod_kernel::{EndCause, PassKind, RequestKind, RunLimits, Worker};
+use tod_kernel::{EndCause, KernelError, PassKind, RequestKind, RunLimits, Worker};
 
 mod support;
 
@@ -284,11 +284,8 @@ mod acceptance {
             assert_pages(job, &answers(&runner, run)[1..], &pages);
         }
 
-        /// The log holds a line feed, every byte value once in seeded order, and a line feed. Two reads with a seeded `max` below the log's
-        /// length and a third with `max` at `u32::MAX` each return the tool result of the next `max` stored
-        /// bytes, and `next` counts stored bytes. A read of a job id that no tool call returned is refused, and so
-        /// is a read of the job from an offset past the log's end, which `job_log` refuses; the low 32 bits of
-        /// that offset lie inside the log.
+        /// A zero-length read between pages leaves unread bytes for the next request. The worker preserves the
+        /// store when it rejects an unknown job or an offset past the end whose low 32 bits lie inside the log.
         #[test]
         fn a_read_renders_at_most_max_stored_bytes() {
             let mut stream = Stream::new(
@@ -310,7 +307,7 @@ mod acceptance {
                     command: vec![COMMAND_V1],
                     job: None,
                     from: 0,
-                    maxes: vec![maxes[0], maxes[1], u32::MAX].into_iter(),
+                    maxes: vec![maxes[0], 0, maxes[1], u32::MAX].into_iter(),
                     strays: vec![(Some(stray), 0), (None, past)].into_iter(),
                 })
             }));
@@ -328,35 +325,45 @@ mod acceptance {
             };
             assert_ne!(job, stray, "no tool call returned the stray id");
             rig.ports.sandbox().append(job, &body);
-            for _ in 0..3 {
+            for _ in 0..4 {
                 relayed(worker.pass().did, RequestKind::JobRead);
             }
-            let stray = worker.pass().did;
-            assert!(
-                matches!(&stray, PassKind::Relayed(turn) if turn.request == RequestKind::JobRead),
-                "the read of the stray id is relayed, got {stray:?}"
-            );
-            let past = worker.pass().did;
-            assert!(
-                matches!(&past, PassKind::Relayed(turn)
-                    if turn.request == RequestKind::JobRead && turn.refused.is_some()),
-                "the read past the log's end is a verb's refusal, got {past:?}"
-            );
+            let before = snapshot(rig.observer());
+            for error in [
+                KernelError::NotFound(Key::Wait(stray)),
+                KernelError::Refused,
+            ] {
+                let pass = worker.pass().did;
+                assert!(
+                    matches!(&pass, PassKind::Relayed(turn)
+                    if turn.request == RequestKind::JobRead && turn.refused.as_ref() == Some(&error)),
+                    "expected a job read refused with {error:?}, got {pass:?}"
+                );
+                assert_eq!(
+                    snapshot(rig.observer()),
+                    before,
+                    "{error:?} changed the store"
+                );
+            }
             assert_eq!(worker.pass().did, PassKind::Ended(EndCause::PeerGone));
 
             let first = maxes[0] as usize;
             let cut = first + maxes[1] as usize;
             let pages = [
                 (&body[..first], first),
+                (&body[first..first], first),
                 (&body[first..cut], cut),
                 (&body[cut..], body.len()),
             ];
             let replies = answers(&runner, run);
-            assert_pages(job, &replies[1..4], &pages);
-            assert!(
-                matches!(replies[4..], [RunReply::Refused(_), RunReply::Refused(_)]),
-                "the two stray reads answered {:?}",
-                &replies[4..]
+            let (reads, refused) = replies[1..].split_at(pages.len());
+            assert_pages(job, reads, &pages);
+            assert_eq!(
+                refused,
+                &[
+                    RunReply::Refused(RunRefusal::Invalid),
+                    RunReply::Refused(RunRefusal::Invalid)
+                ]
             );
         }
     }
