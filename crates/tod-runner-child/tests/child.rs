@@ -53,6 +53,10 @@ fn roles(role: &str, _seed: u64) -> Part {
             peer.drain();
             peer.stall();
         }),
+        "traced" => own(|peer| {
+            peer.report();
+            peer::stop_traced();
+        }),
         other => panic!("no role is named {other}"),
     }
 }
@@ -173,6 +177,52 @@ fn a_failed_start_leaves_the_id_free() {
     a_refusing_answer_waits_the_grace(&host);
     assert_eq!(peer::children(), Vec::new(), "the refusal reaps the child");
     a_duplicate_starts_no_process(&host);
+    stop_ends_a_traced_peer(&host);
+    assert_eq!(
+        peer::children(),
+        Vec::new(),
+        "the stop reaps the traced child"
+    );
+    the_drop_ends_a_traced_peer();
+    assert_eq!(
+        peer::children(),
+        Vec::new(),
+        "the drop reaps the traced child"
+    );
+}
+
+/// The peer made the adapter its tracer and stands in a tracing stop, which the adapter's status wait would
+/// report as the child's status. `stop` kills the peer at the grace's end and collects it.
+fn stop_ends_a_traced_peer(host: &Host) {
+    host.0.set_launch(peer::launch(CASE, "traced", 0, GRACE));
+    let run = run_id(11);
+    let report = host.started(run);
+    peer::await_tracing_stop(report.pid);
+    assert_eq!(
+        host.stop(run),
+        Ok(()),
+        "stop on a peer that stands in a tracing stop is Ok: the kill at the grace's end reaps it"
+    );
+    assert!(
+        peer::gone(report.pid),
+        "the traced peer's id is gone from /proc behind the stop"
+    );
+    assert_eq!(
+        host.poll(run),
+        Ok(RunPoll::Ended(RunEnd::Stopped)),
+        "the run ends as Stopped"
+    );
+}
+
+fn the_drop_ends_a_traced_peer() {
+    let host = Host::new(peer::launch(CASE, "traced", 0, GRACE));
+    let report = host.started(run_id(12));
+    peer::await_tracing_stop(report.pid);
+    peer::guarded("the drop", move || drop(host));
+    assert!(
+        peer::gone(report.pid),
+        "the traced peer's id is gone from /proc behind the drop"
+    );
 }
 
 fn census() -> Vec<u32> {

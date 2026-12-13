@@ -87,6 +87,13 @@ fn overrun() -> PortError {
     )
 }
 
+fn stuck() -> PortError {
+    PortError::new(
+        PortErrorKind::Unavailable,
+        "the killed child reported a stop: it is dead or dying, and its process entry stays until the host exits",
+    )
+}
+
 fn refusal_after_cleanup(reason: &str, cleanup: Result<(), PortError>) -> PortError {
     match cleanup {
         Ok(()) => refused(reason),
@@ -305,6 +312,7 @@ impl Run {
                 Err(child::unavailable("the child could not be ended", &error))
             }
             Outcome::Late => Err(self.hand_over(&mut state, process)),
+            Outcome::Stuck => Err(stuck()),
         };
         state.unended = result.clone().err();
         let _ = attempt.result.set(result.clone());
@@ -381,6 +389,11 @@ impl Run {
     pub(crate) fn collected(&self) {
         self.lock().reaped = true;
         self.changed.notify_all();
+    }
+
+    /// The reaper thread read `Status::Stopped` of the run's killed child.
+    pub(crate) fn stuck(&self) {
+        self.lock().unended = Some(stuck());
     }
 
     fn read(&self, mut output: ChildStdout) {

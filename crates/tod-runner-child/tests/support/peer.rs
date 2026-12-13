@@ -6,7 +6,7 @@
 )]
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsString, c_int, c_long};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
@@ -196,6 +196,23 @@ impl Peer {
     }
 }
 
+unsafe extern "C" {
+    fn ptrace(request: c_int, ...) -> c_long;
+}
+
+const PTRACE_TRACEME: c_int = 0;
+
+/// The parent of this process becomes its tracer, and a shell replaces the peer under the same process id. The
+/// kernel stops the traced shell with `SIGTRAP` at its start, and the tracer's wait reports that tracing stop.
+pub fn stop_traced() {
+    let null = std::ptr::null_mut::<u8>();
+    // SAFETY: The kernel ignores the three trailing arguments for `PTRACE_TRACEME`.
+    let traced = unsafe { ptrace(PTRACE_TRACEME, 0, null, null) };
+    assert_eq!(traced, 0, "the peer's parent becomes its tracer");
+    let error = Command::new("/bin/sh").args(["-c", ":"]).exec();
+    panic!("a shell replaces the traced peer: {error}");
+}
+
 /// `descriptors` pairs each descriptor number in `/proc/self/fd` with its raw link target bytes. It panics if it
 /// cannot open the directory, read an entry, parse its name as `u32`, or read its link target.
 pub fn descriptors() -> Vec<(u32, Vec<u8>)> {
@@ -367,6 +384,19 @@ fn read_stat(pid: u32) -> io::Result<Option<(char, u32, u32)>> {
         .and_then(|field| field.parse().ok())
         .expect("a stat line holds a process group");
     Ok(Some((state, parent, group)))
+}
+
+/// `await_tracing_stop` returns on `/proc` state `t` (tracing stop) and panics after `IDLE_BOUND` unsuccessful
+/// checks spaced by `PACE`.
+#[track_caller]
+pub fn await_tracing_stop(pid: u32) {
+    for _ in 0..IDLE_BOUND {
+        if matches!(stat(pid), Some(('t', _, _))) {
+            return;
+        }
+        thread::sleep(PACE);
+    }
+    panic!("{pid} reaches no tracing stop in {IDLE_BOUND} paces");
 }
 
 /// The process group of this process.

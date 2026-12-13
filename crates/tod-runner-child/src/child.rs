@@ -1,9 +1,10 @@
 use std::ffi::OsString;
 use std::fmt;
+use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{self, Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,8 @@ const DEFAULT_GRACE: Duration = Duration::from_secs(2);
 const PACE: Duration = Duration::from_millis(1);
 /// The system's error number for a status wait that finds no such child.
 const ECHILD: i32 = 10;
+/// The system's error number for a kill whose target id names no process.
+const ESRCH: i32 = 3;
 
 /// The child runs as the host's user, in the host's working directory and process group. The `exec` closes each
 /// host descriptor marked close-on-exec; any descriptor open in the host without that mark at a
@@ -131,22 +134,25 @@ pub(crate) enum Outcome {
     Late,
     /// The system refused the kill or a status wait, and the child stays with the caller.
     Failed(io::Error),
+    /// After the grace, `status` reported `Status::Stopped`.
+    Stuck,
 }
 
-/// `end` reads the child's status at `PACE` until it exits or `grace_end` passes, sends the kill where `kill`
-/// holds and the child still stands, then reads the status at `PACE` until `deadline`, which it judges ahead of
-/// each read behind the kill. A status wait that reports no such child sends no kill.
 pub(crate) fn end(
     child: &mut Child,
     grace_end: Instant,
     deadline: Instant,
     kill: bool,
 ) -> (Option<Instant>, Outcome) {
+    let pid = child.id();
     loop {
-        match status(child) {
-            Ok(Some(())) => return (None, Outcome::Reaped),
-            Ok(None) => {}
-            Err(error) => return (None, Outcome::Failed(error)),
+        if exited(pid) {
+            match status(child) {
+                Ok(Status::Collected) => return (None, Outcome::Reaped),
+                // A zombie whose other threads run on reads as running until they end.
+                Ok(_) => {}
+                Err(error) => return (None, Outcome::Failed(error)),
+            }
         }
         let now = Instant::now();
         if now >= grace_end {
@@ -155,12 +161,8 @@ pub(crate) fn end(
         thread::sleep(PACE.min(grace_end - now));
     }
     let killed = if kill {
-        if let Err(error) = child.kill() {
-            return match status(child) {
-                Ok(Some(())) => (None, Outcome::Reaped),
-                Ok(None) => (None, Outcome::Failed(error)),
-                Err(error) => (None, Outcome::Failed(error)),
-            };
+        if let Err(error) = self::kill(child) {
+            return (None, Outcome::Failed(error));
         }
         Some(Instant::now())
     } else {
@@ -172,29 +174,66 @@ pub(crate) fn end(
             return (killed, Outcome::Late);
         }
         match status(child) {
-            Ok(Some(())) => return (killed, Outcome::Reaped),
-            Ok(None) => thread::sleep(PACE.min(deadline - now)),
+            Ok(Status::Collected) => return (killed, Outcome::Reaped),
+            Ok(Status::Stopped) => return (killed, Outcome::Stuck),
+            Ok(Status::Running) => thread::sleep(PACE.min(deadline - now)),
             Err(error) => return (killed, Outcome::Failed(error)),
         }
     }
 }
 
-/// `Ok` for an exit code or a terminating signal; a stop or continue status of a traced child is an error, since
-/// std keeps that status and sends the child no later signal.
-fn terminal(exited: ExitStatus) -> io::Result<()> {
-    if exited.code().is_some() || exited.signal().is_some() {
-        Ok(())
-    } else {
-        Err(io::Error::other("the child stopped rather than exited"))
+/// `exited` holds where `/proc/<pid>/stat` names a zombie or a process whose parent is another than this
+/// process. An entry that fails to read counts as a live child.
+fn exited(pid: u32) -> bool {
+    fs::read(format!("/proc/{pid}/stat")).is_ok_and(|stat| departed(&stat, process::id()))
+}
+
+/// The state letter and the parent's id follow the last `)` of a `stat` line, which closes the command's name.
+fn departed(stat: &[u8], host: u32) -> bool {
+    let Some(close) = stat.iter().rposition(|byte| *byte == b')') else {
+        return false;
+    };
+    let mut fields = stat[close + 1..]
+        .split(|byte| *byte == b' ')
+        .filter(|field| !field.is_empty());
+    let zombie = fields.next() == Some(b"Z".as_slice());
+    let parent = fields
+        .next()
+        .and_then(|field| std::str::from_utf8(field).ok()?.parse::<u32>().ok());
+    zombie || parent.is_some_and(|parent| parent != host)
+}
+
+/// `kill` treats `ESRCH` as success because the target process is already gone.
+pub(crate) fn kill(child: &mut Child) -> io::Result<()> {
+    match child.kill() {
+        Err(error) if error.raw_os_error() != Some(ESRCH) => Err(error),
+        _ => Ok(()),
     }
 }
 
-/// `Some` where the child has exited and is collected, or where no such child stands.
-pub(crate) fn status(child: &mut Child) -> io::Result<Option<()>> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    Running,
+    /// The child exited and is collected, or no such child stands.
+    Collected,
+    /// A traced child's stop or continue. std caches this status, returns it from each later wait and skips the
+    /// signal of each later `Child::kill`.
+    Stopped,
+}
+
+fn classify(waited: ExitStatus) -> Status {
+    if waited.code().is_some() || waited.signal().is_some() {
+        Status::Collected
+    } else {
+        Status::Stopped
+    }
+}
+
+pub(crate) fn status(child: &mut Child) -> io::Result<Status> {
     match child.try_wait() {
-        Ok(Some(exited)) => terminal(exited).map(|()| Some(())),
-        Ok(None) => Ok(None),
-        Err(error) if error.raw_os_error() == Some(ECHILD) => Ok(Some(())),
+        Ok(Some(waited)) => Ok(classify(waited)),
+        Ok(None) => Ok(Status::Running),
+        Err(error) if error.raw_os_error() == Some(ECHILD) => Ok(Status::Collected),
         Err(error) => Err(error),
     }
 }
@@ -209,7 +248,48 @@ mod tests {
 
     use tod_core::port_error::PortErrorKind;
 
-    use super::{END_BOUND, Launch, MAX_GRACE, Outcome, REAP_BOUND, end};
+    use super::{
+        END_BOUND, Launch, MAX_GRACE, Outcome, REAP_BOUND, Status, classify, departed, end,
+    };
+    use std::process::ExitStatus;
+
+    #[test]
+    fn a_stop_or_continue_status_classifies_as_stopped() {
+        for (raw, expected) in [
+            (0x137f, Status::Stopped),
+            (0x057f, Status::Stopped),
+            (0xffff, Status::Stopped),
+            (0x0009, Status::Collected),
+            (0x0000, Status::Collected),
+            (0x0100, Status::Collected),
+        ] {
+            assert_eq!(
+                classify(ExitStatus::from_raw(raw)),
+                expected,
+                "the wait status {raw:#06x}: an exit code or a terminating signal alone is a collection"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stat_line_shows_an_exit_by_a_zombie_or_by_another_parent() {
+        for (stat, exited) in [
+            ("7 (sh) Z 5 7 7 0", true),
+            ("7 (sh) S 6 7 7 0", true),
+            ("7 (sh) S 5 7 7 0", false),
+            ("7 (sh) t 5 7 7 0", false),
+            ("7 (a) Z 6) R 5 7 7 0", false),
+            ("7 (sh) S x 7 7 0", false),
+            ("7 (sh", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                departed(stat.as_bytes(), 5),
+                exited,
+                "the stat line {stat:?} read by the process 5"
+            );
+        }
+    }
 
     #[test]
     fn a_launch_refuses_a_grace_one_millisecond_above_the_bound() {
