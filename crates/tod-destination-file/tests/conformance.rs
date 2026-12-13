@@ -184,6 +184,8 @@ mod conformance {
         fn suites_over_two_handles_on_a_fresh_file_and_after_a_reopen() {
             let scratch = Scratch::new("suites");
             let observe = |id: OperationId| held(&scratch.file, id);
+            let read = || fs::read(&scratch.file).expect("read the destination file");
+            let mut first_round = Vec::new();
             for (round, run) in [(1, 1), (2, 3)] {
                 let (one, two) = (open(&scratch), open(&scratch));
                 if round == 1 {
@@ -191,10 +193,32 @@ mod conformance {
                         lines(&scratch.file).is_empty(),
                         "the suites start on an empty file"
                     );
+                } else {
+                    let bytes = read();
+                    assert!(
+                        bytes == first_round,
+                        "the reopened handles start on the first round's {} bytes, and the file holds {}",
+                        first_round.len(),
+                        bytes.len()
+                    );
                 }
                 conformance(&one, &file(), PAYLOADS, &observe, run);
                 conformance_shared(&one, &two, &file(), PAYLOADS, &observe, run + 1);
+                if round == 1 {
+                    first_round = read();
+                    assert!(
+                        first_round.ends_with(b"\n"),
+                        "the first round leaves complete lines"
+                    );
+                }
             }
+            let bytes = read();
+            assert!(
+                bytes.len() > first_round.len() && bytes.starts_with(&first_round),
+                "the second round's lines follow the first round's {} bytes, and the file holds {}",
+                first_round.len(),
+                bytes.len()
+            );
             let held = lines(&scratch.file);
             assert!(!held.is_empty(), "the suites leave their lines");
             scratch.finish();
