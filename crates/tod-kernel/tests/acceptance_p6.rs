@@ -2491,6 +2491,53 @@ mod acceptance {
                 (false, false),
                 "the claim and the finish behind the wake set no fact"
             );
+            let control = kernel.claim(world.clean_task()).unwrap();
+            let awaited = rig.correlation();
+            let waits = vec![wait_on(awaited, rig.at().as_millis() + 50_000)];
+            let park = Step::new(vec![], waits, vec![], StepEnd::Park);
+            assert_eq!(kernel.commit_step(&control, park), Ok(()));
+            let key = DeliveryKey::new(&format!("wake-{}", world.draw())).unwrap();
+            let kind = EventKind::new("build").unwrap();
+            let unbound = Arrival::new(key, kind, vec![], b"wake".to_vec());
+            let unbound = rig.take_in(unbound.with_correlation_id(awaited));
+            assert_eq!(
+                rig.event(unbound).task,
+                None,
+                "the control's home completion reaches its settlement unbound"
+            );
+            assert_eq!(
+                world.facts(control.task),
+                (false, false),
+                "the control's parked task is clean ahead of its unbound completion's settlement"
+            );
+            assert_eq!(
+                kernel.settle_wait(awaited, Settlement::Completion(unbound)),
+                Ok(SettleOutcome::Settled)
+            );
+            assert_eq!(
+                rig.task(control.task).0.state,
+                TaskState::Pending,
+                "the settling commit woke the control's parked task"
+            );
+            assert_eq!(
+                rig.event(unbound).task,
+                Some(control.task),
+                "the settling commit bound the completion to the control's task"
+            );
+            assert_eq!(
+                world.facts(control.task),
+                (false, false),
+                "the settlement that binds a home completion sets no fact"
+            );
+            let again = kernel.claim(control.task).unwrap();
+            let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+            assert_eq!(kernel.commit_step(&again, finish), Ok(()));
+            assert_eq!(rig.task(control.task).0.state, TaskState::Done);
+            assert_eq!(
+                world.facts(control.task),
+                (false, false),
+                "the claim and the finish behind the control's wake set no fact"
+            );
             let verbs = [
                 "intake",
                 "intake_health",
