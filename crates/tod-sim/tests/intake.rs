@@ -159,31 +159,73 @@ mod witness {
         (REPEAT_ACROSS, None),
     ];
 
-    /// The profile items of the first case that its own runs over seeds 0 to 63 reach, beside A9's list. The
-    /// crash on the `ack` behind an `intake` commit counts in the digest case within those seeds, and the
-    /// sweep holds it there.
-    const I1_PROFILE: [&str; 4] = [CRASH_AFTER_COMMIT, SPLIT_READ, REPEAT_INSIDE, REPEAT_ACROSS];
+    /// The witnesses that case I1's own runs over seeds 0 to 63 reach: row 1's two counters, its profile's
+    /// failed source read, failed acknowledgement, crash behind a commit, split read and two repeats, and the
+    /// lost acknowledgement that a later `intake` makes again. The crash on the `ack` behind an `intake` commit
+    /// counts in the digest case within those seeds, and the sweep holds it there.
+    const I1_PROFILE: [&str; 9] = [
+        ROW_1_STORED,
+        ROW_1_ACKED,
+        FAILED_SOURCE_READ,
+        FAILED_ACK,
+        ACK_AGAIN,
+        CRASH_AFTER_COMMIT,
+        SPLIT_READ,
+        REPEAT_INSIDE,
+        REPEAT_ACROSS,
+    ];
 
-    /// Case I1 alone reaches each item of its profile somewhere in seeds 0 to 63, so a sibling case's hit stands
-    /// for none of them.
-    #[test]
-    fn the_first_case_reaches_its_own_profile_items() {
+    /// The witnesses that case I5's own runs over seeds 0 to 63 reach: row 7's counter, row 8's two counters,
+    /// and its profile's failed source read and read cut at the commit bound.
+    const I5_PROFILE: [&str; 5] = [
+        ROW_7,
+        ROW_8_AT_BOUND,
+        ROW_8_PAST_BOUND,
+        FAILED_SOURCE_READ,
+        SPLIT_READ,
+    ];
+
+    /// The witnesses of `items` that no run of the case `name` over seeds 0 to 63 counts, with the oracle off.
+    fn unreached<'a>(name: &str, items: &[&'a str]) -> Vec<&'a str> {
         let cases = tod_sim::scenarios::burst::cases();
-        let i1 = cases
-            .iter()
-            .find(|case| case.name == tod_sim::scenarios::burst::I1);
-        let i1 = i1.expect("the first case");
-        let mut missing: Vec<&str> = I1_PROFILE.to_vec();
+        let case = cases.iter().find(|case| case.name == name);
+        let case = case.expect("a case of the burst scenario");
+        let mut missing = items.to_vec();
         for seed in 0..64 {
-            let report = (i1.run)(seed, Oracle::Off);
+            let report = (case.run)(seed, Oracle::Off);
             assert!(
                 report.failure.is_none(),
                 "seed {seed}: {:?}",
                 report.failure_text()
             );
-            missing.retain(|name| report.witnesses.get(name).is_none_or(|count| *count == 0));
+            missing.retain(|item| report.witnesses.get(item).is_none_or(|count| *count == 0));
         }
+        missing
+    }
+
+    /// Case I1 alone reaches each item of `I1_PROFILE` somewhere in seeds 0 to 63, so a sibling case's hit stands
+    /// for none of them.
+    #[test]
+    fn the_first_case_reaches_its_own_profile_items() {
+        let missing = unreached(tod_sim::scenarios::burst::I1, &I1_PROFILE);
         assert!(missing.is_empty(), "case I1 never reached {missing:?}");
+    }
+
+    /// Case I5 alone reaches each item of `I5_PROFILE` somewhere in seeds 0 to 63: the witnesses of rows 7 and 8
+    /// stand in runs under `sim::i5::`, the prefix that invariant 5 is read by.
+    #[test]
+    fn the_fifth_case_reaches_its_own_profile_items() {
+        let missing = unreached(tod_sim::scenarios::burst::I5, &I5_PROFILE);
+        assert!(missing.is_empty(), "case I5 never reached {missing:?}");
+    }
+
+    /// Case I5 draws no crash, so `unreached` reports the crash witness for it and none of the witnesses it
+    /// counts.
+    #[test]
+    fn a_witness_that_a_case_never_counts_is_reported_unreached() {
+        let items = [ROW_7, CRASH_AFTER_COMMIT, ROW_1_STORED];
+        let missing = unreached(tod_sim::scenarios::burst::I5, &items);
+        assert_eq!(missing, [CRASH_AFTER_COMMIT]);
     }
 
     /// The sweep over seeds 0 to 63 with the oracle off, and at seed 0 the oracle-on run beside the oracle-off
@@ -376,6 +418,36 @@ mod binary {
         let out = String::from_utf8(output.stdout).expect("the output is text");
         assert!(
             out.ends_with(&format!("{}\n", tod_sim::cli::USAGE)),
+            "{out}"
+        );
+    }
+
+    /// The built binary takes its seed from its arguments alone. With `TOD_SEED` set, a run with no argument is
+    /// refused with 2 and runs nothing, and a run with `--seed` reports that seed.
+    #[test]
+    fn the_binary_takes_no_seed_from_its_environment() {
+        let binary = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tod-sim"));
+            command.env("TOD_SEED", "7");
+            command
+        };
+        let output = binary().output().expect("the binary runs");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let out = String::from_utf8(output.stdout).expect("the output is text");
+        assert!(
+            out.ends_with(&format!("{}\n", tod_sim::cli::USAGE)),
+            "{out}"
+        );
+        assert!(!out.contains("tod-sim case="), "{out}");
+        let seed = SEED.to_string();
+        let output = binary()
+            .args(["--seed", seed.as_str(), "--case", I5])
+            .output()
+            .expect("the binary runs");
+        assert!(output.status.success(), "{output:?}");
+        let out = String::from_utf8(output.stdout).expect("the report line is text");
+        assert!(
+            out.starts_with(&format!("tod-sim case={I5} seed={SEED} ")),
             "{out}"
         );
     }

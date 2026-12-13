@@ -2669,6 +2669,58 @@ fn split_read_counts_a_second_chunk_behind_one_cut_at_the_commit_bound() {
     assert_eq!(picks.count(), 1, "one intake took both chunks");
 }
 
+/// The backlog behind a read is its own source's. With five deliveries on the peer source: a first chunk that
+/// takes all `COMMIT_BOUND` deliveries of source 0 counts no `workload.split_read` where one more lands inside
+/// the verb, and a first chunk cut out of `COMMIT_BOUND + 1` counts one.
+#[test]
+fn split_read_reads_the_backlog_of_its_own_source() {
+    use super::witness::SPLIT_READ;
+    use tod_core::ports::intake::COMMIT_BOUND;
+
+    let wide = COMMIT_BOUND + 1;
+    let two_sources = |at_once: usize, late: bool| {
+        let free = |source, key: String| Push {
+            source,
+            ready: Box::new(|_| true),
+            content: Box::new(move |_| arrival(&key)),
+        };
+        let mut pushes: Vec<Push> = keys(at_once).into_iter().map(|key| free(0, key)).collect();
+        pushes.extend((0..5).map(|at| free(1, format!("p{at}"))));
+        if late {
+            pushes.push(Push {
+                source: 0,
+                ready: Box::new(move |view| {
+                    let cursor = crate::roles::intake::cursor(view.world, &source(0));
+                    let stored = cursor.map_or(0, |cursor| cursor.position.get());
+                    usize::try_from(stored).is_ok_and(|stored| stored >= at_once)
+                }),
+                content: Box::new(|_| arrival("late")),
+            });
+        }
+        let pump: Box<dyn Role> = Box::new(Pump {
+            batch: wide..=wide,
+            hold: Box::new(|_| false),
+        });
+        let report = run(scenario(vec![vec![pump]], pushes), CASE, 0, Oracle::On);
+        passed(&report);
+        report
+    };
+    let report = two_sources(COMMIT_BOUND, true);
+    assert_eq!(counted(&report, SPLIT_READ), 0, "{}", report.line());
+    let picks = report
+        .trace
+        .records()
+        .iter()
+        .filter(|record| record.kind == crate::roles::intake::PUMP);
+    assert_eq!(
+        picks.count(),
+        2,
+        "one intake of each source: the late delivery landed inside the verb"
+    );
+    let report = two_sources(wide, false);
+    assert_eq!(counted(&report, SPLIT_READ), 1, "{}", report.line());
+}
+
 /// A read whose deliveries repeat a key among themselves counts `REPEAT_INSIDE`, one that meets a key a push
 /// ahead of it holds counts `REPEAT_ACROSS`; both land `duplicate`, from the applied commit. Distinct deliveries
 /// count and land neither.
@@ -2806,6 +2858,83 @@ fn ack_again_counts_a_lost_acknowledgement_made_again_by_the_empty_retry_alone()
         counted(&failure_record, ACK_AGAIN),
         0,
         "a failure record owes no ack"
+    );
+}
+
+/// When the `grant` hook returns `Some`, its grant overrides the fault plan's grant for that call. The second
+/// pump slot rests while `rest` holds.
+fn two_pumps(grant: Option<super::TestForce>, rest: impl Fn() -> bool + Send + 'static) -> Report {
+    let pushes = keys(3)
+        .into_iter()
+        .map(|key| Push {
+            source: 0,
+            ready: Box::new(|_| true),
+            content: Box::new(move |_| arrival(&key)),
+        })
+        .collect();
+    let first: Box<dyn Role> = Box::new(Pump {
+        batch: 3..=3,
+        hold: Box::new(|_| false),
+    });
+    let second: Box<dyn Role> = Box::new(Pump {
+        batch: 3..=3,
+        hold: Box::new(move |_| rest()),
+    });
+    let hooks = Hooks {
+        forced: grant,
+        ..Hooks::default()
+    };
+    let slots = vec![vec![first], vec![second]];
+    let (report, _) = execute(scenario(slots, pushes), CASE, 0, Oracle::On, hooks);
+    passed(&report);
+    report
+}
+
+/// `fault.crash_before_ack` counts a crash at the `ack` behind an applied `intake` commit. A crash at another
+/// call behind an applied commit, here the slot's first call after the commit of a failure record, counts
+/// `fault.crash_after_commit` alone.
+#[test]
+fn crash_before_ack_counts_a_crash_at_the_ack_behind_an_intake_commit_alone() {
+    use super::witness::{CRASH_AFTER_COMMIT, CRASH_BEFORE_ACK, FAILED_SOURCE_READ};
+    use crate::ports::Grant;
+
+    let at_the_ack = two_pumps(scripted(vec![(Method::Ack, 0, Grant::Crash)]), || false);
+    assert_eq!(
+        counted(&at_the_ack, CRASH_AFTER_COMMIT),
+        1,
+        "{}",
+        at_the_ack.line()
+    );
+    assert_eq!(counted(&at_the_ack, CRASH_BEFORE_ACK), 1);
+
+    let failed = AtomicBool::new(false);
+    let crashed = Arc::new(AtomicBool::new(false));
+    let alive = Arc::clone(&crashed);
+    let last = Mutex::new(BTreeMap::<SlotId, Method>::new());
+    let grant: super::TestForce = Box::new(move |slot, call: &Call| {
+        let before = hold(&last, "last").insert(slot, call.method);
+        if call.method == Method::Read && !failed.swap(true, Ordering::Relaxed) {
+            return Some(Grant::FailBefore);
+        }
+        let behind_commit = before == Some(Method::Commit) && call.method != Method::Ack;
+        (behind_commit && !crashed.swap(true, Ordering::Relaxed)).then_some(Grant::Crash)
+    });
+    let behind_a_failure_record = two_pumps(Some(grant), move || !alive.load(Ordering::Relaxed));
+    let line = behind_a_failure_record.line();
+    assert_eq!(
+        counted(&behind_a_failure_record, FAILED_SOURCE_READ),
+        1,
+        "{line}"
+    );
+    assert_eq!(
+        counted(&behind_a_failure_record, CRASH_AFTER_COMMIT),
+        1,
+        "{line}"
+    );
+    assert_eq!(
+        counted(&behind_a_failure_record, CRASH_BEFORE_ACK),
+        0,
+        "the crashed call is no ack: {line}"
     );
 }
 

@@ -224,6 +224,34 @@ mod tests {
         );
     }
 
+    /// Case I5 over seeds 0 to 63: the probe slot picks each of the two sources in every run, also in the plans
+    /// whose second source receives no arrival, so the health of a source that was never checked is probed.
+    #[test]
+    fn the_probe_slot_of_a_stopped_burst_picks_the_unread_source_too() {
+        let mut unread = 0;
+        for seed in 0..64 {
+            let repeats = I5_PROFILE.words(seed).contains(&Word::Duplicate);
+            let plan = burst(&stream(I5, seed, Stream::Params), Shape::Stopped, repeats);
+            unread += usize::from(plan.arrivals.iter().all(|planned| planned.source == 0));
+            let run = report(I5, seed);
+            assert!(run.failure.is_none(), "{:?}", run.failure_text());
+            let probes = run.trace.records().iter();
+            let picked: std::collections::BTreeSet<u64> = probes
+                .filter(|record| record.kind == PROBE)
+                .map(|record| record.value & u64::from(u32::MAX))
+                .collect();
+            assert_eq!(
+                picked.into_iter().collect::<Vec<_>>(),
+                [0, 1],
+                "seed {seed}: the sources the probe slot picked"
+            );
+        }
+        assert!(
+            unread > 0,
+            "a plan of seeds 0 to 63 leaves the second source unread"
+        );
+    }
+
     /// The registered digest case at seeds 0 and 64, which share their cohort and their episode digit, records two
     /// different plans: the case's params stream follows the seed, for this sampled pair.
     #[test]
