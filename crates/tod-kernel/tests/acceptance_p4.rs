@@ -2378,9 +2378,10 @@ mod owner_controls {
     fn an_owner_row_of_another_compartment_is_refused() {
         let mut stream = Stream::new(tod_seed(), "an_owner_row_of_another_compartment_is_refused");
         let (rig, store) = Rig::over(Hooked::over);
+        let scope_reads = || store.reads(&Key::Scope(rig.scope));
         let name = name_of(&mut stream, "ops");
         amend_scope(&rig, rig.scope, |scope| scope.name = name.clone());
-        grant(&rig, &[rig.scope], &owner());
+        let ungranted = scope_row(&rig, rig.scope).authority;
         let (task, lease) = planted(&rig, &mut stream, rig.scope);
         let foreign = CompartmentId::of(seeded_scope(&rig, stream.draw()));
         let blobs = rig.ports.ports().blob_store;
@@ -2396,6 +2397,7 @@ mod owner_controls {
             "rule: an owner row of another compartment than its task's takes no replacement (L-3); \
              row: {id:?}"
         );
+        let reads = scope_reads();
         let ask = || rig.kernel.request_effect(&lease, request());
         assert_refused(
             rig.observer(),
@@ -2412,6 +2414,8 @@ mod owner_controls {
             unavailable.clone(),
             step,
         );
+        let rule = "a refused replacement reads no scope row";
+        assert_eq!(scope_reads(), reads, "{rule}: {id:?}");
         let envelope = by_hand(task.id, task.scope, label, &body);
         let rule = "a refused replacement puts no envelope";
         for compartment in [task.compartment, foreign] {
@@ -2427,12 +2431,34 @@ mod owner_controls {
             Ok(id),
             "{rule}"
         );
+        grant(&rig, &[rig.scope], &owner());
         marked_dispatch(&rig, &lease, id, &format!("{rule}: {id:?}"));
         assert_eq!(
             held_writes(&rig, &owner(), id),
             [envelope],
             "{rule}: {id:?}"
         );
+        let elsewhere = kind_of(&mut stream, "elsewhere");
+        let first = body_of(&mut stream, "first");
+        let tracked = intent_of(&rig, &task, &lease, elsewhere.clone(), tracker(), &first);
+        amend_operation(&rig, tracked, |operation| operation.compartment = foreign);
+        let reworded = body_of(&mut stream, "reworded");
+        let rule =
+            "a tracker row of another compartment than its task's takes its replacement (C3)";
+        eprintln!("rule: {rule}; row: {tracked:?} in {foreign:?}");
+        let reads = scope_reads();
+        let request = EffectRequest::new(elsewhere, tracker(), reworded.clone());
+        assert_eq!(
+            rig.kernel.request_effect(&lease, request),
+            Ok(tracked),
+            "{rule}"
+        );
+        let stored = rig.operation(tracked);
+        let seen = (stored.compartment, stored.payload_hash, scope_reads());
+        let kept = (foreign, ContentHash::of(&reworded), reads);
+        let fields = "its compartment, the hash of the run's bytes and the scope row's reads";
+        assert_eq!(seen, kept, "{rule}: {fields}, {tracked:?}");
+        let denied = KernelError::Denied(DenialKind::Publish);
         let control = by_hand(task.id, task.scope, label, b"deploy finished");
         for state in [OperationState::Intended, OperationState::Dispatched] {
             for present in [true, false] {
@@ -2446,18 +2472,29 @@ mod owner_controls {
                 amend_operation(&rig, id, |operation| {
                     (operation.compartment, operation.payload_hash) = (foreign, hash);
                 });
+                let refuse = |want: KernelError| {
+                    let dispatch = || rig.kernel.dispatch(&lease, id);
+                    assert_refused(
+                        rig.observer(),
+                        store.records(),
+                        &rig.destination,
+                        want,
+                        dispatch,
+                    );
+                };
+                let row = format!("{state:?}, blob present {present}, {id:?}");
+                amend_scope(&rig, rig.scope, |scope| scope.authority = ungranted.clone());
+                eprintln!(
+                    "rule: the chain's denial answers ahead of an owner row's compartment (A9); \
+                     row: the chain grants tracker alone, {row}"
+                );
+                refuse(denied.clone());
+                grant(&rig, &[rig.scope], &owner());
                 eprintln!(
                     "rule: an owner row of another compartment than its task's passes no mark (L-3); \
-                     row: {state:?}, blob present {present}, {id:?}"
+                     row: {row}"
                 );
-                let dispatch = || rig.kernel.dispatch(&lease, id);
-                assert_refused(
-                    rig.observer(),
-                    store.records(),
-                    &rig.destination,
-                    unavailable.clone(),
-                    dispatch,
-                );
+                refuse(unavailable.clone());
                 amend_operation(&rig, id, |operation| {
                     let own = (task.compartment, ContentHash::of(&control));
                     (operation.compartment, operation.payload_hash) = own;
