@@ -24,6 +24,8 @@ pub struct Ports {
     pub clock: Arc<dyn Clock>,
     pub entropy: Arc<dyn Entropy>,
     pub intake: Arc<dyn Intake>,
+    /// The host wires every worker of one destination id to one destination store, within which the key rule
+    /// of [`Destination`] holds.
     pub destination: Arc<dyn Destination>,
 }
 
