@@ -79,7 +79,8 @@ specification (issue 19) and "removed before use and after success" of issue 40'
 directories, by the lead's ruling behind the decision panel's three holds on finding C19 of the second review
 round of this ticket's pull request, and the seat's ruling on finding C20 that named the chain rule. It replaces
 in part `40-the-footprint-takes-the-mix-in-as-intake-will-and-its-counti.md` (the bench's lock, its removal
-before the take-in and its measure allowlist), `40-the-package-tod-wires-the-two-stores-behind-two-features.md`
+before the take-in, its measure allowlist, and the call `footprint::run(measure, scratch, 100,000)` with its
+removal after the take-in, which `run(measure, scratch, take)` above replaces), `40-the-package-tod-wires-the-two-stores-behind-two-features.md`
 (`stores::remove` and `stores::claim`) and the last sentence of
 `40-the-wiring-refuses-a-quarantined-record-store-handle.md` (its case now removes its directory through
 `Scratch::remove_stores`). The step `40-scratch-new` had the removal's error and the bench's line carry the
