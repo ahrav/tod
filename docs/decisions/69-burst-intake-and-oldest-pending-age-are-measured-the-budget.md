@@ -63,7 +63,10 @@ seed 0. Its figures are estimates, which the first deployment's readings replace
 `burst::drive` takes the ports, the workload, the push as `&dyn Fn(&SourceId, &Arrival) -> Result<Position,
 PortError>` (the spool's `append`) and the host's monotonic clock as `&dyn Fn() -> Duration`. Before the first push
 it refuses a workload whose first delivery is not source 0's, or an empty one (`Error::Start`), and a delivery whose
-source index is `SOURCES` or above (`Error::Source`), so a hand-built workload makes no push and no panic. It pushes every
+source index is `SOURCES` or above (`Error::Source`), and a source slot whose id repeats an earlier slot's
+(`Error::Alias`), so a hand-built workload makes no push and no panic. The workload's sources start fresh: the
+record store holds no cursor and no event of theirs and the intake no arrival of theirs beyond the pushes, and no
+other writer or reader touches them until `drive` returns. It pushes every
 delivery in list order and keeps each source's last position; a failed push ends the run with `Error::Push`, and
 nothing is retried. It commits the eight cursors, builds the kernel, reads `h0`, takes source 0 in with `max` 30,
 reads `h1`, takes source 0 and then each further source in with `max` at `usize::MAX` (each ends with one empty
@@ -73,7 +76,9 @@ cursors commit as new. A reading exists only after these checks, each a named er
 order and `h2` stands above `h0` (`Error::Interval`); the outcomes sum
 to the workload's distinct and duplicate counts; each source's last outcome stands at its last pushed position,
 and `read(source, Position::START, 1)` returns no arrival and that position; a source with no delivery stored and
-counted nothing and reads no arrival; an oldest pending time exists and the store's `now` stands at or above it
+counted nothing and reads no arrival; each source's health answer counts as many pending events as its take-in
+stored, source 0's first chunk included (`Error::Pending`), so an event of the source from before the run gives
+no reading; an oldest pending time exists and the store's `now` stands at or above it
 (`Error::Behind`); and the age lies between `h2 - h1` and `h2 - h0`, each widened by 2 ms for the store's whole
 milliseconds, with the upper bound saturating (`Error::Age`, which carries the age and both bounds). A source
 with no delivery is valid, so a prefix of the list gives a reading; the lower bound rests on source 0's first chunk
@@ -88,16 +93,20 @@ appends and the stores' creation leave them.
 - `burst_intake` is the stored count, 1,920, divided by `h2 - h0` in seconds. It leaves out the time of the
   appends, which run before `h0`.
 - `oldest_pending_age` is the store's `now` after the last `intake` less the least `oldest_pending_at` of the eight
-  answers, in whole milliseconds over 1,000. Until a runner drains the inbox it is the length of the take-in of
-  the fixed burst, read from the store's clock when the last chunk is acknowledged: it moves only with
-  `burst_intake`, counts no time a bundle waited in the spool, and says nothing about how fast pending work is
-  handled. Its interval starts at the stamp of source 0's first chunk, which the kernel takes after that chunk's
-  read, lookups and payload writes, so it runs shorter than `h2 - h0` by that work (about 0.07 s of 3.61 s in the
-  first readings).
-- The lower bound of the age assumes the store's last `now` returns within about the first chunk's commit and
-  acknowledgement of `h2`. A delay longer than that between the store's clock sample and `h2` refuses the run with
-  `Error::Age` and prints no figure, as does a step of the host's wall clock that moves the store's time outside
-  the bounds.
+  answers, in whole milliseconds over 1,000. Its interval runs from the stamp of source 0's first chunk to the
+  store's last clock sample, and the rate's interval runs from `h0` to `h2`, so the two figures share most of
+  their span and either can move without the other. The stamp of the first chunk comes after that chunk's read,
+  lookups and payload writes, which build compartment 0's file; the other three compartment builds fall inside
+  the age's interval. The first readings' medians differ by about 0.07 s (1,920 events over 531.763 events/s
+  against 3.538 s), a difference of two medians from separate runs and no measured length of the first chunk's
+  work. The figure counts no time a bundle waited in the spool and says nothing about how fast pending work is
+  handled.
+- The lower bound of the age assumes that the time from the store's last clock sample, inside its `now`, to `h2`
+  stays below the time from the first chunk's stamp to `h1` (that chunk's commit and acknowledgement) plus the
+  2 ms slack, within the store's whole milliseconds. A longer delay there, inside `now` after its sample or after
+  it returns, refuses the run with `Error::Age` and prints no figure. A step of the host's wall clock refuses the
+  run where it moves the store's time outside the bounds; a step inside the bounds passes and shifts the age, so
+  the bounds are a plausibility check of the store's figure and no proof that its clock ran evenly.
 - Producers are stopped during the take-in, and nothing drains: no task is bound and no event is handled.
 - `burst::line` gives the grader's line only for a reading of 1,920 stored events and 640 duplicates whose figure
   is finite and positive.
@@ -111,18 +120,26 @@ The workload, the driver, the reading and `line` need no adapter and stand ungat
 `CARGO_TARGET_TMPDIR` named from the measure, the process id and the host's time in milliseconds, with a call that
 fails where the name exists; in it the spool at `spool`, created with the host's time, and the two stores through
 `stores::create` at `stores`, at their production sync levels; the core's in-memory clock, entropy and
-destination. Once the driver's checks pass and `line` gives the line, it prints the line, then removes by name the
-stores' files as `stores::remove` lists them, the spool's file with its three engine suffixes, and each directory,
-with no walk; a listed name that is absent is no error, a failed check leaves the directory in place, and a failed
-removal prints its error on standard error after the line and exits non-zero. Before the first deletion
+destination. `burst::on_disk` resolves the run directory once, refuses (`Error::Run`) one that is a link, another
+file or a directory a group or other user can write, read at inspection time, and makes the spool and the stores
+under that resolved path. Once the driver's checks pass and `line` gives the line, the bench writes the line and
+flushes standard output, then removes by name the stores' files as `stores::remove` lists them, the spool's file
+with its three engine suffixes, and each directory, with no walk; a listed name that is absent is no error, a
+failed check leaves the directory in place, a failed write still removes the run's files and then exits non-zero,
+and a failed removal prints its error on standard error after the line and exits non-zero. Before the first
+deletion
 `burst::remove` resolves the directory once and refuses (`Error::Cleanup` with `NotADirectory`) a run directory,
 a `spool` directory or a store directory that is a link or another non-directory; each check reads the path at
 inspection time, so a replacement between the check and an unlink stays outside it, as for `stores::remove`. The
 caller of `burst::on_disk` keeps the run directory and every directory above it in place and writable by the
-owner alone until `burst::remove` returns, and passes `burst::remove` the same directory and workload. The bench
-sets the new directory's mode to 0700 after it makes it, whatever the umask. `Error::Dir` names a failed creation
-and `Error::Cleanup` a failed removal. No error text holds a path, a key, a payload byte or an engine text, and the
-bench's failure line names no measure.
+owner alone until `burst::remove` returns, and passes `burst::remove` the same directory and workload.
+`burst::on_disk` takes a new directory of the caller's own, and `burst::remove` deletes the listed names under the
+directory it is given whoever made them: removal by name and the link check show nothing on whose files they are,
+so a caller leaves a directory in place after a failed `burst::on_disk`, as the bench does. The bench sets the
+new directory's mode to 0700 after it makes it, whatever the umask. The bench's own failures (an unknown measure,
+a failed creation of its directory, a reading with no figure, a failed write) stand in a private type of its
+runner; `Error::Run` names a refused run directory and `Error::Cleanup` a failed removal. No error text holds a
+path, a key, a payload byte or an engine text, and the bench's failure line names no measure.
 
 ## The same-commit check (OQ1)
 
@@ -134,7 +151,8 @@ Each bench ran five times, twice, at one commit of ticket 69's branch, with no r
   3.542, 3.539, 3.542 (median 3.539). The medians differ by 0.028 percent of the first.
 
 Both stay within 2 percent, so each bench takes the burst in once. A single run can fall well below the median:
-474.943 here, and 384.080 in an earlier set at the commit before; the median of five absorbs one such run.
+474.943 here, and 384.080 at 71749d7, the commit before, whose timed code matches 0ffee94; that set's other
+readings stand in no record this entry holds, and the median of five absorbs one such run.
 
 ## The review of the hash's build mode
 

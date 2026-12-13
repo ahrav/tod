@@ -232,7 +232,7 @@ fn allocated_under(dir: &Path) -> Result<u64, Error> {
 
 pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
     if !MEASURED.contains(&measure) {
-        return failed("name a measured measure", &"the name is outside MEASURED");
+        return failed("name a footprint measure", &"the name is outside MEASURED");
     }
     let lock = File::options()
         .read(true)

@@ -16,8 +16,9 @@ use crate::mix::{self, Stream};
 
 pub const SEED: u64 = 0;
 pub const COMPARTMENTS: usize = 4;
+pub const PER_COMPARTMENT: usize = 2;
 /// Source `s` is `burst-source-<s>` and lies in compartment `s / 2`.
-pub const SOURCES: usize = 2 * COMPARTMENTS;
+pub const SOURCES: usize = PER_COMPARTMENT * COMPARTMENTS;
 pub const DISTINCT: usize = 240;
 /// Each duplicate repeats an earlier distinct delivery from the same source.
 pub const DUPLICATES: usize = 80;
@@ -61,6 +62,9 @@ pub enum Error {
     },
     /// The workload requires its first delivery to belong to source 0.
     Start,
+    Alias {
+        slot: usize,
+    },
     /// The host's readings run backwards or span zero time.
     Interval,
     End(PortError),
@@ -77,6 +81,11 @@ pub enum Error {
     Undelivered {
         source: usize,
     },
+    Pending {
+        source: usize,
+        pending: usize,
+        stored: usize,
+    },
     NoPending,
     /// The store's `now` after the take-in stands below the oldest pending time.
     Behind {
@@ -90,17 +99,13 @@ pub enum Error {
         high: Duration,
     },
     #[cfg(feature = "intake-spool")]
-    Figure,
-    #[cfg(feature = "intake-spool")]
     Spool(tod_intake_spool::OpenError),
     #[cfg(feature = "intake-spool")]
     Stores(crate::stores::Error),
     #[cfg(feature = "intake-spool")]
-    Dir(std::io::ErrorKind),
+    Run(std::io::ErrorKind),
     #[cfg(feature = "intake-spool")]
     Cleanup(std::io::ErrorKind),
-    #[cfg(feature = "intake-spool")]
-    Measure,
 }
 
 impl fmt::Display for Error {
@@ -137,7 +142,10 @@ impl fmt::Display for Error {
                 f,
                 "delivery {delivery} names a source outside the workload's {SOURCES}"
             ),
-            Self::Start => f.write_str("the workload's first delivery belongs to no source 0"),
+            Self::Start => {
+                f.write_str("the workload's list is empty or starts with a source other than 0")
+            }
+            Self::Alias { slot } => write!(f, "source slot {slot} repeats an earlier slot's id"),
             Self::Interval => f.write_str("the host's readings run backwards or span no time"),
             Self::End(error) => {
                 write!(f, "the store's clock failed after the last intake: {error}")
@@ -157,7 +165,15 @@ impl fmt::Display for Error {
             ),
             Self::Undelivered { source } => write!(
                 f,
-                "source {source} holds no delivery of the workload and its take-in counted one"
+                "source {source} holds no delivery of the workload and its take-in or its read found one"
+            ),
+            Self::Pending {
+                source,
+                pending,
+                stored,
+            } => write!(
+                f,
+                "source {source} holds {pending} pending events and its take-in stored {stored}"
             ),
             Self::NoPending => f.write_str("the health answers name no oldest pending time"),
             Self::Behind { end, oldest } => write!(
@@ -171,17 +187,13 @@ impl fmt::Display for Error {
                 "the age of {age:?} lies outside the host's bounds {low:?} to {high:?}"
             ),
             #[cfg(feature = "intake-spool")]
-            Self::Figure => f.write_str("the reading gives no figure for the measure"),
-            #[cfg(feature = "intake-spool")]
             Self::Spool(error) => write!(f, "the spool: {error}"),
             #[cfg(feature = "intake-spool")]
             Self::Stores(error) => write!(f, "the stores: {error}"),
             #[cfg(feature = "intake-spool")]
-            Self::Dir(kind) => write!(f, "making the run's directory: {kind}"),
+            Self::Run(kind) => write!(f, "the run's directory: {kind}"),
             #[cfg(feature = "intake-spool")]
             Self::Cleanup(kind) => write!(f, "removing the run's files: {kind}"),
-            #[cfg(feature = "intake-spool")]
-            Self::Measure => f.write_str("the measure is none of the burst's"),
         }
     }
 }
@@ -362,6 +374,21 @@ pub struct Reading {
     pub oldest_pending_age: f64,
 }
 
+fn shape(workload: &Workload) -> Result<(), Error> {
+    let deliveries = &workload.deliveries;
+    if deliveries.first().is_none_or(|first| first.source != 0) {
+        return Err(Error::Start);
+    }
+    if let Some(delivery) = deliveries.iter().position(|d| d.source >= SOURCES) {
+        return Err(Error::Source { delivery });
+    }
+    let sources = &workload.sources;
+    match (1..SOURCES).find(|&slot| sources[..slot].contains(&sources[slot])) {
+        Some(slot) => Err(Error::Alias { slot }),
+        None => Ok(()),
+    }
+}
+
 /// Each workload cursor must be new to the record store when `drive` starts because `drive` commits each cursor
 /// as new. `push` appends to the intake that `ports.intake` reads. `host` returns elapsed time from one monotonic
 /// origin; the age comes from the record store's timestamps. A workload may be a prefix of the generated list,
@@ -381,20 +408,7 @@ pub fn drive(
     push: &dyn Fn(&SourceId, &Arrival) -> Result<Position, PortError>,
     host: &dyn Fn() -> Duration,
 ) -> Result<Reading, Error> {
-    if workload
-        .deliveries
-        .first()
-        .is_none_or(|first| first.source != 0)
-    {
-        return Err(Error::Start);
-    }
-    if let Some(delivery) = workload
-        .deliveries
-        .iter()
-        .position(|delivery| delivery.source >= SOURCES)
-    {
-        return Err(Error::Source { delivery });
-    }
+    shape(workload)?;
     let mut pushed = [None; SOURCES];
     for delivery in &workload.deliveries {
         let source = &workload.sources[delivery.source];
@@ -403,7 +417,7 @@ pub fn drive(
     let created = ports.record_store.now().map_err(Error::Clock)?;
     let mut cursors = Transaction::new();
     for (source, id) in workload.sources.iter().enumerate() {
-        let scope = workload.scopes[source / 2];
+        let scope = workload.scopes[source / PER_COMPARTMENT];
         let cursor = SourceCursor::new(
             id.clone(),
             STALE_AFTER_MS,
@@ -432,17 +446,17 @@ pub fn drive(
     if h1 < h0 || h2 < h1 || h2 == h0 {
         return Err(Error::Interval);
     }
+    let (total, after_first) = (h2 - h0, h2 - h1);
 
-    let mut pending = Vec::with_capacity(SOURCES);
+    let mut health = Vec::with_capacity(SOURCES);
     for source in &workload.sources {
-        let health = kernel.intake_health(source).map_err(Error::Health)?;
-        pending.push(health.oldest_pending_at);
+        health.push(kernel.intake_health(source).map_err(Error::Health)?);
     }
 
-    outcomes[0].stored.splice(0..0, first.stored);
-    outcomes[0].duplicates += first.duplicates;
-    let stored = outcomes.iter().map(|o| o.stored.len()).sum::<usize>();
-    let duplicates = outcomes.iter().map(|o| o.duplicates).sum::<usize>();
+    let mut taken: Vec<usize> = outcomes.iter().map(|o| o.stored.len()).collect();
+    taken[0] += first.stored.len();
+    let stored = taken.iter().sum::<usize>();
+    let duplicates = first.duplicates + outcomes.iter().map(|o| o.duplicates).sum::<usize>();
     if (stored, duplicates) != (workload.distinct(), workload.duplicates()) {
         return Err(Error::Counts { stored, duplicates });
     }
@@ -460,15 +474,22 @@ pub fn drive(
                 return Err(Error::Unacknowledged { source });
             }
         } else {
-            let took = !outcome.stored.is_empty() || outcome.duplicates > 0;
+            let took = taken[source] > 0 || outcome.duplicates > 0;
             if took || !read.arrivals().is_empty() {
                 return Err(Error::Undelivered { source });
             }
         }
+        if health[source].pending != taken[source] {
+            return Err(Error::Pending {
+                source,
+                pending: health[source].pending,
+                stored: taken[source],
+            });
+        }
     }
-    let oldest = pending
-        .into_iter()
-        .flatten()
+    let oldest = health
+        .iter()
+        .filter_map(|answer| answer.oldest_pending_at)
         .min()
         .ok_or(Error::NoPending)?;
     let millis = end
@@ -476,15 +497,15 @@ pub fn drive(
         .checked_sub(oldest.as_millis())
         .ok_or(Error::Behind { end, oldest })?;
     let age = Duration::from_millis(millis);
-    let low = (h2 - h1).saturating_sub(SLACK);
-    let high = (h2 - h0).saturating_add(SLACK);
+    let low = after_first.saturating_sub(SLACK);
+    let high = total.saturating_add(SLACK);
     if age < low || age > high {
         return Err(Error::Age { age, low, high });
     }
     Ok(Reading {
         stored,
         duplicates,
-        burst_intake: stored as f64 / (h2 - h0).as_secs_f64(),
+        burst_intake: stored as f64 / total.as_secs_f64(),
         oldest_pending_age: millis as f64 / 1_000.0,
     })
 }
@@ -508,7 +529,9 @@ pub use disk::{bench, on_disk, remove};
 
 #[cfg(feature = "intake-spool")]
 mod disk {
+    use std::fmt;
     use std::fs::{self, DirBuilder, Permissions};
+    use std::io::{self, ErrorKind, Write};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::path::Path;
     use std::process::ExitCode;
@@ -530,6 +553,9 @@ mod disk {
     const STORES: &str = "stores";
 
     pub fn on_disk(dir: &Path, workload: &Workload) -> Result<Reading, Error> {
+        let run = |error: io::Error| Error::Run(error.kind());
+        let dir = stores::resolve(dir).map_err(run)?;
+        stores::private_root(&dir, false).map_err(run)?;
         let now = system_clock();
         let spool = IntakeSpool::create(&dir.join(SPOOL), now).map_err(Error::Spool)?;
         let spool = Arc::new(spool);
@@ -548,7 +574,7 @@ mod disk {
     }
 
     pub fn remove(dir: &Path, workload: &Workload) -> Result<(), Error> {
-        let removed = || -> std::io::Result<()> {
+        let removed = || -> io::Result<()> {
             let dir = stores::resolve(dir)?;
             let spool = dir.join(SPOOL);
             stores::directories(&[&dir, &spool])?;
@@ -563,29 +589,151 @@ mod disk {
         removed().map_err(|error| Error::Cleanup(error.kind()))
     }
 
+    enum Failure {
+        Burst(Error),
+        Measure,
+        Dir(ErrorKind),
+        Figure,
+        Output(ErrorKind),
+    }
+
+    impl From<Error> for Failure {
+        fn from(error: Error) -> Self {
+            Self::Burst(error)
+        }
+    }
+
+    impl fmt::Display for Failure {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Burst(error) => error.fmt(f),
+                Self::Measure => f.write_str("the measure is none of the burst's"),
+                Self::Dir(kind) => write!(f, "making the run's directory: {kind}"),
+                Self::Figure => f.write_str("the reading gives no figure for the measure"),
+                Self::Output(kind) => write!(f, "writing the line: {kind}"),
+            }
+        }
+    }
+
     pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
-        match run(measure, scratch) {
+        let mut out = io::stdout().lock();
+        match run(measure, scratch, &mut out) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("the burst bench failed: {error}");
+            Err(failure) => {
+                let _ = writeln!(io::stderr(), "the burst bench failed: {failure}");
                 ExitCode::FAILURE
             }
         }
     }
 
-    fn run(measure: &str, scratch: &Path) -> Result<(), Error> {
+    fn run(measure: &str, scratch: &Path, out: &mut dyn Write) -> Result<(), Failure> {
         if !MEASURES.contains(&measure) {
-            return Err(Error::Measure);
+            return Err(Failure::Measure);
         }
         let workload = Workload::new(SEED)?;
         let millis = system_clock().as_millis();
         let dir = scratch.join(format!("{measure}-{}-{millis}", std::process::id()));
         let made = DirBuilder::new().mode(0o700).create(&dir);
         made.and_then(|()| fs::set_permissions(&dir, Permissions::from_mode(0o700)))
-            .map_err(|error| Error::Dir(error.kind()))?;
+            .map_err(|error| Failure::Dir(error.kind()))?;
         let reading = on_disk(&dir, &workload)?;
-        let line = line(measure, &reading).ok_or(Error::Figure)?;
-        println!("{line}");
-        remove(&dir, &workload)
+        finish(measure, &reading, out, || remove(&dir, &workload))
+    }
+
+    /// `finish` writes the line, then calls `remove` whether or not the write succeeded.
+    fn finish(
+        measure: &str,
+        reading: &Reading,
+        out: &mut dyn Write,
+        remove: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Failure> {
+        let line = line(measure, reading).ok_or(Failure::Figure)?;
+        let written = writeln!(out, "{line}").and_then(|()| out.flush());
+        let removed = remove();
+        written.map_err(|error| Failure::Output(error.kind()))?;
+        Ok(removed?)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::cell::Cell;
+        use std::io::{self, ErrorKind, Write};
+
+        use super::{Error, Failure, Reading, finish};
+
+        struct Refusing;
+
+        impl Write for Refusing {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        const WHOLE: Reading = Reading {
+            stored: 1_920,
+            duplicates: 640,
+            burst_intake: 531.5,
+            oldest_pending_age: 3.538,
+        };
+
+        #[test]
+        fn the_line_stands_before_a_failed_removal() {
+            let mut out = Vec::new();
+            let calls = Cell::new(0);
+            let failed = finish("burst_intake", &WHOLE, &mut out, || {
+                calls.set(calls.get() + 1);
+                Err(Error::Cleanup(ErrorKind::PermissionDenied))
+            });
+            let refused = Error::Cleanup(ErrorKind::PermissionDenied);
+            assert!(matches!(failed, Err(Failure::Burst(error)) if error == refused));
+            assert_eq!(calls.get(), 1);
+            let text = String::from_utf8(out).expect("the line is text");
+            assert_eq!(
+                text,
+                "tod-measure {\"measure\": \"burst_intake\", \"value\": 531.5}\n"
+            );
+        }
+
+        #[test]
+        fn a_part_reading_writes_nothing_and_keeps_the_run() {
+            let mut out = Vec::new();
+            let calls = Cell::new(0);
+            let part = Reading {
+                stored: 64,
+                ..WHOLE
+            };
+            let failed = finish("oldest_pending_age", &part, &mut out, || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            });
+            assert!(matches!(failed, Err(Failure::Figure)));
+            assert_eq!((calls.get(), out.len()), (0, 0));
+        }
+
+        #[test]
+        fn a_failed_write_still_removes_the_run() {
+            let calls = Cell::new(0);
+            let failed = finish("burst_intake", &WHOLE, &mut Refusing, || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            });
+            assert!(matches!(
+                failed,
+                Err(Failure::Output(ErrorKind::BrokenPipe))
+            ));
+            assert_eq!(calls.get(), 1);
+        }
+
+        #[test]
+        fn making_and_removing_print_apart() {
+            let kind = ErrorKind::NotADirectory;
+            let made = Failure::Dir(kind).to_string();
+            let removed = Failure::Burst(Error::Cleanup(kind)).to_string();
+            assert!(made.starts_with("making") && removed.starts_with("removing"));
+        }
     }
 }

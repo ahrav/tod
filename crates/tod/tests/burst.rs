@@ -9,9 +9,14 @@ mod burst {
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::failure_bundles::{BundleKey, FAILURE_BUNDLE_KIND, FailureBundle};
     use tod_core::ports::intake::{Arrival, COMMIT_BOUND};
-    use tod_core::ports::record_store::{CommitError, Record, RecordKind, RecordStore};
+    use tod_core::ports::record_store::{
+        CommitError, Expect, Record, RecordKind, RecordStore, Transaction,
+    };
     use tod_core::ports::wiring::InMemoryPorts;
-    use tod_core::records::{CompartmentId, ContentHash, Key, Locator, Position, SourceId};
+    use tod_core::records::{
+        CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind, Key,
+        Locator, Position, SourceCursor, SourceId, Timestamp,
+    };
     use tod_kernel::KernelError;
 
     fn workload() -> Workload {
@@ -200,7 +205,11 @@ mod burst {
                         "{acked:?}"
                     );
                 }
-                _ => {}
+                _ => {
+                    assert_eq!(commits, 97, "h2 follows every drain");
+                    let end = Position::new(320).expect("a position");
+                    assert!(acked.iter().all(|&at| at == end), "{acked:?}");
+                }
             }
         };
         let hosts = millis([0, 1_500, 2_500]);
@@ -262,6 +271,8 @@ mod burst {
     fn the_age_stays_inside_the_host_bounds() {
         let cases = [
             (millis([0, 10, 50]), [1, 20, 1], 20),
+            (millis([0, 10, 50]), [1, 37, 1], 37),
+            (millis([0, 10, 50]), [1, 53, 1], 53),
             (millis([0, 10, 50]), [1, 60, 1], 60),
         ];
         for (hosts, steps, age) in cases {
@@ -273,6 +284,18 @@ mod burst {
                 high: Duration::from_millis(52),
             };
             assert_eq!(reading, Err(refused), "an age of {age} ms");
+        }
+        let accepted = [
+            (millis([0, 10, 50]), [1, 38, 1], 0.038),
+            (millis([0, 10, 50]), [1, 52, 1], 0.052),
+            (millis([0, 0, 50]), [1, 50, 1], 0.05),
+            (millis([0, 50, 50]), [1, 20, 1], 0.02),
+        ];
+        for (hosts, steps, age) in accepted {
+            let memory = InMemoryPorts::new(burst::SEED);
+            let reading = timed(&memory, &workload(), hosts, steps, 0, &|_| {});
+            let reading = reading.expect("an age on or inside the bounds gives a reading");
+            assert_eq!(reading.oldest_pending_age, age, "{hosts:?} and {steps:?}");
         }
     }
 
@@ -302,12 +325,15 @@ mod burst {
         far.deliveries[1].source = SOURCES;
         let mut late = whole.clone();
         late.deliveries.retain(|delivery| delivery.source != 0);
-        let mut empty = whole;
+        let mut empty = whole.clone();
         empty.deliveries.clear();
+        let mut alias = whole;
+        alias.sources[7] = alias.sources[6].clone();
         let cases = [
             (far, Error::Source { delivery: 1 }),
             (late, Error::Start),
             (empty, Error::Start),
+            (alias, Error::Alias { slot: 7 }),
         ];
         for (workload, refused) in cases {
             let memory = InMemoryPorts::new(burst::SEED);
@@ -361,19 +387,93 @@ mod burst {
             assert!(!text.contains("sentinel"), "{text}");
         }
         assert_ne!(texts[1], texts[2], "intake and health print apart");
+        assert!(texts[1].starts_with("an intake call"), "{}", texts[1]);
+        assert!(texts[2].starts_with("a health call"), "{}", texts[2]);
         let clock = PortError::new(PortErrorKind::Unavailable, "a clock");
-        assert_ne!(
-            Error::Clock(clock.clone()).to_string(),
-            Error::End(clock).to_string()
-        );
-        #[cfg(feature = "intake-spool")]
-        {
-            let kind = std::io::ErrorKind::NotADirectory;
-            assert_ne!(
-                Error::Dir(kind).to_string(),
-                Error::Cleanup(kind).to_string()
-            );
+        let before = Error::Clock(clock.clone()).to_string();
+        let after = Error::End(clock).to_string();
+        assert!(before.contains("before the cursors' commit"), "{before}");
+        assert!(after.contains("after the last intake"), "{after}");
+    }
+
+    fn pushing(
+        memory: &InMemoryPorts,
+        lift: u64,
+    ) -> impl Fn(&SourceId, &Arrival) -> Result<Position, PortError> {
+        move |source: &SourceId, arrival: &Arrival| {
+            let at = memory.intake().push(source, arrival.clone());
+            Ok(Position::new(at.get() + lift).expect("a position"))
         }
+    }
+
+    #[test]
+    fn each_check_refuses_a_reading() {
+        let host = Cell::new(0_u64);
+        let tick = || {
+            host.set(host.get() + 10);
+            Duration::from_millis(host.get())
+        };
+
+        let mut miscounted = workload();
+        let slot = (1..SLOTS)
+            .find(|&slot| miscounted.deliveries[slot].repeats.is_none())
+            .expect("source 0 holds a second distinct slot");
+        miscounted.deliveries[slot].repeats = Some(0);
+        let memory = InMemoryPorts::new(burst::SEED);
+        let reading = burst::drive(&memory.ports(), &miscounted, &pushing(&memory, 0), &tick);
+        let counts = Error::Counts {
+            stored: 1_920,
+            duplicates: 640,
+        };
+        assert_eq!(reading, Err(counts));
+
+        let memory = InMemoryPorts::new(burst::SEED);
+        let reading = burst::drive(&memory.ports(), &workload(), &pushing(&memory, 1), &tick);
+        assert_eq!(reading, Err(Error::Position { source: 0 }));
+
+        let whole = workload();
+        let memory = InMemoryPorts::new(burst::SEED);
+        let id = whole.sources[3].clone();
+        let scope = whole.scopes[1];
+        let at = Timestamp::from_millis(1_800_000_000_000);
+        let cursor = SourceCursor::new(id.clone(), 1, scope, CompartmentId::of(scope), at);
+        let early = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+        memory
+            .record_store()
+            .commit(early)
+            .expect("the early cursor commits");
+        let reading = burst::drive(&memory.ports(), &whole, &pushing(&memory, 0), &tick);
+        let conflict = Error::Cursors(CommitError::Conflict(Key::SourceCursor(id)));
+        assert_eq!(reading, Err(conflict));
+    }
+
+    #[test]
+    fn an_earlier_pending_event_refuses_a_reading() {
+        let whole = workload();
+        let memory = InMemoryPorts::new(burst::SEED);
+        let at = Timestamp::from_millis(1_800_000_000_000);
+        let key = DeliveryKey::new("burst-earlier-delivery").expect("a delivery key");
+        let event = Event::new(
+            EventId::mint(at, 7).expect("an event id"),
+            DeliveryId::new(whole.sources[0].clone(), key),
+            EventKind::new("earlier").expect("an event kind"),
+            ContentHash::of(b"earlier"),
+            whole.scopes[0],
+            CompartmentId::of(whole.scopes[0]),
+            at,
+        );
+        let earlier = Transaction::new().put(Record::Event(event), Expect::Absent);
+        memory
+            .record_store()
+            .commit(earlier)
+            .expect("the earlier event commits");
+        let reading = timed(&memory, &whole, millis([0, 10, 50]), [1, 45, 1], 0, &|_| {});
+        let refused = Error::Pending {
+            source: 0,
+            pending: 241,
+            stored: 240,
+        };
+        assert_eq!(reading, Err(refused));
     }
 
     #[test]
@@ -439,6 +539,7 @@ mod burst {
 
     #[cfg(feature = "intake-spool")]
     mod disk {
+        use std::collections::BTreeMap;
         use std::fs::{self, DirBuilder, Permissions};
         use std::io::ErrorKind;
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
@@ -453,16 +554,32 @@ mod burst {
 
         use super::workload;
 
+        const PREFIX_STORED: usize = 54;
+        const PREFIX_REPEATED: usize = 10;
+
+        fn private(dir: &Path) {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("the directory is new");
+            fs::set_permissions(dir, Permissions::from_mode(0o700)).expect("the mode is 0700");
+        }
+
         fn new_dir(label: &str) -> PathBuf {
             let millis = tod_store_sqlite::system_clock().as_millis();
             let name = format!("{label}-{}-{millis}", std::process::id());
             let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-            DirBuilder::new()
-                .mode(0o700)
-                .create(&dir)
-                .expect("the case's directory is new");
-            fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("the mode is 0700");
+            private(&dir);
             dir
+        }
+
+        fn plant(file: &Path) {
+            fs::write(file, b"sentinel").expect("the sentinel is written");
+            fs::set_permissions(file, Permissions::from_mode(0o600)).expect("the mode is 0600");
+        }
+
+        fn planted(file: &Path) -> bool {
+            fs::read(file).is_ok_and(|bytes| bytes == b"sentinel")
         }
 
         #[test]
@@ -480,9 +597,8 @@ mod burst {
                 burst::on_disk(&dir, &prefix).expect("the prefix's take-in passes the checks");
             assert_eq!(
                 (reading.stored, reading.duplicates),
-                (prefix.distinct(), prefix.duplicates())
+                (PREFIX_STORED, PREFIX_REPEATED)
             );
-            assert!(prefix.duplicates() > 0, "the prefix holds a duplicate");
             for measure in burst::MEASURES {
                 assert_eq!(
                     burst::line(measure, &reading),
@@ -497,26 +613,33 @@ mod burst {
                     .records
                     .scan(RecordKind::Event)
                     .expect("the events read");
-                assert_eq!(events.len(), prefix.distinct());
+                let source = &prefix.sources[0];
                 let compartment = CompartmentId::of(prefix.scopes[0]);
+                let mut expected: BTreeMap<&str, &[u8]> = BTreeMap::new();
+                for delivery in prefix.deliveries.iter().filter(|d| d.repeats.is_none()) {
+                    let arrival = &delivery.arrival;
+                    expected.insert(arrival.key().as_str(), arrival.payload());
+                }
                 for row in events {
                     let Record::Event(event) = row.into_record() else {
                         panic!("an event scan returns events");
                     };
-                    let delivery = prefix
-                        .deliveries
-                        .iter()
-                        .find(|d| ContentHash::of(d.arrival.payload()) == event.payload_hash)
-                        .expect("each event's payload is a payload of the prefix");
+                    assert_eq!(event.delivery_id.source(), source);
+                    assert_eq!(event.compartment, compartment);
+                    let key = event.delivery_id.key().as_str();
+                    let payload = expected
+                        .remove(key)
+                        .expect("one event for each distinct key");
+                    assert_eq!(event.payload_hash, ContentHash::of(payload));
                     let bytes = stores.blobs.get(compartment, &event.payload_hash);
                     let bytes = bytes.expect("the blob store reads");
-                    assert_eq!(bytes.as_deref(), Some(delivery.arrival.payload()));
+                    assert_eq!(bytes.as_deref(), Some(payload));
                 }
+                assert!(expected.is_empty(), "each distinct key has its event");
                 let spool = IntakeSpool::open(&dir.join("spool")).expect("the spool reopens");
                 let base = spool
                     .last(&prefix.sources[1])
                     .expect("an untouched source reads");
-                let source = &prefix.sources[0];
                 let last = spool.last(source).expect("source 0's last position reads");
                 assert_eq!(last.get(), base.get() + 64, "the spool took 64 appends");
                 assert_eq!(
@@ -530,10 +653,35 @@ mod burst {
         }
 
         #[test]
+        fn on_disk_refuses_a_linked_run_directory() {
+            let mut prefix = workload();
+            prefix.deliveries.truncate(64);
+            let case = new_dir("burst-linked-run");
+            let target = case.join("target");
+            private(&target);
+            let linked = case.join("linked");
+            symlink(&target, &linked).expect("the run link is made");
+            let trailing = PathBuf::from(format!("{}/", linked.display()));
+            for dir in [&linked, &trailing] {
+                let refused = Error::Run(ErrorKind::NotADirectory);
+                assert_eq!(burst::on_disk(dir, &prefix), Err(refused), "{dir:?}");
+            }
+            let entries = fs::read_dir(&target).expect("the target lists");
+            assert_eq!(
+                entries.count(),
+                0,
+                "the target holds no spool and no stores"
+            );
+            fs::remove_file(&linked).expect("the run link is removed");
+            fs::remove_dir(&target).expect("the target is removed");
+            fs::remove_dir(&case).expect("the case's directory is removed");
+        }
+
+        #[test]
         fn a_bench_refuses_a_name_outside_the_burst() {
             let case = new_dir("burst-refusal");
             let scratch = case.join("scratch");
-            fs::create_dir(&scratch).expect("the scratch directory is new");
+            private(&scratch);
             for name in ["", "burst", "burst_intakes", "hot_bytes", "../burst_intake"] {
                 assert_eq!(burst::bench(name, &scratch), ExitCode::FAILURE, "{name:?}");
             }
@@ -560,33 +708,71 @@ mod burst {
         fn remove_refuses_a_linked_run_or_spool_directory() {
             let workload = workload();
             let case = new_dir("burst-links");
+            let store = |run: &Path| run.join("stores").join("records");
+            let spooled = |run: &Path| run.join("spool").join(tod_intake_spool::FILE_NAME);
+            let recorded = |run: &Path| store(run).join(tod_store_sqlite::FILE_NAME);
             let target = case.join("target");
-            let spool = target.join("spool");
-            fs::create_dir(&target).expect("the target is new");
-            fs::create_dir(&spool).expect("the target's spool is new");
-            let sentinel = spool.join(tod_intake_spool::FILE_NAME);
-            fs::write(&sentinel, b"sentinel").expect("the sentinel is written");
+            for dir in [
+                target.clone(),
+                target.join("spool"),
+                target.join("stores"),
+                store(&target),
+            ] {
+                private(&dir);
+            }
+            plant(&spooled(&target));
+            plant(&recorded(&target));
             let run = case.join("run");
-            fs::create_dir(&run).expect("the run is new");
-            symlink(&spool, run.join("spool")).expect("the spool link is made");
+            for dir in [run.clone(), run.join("stores"), store(&run)] {
+                private(&dir);
+            }
+            plant(&recorded(&run));
+            symlink(target.join("spool"), run.join("spool")).expect("the spool link is made");
+            let other = case.join("other");
+            for dir in [other.clone(), other.join("spool")] {
+                private(&dir);
+            }
+            plant(&spooled(&other));
+            symlink(target.join("stores"), other.join("stores")).expect("the store link is made");
             let linked = case.join("linked");
             symlink(&target, &linked).expect("the run link is made");
             let trailing = PathBuf::from(format!("{}/", linked.display()));
-            for dir in [&run, &linked, &trailing] {
+            let sentinels = [
+                spooled(&target),
+                recorded(&target),
+                recorded(&run),
+                spooled(&other),
+            ];
+            for dir in [&run, &other, &linked, &trailing] {
                 let refused = Error::Cleanup(ErrorKind::NotADirectory);
                 assert_eq!(burst::remove(dir, &workload), Err(refused), "{dir:?}");
-                assert_eq!(
-                    fs::read(&sentinel).expect("the sentinel reads"),
-                    b"sentinel"
-                );
+                for sentinel in &sentinels {
+                    assert!(
+                        planted(sentinel),
+                        "{sentinel:?} keeps its bytes after {dir:?}"
+                    );
+                }
             }
-            fs::remove_file(run.join("spool")).expect("the spool link is removed");
-            fs::remove_dir(&run).expect("the run is removed");
-            fs::remove_file(&linked).expect("the run link is removed");
-            fs::remove_file(&sentinel).expect("the sentinel is removed");
-            fs::remove_dir(&spool).expect("the target's spool is removed");
-            fs::remove_dir(&target).expect("the target is removed");
-            fs::remove_dir(&case).expect("the case's directory is removed");
+            for link in [run.join("spool"), other.join("stores"), linked] {
+                fs::remove_file(link).expect("a link is removed");
+            }
+            for sentinel in &sentinels {
+                fs::remove_file(sentinel).expect("a sentinel is removed");
+            }
+            for dir in [
+                store(&run),
+                run.join("stores"),
+                run,
+                other.join("spool"),
+                other,
+                store(&target),
+                target.join("stores"),
+                target.join("spool"),
+                target,
+                case,
+            ] {
+                fs::remove_dir(&dir).expect("a directory is removed");
+            }
         }
     }
 }

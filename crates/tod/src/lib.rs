@@ -116,8 +116,19 @@ mod tests {
             .map(|line| line.split('#').next().unwrap_or_default().trim())
             .filter(|line| !line.is_empty())
             .collect();
+        let table = |header: &str| -> Vec<&str> {
+            let rows = lines.iter().skip_while(|line| **line != header).skip(1);
+            rows.take_while(|line| !line.starts_with('['))
+                .copied()
+                .collect()
+        };
+        let list = |value: &'static str| -> BTreeSet<&'static str> {
+            let items = value.trim().trim_start_matches('[').trim_end_matches(']');
+            let items = items.split(',').map(|item| item.trim().trim_matches('"'));
+            items.filter(|item| !item.is_empty()).collect()
+        };
         assert!(
-            lines.contains(&"autobenches = false"),
+            table("[package]").contains(&"autobenches = false"),
             "automatic bench discovery is on"
         );
         let mut benches = Vec::new();
@@ -147,16 +158,7 @@ mod tests {
                     let (key, value) = line.split_once('=')?;
                     (key.trim() == "required-features").then_some(value)
                 })
-                .map(|value| {
-                    value
-                        .trim()
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .split(',')
-                        .map(|feature| feature.trim().trim_matches('"'))
-                        .filter(|feature| !feature.is_empty())
-                        .collect()
-                })
+                .map(list)
                 .unwrap_or_default();
             let expected: BTreeSet<&str> = match (footprint, read) {
                 (true, _) => ["store-sqlite", "blob-fs"].into(),
@@ -170,20 +172,11 @@ mod tests {
             );
             benches.push(name);
         }
-        let features = lines
-            .iter()
-            .skip_while(|line| **line != "[features]")
-            .skip(1);
-        let defaults = features
-            .take_while(|line| !line.starts_with('['))
+        let defaults = table("[features]")
+            .into_iter()
             .find_map(|line| line.strip_prefix("default = "))
+            .map(list)
             .expect("the manifest's features name the defaults");
-        let defaults: BTreeSet<&str> = defaults
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .split(',')
-            .map(|feature| feature.trim().trim_matches('"'))
-            .collect();
         for feature in ["store-sqlite", "blob-fs", "intake-spool"] {
             assert!(
                 defaults.contains(feature),
