@@ -807,7 +807,14 @@ impl Run {
             core.snapshots = core.snapshots.wrapping_add(1);
             (core.last.replace(Arc::clone(&after)), core.snapshots)
         };
-        let registration = rules.registration.as_ref();
+        // The registration rule judges the applied commit that creates the marked wait.
+        let registration = rules
+            .registration
+            .as_ref()
+            .filter(|(mark, _)| match &mark.verb {
+                Verb::RegisterWait(id) => before.as_deref().is_none_or(|b| b.wait(*id).is_none()),
+                _ => false,
+            });
         let creation = rules
             .step
             .as_ref()
@@ -921,7 +928,8 @@ impl Run {
 }
 
 /// The call rules a change carries: the `commit_step` mark whose first applied commit it is, and the
-/// `register_wait` mark whose own commit it is, with the run's last snapshot at that mark.
+/// `register_wait` mark whose applied commit puts the marked wait, with the run's last snapshot at that mark.
+/// The registration rule applies to the commit that creates the marked wait.
 #[derive(Default)]
 struct Rules {
     step: Option<Mark>,
@@ -1223,7 +1231,7 @@ impl Engine for Run {
                     rules.step = Some(mark.clone());
                 }
                 Verb::RegisterWait(correlation)
-                    if first && puts.contains(&Key::Wait(*correlation)) =>
+                    if applied && puts.contains(&Key::Wait(*correlation)) =>
                 {
                     rules.registration = start.map(|start| (mark.clone(), start));
                 }
@@ -1341,7 +1349,8 @@ pub enum Point<'a> {
         fence: Option<(TaskId, FencingToken)>,
         /// The `commit_step` mark whose first applied commit made the change.
         step: Option<&'a Mark>,
-        /// The `register_wait` mark whose own commit made the change, with the run's last snapshot at the mark.
+        /// The `register_wait` mark whose applied commit created the marked wait in this change, with the run's
+        /// last snapshot at the mark.
         registration: Option<(&'a Mark, &'a Snapshot)>,
     },
     Probe {
