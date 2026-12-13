@@ -8,6 +8,9 @@ mod acceptance {
     mod p5 {
         use std::collections::BTreeSet;
         use std::ffi::OsString;
+        use std::fs::File;
+        use std::io::{PipeReader, PipeWriter, Read, pipe};
+        use std::os::fd::AsRawFd;
         use std::os::unix::ffi::OsStringExt;
         use std::process::{Command, Stdio};
         use std::thread;
@@ -15,7 +18,7 @@ mod acceptance {
         use tod_core::port_error::PortErrorKind;
         use tod_core::ports::runner::{RunEnd, RunPoll, Submitted};
         use tod_core::ports::secrets::{InMemorySecrets, Secret};
-        use tod_core::records::{ScopeId, Timestamp};
+        use tod_core::records::{ContentHash, CorrelationId, ScopeId, Timestamp};
         use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
         use tod_runner_child::wire;
 
@@ -24,6 +27,7 @@ mod acceptance {
         const PREFIX: &str = "acceptance::p5::";
         const CANARY_ENV: &str = "TOD_RUNNER_CHILD_CANARY";
         const FIXED_WORD: &str = "fixed";
+        const GATE: &str = "TOD_RUNNER_CHILD_GATE";
 
         fn case(name: &str) -> String {
             format!("{PREFIX}{name}")
@@ -89,6 +93,8 @@ mod acceptance {
                     peer.stall();
                 }),
                 "flood" => own(|peer, draws| {
+                    let gate = std::env::var_os(GATE).expect("the launch names the gate");
+                    let mut gate = File::open(gate).expect("the peer opens the gate");
                     let mut frames = Vec::new();
                     for request in [
                         peer.report_request(),
@@ -100,7 +106,12 @@ mod acceptance {
                         );
                     }
                     peer.write_raw(&frames);
-                    peer.stall();
+                    let _ = gate.read(&mut [0]);
+                    let replies: Vec<u8> =
+                        (0..2).filter_map(|_| peer.read_raw()).flatten().collect();
+                    let digest = ContentHash::of(&replies);
+                    peer.send(&RunRequest::ModelCall(digest.as_bytes().to_vec()));
+                    peer.drain();
                 }),
                 "host" => Part::Host(Box::new(move || allowlist_host(seed))),
                 other => panic!("no role is named {other}"),
@@ -378,9 +389,6 @@ mod acceptance {
         fn peer_ignoring_stop_is_killed_and_reaped() {
             peer::play(roles);
             let seed = peer::seed();
-            let mut draws = Draws::new(seed);
-            let first_frame = draws.within(1024, 4096);
-            let second_body = draws.within(MAX_FRAME_BODY_LEN - 1023, MAX_FRAME_BODY_LEN);
             let name = case("peer_ignoring_stop_is_killed_and_reaped");
             let stopped = RunPoll::Ended(RunEnd::Stopped);
 
@@ -409,8 +417,72 @@ mod acceptance {
             );
             assert_eq!(host.stop(run), Ok(()), "a second stop is Ok");
 
-            host.0.set_launch(peer::launch(&name, "flood", seed, GRACE));
             let run = run_id(2);
+            let flood = flood_until_blocked(&host, &name, seed, run);
+            assert_eq!(
+                host.stop(run),
+                Ok(()),
+                "stop on a writer blocked in its write is Ok"
+            );
+            assert!(
+                peer::gone(flood.report.pid),
+                "the stopped peer's id is gone from /proc"
+            );
+            assert_eq!(
+                host.poll(run),
+                Ok(stopped),
+                "no request of the stopped run is handed over"
+            );
+            drop(flood.gate);
+
+            let run = run_id(3);
+            let flood = flood_until_blocked(&host, &name, seed, run);
+            drop(flood.gate);
+            let mut draws = Draws::new(seed);
+            let _ = drawn_request(&mut draws);
+            assert_eq!(
+                host.awaited(run),
+                RunPoll::Asked {
+                    seq: 3,
+                    request: drawn_request(&mut draws),
+                },
+                "request 3 follows once the peer reads the blocked reply 2"
+            );
+            assert_eq!(
+                host.answer(run, 3, RunReply::Stepped),
+                Ok(()),
+                "answer 3 is accepted"
+            );
+            let digest = ContentHash::of(&flood.replies);
+            assert_eq!(
+                host.awaited(run),
+                RunPoll::Asked {
+                    seq: 4,
+                    request: RunRequest::ModelCall(digest.as_bytes().to_vec()),
+                },
+                "the peer reads reply 1 and the blocked reply 2 whole and in order"
+            );
+            assert_eq!(host.stop(run), Ok(()), "stop on the run is Ok");
+            assert!(
+                peer::gone(flood.report.pid),
+                "the stopped peer's id is gone from /proc"
+            );
+        }
+
+        struct Flood {
+            report: Report,
+            replies: Vec<u8>,
+            gate: (PipeReader, PipeWriter),
+        }
+
+        fn flood_until_blocked(host: &Host, name: &str, seed: u64, run: CorrelationId) -> Flood {
+            let mut draws = Draws::new(seed);
+            let first_frame = draws.within(1024, 4096);
+            let second_body = draws.within(MAX_FRAME_BODY_LEN - 1023, MAX_FRAME_BODY_LEN);
+            let gate = pipe().expect("a gate pipe");
+            let path = format!("/proc/{}/fd/{}", std::process::id(), gate.0.as_raw_fd());
+            host.0
+                .set_launch(peer::launch(name, "flood", seed, GRACE).env(GATE, path));
             assert_eq!(host.submit(run), Ok(Submitted::New), "a fresh id is new");
             let first = host.awaited(run);
             let report = Report::of(&first);
@@ -426,8 +498,12 @@ mod acceptance {
                     "request 1 waits for its answer alone"
                 );
             }
-            let reply = model_reply(first_frame - wire::HEADER_LEN);
-            assert_eq!(host.answer(run, 1, reply), Ok(()), "answer 1 is accepted");
+            let first_reply = model_reply(first_frame - wire::HEADER_LEN);
+            assert_eq!(
+                host.answer(run, 1, first_reply.clone()),
+                Ok(()),
+                "answer 1 is accepted"
+            );
             let unasked = |seq: u64| {
                 matches!(
                     host.answer(run, seq, RunReply::Stepped),
@@ -450,8 +526,9 @@ mod acceptance {
                 },
                 "request 2 is the peer's second frame, whole"
             );
+            let second_reply = model_reply(second_body);
             assert_eq!(
-                host.answer(run, 2, model_reply(second_body)),
+                host.answer(run, 2, second_reply.clone()),
                 Ok(()),
                 "answer 2 returns while the peer reads nothing"
             );
@@ -471,20 +548,15 @@ mod acceptance {
                 unasked(3),
                 "an answer under the number of a request that waits behind an unwritten reply is Refused"
             );
-            assert_eq!(
-                host.stop(run),
-                Ok(()),
-                "stop on a writer blocked in its write is Ok"
-            );
-            assert!(
-                peer::gone(report.pid),
-                "the stopped peer's id is gone from /proc"
-            );
-            assert_eq!(
-                host.poll(run),
-                Ok(stopped),
-                "no request of the stopped run is handed over"
-            );
+            let replies = [first_reply, second_reply]
+                .iter()
+                .flat_map(|reply| wire::reply_frame(reply).expect("a reply fits one frame"))
+                .collect();
+            Flood {
+                report,
+                replies,
+                gate,
+            }
         }
     }
 }
