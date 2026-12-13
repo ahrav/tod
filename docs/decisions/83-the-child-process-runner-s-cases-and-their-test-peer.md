@@ -17,9 +17,8 @@ a peer with signal 9 ends the process that calls it. The support file names no i
 
 Every port call of an acceptance case runs on a helper thread under a hang guard of 20 seconds, and a paced
 wait polls at 1 ms up to 20,000 idle polls, the same span; the guard turns a call that a wrong adapter blocks
-into a failed case and holds no time the case asserts, two orders of magnitude above the 200 ms grace of every
-launch but the one whose grace is ten hang guards, which
-`83-the-child-process-runner-s-cases-hold-the-grace-the-working.md` records. No case makes a file or a directory; every child a case starts is reaped by the end sequence, in a `stop`,
+into a failed case and holds no time the case asserts, two orders of magnitude above the grace of every launch
+that a case starts, 200 ms at most. No case makes a file or a directory; every child a case starts is reaped by the end sequence, in a `stop`,
 the poll or `answer` that first observes an end, the `answer` that refuses a reply, or the drop of its adapter
 value, and the conformance case and `tests/child.rs` read `/proc` for the children of the test
 process; `tests/child.rs` also shows that the poll which observes a peer's exit reaps it with no `stop`. The

@@ -34,25 +34,44 @@ kill. The `answer` that refuses a reply
 records `Broken` under the same lock that judged its number, so a second answer under that number finds the run
 ended. Where the first cause is `Stopped` and the writer has yet to take an accepted reply, the input stays open
 for that one frame and the writer closes it behind the write; the grace's kill ends a write that a child does
-not read. Every other end drops a reply the writer has yet to take. The drop of the adapter value closes every
-run before it reaps any, so the graces of its runs pass side by side. A refused kill of a child that still runs
-returns at once: `stop` answers `Unavailable` with the system's error number, the child stays with the run, and
-the next call of the end sequence tries again; a caller that waited for the reap wakes and tries itself. The poll
-that observes the end answers `Unavailable` in that case, and the `answer` that finds the run ended still
-answers `Refused` with a detail that names the failed end; a failed start and the drop end their children as far
-as the system lets them. Only an exit code or a terminating signal counts as the child's collection, so a
-traced child's stop status leaves the run unreaped and `stop` answers `Unavailable`. Where the writer is inside a write, the input closes when the kill ends that
-write. The sequence waits on neither thread: each thread returns once the child's pipe ends or the run's end
-reaches it. A port call that finds another call's end sequence at work waits for its reap, so every `stop` that
-returns `Ok` has reaped the child. The grace blocks one port call, so a caller keeps it under a third of the lease
-term. A start whose reader or writer thread fails to begin ends its child with no grace, since the child
-holds no request yet and the launch's lock stands across the start. Where the wait for the child's status
-reports that no such child stands, the end sequence sends no kill, so a process id that the system reaped and
-gave to another process before that wait receives no signal. The kill after the last status wait signals the
-child by its process id, so the host leaves the collection of the adapter's children to the adapter for their
-whole lives: it keeps the default action of `SIGCHLD`, with no `SA_NOCLDWAIT`, and runs no other waiter on them. A failed write reads as a write error, and so as `Exited`, in a
-host that ignores the signal of a broken pipe, as the Rust runtime sets by default for a binary's `main`; a
-host that restores that signal's default action ends itself at such a write.
+not read. Every other end drops a reply the writer has yet to take. Where the writer is inside a write, the
+input closes when the kill ends that write. The sequence waits on neither pipe thread: each thread returns once
+the child's pipe ends or the run's end reaches it.
+
+One end attempt takes at most 10,000 ms, `END_BOUND`, a third of the lease term `LEASE_TERM_MS` of the core and the
+specification's working figure for a caller's step: the grace, then `REAP_BOUND`, 2,000 ms, for the kill and the
+reap. A launch refuses a grace above 8,000 ms, `MAX_GRACE`, with `Refused` when the grace is set, so no grace
+reaches a start that the bound does not hold. The reap bound is the lead's figure: a killed child exits once the
+kernel delivers the signal, a bound in seconds also covers a child whose exit waits out a short uninterruptible
+sleep, and it leaves the grace four times the default of 2 seconds. The attempt holds one deadline, the grace's end
+plus the reap bound; behind the kill it reads the child's status at a pace of 1 ms and judges the deadline ahead of
+each read. Where the child stands at the deadline, the call answers `Unavailable` and the killed child goes to a
+reaper thread of the adapter, which waits for its exit, so the process is reaped with no further port call; the one
+caller of `stop` on the way to the default branch, the worker of ticket 82, drops the result of its `stop` and
+seeks again. A later `poll` or `stop` reads what that thread left: `Unavailable` before the reap and the run's end
+behind it, with no new grace and no second kill. A port call that finds another call's end attempt at work returns
+with that attempt, by its deadline, and makes no attempt of its own, so every `stop` that returns `Ok` has reaped
+the child. The drop of the adapter value closes every run before it ends any and counts each run's deadlines from
+the drop's start, so the graces of its runs pass side by side and the drop holds one end bound; a reaper thread
+finishes its wait after the drop. Only the first attempt of a run waits out the grace.
+
+A refused kill of a child that still runs ends the attempt at once: the call answers `Unavailable` with the
+system's error number and the child stays with the run, and a later call waits no grace, sends the kill and ends
+inside the reap bound. A refused status wait ends the attempt the same way, and a later call sends the kill only
+where no attempt sent one. A reaper thread that fails to start leaves the killed child with the run for a later
+call's status read, as a start does where its pipe threads fail to begin. The poll that observes the end answers
+`Unavailable` in each of these cases, and the `answer` that finds the run ended still answers `Refused` with a
+detail that names the failed end; a failed start and the drop end their children as far as the system lets them.
+Only an exit code or a terminating signal counts as the child's collection, so a traced child's stop status leaves
+the run unreaped and `stop` answers `Unavailable`. A start whose reader or writer thread fails to begin ends its
+child with no grace, since the child holds no request yet and the launch's lock stands across the start. Where the
+wait for the child's status reports that no such child stands, the end sequence sends no kill, so a process id that
+the system reaped and gave to another process before that wait receives no signal. The kill after the last status
+wait signals the child by its process id, so the host leaves the collection of the adapter's children to the
+adapter for their whole lives: it keeps the default action of `SIGCHLD`, with no `SA_NOCLDWAIT`, and runs no other
+waiter on them. A failed write reads as a write error, and so as `Exited`, in a host that ignores the signal of a
+broken pipe, as the Rust runtime sets by default for a binary's `main`; a host that restores that signal's default
+action ends itself at such a write.
 
 The child's shell `exec`s the peer in the cases, so the run's one process is the child itself; a descendant of
 the child that holds its pipes stays outside what the end sequence reaps, as the issue's list of what no case

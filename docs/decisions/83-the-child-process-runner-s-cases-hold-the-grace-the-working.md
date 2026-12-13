@@ -5,18 +5,19 @@ A run of planted defects against the cases of `tod-runner-child` left defects th
 that a case met with a hang. Each of them inside the ticket's claims now has a check, and each check was run
 against its defect.
 
-The end sequence's grace. `tests/child.rs` starts a peer under a grace of ten hang guards. The peer holds a
+The end sequence's grace. `tests/child.rs` starts a peer under the cases' grace of 200 ms. The peer holds a
 helper process, `/bin/sh -c 'exec sleep 30 3>&-'`, names the helper's id in request 2, sends request 3 once
-it read reply 2, and 100 paced sleeps of 1 ms behind its input's end kills and collects the helper before it
-exits. The case stops the run with request 3 handed over, so no reply is in flight at the stop: with one in
-flight the writer closes the input behind its write, which hid an end sequence that leaves the input open in a
-run of the planted defects under load. `stop` returns inside the hang guard with the peer's id and the
-helper's id gone from `/proc`. An adapter that leaves the child's input open waits out the grace and fails the
-guard. An adapter that kills inside the grace leaves the helper, which only a living peer ends; the port shows
-no exit status, so the helper is what a kill leaves to observe. That second catch rests on the host's kill
-reaching the peer before the peer's own kill of its helper, which the peer's paced sleeps hold back; the case
-passes without them, since the grace stands far above them. The helper ends by itself after 30 seconds where a
-wrong adapter orphans it.
+it read reply 2, and 20 paced sleeps of 1 ms behind its input's end, a tenth of the grace, kills and collects the
+helper before it exits. The case stops the run with request 3 handed over, so no reply is in flight at the stop:
+with one in flight the writer closes the input behind its write, which hid an end sequence that leaves the input
+open in a run of the planted defects under load. `stop` returns `Ok` with the peer's id and the helper's id gone
+from `/proc`. An adapter that leaves the child's input open kills the peer at the grace's end, and an adapter
+that kills inside the grace kills it at the close; each leaves the helper, which only a living peer ends. The
+port shows no exit status, so the helper is what a kill leaves to observe. The catch of a kill inside the grace
+rests on the host's kill reaching the peer before the peer's own kill of its helper, which the peer's paced
+sleeps hold back, and a correct adapter's grace stands ten times above them. The helper ends by itself after 30
+seconds where a wrong adapter orphans it. The leg ran under a grace of ten hang guards until the launch's bound
+of 8,000 ms, which `83-the-child-process-runner-s-threads-and-its-end-sequence.md` records, refused such a grace.
 
 The child's place. A peer's report gains the link target of its working directory and its process group from
 `/proc`, and the host role of `child_gets_the_allowlist_alone` compares both with its own, since the child keeps

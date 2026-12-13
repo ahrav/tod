@@ -64,8 +64,11 @@ pub trait Runner: Send + Sync {
 
     /// `poll` never waits for a request: `Idle` while the run lives and the peer has asked nothing new, `Asked`
     /// with the outstanding request, or `Ended` with the first cause. An adapter whose run holds a process ends it
-    /// inside the poll that first observes the end, and a poll beside another call's end waits for that end to
-    /// finish. Its errors carry the kinds `Unavailable` and `Refused` alone.
+    /// inside the poll that first observes the end, and a poll beside another call's end returns with that end. A
+    /// call that ends a process-backed run returns within one bound that the adapter states (10,000 ms for the
+    /// child-process runner) and answers `Unavailable` where the reap has not finished by then; the adapter
+    /// finishes the reap, and a later call reads the end. Its errors carry the kinds `Unavailable` and `Refused`
+    /// alone.
     fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError>;
 
     /// `answer` delivers `reply` to the peer once for the outstanding request `seq` and returns `Ok`. While the
@@ -81,8 +84,11 @@ pub trait Runner: Send + Sync {
     /// or `Ended`, whatever that `stop` call returns.
     /// After `stop` returns `Ok`, a successful poll of that run returns `Ended` with the run's first cause.
     /// On an ended run `stop` keeps the first cause and returns `Ok` once any required cleanup is complete.
-    /// For a process-backed run, `stop` waits for a reap already in progress. If the system refuses cleanup,
-    /// `stop` returns `Unavailable` and a later call retries the reap.
+    /// For a process-backed run, `stop` returns with an end already at work and within the adapter's bound for a
+    /// call that ends the run: where the killed process outlasts that bound, `stop` returns `Unavailable`, the
+    /// adapter reaps the process with no second kill, and a later call reads the end. If the system refuses the
+    /// kill, `stop` returns `Unavailable` and the process stays with the run; a later call sends the kill with no
+    /// new grace, inside the adapter's bound for the kill and the reap.
     /// For an id with no accepted work, `stop` returns an error of kind `Refused` and the id stays free.
     fn stop(&self, run: CorrelationId) -> Result<(), PortError>;
 }
