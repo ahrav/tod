@@ -38,6 +38,14 @@ fn text<T>(make: impl FnOnce(&str) -> Result<T, crate::records::TextError>, text
     make(text).expect("a valid literal text")
 }
 
+fn text_of_row<T>(
+    row: &str,
+    make: impl FnOnce(&str) -> Result<T, crate::records::TextError>,
+    text: &str,
+) -> T {
+    make(text).unwrap_or_else(|refusal| panic!("{row} refuses {text:?}: {refusal}"))
+}
+
 // Each golden id differs from its byte reversal, so the goldens detect a reversed id encoding.
 fn scope_id() -> ScopeId {
     ScopeId::from_bytes(*b"Scope id 0000001")
@@ -503,7 +511,7 @@ fn scope_golden_by_hand() {
         .concat(),
         &[0xac, 0x02],                   // budget.cap: 300 as a two-byte varint
         &[&[6][..], b"builds"].concat(), // name: a label with its length
-        &[&[2, 2][..], b"CI", &[7], b"nightly"].concat(), // aliases: 2 members, sorted by their bytes
+        &[&[2, 2][..], b"CI", &[7], b"nightly"].concat(), // aliases: 2 members, sorted by their texts
         &[&[1, 21][..], b"Keep the build green."].concat(), // purpose: Some, then the text with its length
         &[1],                                               // state: Archived, variant 1
         b"Scope id 0000001",                                // scope
@@ -1107,13 +1115,6 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
     }
 }
 
-/// The member counts of an `Authority`'s read set and publish set, read from its stored form as two lists.
-fn authority_sizes(authority: &Authority) -> Vec<usize> {
-    let (read, publish): (Vec<CompartmentId>, Vec<DestinationId>) =
-        whole(&stored(authority)).expect("an authority's sets read back as two lists");
-    vec![read.len(), publish.len()]
-}
-
 /// Whether each optional field of `record` is set, and the length of each list, in field order, with an
 /// `Authority`'s two sets and an `AliasSet` counted as lists. Each pattern
 /// names every field, so a field added to a record fails the build here until it is listed as an option, a
@@ -1134,10 +1135,14 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             compartment: _,
             created_at: _,
             schema_version: _,
-        }) => (
-            vec![parent.is_some(), purpose.is_some()],
-            [authority_sizes(authority), vec![aliases.iter().count()]].concat(),
-        ),
+        }) => {
+            let (read, publish): (Vec<CompartmentId>, Vec<DestinationId>) =
+                whole(&stored(authority)).expect("an authority's sets read back as two lists");
+            (
+                vec![parent.is_some(), purpose.is_some()],
+                vec![read.len(), publish.len(), aliases.iter().count()],
+            )
+        }
         Record::Event(Event {
             id: _,
             delivery_id: _,
@@ -1711,11 +1716,13 @@ fn stored<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
 fn each_text_type_refuses_an_invalid_value_beside_one_at_its_bound() {
     macro_rules! bounded {
         ($($name:ident),+) => {$(
+            let row = stringify!($name);
             let longest = "x".repeat($name::MAX_LEN);
-            assert_eq!(whole::<$name>(&stored(&longest)), Ok(text($name::new, &longest)));
-            assert_eq!(stored(&text($name::new, &longest)), stored(&longest));
+            let kept = text_of_row(row, $name::new, &longest);
+            assert_eq!(whole::<$name>(&stored(&longest)), Ok(kept.clone()), "{row}");
+            assert_eq!(stored(&kept), stored(&longest), "{row}");
             for refused in [String::new(), "x".repeat($name::MAX_LEN + 1)] {
-                assert_eq!(whole::<$name>(&stored(&refused)), Err(FormError::InvalidValue));
+                assert_eq!(whole::<$name>(&stored(&refused)), Err(FormError::InvalidValue), "{row}");
             }
         )+};
     }
@@ -1723,7 +1730,8 @@ fn each_text_type_refuses_an_invalid_value_beside_one_at_its_bound() {
         ($($name:ident),+) => {$(
             bounded!($name);
             for refused in ["Finding", "a b", "caf\u{e9}"] {
-                assert_eq!(whole::<$name>(&stored(refused)), Err(FormError::InvalidValue));
+                let read = whole::<$name>(&stored(refused));
+                assert_eq!(read, Err(FormError::InvalidValue), "{} {refused:?}", stringify!($name));
             }
         )+};
     }
@@ -1731,16 +1739,18 @@ fn each_text_type_refuses_an_invalid_value_beside_one_at_its_bound() {
     macro_rules! opaque {
         ($($name:ident),+) => {$(
             bounded!($name);
-            assert_eq!($name::MAX_LEN % 2, 0, "two-byte characters fill the bound");
+            let row = stringify!($name);
+            assert_eq!($name::MAX_LEN % 2, 0, "two-byte characters fill the bound of {row}");
             let at_bound = "\u{e9}".repeat($name::MAX_LEN / 2);
-            assert_eq!(at_bound.len(), $name::MAX_LEN);
-            assert_eq!(whole::<$name>(&stored(&at_bound)), Ok(text($name::new, &at_bound)));
+            assert_eq!(at_bound.len(), $name::MAX_LEN, "{row}");
+            let kept = text_of_row(row, $name::new, &at_bound);
+            assert_eq!(whole::<$name>(&stored(&at_bound)), Ok(kept), "{row}");
             let over = format!("{at_bound}x");
-            assert_eq!(whole::<$name>(&stored(&over)), Err(FormError::InvalidValue));
+            assert_eq!(whole::<$name>(&stored(&over)), Err(FormError::InvalidValue), "{row}");
             // The `x` prefix puts byte `MAX_LEN` of the text inside a character.
             let across = format!("x{at_bound}");
-            assert!(!across.is_char_boundary($name::MAX_LEN));
-            assert_eq!(whole::<$name>(&stored(&across)), Err(FormError::InvalidValue));
+            assert!(!across.is_char_boundary($name::MAX_LEN), "{row}");
+            assert_eq!(whole::<$name>(&stored(&across)), Err(FormError::InvalidValue), "{row}");
         )+};
     }
     labels!(
@@ -1794,16 +1804,17 @@ fn each_label_type_reads_its_39_bytes_and_refuses_every_other_ascii_byte() {
     assert_eq!(allowed.len(), 39);
     macro_rules! labels {
         ($($name:ident),+) => {$(
-            let whole_set = text($name::new, allowed);
-            assert_eq!(whole::<$name>(&stored(allowed)), Ok(whole_set.clone()));
-            assert_eq!(stored(&whole_set), stored(allowed));
+            let row = stringify!($name);
+            let whole_set = text_of_row(row, $name::new, allowed);
+            assert_eq!(whole::<$name>(&stored(allowed)), Ok(whole_set.clone()), "{row}");
+            assert_eq!(stored(&whole_set), stored(allowed), "{row}");
             for byte in 0..=127u8 {
                 let label = format!("a{}a", char::from(byte));
                 let read = whole::<$name>(&stored(label.as_str()));
                 if allowed.as_bytes().contains(&byte) {
-                    assert_eq!(read.as_ref().map($name::as_str), Ok(label.as_str()));
+                    assert_eq!(read.as_ref().map($name::as_str), Ok(label.as_str()), "{row} {label:?}");
                 } else {
-                    assert_eq!(read, Err(FormError::InvalidValue), "{label:?}");
+                    assert_eq!(read, Err(FormError::InvalidValue), "{row} {label:?}");
                 }
             }
         )+};
@@ -2129,6 +2140,23 @@ fn a_stored_alias_set_is_bounded_sorted_and_free_of_repeats() {
     let expected: &[u8] = &[&[2, 2][..], b"CI", &[7], b"nightly"].concat();
     assert_eq!(stored(&one), expected);
     assert_eq!(stored(&other), expected);
+    // `aa` stands before `b` by text and behind it by its length-prefixed bytes.
+    let by_text: &[u8] = &[2, 2, b'a', b'a', 1, b'b'];
+    let pair = AliasSet::new([alias("b"), alias("aa"), alias("b")]).unwrap();
+    assert_eq!(stored(&pair), by_text);
+    let Record::Scope(mut paired) = plain(RecordKind::Scope) else {
+        unreachable!("plain(Scope) is a scope");
+    };
+    paired.aliases = pair;
+    assert_eq!(
+        decode(RecordKind::Scope, &plain_scope_with(by_text, &[0])),
+        Ok(Record::Scope(paired))
+    );
+    let by_length = plain_scope_with(&[2, 1, b'b', 2, b'a', b'a'], &[0]);
+    assert_eq!(
+        decode(RecordKind::Scope, &by_length),
+        Err(FormError::NotCanonical)
+    );
     // `alias 00` to `alias 16` stand in ascending byte order.
     let names: Vec<String> = (0..17).map(|i| format!("alias {i:02}")).collect();
     let Record::Scope(mut sixteen) = plain(RecordKind::Scope) else {
@@ -2172,6 +2200,11 @@ fn a_stored_purpose_reads_as_its_type_judges_it() {
     let two_lines = with(&[&[1][..], &stored("two\nlines")].concat());
     assert_eq!(
         decode(RecordKind::Scope, &two_lines),
+        Err(FormError::InvalidValue)
+    );
+    let tagged = with(&[&[1][..], &stored("a\u{e0001}b")].concat());
+    assert_eq!(
+        decode(RecordKind::Scope, &tagged),
         Err(FormError::InvalidValue)
     );
     let kept = " \u{5d0}e\u{301} ";

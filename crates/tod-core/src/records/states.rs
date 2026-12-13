@@ -71,12 +71,12 @@ pub enum EventStatus {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 /// The state of a scope. A write may set either state; no rule orders the two, and neither changes what the
-/// scope grants.
+/// scope grants. The kernel claims, runs and sends tasks identically for `Active` and `Archived` scopes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScopeState {
     /// In use.
     Active,
-    /// Kept for its record.
+    /// Marked as retired; the kernel's verbs treat it as `Active`.
     Archived,
 }
 

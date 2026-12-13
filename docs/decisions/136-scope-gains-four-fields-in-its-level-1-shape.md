@@ -29,7 +29,10 @@ A decode runs the set's checking conversion from a list: a stored list of more t
 `FormError::InvalidValue`, and a stored list out of order or with a repeat is `FormError::NotCanonical`, as an
 authority's sets are. So 17 stored members of which 16 are distinct are `NotCanonical`. Weighed: a plain list
 with the count bound in the scope's well-formedness rule, about 30 lines less; a seventeenth alias would then
-make the scope's whole chain ill-formed, so a naming field would take authority away.
+make the scope's whole chain ill-formed, so a naming field would take authority away. The type offers
+`AliasSet::empty()`, `AliasSet::new`, its members in ascending byte order through `iter` and the bound
+`MAX_MEMBERS`. The specification's decision 1 also names the set's length; the type leaves it out for now, since
+no production code of this increment reads a scope's aliases, and the first reader that needs a length adds it.
 
 `Purpose` is written by hand, since the bounded-text definition checks the bound alone. Its constructor and its
 decode's conversion judge the text empty (`TextError::Empty`), then its length in bytes against 256
@@ -52,7 +55,7 @@ purpose it stored.
 lines: `Active`, then `Archived`, stored by declaration order as variants 0 and 1. A later variant is only
 appended. Weighed: a flag or an optional time, neither of which takes a third state under the same field line.
 No code of this increment reads `state`, `aliases` or `purpose`, and a write may set either state; what an
-archived scope may do is a later package's.
+archived scope may do is package 11's.
 
 The fields grant nothing. `Scope::new` keeps its five parameters and gives the nine values it gave before;
 `Scope` gains no method; `Scope::is_well_formed` keeps its body; `decode` checks no rule between the four
@@ -75,6 +78,9 @@ default scope's body grows by 36 bytes: `20`, the 32 ASCII digits, then `00 00 0
 alone to level 2, with a level for each kind, a frozen copy of the earlier shape and a conversion, at about 70
 production and 190 test lines more and four recorded sentences replaced, to migrate bytes that stand nowhere.
 The change is compatible in neither direction: neither binary is built to read the other's `Scope` body, and
-the workspace holds no fallback read, no second struct of the earlier shape, no conversion and no `serde`
+that holds for every channel that carries one, a runner's record reply among them, since that reply carries the
+stored body (`76-the-frame-s-body-bound-is-the-largest-stored-body-plus-a-rec.md`); a host and its runner peer
+are built from the same change. The workspace holds no fallback read, no second struct of the earlier shape, no
+conversion and no `serde`
 attribute on the new types other than `try_from`. A store file made before the change is deleted, not
 converted.
