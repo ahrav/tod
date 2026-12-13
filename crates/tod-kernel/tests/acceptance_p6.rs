@@ -2273,7 +2273,13 @@ mod acceptance {
                     on_kind.count()
                 };
                 let rests = (rests_on(RecordKind::Link), rests_on(RecordKind::Claim));
-                kept.lock().unwrap().push(rests);
+                let named = |guard: &&Guard| {
+                    matches!(guard, Guard::Check(key, _)
+                        if matches!(key.kind(), RecordKind::Link | RecordKind::Claim))
+                };
+                let named: Vec<Guard> =
+                    transaction.guards().iter().filter(named).cloned().collect();
+                kept.lock().unwrap().push((rests, named));
             });
             let judged_by = |links: &[(Origin, &[u8])]| {
                 let Key::Subject(audited) = world.subject_in(rig.scope, home) else {
@@ -2282,8 +2288,10 @@ mod acceptance {
                 let Key::Subject(check) = world.subject_in(rig.scope, home) else {
                     unreachable!("a subject key")
                 };
+                let mut keys = Vec::new();
                 for &(origin, copy) in links {
                     let id = LinkId::mint(at, rig.draw()).unwrap();
+                    keys.push(Key::Link(id));
                     let kind = LinkKind::new("judges").unwrap();
                     let (scope, compartment) = (rig.scope, home);
                     let link = tod_core::records::Link::new(
@@ -2305,7 +2313,7 @@ mod acceptance {
                 rig.put(Record::Task(Task::new(
                     builder, serves, rig.scope, home, at,
                 )));
-                (audited, kernel.claim(builder).unwrap())
+                (audited, kernel.claim(builder).unwrap(), keys)
             };
             let verify = |audited: SubjectId, copy: &[u8]| {
                 let id = ClaimId::mint(at, rig.draw()).unwrap();
@@ -2318,47 +2326,60 @@ mod acceptance {
                 let copy = ContentHash::of(copy);
                 result.evidence = vec![tod_core::records::EvidenceRef::Blob(copy)];
                 rig.put(Record::Claim(result));
+                Key::Claim(id)
             };
             let finish = |building: &Lease| {
                 let step = Step::new(vec![], vec![], vec![], StepEnd::Finish);
                 kernel.commit_step(building, step)
             };
-            let finished = |building: &Lease, rests: (usize, usize), what: &str| {
+            let finished = |building: &Lease, rests: (usize, usize), rows: &[&Key], what: &str| {
+                let held = |key: &&Key| {
+                    Guard::Check((*key).clone(), Expect::Version(rig.row(key).version()))
+                };
+                let named: Vec<Guard> = rows.iter().map(held).collect();
                 assert_eq!(finish(building), Ok(()), "{what}");
                 assert_eq!(rig.task(building.task).0.state, TaskState::Done);
-                let last = proofs.lock().unwrap().last().copied();
+                let last = proofs.lock().unwrap().last().cloned();
                 assert_eq!(
                     last,
-                    Some(rests),
-                    "{what}: the link rows and result rows the finishing commit checks"
+                    Some((rests, named)),
+                    "{what}: the link rows and result rows the finishing commit checks, by key and version"
                 );
             };
             let unproven = || KernelError::Unproven(tod_kernel::CheckStage::ProtectedCheck);
             let copy = |what: &str| format!("{what} {}", world.draw()).into_bytes();
             let (protected, altered) = (copy("the protected copy"), copy("the altered copy"));
 
-            let (audited, building) =
+            let (audited, building, links) =
                 judged_by(&[(Origin::Owner, &protected), (Origin::Agent, &altered)]);
             let call = || finish(&building);
             assert_refused(observer, caller, &rig.destination, unproven(), call);
-            verify(audited, &protected);
+            let result = verify(audited, &protected);
             let what = "a judges link of the run's own origin judges nothing";
-            finished(&building, (1, 1), what);
+            finished(&building, (1, 1), &[&links[0], &result], what);
 
-            let (audited, building) =
+            let (audited, building, links) =
                 judged_by(&[(Origin::Agent, &altered), (Origin::Owner, &protected)]);
-            verify(audited, &altered);
+            let agents = verify(audited, &altered);
             let call = || finish(&building);
             assert_refused(observer, caller, &rig.destination, unproven(), call);
-            verify(audited, &protected);
+            let result = verify(audited, &protected);
+            assert!(
+                agents < result,
+                "the agent's Verified result sorts ahead of the owner's"
+            );
             let what = "the owner's result lifts the refusal that the agent's Verified result left";
-            finished(&building, (1, 1), what);
+            finished(&building, (1, 1), &[&links[1], &result], what);
 
-            let (audited, building) = judged_by(&[(Origin::Agent, &altered)]);
+            let (audited, building, _) = judged_by(&[(Origin::Agent, &altered)]);
             verify(audited, &altered);
             let what =
                 "a finding whose only judges link is the agent's is not proven by its result";
-            finished(&building, (0, 0), what);
+            finished(&building, (0, 0), &[], what);
+
+            let (_, building, _) = judged_by(&[(Origin::Agent, &altered)]);
+            let what = "a finding whose only judges link is the agent's finishes with no result";
+            finished(&building, (0, 0), &[], what);
         }
 
         #[test]
