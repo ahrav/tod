@@ -9,10 +9,10 @@
 //! A shell sets its own `PWD` from its directory where the variable it received is absent or names another
 //! directory, so the shell's `$PWD` shows nothing of what the runner passed. The stand-in reads the received
 //! value from `/proc/$$/environ`, the environment of its process at its start, and logs `=<value>`, an empty
-//! field where the runner passed no `PWD`, or `unread` on a system without that file. On Linux each case that
-//! holds the received `PWD` fails where the stand-in logs `unread`, with a message that names the missing
-//! reading. On another unix the cases check each call's directory and environment, and the received `PWD` is
-//! unread there.
+//! field where the runner passed no `PWD`, or `unread` on a system without that file. Each case that holds the
+//! received `PWD` compares every field the stand-in read with the root. On Linux it fails where the stand-in
+//! logs `unread`, with a message that names the missing reading; on another unix a field of `unread` goes
+//! unchecked, and the case still checks each call's directory and the rest of its environment.
 #![cfg(unix)]
 
 use std::fs;
@@ -184,8 +184,8 @@ fn a_pass_runs_the_probe_and_the_command_at_the_root_with_the_childs_environment
     assert_each_call_ran_at_the_root_with_the_childs_environment(&stand);
 }
 
-/// Each logged call started at the root, the variables of a `cargo run` removed and `CARGO_HOME` kept, and on
-/// Linux with `PWD` naming the root as its process received it.
+/// Each logged call started at the root, the variables of a `cargo run` removed and `CARGO_HOME` kept, and with
+/// `PWD` naming the root as its process received it wherever the stand-in read it; on Linux an unread one fails.
 fn assert_each_call_ran_at_the_root_with_the_childs_environment(stand: &Stand) {
     let root = root().display().to_string();
     let received = format!("={root}");
@@ -194,14 +194,16 @@ fn assert_each_call_ran_at_the_root_with_the_childs_environment(stand: &Stand) {
     assert!(!log.is_empty(), "a call was logged");
     for line in log.lines() {
         let fields: Vec<&str> = line.split('|').collect();
-        let pwd = if cfg!(target_os = "linux") {
+        if cfg!(target_os = "linux") {
             assert_ne!(
                 fields[2], "unread",
                 "the stand-in read no /proc/$$/environ, so the received PWD is unchecked: {line}"
             );
-            &*received
+        }
+        let pwd = if fields.get(2) == Some(&"unread") {
+            "unread"
         } else {
-            fields.get(2).copied().unwrap_or_default()
+            &*received
         };
         assert_eq!(
             fields[1..],
