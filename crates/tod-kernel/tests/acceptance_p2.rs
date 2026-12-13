@@ -1,8 +1,10 @@
-//! Package 2's kernel cases: the failure bundle's arrival and the intake rules of deduplication, stored failures,
+//! Kernel intake tests cover refused arrivals, deduplication, and which stored events `pending_events` lists
+//! after a dropped answer.
 //! Health queries preserve acknowledgement state. `intake` returns `Ok` when a later chunk fails.
 //!
 //! The kernel reads its intake through `Scripted`, a wrapper of the in-memory intake that returns a chosen
-//! `PortError` for a scripted read or the next acknowledgement of a named source and logs every call. The worker's
+//! `PortError` and logs every call. A source can return `PortError` on its first or second read or on its first or
+//! second acknowledgement. The worker's
 //! clock is set apart from the store's, so a record dated from the worker's clock fails the case that reads its
 //! time, and it stands behind `Racing`, which runs a second kernel handle's `intake` inside the first handle's.
 //!
