@@ -1360,7 +1360,13 @@ mod acceptance {
                 kind_of(&mut stream, "report"),
             );
             let reads = || [rig.scope, child].map(|id| store.reads(&Key::Scope(id)));
+            let scope_gets = |from: usize| -> Vec<Key> {
+                let gets = store.gets().split_off(from);
+                let scopes = gets.into_iter().filter(|key| matches!(key, Key::Scope(_)));
+                scopes.collect()
+            };
             let before = reads();
+            let asked_from = store.gets().len();
             let root_id = intent_of(
                 &rig,
                 &root_task,
@@ -1370,11 +1376,14 @@ mod acceptance {
                 body.as_bytes(),
             );
             let intent_reads = reads();
+            let asked_gets = scope_gets(asked_from);
             let root_intent = rig.operation(root_id);
             let effect = EffectRequest::new(stepped.clone(), owner(), body.as_bytes().to_vec());
             let step = Step::new(vec![], vec![], vec![effect], StepEnd::Continue);
             let rule = "a continuing step plans its effect";
+            let stepped_from = store.gets().len();
             assert_eq!(rig.kernel.commit_step(&child_lease, step), Ok(()), "{rule}");
+            let stepped_gets = scope_gets(stepped_from);
             let child_id = derived_for(&child_task, &stepped, &owner());
             let child_intent = rig.operation(child_id);
             let sent = [
@@ -1429,7 +1438,15 @@ mod acceptance {
                 [before[0] + 1, before[1]],
                 "{rule}: reads of the two scope rows"
             );
+            let own = |scope: ScopeId| vec![Key::Scope(scope)];
+            let seen = (asked_gets, stepped_gets);
+            assert_eq!(
+                seen,
+                (own(rig.scope), own(child)),
+                "{rule}, and no other scope row: the scope keys read by the request and by the step"
+            );
             let before = reads();
+            let tracked_from = store.gets().len();
             let comment = kind_of(&mut stream, "comment");
             let tracked = intent_of(
                 &rig,
@@ -1441,6 +1458,12 @@ mod acceptance {
             );
             let rule = "an intent to another destination reads no scope row (C3)";
             assert_eq!(reads(), before, "{rule}: reads of the two scope rows");
+            let tracked_gets = scope_gets(tracked_from);
+            assert_eq!(
+                tracked_gets,
+                Vec::<Key>::new(),
+                "{rule}: the scope keys read by the request"
+            );
             let intent = rig.operation(tracked).payload_hash;
             let rule = "a granted message to tracker sends";
             marked_dispatch(&rig, &root_lease, tracked, rule);
