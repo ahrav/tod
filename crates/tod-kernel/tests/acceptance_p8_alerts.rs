@@ -710,6 +710,80 @@ mod acceptance {
         }
 
         #[test]
+        fn bind_propagates_pause_read_failure_before_minting() {
+            let mut stream = Stream::new(
+                tod_seed(),
+                "bind_propagates_pause_read_failure_before_minting",
+            );
+            let depth = stream.between(1, 4) as usize;
+            let pick = stream.index(depth + 1);
+            let world = World::new();
+            let chain = world.chain(depth);
+            let event = world.event_in(chain[depth], "unbound");
+            let draws = world.draws();
+            for (fired, scope) in [ScopeId::STORE, chain[pick]].into_iter().enumerate() {
+                world
+                    .store
+                    .fail_get_of(Key::Scope(scope), PortErrorKind::Unavailable);
+                assert_refused(
+                    world.observer(),
+                    world.caller(),
+                    &world.rig.destination,
+                    KernelError::Unavailable,
+                    || world.kernel().bind(event),
+                );
+                assert_eq!(world.store.ran().read_faults, fired + 1, "{scope:?}");
+                assert_eq!(world.draws(), draws, "failed read of {scope:?}");
+            }
+            assert!(world.kernel().bind(event).unwrap().is_some());
+        }
+
+        #[test]
+        fn dispatch_propagates_pause_read_failure_before_mark_or_lookup() {
+            let mut stream = Stream::new(
+                tod_seed(),
+                "dispatch_propagates_pause_read_failure_before_mark_or_lookup",
+            );
+            let depth = stream.between(1, 4) as usize;
+            let picks = [stream.index(depth + 1), stream.index(depth + 1)];
+            let world = World::new();
+            let chain = world.chain(depth);
+            let lease = world.kernel().claim(world.task_in(chain[depth])).unwrap();
+            let request = world.effect("comment", "read failure");
+            let id = world.kernel().request_effect(&lease, request).unwrap();
+            let mut fired = 0;
+            let states = [OperationState::Intended, OperationState::Dispatched];
+            for (state, pick) in states.into_iter().zip(picks) {
+                assert_eq!(world.operation(id).0, state);
+                for scope in [ScopeId::STORE, chain[pick]] {
+                    world
+                        .store
+                        .fail_get_of(Key::Scope(scope), PortErrorKind::Unavailable);
+                    assert_refused(
+                        world.observer(),
+                        world.caller(),
+                        &world.rig.destination,
+                        KernelError::Unavailable,
+                        || world.kernel().dispatch(&lease, id),
+                    );
+                    fired += 1;
+                    assert_eq!(world.store.ran().read_faults, fired, "{state:?}, {scope:?}");
+                }
+                if state == OperationState::Intended {
+                    world.rig.destination.fail_next(PortErrorKind::Unavailable);
+                    assert_eq!(
+                        world.kernel().dispatch(&lease, id),
+                        Err(KernelError::Unavailable)
+                    );
+                }
+            }
+            assert_eq!(
+                world.kernel().dispatch(&lease, id),
+                Ok(OperationState::Confirmed)
+            );
+        }
+
+        #[test]
         fn pause_racing_a_bind_wins() {
             let mut stream = Stream::new(tod_seed(), "pause_racing_a_bind_wins");
             let mut ways = [
