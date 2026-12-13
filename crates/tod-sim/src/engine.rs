@@ -268,7 +268,7 @@ fn reachable_past(at: Timestamp, offset: i128) -> bool {
         .is_some()
 }
 
-fn text(payload: &(dyn Any + Send)) -> String {
+pub(crate) fn text(payload: &(dyn Any + Send)) -> String {
     payload.downcast_ref::<&str>().map_or_else(
         || {
             payload

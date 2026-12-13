@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::engine::{Point, STORE_START, evaluate};
+use crate::engine::{Point, STORE_START, capture_panic, evaluate, text};
 use crate::faults::Profile;
 use crate::plan_tasks::{Shape, delivery, destination, request, source};
 use crate::ports::{SlotId, Verb};
@@ -204,6 +204,33 @@ fn put(records: &mut BTreeMap<Key, Versioned>, key: &Key, change: impl FnOnce(&m
 /// evaluation entry. Each is rejected with exactly its
 /// clause, and the failure text holds the seed, the words, the clause and both replay commands.
 fn edited_values(seed: u64, _: Oracle) -> Report {
+    judged(seed, evaluate)
+}
+
+/// Runs the edited-value case's body with `evaluate` as its evaluation entry, under the engine's panic
+/// capture. A panic in the setup, in an edit or in an evaluation returns a failed report of this case at
+/// `seed` with the failure id `panic` and the payload's text.
+fn judged(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> bool) -> Report {
+    let payload = match capture_panic(|| judge_edits(seed, evaluate)) {
+        Ok(report) => return report,
+        Err(payload) => payload,
+    };
+    let detail = text(payload.as_ref());
+    // A payload other than text is leaked, as the engine leaks it: its destructor could panic here.
+    if payload.is::<&str>() || payload.is::<String>() {
+        drop(payload);
+    } else {
+        std::mem::forget(payload);
+    }
+    let mut report = Report::new(EDITED, seed);
+    report.failure = Some(Failure {
+        id: FailureId::Panic,
+        detail,
+    });
+    report
+}
+
+fn judge_edits(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> bool) -> Report {
     let path = EDITED;
     let b = base();
     let (task, lease) = (b.task, b.lease.clone());
@@ -468,6 +495,7 @@ fn check_edit(report: &mut Report, clause: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::run_case;
 
     #[test]
     fn missing_premises_return_a_failed_report() {
@@ -501,6 +529,31 @@ mod tests {
         let mut report = Report::new(EDITED, 19);
         check_edit(&mut report, "I1.f");
         check_failure(&report, "I1.f");
+    }
+
+    #[test]
+    fn a_panic_in_the_case_body_returns_a_failed_report() {
+        fn panicking(seed: u64, _: Oracle) -> Report {
+            judged(seed, |_, _, _| panic!("a panic inside the case body"))
+        }
+        let failed = panicking(19, Oracle::On);
+        assert_eq!((failed.case, failed.seed), (EDITED, 19));
+        assert_eq!(
+            failed.failure.as_ref().map(|f| &f.id),
+            Some(&FailureId::Panic)
+        );
+        check_failure(&failed, "failure: panic: a panic inside the case body");
+        let cases = [Case {
+            name: EDITED,
+            invariant: 0,
+            run: panicking,
+        }];
+        let mut line = Vec::new();
+        let text = run_case(&cases, EDITED, Ok(19), &mut line).expect_err("a failed case");
+        assert_eq!(Some(text), failed.failure_text());
+        assert_eq!(line, format!("{}\n", failed.line()).into_bytes());
+        let opaque = judged(19, |_, _, _| std::panic::panic_any(7_u8));
+        check_failure(&opaque, "failure: panic: a panic payload that is not text");
     }
 
     fn check_failure(report: &Report, detail: &str) {
