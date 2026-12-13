@@ -79,6 +79,8 @@ struct Faults {
     fired: usize,
     /// The next commit applies and then answers `Unavailable`.
     lose_reply: bool,
+    /// `attempts` counts each `commit` call, applied or refused.
+    attempts: usize,
 }
 
 /// `true` where the armed count has run out, which disarms it; each passed call lowers it by one.
@@ -160,6 +162,10 @@ impl NoScan {
 
     fn lose_next_reply(&self) {
         self.3.lock().unwrap().lose_reply = true;
+    }
+
+    fn commit_attempts(&self) -> usize {
+        self.3.lock().unwrap().attempts
     }
 
     fn fault(&self, pick: fn(&mut Faults) -> &mut Option<usize>) -> Result<(), PortError> {
@@ -260,6 +266,7 @@ impl RecordStore for NoScan {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        self.3.lock().unwrap().attempts += 1;
         let hook = self.1.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
@@ -692,6 +699,13 @@ impl Case {
     }
 }
 
+/// A commit through the returned handle raises the store's clock mark to the handle's last reading.
+fn records_at(root: &Path, at: Timestamp) -> tod_store_sqlite::SqliteStore {
+    let clock: tod_store_sqlite::HostClock = Arc::new(move || at);
+    let dir = root.join(stores::RECORDS);
+    tod_store_sqlite::SqliteStore::open(&dir, clock).expect("the record store opens")
+}
+
 fn fleet(
     records: &dyn RecordStore,
     scope: ScopeId,
@@ -850,6 +864,36 @@ mod acceptance {
                 assert_eq!(notes(&failing.records).len(), passed, "{rule}");
             }
 
+            let lost = Memory::new(at);
+            let mut stale = cursor("stale", scope, at);
+            stale.checked_at = Some(earlier(at, HOUR + late));
+            let records = vec![
+                Record::Scope(scope_record(scope, at)),
+                Record::SourceCursor(stale),
+            ];
+            put(&lost.records, records);
+            let losing = Arc::new(NoScan::over(lost.records.worker()));
+            losing.lose_next_reply();
+            let (exit, out, err) = run(&lost.over(&losing), &command);
+            let rule = "a raise whose commit applies and whose reply is lost fails the run, and its alert \
+                        prints as the stored note has it";
+            assert_eq!(exit, Exit::Failed, "{rule}");
+            assert_eq!(err, "tod status: an alert's record failed\n", "{rule}");
+            let tried = (losing.commit_attempts(), losing.0.commits());
+            assert_eq!(tried, (1, 1), "{rule}: one attempt, which applied");
+            let onset = earlier(at, late);
+            let source = SourceId::new("stale").unwrap();
+            let standing = Alert::StaleIntake { source, onset };
+            let ids: Vec<_> = notes(&lost.records).iter().map(|note| note.id).collect();
+            assert_eq!(ids, vec![standing.id().unwrap()], "{rule}: the note stands");
+            let lines: Vec<&str> = out.lines().collect();
+            assert_eq!(lines.len(), 3, "{rule}: {out}");
+            let line = format!(
+                "alert kind=stale subject=stale onset_ms={} recorded=yes",
+                onset.as_millis()
+            );
+            assert_eq!(lines[2], line, "{rule}");
+
             for flush in [false, true] {
                 let quiet = Memory::new(at);
                 let mut broken = Broken { flush };
@@ -934,9 +978,49 @@ mod acceptance {
                     task: task.id,
                 },
             ];
-            for command in &commands {
+            let source = SourceId::new("stale").unwrap();
+            let onset = earlier(at, late);
+            let stale_note = Alert::StaleIntake { source, onset }.id().unwrap();
+            let pause_note = Alert::Pause {
+                scope: ScopeId::STORE,
+                onset: at,
+                expected: 0,
+            };
+            let mut both = vec![stale_note, pause_note.id().unwrap()];
+            both.sort();
+            let (waiting, open) = (TaskState::Waiting, WaitState::Open);
+            let held = [
+                (None, vec![stale_note], waiting, open),
+                (Some((Some(at), 1)), both.clone(), waiting, open),
+                (Some((None, 2)), both.clone(), waiting, open),
+                (
+                    Some((None, 2)),
+                    both,
+                    TaskState::Cancelled,
+                    WaitState::Cancelled,
+                ),
+            ];
+            for (command, after) in commands.iter().zip(held) {
                 let (exit, _, err) = run(&memory.ports(memory.records.worker()), command);
                 assert_eq!(exit, Exit::Ran, "{command:?}: {err}");
+                let store = memory.records.get(&Key::Scope(ScopeId::STORE)).unwrap();
+                let store = store.map(|row| {
+                    let version = row.version();
+                    let scope =
+                        as_scope(row.into_record()).expect("a scope at the store's scope key");
+                    (scope.paused_at, version)
+                });
+                let mut ids: Vec<_> = notes(&memory.records).iter().map(|note| note.id).collect();
+                ids.sort();
+                let (owner, _) = record(&memory.records, Key::Task(task.id), as_task);
+                let key = Key::Wait(wait.correlation_id);
+                let (waited, _) = record(&memory.records, key, as_wait);
+                let rule = format!(
+                    "{} leaves the store's pause with its version, the notes, the task and its wait as its \
+                     own work makes them",
+                    command.word()
+                );
+                assert_eq!((store, ids, owner.state, waited.state), after, "{rule}");
             }
             assert_eq!(
                 notes(&memory.records).len(),
@@ -1098,12 +1182,15 @@ mod acceptance {
             );
             assert_eq!((exit, out), (Exit::Ran, line), "{rule}, each in its field");
             handle.0.kill_after(0);
+            let attempts = handle.commit_attempts();
             let rule = "a resume whose commit the store refuses takes the unknown outcome's reason, and the \
                         pause stands";
             let refused = operator::resume(&ports).expect_err(rule);
             let named =
                 "the commit's outcome is unknown; tod status shows whether the store is paused";
             assert_eq!(refused.to_string(), named, "{rule}");
+            let tried = handle.commit_attempts() - attempts;
+            assert_eq!(tried, 1, "{rule}: one commit attempt");
             let (store, _) = record(&memory.records, Key::Scope(ScopeId::STORE), as_scope);
             assert_eq!(store.paused_at, Some(at), "{rule}");
 
@@ -1284,6 +1371,7 @@ mod acceptance {
                 "{rule}"
             );
             assert_eq!(every_record(&taken.records), before, "{rule}");
+            assert_eq!(handle.commit_attempts(), 1, "{rule}: one commit attempt");
 
             let other = ScopeId::mint(at, 9).unwrap();
             for shape in ["parent", "scope", "compartment", "authority", "budget"] {
@@ -1431,6 +1519,7 @@ mod acceptance {
             let refused = operator::pause(&ports).expect_err(rule);
             assert_eq!(refused.to_string(), named, "{rule}");
             assert_eq!(losing.0.commits(), 1, "{rule}");
+            assert_eq!(losing.commit_attempts(), 1, "{rule}: one commit attempt");
             let (store, version) = record(&lost.records, key.clone(), as_scope);
             assert_eq!(
                 (store.paused_at, version),
@@ -1446,12 +1535,14 @@ mod acceptance {
             let rule = "a second pause prints the stored time and writes nothing";
             assert_eq!(operator::pause(&ports), Ok(paused), "{rule}");
             assert_eq!(losing.0.commits(), 1, "{rule}");
+            assert_eq!(losing.commit_attempts(), 1, "{rule}: no commit attempt");
             losing.lose_next_reply();
             let rule = "a resume whose commit applies and whose reply is lost takes the unknown outcome's \
                         reason, with no second attempt";
             let refused = operator::resume(&ports).expect_err(rule);
             assert_eq!(refused.to_string(), named, "{rule}");
             assert_eq!(losing.0.commits(), 2, "{rule}");
+            assert_eq!(losing.commit_attempts(), 2, "{rule}: one commit attempt");
             let (store, version) = record(&lost.records, key, as_scope);
             assert_eq!(
                 (store.paused_at, version),
@@ -1461,17 +1552,21 @@ mod acceptance {
             let rule = "a second resume writes nothing";
             assert_eq!(operator::resume(&ports), Ok(resumed), "{rule}");
             assert_eq!(losing.0.commits(), 2, "{rule}");
+            assert_eq!(losing.commit_attempts(), 2, "{rule}: no commit attempt");
 
             let fresh = Memory::new(at);
             let other = Arc::new(NoScan::over(fresh.records.worker()));
             let rule = "a resume with no pause makes no commit";
             assert_eq!(operator::resume(&fresh.over(&other)), Ok(resumed), "{rule}");
             assert_eq!(other.0.commits(), 0, "{rule}");
+            assert_eq!(other.commit_attempts(), 0, "{rule}");
             other.0.kill_after(0);
             let refused = operator::pause(&fresh.over(&other));
             let unknown = refused
                 .expect_err("the killed store refuses the commit")
                 .to_string();
+            let rule = "a pause whose commit the killed store refuses makes one commit attempt";
+            assert_eq!(other.commit_attempts(), 1, "{rule}");
             let rule = "neither record stands";
             assert_eq!(every_record(&fresh.records), Vec::new(), "{rule}");
             let rule = "a commit whose outcome is unknown takes its own reason";
@@ -1480,6 +1575,7 @@ mod acceptance {
             assert_eq!(unknown, named, "{rule}");
             let unread = Arc::new(NoScan::over(fresh.records.worker()));
             unread.fail_get_after(0);
+            let before = every_record(&fresh.records);
             let failed = operator::pause(&fresh.over(&unread))
                 .unwrap_err()
                 .to_string();
@@ -1488,6 +1584,9 @@ mod acceptance {
                 failed, "a store is unavailable",
                 "{rule}: a read before any commit"
             );
+            let rule = "a pause whose first read fails writes no row and attempts no commit";
+            assert_eq!(every_record(&fresh.records), before, "{rule}");
+            assert_eq!(unread.commit_attempts(), 0, "{rule}");
         }
 
         #[test]
@@ -1640,14 +1739,21 @@ mod acceptance {
             let back = stream.between(2 * HOUR, 12 * HOUR);
             let scope =
                 ScopeId::mint(Timestamp::from_millis(1), u128::from(stream.draw())).unwrap();
+            let ahead = stream.between(2 * HOUR, 12 * HOUR);
+            let step = stream.between(1, HOUR / 2);
             let mut case = Case::new("pause");
             let (root, stores) = case.stores("store");
-            let (at, cursors) = fleet(&stores.records, scope, &["idle", "working"]);
+            drop(stores);
+            let set = Timestamp::from_millis(host_millis() + ahead);
+            let records = records_at(&root, set);
+            let (at, cursors) = fleet(&records, scope, &["idle", "working"]);
+            let rule = "the fixture sets the store's time hours ahead of the host's";
+            assert_eq!(at, set, "{rule}");
             let created = earlier(at, back);
             let held = (0..pending)
                 .map(|n| Record::Event(event(&cursors[1], &format!("e{n}"), created, n.into())));
-            put(&stores.records, held.collect());
-            drop(stores);
+            put(&records, held.collect());
+            drop(records);
             let header = |out: &str| out.lines().next().expect("a header").to_owned();
             let onset = created.as_millis() + HOUR;
             let old = format!("alert kind=pending subject=working onset_ms={onset} recorded=yes");
@@ -1661,6 +1767,8 @@ mod acceptance {
                 paused,
                 "the pause takes the store's time"
             );
+            let rule = "the pause's time is the store's, which the fixture set ahead of the host's";
+            assert_eq!(paused, at.as_millis(), "{rule} by {ahead} ms");
             assert_eq!(
                 (field(&line, "paused"), field(&line, "sources")),
                 ("yes", "-")
@@ -1714,6 +1822,24 @@ mod acceptance {
             let (code, out, _) = Case::run(&root, "pause", None);
             assert_eq!(code, 0);
             let again = millis(&header(&out), "paused_at_ms");
+            assert_eq!(
+                again,
+                at.as_millis(),
+                "the pause after the resume takes the store's time"
+            );
+            let moved = later(at, step);
+            let records = records_at(&root, moved);
+            assert_eq!(
+                records.now(),
+                Ok(moved),
+                "the fixture moves the store's time on"
+            );
+            assert_eq!(
+                records.commit(Transaction::new()),
+                Ok(()),
+                "the clock mark rises"
+            );
+            drop(records);
             let (code, out, err) = Case::run(&root, "pause", None);
             assert_eq!(code, 0, "a second pause exits 0: {err}");
             let line = header(&out);
@@ -1723,6 +1849,12 @@ mod acceptance {
                 "it prints the stored time"
             );
             assert!(millis(&line, "at_ms") >= again);
+            let rule = "a pause while paused prints the stored time beside the store's time";
+            assert_eq!(
+                millis(&line, "at_ms"),
+                moved.as_millis(),
+                "{rule}, {step} ms later"
+            );
             let (code, out, err) = Case::run(&root, "status", None);
             assert_eq!(code, 0, "{err}");
             let alert = format!("alert kind=pause subject=store onset_ms={again} recorded=yes");
@@ -1755,6 +1887,7 @@ mod acceptance {
             let onset = checked.as_millis() + HOUR;
             let alert = format!("alert kind=stale subject=late onset_ms={onset} recorded=yes");
             let old = format!("alert kind=pending subject=held onset_ms={onset} recorded=yes");
+            let mut noted = Vec::new();
             for run in 0..2 {
                 let (code, out, err) = Case::run(&root, "status", None);
                 assert_eq!(code, 0, "run {run}: {err}");
@@ -1764,7 +1897,14 @@ mod acceptance {
                 assert_eq!(lines.len(), 6, "run {run}, {rule}: {out}");
                 assert_eq!(field(lines[2], "state"), "busy", "run {run}, {rule}");
                 assert_eq!(lines[4], old, "run {run}, {rule}");
+                let stores = stores::open(&root).expect("the stores open");
+                noted.push(stores.records.scan(RecordKind::Note).unwrap());
+                drop(stores);
             }
+            let rule = "the second status puts no note again: each note keeps its row at its first version";
+            let versions: Vec<u64> = noted[0].iter().map(Versioned::version).collect();
+            assert_eq!(versions, [1, 1], "{rule}");
+            assert_eq!(noted[1], noted[0], "{rule}");
             let stores = stores::open(&root).expect("the stores open");
             let rule = "one note for the episode of each of the two alerts";
             assert_eq!(notes(&stores.records).len(), 2, "{rule}");
@@ -1779,12 +1919,12 @@ mod acceptance {
         #[test]
         fn cancel_cancels_what_the_task_owns() {
             let mut stream = Stream::new("cancel_cancels_what_the_task_owns");
-            let draws: Vec<u128> = (0..5).map(|_| u128::from(stream.draw())).collect();
+            let draws: Vec<u128> = (0..7).map(|_| u128::from(stream.draw())).collect();
             let scope = ScopeId::mint(Timestamp::from_millis(1), draws[0]).unwrap();
             let mut case = Case::new("cancel");
             let (root, stores) = case.stores("store");
             let records = &stores.records;
-            let (at, _) = fleet(records, scope, &[]);
+            let (at, cursors) = fleet(records, scope, &["ci"]);
             let (task, wait) = task_with_wait(scope, at, draws[1]);
             let operation = operation_of(&task, at);
             let (mut child, _) = task_with_wait(scope, at, draws[2]);
@@ -1793,6 +1933,10 @@ mod acceptance {
             done.state = TaskState::Done;
             let (mut cancelled, left_open) = task_with_wait(scope, at, draws[4]);
             cancelled.state = TaskState::Cancelled;
+            let mut bound = event(&cursors[0], "held", at, draws[5]);
+            (bound.task, bound.correlation_id) = (Some(task.id), Some(wait.correlation_id));
+            let beside = ScopeId::mint(Timestamp::from_millis(1), draws[0] ^ 1).unwrap();
+            let (bystander, standing) = task_with_wait(beside, at, draws[6]);
             let held = vec![
                 Record::Task(task.clone()),
                 Record::Wait(wait.clone()),
@@ -1801,6 +1945,10 @@ mod acceptance {
                 Record::Task(done.clone()),
                 Record::Task(cancelled.clone()),
                 Record::Wait(left_open.clone()),
+                Record::Event(bound),
+                Record::Scope(scope_record(beside, at)),
+                Record::Task(bystander),
+                Record::Wait(standing),
             ];
             put(records, held);
             let before = every_record(records);
@@ -1832,6 +1980,20 @@ mod acceptance {
             );
 
             let after = every_record(records);
+            let owned = [
+                Key::Task(task.id),
+                Key::Wait(wait.correlation_id),
+                Key::Task(child.id),
+            ];
+            let rest = |rows: &[Versioned]| -> Vec<Versioned> {
+                let kept = rows
+                    .iter()
+                    .filter(|row| !owned.contains(&row.record().key()));
+                kept.cloned().collect()
+            };
+            let rule = "a cancel leaves every row it does not own as stored, at its version";
+            assert_eq!(rest(&after), rest(&before), "{rule}");
+            assert_eq!(after.len(), before.len(), "{rule}");
             let unknown = TaskId::mint(at, draws[1] ^ 1).unwrap().to_string();
             let reasons = [
                 (unknown, "no task stands at the id"),

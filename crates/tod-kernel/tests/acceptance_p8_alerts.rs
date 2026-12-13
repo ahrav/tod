@@ -1066,12 +1066,19 @@ mod acceptance {
                 let put = peer_put(&world.rig, Record::Scope(peer));
                 let handoff = Handoff::new();
                 let (hand, watch) = (handoff.clone(), world.rig.worker_store());
+                let handed = Arc::new(Mutex::new(None));
+                let (into, reader) = (handed.clone(), world.rig.worker_store());
                 world.store.after_get(Key::Scope(ScopeId::STORE), move || {
                     put();
                     hand.hand(&watch);
+                    *locked(&into) = Some(snapshot(&reader));
                 });
                 let before = world.operation(operation);
                 let log = world.rig.destination.log().len();
+                let tried = (
+                    world.caller().commits(),
+                    world.store.commit_attempts().len(),
+                );
                 let sent = if resumes {
                     world.kernel().dispatch(&lease, operation)
                 } else {
@@ -1107,6 +1114,14 @@ mod acceptance {
                     assert_eq!(sent, Err(PUBLISH), "a pause before the recheck");
                     assert_eq!(world.operation(operation), before);
                     assert!(calls.is_empty(), "no lookup: {calls:?}");
+                    let rule = "a denial behind the recheck writes no row and attempts no commit";
+                    let rows = Some(snapshot(world.observer()));
+                    assert_eq!(rows, locked(&handed).take(), "{rule}");
+                    let now = (
+                        world.caller().commits(),
+                        world.store.commit_attempts().len(),
+                    );
+                    assert_eq!(now, tried, "{rule}");
                 }
             }
 
