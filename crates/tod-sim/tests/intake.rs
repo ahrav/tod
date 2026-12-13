@@ -116,7 +116,9 @@ mod acceptance {
             let at = usize::try_from(seed % len).expect("an index below the length fits");
             let entry = seeds[at];
             let mut failed = Vec::new();
+            let mut names = Vec::new();
             for case in crate::cases() {
+                names.push(case.name);
                 let ran = run_case(&crate::cases(), case.name, Ok(entry), &mut io::stderr());
                 if let Err(text) = ran {
                     failed.push(format!(
@@ -126,6 +128,19 @@ mod acceptance {
                 }
             }
             assert!(failed.is_empty(), "{}", failed.join("\n"));
+            let ticket = [
+                "sim::i1::intake_never_runs_ahead_of_stored_events",
+                "sim::i5::burst_and_health_while_the_service_is_stopped",
+                "acceptance::p10::two_runs_of_one_seed_give_one_line_and_the_next_another_digest",
+            ];
+            let missing: Vec<&str> = ticket
+                .into_iter()
+                .filter(|name| !names.contains(name))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "the seed list's entry ran none of {missing:?}"
+            );
         }
     }
 }
