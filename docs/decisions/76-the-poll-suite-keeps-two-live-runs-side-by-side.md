@@ -9,7 +9,9 @@ The suite checks that the first run polls `Idle` again behind that fresh `submit
 hand-over, so a runner that ends idle live runs on a fresh `submit` fails, and that the second run's request
 stays outstanding through the first run's `stop`, its refused `answer` under an answered number and its second
 `stop`, which keeps the cause `Stopped`. The poll behind that hand-over is three polls in a row, each `Idle`,
-so a runner that answers a consecutive poll of an idle run with another run's outstanding request fails.
+so a runner that answers a consecutive poll of an idle run with another run's outstanding request fails, and
+directly behind them the suite polls the second run for request 1, so a runner that answers `Idle` to a poll
+of an asking run behind an `Idle` poll of another id fails.
 The first `AskThenHang` run is itself submitted behind step 1, while
 the `Echo` run has request 1 outstanding, and the suite requires its request 1 outstanding after the `Echo`
 run's three accepted answers, its end and the calls behind that end.

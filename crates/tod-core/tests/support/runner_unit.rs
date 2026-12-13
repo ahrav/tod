@@ -603,6 +603,9 @@ enum Fault {
     /// A poll of an idle run directly after an `Idle` poll of the same id returns the outstanding request of
     /// another run, if another run has one.
     SecondIdlePollReadsAnAsker,
+    /// A poll of a run with an outstanding request returns `Idle` when the latest call was an `Idle` poll of
+    /// another id.
+    IdlePollOfAnotherIdHidesARequest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -736,7 +739,9 @@ impl Runner for Wrong {
     }
 
     fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
-        let repeats = self.seen().idle_poll.take() == Some(run);
+        let idle_before = self.seen().idle_poll.take();
+        let repeats = idle_before == Some(run);
+        let switched = idle_before.is_some() && !repeats;
         self.free_id(Call::Poll, run)?;
         let target = self.target(run, true);
         let polled = self.inner.poll(target)?;
@@ -757,6 +762,9 @@ impl Runner for Wrong {
                 if let Some(asker) = self.another_asker(target) {
                     return self.inner.poll(asker);
                 }
+            }
+            (Some(Fault::IdlePollOfAnotherIdHidesARequest), RunPoll::Asked { .. }) if switched => {
+                return Ok(RunPoll::Idle);
             }
             _ => {}
         }
@@ -1052,6 +1060,14 @@ fn the_poll_suite_fails_a_second_idle_poll_that_reads_another_asking_run() {
     the_poll_suite_fails(
         Fault::SecondIdlePollReadsAnAsker,
         "a fresh submit and its run's request leave an idle live run Idle",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_an_idle_poll_of_another_id_that_hides_a_request() {
+    the_poll_suite_fails(
+        Fault::IdlePollOfAnotherIdHidesARequest,
+        "an Idle poll of another run leaves this run's request outstanding",
     );
 }
 

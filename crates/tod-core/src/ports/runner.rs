@@ -640,7 +640,7 @@ pub fn conformance_polls(
         );
     }
     // `hang` still polls `Idle` after `stopped` issues request 1. `stopped` keeps request 1 outstanding
-    // across the `stop`, the refused `answer` and the repeated `stop` of `hang`.
+    // across the `Idle` polls, the `stop`, the refused `answer` and the repeated `stop` of `hang`.
     start(SuiteScript::AskThenHang, stopped);
     assert_eq!(wait_for(stopped), first, "the first request is number 1");
     for _ in 0..3 {
@@ -650,6 +650,11 @@ pub fn conformance_polls(
             "a fresh submit and its run's request leave an idle live run Idle"
         );
     }
+    assert_eq!(
+        runner.poll(stopped),
+        Ok(first.clone()),
+        "an Idle poll of another run leaves this run's request outstanding"
+    );
     assert_eq!(runner.stop(hang), Ok(()), "stop on a live run is Ok");
     for _ in 0..2 {
         assert_eq!(
