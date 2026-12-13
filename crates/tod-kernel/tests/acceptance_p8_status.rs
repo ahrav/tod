@@ -471,7 +471,15 @@ mod acceptance {
                 panic!("the rig's cursor")
             };
             edge.checked_at = Some(Timestamp::from_millis(at.as_millis() - STALE_AFTER_MS));
+            let pending_at = Timestamp::from_millis(at.as_millis() - edge.pending_after_ms);
+            let (source, scope, compartment) = (edge.source.clone(), edge.scope, edge.compartment);
             rig.put(Record::SourceCursor(edge));
+            let id = EventId::mint(pending_at, rig.draw()).unwrap();
+            let delivery = DeliveryId::new(source, DeliveryKey::new("edge").unwrap());
+            let kind = EventKind::new("build").unwrap();
+            let hash = ContentHash::of(b"edge");
+            let event = Event::new(id, delivery, kind, hash, scope, compartment, pending_at);
+            rig.put(Record::Event(event));
             let clock = rig.worker_store();
             hooked.before_read(move || clock.advance(1));
             let status = rig.kernel.status().unwrap();
@@ -484,6 +492,37 @@ mod acceptance {
                 HealthState::Stale,
                 "{rule}: the health answer reads later"
             );
+            let rule = format!("{rule}: the oldest pending event stands at its bound");
+            assert_eq!(one.health.pending, 1, "{rule}");
+            assert_eq!(one.health.oldest_pending_at, Some(pending_at), "{rule}");
+            assert_eq!(status.alerts, Vec::new(), "{rule}");
+
+            let (rig, hooked) = Rig::over(Hooked::over);
+            rig.observer().advance(10 * STALE_AFTER_MS);
+            let now = rig.observer().now().unwrap();
+            let Record::SourceCursor(mut checked) = rig
+                .row(&Key::SourceCursor(rig.source.clone()))
+                .into_record()
+            else {
+                panic!("the rig's cursor")
+            };
+            let later = Timestamp::from_millis(now.as_millis() + STALE_AFTER_MS + 1);
+            checked.checked_at = Some(later);
+            let (clock, land) = (
+                rig.worker_store(),
+                peer_put(&rig, Record::SourceCursor(checked)),
+            );
+            hooked.after_read(move || {
+                clock.set(later);
+                land();
+            });
+            let status = rig.kernel.status().unwrap();
+            let rule = "a check stamped past the read's time by more than the bound is no age";
+            assert_eq!(hooked.ran().after_read, 1, "{rule}");
+            assert_eq!(status.at, now, "{rule}");
+            let one = find(&status, &rig.source);
+            assert_eq!(one.health.checked_at, Some(later), "{rule}");
+            assert_eq!(one.state, SourceState::Quiet, "{rule}");
             assert_eq!(status.alerts, Vec::new(), "{rule}");
 
             let (rig, hooked) = Rig::over(Hooked::over);
