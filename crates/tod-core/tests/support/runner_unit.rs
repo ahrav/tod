@@ -371,10 +371,15 @@ fn a_peer_that_stops_its_run_and_panics_leaves_it_stopped() {
         request: RunRequest::ModelCall(Vec::new()),
     };
     assert_eq!(runner.poll(run), Ok(first), "the peer asks request 1");
-    catch_unwind(AssertUnwindSafe(|| {
+    let panic = catch_unwind(AssertUnwindSafe(|| {
         runner.answer(run, 1, RunReply::Stepped)
     }))
     .expect_err("the peer's panic leaves the answer");
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"the peer panics after its stop"),
+        "the peer's own panic"
+    );
     assert_eq!(
         runner.poll(run),
         Ok(RunPoll::Ended(RunEnd::Stopped)),
