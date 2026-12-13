@@ -1,16 +1,16 @@
-//! Four bench targets report a budget estimate for their measure. `bytes_per_event` and `hot_bytes` report the
-//! storage footprint of the fixed event mix.
+//! Three bench targets report a budget estimate for their measure. `bytes_per_event` and `hot_bytes` report the
+//! storage footprint of the fixed event mix, and `recovery_throughput` the recovery driver's drain.
 
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod footprint;
 pub mod mix;
+pub mod recovery;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod stores;
 
 /// Each bench target shares its measure's name.
-pub const BUDGETS: [(&str, f64); 4] = [
+pub const BUDGETS: [(&str, f64); 3] = [
     ("burst_intake", 32.0),
-    ("recovery_throughput", 32.0),
     ("oldest_pending_age", 60.0),
     ("cost_per_accepted_report", 15.54),
 ];
@@ -77,11 +77,28 @@ pub fn measured_line(measure: &str, footprint: &Footprint) -> Option<String> {
     whole.then(|| format!(r#"tod-measure {{"measure": "{measure}", "value": {value}}}"#))
 }
 
+#[must_use]
+pub fn drained_line(drained: &recovery::Drained) -> Option<String> {
+    let counts = [
+        drained.claims,
+        drained.contexts,
+        drained.steps,
+        drained.items,
+    ];
+    let whole = counts == [recovery::ITEMS; 4] && (1..=drained.claims).contains(&drained.polls);
+    let value = drained.items as f64 / drained.elapsed.as_secs_f64();
+    let measure = recovery::MEASURE;
+    (whole && value.is_finite() && value > 0.0)
+        .then(|| format!(r#"tod-measure {{"measure": "{measure}", "value": {value}}}"#))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::time::Duration;
 
-    use super::{BUDGETS, MEASURED, budget_line};
+    use super::recovery::{self, Drained};
+    use super::{BUDGETS, MEASURED, budget_line, drained_line};
 
     #[test]
     fn budget_lines_match_decision_12() {
@@ -90,7 +107,6 @@ mod tests {
             lines,
             [
                 r#"tod-measure {"measure": "burst_intake", "value": 32}"#,
-                r#"tod-measure {"measure": "recovery_throughput", "value": 32}"#,
                 r#"tod-measure {"measure": "oldest_pending_age", "value": 60}"#,
                 r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
             ]
@@ -105,13 +121,45 @@ mod tests {
             "burst-intake",
             "bytes_per_event",
             "hot_bytes",
+            "recovery_throughput",
         ] {
             assert_eq!(budget_line(near_miss), None, "{near_miss:?} matched a row");
         }
+
+        let drained = Drained {
+            polls: 6,
+            claims: 384,
+            contexts: 384,
+            steps: 384,
+            items: 384,
+            elapsed: Duration::from_millis(2_500),
+        };
+        assert_eq!(
+            drained_line(&drained).as_deref(),
+            Some(r#"tod-measure {"measure": "recovery_throughput", "value": 153.6}"#)
+        );
+        let short = |change: fn(&mut Drained)| {
+            let mut drained = drained;
+            change(&mut drained);
+            drained_line(&drained)
+        };
+        assert_eq!(short(|d| d.items = 383), None, "an item short");
+        assert_eq!(short(|d| d.claims = 385), None, "a claim beyond the items");
+        assert_eq!(short(|d| d.contexts = 383), None, "a context short");
+        assert_eq!(short(|d| d.steps = 383), None, "a step short");
+        assert_eq!(short(|d| d.polls = 0), None, "no poll");
+        assert_eq!(short(|d| d.polls = 385), None, "more polls than claims");
+        assert_eq!(
+            short(|d| d.elapsed = Duration::ZERO),
+            None,
+            "an infinite value"
+        );
+        let mut max = drained;
+        max.polls = 384;
+        assert!(drained_line(&max).is_some(), "one poll for each claim");
     }
 
-    /// The manifest's `[[bench]]` tables name exactly the measures in `BUDGETS` and `MEASURED`, each with
-    /// `harness = false`, and `autobenches = false` makes those tables the whole set of bench targets.
+    /// `autobenches = false` makes the manifest's `[[bench]]` tables the whole set of bench targets.
     #[test]
     fn each_measure_has_a_bench_target() {
         let manifest = include_str!("../Cargo.toml");
@@ -144,6 +192,7 @@ mod tests {
                 .expect("each bench target has a name")
                 .trim_matches('"');
             let measured = MEASURED.contains(&name);
+            let drained = name == recovery::MEASURE;
             let required: BTreeSet<&str> = table
                 .iter()
                 .find_map(|line| {
@@ -161,11 +210,15 @@ mod tests {
                         .collect()
                 })
                 .unwrap_or_default();
-            let both: BTreeSet<&str> = ["store-sqlite", "blob-fs"].into();
-            let expected = if measured { both } else { BTreeSet::new() };
+            let expected: BTreeSet<&str> = match (measured, drained) {
+                (true, _) => ["store-sqlite", "blob-fs"].into(),
+                (false, true) => ["store-sqlite"].into(),
+                (false, false) => BTreeSet::new(),
+            };
             assert_eq!(
                 required, expected,
-                "a measured bench target needs both store features, and a budget target needs none: {name}"
+                "a footprint target needs both store features, the drain's target the record store's, and a \
+                 budget target none: {name}"
             );
             benches.push(name);
         }
@@ -181,6 +234,7 @@ mod tests {
         }
         let mut expected: Vec<&str> = BUDGETS.map(|(name, _)| name).to_vec();
         expected.extend(MEASURED);
+        expected.push(recovery::MEASURE);
         benches.sort_unstable();
         expected.sort_unstable();
         assert_eq!(
