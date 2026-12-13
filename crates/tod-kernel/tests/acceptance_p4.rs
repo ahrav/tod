@@ -2821,9 +2821,33 @@ mod owner_controls {
         let id = intent_on(&rig, &kernel, &task, &lease, kind.clone(), owner(), &body);
         let puts = counted.puts_since(puts_from);
         assert_eq!(puts, [own], "{rule}, once: {id:?}");
-        let mut want = vec![(tracked, raw), (id, named)];
+        let left_out = ContentHash::of(b"");
+        let mut want = vec![(tracked, raw), (id, left_out)];
         want.sort_unstable_by_key(|&(id, _)| id);
         assert_eq!(listed(), want, "{rule}: the wake context's operations");
+        let handed = |rule: &str| {
+            let stored = rig.operation(id);
+            let held = stored.payload_hash;
+            assert_eq!(held, named, "{rule}: the stored row of {id:?}");
+            let mut viewed = stored;
+            viewed.payload_hash = left_out;
+            let context = kernel.wake_context(task.id).unwrap();
+            let mut rows = context.operations.iter();
+            let row = rows.find(|operation| operation.id == id);
+            let fields = "its hash left out and every other field as stored";
+            assert_eq!(
+                row,
+                Some(&viewed),
+                "{rule}: the wake context's row, {fields}"
+            );
+            let read = kernel.read(task.id, &Key::Operation(id));
+            let viewed = Record::Operation(viewed);
+            assert_eq!(read, Ok(viewed), "{rule}: the record read, {fields}");
+            let read = kernel.read(task.id, &Key::Operation(tracked));
+            let kept = Record::Operation(rig.operation(tracked));
+            assert_eq!(read, Ok(kept), "{rule}: the tracker's row, read as stored");
+        };
+        handed("a run is handed an operation to owner with its payload hash left out");
         let renamed = name_of(&mut stream, "moved");
         amend_scope(&rig, rig.scope, |scope| {
             (scope.name, scope.compartment) = (renamed.clone(), foreign);
@@ -2857,7 +2881,24 @@ mod owner_controls {
             "{rule}: the compartment of each blob put of the two calls"
         );
         assert_eq!(listed(), want, "{rule}: the wake context's operations");
+        let rule = "a run that cannot read its scope's row is handed no hash of an envelope with that \
+                    row's name";
+        let read = kernel.read(task.id, &Key::Scope(rig.scope));
+        let denied = Err(KernelError::Denied(DenialKind::Read));
+        assert_eq!(read, denied, "{rule}: the read of the scope row");
+        handed(rule);
         readable(&format!("a replacement of {id:?}"), &reworded);
+        grant(&rig, &[rig.scope], &owner());
+        let rule = "the stored envelope stays in its task's compartment and sends under the name it was \
+                    formed with";
+        let kept = blobs.get(own, &named).unwrap();
+        let seen = (kept.as_ref(), kernel.dispatch(&lease, id));
+        assert_eq!(seen, (Some(&envelope), CONFIRMED), "{rule}: {id:?}");
+        assert_eq!(
+            held_writes(&rig, &owner(), id),
+            [envelope],
+            "{rule}: {id:?}"
+        );
     }
 
     /// A peer replaces the operation's payload between the pass's read of its row and its header check.

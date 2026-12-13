@@ -61,12 +61,18 @@ scope row and stores the run's bytes.
 
 **A scope row of another compartment.** `bind` gives a task the scope and the compartment of its event, which
 intake copies from the source's cursor, so a task can stand in a compartment other than its scope row's.
-`payload_hash` covers the label, and the task's run reads that hash on the operation, through the record read
-and the wake context. The run knows every other byte of the envelope, so the hash would let it test guesses of a
-name stored in a compartment that its read set may leave out. For such a task the planning function answers
+`payload_hash` covers the label, and the run knows every other byte of the envelope, so a hash that the run
+reads would let it test guesses of a name stored in a compartment that its read set may leave out. For such a
+task the planning function answers
 `Unavailable` behind the scope row's read and ahead of the payload's put, for a new intent and for a
 replacement, through `request_effect` and through a step's effects: no payload is stored, no commit is made, and
-the wake context lists no operation whose payload hash derives from that name. The check compares the two
+the wake context lists no operation whose payload hash derives from that name. A scope row can also leave the
+task's read set behind the intent, by a host's write that moves or renames it, so `Kernel::read` and
+`wake_context` hand a run each operation to `owner` through one shared view that leaves `payload_hash` out, with
+the hash of the empty byte string in its place, while the stored row keeps the envelope's hash: a run cannot test
+a scope's name against the digest once it cannot read the scope's row. The view withholds the digest alone, as
+the decision panel's dissenting seat measured: the operation's envelope, with the scope row's name in clear,
+stays in the blob store of the task's compartment, and its send goes on. The intent's check compares the two
 compartment fields and walks no chain. The kind is `Unavailable` because the mark answers it for an owner
 operation whose compartment differs from its task's, and the intent for a stored owner row of another
 compartment, so one kind names every compartment mismatch on the path to `owner`. The limit: the answer repeats

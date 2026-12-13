@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use tod_core::message::is_owner_bound;
 use tod_core::ports::record_store::{Record, Versioned};
-use tod_core::records::{CompartmentId, CorrelationId, Key, Note, Scope, ScopeId, Task, TaskId};
+use tod_core::records::{
+    CompartmentId, ContentHash, CorrelationId, Key, Note, Operation, Scope, ScopeId, Task, TaskId,
+};
 use tod_core::verbs::{ChangeRequest, Lease, NOTE_CHAIN_DEPTH};
 
 use crate::{DenialKind, Kernel, KernelError, Plan};
@@ -21,6 +24,13 @@ pub(crate) fn chain_reads(chain: &[(Scope, u64)], compartment: CompartmentId) ->
     chain
         .iter()
         .all(|(scope, _)| scope.authority.can_read(compartment))
+}
+
+pub(crate) fn run_view(mut operation: Operation) -> Operation {
+    if is_owner_bound(&operation.destination) {
+        operation.payload_hash = ContentHash::of(&[]);
+    }
+    operation
 }
 
 /// The compartment field that every record carries among its four common fields.
@@ -48,6 +58,9 @@ impl Kernel {
     /// denies, `read` compares each recorded version with the store's current one, so the answer rests on
     /// rows that held their values at one instant; a mismatch starts a fresh pass, and after `ATTEMPTS`
     /// passes that meet one `read` returns `Contended`.
+    ///
+    /// For an operation to `owner`, the returned row's `payload_hash` is `ContentHash::of(&[])`, and the stored
+    /// row keeps its own.
     pub fn read(&self, actor: TaskId, key: &Key) -> Result<Record, KernelError> {
         self.attempt(|| {
             let mut pass = Pass::default();
@@ -56,7 +69,12 @@ impl Kernel {
             if decided && !self.unchanged(&pass.rows)? {
                 return Ok(Plan::Retry);
             }
-            judged.map(Plan::Done)
+            judged
+                .map(|record| match record {
+                    Record::Operation(operation) => Record::Operation(run_view(operation)),
+                    record => record,
+                })
+                .map(Plan::Done)
         })
     }
 
