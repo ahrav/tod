@@ -7,7 +7,12 @@ budget": the budget table `BUDGETS` and its unit test shrink from six rows to fo
 budgets, and `bytes_per_event` and `hot_bytes` are measured. The constant `MEASURED` names the two measured
 targets, and the unit test `each_measure_has_a_bench_target` compares the manifest's bench targets with the four
 rows and the two measured names, requires the feature set `store-sqlite` and `blob-fs` on the measured targets
-and no required feature on the four others, and checks that the default features hold both.
+and no required feature on the four others, and checks that the default features hold both. The check reads the
+manifest line by line, so it refuses a manifest with a line that holds a backslash or opens a multi-line string,
+whose escape or extent a line reader cannot follow, and a `[[bench]]` table with a `path` key, so each target
+builds `benches/<name>.rs`; the unit tests `the_manifest_check_refuses_a_backslash`,
+`the_manifest_check_refuses_a_multi_line_string` and `the_manifest_check_refuses_a_bench_path` each change a
+fixture that `the_fixture_passes_the_manifest_check` passes at one place, and require that refusal.
 
 | Measure | Budget it replaces | First reading, twice, on the aarch64 build host | Split |
 |---|---|---|---|
