@@ -79,6 +79,10 @@ struct Faults {
     lose_reply: bool,
     /// `attempts` counts each `commit` call, applied or refused.
     attempts: usize,
+    /// `reads` counts each read call, answered or failed, and `read_at_attempt` holds the count at the latest
+    /// `commit` call.
+    reads: usize,
+    read_at_attempt: usize,
 }
 
 /// `true` where the armed count has run out, which disarms it; each passed call lowers it by one.
@@ -166,6 +170,17 @@ impl NoScan {
         self.3.lock().unwrap().attempts
     }
 
+    /// Every `commit` call, applied or refused, starts this count of read calls at zero again.
+    fn reads_behind_attempt(&self) -> usize {
+        let faults = self.3.lock().unwrap();
+        faults.reads - faults.read_at_attempt
+    }
+
+    fn read(&self) -> &InMemoryRecordStore {
+        self.3.lock().unwrap().reads += 1;
+        &self.0
+    }
+
     fn fault(&self, pick: fn(&mut Faults) -> &mut Option<usize>) -> Result<(), PortError> {
         let mut faults = self.3.lock().unwrap();
         if due(pick(&mut faults)) {
@@ -190,10 +205,11 @@ impl RecordStore for NoScan {
     }
 
     fn now(&self) -> Result<Timestamp, PortError> {
-        self.0.now()
+        self.read().now()
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        let inner = self.read();
         let hook = self.2.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
@@ -207,7 +223,7 @@ impl RecordStore for NoScan {
             }
             false => row,
         };
-        Ok(self.0.get(key)?.map(shown))
+        Ok(inner.get(key)?.map(shown))
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -215,11 +231,11 @@ impl RecordStore for NoScan {
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
-        self.0.event_by_delivery(delivery)
+        self.read().event_by_delivery(delivery)
     }
 
     fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
-        self.0.pending_event_summary(source)
+        self.read().pending_event_summary(source)
     }
 
     fn pending_events_by_correlation(
@@ -228,7 +244,7 @@ impl RecordStore for NoScan {
         after: Option<EventId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.0
+        self.read()
             .pending_events_by_correlation(correlation, after, limit)
     }
 
@@ -238,7 +254,7 @@ impl RecordStore for NoScan {
         after: Option<CorrelationId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.0.open_waits_of_task(task, after, limit)
+        self.read().open_waits_of_task(task, after, limit)
     }
 
     fn records_with(
@@ -247,10 +263,11 @@ impl RecordStore for NoScan {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        let inner = self.read();
         if *entry == IndexEntry::Source {
             self.fault(|faults| &mut faults.sources)?;
         }
-        self.0.records_with(entry, after, limit)
+        inner.records_with(entry, after, limit)
     }
 
     fn records_due(
@@ -260,11 +277,15 @@ impl RecordStore for NoScan {
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.0.records_due(index, through, after, limit)
+        self.read().records_due(index, through, after, limit)
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-        self.3.lock().unwrap().attempts += 1;
+        {
+            let mut faults = self.3.lock().unwrap();
+            faults.attempts += 1;
+            faults.read_at_attempt = faults.reads;
+        }
         let hook = self.1.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
@@ -1182,6 +1203,8 @@ mod acceptance {
             assert_eq!(refused.to_string(), named, "{rule}");
             let tried = handle.commit_attempts() - attempts;
             assert_eq!(tried, 1, "{rule}: one commit attempt");
+            let behind = handle.reads_behind_attempt();
+            assert_eq!(behind, 0, "{rule}: no read behind the attempt");
             let (store, _) = record(&memory.records, Key::Scope(ScopeId::STORE), as_scope);
             assert_eq!(store.paused_at, Some(at), "{rule}");
 
@@ -1363,6 +1386,8 @@ mod acceptance {
             );
             assert_eq!(every_record(&taken.records), before, "{rule}");
             assert_eq!(handle.commit_attempts(), 1, "{rule}: one commit attempt");
+            let behind = handle.reads_behind_attempt();
+            assert_eq!(behind, 0, "{rule}: no read behind the attempt");
 
             let other = ScopeId::mint(at, 9).unwrap();
             for shape in ["parent", "scope", "compartment", "authority", "budget"] {
@@ -1511,6 +1536,8 @@ mod acceptance {
             assert_eq!(refused.to_string(), named, "{rule}");
             assert_eq!(losing.0.commits(), 1, "{rule}");
             assert_eq!(losing.commit_attempts(), 1, "{rule}: one commit attempt");
+            let behind = losing.reads_behind_attempt();
+            assert_eq!(behind, 0, "{rule}: no read behind the attempt");
             let (store, version) = record(&lost.records, key.clone(), as_scope);
             assert_eq!(
                 (store.paused_at, version),
@@ -1534,6 +1561,8 @@ mod acceptance {
             assert_eq!(refused.to_string(), named, "{rule}");
             assert_eq!(losing.0.commits(), 2, "{rule}");
             assert_eq!(losing.commit_attempts(), 2, "{rule}: one commit attempt");
+            let behind = losing.reads_behind_attempt();
+            assert_eq!(behind, 0, "{rule}: no read behind the attempt");
             let (store, version) = record(&lost.records, key, as_scope);
             assert_eq!(
                 (store.paused_at, version),
@@ -1558,6 +1587,8 @@ mod acceptance {
                 .to_string();
             let rule = "a pause whose commit the killed store refuses makes one commit attempt";
             assert_eq!(other.commit_attempts(), 1, "{rule}");
+            let behind = other.reads_behind_attempt();
+            assert_eq!(behind, 0, "{rule}, and no read behind it");
             let rule = "neither record stands";
             assert_eq!(every_record(&fresh.records), Vec::new(), "{rule}");
             let rule = "a commit whose outcome is unknown takes its own reason";
