@@ -6,7 +6,7 @@ use tod_core::port_error::PortErrorKind;
 use tod_core::ports::intake::Intake;
 use tod_core::records::{SourceId, Timestamp};
 
-use super::{BASE, NOW, arrival, at, case, other, source, spool, stored_rows, unavailable};
+use super::{BASE, NOW, arrival, at, case, other, source, spool, stored_rows};
 use crate::{EXHAUSTED, FILE_NAME, IntakeSpool, OpenError, absent, sidecar};
 
 const CEILING: u64 = BASE + (1 << 20);
@@ -60,7 +60,7 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
         (NOW - 2, not_later.clone()),
         (NOW - 1, not_later.clone()),
         (NOW, not_later.clone()),
-        (NOW + 1, not_later),
+        (NOW + 1, not_later.clone()),
     ];
     for (millis, refusal) in refusals {
         for path in [&free, &dir, &orphan] {
@@ -98,6 +98,16 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
         .expect("a time above the floor passes");
     let third = later.append(&name, &arrival("c")).expect("append");
     assert_eq!(third, at(((NOW + 6) << 20) + 1), "the requested time");
+    other(&dir, Duration::ZERO)
+        .execute("UPDATE base SET position = position + (4 << 20)", [])
+        .expect("move the stored base four milliseconds later");
+    let answer = old.replacement(&free, Timestamp::from_millis(NOW + 1));
+    assert_eq!(
+        answer.err(),
+        Some(not_later),
+        "the floor is the base the handle holds"
+    );
+    assert!(absent(&free), "no entry at the free path");
     drop((old, next, later));
     case.remove();
 }
@@ -170,6 +180,12 @@ fn a_source_at_its_last_position_is_served_by_the_replacement() {
     );
     assert_eq!(old.last(&name), Ok(at(CEILING)), "acked equals last");
     assert_eq!(old.left(&name), Ok(0), "the source is exhausted");
+    let tip = old.read(&name, cursor, 4).expect("poll the drained spool");
+    assert!(
+        tip.arrivals().is_empty(),
+        "the drained spool holds no delivery"
+    );
+    assert_eq!(tip.position(), cursor, "the poll stays at the ceiling");
     let batch = next.read(&name, cursor, 4).expect("read the replacement");
     assert_eq!(batch.arrivals(), [kept], "the kept arrival alone");
     assert_eq!(batch.position(), first);
@@ -229,6 +245,13 @@ fn the_reading_gives_a_sources_distance_at_the_start_near_the_end_and_at_the_end
     let late = IntakeSpool::create(&case.spool("late"), Timestamp::from_millis((1 << 43) - 1))
         .expect("create in the last millisecond");
     assert_eq!(late.left(&fresh), Ok((1 << 20) - 1), "the last millisecond");
+    late.append(&fresh, &arrival("f"))
+        .expect("append in the last millisecond");
+    assert_eq!(
+        late.left(&fresh),
+        Ok((1 << 20) - 2),
+        "one less in the last millisecond"
+    );
     let free = case.path().join("late-free");
     let refusals = [
         (
@@ -284,11 +307,13 @@ fn a_failed_handle_answers_the_reading_as_last_does_and_makes_the_replacement() 
         .execute("UPDATE source SET last = last + 1, acked = acked + 1", [])
         .expect("store the row one past the ceiling");
     let peer = IntakeSpool::open(&dir).expect("open a second handle");
-    assert!(unavailable(peer.last(&name)), "last answers damage");
-    assert!(unavailable(old.left(&name)), "left answers damage");
+    let damage = peer.last(&name).expect_err("last answers damage");
+    assert_eq!(damage.kind(), PortErrorKind::Unavailable);
+    assert_eq!(old.left(&name), Err(damage), "left answers as last does");
     assert!(old.lock().is_none(), "the damage closes the handle");
-    assert!(unavailable(old.left(&fresh)), "left on the failed handle");
-    assert!(unavailable(old.last(&fresh)), "last on the failed handle");
+    let closed = old.last(&fresh).expect_err("last on the failed handle");
+    assert_eq!(closed.kind(), PortErrorKind::Unavailable);
+    assert_eq!(old.left(&fresh), Err(closed), "left on the failed handle");
     let free = case.path().join("free");
     let refusals = [
         (0, OpenError::NowOutOfRange),
