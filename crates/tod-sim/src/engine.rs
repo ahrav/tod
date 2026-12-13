@@ -247,6 +247,19 @@ fn reachable_past(at: Timestamp, offset: i128) -> bool {
         .is_some()
 }
 
+/// Writes the run's case and seed to standard error ahead of its first step. Outside unit tests the write drops
+/// its error, so a refused standard error leaves the run's verdict as it is. Under `cfg(test)` the banner goes
+/// through `eprintln!`, which libtest captures, and a refused write panics inside the run's catch.
+fn banner(case: &str, seed: u64) {
+    #[cfg(not(test))]
+    {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), "tod-sim: case {case} seed {seed}");
+    }
+    #[cfg(test)]
+    eprintln!("tod-sim: case {case} seed {seed}");
+}
+
 fn text(payload: &(dyn Any + Send)) -> String {
     payload.downcast_ref::<&str>().map_or_else(
         || {
@@ -361,8 +374,7 @@ pub(crate) fn execute(
         .map(|roles| roles.into_iter().map(ManuallyDrop::new).collect())
         .collect();
     let driven = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        // If `eprintln!` fails to write the banner to stderr, the report records `FailureId::Panic`.
-        eprintln!("tod-sim: case {case} seed {seed}");
+        banner(case, seed);
         run.drive(slots, streams.workloads, words);
     }));
     if let Err(payload) = driven {
@@ -630,18 +642,22 @@ impl Run {
                 self.unacked(source) == 0
             });
             self.world.push(push.source, arrival);
-            Self::drop_arrival(held.take().expect("the arrival just pushed"));
+            let done = held.take().expect("the arrival just pushed");
             pushed += 1;
-            let mut core = self.core();
-            if let Some(starts_wave) = starts_wave {
-                core.intake_cost.add(1, starts_wave);
+            {
+                let mut core = self.core();
+                if let Some(starts_wave) = starts_wave {
+                    core.intake_cost.add(1, starts_wave);
+                }
+                core.changed();
+                core.record(
+                    None,
+                    KIND_PUSH,
+                    u64::try_from(ordinal).expect("an ordinal fits in u64"),
+                );
             }
-            core.changed();
-            core.record(
-                None,
-                KIND_PUSH,
-                u64::try_from(ordinal).expect("an ordinal fits in u64"),
-            );
+            // If a callback capture panics on drop, the engine retains the delivered arrival's KIND_PUSH record.
+            Self::drop_arrival(done);
         }
         *hold(&self.arrivals, ARRIVALS) = arrivals;
         pushed
@@ -918,7 +934,14 @@ impl Run {
             core.snapshots = core.snapshots.wrapping_add(1);
             (core.last.replace(Arc::clone(&after)), core.snapshots)
         };
-        let registration = rules.registration.as_ref();
+        // The registration rule judges the applied commit that creates the marked wait.
+        let registration = rules
+            .registration
+            .as_ref()
+            .filter(|(mark, _)| match &mark.verb {
+                Verb::RegisterWait(id) => before.as_deref().is_none_or(|b| b.wait(*id).is_none()),
+                _ => false,
+            });
         let creation = rules
             .step
             .as_ref()
@@ -1094,7 +1117,8 @@ impl Run {
 }
 
 /// The call rules a change carries: the `commit_step` mark whose first applied commit it is, and the
-/// `register_wait` mark whose own commit it is, with the run's last snapshot at that mark.
+/// `register_wait` mark whose applied commit puts the marked wait, with the run's last snapshot at that mark.
+/// The registration rule applies to the commit that creates the marked wait.
 #[derive(Default)]
 struct Rules {
     step: Option<Mark>,
@@ -1326,7 +1350,7 @@ impl Engine for Run {
         });
         let carries_step_work = match verb {
             Some(Verb::CommitStep { waits, destinations, .. }) if first => puts.iter().any(|key| match key {
-                Key::Wait(id) => waits.contains(id),
+                Key::Wait(id) if waits.contains(id) => matches!(self.world.read(key), Some(Record::Wait(wait)) if Some(wait.task) == lease_task),
                 Key::Operation(_) if !destinations.is_empty() => matches!(self.world.read(key), Some(Record::Operation(op)) if Some(op.task) == lease_task && destinations.contains(&op.destination)),
                 _ => false,
             }),
@@ -1411,7 +1435,7 @@ impl Engine for Run {
                     rules.step = Some(mark.clone());
                 }
                 Verb::RegisterWait(correlation)
-                    if first && puts.contains(&Key::Wait(*correlation)) =>
+                    if applied && puts.contains(&Key::Wait(*correlation)) =>
                 {
                     rules.registration = start.map(|start| (mark.clone(), start));
                 }
@@ -1545,7 +1569,8 @@ pub enum Point<'a> {
         fence: Option<(TaskId, FencingToken)>,
         /// The `commit_step` mark whose first applied commit made the change.
         step: Option<&'a Mark>,
-        /// The `register_wait` mark whose own commit made the change, with the run's last snapshot at the mark.
+        /// The `register_wait` mark whose applied commit created the marked wait in this change, with the run's
+        /// last snapshot at the mark.
         registration: Option<(&'a Mark, &'a Snapshot)>,
     },
     Probe {

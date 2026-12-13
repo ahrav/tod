@@ -227,3 +227,110 @@ fn stale_unchecked_write(rewrite: bool) {
         );
     }
 }
+
+/// A scratch `register_wait` of slot 0 commits a guard-only transaction under its lease's fence, then creates the
+/// wait `Open` in a second commit through the slot's wrapped record store, once the store holds the completion
+/// where `completion` is set. Each scratch commit is refused or applied whole; the role settles the wait by its
+/// timeout once the store's time reaches the deadline.
+fn guarded_registration(completion: bool) -> Report {
+    let (hooks, cell) = run_handle();
+    let mut attempted = false;
+    let role = holder(move |ctx, _, lease| {
+        let key = tod_core::records::Key::Wait(correlation());
+        if attempted {
+            let Some(Record::Wait(wait)) = ctx.world().read(&key) else {
+                return None;
+            };
+            if wait.state != WaitState::Open || ctx.world().store_time() < wait.deadline {
+                return None;
+            }
+            let settle = tod_core::verbs::Settlement::Timeout;
+            let verb = Verb::SettleWait(correlation(), settle);
+            let result = ctx.call(verb, None, |kernel| {
+                kernel.settle_wait(correlation(), settle)
+            });
+            return Some(taken(result.map(|_| ())));
+        }
+        let stored = ctx
+            .world()
+            .snapshot()
+            .events()
+            .any(|event| event.correlation_id == Some(correlation()));
+        if completion && !stored {
+            return None;
+        }
+        attempted = true;
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let run = hold(&cell, "run").upgrade().unwrap();
+        let request = wait_request(ctx);
+        let result = ctx.call(Verb::RegisterWait(correlation()), Some(&lease), |_| {
+            let guard = Transaction::new().fence(lease.task, lease.token);
+            ports
+                .record_store
+                .commit(guard)
+                .map_err(|_| KernelError::Unavailable)?;
+            let task = run.world.task(lease.task).unwrap();
+            let wait = Wait::new(
+                correlation(),
+                task.id,
+                request.trigger,
+                request.deadline,
+                request.cancel_rule,
+                task.scope,
+                task.compartment,
+                run.world.store_time(),
+            );
+            let put = Transaction::new()
+                .fence(lease.task, lease.token)
+                .put(Record::Wait(wait), Expect::Absent);
+            ports
+                .record_store
+                .commit(put)
+                .map_err(|_| KernelError::Unavailable)
+                .map(|_| ())
+        });
+        Some(taken(result))
+    });
+    let mut arrivals = one_arrival();
+    if completion {
+        arrivals.push(Push {
+            source: 0,
+            ready: Box::new(|_| true),
+            content: Box::new(|_| arrival("completion").with_correlation_id(correlation())),
+        });
+    }
+    let mut setup = scenario(vec![vec![pump(), role], vec![pump()]], arrivals);
+    setup.profile.drawn_crashes = false;
+    assert_eq!(crate::seed::cohort(0), 0, "seed 0 draws no fault");
+    execute(setup, CASE, 0, Oracle::On, hooks).0
+}
+
+/// A guard-only commit ahead of the commit that creates the wait leaves the registration rule on the creating
+/// commit: over an unbound `Pending` completion at the verb's start the `Open` wait fails I3.b, with the premise
+/// counted once; with no completion the run passes and no premise holds.
+#[test]
+fn a_guard_only_commit_ahead_of_the_wait_keeps_the_registration_rule_on_the_creating_commit() {
+    let report = guarded_registration(true);
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("the creating commit fails I3.b");
+    assert_eq!(
+        failure.id,
+        FailureId::Clause("I3.b".to_owned()),
+        "{}",
+        failure.detail
+    );
+    assert_eq!(
+        report.premises.get("registration"),
+        Some(&1),
+        "{}",
+        report.line()
+    );
+    let control = guarded_registration(false);
+    passed(&control);
+    assert_eq!(
+        control.premises.get("registration").copied().unwrap_or(0),
+        0
+    );
+}
