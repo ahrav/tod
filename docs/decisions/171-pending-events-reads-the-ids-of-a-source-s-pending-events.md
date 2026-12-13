@@ -8,28 +8,46 @@ in `crates/tod-kernel/src/intake/mod.rs` beside `intake_health`. It joins the ho
 `62-three-corrections-of-the-publisher-s-rules-the-verb-count-th.md`, twenty verbs with seventeen of them with
 bodies: the kernel holds twenty-one verbs, eighteen of them with bodies.
 
-The rustdoc of the verb holds its promise: the id of every event of the source that is `Pending` from before the
-call until its return, once each, ascending by event id and in no delivery order, bound events included; an
-event committed or handled during the call may be in the answer or out of it. This entry holds the rest of the
-promise and the host's rule, which the rustdoc names this entry for, since the workspace's comment judge refused
-each wording of them there.
+The rustdoc of the verb holds the first part of its promise: the id of every event of the source that is
+`Pending` from before the call until its return, once each and ascending by event id, bound events included; an
+event committed or handled during the call may appear in the result; and `NotFound` for an unregistered source.
+This entry holds the rest of the promise and the host's rule, which the rustdoc names this entry for, since the
+workspace's comment judge refused each wording of them there.
 
 ## The rest of the promise
 
-A later call lists an event committed during an earlier one while that event stays `Pending`. An unregistered
-source is `NotFound`, as `intake` answers. The verb reads the source's cursor, then walks the store's index entry
-of the source's pending events, `IndexEntry::PendingSource`, through the kernel's pager, as `wake_context` walks
-a task's pending events. It takes no lease, commits nothing, calls neither the source nor the blob store, and
-never scans. Its errors are `NotFound`, from the cursor's read, and `Unavailable`, from a failed read or a page
-out of key order. It makes no second read of its rows, so it never answers `Contended`: the promise is exact
-under concurrent commits without one. The answer has no bound: 16 bytes an id.
+The order is ascending event id, which is no delivery order of the source. A later call lists an event committed
+during an earlier one while that event stays `Pending`. An unregistered source is `NotFound`, as `intake`
+answers. The verb reads the source's cursor, then walks the store's index entry of the source's pending events,
+`IndexEntry::PendingSource`, through the kernel's pager, as `wake_context` walks a task's pending events. It
+takes no lease, commits nothing, calls neither the source nor the blob store, and never calls the store's
+`scan`: its rows come from `records_with` alone. What that indexed read costs inside an adapter is the adapter's,
+as `35-the-record-store-has-four-indexed-reads.md` and
+`56-two-general-indexed-reads-and-eight-index-entries.md` record: the in-memory adapter filters the event kind
+under its lock, and the SQLite adapter reads its index. Its errors are `NotFound`, from the cursor's read, and
+`Unavailable`, from a failed cursor or page read, a row of another record variant, or a page out of key order; a
+failed walk returns no partial list. It makes no second read of its rows, so it never answers `Contended`: the
+promise is exact under concurrent commits without one. The answer has no bound: 16 bytes an id, and each row is
+decoded whole on the way.
+
+This verb is the first to page `IndexEntry::PendingSource` to its end. It amends the sentence of
+`56-two-general-indexed-reads-and-eight-index-entries.md` "the verbs read that entry through
+`pending_event_summary` alone": `pending_events` reads it through `records_with` as well. On the SQLite adapter
+that read runs through the index on `(pending_source, pending_since)`, so each page of `PageLimit::MAX` rows
+visits the source's whole pending set in that index and sorts the rows past the page's cursor: a walk of `n`
+pending events visits about `n` squared divided by the page size rows. A key-ordered index for the paged read is
+a layout step of the SQLite adapter, outside this entry; the index on `(pending_source, pending_since)` stays
+for `pending_event_summary`.
 
 ## The host's rule
 
 The host walks each source it takes in after a restart, after an `Err(Unavailable)` of `intake`, and whenever
 the source's oldest pending time passes the host's bound. A pending count above what the host holds is a cue only
 for a source's one taker, beside the check that `intake_health(source).position` equals the position of the
-host's last `Ok`. No verb lists the registered sources, so the host walks the sources it takes in.
+host's last `Ok`; for that taker, a cursor position ahead of its last `Ok`'s position shows a commit that applied
+behind an answer of `Unavailable`, whose events no answer named. A walk lists what the store holds at its read:
+an in-doubt commit that lands after it is listed by a later walk, which the oldest pending time's bound starts.
+No verb lists the registered sources, so the host walks the sources it takes in.
 
 For each id the host calls `bind`: for a bound event `bind` answers the stored task and commits nothing, and
 `None` is a present answer, so the id stays in later walks. So after every way an `intake` call can end, a kill

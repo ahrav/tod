@@ -19,7 +19,7 @@ mod acceptance {
     mod p2 {
         use std::collections::{BTreeMap, VecDeque};
         use std::panic::{self, AssertUnwindSafe};
-        use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+        use std::sync::{Arc, Mutex};
 
         use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::clock::Clock;
@@ -40,55 +40,9 @@ mod acceptance {
         use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
         use tod_kernel::{Kernel, KernelError};
 
-        use crate::support::{Hooked, NoScan};
-
-        /// `TOD_SEED` as a decimal unsigned 64-bit value, 0 when unset. A set value that does not parse fails
-        /// the case that reads it.
-        fn tod_seed() -> u64 {
-            let Some(text) = std::env::var_os("TOD_SEED") else {
-                return 0;
-            };
-            let text = text.to_string_lossy();
-            let digits = text.bytes().all(|byte| byte.is_ascii_digit());
-            match text.parse::<u64>() {
-                Ok(seed) if digits => seed,
-                _ => panic!("TOD_SEED={text:?} is not a decimal unsigned 64-bit value"),
-            }
-        }
-
-        /// A case's own stream of choices: SplitMix64 over the seed and the case's name.
-        struct Stream {
-            state: u64,
-        }
+        use crate::support::{Hooked, NoScan, Stream, locked as lock, tod_seed};
 
         impl Stream {
-            fn new(seed: u64, label: &str) -> Self {
-                let label = label.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                    (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-                });
-                Self {
-                    state: seed ^ label,
-                }
-            }
-
-            fn draw(&mut self) -> u64 {
-                self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                let mut mixed = self.state;
-                mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                mixed ^ (mixed >> 31)
-            }
-
-            /// A value in `low..=high`, from one draw. The full range of `u64` is the draw itself.
-            fn between(&mut self, low: u64, high: u64) -> u64 {
-                assert!(low <= high, "the range {low}..={high} is inverted");
-                let draw = self.draw();
-                match (high - low).checked_add(1) {
-                    Some(span) => low + draw % span,
-                    None => draw,
-                }
-            }
-
             fn count(&mut self, low: usize, high: usize) -> usize {
                 self.between(low as u64, high as u64) as usize
             }
@@ -149,10 +103,6 @@ mod acceptance {
             acks: Replies,
             faults: Mutex<usize>,
             calls: Mutex<Vec<Call>>,
-        }
-
-        fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-            mutex.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
         impl Scripted {
@@ -939,6 +889,7 @@ mod acceptance {
                     let ends = world.push_keys(&ci, &second);
                     world.advance(gap);
                     let (before, events) = (world.cursor(&ci), world.events().len());
+                    let owned = world.source_ids(&ci);
                     world.intake.forget_calls();
                     world.intake.fail_second_read(&ci, error.clone());
                     let taken = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
@@ -973,6 +924,9 @@ mod acceptance {
                     assert_eq!(world.intake.calls(), drained(&ci, chunk_end, last));
                     let named = named(&[&taken, &again, &rest]);
                     assert_eq!(named, world.ids(&ci, &second), "each id in one answer");
+                    let mut owed = [owned, named].concat();
+                    owed.sort_unstable();
+                    assert_eq!(world.source_ids(&ci), owed, "no event outside the answers");
                 }
             });
         }
@@ -1578,7 +1532,6 @@ mod acceptance {
                     world.register(&ci, BOUND);
                     let ends = world.push_keys(&ci, &keys);
                     let (chunk_end, last) = (ends[COMMIT - 1], *ends.last().unwrap());
-                    world.intake.forget_calls();
                     world.intake.lose_second_ack(&ci, error.clone());
                     let both = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
                     let all = world.ids(&ci, &keys);
@@ -1651,7 +1604,6 @@ mod acceptance {
                 let kind = EventKind::new("build").unwrap();
                 let key = DeliveryKey::new(&refused).unwrap();
                 world.push(&ci, Arrival::new(key, kind, subjects, b"refused".to_vec()));
-                world.intake.forget_calls();
                 let first = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
                 let ahead = world.ids(&ci, &keys);
                 assert_eq!(first, Ok(IntakeOutcome::new(ahead, 0, chunk_end)));
@@ -1670,6 +1622,52 @@ mod acceptance {
                 assert_eq!(world.intake.calls(), [read_of(&ci, chunk_end)]);
                 let named = named(&[&first, &again]);
                 assert_eq!(named, world.source_ids(&ci), "each id in one answer");
+            });
+        }
+
+        /// If a chunk of repeats alone commits and the next read fails, `intake` returns `Ok` with no id, the
+        /// chunk's duplicate count and end position.
+        #[test]
+        fn a_failed_read_behind_a_chunk_of_repeats_alone() {
+            run("a_failed_read_behind_a_chunk_of_repeats_alone", |stream| {
+                let (start, skew) = clocks(stream);
+                let key = stream.keys("repeated", 1, 1).remove(0);
+                let kind = KINDS[stream.count(0, 2)];
+                let error = port_error(stream, kind, 1);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                let taken = world.push(&ci, arrival(&key, key.as_bytes()));
+                world.kernel.intake(&ci, COMMIT).unwrap();
+                let stored = world.source_ids(&ci);
+                assert_eq!(stored.len(), 1, "the repeated key's one event");
+                let ends = world.push_keys(&ci, &vec![key.clone(); COMMIT + 1]);
+                let (chunk_end, last) = (ends[COMMIT - 1], *ends.last().unwrap());
+                let (events, faults) = (world.events(), world.intake.faults());
+                world.intake.forget_calls();
+                world.intake.fail_second_read(&ci, error.clone());
+                let first = world.kernel.intake(&ci, 2 * COMMIT);
+                assert_eq!(first, Ok(IntakeOutcome::new(vec![], COMMIT, chunk_end)));
+                assert_eq!(world.intake.faults(), faults + 1, "the second read failed");
+                let calls = [
+                    read_of(&ci, taken),
+                    ack_of(&ci, chunk_end),
+                    read_of(&ci, chunk_end),
+                ];
+                assert_eq!(world.intake.calls(), calls);
+                assert_eq!(world.events(), events, "a repeat stores nothing");
+                assert_eq!(world.positions(&ci), [chunk_end; 2]);
+                let failure = IntakeFailure::new(world.now(), error);
+                assert_eq!(world.cursor(&ci).last_failure, Some(failure));
+
+                world.intake.forget_calls();
+                let rest = world.kernel.intake(&ci, 2 * COMMIT);
+                assert_eq!(rest, Ok(IntakeOutcome::new(vec![], 1, last)));
+                assert_eq!(world.intake.calls(), drained(&ci, chunk_end, last));
+                assert_eq!(world.positions(&ci), [last; 2]);
+                assert_eq!(world.events(), events);
+                assert_eq!(world.source_ids(&ci), stored, "no event behind a repeat");
             });
         }
 
@@ -1714,15 +1712,18 @@ mod acceptance {
                     }
                     assert_eq!(
                         reader.pending_events(&ci),
-                        Ok(stored),
+                        Ok(stored.clone()),
                         "bound events stay listed"
                     );
 
                     let through = *world.push_keys(&ci, &later).last().unwrap();
                     let next = reader.intake(&ci, COMMIT).map(sorted);
                     let behind = world.ids(&ci, &later);
-                    assert_eq!(next, Ok(IntakeOutcome::new(behind, 0, through)));
+                    assert_eq!(next, Ok(IntakeOutcome::new(behind.clone(), 0, through)));
                     assert_eq!(world.acked(&ci), through);
+                    let mut owed = [stored, behind].concat();
+                    owed.sort_unstable();
+                    assert_eq!(world.source_ids(&ci), owed, "no event outside the answers");
                     let missing = KernelError::NotFound(Key::SourceCursor(unknown.clone()));
                     assert_eq!(reader.pending_events(&unknown), Err(missing));
                 },
