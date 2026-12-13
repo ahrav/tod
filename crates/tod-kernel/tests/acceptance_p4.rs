@@ -1301,7 +1301,15 @@ mod acceptance {
                 (&child_task, &child_lease, &child_name, child_id),
             ];
             for (task, lease, name, id) in sent {
-                assert_eq!(rig.kernel.dispatch(lease, id), CONFIRMED, "{id:?} sends");
+                let (from, scope) = (task.id, task.scope);
+                let seen = format!("task {from:?}, scope {scope:?}, name {name:?}");
+                let dispatched = rig.kernel.dispatch(lease, id);
+                let stored = rig.operation(id);
+                let blobs = rig.ports.ports().blob_store;
+                let bytes = blobs.get(stored.compartment, &stored.payload_hash).unwrap();
+                let rule = "the intent stores a message to the owner under its task's header (F1)";
+                let shown = format!("{seen}, stored bytes {bytes:?}");
+                assert_eq!(dispatched, CONFIRMED, "{rule}, so its mark passes: {shown}");
                 let want = by_hand(
                     task.id,
                     task.scope,
@@ -1310,9 +1318,7 @@ mod acceptance {
                 );
                 let rule =
                     "a message to the owner holds its task's header and the stripped body (F1)";
-                let (from, scope) = (task.id, task.scope);
                 let held = held_writes(&rig, &owner(), id);
-                let seen = format!("task {from:?}, scope {scope:?}, name {name:?}");
                 assert_eq!(held, std::slice::from_ref(&want), "{rule}: {seen}");
                 let rule = "payload_hash names the envelope the destination holds";
                 let hash = rig.operation(id).payload_hash;
