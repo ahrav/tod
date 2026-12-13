@@ -377,12 +377,33 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::ports::record_store::{RecordKind, RecordStore};
+    use std::sync::Arc;
+
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::intake::{Batch, Intake};
+    use tod_core::ports::record_store::{
+        Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+    };
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
-    use tod_core::records::{FencingToken, Key, ScopeId, Statement, TaskId, Timestamp, WorkerId};
+    use tod_core::records::{
+        CompartmentId, FencingToken, Key, Position, ScopeId, SourceCursor, SourceId, Statement,
+        TaskId, Timestamp, WorkerId,
+    };
     use tod_core::verbs::{ChangeRequest, Lease, Question, ToolRequest};
 
     use super::{Kernel, KernelError};
+
+    struct Armed(PortError);
+
+    impl Intake for Armed {
+        fn read(&self, _: &SourceId, _: Position, _: usize) -> Result<Batch, PortError> {
+            Err(self.0.clone())
+        }
+
+        fn ack(&self, _: &SourceId, _: Position) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
 
     fn assert_store_empty(ports: &InMemoryPorts) {
         let store = ports.record_store();
@@ -427,6 +448,39 @@ mod tests {
             Err(KernelError::NotBuilt)
         );
         assert_store_empty(&ports);
+    }
+
+    #[test]
+    fn a_failed_read_stores_the_kind_and_the_detail_the_port_returned() {
+        let ports = InMemoryPorts::new(0);
+        let at = Timestamp::from_millis(5_000);
+        ports.record_store().set(at);
+        let source = SourceId::new("ci").unwrap();
+        let scope = ScopeId::mint(at, 3).expect("a time inside the 48-bit range");
+        let cursor = SourceCursor::new(source.clone(), 1_000, scope, CompartmentId::of(scope), at);
+        let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+        assert_eq!(ports.record_store().commit(put), Ok(()));
+        let error = PortError::new(PortErrorKind::OutcomeUnknown, "the read timed out");
+        let mut wired = ports.ports();
+        wired.intake = Arc::new(Armed(error.clone()));
+        let kernel = Kernel::new(wired, WorkerId::mint(at, 1).unwrap());
+        assert_eq!(
+            kernel.intake(&source, 8),
+            Err(KernelError::SourceUnreadable)
+        );
+        let row = ports
+            .record_store()
+            .get(&Key::SourceCursor(source))
+            .unwrap();
+        let Some(Record::SourceCursor(stored)) = row.map(Versioned::into_record) else {
+            panic!("the cursor stands");
+        };
+        let failure = stored.last_failure.expect("a stored failure");
+        assert_eq!(
+            (failure.reason().kind(), failure.reason().detail()),
+            (error.kind(), error.detail())
+        );
+        assert_eq!(failure.at(), at);
     }
 
     #[test]
