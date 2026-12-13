@@ -462,6 +462,7 @@ impl Run {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::os::unix::process::ExitStatusExt;
     use std::sync::{Arc, OnceLock, mpsc};
     use std::thread;
@@ -477,6 +478,7 @@ mod tests {
     const PACE: Duration = Duration::from_millis(1);
     /// `BOUND` paced waits span 20 seconds, the cases' hang guard.
     const BOUND: u32 = 20_000;
+    const GRACE: Duration = Duration::from_millis(200);
     const OVERRUN: &str = "the killed child outlasted the end bound; the adapter finishes its reap";
 
     /// A run whose child keeps running after its input closes.
@@ -898,5 +900,69 @@ mod tests {
         });
         assert_eq!(status.signal(), Some(9), "the case's kill ends the child");
         child::set_clock(pid, None);
+    }
+
+    #[test]
+    fn a_caller_behind_a_refused_kill_returns_the_attempts_own_error_with_it() {
+        let (run, pid) = lingering(GRACE);
+        child::refuse_kill(pid, true);
+        child::set_clock(pid, Some(Instant::now()));
+        run.close(RunEnd::Stopped);
+        let (done, first) = mpsc::channel();
+        let leader = Arc::clone(&run);
+        thread::spawn(move || {
+            let _ = done.send(leader.end(RunEnd::Stopped));
+        });
+        attempt(&run);
+        let (done, second) = mpsc::channel();
+        let joiner = Arc::clone(&run);
+        thread::spawn(move || {
+            let result = joiner.end(RunEnd::Stopped);
+            let _ = done.send((result, Instant::now()));
+        });
+        let mut paces = 0;
+        while run.lock().behind == 0 {
+            paces += 1;
+            assert!(
+                paces < BOUND,
+                "the second caller enters the wait behind the attempt, whose clock stands inside its grace"
+            );
+            thread::sleep(PACE);
+        }
+        child::set_clock(pid, None);
+        let first = first
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("the first caller returns inside the hang guard");
+        let (second, returned) = second
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("the second caller returns inside the hang guard");
+        let refused = child::unavailable(
+            "the child could not be ended",
+            &io::Error::from_raw_os_error(1),
+        );
+        assert_eq!(
+            first,
+            Err(refused),
+            "the attempt whose kill the system refuses answers Unavailable with the system's error number"
+        );
+        assert_eq!(
+            second, first,
+            "the caller behind the attempt returns the attempt's own result, its detail and error number included"
+        );
+        let ended = attempt(&run).ended.expect("the attempt ended");
+        assert!(
+            returned >= ended,
+            "the caller behind the attempt returns no sooner than the attempt ends"
+        );
+        let behind = run.lock().behind;
+        assert_eq!(
+            (behind, counts(&run)),
+            (1, (1, 0)),
+            "two callers made one end attempt, whose refused kill counts as unsent"
+        );
+        child::refuse_kill(pid, false);
+        let stopped = roles::guarded("the stop", move || run.end(RunEnd::Stopped));
+        assert_eq!(stopped, Ok(()), "a later attempt kills and reaps the child");
+        assert!(roles::gone(pid), "the stop reaps the child");
     }
 }
