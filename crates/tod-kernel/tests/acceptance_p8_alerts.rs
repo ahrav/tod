@@ -2074,23 +2074,27 @@ mod acceptance {
                     let mut dispatched = world.rig.operation(operation);
                     dispatched.state = OperationState::Dispatched;
                     world.rig.put(Record::Operation(dispatched));
-                    let before = world.operation(operation);
+                    let key = Key::Operation(operation);
+                    let before = world.rig.row(&key);
+                    let lookup = ("lookup", operation, vec![]);
+                    assert_eq!(
+                        world.kernel().dispatch(&lease, operation),
+                        Err(KernelError::TooLarge)
+                    );
+                    let calls = world.rig.destination.calls();
+                    assert_eq!(calls, std::slice::from_ref(&lookup));
+                    assert_eq!(world.rig.row(&key), before);
                     let attempts = world.store.commit_attempts().len();
                     *locked(&world.blobs.after_get) =
                         Some(Box::new(world.pause_hook(ScopeId::STORE)));
                     let resend = world.kernel().dispatch(&lease, operation);
-                    assert_eq!(
-                        world.rig.destination.calls(),
-                        [("lookup", operation, vec![])]
-                    );
                     assert_eq!(resend, Err(KernelError::Contended));
+                    let raced = world.rig.destination.calls();
+                    assert_eq!(&raced[calls.len()..], [lookup]);
                     assert_eq!(world.store.commit_attempts().len(), attempts);
-                    assert_eq!(world.operation(operation), before);
+                    assert_eq!(world.rig.row(&key), before);
                     assert_eq!(world.kernel().dispatch(&lease, operation), Err(PUBLISH));
-                    assert_eq!(
-                        world.rig.destination.calls(),
-                        [("lookup", operation, vec![])]
-                    );
+                    assert_eq!(world.rig.destination.calls(), raced);
                 }
             }
 

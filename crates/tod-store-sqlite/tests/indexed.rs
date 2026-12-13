@@ -866,10 +866,15 @@ fn crowd(mint: &mut Mint, owner: TaskId, matches: usize) -> Vec<Record> {
         let source = SourceId::new(&format!("crowd-{n:04}")).expect("a source");
         records.push(Record::SourceCursor(source_cursor(mint, source)));
     }
+    let other = mint.task_id();
+    records.push(Record::Wait(mint.wait(
+        other,
+        at(AT + 10),
+        WaitState::Completed,
+    )));
     records
 }
 
-/// Every fixture record of an entry's kind holds that entry, and all due times within each kind match.
 fn deep_cursors(records: &[Record], owner: TaskId, matches: usize) -> Vec<(IndexEntry, Key)> {
     let entries = [
         IndexEntry::OperationTask(owner),
@@ -881,11 +886,11 @@ fn deep_cursors(records: &[Record], owner: TaskId, matches: usize) -> Vec<(Index
     let cursor = |entry: IndexEntry| {
         let mut keys: Vec<_> = records
             .iter()
-            .filter(|record| record.kind() == entry.kind())
+            .filter(|record| index_entries(record).contains(&entry))
             .map(Record::key)
             .collect();
         keys.sort_unstable();
-        assert_eq!(keys.len(), matches, "{entry:?} holds every crowded record");
+        assert_eq!(keys.len(), matches, "matching records for {entry:?}");
         let cursor = keys[keys.len() - TAIL - 1].clone();
         (entry, cursor)
     };

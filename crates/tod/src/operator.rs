@@ -116,10 +116,9 @@ fn status(kernel: &Kernel, out: &mut dyn Write) -> Result<(), Failure> {
 /// of `Scope::store`'s shape; `pause` then returns the unavailable store's `Failure` before it puts any text or
 /// record, so the alert's text and note take the store's own compartment. `pause` also returns `Failure` on a
 /// store error, a timestamp outside the note id range, a note key conflict, or `ATTEMPTS` consecutive scope key
-/// conflicts. A scope whose version leaves fewer than `PAUSE_VERSIONS` store versions returns its own `Failure`
-/// before any text or record is put, so a standing pause always has a version left for its resume. A commit the store answers `Unavailable` takes its own reason, since its outcome is unknown: a
-/// later `tod status` shows the store's pause as it stands, and the alert's text can stand in the blob store
-/// either way.
+/// conflicts. Each committed pause leaves a version for resume. If the store cannot supply both versions,
+/// `pause` returns `Failure` before writing the alert blob. A commit that returns `Unavailable` has an unknown
+/// outcome: `tod status` reads the stored pause, and the blob store can hold the alert text either way.
 pub fn pause(ports: &Ports) -> Result<Header, Failure> {
     set_paused(ports, true)
 }

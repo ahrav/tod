@@ -102,16 +102,23 @@ struct NoScan(
     std::sync::Mutex<Option<Hook>>,
     std::sync::Mutex<Faults>,
     AtomicU64,
+    u64,
 );
 
 impl NoScan {
     fn over(handle: InMemoryRecordStore) -> Self {
+        let bound = handle.max_version();
+        Self::with_max_version(handle, bound)
+    }
+
+    fn with_max_version(handle: InMemoryRecordStore, bound: u64) -> Self {
         Self(
             handle,
             std::sync::Mutex::new(None),
             std::sync::Mutex::new(None),
             std::sync::Mutex::new(Faults::default()),
             AtomicU64::new(0),
+            bound,
         )
     }
 
@@ -173,7 +180,7 @@ impl NoScan {
 
 impl RecordStore for NoScan {
     fn max_version(&self) -> u64 {
-        self.0.max_version()
+        self.5
     }
 
     fn now(&self) -> Result<Timestamp, PortError> {
@@ -1315,6 +1322,21 @@ mod acceptance {
                         }
                     }
                 }
+            }
+
+            for bound in [0, 1] {
+                let fresh = Memory::new(at);
+                let handle = Arc::new(NoScan::with_max_version(fresh.records.worker(), bound));
+                let rule = format!("a first pause needs two guaranteed versions, bound {bound}");
+                let refused = operator::pause(&fresh.over(&handle)).expect_err(&rule);
+                assert_eq!(
+                    refused.to_string(),
+                    "the store's scope has no version left for its resume",
+                    "{rule}"
+                );
+                assert_eq!(handle.0.commits(), 0, "{rule}");
+                assert!(every_record(&fresh.records).is_empty(), "{rule}");
+                assert_eq!(fresh.blobs.get(compartment, &hash).unwrap(), None, "{rule}");
             }
 
             for (shown, room) in [(u64::MAX - 2, true), (u64::MAX - 1, false)] {
