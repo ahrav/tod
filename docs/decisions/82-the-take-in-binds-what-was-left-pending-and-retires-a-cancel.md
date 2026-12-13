@@ -5,14 +5,16 @@ Area: Worker loop
 pause left unbound and retires the pending events of a cancelled task (the specification's decision 6, #72). For
 each source in the worker's list it calls `intake(source, page)` and reads one page of the source's pending events
 through `records_with(&IndexEntry::PendingSource(source), after, page)`, where `after` is the last key of that
-source's previous page. A scan of a source starts at its first page and keeps the store time of the take-in that
-read that page. A page shorter than the limit ends the scan, and so does a full page whose events were all stored
-(`created_at`) after that time; the next take-in then reads the first page again. This adds one rule to the issue's
-cursor, which wraps on a short page alone: under a source whose pages stay full, as when arrivals keep pace with the
-page, a cursor that wrapped on a short page alone would never come back to an event it passed, such as one a pause
-left unbound. The events stored before a scan began are finite, so every scan ends, and the next scan reads an
-event that the cursor passed. An event that another host's lagging clock minted behind the cursor is read by the
-next scan. The worker keeps, beside each source's page key, the store time at which its scan began. An event with no task
+source's previous page. A scan of a source starts at its first page, reads the source's pending count once there
+through `pending_event_summary`, and ends after as many pages as that count fills, or at a page shorter than the
+limit, whichever comes first; the next take-in then reads the first page again. A failed count read leaves the
+scan to end at a short page alone. This adds one rule to the issue's cursor, which wraps on a short page alone:
+under a source whose pages stay full, as when arrivals keep pace with the page, that cursor would never come back to
+an event it passed, such as one a pause left unbound. The page count bounds every scan whatever the clocks do, so
+the next scan reads an event that the cursor passed. An event that later arrivals keep sorting before, which needs
+the minting clocks behind the event's own minting time, waits until those clocks pass it: a scan bounded by the
+greatest pending key at its start needs a new read of the record store port, which this ticket leaves to later
+work. The worker keeps, beside each source's page key, the pages left in its scan. An event with no task
 and no correlation id is bound. A completion is bound and offered to its wait through `settle_wait`. An event bound
 to a task, with no correlation id, is retired where its task is stored `Cancelled`. Then each due wait that
 `next_work` lists is settled with its listed offer, and with the timeout only where a completion offer answers
@@ -27,7 +29,8 @@ that a completion's `settle_wait` makes is not counted.
 
 A named limit of the SQLite record store: the page of a source's pending events is answered through the index on
 `(pending_source, pending_since)`, so each page sorts that source's pending events, and its cost grows with the
-source's pending backlog. This entry stands in place of decision 56's sentence that the verbs
+source's pending backlog. This entry stands in place of the sentence of
+`56-two-general-indexed-reads-and-eight-index-entries.md` that the verbs
 read that entry through `pending_event_summary` alone: the take-in reads it too. A key-ordered index for the entry
 needs a new layout step of the SQLite adapter, which this ticket leaves to later work; no worker runs over the SQLite
 store in this increment.

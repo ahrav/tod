@@ -17,7 +17,8 @@ run started and is judged before every poll, so a silent peer is stopped at it. 
 are the loop's constant: the third ends the wake with `stop`. `Ended(NotStarted)` says that the wake ended before a
 submit answered `New` or `Duplicate`; an earlier submit that answered an unknown outcome may have started a peer, and
 the end's `stop` names its run. The worker keeps the phase, the lease, the run's id,
-the deadline, the count of unknown submits and each source's page key, and no tally and no reply.
+the deadline, the count of unknown submits, the run id of its last `submit` until a `stop` names it, and
+each source's page key with the pages left in its scan, and no tally and no reply.
 
 The relay answers each request with one run-side verb under the worker's lease, acting as the lease's task, and
 decides from typed requests and stored rows; it decodes no byte that a run supplied. Its map from each
@@ -25,7 +26,8 @@ decides from typed requests and stored rows; it decodes no byte that a run suppl
 `#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]`. A lost lease, a cancel and
 an `Unavailable` final step end the run with no answer. A cancel ends the run as `Cancelled` where `renew` or
 `dispatch` meets it first, and as `LeaseLost` where a step, a wait or an effect request meets it first, since
-`cancel_task` raises the fencing token; a caller that counts cancels reads both. At every end the host calls `stop` once, where a `submit`
+`cancel_task` raises the fencing token. `LeaseLost` also covers a takeover and every other refusal of the lease, so
+an end cause says what the worker saw; a caller that needs the task's outcome reads the task's record. At every end the host calls `stop` once, where a `submit`
 was made under the run's id, and commits nothing: a committed `Park` or `Finish` leaves the task `Waiting` or
 `Done` (a park whose wait met its completion in the look after its commit may already have returned the task to
 `Pending`), a cancel leaves it `Cancelled`, a takeover leaves it with its new holder, an `Unavailable` final step leaves
@@ -38,9 +40,11 @@ a verb or after one that returned `Ok` (the load after `register_wait`, an absen
 and where it replied a state; so `None` does not show that no verb ran. `Turn::dispatched` is true wherever the relay
 called `dispatch`, whatever `dispatch` answered.
 
-Dropping a `Worker` that holds a run, or a wake whose submit answered an unknown outcome, calls `stop` on that run
-once and commits nothing. A panic inside a pass leaves the run to the runner adapter, since the phase is taken out
-of the worker for the pass.
+The worker keeps the run id of its last `submit` call until a `stop` call names it. Dropping a `Worker` that keeps
+one calls `stop` on that run once and commits nothing; a panic that `stop` raises there is caught and its payload
+leaked, so a drop during an unwind does not abort. A panic inside a pass leaves the id kept: a dropped worker stops
+the run, and a caller that catches the unwind and steps the worker again gets a seeking pass that stops the run
+first, so no request of that run is relayed again.
 
 An effect request is `request_effect`, then the kernel's own read of the stored operation, beside #52's decision 10.
 A stored `Confirmed`, `Failed` or `Unknown` is replied as that state with no `dispatch`; an `Intended` or

@@ -97,8 +97,13 @@ impl Kernel {
         self.commit(lease, &step, true)
     }
 
-    fn commit(&self, lease: &Lease, step: &Step, own_waits: bool) -> Result<(), KernelError> {
-        let planned = self.attempt(|| self.plan_step(lease, step, own_waits));
+    fn commit(
+        &self,
+        lease: &Lease,
+        step: &Step,
+        refuse_foreign_waits: bool,
+    ) -> Result<(), KernelError> {
+        let planned = self.attempt(|| self.plan_step(lease, step, refuse_foreign_waits));
         let opened = self.size_under(lease, planned)?;
         for wait in &opened {
             self.look_again(wait);
@@ -126,10 +131,10 @@ impl Kernel {
         &self,
         lease: &Lease,
         step: &Step,
-        own_waits: bool,
+        refuse_foreign_waits: bool,
     ) -> Result<Plan<Vec<Wait>>, KernelError> {
         let (task, version) = self.leased(lease)?;
-        match self.plan_leased(lease, step, task, version, own_waits) {
+        match self.plan_leased(lease, step, task, version, refuse_foreign_waits) {
             Err(refusal) if is_refusal(&refusal) => {
                 self.answer_under(lease.task, version, Err(refusal))
             }
@@ -158,7 +163,7 @@ impl Kernel {
         step: &Step,
         mut task: Task,
         version: u64,
-        own_waits: bool,
+        refuse_foreign_waits: bool,
     ) -> Result<Plan<Vec<Wait>>, KernelError> {
         if task.state != TaskState::Running {
             return Err(KernelError::IllegalTransition);
@@ -177,7 +182,7 @@ impl Kernel {
             let correlation = request.correlation_id;
             match self.plan_wait(&task, request)? {
                 WaitPlan::Registered(stored) => {
-                    if own_waits && stored.task != task.id {
+                    if refuse_foreign_waits && stored.task != task.id {
                         return Err(KernelError::WrongTask);
                     }
                     named.insert(correlation, (stored.task, stored.state, false));

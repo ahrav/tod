@@ -70,7 +70,7 @@ pub(super) fn relay(kernel: &Kernel, lease: &Lease, request: RunRequest) -> Rela
     match answered {
         Ok(reply) => Relayed::Answer { reply, turn, then },
         Err(Refused::ByRelay(refusal)) => refused(refusal, turn),
-        Err(Refused::ByVerb(error)) => match map(&error, then.is_some()) {
+        Err(Refused::ByVerb(error)) => match map(&error, then.is_some(), turn.dispatched) {
             Mapped::End(cause) => Relayed::End(cause),
             Mapped::Refuse(refusal) => {
                 turn.refused = Some(error);
@@ -159,10 +159,6 @@ fn effect_request(
                 Err(KernelError::OutcomeUnknown) => {
                     Ok(RunReply::Effect(id, OperationState::Unknown))
                 }
-                Err(KernelError::Contended) => {
-                    turn.refused = Some(KernelError::Contended);
-                    Err(Refused::ByRelay(RunRefusal::OutcomeUnknown))
-                }
                 Err(error) => verb(Err(error)),
             }
         }
@@ -184,17 +180,20 @@ fn served(record: Record) -> RunReply {
 }
 
 /// When `settling` is true, `Unavailable` ends the run as `Unsettled` because the commit may have applied.
+/// When `dispatched` is true, `map` maps `Contended` to `RunRefusal::OutcomeUnknown` because the kernel has
+/// committed the effect's intent.
 #[deny(
     clippy::wildcard_enum_match_arm,
     clippy::match_wildcard_for_single_variants
 )]
-const fn map(error: &KernelError, settling: bool) -> Mapped {
+const fn map(error: &KernelError, settling: bool, dispatched: bool) -> Mapped {
     match error {
         KernelError::LeaseLost | KernelError::NotLeased => Mapped::End(EndCause::LeaseLost),
         KernelError::TaskCancelled => Mapped::End(EndCause::Cancelled),
         KernelError::Unavailable if settling => Mapped::End(EndCause::Unsettled),
         KernelError::Denied(_) => Mapped::Refuse(RunRefusal::Denied),
         KernelError::WrongTask => Mapped::Refuse(RunRefusal::WrongTask),
+        KernelError::Contended if dispatched => Mapped::Refuse(RunRefusal::OutcomeUnknown),
         KernelError::Contended => Mapped::Refuse(RunRefusal::Busy),
         KernelError::OutcomeUnknown | KernelError::Unavailable => {
             Mapped::Refuse(RunRefusal::OutcomeUnknown)

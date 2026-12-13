@@ -4,9 +4,11 @@
 //! its top.
 //!
 //! Across passes, the worker retains the phase, lease, run id, deadline, unknown-submit count for the wake, and
-//! page key for each source.
+//! page key and the pages left of the scan for each source.
 
+use std::cell::Cell;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
@@ -142,10 +144,10 @@ enum Phase {
 pub struct Worker {
     kernel: Kernel,
     runner: Arc<dyn Runner>,
-    /// `sources` pairs each source with the last key of its previous page and the time of its scan's first page.
-    sources: Vec<(SourceId, Option<(Key, Timestamp)>)>,
+    sources: Vec<(SourceId, Option<(Key, usize)>)>,
     limits: RunLimits,
     phase: Phase,
+    held: Cell<Option<CorrelationId>>,
 }
 
 impl fmt::Debug for Worker {
@@ -159,13 +161,11 @@ impl fmt::Debug for Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        let run = match &self.phase {
-            Phase::Seeking => None,
-            Phase::Waking { retry, .. } => retry.map(|(run, _)| run),
-            Phase::Running { run, .. } => Some(*run),
-        };
-        if let Some(run) = run {
-            drop(self.runner.stop(run));
+        if let Some(run) = self.held.take() {
+            let stop = || drop(self.runner.stop(run));
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(stop)) {
+                std::mem::forget(payload);
+            }
         }
     }
 }
@@ -189,6 +189,7 @@ impl Worker {
             sources: sources.into_iter().map(|source| (source, None)).collect(),
             limits,
             phase: Phase::Seeking,
+            held: Cell::new(None),
         })
     }
 
@@ -198,7 +199,7 @@ impl Worker {
             return quiet(false);
         };
         let (next, pass) = match std::mem::replace(&mut self.phase, Phase::Seeking) {
-            Phase::Seeking => self.seek(now),
+            Phase::Seeking => self.seek(),
             Phase::Waking { lease, retry } => self.wake(now, lease, retry),
             Phase::Running {
                 lease,
@@ -210,8 +211,11 @@ impl Worker {
         pass
     }
 
-    fn seek(&mut self, now: Timestamp) -> (Phase, WorkerPass) {
-        self.take_in_at(Some(now));
+    fn seek(&mut self) -> (Phase, WorkerPass) {
+        if let Some(run) = self.held.take() {
+            drop(self.runner.stop(run));
+        }
+        self.take_in();
         let idle = WorkerPass {
             renewed: false,
             did: PassKind::Idle,
@@ -241,19 +245,19 @@ impl Worker {
         lease: Lease,
         retry: Option<(CorrelationId, u8)>,
     ) -> (Phase, WorkerPass) {
-        let submitted = retry.map(|(run, _)| run);
         let renewed = renewal_due(now, &lease);
         let lease = match self.renewal(renewed, lease) {
             Ok(lease) => lease,
-            Err(cause) => return self.end(renewed, cause, submitted),
+            Err(cause) => return self.end(renewed, cause),
         };
         let (run, unknown) = match retry {
             Some(retry) => retry,
             None => match self.prepare(&lease) {
                 Ok(run) => (run, 0),
-                Err(_) => return self.end(renewed, EndCause::NotStarted, None),
+                Err(_) => return self.end(renewed, EndCause::NotStarted),
             },
         };
+        self.held.set(Some(run));
         match self.runner.submit(run, lease.task) {
             Ok(Submitted::New | Submitted::Duplicate) => {
                 let deadline = now.as_millis().saturating_add(self.limits.deadline_ms);
@@ -272,7 +276,7 @@ impl Worker {
                         PortErrorKind::Unavailable | PortErrorKind::Refused
                     ) =>
             {
-                self.end(renewed, EndCause::NotStarted, Some(run))
+                self.end(renewed, EndCause::NotStarted)
             }
             Err(_) => {
                 let retry = Some((run, unknown + 1));
@@ -296,18 +300,17 @@ impl Worker {
         deadline: Timestamp,
     ) -> (Phase, WorkerPass) {
         if now >= deadline {
-            return self.end(false, EndCause::Deadline, Some(run));
+            return self.end(false, EndCause::Deadline);
         }
         let renewed = renewal_due(now, &lease);
         let lease = match self.renewal(renewed, lease) {
             Ok(lease) => lease,
-            Err(cause) => return self.end(renewed, cause, Some(run)),
+            Err(cause) => return self.end(renewed, cause),
         };
-        let (seq, request) = match self.runner.poll(run) {
+        let (seq, request) = match self.runner.poll(run).map_err(|error| error.kind()) {
             Ok(RunPoll::Asked { seq, request }) => (seq, request),
-            Ok(RunPoll::Ended(_)) => return self.end(renewed, EndCause::PeerGone, Some(run)),
-            Err(error) if error.kind() == PortErrorKind::Refused => {
-                return self.end(renewed, EndCause::PeerGone, Some(run));
+            Ok(RunPoll::Ended(_)) | Err(PortErrorKind::Refused) => {
+                return self.end(renewed, EndCause::PeerGone);
             }
             Ok(RunPoll::Idle) | Err(_) => {
                 let running = Phase::Running {
@@ -319,18 +322,18 @@ impl Worker {
             }
         };
         if seq > u64::from(self.limits.turns) {
-            return self.end(renewed, EndCause::TurnCap, Some(run));
+            return self.end(renewed, EndCause::TurnCap);
         }
         let (reply, turn, then) = match relay::relay(&self.kernel, &lease, request) {
             relay::Relayed::Answer { reply, turn, then } => (reply, turn, then),
-            relay::Relayed::End(cause) => return self.end(renewed, cause, Some(run)),
+            relay::Relayed::End(cause) => return self.end(renewed, cause),
         };
         let answered = self.runner.answer(run, seq, reply);
         if let Some(cause) = then {
-            return self.end(renewed, cause, Some(run));
+            return self.end(renewed, cause);
         }
         if answered.is_err() {
-            return self.end(renewed, EndCause::AnswerFailed, Some(run));
+            return self.end(renewed, EndCause::AnswerFailed);
         }
         let running = Phase::Running {
             lease,
@@ -353,13 +356,8 @@ impl Worker {
         }
     }
 
-    fn end(
-        &self,
-        renewed: bool,
-        cause: EndCause,
-        submitted: Option<CorrelationId>,
-    ) -> (Phase, WorkerPass) {
-        if let Some(run) = submitted {
+    fn end(&self, renewed: bool, cause: EndCause) -> (Phase, WorkerPass) {
+        if let Some(run) = self.held.take() {
             drop(self.runner.stop(run));
         }
         let did = PassKind::Ended(cause);
