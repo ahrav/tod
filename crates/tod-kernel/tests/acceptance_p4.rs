@@ -2593,6 +2593,80 @@ mod owner_controls {
         assert_eq!(sent, CONFIRMED, "{rule}: {id:?}");
         assert_eq!(store.ran().after_get, ran + 1, "{rule}: the peer's put ran");
         assert_eq!(held_writes(&rig, &owner(), id), [right], "{rule}: {id:?}");
+        let denied = KernelError::Denied(DenialKind::Publish);
+        let op_reads = |id: OperationId| store.reads(&Key::Operation(id));
+        let kind = kind_of(&mut stream, "rescoped");
+        let wrong = by_hand(other, rig.scope, label, b"build finished");
+        let rescoped = plant(&rig, &task, &kind, rig.scope, state, &wrong);
+        eprintln!(
+            "rule: a header denial stands only where the scope rows the pass read held their versions \
+             (FD-MARK); row: another task's envelope, a peer behind the scope read, {rescoped:?}"
+        );
+        let from = op_reads(rescoped);
+        let dispatch = || rig.kernel.dispatch(&lease, rescoped);
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            denied.clone(),
+            dispatch,
+        );
+        let one_pass = op_reads(rescoped) - from;
+        let mut regranted = scope_row(&rig, rig.scope);
+        regranted.authority = regranted.authority.clone().with_publish(mail());
+        let handoff = Handoff::new();
+        let (peer, handed) = (peer_put(&rig, Record::Scope(regranted)), handoff.clone());
+        let view = rig.worker_store();
+        store.after_get(Key::Scope(rig.scope), move || {
+            peer();
+            handed.hand(&view);
+        });
+        let (from, ran) = (op_reads(rescoped), store.ran().after_get);
+        let dispatch = || rig.kernel.dispatch(&lease, rescoped);
+        assert_refused_after_hook(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            &handoff,
+            denied.clone(),
+            dispatch,
+        );
+        let rule = "a header denial over a scope row that changed runs the pass again (FD-MARK)";
+        assert_eq!(store.ran().after_get, ran + 1, "{rule}: the peer's put ran");
+        assert_eq!(
+            op_reads(rescoped) - from,
+            2 * one_pass,
+            "{rule}: reads of the operation's row, against {one_pass} for a pass with no peer"
+        );
+        let child_name = name_of(&mut stream, "build");
+        let child = child_scope(&rig, &mut stream, rig.scope, &child_name);
+        grant(&rig, &[child], &owner());
+        let kind = kind_of(&mut stream, "moved");
+        let child_label = child_name.as_str().as_bytes();
+        let moved_bytes = by_hand(task.id, child, child_label, b"deploy finished");
+        let moving = plant(&rig, &task, &kind, rig.scope, state, &moved_bytes);
+        eprintln!(
+            "rule: an operation to owner passes no mark without a header of the leased task and \
+             its scope (FD-MARK); row: the envelope of the task's next scope {child:?}, {moving:?}"
+        );
+        let dispatch = || rig.kernel.dispatch(&lease, moving);
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            denied,
+            dispatch,
+        );
+        let (mut moved, _) = rig.task(task.id);
+        moved.scope = child;
+        store.after_get(Key::Scope(rig.scope), peer_put(&rig, Record::Task(moved)));
+        let rule = "a header denial over a task row that changed runs the pass again (FD-MARK)";
+        let ran = store.ran().after_get;
+        let sent = rig.kernel.dispatch(&lease, moving);
+        assert_eq!(sent, CONFIRMED, "{rule}: {moving:?}");
+        assert_eq!(store.ran().after_get, ran + 1, "{rule}: the peer's put ran");
+        let held = held_writes(&rig, &owner(), moving);
+        assert_eq!(held, [moved_bytes], "{rule}: {moving:?}");
     }
 
     /// Each operation's payload hash names no blob while its call is refused.
