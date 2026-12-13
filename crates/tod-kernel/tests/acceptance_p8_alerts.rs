@@ -1003,10 +1003,19 @@ mod acceptance {
                     world.pause(ScopeId::STORE);
                 }
                 let peer = world.paused_scope(ScopeId::STORE, (!resumes).then(|| world.now()));
-                let hook = peer_put(&world.rig, Record::Scope(peer));
-                world.store.after_get(Key::Scope(ScopeId::STORE), hook);
+                let put = peer_put(&world.rig, Record::Scope(peer));
+                let handed = Arc::new(Mutex::new(None));
+                let (into, reader) = (handed.clone(), world.rig.worker_store());
+                world.store.after_get(Key::Scope(ScopeId::STORE), move || {
+                    put();
+                    *locked(&into) = Some(snapshot(&reader));
+                });
                 let before = world.operation(operation);
                 let log = world.rig.destination.log().len();
+                let tried = (
+                    world.caller().commits(),
+                    world.store.commit_attempts().len(),
+                );
                 let sent = world.kernel().dispatch(&lease, operation);
                 assert_eq!(world.store.ran().after_get, 1, "{resumes}: the hook fired");
                 let calls = world.rig.destination.log()[log..].to_vec();
@@ -1022,6 +1031,14 @@ mod acceptance {
                     assert_eq!(sent, Err(PUBLISH), "a pause before the recheck");
                     assert_eq!(world.operation(operation), before);
                     assert!(calls.is_empty(), "no lookup: {calls:?}");
+                    let rule = "a denial behind the recheck writes no row and attempts no commit";
+                    let rows = Some(snapshot(world.observer()));
+                    assert_eq!(rows, locked(&handed).take(), "{rule}");
+                    let now = (
+                        world.caller().commits(),
+                        world.store.commit_attempts().len(),
+                    );
+                    assert_eq!(now, tried, "{rule}");
                 }
             }
 
