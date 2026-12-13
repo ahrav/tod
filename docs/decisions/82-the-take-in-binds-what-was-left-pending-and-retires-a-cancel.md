@@ -22,9 +22,9 @@ check, since the commit does not write the task. A conflict plans again.
 This entry narrows the second sentence of #1's invariant 1, by the decision panel's ruling
 `ask:c8-retire-cancelled-events` (two seats of three), to: an inbox event is marked handled in the same commit as
 the wait or the operation intent that continues it, or by the host's take-in where its task is cancelled and nothing
-can continue it. It closes both halves of #53's OQ6: the events that no router bound are bound by the take-in, and
-a cancelled task's pending events leave the source's pending count, so intake health and the old-work alert of #70
-stop counting work that can never be done. The seat that dissented held that this harm was derived and not
+can continue it. It closes both halves of #53's OQ6: the take-in binds the events that a pause left unbound, and it
+retires the pending events of a cancelled task, so intake health and the old-work alert of #70 stop counting work
+that no run can do. The seat that dissented held that this harm was derived and not
 measured; the case `take_in_retires_a_cancelled_tasks_events` measures it, before the take-in through
 `intake_health` reading `Busy` and `raise_alerts` raising the old-work note, and after it through `Quiet` and the
 cleared `pending_alert_at`.
