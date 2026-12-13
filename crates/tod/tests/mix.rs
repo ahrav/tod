@@ -937,18 +937,21 @@ mod mix {
             fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
             let blocked = file_of(&run, compartments[2]).with_extension("db-wal");
             private_dir(&blocked);
+            let unlinked = fs::remove_file(&blocked).expect_err("an unlink refuses a directory");
             assert_eq!(
                 case.remove_stores(&run, &compartments),
-                Err(Unremoved(Place::Compartment(2), ErrorKind::IsADirectory)),
+                Err(Unremoved(Place::Compartment(2), unlinked.kind())),
                 "a compartment's file is named by its index"
             );
             case.remove(&[], &[blocked])
                 .expect("the planted directory is removed");
             case.remove_stores(&run, &compartments)
                 .expect("the run's stores are removed by name");
+            let full =
+                fs::remove_dir(case.path()).expect_err("the case's directory holds the root");
             assert_eq!(
                 case.remove(&[], &[case.path().to_path_buf()]),
-                Err(Unremoved(Place::Run, ErrorKind::DirectoryNotEmpty)),
+                Err(Unremoved(Place::Run, full.kind())),
                 "the run's directory holds the root of the run"
             );
             let planted = open.join("planted");
