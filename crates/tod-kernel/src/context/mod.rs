@@ -24,10 +24,19 @@ impl Kernel {
     ) -> Result<TraceId, KernelError> {
         let (task, _) = self.running(lease)?;
         let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
-        if self.run_entry(id, &task, run, TraceLabel::Checkpoint)? {
+        if self
+            .run_entry(id, &task, run, TraceLabel::Checkpoint)?
+            .is_some()
+        {
             return Ok(id);
         }
         let wake = self.wake_context(lease.task)?;
+        let home = wake.task.compartment;
+        let foreign = wake.operations.iter().any(|row| row.compartment != home)
+            || wake.waits.iter().any(|row| row.compartment != home);
+        if foreign {
+            return Err(KernelError::WrongTask);
+        }
         let zero = Cost::from_billionths(0);
         let placed = &wake.task;
         let context = TraceContext::new(placed.id, run, zero, placed.scope, placed.compartment);
@@ -35,7 +44,9 @@ impl Kernel {
         let kind = TraceLabel::Checkpoint.kind();
         let wrote = self.write_entry_at(id, &context, kind, &bytes, &[]);
         if wrote.map_err(kind_only)? != Written::New
-            && !self.run_entry(id, &task, run, TraceLabel::Checkpoint)?
+            && self
+                .run_entry(id, &task, run, TraceLabel::Checkpoint)?
+                .is_none()
         {
             return Err(KernelError::Contended);
         }

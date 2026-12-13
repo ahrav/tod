@@ -51,9 +51,10 @@ impl Kernel {
         id: TraceId,
         context: &TraceContext,
         manifest: &Manifest,
-    ) -> Result<Written, TraceError> {
+    ) -> Result<(Written, ContentHash), TraceError> {
         let bytes = self.checked_manifest(context, manifest)?;
-        self.write_entry_at(id, context, TraceLabel::Request.kind(), &bytes, &[])
+        let written = self.write_entry_at(id, context, TraceLabel::Request.kind(), &bytes, &[])?;
+        Ok((written, ContentHash::of(&bytes)))
     }
 
     /// The manifest's bytes, after every part reads in the context's compartment and the parts' summed length
@@ -84,7 +85,12 @@ impl Kernel {
         Ok(self.rebuild(trace)?)
     }
 
-    pub(crate) fn rebuild(&self, trace: TraceId) -> Result<Prompt, TraceError> {
+    fn rebuild(&self, trace: TraceId) -> Result<Prompt, TraceError> {
+        let entry = self.trace_entry(trace)?;
+        self.rebuild_entry(&entry)
+    }
+
+    pub(crate) fn trace_entry(&self, trace: TraceId) -> Result<TraceEntry, TraceError> {
         let Some(Record::TraceEntry(entry)) = self
             .ports
             .record_store
@@ -93,6 +99,10 @@ impl Kernel {
         else {
             return Err(TraceError::UnknownTrace);
         };
+        Ok(entry)
+    }
+
+    pub(crate) fn rebuild_entry(&self, entry: &TraceEntry) -> Result<Prompt, TraceError> {
         let hash = match entry.payload_ref {
             PayloadRef::Stored(hash) if entry.kind.as_str() == TraceLabel::Request.as_str() => hash,
             _ => return Err(TraceError::NotARequest),
@@ -121,17 +131,19 @@ impl Kernel {
                 _ => return Err(TraceError::ForeignPart(index)),
             },
             EvidenceRef::Trace(id) => match self.part_record(&Key::TraceEntry(id), index)? {
-                Record::TraceEntry(entry) if entry.compartment == compartment => {
-                    match entry.payload_ref {
-                        PayloadRef::Stored(hash) => hash,
-                        PayloadRef::Fetchable { .. } => {
-                            return Err(TraceError::PointerPart(index));
-                        }
-                    }
-                }
+                Record::TraceEntry(entry) => stored_hash(&entry, compartment, index)?,
                 _ => return Err(TraceError::ForeignPart(index)),
             },
         };
+        self.verified_blob(compartment, index, hash)
+    }
+
+    pub(crate) fn verified_blob(
+        &self,
+        compartment: CompartmentId,
+        index: usize,
+        hash: ContentHash,
+    ) -> Result<Vec<u8>, TraceError> {
         let bytes = self
             .ports
             .blob_store
@@ -233,6 +245,18 @@ impl Kernel {
             .instruction_version
             .clone_from(&context.instruction_version);
         Ok(Transaction::new().put(Record::TraceEntry(entry), Expect::Absent))
+    }
+}
+
+pub(crate) fn stored_hash(
+    entry: &TraceEntry,
+    compartment: CompartmentId,
+    index: usize,
+) -> Result<ContentHash, TraceError> {
+    match entry.payload_ref {
+        _ if entry.compartment != compartment => Err(TraceError::ForeignPart(index)),
+        PayloadRef::Stored(hash) => Ok(hash),
+        PayloadRef::Fetchable { .. } => Err(TraceError::PointerPart(index)),
     }
 }
 

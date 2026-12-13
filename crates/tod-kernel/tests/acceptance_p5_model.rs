@@ -1131,7 +1131,7 @@ mod acceptance {
                 "the third request keeps the second"
             );
 
-            let planted = Case::new(policy, ROOMY);
+            let planted = Case::new(policy.clone(), ROOMY);
             let (first, second) = (planted.handle(), planted.handle());
             let lease = first.worker.lease(&planted.rig, planted.scope);
             first.kernel().begin_run(&lease, planted.run, &[]).unwrap();
@@ -1159,6 +1159,90 @@ mod acceptance {
             let spend = planted.spend();
             assert_eq!((spend.holds.len(), spend.settled), (0, settled));
             assert_eq!(planted.entry(TraceLabel::Input, 1), None);
+
+            let long = Case::new(policy.clone(), ROOMY);
+            let handle = long.handle();
+            let lease = handle.worker.lease(&long.rig, long.scope);
+            handle.kernel().begin_run(&lease, long.run, &[]).unwrap();
+            for _ in 0..65 {
+                long.stand_in()
+                    .fail_next(ModelError::new(ModelFault::Throttled, "a placed fault"));
+                let outcome = handle.call(&long, &lease, b"quiet").unwrap();
+                assert!(matches!(outcome, ModelOutcome::Faulted { .. }));
+            }
+            let outcome = handle.call(&long, &lease, b"answered").unwrap();
+            assert!(
+                matches!(outcome, ModelOutcome::Answered { .. }),
+                "past 64 outputless turns"
+            );
+            assert_eq!(long.stand_in().calls().len(), 66, "each turn sent once");
+
+            let sibling = Case::new(policy.clone(), ROOMY);
+            let handle = sibling.handle();
+            let lease = handle.worker.lease(&sibling.rig, sibling.scope);
+            handle.kernel().begin_run(&lease, sibling.run, &[]).unwrap();
+            let mut orphan = sibling.entry(TraceLabel::Checkpoint, 0).unwrap();
+            orphan.id = run_entry_id(sibling.run, TraceLabel::Output, 0);
+            orphan.kind = TraceLabel::Output.kind();
+            sibling.rig.put(Record::TraceEntry(orphan));
+            let answer = handle.call(&sibling, &lease, b"orphaned");
+            assert_eq!(
+                answer,
+                Err(KernelError::Contended),
+                "an output stands without its input"
+            );
+            assert!(
+                sibling.stand_in().calls().is_empty(),
+                "the damaged slot sends nothing"
+            );
+            assert_eq!(sibling.entry(TraceLabel::Input, 0), None);
+            assert!(
+                spend_of(&sibling.rig, sibling.scope).is_none(),
+                "nothing was reserved"
+            );
+
+            let own = Case::new(policy.clone(), ROOMY);
+            let handle = own.handle();
+            let lease = handle.worker.lease(&own.rig, own.scope);
+            handle.kernel().begin_run(&lease, own.run, &[]).unwrap();
+            let (store, run) = (own.rig.worker_store(), own.run);
+            before_commit(&handle.worker.store, 4, move || {
+                let key = Key::TraceEntry(run_entry_id(run, TraceLabel::Input, 0));
+                let Record::TraceEntry(mut entry) = store.get(&key).unwrap().unwrap().into_record()
+                else {
+                    unreachable!("a trace entry under a trace key")
+                };
+                entry.id = run_entry_id(run, TraceLabel::Output, 0);
+                entry.kind = TraceLabel::Output.kind();
+                let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
+                assert_eq!(store.commit(put), Ok(()), "the planted output commits");
+            });
+            let answer = handle.call(&own, &lease, b"taken after the send");
+            let refused = kind_alone(PortErrorKind::Refused);
+            assert_eq!(answer, Err(refused), "a sent turn whose output id is taken");
+            assert_eq!(own.stand_in().calls().len(), 1, "the turn was sent once");
+            assert!(
+                own.spend().holds.is_empty(),
+                "the sent turn settled by its outcome"
+            );
+
+            let mixed = Case::new(policy, ROOMY);
+            let handle = mixed.handle();
+            let lease = handle.worker.lease(&mixed.rig, mixed.scope);
+            let (kind, to) = (EffectKind::new("elsewhere").unwrap(), tracker());
+            let elsewhere = CompartmentId::of(new_scope(&mixed.rig, &mixed.observer, ROOMY));
+            let id = OperationId::derive(elsewhere, lease.task, Serves::Goal, &kind, &to);
+            let hash = ContentHash::of(b"elsewhere");
+            let at = mixed.rig.at();
+            let operation = Operation::new(id, lease.task, hash, to, mixed.scope, elsewhere, at);
+            mixed.rig.put(Record::Operation(operation));
+            let begun = handle.kernel().begin_run(&lease, mixed.run, &[]);
+            assert_eq!(
+                begun,
+                Err(KernelError::WrongTask),
+                "a row of another compartment"
+            );
+            assert_eq!(mixed.entry(TraceLabel::Checkpoint, 0), None);
         }
 
         #[test]
@@ -1384,10 +1468,10 @@ mod acceptance {
                 };
                 let request = run_entry_id(case.run, TraceLabel::Request, 0);
                 let replace = replace_request(&case, request, parts, breakpoints, &bytes);
-                handle
-                    .worker
-                    .hooked()
-                    .before_get(Key::TraceEntry(request), replace);
+                let store = handle.worker.store.clone();
+                before_commit(&handle.worker.store, REQUEST_COMMIT, move || {
+                    store.inner().before_get(Key::TraceEntry(request), replace);
+                });
                 let answer = handle.call(&case, &lease, &get_append);
                 let leg = if shifted {
                     "a shifted cut"

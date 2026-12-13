@@ -14,7 +14,9 @@ for the run, apart from the runner's correlation id, and with each of the task's
    the checkpoint label, the call returns its id and writes nothing, so a repeat and a second kernel handle keep
    the first checkpoint; an entry there that names another task, run or label is `WrongTask`. The caller mints a
    fresh run id for each run of a task.
-3. `wake_context` of the lease's task; its refusals, `Denied(Read)` among them, are returned as given.
+3. `wake_context` of the lease's task; its refusals, `Denied(Read)` among them, are returned as given. An
+   operation or a wait of the wake context in a compartment other than the task row's is `WrongTask`, with
+   nothing written, since the checkpoint lists every row and holds no row of another compartment.
 4. The rendered bytes go into the blob store of the compartment of the task row that `wake_context` read and
    authorized, and the entry, which names that row's task, scope and compartment, commits under absent with no
    fence, cost zero and no version. Where another call took the id first, the call reads the winner back and

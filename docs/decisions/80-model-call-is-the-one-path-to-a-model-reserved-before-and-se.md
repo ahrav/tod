@@ -30,19 +30,26 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
   in another scope or compartment is `Contended` before any write, so the hold and both settles name one scope;
   commit 2, the input entry, after the instruction text and `append` are put into the task row's compartment;
   commit 3, the request entry, through a form of `record_model_request` at the derived id with the same checks,
-  then the rebuild of that entry. The rebuilt prompt is sent once, and only where it is the request the turn
+  then one read of that entry: it must name the turn's task, run and compartment and the manifest blob the turn
+  wrote, or the turn is `Contended` before any blob read, and the rebuild uses that same row. The quote reads each
+  stored part from the very row whose task, run and label it checked. The rebuilt prompt is sent once, and only where it is the request the turn
   quoted: its length, its whole hash, and its cuts at the instruction text's length and the request's length.
   Otherwise the turn is `Contended`, settles at nothing and sends nothing. This binds the bytes and cuts of this
   send; trace rows stay writable by a versioned put at the store, which decision 39 leaves to a later port change; commit 4, the output entry
   (the answer's cost, the model that served, the policy's instruction version) or the fault entry (the charge,
   the class's fixed name from `ModelFault::as_str`, the policy's two versions); commit 5, the settle by the charge,
   the answer's cost or `ModelFault::charge` of the hold.
-- **A late output and the next input exclude each other.** The input commit of a turn checks that each output its
-  request leaves out is still absent, and an output commit checks that the next position's input is still absent.
+- **A late output and the next input exclude each other.** History reads each input before the output of the
+  position before it, so an output found absent behind a standing input can never commit later: its own commit
+  checks that the next input is absent. The input commit of a turn therefore checks at most the previous
+  position's output absent, beside the request, output and fault ids of its own position, which history also
+  reads; a sibling standing there with no input is `Contended` before the reservation, so a damaged slot is
+  neither filled nor skipped. An output commit checks that the next position's input is still absent.
   Of an output whose commit landed late and the next turn's input, the first to commit stands: an input that meets
   a left-out output settles at nothing, sends nothing and returns `Contended`, so a new call rebuilds with the
-  output; an output that meets the next input settles by the outcome and returns the refused kind with an empty
-  detail, and that output never enters a later prefix. A fault entry is no part and takes no check.
+  output; an output that meets the next input, or its own id taken, settles by the outcome and returns the refused
+  kind with an empty detail, so `Contended` always means that nothing was sent, and that output never enters a
+  later prefix. A fault entry is no part and takes no check.
 - **Every return after commit 1 settles once.** A failed put, write or rebuild before the send settles at nothing
   and returns its error, and the input stays where it was written. A failed output or fault write settles by the
   outcome and then returns the write's error. A failed settle returns the outcome with the hold's amount as its
