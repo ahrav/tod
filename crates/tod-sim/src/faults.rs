@@ -471,7 +471,8 @@ impl FaultPlan {
                 self.pending[usize::from(slot.0)] = true
             }
             Grant::ApplyAndFail => self.land(Word::Duplicate),
-            Grant::Crash | Grant::Proceed => {}
+            Grant::Crash => self.land(Word::Crash),
+            Grant::Proceed => {}
         }
     }
 
@@ -703,11 +704,11 @@ impl FaultPlan {
         ctx.stack.len() < MAX_DEPTH && !ctx.stack.contains(&target) && !self.is_dead(target)
     }
 
-    /// Marks the slot dead before any nested step of the call runs, so the next crash counts it.
+    /// `kill` counts the crash and marks the slot dead before any nested step runs. `use_grant` lands the crash's
+    /// word.
     fn kill(&mut self, slot: SlotId, refill_in: Option<u64>) {
         self.crashes = self.crashes.saturating_add(1);
         self.slots[usize::from(slot.0)] = Life::Dead(refill_in);
-        self.land(Word::Crash);
         if let Some(steps) = refill_in {
             self.record(KIND_REFILL_DELAY, Some(slot), steps);
         }

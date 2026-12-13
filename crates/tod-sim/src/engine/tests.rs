@@ -1841,8 +1841,10 @@ fn witness_grant_words_exclude_a_grant_cut_short_by_nested_failure() {
     for (seed, grant, word) in [
         (404, Grant::ApplyAndFail, Word::Duplicate),
         (328, Grant::FailBefore, Word::Delay),
+        (177, Grant::Crash, Word::Crash),
     ] {
-        for cut in [false, true] {
+        // No nested failure, a nested step that fails, and a nested step that panics.
+        for cut in [None, Some(false), Some(true)] {
             let (hooks, cell) = run_handle();
             let entering = Arc::new(AtomicBool::new(false));
             let inside = Arc::clone(&entering);
@@ -1855,29 +1857,39 @@ fn witness_grant_words_exclude_a_grant_cut_short_by_nested_failure() {
                 entering.store(true, Ordering::Relaxed);
                 let used = run.before(SlotId(0), &Call::plain(Method::Deliver));
                 entering.store(false, Ordering::Relaxed);
-                assert_eq!(used, if cut { Grant::Crash } else { grant });
+                assert_eq!(used, if cut.is_some() { Grant::Crash } else { grant });
                 Ok(Did::Idle)
             });
-            let inner = script(move |_| {
-                if cut && inside.load(Ordering::Relaxed) {
+            let inner = script(move |_| match cut {
+                Some(panics) if inside.load(Ordering::Relaxed) => {
+                    if panics {
+                        std::panic::panic_any(String::from("the nested step's panic"));
+                    }
                     Err(Failure {
                         id: FailureId::Clause("inner".into()),
                         detail: String::new(),
                     })
-                } else {
-                    Ok(Did::Idle)
                 }
+                _ => Ok(Did::Idle),
             });
             let mut scenario = scenario(vec![vec![outer], vec![inner]], vec![]);
             scenario.profile.all_words = true;
             scenario.fixture.sources.clear();
             let (report, _) = execute(scenario, CASE, seed, Oracle::Off, hooks);
             assert_eq!(report.fault_calls, 1, "outer call reached the plan");
+            let failed = cut.map(|panics| {
+                if panics {
+                    FailureId::Panic
+                } else {
+                    FailureId::Clause("inner".into())
+                }
+            });
+            assert_eq!(report.failure.map(|f| f.id), failed, "{seed} {cut:?}");
             assert_eq!(
-                report.failure.map(|f| f.id),
-                cut.then(|| FailureId::Clause("inner".into()))
+                report.words.contains(&word),
+                cut.is_none(),
+                "{seed} {word:?} {cut:?}"
             );
-            assert_eq!(report.words.contains(&word), !cut, "{seed} {word:?}");
         }
     }
 }

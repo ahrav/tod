@@ -13,8 +13,11 @@ is off, so each one must distinguish the required outcome from a request or a la
 | `row9` | A task reaches `Done` after another worker takes it over from its crashed first holder. The fault plan reserves the crash before nesting to protect its crash budget. The witness records it when the engine grants the crash after nesting. A claim inside that nested step precedes the crash. |
 | `row14` | The first attempted commit inside a `cancel_task` applies. A refusal by the store or a `FailBefore` grant consumes that attempt; a later success in the same verb counts nothing. |
 
-The engine records `delay` for a `FailBefore` grant and `duplicate` for an `ApplyAndFail` delivery only when it
-returns the grant to the wrapper. A failure in a nested step can replace the selected grant with `Crash`.
+The engine records `delay` for a `FailBefore` grant, `duplicate` for an `ApplyAndFail` delivery and `crash` for
+a `Crash` grant only when it returns the grant to the wrapper. The fault plan still reserves a selected crash
+when it chooses the grant: the crash count, the dead slot and the refill delay stand before any nested step, so
+the crash budget and the last-live-slot rule hold. A failure in a nested step can replace the selected grant with
+`Crash`; that shutdown `Crash` lands no word.
 A clock move before that failure still lands `delay`. An `ApplyAndFail` commit still lands `duplicate` only
 on an applied adapter outcome. For a standalone call to `FaultPlan::at_call`, selecting and using the grant
 are one action.
