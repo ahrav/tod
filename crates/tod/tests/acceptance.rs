@@ -1289,7 +1289,18 @@ mod acceptance {
                         ..memory.ports()
                     }
                 });
-                drop(held);
+                let (records, blobs) = held.take().expect("the scenario opened the stores twice");
+                assert_eq!(
+                    Arc::strong_count(&records),
+                    1,
+                    "a record store reference is alive"
+                );
+                assert_eq!(
+                    Arc::strong_count(&blobs),
+                    1,
+                    "a blob store reference is alive"
+                );
+                drop((records, blobs));
 
                 let records = SqliteStore::open(
                     &root.join(stores::RECORDS),

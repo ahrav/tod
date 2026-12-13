@@ -8,9 +8,9 @@ payload. The routine makes its two stores itself, the record store in `records` 
 under the directory it is given, the blob store with `NoSync`, since the wiring's `Full` syncs each new payload
 and the reading counts bytes, not syncs. It writes events and source cursors only, and runs only the statements
 the two adapters run for a commit and a put: none that rewrites or compacts a store. One stepped clock, at the
-start plus `i` while event `i` goes in, feeds the record store's host clock, and every id is minted from its
-keyed stream, so two runs write the same rows. An id that cannot be minted, a text the record types refuse, a
-refused put and a refused commit are each an error.
+start plus `i` while event `i` goes in, is the record store's host clock, and every time and id the routine
+writes derives from the event's index and its keyed stream, so two runs write the same rows. An id that cannot
+be minted, a text the record types refuse, a refused put and a refused commit are each an error.
 
 The routine returns its own tallies beside the footprint: the events it committed, the puts whose pair of
 compartment and returned hash it had not seen before in the run, and those payloads' summed length. They show

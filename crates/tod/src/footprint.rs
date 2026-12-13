@@ -23,9 +23,12 @@ use crate::{Footprint, measured_line};
 
 pub const SEED: u64 = 0;
 /// Scope, task, and subject IDs use `START`; event `i` and its IDs use `START + i` milliseconds.
-pub const START: u64 = 1_800_000_000_000;
+const START: u64 = 1_800_000_000_000;
 pub const CHUNK: usize = 30;
-pub const STALE_AFTER_MS: u64 = 60_000;
+const STALE_AFTER_MS: u64 = 60_000;
+const TASK_MINTS: u64 = mix::COMPARTMENTS;
+const SUBJECT_MINTS: u64 = TASK_MINTS + mix::TASKS;
+const EVENT_MINTS: u64 = SUBJECT_MINTS + mix::SUBJECTS;
 const ID_TAG: u64 = 0x6964;
 const SOURCES: usize = 2 * mix::COMPARTMENTS as usize;
 
@@ -71,9 +74,9 @@ struct Ids {
 
 impl Ids {
     fn mint() -> Result<Self, Error> {
-        let tasks = (0..mix::TASKS).map(|task| mint(TaskId::mint, START, 4 + task));
+        let tasks = (0..mix::TASKS).map(|task| mint(TaskId::mint, START, TASK_MINTS + task));
         let subjects =
-            (0..mix::SUBJECTS).map(|subject| mint(SubjectId::mint, START, 504 + subject));
+            (0..mix::SUBJECTS).map(|subject| mint(SubjectId::mint, START, SUBJECT_MINTS + subject));
         Ok(Self {
             scopes: scopes()?,
             tasks: tasks.collect::<Result<_, _>>()?,
@@ -87,7 +90,7 @@ impl Ids {
         let key = DeliveryKey::new(&event.delivery_key).map_err(Error::Text)?;
         let kind = EventKind::new(&format!("mix.kind.{}", event.kind)).map_err(Error::Text)?;
         let mut record = Event::new(
-            mint(EventId::mint, at, 2_504 + 2 * i)?,
+            mint(EventId::mint, at, EVENT_MINTS + 2 * i)?,
             DeliveryId::new(source(event.source)?, key),
             kind,
             hash,
@@ -98,7 +101,7 @@ impl Ids {
         record.subjects = vec![self.subjects[event.subject as usize]];
         record.task = Some(self.tasks[event.task as usize]);
         if event.correlated {
-            record.correlation_id = Some(mint(CorrelationId::mint, at, 2_505 + 2 * i)?);
+            record.correlation_id = Some(mint(CorrelationId::mint, at, EVENT_MINTS + 1 + 2 * i)?);
         }
         Ok(record)
     }
@@ -208,21 +211,33 @@ fn allocated_under(dir: &Path) -> Result<u64, Error> {
 
 pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
     let dir = scratch.join(measure);
-    let line = scopes().ok().and_then(|scopes| {
-        let compartments = scopes.map(CompartmentId::of);
-        stores::remove(&dir, &compartments).ok()?;
-        let footprint = footprint(&dir, mix::EVENTS as usize);
-        stores::remove(&dir, &compartments).ok()?;
-        footprint
-            .inspect_err(|error| eprintln!("the footprint failed: {error:?}"))
-            .ok()
-            .and_then(|footprint| measured_line(measure, &footprint))
-    });
-    match line {
+    let compartments = match scopes() {
+        Ok(scopes) => scopes.map(CompartmentId::of),
+        Err(error) => return failed("mint the scopes", &error),
+    };
+    if let Err(error) = stores::remove(&dir, &compartments) {
+        return failed("remove the scratch directory before the run", &error);
+    }
+    let footprint = footprint(&dir, mix::EVENTS as usize);
+    if let Err(error) = &footprint {
+        return failed("take the mix in", error);
+    }
+    if let Err(error) = stores::remove(&dir, &compartments) {
+        return failed("remove the scratch directory after the run", &error);
+    }
+    match footprint
+        .ok()
+        .and_then(|footprint| measured_line(measure, &footprint))
+    {
         Some(line) => {
             println!("{line}");
             ExitCode::SUCCESS
         }
-        None => ExitCode::FAILURE,
+        None => failed("read a line", &"the footprint misses part of the mix"),
     }
+}
+
+fn failed(step: &str, error: &dyn std::fmt::Debug) -> ExitCode {
+    eprintln!("the bench failed to {step}: {error:?}");
+    ExitCode::FAILURE
 }

@@ -54,6 +54,10 @@ pub struct Footprint {
 /// `bytes >= distinct_bytes >= mix::DISTINCT_BYTES`. Otherwise it returns `None`.
 #[must_use]
 pub fn measured_line(measure: &str, footprint: &Footprint) -> Option<String> {
+    const _: () = assert!(
+        mix::EVENTS == 100_000,
+        "the fraction has five decimal places"
+    );
     let whole = footprint.events == mix::EVENTS
         && footprint.writes == u64::from(mix::DISTINCT)
         && footprint.distinct_bytes >= mix::DISTINCT_BYTES

@@ -31,12 +31,12 @@ pub enum Error {
 }
 
 /// Makes the two stores under `root`: the blob store with `Durability::Full`, and the record store over the
-/// system clock. A `root` that `create` makes gets mode 0700 after the umask applies.
+/// system clock.
 ///
 /// # Errors
 ///
-/// `create` returns `OneOfTwo` when exactly one store path exists. `Root` carries root-creation and store-path
-/// inspection errors. `create` wraps adapter errors in `Records` or `Blobs`.
+/// `create` returns `OneOfTwo` when exactly one store path exists. After a `Blobs` error, `root/records` holds
+/// the record store that `create` made.
 pub fn create(root: &Path) -> Result<Stores, Error> {
     match DirBuilder::new().mode(0o700).create(root) {
         Ok(()) => fs::set_permissions(root, Permissions::from_mode(0o700))
@@ -96,7 +96,7 @@ fn one_of_two(root: &Path) -> Result<(), Error> {
 pub fn remove(root: &Path, compartments: &[CompartmentId]) -> std::io::Result<()> {
     let records = root.join(RECORDS);
     let blobs = root.join(BLOBS);
-    let mut files = vec![blobs.join("LAYOUT")];
+    let mut files = vec![blobs.join("LAYOUT"), blobs.join(".new-LAYOUT")];
     files.extend(engine_files(&records, tod_store_sqlite::FILE_NAME));
     for compartment in compartments {
         let bytes = compartment.scope().to_bytes();

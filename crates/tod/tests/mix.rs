@@ -253,13 +253,29 @@ mod mix {
             ..full
         };
         assert!(measured_line("hot_bytes", &at_floor).is_some());
+        let above = Footprint {
+            distinct_bytes: full.distinct_bytes + 1,
+            ..full
+        };
+        assert!(
+            measured_line("hot_bytes", &above).is_some(),
+            "a distinct sum above the floor"
+        );
         for short in [
             Footprint {
                 events: full.events - 1,
                 ..full
             },
             Footprint {
+                events: full.events + 1,
+                ..full
+            },
+            Footprint {
                 writes: full.writes - 1,
+                ..full
+            },
+            Footprint {
+                writes: full.writes + 1,
                 ..full
             },
             Footprint {
@@ -342,7 +358,10 @@ mod mix {
 
             let root = scratch("stores-empty", &[]);
             fs::create_dir(&root).expect("an empty root");
-            assert!(stores::open(&root).is_err(), "open refuses an empty root");
+            assert!(
+                matches!(stores::open(&root), Err(Error::Blobs(_))),
+                "open refuses an empty root"
+            );
             assert!(empty(&root), "open on an empty root creates nothing");
             stores::remove(&root, &[]).expect("the root is removed");
 
@@ -430,7 +449,7 @@ mod mix {
                     CorrelationId::mint(time, draw(2_505 + 2 * i)).expect("a correlation id")
                 });
                 events.push(record);
-                if i % 30 == 0 {
+                if i % footprint::CHUNK as u64 == 0 {
                     let cursor =
                         SourceCursor::new(source(event.source), 60_000, scope, compartment, time);
                     cursors
@@ -509,6 +528,7 @@ mod mix {
             drop(records);
 
             let blobs = FsBlobStore::open(&dir.join(BLOBS)).expect("the blob store opens");
+            assert_eq!(blobs.durability(), Durability::NoSync);
             for event in mix {
                 let bytes = payload(0, event.payload, event.len);
                 let compartment = compartments[event.compartment as usize];
