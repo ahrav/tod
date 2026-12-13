@@ -791,19 +791,26 @@ mod acceptance {
             let chain = world.chain(depth);
             let event = world.event_in(chain[depth], "unbound");
             let draws = world.draws();
-            for (fired, scope) in [ScopeId::STORE, chain[pick]].into_iter().enumerate() {
-                world
-                    .store
-                    .fail_get_of(Key::Scope(scope), PortErrorKind::Unavailable);
-                assert_refused(
-                    world.observer(),
-                    world.caller(),
-                    &world.rig.destination,
-                    KernelError::Unavailable,
-                    || world.kernel().bind(event),
-                );
-                assert_eq!(world.store.ran().read_faults, fired + 1, "{scope:?}");
-                assert_eq!(world.draws(), draws, "failed read of {scope:?}");
+            let kinds = [
+                PortErrorKind::Unavailable,
+                PortErrorKind::Refused,
+                PortErrorKind::OutcomeUnknown,
+            ];
+            let mut fired = 0;
+            for kind in kinds {
+                for scope in [ScopeId::STORE, chain[pick]] {
+                    world.store.fail_get_of(Key::Scope(scope), kind);
+                    assert_refused(
+                        world.observer(),
+                        world.caller(),
+                        &world.rig.destination,
+                        KernelError::Unavailable,
+                        || world.kernel().bind(event),
+                    );
+                    fired += 1;
+                    assert_eq!(world.store.ran().read_faults, fired, "{kind:?}, {scope:?}");
+                    assert_eq!(world.draws(), draws, "{kind:?}: failed read of {scope:?}");
+                }
             }
             assert!(world.kernel().bind(event).unwrap().is_some());
         }
@@ -823,12 +830,18 @@ mod acceptance {
             let id = world.kernel().request_effect(&lease, request).unwrap();
             let mut fired = 0;
             let states = [OperationState::Intended, OperationState::Dispatched];
+            let kinds = [
+                PortErrorKind::Unavailable,
+                PortErrorKind::Refused,
+                PortErrorKind::OutcomeUnknown,
+            ];
             for (state, pick) in states.into_iter().zip(picks) {
                 assert_eq!(world.operation(id).0, state);
-                for scope in [ScopeId::STORE, chain[pick]] {
-                    world
-                        .store
-                        .fail_get_of(Key::Scope(scope), PortErrorKind::Unavailable);
+                for (kind, scope) in kinds
+                    .into_iter()
+                    .flat_map(|kind| [ScopeId::STORE, chain[pick]].map(|scope| (kind, scope)))
+                {
+                    world.store.fail_get_of(Key::Scope(scope), kind);
                     assert_refused(
                         world.observer(),
                         world.caller(),
@@ -837,7 +850,8 @@ mod acceptance {
                         || world.kernel().dispatch(&lease, id),
                     );
                     fired += 1;
-                    assert_eq!(world.store.ran().read_faults, fired, "{state:?}, {scope:?}");
+                    let label = format!("{state:?}, {kind:?}, {scope:?}");
+                    assert_eq!(world.store.ran().read_faults, fired, "{label}");
                 }
                 if state == OperationState::Intended {
                     world.rig.destination.fail_next(PortErrorKind::Unavailable);
