@@ -1354,7 +1354,7 @@ fn touched(record: &Record) -> Record {
         scope.aliases = AliasSet::new([Mint::label("Touched", Alias::new)]).expect("one alias");
         scope.purpose = match scope.purpose {
             Some(_) => None,
-            None => Some(Mint::label("Touched", Purpose::new)),
+            None => Some(Mint::long("Touched", Purpose::MAX_LEN, Purpose::new)),
         };
         scope.state = match scope.state {
             ScopeState::Active => ScopeState::Archived,
