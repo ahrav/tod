@@ -7,7 +7,6 @@ use crate::{Kernel, KernelError, Plan, unavailable};
 
 /// The onsets of a cursor's two alert conditions at one reading of the store's clock, `None` for a condition
 /// that does not hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Conditions {
     /// The last good check, or the cursor's creation before one, plus `stale_after_ms`.
     pub(crate) stale: Option<Timestamp>,
@@ -54,8 +53,8 @@ impl Kernel {
         self.attempt(|| {
             let (mut cursor, version) = self.fetch::<SourceCursor>(key.clone())?;
             let now = self.now()?;
-            let summary = self.ports.record_store.pending_event_summary(source);
-            let held = conditions(&cursor, summary.map_err(unavailable)?.oldest(), now);
+            let oldest = self.ports.record_store.pending_event_summary(source);
+            let held = conditions(&cursor, oldest.map_err(unavailable)?.oldest(), now);
             let mut planned = Vec::new();
             if let Some(onset) = held.stale {
                 let source = source.clone();

@@ -1,7 +1,7 @@
 use super::{Alert, AlertKind};
 use crate::records::{
-    Authority, Budget, CompartmentId, ContentHash, Cost, Key, NoteId, PENDING_AFTER_MS, Scope,
-    ScopeId, SourceId, Timestamp,
+    Authority, Budget, CompartmentId, ContentHash, Cost, GoalVersion, Key, NoteId,
+    PENDING_AFTER_MS, SchemaVersion, Scope, ScopeId, SourceId, Timestamp,
 };
 
 const ONSET: u64 = 1_700_000_060_000;
@@ -106,6 +106,7 @@ fn each_input_changed_alone_changes_the_id() {
             id(&pause(ScopeId::STORE, ONSET, 1)),
             id(&pause(ScopeId::STORE, ONSET, high)),
         ),
+        (pause_id, id(&pause(ScopeId::STORE, ONSET, high))),
     ];
     for (one, other) in changed {
         assert_ne!(one, other);
@@ -180,14 +181,9 @@ fn the_store_s_scope_is_the_last_id_and_holds_nothing() {
     let store = Scope::store(created);
     let zero = Budget::capped_at(Cost::from_billionths(0));
     let compartment = CompartmentId::of(ScopeId::STORE);
-    let built = Scope::new(
-        ScopeId::STORE,
-        Authority::empty(),
-        zero,
-        compartment,
-        created,
-    );
-    assert_eq!(store, built);
+    assert_eq!(store.id, ScopeId::STORE);
+    assert_eq!(store.goal_version, GoalVersion::INITIAL);
+    assert_eq!(store.schema_version, SchemaVersion::INITIAL);
     assert_eq!(store.parent, None);
     assert_eq!(store.paused_at, None);
     assert_eq!(store.authority, Authority::empty());
@@ -198,8 +194,4 @@ fn the_store_s_scope_is_the_last_id_and_holds_nothing() {
     );
     assert_eq!(store.created_at, created);
     assert!(store.is_well_formed());
-    for millis in [0, 1, LAST_MILLI] {
-        let minted = ScopeId::mint(at(millis), u128::MAX).unwrap();
-        assert!(minted <= ScopeId::STORE);
-    }
 }

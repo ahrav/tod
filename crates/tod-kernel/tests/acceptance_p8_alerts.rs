@@ -1,7 +1,7 @@
 //! Each case seeds its choice stream with `TOD_SEED` and its label.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
@@ -11,8 +11,9 @@ use tod_core::ports::record_store::{
 };
 use tod_core::records::{
     Alert, CompartmentId, ContentHash, DeliveryId, DeliveryKey, EffectKind, Event, EventId,
-    EventKind, EventStatus, Key, Note, NoteId, OperationId, OperationState, Scope, ScopeId,
-    SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, WorkerId,
+    EventKind, EventStatus, FencingToken, Key, Note, NoteId, OperationId, OperationState,
+    PENDING_AFTER_MS, Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, TaskState,
+    Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{EffectRequest, HealthState, Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, Kernel, KernelError};
@@ -88,9 +89,7 @@ impl World {
             blobs,
         }
     }
-}
 
-impl World {
     fn observer(&self) -> &InMemoryRecordStore {
         self.rig.observer()
     }
@@ -146,32 +145,29 @@ impl World {
         chain
     }
 
-    /// A commit of `paused_at` on scope `id`, which builds the store's scope record where it is absent.
-    fn set_pause(&self, id: ScopeId, paused_at: Option<Timestamp>) {
+    /// Scope `id` as stored with `paused_at` set, the store's scope built where its record is absent.
+    fn paused_scope(&self, id: ScopeId, paused_at: Option<Timestamp>) -> Scope {
         let mut scope = match self.scope(id) {
             Some((scope, _)) => scope,
             None if id == ScopeId::STORE => Scope::store(self.now()),
             None => panic!("no scope {id:?} to pause"),
         };
         scope.paused_at = paused_at;
-        self.rig.put(Record::Scope(scope));
+        scope
     }
 
     fn pause(&self, id: ScopeId) {
-        self.set_pause(id, Some(self.now()));
+        let scope = self.paused_scope(id, Some(self.now()));
+        self.rig.put(Record::Scope(scope));
     }
 
     fn resume(&self, id: ScopeId) {
-        self.set_pause(id, None);
+        self.rig.put(Record::Scope(self.paused_scope(id, None)));
     }
 
-    /// The store's commit of a pause in the store's scope or in scope `id`, through a handle of its own.
+    /// A peer's commit of a pause on scope `id`, through a handle of its own.
     fn pause_hook(&self, id: ScopeId) -> impl FnOnce() + Send + 'static {
-        let mut scope = match self.scope(id) {
-            Some((scope, _)) => scope,
-            None => Scope::store(self.now()),
-        };
-        scope.paused_at = Some(self.now());
+        let scope = self.paused_scope(id, Some(self.now()));
         peer_put(&self.rig, Record::Scope(scope))
     }
 
@@ -184,6 +180,15 @@ impl World {
         let compartment = CompartmentId::of(scope);
         let event = Event::new(id, delivery, kind, hash, scope, compartment, self.now());
         self.rig.put(Record::Event(event));
+        id
+    }
+
+    /// A new task in scope `scope`, committed by the fixture.
+    fn task_in(&self, scope: ScopeId) -> TaskId {
+        let id = TaskId::mint(self.rig.at(), self.rig.draw()).unwrap();
+        let compartment = CompartmentId::of(scope);
+        let task = Task::new(id, Serves::Goal, scope, compartment, self.now());
+        self.rig.put(Record::Task(task));
         id
     }
 
@@ -216,12 +221,13 @@ impl World {
             .collect()
     }
 
+    fn note_ids(&self) -> Vec<NoteId> {
+        self.notes().into_iter().map(|note| note.id).collect()
+    }
+
     fn cursor(&self, source: &SourceId) -> SourceCursor {
-        match self
-            .rig
-            .row(&Key::SourceCursor(source.clone()))
-            .into_record()
-        {
+        let row = self.rig.row(&Key::SourceCursor(source.clone()));
+        match row.into_record() {
             Record::SourceCursor(cursor) => cursor,
             other => panic!("{other:?} under a cursor key"),
         }
@@ -268,14 +274,27 @@ impl World {
         self.kernel.claim(task).unwrap()
     }
 
-    fn effect(&self, payload: &str) -> EffectRequest {
-        let kind = EffectKind::new("comment").unwrap();
+    fn effect(&self, kind: &str, payload: &str) -> EffectRequest {
+        let kind = EffectKind::new(kind).unwrap();
         EffectRequest::new(kind, tracker(), payload.as_bytes().to_vec())
     }
 
     fn operation(&self, id: OperationId) -> (OperationState, u64) {
         let row = self.rig.row(&Key::Operation(id));
         (self.rig.operation(id).state, row.version())
+    }
+
+    /// Asserts that dispatching `id` under `lease` answers `Denied(Publish)` with the operation and the
+    /// destination's log unchanged.
+    fn refused(&self, lease: &Lease, id: OperationId, why: &str) {
+        let (before, calls) = (self.operation(id), self.rig.destination.log());
+        assert_eq!(self.kernel.dispatch(lease, id), Err(PUBLISH), "{why}");
+        assert_eq!(self.operation(id), before, "{why}: the operation stands");
+        assert_eq!(
+            self.rig.destination.log(),
+            calls,
+            "{why}: no lookup, no delivery"
+        );
     }
 
     fn raise(&self) -> Vec<NoteId> {
@@ -300,20 +319,22 @@ enum Placement {
     Store,
     Root,
     Ancestor,
+    Leaf,
     LaterRoot,
     Absent,
 }
 
-const PLACEMENTS: [Placement; 5] = [
+const PLACEMENTS: [Placement; 6] = [
     Placement::Store,
     Placement::Root,
     Placement::Ancestor,
+    Placement::Leaf,
     Placement::LaterRoot,
     Placement::Absent,
 ];
 
-/// A world whose event `key` stands under a pause placed as `placement`, with the scope whose record holds the
-/// pause. `depth` is the number of scopes under the root on the event's chain.
+/// An event under a pause placed as `placement`, and the scope whose record holds the pause. The event's chain
+/// holds `depth` scopes under the root, and `pick` chooses the paused ancestor among those above the leaf.
 fn paused_event(
     world: &World,
     placement: Placement,
@@ -322,31 +343,31 @@ fn paused_event(
 ) -> (EventId, ScopeId) {
     let chain = world.chain(depth);
     let leaf = *chain.last().unwrap();
-    match placement {
-        Placement::Store => {
-            world.pause(ScopeId::STORE);
-            (world.event_in(leaf, "held"), ScopeId::STORE)
-        }
-        Placement::Root => {
-            world.pause(chain[0]);
-            (world.event_in(leaf, "held"), chain[0])
-        }
-        Placement::Ancestor => {
-            let ancestor = chain[1 + pick % (chain.len() - 2)];
-            world.pause(ancestor);
-            (world.event_in(*chain.last().unwrap(), "held"), ancestor)
-        }
+    let held = match placement {
+        Placement::Store | Placement::LaterRoot | Placement::Absent => ScopeId::STORE,
+        Placement::Root => chain[0],
+        Placement::Ancestor => chain[1 + pick],
+        Placement::Leaf => leaf,
+    };
+    world.pause(held);
+    let scope = match placement {
         Placement::LaterRoot => {
-            world.pause(ScopeId::STORE);
             let later = world.scope_id();
             world.put_scope(later, None);
-            (world.event_in(later, "held"), ScopeId::STORE)
+            later
         }
-        Placement::Absent => {
-            world.pause(ScopeId::STORE);
-            (world.event_in(world.scope_id(), "held"), ScopeId::STORE)
-        }
-    }
+        Placement::Absent => world.scope_id(),
+        Placement::Store | Placement::Root | Placement::Ancestor | Placement::Leaf => leaf,
+    };
+    (world.event_in(scope, "held"), held)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Race {
+    FirstPause,
+    AfterResume,
+    Ancestor,
+    AbsentLeaf,
 }
 
 mod acceptance {
@@ -362,7 +383,7 @@ mod acceptance {
                 .into_iter()
                 .map(|placement| {
                     let depth = stream.between(2, 4) as usize;
-                    let pick = stream.index(depth);
+                    let pick = stream.index(depth - 1);
                     let gap = stream.between(0, 5_000);
                     (placement, depth, pick, gap)
                 })
@@ -371,26 +392,26 @@ mod acceptance {
                 let world = World::new();
                 let lease = world.leased("goal");
                 let correlation = world.rig.correlation();
+                let deadline = START + 60_000;
                 let opened = world
                     .kernel
-                    .register_wait(&lease, wait_on(correlation, START + 60_000));
-                assert_eq!(opened, Ok(tod_core::records::WaitState::Open));
+                    .register_wait(&lease, wait_on(correlation, deadline));
+                assert_eq!(opened, Ok(WaitState::Open));
                 let (event, held) = paused_event(&world, placement, depth, pick);
                 world.advance(gap);
                 let tasks = world.tasks();
-                let (before, draws, commits) = (
-                    world.event_row(event),
-                    world.draws(),
-                    world.caller().commits(),
-                );
+                let before = world.event_row(event);
+                let (draws, commits) = (world.draws(), world.caller().commits());
                 assert_eq!(world.kernel.bind(event), Ok(None), "{placement:?}");
                 assert_eq!(
                     world.event_row(event),
                     before,
                     "{placement:?}: the event stays"
                 );
-                assert_eq!(before.0.status, EventStatus::Pending);
-                assert_eq!(before.0.task, None);
+                assert_eq!(
+                    (before.0.status, before.0.task),
+                    (EventStatus::Pending, None)
+                );
                 assert_eq!(
                     world.draws(),
                     draws,
@@ -413,53 +434,89 @@ mod acceptance {
                 );
 
                 world.resume(held);
-                let task = world
-                    .kernel
-                    .bind(event)
-                    .unwrap()
-                    .expect("a new task after the resume");
+                let draws = world.draws();
+                let task = world.kernel.bind(event).unwrap();
+                let task = task.expect("a new task after the resume");
+                assert!(
+                    world.draws() > draws,
+                    "{placement:?}: the bind draws its id"
+                );
                 assert_eq!(world.event_row(event).0.task, Some(task), "{placement:?}");
-                let (stored, _) = world.rig.task(task);
-                assert_eq!(stored.scope, before.0.scope, "{placement:?}");
+                assert_eq!(
+                    world.rig.task(task).0.scope,
+                    before.0.scope,
+                    "{placement:?}"
+                );
             }
+
+            let world = World::new();
+            let orphan = world.scope_id();
+            world.put_scope(orphan, Some(world.scope_id()));
+            world.pause(orphan);
+            let event = world.event_in(orphan, "orphan");
+            let task = world.kernel.bind(event).unwrap();
+            assert!(
+                task.is_some(),
+                "a time on an unresolved chain's loaded scope pauses nothing"
+            );
         }
 
         #[test]
         fn pause_racing_a_bind_wins() {
             let mut stream = Stream::new(tod_seed(), "pause_racing_a_bind_wins");
-            let mut ways = [0, 1, 2];
+            let mut ways = [
+                Race::FirstPause,
+                Race::AfterResume,
+                Race::Ancestor,
+                Race::AbsentLeaf,
+            ];
             stream.shuffle(&mut ways);
             let depths: Vec<usize> = ways.iter().map(|_| stream.between(2, 4) as usize).collect();
             for (way, depth) in ways.into_iter().zip(depths) {
                 let world = World::new();
                 let chain = world.chain(depth);
-                let leaf = *chain.last().unwrap();
-                let held = match way {
-                    0 => ScopeId::STORE,
-                    1 => {
+                let mut scope = *chain.last().unwrap();
+                let (held, hook) = match way {
+                    Race::FirstPause => (
+                        ScopeId::STORE,
+                        Box::new(world.pause_hook(ScopeId::STORE)) as Hook,
+                    ),
+                    Race::AfterResume => {
                         world.pause(ScopeId::STORE);
                         world.resume(ScopeId::STORE);
                         assert!(world.scope(ScopeId::STORE).is_some());
-                        ScopeId::STORE
+                        (
+                            ScopeId::STORE,
+                            Box::new(world.pause_hook(ScopeId::STORE)) as Hook,
+                        )
                     }
-                    _ => chain[1],
+                    Race::Ancestor => (chain[1], Box::new(world.pause_hook(chain[1])) as Hook),
+                    Race::AbsentLeaf => {
+                        let reads = [world.rig.scope];
+                        let absent = world.scope_id();
+                        let mut leaf = world.rig.scope_record(absent, Some(scope), &reads);
+                        leaf.paused_at = Some(world.now());
+                        scope = absent;
+                        let hook = peer_put(&world.rig, Record::Scope(leaf));
+                        (absent, Box::new(hook) as Hook)
+                    }
                 };
-                let event = world.event_in(leaf, "raced");
-                world.store.before_commit(world.pause_hook(held));
-                assert_eq!(world.kernel.bind(event), Ok(None), "way {way}");
+                let event = world.event_in(scope, "raced");
+                world.store.before_commit(hook);
+                assert_eq!(world.kernel.bind(event), Ok(None), "{way:?}");
                 assert_eq!(
                     world.store.ran().before_commit,
                     1,
-                    "way {way}: the hook fired"
+                    "{way:?}: the hook fired"
                 );
                 let attempts = world.store.commit_attempts();
-                assert!(
-                    matches!(attempts.first(), Some(Err(CommitError::Conflict(_)))),
-                    "way {way}: the first commit is refused: {attempts:?}"
+                assert_eq!(
+                    attempts,
+                    vec![Err(CommitError::Conflict(Key::Scope(held)))],
+                    "{way:?}: the one commit is refused on the paused scope"
                 );
-                assert_eq!(attempts.len(), 1, "way {way}");
-                assert!(world.tasks().is_empty(), "way {way}: no task is stored");
-                assert_eq!(world.event_row(event).0.task, None, "way {way}");
+                assert!(world.tasks().is_empty(), "{way:?}: no task is stored");
+                assert_eq!(world.event_row(event).0.task, None, "{way:?}");
                 assert!(world.scope(held).unwrap().0.paused_at.is_some());
             }
         }
@@ -467,7 +524,7 @@ mod acceptance {
         #[test]
         fn pause_racing_a_mark_wins() {
             let mut stream = Stream::new(tod_seed(), "pause_racing_a_mark_wins");
-            let mut ways = [0, 1];
+            let mut ways = [Race::FirstPause, Race::AfterResume];
             stream.shuffle(&mut ways);
             let payloads: Vec<String> = ways
                 .iter()
@@ -475,44 +532,39 @@ mod acceptance {
                 .collect();
             for (way, payload) in ways.into_iter().zip(payloads) {
                 let world = World::new();
-                if way == 1 {
+                if let Race::AfterResume = way {
                     world.pause(ScopeId::STORE);
                     world.resume(ScopeId::STORE);
                 }
                 let lease = world.leased("goal");
-                let operation = world
-                    .kernel
-                    .request_effect(&lease, world.effect(&payload))
-                    .unwrap();
+                let request = world.effect("comment", &payload);
+                let operation = world.kernel.request_effect(&lease, request).unwrap();
                 let before = world.operation(operation);
                 world.store.before_commit(world.pause_hook(ScopeId::STORE));
                 let log = world.rig.destination.log();
                 let attempts = world.store.commit_attempts().len();
-                assert_eq!(
-                    world.kernel.dispatch(&lease, operation),
-                    Err(PUBLISH),
-                    "way {way}"
-                );
+                let sent = world.kernel.dispatch(&lease, operation);
+                assert_eq!(sent, Err(PUBLISH), "{way:?}");
                 assert_eq!(
                     world.store.ran().before_commit,
                     1,
-                    "way {way}: the hook fired"
+                    "{way:?}: the hook fired"
                 );
                 let tried = world.store.commit_attempts();
-                assert_eq!(tried.len(), attempts + 1, "way {way}: one mark was tried");
-                assert!(
-                    matches!(tried.last(), Some(Err(CommitError::Conflict(_)))),
-                    "way {way}: the mark's commit is refused: {tried:?}"
+                assert_eq!(
+                    tried[attempts..],
+                    [Err(CommitError::Conflict(Key::Scope(ScopeId::STORE)))],
+                    "{way:?}: the one mark's commit is refused on the store's scope"
                 );
                 assert_eq!(
                     world.operation(operation),
                     before,
-                    "way {way}: no mark is stored"
+                    "{way:?}: no mark is stored"
                 );
                 assert_eq!(
                     world.rig.destination.log(),
                     log,
-                    "way {way}: no destination call"
+                    "{way:?}: no destination call"
                 );
             }
         }
@@ -520,33 +572,21 @@ mod acceptance {
         #[test]
         fn paused_chain_sends_nothing_and_resumes() {
             let mut stream = Stream::new(tod_seed(), "paused_chain_sends_nothing_and_resumes");
-            let payloads: Vec<String> = (0..6)
+            let payloads: Vec<String> = (0..8)
                 .map(|n| format!("send {n} {}", stream.draw()))
                 .collect();
             let gap = stream.between(0, 1_000);
             let world = World::new();
-            let kind = |name: &str| EffectKind::new(name).unwrap();
-            let request = |name: &str, payload: &str| {
-                EffectRequest::new(kind(name), tracker(), payload.as_bytes().to_vec())
-            };
             let a = world.leased("a");
             let mut dispatched = Vec::new();
-            for (name, payload) in [
-                ("held", &payloads[0]),
-                ("receipt", &payloads[1]),
-                ("lookup", &payloads[2]),
-            ] {
-                let id = world
-                    .kernel
-                    .request_effect(&a, request(name, payload))
-                    .unwrap();
+            for (kind, payload) in [("held", 0), ("receipt", 1), ("lookup", 2)] {
+                let request = world.effect(kind, &payloads[payload]);
+                let id = world.kernel.request_effect(&a, request).unwrap();
                 let (mut ports, killed) = world.rig.worker_ports();
                 killed.records().kill_after(1);
                 ports.destination = world.rig.ports.ports().destination;
-                let killer = Kernel::new(
-                    ports,
-                    WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap(),
-                );
+                let worker = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+                let killer = Kernel::new(ports, worker);
                 assert_eq!(killer.dispatch(&a, id), Err(KernelError::Unavailable));
                 assert_eq!(world.rig.operation(id).state, OperationState::Dispatched);
                 dispatched.push(id);
@@ -557,130 +597,75 @@ mod acceptance {
             let second = world.take_in("b");
             let b = world.kernel.bind(second).unwrap().expect("a task for b");
             let c = world.leased("c");
-            let cancelled = world
-                .kernel
-                .request_effect(&c, request("cancelled", &payloads[3]))
-                .unwrap();
+            let request = world.effect("cancelled", &payloads[3]);
+            let cancelled = world.kernel.request_effect(&c, request).unwrap();
             let s = world.leased("s");
-            let stale_op = world
-                .kernel
-                .request_effect(&s, request("stale", &payloads[4]))
-                .unwrap();
-            let stale = Lease::new(
-                s.task,
-                tod_core::records::FencingToken::INITIAL,
-                s.expires_at,
-            );
+            let request = world.effect("stale", &payloads[4]);
+            let stale_op = world.kernel.request_effect(&s, request).unwrap();
+            let stale = Lease::new(s.task, FencingToken::INITIAL, s.expires_at);
             assert_ne!(stale.token, s.token);
+
+            let branch = world.scope_id();
+            world.put_scope(branch, Some(world.rig.scope));
+            let held = world.kernel.claim(world.task_in(branch)).unwrap();
+            let request = world.effect("branch", &payloads[6]);
+            let branched = world.kernel.request_effect(&held, request).unwrap();
+            world.pause(branch);
+            world.refused(&held, branched, "a first send under a paused chain scope");
 
             world.advance(gap);
             world.pause(ScopeId::STORE);
-            let deliveries = |id: OperationId| {
-                world
-                    .rig
-                    .ports
-                    .destination()
-                    .sends(&tracker())
-                    .iter()
-                    .filter(|sent| **sent == id)
-                    .count()
-            };
-            let calls = || world.rig.destination.log().len();
-
             let lease = world.kernel.claim(b).unwrap();
-            let first = request("first", &payloads[5]);
+            let first = world.effect("first", &payloads[5]);
             let step = Step::new(vec![second], vec![], vec![first.clone()], StepEnd::Continue);
             assert_eq!(world.kernel.commit_step(&lease, step), Ok(()));
             let fresh = world.kernel.request_effect(&lease, first).unwrap();
-            let (before, log) = (world.operation(fresh), calls());
-            assert_eq!(before.0, OperationState::Intended);
-            assert_eq!(
-                world.kernel.dispatch(&lease, fresh),
-                Err(PUBLISH),
-                "a first send"
-            );
-            assert_eq!((world.operation(fresh), calls()), (before, log));
-
-            let (before, log) = (world.operation(again), calls());
-            assert_eq!(
-                world.kernel.dispatch(&a, again),
-                Err(PUBLISH),
-                "a send again"
-            );
-            assert_eq!(
-                (world.operation(again), calls()),
-                (before, log),
-                "no lookup, no delivery"
-            );
+            assert_eq!(world.operation(fresh).0, OperationState::Intended);
+            world.refused(&lease, fresh, "a first send");
+            world.refused(&a, again, "a send again");
 
             let later = world.scope_id();
             world.put_scope(later, None);
-            let task = TaskId::mint(world.rig.at(), world.rig.draw()).unwrap();
-            let row = Task::new(
-                task,
-                tod_core::records::Serves::Goal,
-                later,
-                CompartmentId::of(later),
-                world.now(),
-            );
-            world.rig.put(Record::Task(row));
-            let rooted = world.kernel.claim(task).unwrap();
-            let late = world
-                .kernel
-                .request_effect(&rooted, request("late", "late"))
-                .unwrap();
-            let (before, log) = (world.operation(late), calls());
-            assert_eq!(
-                world.kernel.dispatch(&rooted, late),
-                Err(PUBLISH),
-                "a root committed after the pause"
-            );
-            assert_eq!((world.operation(late), calls()), (before, log));
+            let rooted = world.kernel.claim(world.task_in(later)).unwrap();
+            let request = world.effect("late", &payloads[7]);
+            let late = world.kernel.request_effect(&rooted, request).unwrap();
+            world.refused(&rooted, late, "a root committed after the pause");
 
-            let write = world.rig.ports.destination().writes(&tracker());
-            let held = write
+            let writes = world.rig.ports.destination().writes(&tracker());
+            let write = writes
                 .iter()
-                .find(|write| write.operation_id() == receipted)
-                .unwrap();
-            let receipt = held.receipt().clone();
-            assert_eq!(
-                world.kernel.record_receipt(receipted, receipt),
-                Ok(OperationState::Confirmed)
-            );
-            assert_eq!(
-                world.kernel.reconcile(looked),
-                Ok(OperationState::Confirmed)
-            );
+                .find(|write| write.operation_id() == receipted);
+            let receipt = write.expect("the held write").receipt().clone();
+            let confirmed = Ok(OperationState::Confirmed);
+            assert_eq!(world.kernel.record_receipt(receipted, receipt), confirmed);
+            assert_eq!(world.kernel.reconcile(looked), confirmed);
             assert_eq!(world.kernel.cancel_task(c.task), Ok(()));
-            assert_eq!(
-                world.kernel.dispatch(&c, cancelled),
-                Err(KernelError::TaskCancelled)
-            );
-            assert_eq!(
-                world.kernel.dispatch(&stale, stale_op),
-                Err(KernelError::LeaseLost)
-            );
+            assert_eq!(world.rig.task(c.task).0.state, TaskState::Cancelled);
+            let answer = world.kernel.dispatch(&c, cancelled);
+            assert_eq!(answer, Err(KernelError::TaskCancelled));
+            let answer = world.kernel.dispatch(&stale, stale_op);
+            assert_eq!(answer, Err(KernelError::LeaseLost));
             assert_eq!(
                 world.kernel.dispatch(&a, looked),
-                Ok(OperationState::Confirmed)
+                confirmed,
+                "a settled operation"
             );
-            assert_eq!(world.rig.task(c.task).0.state, TaskState::Cancelled);
 
             world.resume(ScopeId::STORE);
-            assert_eq!(
-                world.kernel.dispatch(&lease, fresh),
-                Ok(OperationState::Confirmed)
-            );
-            assert_eq!(
-                world.kernel.dispatch(&a, again),
-                Ok(OperationState::Confirmed)
-            );
-            assert_eq!(
-                world.kernel.dispatch(&rooted, late),
-                Ok(OperationState::Confirmed)
-            );
-            for id in [fresh, again, late, receipted, looked] {
-                assert_eq!(deliveries(id), 1, "each send lands once");
+            world.refused(&held, branched, "the chain scope's pause stands");
+            world.resume(branch);
+            for (lease, id) in [
+                (&lease, fresh),
+                (&a, again),
+                (&rooted, late),
+                (&held, branched),
+            ] {
+                assert_eq!(world.kernel.dispatch(lease, id), confirmed);
+            }
+            let sends = world.rig.ports.destination().sends(&tracker());
+            for id in [fresh, again, late, branched, receipted, looked] {
+                let landed = sends.iter().filter(|sent| **sent == id).count();
+                assert_eq!(landed, 1, "each send lands once");
             }
         }
 
@@ -689,8 +674,7 @@ mod acceptance {
             let mut stream = Stream::new(tod_seed(), "paused_store_takes_in_as_before");
             let distinct = stream.between(2, 12) as usize;
             let mut keys: Vec<String> = (0..distinct).map(|n| format!("k{n}")).collect();
-            let repeats = stream.between(1, 4) as usize;
-            for _ in 0..repeats {
+            for _ in 0..stream.between(1, 4) {
                 let again = keys[stream.index(distinct)].clone();
                 keys.push(again);
             }
@@ -698,77 +682,59 @@ mod acceptance {
             let chunks: Vec<usize> = keys.iter().map(|_| stream.between(1, 3) as usize).collect();
             let [open, paused] = [World::new(), World::new()];
             paused.pause(ScopeId::STORE);
-            let task = TaskId::mint(paused.rig.at(), paused.rig.draw()).unwrap();
-            let scope = paused.rig.scope;
-            let row = Task::new(
-                task,
-                tod_core::records::Serves::Goal,
-                scope,
-                CompartmentId::of(scope),
-                paused.now(),
-            );
-            paused.rig.put(Record::Task(row));
+            let task = paused.task_in(paused.rig.scope);
             let mut bound = 0;
             for (key, chunk) in keys.iter().zip(chunks) {
-                for world in [&open, &paused] {
+                let taken = [&open, &paused].map(|world| {
                     world
                         .rig
                         .ports
                         .intake()
                         .push(&world.rig.source, arrival(key));
-                }
-                let taken = [&open, &paused].map(|world| {
                     let outcome = world.kernel.intake(&world.rig.source, chunk).unwrap();
                     for &event in &outcome.stored {
-                        let task = world.kernel.bind(event).unwrap();
-                        if task.is_some() {
-                            bound += 1;
-                        }
+                        bound += usize::from(world.kernel.bind(event).unwrap().is_some());
                     }
                     (outcome.stored.len(), outcome.duplicates, outcome.position)
                 });
                 assert_eq!(taken[0], taken[1], "{key}");
             }
-            assert!(bound > 0, "the open store binds");
             assert_eq!(paused.kernel.cancel_task(task), Ok(()));
             assert_eq!(paused.rig.task(task).0.state, TaskState::Cancelled);
             let events = |world: &World| {
                 let rows = world.observer().scan(RecordKind::Event).unwrap();
-                let mut events: Vec<_> = rows
+                let events = rows.into_iter().map(|row| match row.into_record() {
+                    Record::Event(event) => event,
+                    other => panic!("{other:?} under an event key"),
+                });
+                events.collect::<Vec<_>>()
+            };
+            let compared = |world: &World| {
+                let mut events: Vec<_> = events(world)
                     .into_iter()
-                    .map(|row| match row.into_record() {
-                        Record::Event(event) => (
+                    .map(|event| {
+                        (
                             event.delivery_id,
                             event.payload_hash,
                             event.status,
                             event.scope,
-                            event.task.is_some(),
-                        ),
-                        other => panic!("{other:?} under an event key"),
+                        )
                     })
                     .collect();
                 events.sort_by_key(|event| event.0.to_bytes());
                 events
             };
-            let (shown, held) = (events(&open), events(&paused));
-            assert_eq!(shown.len(), distinct);
-            let strip = |events: Vec<(DeliveryId, ContentHash, EventStatus, ScopeId, bool)>| {
-                events
-                    .into_iter()
-                    .map(|(delivery, hash, status, scope, _)| (delivery, hash, status, scope))
-                    .collect::<Vec<_>>()
-            };
+            assert_eq!(bound, distinct, "the open store binds each event");
             assert!(
-                held.iter().all(|event| !event.4),
+                events(&paused).iter().all(|event| event.task.is_none()),
                 "the paused store binds nothing"
             );
-            assert_eq!(strip(shown), strip(held));
+            assert_eq!(compared(&open).len(), distinct);
+            assert_eq!(compared(&open), compared(&paused));
             let source = &open.rig.source;
             assert_eq!(open.cursor(source).position, paused.cursor(source).position);
-            assert_eq!(
-                open.rig.ports.intake().acked(source),
-                paused.rig.ports.intake().acked(source)
-            );
+            let acked = |world: &World| world.rig.ports.intake().acked(source);
+            assert_eq!(acked(&open), acked(&paused));
         }
 
         #[test]
@@ -782,13 +748,6 @@ mod acceptance {
             let world = World::new();
             let other = world.rig.other_worker();
             let source = world.rig.source.clone();
-            let ids = |world: &World| {
-                world
-                    .notes()
-                    .into_iter()
-                    .map(|note| note.id)
-                    .collect::<Vec<_>>()
-            };
 
             world
                 .observer()
@@ -803,11 +762,11 @@ mod acceptance {
                 vec![first],
                 "a never-checked cursor ages from its creation"
             );
+            let time = NoteId::mint(Timestamp::from_millis(onset), 0).unwrap();
             assert_eq!(
                 first.to_bytes()[..6],
-                NoteId::mint(Timestamp::from_millis(onset), 0)
-                    .unwrap()
-                    .to_bytes()[..6]
+                time.to_bytes()[..6],
+                "the id carries the onset"
             );
             world.advance(later);
             assert_eq!(
@@ -816,12 +775,13 @@ mod acceptance {
                 "a second worker in the episode"
             );
             assert_eq!(world.raise(), vec![]);
-            assert_eq!(ids(&world), vec![first]);
+            assert_eq!(world.note_ids(), vec![first]);
             let note = &world.notes()[0];
             assert_eq!(note.sources, vec![Key::SourceCursor(source.clone())]);
+            let onset = Timestamp::from_millis(onset);
             let text = Alert::StaleIntake {
                 source: source.clone(),
-                onset: Timestamp::from_millis(onset),
+                onset,
             }
             .text();
             assert_eq!(note.body, ContentHash::of(text.as_bytes()));
@@ -857,25 +817,20 @@ mod acceptance {
             world.advance(STALE_AFTER_MS + 1);
             let attempts = world.store.commit_attempts().len();
             let peer = world.rig.other_worker();
-            let landed = Arc::new(AtomicUsize::new(0));
-            let mark = landed.clone();
-            let source_for_hook = source.clone();
+            let hooked = source.clone();
             world.store.before_commit(move || {
-                peer.intake(&source_for_hook, 8).unwrap();
-                mark.fetch_add(1, Ordering::SeqCst);
+                peer.intake(&hooked, 8).unwrap();
             });
             assert_eq!(
                 world.raise(),
                 vec![],
                 "a good check that lands first cancels the alert"
             );
-            assert_eq!(landed.load(Ordering::SeqCst), 1);
+            assert_eq!(world.store.ran().before_commit, 1, "the hook fired");
             let tried = world.store.commit_attempts();
-            assert!(
-                matches!(tried.get(attempts), Some(Err(CommitError::Conflict(_)))),
-                "{tried:?}"
-            );
-            assert_eq!(ids(&world).len(), 2);
+            let refused = Err(CommitError::Conflict(Key::SourceCursor(source.clone())));
+            assert_eq!(tried[attempts..], [refused], "{tried:?}");
+            assert_eq!(world.note_ids().len(), 2);
 
             let base = world.now().as_millis();
             for gap in &failures {
@@ -892,49 +847,79 @@ mod acceptance {
             assert_eq!(world.raise(), vec![]);
             let mut all = vec![first, second, third];
             all.sort();
-            assert_eq!(ids(&world), all);
+            assert_eq!(world.note_ids(), all);
             let unregistered = SourceId::new("nobody").unwrap();
             assert_eq!(
                 world.kernel.raise_alerts(&unregistered),
                 Err(KernelError::NotFound(Key::SourceCursor(unregistered)))
+            );
+
+            let late = World::new();
+            late.set_cursor(|cursor| cursor.stale_after_ms = 1 << 48);
+            late.observer()
+                .set(Timestamp::from_millis(START + (1 << 49)));
+            let (snapshot, puts) = (support::snapshot(late.observer()), late.puts());
+            let raised = late.kernel.raise_alerts(&late.rig.source);
+            assert_eq!(
+                raised,
+                Err(KernelError::OutOfRange),
+                "an onset past the id range"
+            );
+            assert_eq!(
+                (support::snapshot(late.observer()), late.puts()),
+                (snapshot, puts)
             );
         }
 
         #[test]
         fn slow_drain_is_one_episode() {
             let mut stream = Stream::new(tod_seed(), "slow_drain_is_one_episode");
-            let threshold = stream.between(1_000, 20_000);
+            let threshold = stream.between(7_000, 20_000);
             let backlog = stream.between(2, 6) as usize;
+            let arrivals: Vec<u64> = (0..backlog).map(|_| stream.between(1, 1_000)).collect();
             let moves: Vec<u64> = (0..backlog)
                 .map(|_| stream.between(0, 3 * threshold))
                 .collect();
             let inside = stream.index(backlog - 1);
             let second = stream.between(1, 4) as usize;
             let world = World::new();
-            assert_ne!(threshold, tod_core::records::PENDING_AFTER_MS);
+            assert_ne!(threshold, PENDING_AFTER_MS);
             world.set_cursor(|cursor| {
                 cursor.pending_after_ms = threshold;
                 cursor.stale_after_ms = u64::MAX;
             });
             let source = world.rig.source.clone();
-            for n in 0..backlog {
-                world
-                    .rig
-                    .ports
-                    .intake()
-                    .push(&source, arrival(&format!("first {n}")));
-            }
-            let events = world.kernel.intake(&source, backlog).unwrap().stored;
-            assert_eq!(events.len(), backlog);
             let oldest = world.now().as_millis();
-            world.advance(threshold);
+            let mut events = Vec::new();
+            for (n, gap) in arrivals.iter().enumerate() {
+                events.push(world.take_in(&format!("first {n}")));
+                world.advance(*gap);
+            }
+            let newest = world
+                .event_row(events[backlog - 1])
+                .0
+                .created_at
+                .as_millis();
+            world
+                .observer()
+                .set(Timestamp::from_millis(oldest + threshold));
             assert_eq!(world.raise(), vec![], "no note at the threshold");
-            world.advance(1);
+            world
+                .observer()
+                .set(Timestamp::from_millis(newest + threshold + 1));
             let onset = oldest + threshold;
             let first = world.old_id(onset);
             assert_eq!(world.raise(), vec![first]);
             let stored = Some(Timestamp::from_millis(onset));
             assert_eq!(world.cursor(&source).pending_alert_at, stored);
+            world.set_cursor(|cursor| cursor.pending_alert_at = None);
+            assert_eq!(world.raise(), vec![], "the note at the onset's id stands");
+            assert_eq!(
+                world.cursor(&source).pending_alert_at,
+                stored,
+                "the field takes the onset again"
+            );
+            assert_eq!(world.note_ids(), vec![first]);
             for (nth, (event, gap)) in events.iter().zip(&moves).take(backlog - 1).enumerate() {
                 world.handle(*event);
                 world.advance(*gap);
@@ -952,9 +937,16 @@ mod acceptance {
                         "a failed read keeps the onset"
                     );
                 }
-                assert_eq!(world.raise(), vec![], "one episode");
+                let commits = world.caller().commits();
+                assert_eq!(world.raise(), vec![], "one episode while the oldest moves");
+                assert_eq!(
+                    world.caller().commits(),
+                    commits,
+                    "an evaluation inside the episode commits nothing"
+                );
                 assert_eq!(world.cursor(&source).pending_alert_at, stored);
             }
+            assert_eq!(world.note_ids(), vec![first]);
             world.handle(events[backlog - 1]);
             assert_eq!(world.raise(), vec![], "the end of the episode puts no note");
             assert_eq!(
@@ -962,7 +954,6 @@ mod acceptance {
                 None,
                 "the backlog cleared"
             );
-            assert_eq!(world.notes().len(), 1);
 
             world.pause(ScopeId::STORE);
             for n in 0..second {
@@ -984,7 +975,9 @@ mod acceptance {
                 vec![again],
                 "a second backlog, raised under a pause"
             );
-            assert_eq!(world.notes().len(), 2);
+            let mut both = vec![first, again];
+            both.sort();
+            assert_eq!(world.note_ids(), both);
         }
 
         #[test]
@@ -996,6 +989,7 @@ mod acceptance {
             let held = stream.between(1, 4) as usize;
             let world = World::new();
             let source = world.rig.source.clone();
+            let oldest = world.now().as_millis();
             for n in 0..held {
                 world.take_in(&format!("held {n}"));
             }
@@ -1003,27 +997,28 @@ mod acceptance {
                 world.advance(gap);
                 let (puts, commits) = (world.puts(), world.caller().commits());
                 assert_eq!(world.raise(), vec![]);
-                assert_eq!(
-                    (world.puts(), world.caller().commits()),
-                    (puts, commits),
-                    "a healthy tick writes nothing"
-                );
+                let after = (world.puts(), world.caller().commits());
+                assert_eq!(after, (puts, commits), "a healthy tick writes nothing");
                 world.good_check();
             }
-            let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let checked = world.now().as_millis();
+            let kept = Arc::new(Mutex::new(Vec::new()));
             let into = kept.clone();
             world.store.record_commits(move |transaction| {
-                let kinds: Vec<RecordKind> = transaction
-                    .puts()
-                    .iter()
-                    .map(|put| put.record().kind())
-                    .collect();
+                let puts = transaction.puts().iter();
+                let kinds: Vec<RecordKind> = puts.map(|put| put.record().kind()).collect();
                 locked(&into).push(kinds);
             });
             let events = world.observer().scan(RecordKind::Event).unwrap();
             let pending = world.observer().pending_event_summary(&source).unwrap();
-            world.advance(tod_core::records::PENDING_AFTER_MS + 1);
-            assert_eq!(world.raise().len(), 2, "both alerts are raised");
+            world.advance(PENDING_AFTER_MS + 1);
+            let stale = world.stale_id(checked + STALE_AFTER_MS);
+            let old = world.old_id(oldest + PENDING_AFTER_MS);
+            assert_eq!(
+                world.raise(),
+                vec![stale, old],
+                "both alerts, the stale note's first"
+            );
             assert_eq!(
                 world.observer().scan(RecordKind::Event).unwrap(),
                 events,
@@ -1034,14 +1029,12 @@ mod acceptance {
                 pending
             );
             let kept = locked(&kept).clone();
-            assert_eq!(
-                kept,
-                vec![vec![
-                    RecordKind::Note,
-                    RecordKind::Note,
-                    RecordKind::SourceCursor
-                ]]
-            );
+            let only = vec![vec![
+                RecordKind::Note,
+                RecordKind::Note,
+                RecordKind::SourceCursor,
+            ]];
+            assert_eq!(kept, only, "the commit puts the notes and the cursor alone");
         }
 
         #[test]
@@ -1062,37 +1055,21 @@ mod acceptance {
                 world.now().as_millis() - base > STALE_AFTER_MS,
                 "the outage passes the bound"
             );
-            let health = world.kernel.intake_health(&source).unwrap();
-            assert_eq!(health.state, HealthState::Unreadable);
+            let state = || world.kernel.intake_health(&source).unwrap().state;
+            assert_eq!(state(), HealthState::Unreadable);
             let stale = world.stale_id(base + STALE_AFTER_MS);
             assert_eq!(
                 world.raise(),
                 vec![stale],
                 "the stale note stands beside the failure"
             );
-            assert_eq!(
-                world.kernel.intake_health(&source).unwrap().state,
-                HealthState::Unreadable
-            );
+            assert_eq!(state(), HealthState::Unreadable);
             world.advance(STALE_AFTER_MS);
-            assert_eq!(
-                world.kernel.intake_health(&source).unwrap().state,
-                HealthState::Unreadable
-            );
+            assert_eq!(state(), HealthState::Unreadable);
             world.advance(1);
-            assert_eq!(
-                world.kernel.intake_health(&source).unwrap().state,
-                HealthState::Stale
-            );
+            assert_eq!(state(), HealthState::Stale);
             assert_eq!(world.raise(), vec![]);
-            assert_eq!(
-                world
-                    .notes()
-                    .into_iter()
-                    .map(|note| note.id)
-                    .collect::<Vec<_>>(),
-                vec![stale]
-            );
+            assert_eq!(world.note_ids(), vec![stale]);
         }
     }
 }

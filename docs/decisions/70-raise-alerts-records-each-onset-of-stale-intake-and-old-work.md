@@ -28,3 +28,11 @@ An alert note is told from any other note by its body's hash, the hash of its ki
 its cursor stops showing once the cursor moves on (a later good check, or `pending_alert_at` emptied), so it cannot
 be rebuilt from what it cites. This replaces in part the sentence of "Two auxiliary records and `Key`" that calls
 every `Note` derived and rebuildable; the doc comment on `Note` says so.
+
+The commit guards the cursor alone. The old-work onset is judged from the pending summary as `raise_alerts` read
+it and is not judged again at the commit, so an event handled between that read and the commit can leave a note
+whose condition held at the read and no longer holds at the commit; the next evaluation empties the field. A
+`raise_alerts` commit moves the cursor's version without new evidence, so by the tie rule that `store_failure`
+holds, a failed read in the very millisecond of such a commit can stay unstored until the next failed read; the
+kernel's `intake` module keeps that rule unchanged. Each attempt puts the notes' texts before its commit, inside
+the retry loop; the texts are constant and the blobs content-addressed, so a retried put stores nothing new.
