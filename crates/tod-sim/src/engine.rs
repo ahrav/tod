@@ -1344,14 +1344,13 @@ impl Engine for Run {
             && puts.iter().any(|key| matches!(key, Key::Event(_)))
             && self.scan(RecordKind::Task).is_empty();
         let positions = self.positions(call);
-        let delivered: Vec<bool> = positions
-            .iter()
-            .map(|(source, now)| call.method != Method::Ack && self.delivered(source, *now))
-            .collect();
         let intake_host = self.world.host().intake();
-        let adapter_acked: Vec<u64> = positions
+        let facts: Vec<(u64, bool)> = positions
             .iter()
-            .map(|(source, _)| intake_host.acked(source).get())
+            .map(|(source, now)| {
+                let delivered = call.method != Method::Ack && self.delivered(source, *now);
+                (intake_host.acked(source).get(), delivered)
+            })
             .collect();
         let earlier = if intake {
             self.core().positions[at].clone()
@@ -1387,11 +1386,8 @@ impl Engine for Run {
             }
             core.committed[at] = applied;
             let earlier = std::mem::take(&mut core.positions[at]);
-            for ((((source, now), adapter_acked), repeats), delivered) in positions
-                .into_iter()
-                .zip(adapter_acked)
-                .zip(repeats)
-                .zip(delivered)
+            for (((source, now), (adapter_acked, delivered)), repeats) in
+                positions.into_iter().zip(facts).zip(repeats)
             {
                 let then = earlier
                     .iter()
