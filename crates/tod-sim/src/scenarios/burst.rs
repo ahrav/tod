@@ -574,7 +574,12 @@ mod tests {
         assert_eq!(ready(), (false, false), "one stored, another key");
         world.push(0, arrival("k0"));
         assert_eq!(ready(), (false, false), "k0 pushed and not stored");
+        world.push(0, arrival("k7"));
         drain();
-        assert_eq!(ready(), (true, true), "two stored, k0 among them");
+        assert_eq!(
+            ready(),
+            (true, true),
+            "three stored, k0 among them and k7 the last"
+        );
     }
 }
