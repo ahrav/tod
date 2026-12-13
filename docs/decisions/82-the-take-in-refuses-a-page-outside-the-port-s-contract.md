@@ -32,8 +32,9 @@ take-in counts nothing, every event and task row stands as it was, and the next 
 the page's events.
 
 The due walk and the completion search take the same rule (finding C5 of the third review round on pull request
-151). `settle_due_page` reads the store's clock once, passes that time to `records_due` as `through`, and judges the
-whole page with `in_contract` before it takes the saved correlation position or acts on a row. The page holds at most
+151). The due walk reads its page through `due_page` of `crates/tod-kernel/src/worker/inbox.rs`, which reads the
+store's clock once, passes that time to `records_due` as `through`, and judges the whole page with `in_contract`
+before the walk takes the saved correlation position or acts on a row. The page holds at most
 the page limit of rows. Each row is an `Open` wait, by `DueIndex::time_of`, whose deadline is at or before `through`.
 Each pair of deadline and key sorts strictly after the pair before it, and the first after the due cursor. A page
 that fails one of these counts as a failed due read: the due cursor and the saved correlation position stay as the
