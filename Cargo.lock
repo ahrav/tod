@@ -275,8 +275,10 @@ name = "tod"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "serde_json",
  "tod-blob-fs",
  "tod-core",
+ "tod-destination-file",
  "tod-intake-spool",
  "tod-kernel",
  "tod-store-sqlite",
@@ -299,6 +301,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tod-kernel",
+]
+
+[[package]]
+name = "tod-destination-file"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tod-core",
 ]
 
 [[package]]
