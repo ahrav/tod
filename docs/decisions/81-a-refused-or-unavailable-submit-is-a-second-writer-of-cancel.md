@@ -25,7 +25,9 @@ The exposed task and the call note stay. A submit that answers `OutcomeUnknown`,
 know, may have started the job, so the verb returns the id with the wait `Open`, and no retry runs inside the
 verb. That id names the recorded call, not a confirmed job. Probes settle no wait: a call whose wait is `Open` is
 not made again, whatever the probe of its job reads, and a call whose wait timed out or was cancelled may be made
-again, as a new call with a new id.
+again, as a new call with a new id. Behind a timeout the new call is refused `Unavailable` while `Compute::held`
+still lists the instance at its limit, as "A call at the limit" of
+`docs/decisions/81-run-tool-and-ask-person-have-bodies-and-jobs-and-job-log-joi.md` says.
 
 A wake context can therefore show a `Cancelled` wait on a `Running` task. A late arrival under the cancelled
 wait's id ends `Handled` when it is offered to the wait, and changes no other row.

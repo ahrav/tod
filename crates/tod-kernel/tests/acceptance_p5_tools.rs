@@ -2355,7 +2355,8 @@ fn limit_case(label: &str) {
     let compute = rig.ports.ports().compute;
     let lease = world.leased();
     let now = world.now();
-    let first = world.call(&lease, &world.input(8));
+    let request = world.input(8);
+    let first = world.call(&lease, &request);
     let until = Timestamp::from_millis(now.as_millis() + SANDBOX_TERM_MS);
     let [(owner, held)] = world.live()[..] else {
         panic!("the first call provisions one instance")
@@ -2392,13 +2393,35 @@ fn limit_case(label: &str) {
         "held lists it at the limit"
     );
     let lease = kernel.renew(&lease).unwrap();
-    let third = world.call(&lease, &world.input(8));
+    assert_eq!(
+        kernel.settle_wait(first, Settlement::Timeout),
+        Ok(SettleOutcome::Settled),
+        "the first call's wait times out at the limit"
+    );
+    assert_eq!(
+        world.probe(first),
+        Presence::Live,
+        "the first job is live behind its wait's timeout"
+    );
+    world.refused(KernelError::Unavailable, || {
+        kernel.run_tool(&lease, request.clone())
+    });
+    assert_eq!(
+        world.live(),
+        vec![(lease.task, held)],
+        "a call at the limit provisions no second instance"
+    );
+    rig.ports.compute().reap(until);
+    assert_eq!(world.live(), vec![], "the backend ends the first instance");
+    let third = world.call(&lease, &request);
     let later = Timestamp::from_millis(until.as_millis() + SANDBOX_TERM_MS);
-    let [(_, old), (_, new)] = world.live()[..] else {
-        panic!("a call at the limit provisions a second instance")
+    let [(owner, new)] = world.live()[..] else {
+        panic!("a call behind the reap provisions a second instance")
     };
-    assert_eq!((old, new.until), (held, later));
+    assert_eq!((owner, new.until), (lease.task, later));
+    assert_ne!(new.instance, held.instance, "the second is a new instance");
     assert_eq!(world.submits_of(third)[0].instance, new.instance);
+    assert_eq!(world.rig.wait(third).deadline, later);
     rig.ports.compute().reap(until);
     assert_eq!(
         world.live(),

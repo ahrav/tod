@@ -24,7 +24,8 @@ then refuse a task that is not `Running` with `IllegalTransition`; `job_log` has
 **`run_tool`**, in order: the lease check, then `Refused` for an input that is empty or not of version 1; the
 store's clock, read once as `now`, with `OutOfRange` where `now + SANDBOX_TERM_MS` or a note id at `now` passes
 its range; `Compute::held` of the task, where an instance is usable while `now` is before its limit and the
-greatest limit, then the greatest handle, wins; with none usable, one `provision` for one sandbox term; the input
+greatest limit, then the greatest handle, wins; with none listed, one `provision` for one sandbox term, and with
+one listed and none usable, `Unavailable` with no provision, as "A call at the limit" below says; the input
 into the blob store of the task's compartment; a correlation id minted in the call; one commit whose one guard is
 the fence, putting the task row with `exposed` true under the version read, the `Open` wait under absent, whose
 deadline is the instance's limit, and the tool-call note under absent; then one `submit`. Every failure of a held
@@ -39,6 +40,16 @@ plan conflicted answers `TaskCancelled`, `LeaseLost` or `NotLeased` where a fres
 `OutcomeUnknown` and every kind the kernel does not know return the id; `Unavailable` and `Refused` cancel the
 wait as "A refused or unavailable submit is a second writer of `Cancelled` on a wait" says. The verb writes no
 trace entry and retries nothing.
+
+**A call at the limit.** The backend ends an instance on its own clock, and a tool wait times out on the
+store's. A timed-out wait therefore shows that the store's clock reached the instance's limit and leaves open
+whether the backend has ended the instance: the job of the timed-out call may still run in it. So while
+`Compute::held` lists an instance of the task and none is usable, `run_tool` provisions nothing and answers
+`Unavailable`, with no blob, no wait, no note and no submit. Once the backend has ended the instance and `held`
+lists none, the next call provisions anew. The kernel still releases no sandbox. This amends the issue's limit
+case, by the lead's ruling behind the decision panel's answers on the review's findings: in
+`sandbox_has_owner_limit_and_release`, at the limit with no reap, `held` still lists the instance and `run_tool`
+is refused with no second instance and no new job; behind the reap it provisions a second.
 
 **`ask_person`**, after the lease check: the store's clock once, with `OutOfRange` where `now + QUESTION_TERM_MS`
 or the note's id passes its range; the text's UTF-8 bytes into the blob store of the task's compartment; the
@@ -57,7 +68,8 @@ task's `Open` waits to the end and reports, for each at whose derived tool-call 
 id, the note's `body` and the sandbox's probe of the job, ordered unknown, gone, live, then by id. It keeps one
 page of waits and the matching reports while it reads. A report's presence is one probe's answer and settles no
 wait: a call whose wait is `Open` is not made again, whatever its probe reads, and a call whose wait timed out or
-was cancelled may be made again, as a new call with a new id. **`job_log`**
+was cancelled may be made again, as a new call with a new id; behind a timeout the new call is refused
+`Unavailable` until the backend has ended the instance of the first, as "A call at the limit" says. **`job_log`**
 commits nothing: after the lease check it answers `NotFound` for an absent wait, `WrongTask` for another task's
 wait and `NotFound` for a wait with no tool-call note, each naming the key found absent but for a wait whose
 creation time gives no note id, which names the wait's key; then it reads the sandbox's log, also of a settled
