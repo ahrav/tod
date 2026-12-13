@@ -5,6 +5,7 @@ use crate::faults::Profile;
 use crate::plan_tasks::{Shape, delivery, destination, request, source};
 use crate::ports::{SlotId, Verb};
 use crate::report::{Case, Failure, FailureId, Oracle, Report, Word};
+use crate::roles::step_verb;
 use crate::scenarios::tasks::{I2_SHAPE, run_shape};
 use crate::slot::Mark;
 use crate::world::{Fixture, FixtureSource, World};
@@ -15,7 +16,7 @@ use tod_core::records::{
     CancelRule, CorrelationId, DeliveryKey, EventKind, EventStatus, FencingToken, Key,
     OperationState, Receipt, TaskId, TaskState, Timestamp, Trigger, WaitState, WorkerId,
 };
-use tod_core::verbs::{HealthState, IntakeHealth, Lease, StepEnd, WaitRequest};
+use tod_core::verbs::{HealthState, IntakeHealth, Lease, Step, StepEnd, WaitRequest};
 use tod_kernel::Kernel;
 
 pub const ALL_WORDS: &str = "acceptance::p10::every_word_at_once_passes_the_whole_oracle";
@@ -86,6 +87,8 @@ struct Base {
     open: Snapshot,
     /// `open` with the completion's wait registered, born `Completed`, and an intent stored.
     settled: Snapshot,
+    stepped: Snapshot,
+    step: Verb,
     lease: Lease,
     task: TaskId,
     completion: CorrelationId,
@@ -142,10 +145,22 @@ fn base() -> Base {
         .request_effect(&lease, request(0, b"x".to_vec()))
         .expect("an intent");
     let settled = world.snapshot();
+    let step = Step::new(
+        vec![request_event],
+        vec![wait(other)],
+        Vec::new(),
+        StepEnd::Continue,
+    );
+    let verb = step_verb(&step);
+    kernel
+        .commit_step(&lease, step)
+        .expect("a step naming the stored wait");
     Base {
         claimed,
         open,
         settled,
+        stepped: world.snapshot(),
+        step: verb,
         lease,
         task,
         completion,
@@ -269,16 +284,31 @@ fn edited_values(seed: u64, _: Oracle) -> Report {
         verb,
         lease: Some(lease.clone()),
     };
-    let Key::Event(first_id) = first else {
-        panic!("an event key")
-    };
-    let step = mark(Verb::CommitStep {
-        then: StepEnd::Continue,
-        handled: vec![first_id],
-        waits: Vec::new(),
-        destinations: Vec::new(),
-    });
+    let step = mark(b.step);
     let registration = mark(Verb::RegisterWait(b.completion));
+    let pending = edited(&b.stepped, |records, _| {
+        let held = &records[&first];
+        let Record::Event(mut event) = held.record().clone() else {
+            panic!("an event")
+        };
+        event.status = EventStatus::Pending;
+        records.insert(first, Versioned::new(Record::Event(event), held.version()));
+    });
+    let mut control = Report::new(path, seed);
+    evaluate(
+        &mut control,
+        1,
+        &Point::Change {
+            before: None,
+            after: &b.stepped,
+            fence: None,
+            step: Some(&step),
+            registration: None,
+        },
+    );
+    if control.failure.is_some() {
+        return control;
+    }
     let quiet = IntakeHealth::new(HealthState::Quiet, tod_core::records::Position::START, 0);
     let stale = FencingToken::new(lease.token.get() + 1).expect("a token");
     let alpha = source();
@@ -347,7 +377,7 @@ fn edited_values(seed: u64, _: Oracle) -> Report {
             "I1.f",
             Point::Change {
                 before: None,
-                after: &b.claimed,
+                after: &pending,
                 fence: None,
                 step: Some(&step),
                 registration: None,
@@ -364,7 +394,6 @@ fn edited_values(seed: u64, _: Oracle) -> Report {
             },
         ),
     ];
-    let mut passed = Report::new(path, seed);
     for (clause, point) in &edits {
         let mut report = Report::new(path, seed);
         report.words = [Word::Crash, Word::Delay].into();
@@ -373,9 +402,9 @@ fn edited_values(seed: u64, _: Oracle) -> Report {
         if report.failure.is_some() {
             return report;
         }
-        *passed.witnesses.entry("edits.rejected").or_default() += 1;
+        *control.witnesses.entry("edits.rejected").or_default() += 1;
     }
-    passed
+    control
 }
 
 fn check_edit(report: &mut Report, clause: &str) {
