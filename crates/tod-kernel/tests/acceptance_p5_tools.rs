@@ -2634,23 +2634,68 @@ fn session_case(label: &str) {
     assert_eq!(store.records().commits(), 1, "B committed its claim alone");
 }
 
-#[test]
-fn job_log_requires_an_effective_read_grant() {
-    let world = World::new("job_log_requires_an_effective_read_grant");
+fn logged(label: &str) -> (World, Lease, CorrelationId, Vec<u8>) {
+    let world = World::new(label);
     let lease = world.leased();
     let job = world.call(&lease, &world.input(8));
-    let rig = &world.rig;
-    let parent = ScopeId::mint(rig.at(), rig.draw()).unwrap();
-    rig.put(Record::Scope(rig.scope_record(parent, None, &[])));
-    rig.put(Record::Scope(rig.scope_record(
-        rig.scope,
-        Some(parent),
-        &[rig.scope],
-    )));
-    world.refused(KernelError::Denied(DenialKind::Read), || {
-        world.kernel.job_log(&lease, job, 0, 0)
-    });
-    assert_eq!(world.sandbox.logs(), 0);
+    let bytes = world.bytes(16);
+    world.rig.ports.sandbox().append(job, &bytes);
+    (world, lease, job, bytes)
+}
+
+fn grant_legs(label: &str) {
+    let denied = KernelError::Denied(DenialKind::Read);
+    for (leaf, root) in [(true, false), (false, true), (true, true)] {
+        let (world, lease, job, bytes) = logged(label);
+        let rig = &world.rig;
+        let parent = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+        let reads = |grants: bool| if grants { vec![rig.scope] } else { vec![] };
+        rig.put(Record::Scope(rig.scope_record(parent, None, &reads(root))));
+        let child = rig.scope_record(rig.scope, Some(parent), &reads(leaf));
+        rig.put(Record::Scope(child));
+        let read = || world.kernel.job_log(&lease, job, 0, 8);
+        if leaf && root {
+            let served = read().map(|log| log.bytes);
+            assert_eq!(served, Ok(bytes[..8].to_vec()), "both scopes grant");
+            continue;
+        }
+        world.refused(denied.clone(), read);
+        assert_eq!(
+            world.sandbox.logs(),
+            0,
+            "leaf {leaf}, root {root}: a denied read reaches no log"
+        );
+    }
+
+    for task_moves in [true, false] {
+        let (world, lease, job, bytes) = logged(label);
+        let rig = &world.rig;
+        let far = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+        let both = rig.scope_record(rig.scope, None, &[rig.scope, far]);
+        rig.put(Record::Scope(both));
+        let read = || world.kernel.job_log(&lease, job, 0, 8);
+        let served = read().map(|log| log.bytes);
+        assert_eq!(
+            served,
+            Ok(bytes[..8].to_vec()),
+            "the task, the wait and the note stand in one compartment"
+        );
+        if task_moves {
+            let (mut task, _) = rig.task(lease.task);
+            task.compartment = CompartmentId::of(far);
+            rig.put(Record::Task(task));
+        } else {
+            let mut note = world.note(CallKind::Tool, job).expect("a call note");
+            note.compartment = CompartmentId::of(far);
+            rig.put(Record::Note(note));
+        }
+        world.refused(denied.clone(), read);
+        assert_eq!(
+            world.sandbox.logs(),
+            1,
+            "a task or a note outside the wait's compartment reaches no log"
+        );
+    }
 }
 
 #[test]
@@ -2783,6 +2828,11 @@ mod acceptance {
             let label = "question_waits_and_its_answer_is_an_event";
             question_case(label);
             question_commit_legs(label);
+        }
+
+        #[test]
+        fn job_log_requires_an_effective_read_grant() {
+            grant_legs("job_log_requires_an_effective_read_grant");
         }
     }
 }
