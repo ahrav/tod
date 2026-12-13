@@ -1119,6 +1119,84 @@ mod burst {
             close(&case);
         }
 
+        /// The test pads the parent path to exercise a drive failure after spool and record-store setup.
+        #[test]
+        fn a_bench_whose_drive_fails_writes_no_line_and_keeps_its_run() {
+            const RUN: usize = 470;
+            let workload = workload();
+            let case = scratch("burst-failed");
+            let named = case.path().file_name().expect("the case's name").len();
+            let fill = RUN - 1 - (named + 2) - case.path().as_os_str().len();
+            assert!(
+                (4..=500).contains(&fill),
+                "the case's directory leaves room: {fill}"
+            );
+            let outer = case.path().join("d".repeat(fill / 2 - 1));
+            let root = outer.join("d".repeat(fill - fill / 2 - 1));
+            for dir in [&outer, &root] {
+                private(dir);
+            }
+            let mut out = Vec::new();
+            let exit = burst::bench_into("burst_intake", &root, &mut out);
+            assert_eq!(exit, ExitCode::FAILURE, "a failed drive fails the bench");
+            assert!(out.is_empty(), "a failed drive writes no line");
+            let [name] = &names(&root)[..] else {
+                panic!("the bench made one run directory");
+            };
+            let run = root.join(name);
+            let length = run.as_os_str().len();
+            assert!(
+                (463..=478).contains(&length),
+                "the run's path holds {length} bytes"
+            );
+            let head = format!("burst_intake-0-{}-", std::process::id());
+            assert!(name.to_string_lossy().starts_with(&head), "{name:?}");
+            let sorted = |dir: &Path| {
+                let mut found = names(dir);
+                found.sort();
+                found
+            };
+            assert_eq!(sorted(&run), ["spool", "stores"], "the failed run stays");
+            let stores = run.join("stores");
+            let compartment = format!("{}.db", hex(&workload.scopes[0].to_bytes()));
+            assert_eq!(
+                sorted(&stores.join("blobs")),
+                [OsString::from(compartment), OsString::from("LAYOUT")],
+                "the take-in reached compartment 0's file"
+            );
+            {
+                let opened = tod::stores::open(&stores).expect("the failed run's stores reopen");
+                let events = opened.records.scan(RecordKind::Event);
+                assert_eq!(events.map(|rows| rows.len()), Ok(0), "no chunk committed");
+                let cursors = opened.records.scan(RecordKind::SourceCursor);
+                let cursors = cursors.map(|rows| rows.len());
+                assert_eq!(cursors, Ok(burst::SOURCES), "the cursors' commit stands");
+                let spool = IntakeSpool::open(&run.join("spool")).expect("the spool reopens");
+                for source in &workload.sources {
+                    let acked = spool.acked(source).expect("the acknowledgement reads");
+                    let last = spool.last(source).expect("the last position reads");
+                    assert_eq!(
+                        last.get(),
+                        acked.get() + 320,
+                        "{source:?}: 320 appends, none acknowledged"
+                    );
+                }
+            }
+            let spool = run.join("spool");
+            let base = tod_intake_spool::FILE_NAME;
+            let mut files = vec![spool.join(base)];
+            files
+                .extend(["-wal", "-shm", "-journal"].map(|end| spool.join(format!("{base}{end}"))));
+            case.remove(&files, &[spool])
+                .expect("the spool's names are removed");
+            let compartments = workload.scopes.map(CompartmentId::of);
+            case.remove_stores(&stores, &compartments)
+                .expect("the stores' names are removed");
+            case.remove(&[], &[run, root, outer])
+                .expect("the run's directory and the case's root are removed");
+            close(&case);
+        }
+
         #[test]
         fn a_bench_leaves_a_directory_at_its_name_and_makes_a_new_one() {
             let case = scratch("burst-exists");
