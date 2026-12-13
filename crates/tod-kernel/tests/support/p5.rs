@@ -11,13 +11,13 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
-    Alert, Budget, CompartmentId, CorrelationId, Cost, DeliveryId, EventId, Key, Scope, ScopeId,
-    Serves, SourceId, Spend, Task, TaskId, Timestamp, WorkerId,
+    Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EventId, Key, NoteId,
+    Scope, ScopeId, Serves, SourceId, Spend, Task, TaskId, Timestamp, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
 
-use super::support::{Hooked, Rig, locked};
+use super::support::{Hooked, Rig, Scripted, locked};
 
 pub struct Logged<S> {
     inner: Arc<S>,
@@ -122,8 +122,7 @@ impl<S: RecordStore> RecordStore for Logged<S> {
 #[derive(Default)]
 struct Seen {
     caps: BTreeMap<(ScopeId, u64), Cost>,
-    last: BTreeMap<ScopeId, Spend>,
-    applied: Vec<Transaction>,
+    last: BTreeMap<ScopeId, (Spend, Expect)>,
     runs: usize,
 }
 
@@ -144,34 +143,53 @@ impl Observer {
         locked(&self.0).runs
     }
 
-    pub fn applied(&self) -> Vec<Transaction> {
-        locked(&self.0).applied.clone()
+    pub fn last_expect(&self, scope: ScopeId) -> Option<Expect> {
+        locked(&self.0).last.get(&scope).map(|(_, expect)| *expect)
     }
 }
 
 fn checked_scope(transaction: &Transaction, scope: ScopeId) -> u64 {
-    let checked = transaction.guards().iter().find_map(|guard| match guard {
-        Guard::Check(Key::Scope(id), Expect::Version(version)) if *id == scope => Some(*version),
-        _ => None,
-    });
-    checked
-        .unwrap_or_else(|| panic!("a put that adds a hold checks its scope row: {transaction:?}"))
+    let guards = transaction.guards();
+    let fences = guards
+        .iter()
+        .filter(|guard| matches!(guard, Guard::Fence(..)))
+        .count();
+    let checked: Vec<u64> = guards
+        .iter()
+        .filter_map(|guard| match guard {
+            Guard::Check(Key::Scope(id), Expect::Version(version)) if *id == scope => {
+                Some(*version)
+            }
+            _ => None,
+        })
+        .collect();
+    let rule = "a put that adds a hold holds one fence and one check of its scope row alone";
+    assert_eq!(
+        (guards.len(), fences, checked.len()),
+        (2, 1, 1),
+        "{rule}: {transaction:?}"
+    );
+    checked[0]
 }
 
 fn judge(seen: &mut Seen, transaction: &Transaction) {
-    seen.applied.push(transaction.clone());
     for put in transaction.puts() {
         let Record::Spend(row) = put.record() else {
             continue;
         };
+        let rule = "a transaction that puts a Spend row puts nothing else";
+        assert_eq!(transaction.puts().len(), 1, "{rule}: {transaction:?}");
         let empty = Spend::new(row.scope, row.compartment, row.created_at);
-        let before = seen.last.get(&row.scope).cloned().unwrap_or(empty);
+        let last = seen.last.get(&row.scope).map(|(spend, _)| spend.clone());
+        let before = last.unwrap_or(empty);
         if row.holds.len() == before.holds.len() + 1 {
             judge_reserve(seen, transaction, &before, row);
         } else {
+            let rule = "a settle carries no guard";
+            assert!(transaction.guards().is_empty(), "{rule}: {transaction:?}");
             judge_settle(&before, row);
         }
-        seen.last.insert(row.scope, row.clone());
+        seen.last.insert(row.scope, (row.clone(), put.expect()));
         seen.runs += 1;
     }
 }
@@ -195,7 +213,6 @@ fn judge_settle(before: &Spend, row: &Spend) {
         .position(|(was, is)| was != is)
         .unwrap_or(row.holds.len());
     let rule = "the other holds keep their order";
-    assert_eq!(before.holds[..at], row.holds[..at], "{rule}");
     assert_eq!(before.holds[at + 1..], row.holds[at..], "{rule}");
     let raised = row
         .settled
@@ -210,6 +227,7 @@ fn judge_settle(before: &Spend, row: &Spend) {
 
 pub struct Worker {
     pub ports: InMemoryPorts,
+    pub destination: Arc<Scripted>,
     pub store: Arc<Logged<Hooked>>,
     pub kernel: Arc<Kernel>,
 }
@@ -230,10 +248,13 @@ impl Worker {
         let mut wired = ports.ports();
         wired.record_store = store.clone();
         wired.blob_store = blobs(wired.blob_store);
+        let destination = rig.destination.sharing("worker", vec![]);
+        wired.destination = destination.clone();
         let id = WorkerId::mint(rig.at(), rig.draw()).unwrap();
         let kernel = Arc::new(Kernel::new(wired, id));
         Self {
             ports,
+            destination,
             store,
             kernel,
         }
@@ -316,10 +337,16 @@ pub fn spend_of(rig: &Rig, scope: ScopeId) -> Option<(Spend, u64)> {
 
 pub fn budget_note(rig: &Rig, scope: ScopeId, version: u64) -> Key {
     let onset = scope_of(rig, scope).0.created_at;
-    let alert = Alert::Budget {
-        scope,
-        onset,
-        version,
-    };
-    Key::Note(alert.id().expect("an onset inside the id range"))
+    let mut frame = vec![1];
+    frame.extend_from_slice(&1u64.to_le_bytes());
+    frame.push(4);
+    frame.extend_from_slice(&17u64.to_le_bytes());
+    frame.push(1);
+    frame.extend_from_slice(&scope.to_bytes());
+    frame.extend_from_slice(&8u64.to_le_bytes());
+    frame.extend_from_slice(&version.to_le_bytes());
+    let mut head = [0; 16];
+    head.copy_from_slice(&ContentHash::of(&frame).as_bytes()[..16]);
+    let id = NoteId::mint(onset, u128::from_be_bytes(head));
+    Key::Note(id.expect("an onset inside the id range"))
 }

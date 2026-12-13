@@ -14,6 +14,7 @@ pub enum AlertKind {
     OldWork,
     /// The store's pause.
     Pause,
+    /// The scope denies a reservation that would exceed its cap.
     Budget,
 }
 
@@ -43,7 +44,8 @@ impl AlertKind {
 
 /// One onset of an alert's condition. A stale-intake and an old-work alert are about a source's cursor; a pause
 /// is about the store's scope, and `expected` is the store version that the pause's commit expects of that
-/// scope's record, 0 where the record is absent.
+/// scope's record, 0 where the record is absent. For a budget alert, `version` is the store version of the scope
+/// row that the refusing plan read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Alert {
     StaleIntake {
@@ -108,7 +110,8 @@ impl Alert {
     /// The alert's note id: `NoteId::mint(onset, draw)`, `None` where the onset passes 2^48 - 1 ms. The draw is
     /// the first 16 bytes, as a big-endian number, of the BLAKE3 digest of the version byte and then each field
     /// as its length in 8 little-endian bytes and its bytes: the kind's code; the subject's record kind code
-    /// followed by its key bytes; and for a pause the expected store version in 8 little-endian bytes. The onset
+    /// followed by its key bytes; and for a pause the expected store version, for a budget alert the observed
+    /// store version, in 8 little-endian bytes. The onset
     /// stands in the id's time and stays out of the digest, so every evaluation of one episode gives one id.
     #[must_use]
     pub fn id(&self) -> Option<NoteId> {

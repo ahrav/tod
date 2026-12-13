@@ -1292,11 +1292,7 @@ impl Mint {
                 let key = ScopeId::mint(ids, self.draw()).expect("an id time inside the id range");
                 let mut spend = Spend::new(key, compartment, at);
                 if full {
-                    let mut correlation = || {
-                        CorrelationId::mint(ids, self.draw())
-                            .expect("an id time inside the id range")
-                    };
-                    let (first, second) = (correlation(), correlation());
+                    let (first, second) = (correlation_id(self), correlation_id(self));
                     let last = Timestamp::from_millis(u64::MAX);
                     spend.settled = Cost::from_billionths(u64::MAX - 1);
                     spend.holds = vec![

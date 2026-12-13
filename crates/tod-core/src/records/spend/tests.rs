@@ -1,4 +1,5 @@
 use super::{Admit, Hold, Settle, Spend};
+use crate::ports::entropy::split_mix;
 use crate::records::{Alert, CompartmentId, CorrelationId, Cost, NoteId, ScopeId, Timestamp};
 
 const ONSET: u64 = 1_700_000_000_000;
@@ -40,29 +41,20 @@ fn settled(spend: &Spend, draw: u128, charge: u64) -> Spend {
     }
 }
 
-/// `Draws` uses SplitMix64 to reproduce each seed's test sequence.
-struct Draws(u64);
-
-impl Draws {
-    fn below(&mut self, bound: u64) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (z ^ (z >> 31)) % bound
-    }
+fn below(state: &mut u64, bound: u64) -> u64 {
+    split_mix(state) % bound
 }
 
 #[test]
 fn charges_at_or_below_their_holds_keep_the_sum_under_the_cap() {
     for seed in SEEDS {
-        let mut draws = Draws(seed);
-        let cap = 1 + draws.below(1_000);
+        let mut draws = seed;
+        let cap = 1 + below(&mut draws, 1_000);
         let (mut spend, mut open, mut next) = (row(), Vec::new(), 0u128);
         for _ in 0..200 {
-            if open.is_empty() || draws.below(2) == 0 {
+            if open.is_empty() || below(&mut draws, 2) == 0 {
                 next += 1;
-                let amount = draws.below(cap / 4 + 2);
+                let amount = below(&mut draws, cap / 4 + 2);
                 match spend.admit(cost(cap), hold(next, amount)) {
                     Admit::Admitted(grown) => {
                         assert_eq!(grown.holds.last(), Some(&hold(next, amount)));
@@ -76,8 +68,8 @@ fn charges_at_or_below_their_holds_keep_the_sum_under_the_cap() {
                     Admit::Held => panic!("seed {seed}: a fresh id is held"),
                 }
             } else {
-                let (draw, amount) = open.remove(draws.below(open.len() as u64) as usize);
-                let charge = draws.below(amount + 1);
+                let (draw, amount) = open.remove(below(&mut draws, open.len() as u64) as usize);
+                let charge = below(&mut draws, amount + 1);
                 let before = spend.settled.billionths();
                 spend = settled(&spend, draw, charge);
                 assert_eq!(spend.settled.billionths(), before + charge);
@@ -117,6 +109,27 @@ fn admit_judges_a_held_id_first_and_the_inequality_alone() {
     );
     let zero = admitted(&spend, 5, hold(2, 0));
     assert_eq!(zero.holds, [hold(1, 5), hold(2, 0)]);
+    assert_eq!(
+        zero.admit(cost(5), hold(2, 0)),
+        Admit::Held,
+        "the second hold's id"
+    );
+    assert_eq!(
+        zero.admit(cost(4), hold(2, 9)),
+        Admit::Held,
+        "judged before the cap"
+    );
+    let three = admitted(&zero, 9, hold(4, 1));
+    assert_eq!(
+        three.admit(cost(9), hold(2, 1)),
+        Admit::Held,
+        "a hold neither first nor last"
+    );
+    assert_eq!(
+        three.admit(cost(6), hold(2, 1)),
+        Admit::Held,
+        "a cap it would pass"
+    );
     assert_eq!(row().admit(cost(0), hold(3, 1)), Admit::OverCap);
     assert_eq!(admitted(&row(), 0, hold(3, 0)).holds, [hold(3, 0)]);
 }

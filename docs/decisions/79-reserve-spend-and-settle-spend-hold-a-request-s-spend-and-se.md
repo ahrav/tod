@@ -13,6 +13,7 @@ kernel's `attempt`, and the first row that applies decides:
 | 4 | an equal token and no holder | `NotLeased` | nothing |
 | 5 | the task is not `Running` | `IllegalTransition` | nothing |
 | 6 | no scope row at `Key::Scope(task.scope)` | `NotFound` of that key | nothing |
+| 6a | a scope row that fails `Scope::is_well_formed` | `Unavailable` | nothing |
 | 7 | a hold under `correlation` | `IllegalTransition` | nothing |
 | 8 | the sum plus `amount` at most the cap | the commit below, then `Ok(())` | the spend row |
 | 9 | over the cap, and a note stands at the alert's id | `Denied(Budget)` | nothing, and no commit |
@@ -29,11 +30,23 @@ puts the alert's text into the blob store of the scope row's compartment and the
 check and the note under `Absent`; a failed blob put is `Unavailable` in place of the denial, and the next refusal
 tries again. A `Conflict` plans again from fresh reads, eight plans and then `Contended`; `Fenced` is `LeaseLost`;
 `Unavailable` is returned with the outcome unknown; and `Invalid`, a row past the stored form's bound, is
-`TooLarge`.
+`TooLarge`. Rows 3 to 5 keep `renew`'s token-mismatch probe, which
+`57-lease-renewal-the-work-queue-the-wake-context-and-a-cancel-t.md` describes: it is judged once, outside the
+eight plans, and answers `LeaseLost`, `Contended` or `Unavailable` with no commit applied. Row 6a reads the scope
+row's own cross-field rule, `scope` equal to `id`, before the row's cap or compartment is used.
+
+Rows 9 and 10 judge a cap and a sum that the plan read apart: the scope row first, the spend row after it. Row 10's
+commit checks the scope row's version, so a moved cap refuses it. Row 9 and an onset with no id commit nothing, so
+before either answers the plan reads the scope row once more; where its version moved, the plan runs again from
+fresh reads. An unchanged version shows that the cap and the spend row stood together when the spend row was read.
 
 `settle_spend` takes no lease, and its one put of the settled row under `Version(v)` carries no fence and no
 guard, so the worker that answered a request settles its hold after another worker's claim raised the task's
 token. `scope` is the scope its reservation read. An absent row and a correlation id that matches no hold (a
-repeat, an id never reserved, a hold of another scope's row) answer `Ok(())` with no commit, so a repeat after
-`Unavailable` is safe; a `settled` past the range of `Cost` is `OutOfRange`; after `Contended` the hold stands.
+repeat, an id never reserved, a hold of another scope's row) answer `Ok(())` with no commit; a `settled` past the
+range of `Cost` is `OutOfRange`; after `Contended` the hold stands. A settle removes the hold that stands under its
+correlation id, whichever reservation put it, so the verbs rest on a premise of their caller: a correlation id is
+single use within a scope, and once its hold is settled no reservation of that scope uses it again. Under that
+premise a repeat after `Unavailable` is safe; a reservation that reuses a settled id would lose its hold to a late
+or repeated settle of the earlier request.
 The map from an outcome to a charge and the model path that reserves and settles are later units'.

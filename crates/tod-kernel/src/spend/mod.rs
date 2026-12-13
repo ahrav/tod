@@ -15,13 +15,15 @@ const DENIED: KernelError = KernelError::Denied(DenialKind::Budget);
 impl Kernel {
     /// An admitted hold commits under the lease's fence and a check of the scope row at the version the plan
     /// read, so a lowered cap or a stale lease refuses the commit. The first over-cap denial for a scope
-    /// version records the budget alert's note; a later denial for that version commits nothing.
+    /// version records the budget alert's note.
     ///
     /// # Errors
     ///
-    /// `reserve_spend` checks for task cancellation before validating the lease, then requires
-    /// `TaskState::Running` before looking up the scope. `reserve_spend` returns `IllegalTransition` if a hold
-    /// already uses `correlation`, and `Denied(Budget)` above the cap.
+    /// `reserve_spend` returns `TaskCancelled` ahead of the lease's errors, and `IllegalTransition` for a task
+    /// that is not `Running`. It returns `Unavailable` for a scope row that fails `Scope::is_well_formed`,
+    /// `IllegalTransition` if a hold already uses `correlation`, and `Denied(Budget)` above the cap. An
+    /// over-cap request returns `OutOfRange` if `alert.note(...)` returns `None`, propagates errors from the
+    /// note lookup, and maps a blob put error through `unavailable`.
     pub fn reserve_spend(
         &self,
         lease: &Lease,
@@ -39,6 +41,9 @@ impl Kernel {
             }
             let scope_key = Key::Scope(task.scope);
             let (scope, vs) = self.fetch::<Scope>(scope_key.clone())?;
+            if !scope.is_well_formed() {
+                return Err(KernelError::Unavailable);
+            }
             let stored = self.load::<Spend>(&Key::Spend(task.scope))?;
             let now = self.now()?;
             let (row, expect) = match stored {
@@ -50,7 +55,7 @@ impl Kernel {
             };
             let fenced = Transaction::new()
                 .fence(lease.task, lease.token)
-                .check(scope_key, Expect::Version(vs));
+                .check(scope_key.clone(), Expect::Version(vs));
             match row.admit(scope.budget.cap(), Hold::new(correlation, amount, now)) {
                 Admit::Held => Err(KernelError::IllegalTransition),
                 Admit::Admitted(grown) => {
@@ -63,27 +68,33 @@ impl Kernel {
                         onset: scope.created_at,
                         version: vs,
                     };
-                    let note = alert.note(scope.scope, scope.compartment, now);
-                    let note = note.ok_or(KernelError::OutOfRange)?;
-                    if self.load::<Note>(&Key::Note(note.id))?.is_some() {
-                        return Ok(Plan::Done(Err(DENIED)));
+                    let refusal = match alert.note(scope.scope, scope.compartment, now) {
+                        None => KernelError::OutOfRange,
+                        Some(note) if self.load::<Note>(&Key::Note(note.id))?.is_some() => DENIED,
+                        Some(note) => {
+                            let text = alert.text().as_bytes();
+                            let blob = self.ports.blob_store.put(scope.compartment, text);
+                            blob.map_err(unavailable)?;
+                            let put = fenced.put(Record::Note(note), Expect::Absent);
+                            return Ok(Plan::Commit(put, Err(DENIED)));
+                        }
+                    };
+                    if self.unchanged(&[(scope_key, Some(vs))])? {
+                        Err(refusal)
+                    } else {
+                        Ok(Plan::Retry)
                     }
-                    let text = alert.text().as_bytes();
-                    let blob = self.ports.blob_store.put(scope.compartment, text);
-                    blob.map_err(unavailable)?;
-                    let put = fenced.put(Record::Note(note), Expect::Absent);
-                    Ok(Plan::Commit(put, Err(DENIED)))
                 }
             }
         })?
     }
 
-    /// `scope` identifies the scope read by the reservation. Settlement can remove the hold after a lease
-    /// takeover.
+    /// If the spend row is missing, or `Spend::settle` finds no hold under `correlation`, `settle_spend` returns
+    /// `Ok(())` and skips the commit.
     ///
     /// # Errors
     ///
-    /// `settle_spend` returns `OutOfRange` if `settled` plus `charge` exceeds the maximum `Cost`.
+    /// `settle_spend` returns `OutOfRange` when `Spend::settle` reports overflow.
     pub fn settle_spend(
         &self,
         scope: ScopeId,
