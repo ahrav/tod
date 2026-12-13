@@ -6,7 +6,8 @@
 //! reads use the index columns that every put writes. A handle is quarantined when its commit meets an engine
 //! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it
 //! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets
-//! damage; or when a call finds a transaction a panic left open. `fault()` names the first fault, `Phase` lists
+//! damage; when a call finds a transaction a panic left open; or when `open` or `from_connection` could not open
+//! the store directory's handle or its sync failed, as `open` states. `fault()` names the first fault, `Phase` lists
 //! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads,
 //! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the
 //! transaction open, the handle closed its connection, and every later read and `now` on it returns
@@ -122,15 +123,23 @@ impl SqliteStore {
     /// parent. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
     /// and the life of the returned handle.
     ///
+    /// Each sync runs on a handle that `create` opened before it made an entry in that directory: the parent's
+    /// before it makes `dir`, where the parent's path, links followed, names a directory, and `dir`'s once its
+    /// mode is set and before it creates `store.db`. A directory handle's sync reports each writeback error of
+    /// the directory recorded since the handle's open, once. It can also report one recorded before its open
+    /// that no descriptor had been told of. It never reports one that another descriptor was told of before this
+    /// handle opened. The engine's own directory sync is such a descriptor.
+    ///
     /// # Errors
     ///
     /// If `dir` exists, `create` returns `PathExists` and leaves the path untouched. If the engine answers
     /// "not a database" or "corrupt" at any step, `create` returns `Damaged`. Any other filesystem or engine
     /// error gives `Failed` with its step. A failed call closes its connection without the close checkpoint
-    /// and leaves what it made in place, the engine's log and index among it. If either directory
-    /// sync fails, the layout has committed and `open` can open the store, but power loss may still erase
-    /// its directory entries. Before removing `dir` and retrying `create`, verify that the failed call
-    /// created the store and that the caller has had exclusive access since creation.
+    /// and leaves what it made in place, the engine's log and index among it. A handle that cannot be opened is
+    /// answered at its sync's step with the open's class and code. If either directory sync fails, the layout
+    /// has committed and `open` can open the store, but power loss may still erase its directory entries. After
+    /// a failed directory sync the caller removes what the call left only where that call made it and the
+    /// caller has had exclusive access since, and creates again; the layout can already stand.
     pub fn create(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
         Self::make(dir, clock, &|path: &Path| File::open(path), &File::sync_all)
     }
@@ -146,6 +155,8 @@ impl SqliteStore {
         const WAL: &str = "switch to the write-ahead log";
         const LAYOUT: &str = "write the first layout";
         let dir = &absolute(dir)?;
+        let parent = dir.parent().unwrap_or(dir);
+        let above = directory(parent, open);
         DirBuilder::new()
             .mode(OWNER_DIR)
             .create(dir)
@@ -156,6 +167,7 @@ impl SqliteStore {
         // `create` reapplies both modes because the umask can clear owner bits.
         fs::set_permissions(dir, Permissions::from_mode(OWNER_DIR))
             .map_err(OpenError::io("set the store directory's mode"))?;
+        let live = open(dir);
         let path = dir.join(FILE_NAME);
         let file = OpenOptions::new()
             .write(true)
@@ -183,14 +195,11 @@ impl SqliteStore {
             LAYOUT,
             |guard| layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT)),
         )?;
-        let synced = |path: &Path, step| {
-            open(path)
-                .and_then(|handle| sync(&handle))
-                .map_err(OpenError::io(step))
-        };
-        synced(dir, "sync the store directory")?;
-        let parent = dir.parent().unwrap_or(dir);
-        synced(parent, "sync the store directory's parent")?;
+        live.and_then(|handle| sync(&handle))
+            .map_err(OpenError::io("sync the store directory"))?;
+        above
+            .and_then(|handle| sync(&handle))
+            .map_err(OpenError::io("sync the store directory's parent"))?;
         let meta = Meta {
             layout: layout::number(layout::STEPS),
             level: layout::FORM_LEVEL,
@@ -243,6 +252,20 @@ impl SqliteStore {
     /// A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before
     /// the step failed; recovery reads past them.
     ///
+    /// `open` opens the store directory's handle behind its checks by name and mode and before its first read
+    /// of the file, and syncs it once after its checks and every pending layout step have passed, behind the
+    /// restore of the close checkpoint. The sync covers the entries in the store directory, the log's name among
+    /// them; the directory's own name rests on `create`'s passed sync of the parent. A directory handle's sync
+    /// reports each writeback error of the directory recorded since the handle's open, once. It can also report
+    /// one recorded before its open that no descriptor had been told of. It never reports one that another
+    /// descriptor was told of before this handle opened. The engine's own directory sync is such a descriptor.
+    ///
+    /// Where the handle could not be opened or its sync failed, `open` returns the handle quarantined: `fault()`
+    /// names `Phase::DirectorySync` with the system error's class and number, the reads and `now` answer, and
+    /// every commit answers `Unavailable` and runs no statement for a commit. The handle's close still folds
+    /// the log into the main file. The caller reads `fault()` after the call, drops every handle on the store,
+    /// in every process, and opens again.
+    ///
     /// # Errors
     ///
     /// `open` returns the first error in the order listed, then the errors of `from_connection`.
@@ -255,8 +278,8 @@ impl SqliteStore {
     fn enter(
         dir: &Path,
         clock: HostClock,
-        _open: OpenDir<'_>,
-        _sync: SyncDir<'_>,
+        open: OpenDir<'_>,
+        sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
         let dir = &absolute(dir)?;
         // A trailing separator makes lstat follow the final symbolic link on Unix.
@@ -292,10 +315,12 @@ impl SqliteStore {
         if protected {
             return Err(OpenError::setting(OPEN_FILE));
         }
+        let held = open(dir);
         let connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| validate(&connection, layout::STEPS, &path));
         Self::settle(connection, clock, false, true, Some(&path), checked)
+            .map(|store| store.synced(held, sync))
     }
 
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
@@ -321,6 +346,11 @@ impl SqliteStore {
     /// A refused connection keeps its close checkpoint disabled for every database, including attachments.
     /// After `synchronous=FULL` reads back, refusal uses the same empty-log cleanup as `open` if the caller's
     /// settings permit a close checkpoint and deletion of the log. Earlier refusals leave the sidecars in place.
+    ///
+    /// `from_connection` takes the store directory as the parent of the connection's path, as the engine names
+    /// it, opens that directory's handle before its first read of the file and syncs it at the same point as
+    /// `open`, with `open`'s answers: the call can return a handle whose `fault()` is set, and the caller leaves
+    /// that state as `open` states. Pending layout steps commit before the sync.
     ///
     /// `from_connection` is for a connection opened on the file that stands at the path. From the connection's
     /// open to the call's return, the caller keeps the store's directory and its entries as they are. Before the
@@ -387,14 +417,19 @@ impl SqliteStore {
         connection: Connection,
         clock: HostClock,
         steps: &[&str],
-        _open: OpenDir<'_>,
-        _sync: SyncDir<'_>,
+        open: OpenDir<'_>,
+        sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
         let keep = hold(&connection)?;
+        let held = match connection.path().map(Path::new).and_then(Path::parent) {
+            Some(dir) if !dir.as_os_str().is_empty() => open(dir),
+            _ => Err(ErrorKind::NotFound.into()),
+        };
         let mut full = false;
         let checked =
             admit(&connection, &mut full).and_then(|main| validate(&connection, steps, &main));
         Self::settle(connection, clock, keep, full, None, checked)
+            .map(|store| store.synced(held, sync))
     }
 
     fn settle(
@@ -436,6 +471,15 @@ impl SqliteStore {
             .set_db_config(NO_CHECKPOINT, keep)
             .map_err(OpenError::engine(HOLD_LOG))?;
         Ok(Self::new(connection, clock, meta, schema))
+    }
+
+    /// `synced` syncs the store directory's handle, which the call opened before its first read of the file.
+    /// Where that open or the sync failed, the handle is quarantined at `DirectorySync`.
+    fn synced(self, held: std::io::Result<File>, sync: SyncDir<'_>) -> Self {
+        if let Err(error) = held.and_then(|handle| sync(&handle)) {
+            self.raw().fault = Some(Fault::directory_sync(&error));
+        }
+        self
     }
 
     fn new(
@@ -864,6 +908,16 @@ fn regular(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
         Ok(_) => Err(OpenError::NotRegularFile),
         Err(error) if absent(&error) => Ok(None),
         Err(error) => Err(OpenError::io("read a store file's metadata")(error)),
+    }
+}
+
+/// `directory` opens the handle of `path` where `path`, links followed, names a directory, and otherwise answers an
+/// error of class I/O with code 0.
+fn directory(path: &Path, open: OpenDir<'_>) -> std::io::Result<File> {
+    if fs::metadata(path)?.is_dir() {
+        open(path)
+    } else {
+        Err(ErrorKind::NotADirectory.into())
     }
 }
 

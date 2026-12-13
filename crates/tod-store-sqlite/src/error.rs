@@ -119,13 +119,9 @@ impl OpenError {
     }
 
     pub(crate) fn io(step: &'static str) -> impl Fn(std::io::Error) -> Self {
-        move |error| Self::Failed {
-            step,
-            class: match error.kind() {
-                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => ErrorClass::Full,
-                _ => ErrorClass::Io,
-            },
-            code: error.raw_os_error().unwrap_or(0),
+        move |error| {
+            let (class, code) = io_class(&error);
+            Self::Failed { step, class, code }
         }
     }
 
@@ -193,11 +189,21 @@ pub(crate) fn extended_code(error: &rusqlite::Error) -> i32 {
     }
 }
 
+/// A system error's class, `Full` where the system reports no space or an exceeded quota and `Io` otherwise, and
+/// its error number, 0 where it carries none.
+fn io_class(error: &std::io::Error) -> (ErrorClass, i32) {
+    let class = match error.kind() {
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => ErrorClass::Full,
+        _ => ErrorClass::Io,
+    };
+    (class, error.raw_os_error().unwrap_or(0))
+}
+
 fn failed(step: impl fmt::Display, class: ErrorClass, code: i32) -> String {
     format!("{step} failed: {class} error, code {code}")
 }
 
-/// The step of a commit or a read at which a handle met the fault that quarantined it.
+/// The step of a commit, a read or a directory sync at which a handle met the fault that quarantined it.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -244,8 +250,9 @@ impl fmt::Display for Phase {
     }
 }
 
-/// The fault that quarantined a handle: the phase, the error's class and the engine's extended code. A fault
-/// that carries no engine code holds 0: class `Corrupt` for damaged stored bytes, class `Other` for a moved
+/// The fault that quarantined a handle: the phase, the error's class and the engine's extended code; a fault
+/// of `Phase::DirectorySync` holds the class and the error number of the system's error instead. A fault
+/// that carries no code holds 0: class `Corrupt` for damaged stored bytes, class `Other` for a moved
 /// `meta` row, a transaction-control statement that left the transaction state unchanged, a transaction left
 /// open, or an error the wrapper raised.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +282,17 @@ impl Fault {
         }
     }
 
+    /// A failed open or sync of the store directory's handle, with the class and the error number that
+    /// `create` reports for the same error.
+    pub(crate) fn directory_sync(error: &std::io::Error) -> Self {
+        let (class, code) = io_class(error);
+        Self {
+            phase: Phase::DirectorySync,
+            class,
+            code,
+        }
+    }
+
     /// A fault with no engine error at `phase`: a transaction left open, a moved `meta` row or schema, or a
     /// `BEGIN`, `COMMIT` or `ROLLBACK` that reported success and left the autocommit state unchanged.
     pub(crate) const fn other(phase: Phase) -> Self {
@@ -285,20 +303,21 @@ impl Fault {
         }
     }
 
-    /// The step of the commit or the read that met the fault.
+    /// The step of the commit, the read or the directory sync that met the fault.
     #[must_use]
     pub const fn phase(&self) -> Phase {
         self.phase
     }
 
-    /// The class of the engine's error; `Corrupt` for damaged stored bytes and `Other` for a fault with no
-    /// engine error.
+    /// The class of the engine's error, or of the system's error for `Phase::DirectorySync`; `Corrupt` for
+    /// damaged stored bytes and `Other` for a fault with no error.
     #[must_use]
     pub const fn class(&self) -> ErrorClass {
         self.class
     }
 
-    /// The engine's extended result code, or 0 for a fault that carries none.
+    /// The engine's extended result code, the system's error number for `Phase::DirectorySync`, or 0 for a
+    /// fault that carries neither.
     #[must_use]
     pub const fn code(&self) -> i32 {
         self.code
