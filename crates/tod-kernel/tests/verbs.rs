@@ -520,19 +520,14 @@ fn an_intent_over_a_stored_operation_of_another_compartment_is_refused_before_an
         OperationId::derive(task.compartment, task.id, task.serves, kind, &tracker())
     };
     let effect = |kind: &EffectKind| EffectRequest::new(kind.clone(), tracker(), b"new".to_vec());
-    let kind = EffectKind::new("comment").unwrap();
+    let mut kinds = ["comment", "label"].map(|kind| EffectKind::new(kind).unwrap());
+    kinds.sort_by_key(|kind| derived(kind));
+    let [first, kind] = kinds;
     let id = derived(&kind);
     let elsewhere = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
     let hash = rig.ports.ports().blob_store.put(elsewhere, b"old").unwrap();
     let (scope, at) = (rig.scope, rig.at());
     let mut operation = Operation::new(id, task.id, hash, tracker(), scope, elsewhere, at);
-    let first = [
-        "label", "note", "tag", "close", "assign", "review", "merge", "ping",
-    ]
-    .into_iter()
-    .map(|kind| EffectKind::new(kind).unwrap())
-    .find(|kind| derived(kind) < id)
-    .expect("a kind whose id sorts ahead of the stored row's");
     let continuing = |effects| Step::new(vec![], vec![], effects, StepEnd::Continue);
     let (observer, caller) = (rig.observer(), store.records());
     for state in [OperationState::Intended, OperationState::Dispatched] {
