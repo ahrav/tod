@@ -18,10 +18,14 @@ those captures own. Running another user destructor after the catch could lose t
 during unwinding could abort the process. A double panic within user code, an aborting panic build and an
 invalid scenario rejected before the catch are outside the report guarantee.
 
-The exact test name `engine::tests::nested_panic_fixture` selects the same diagnostic case in the unit test
-and the binary. The test reads `TOD_SEED`; the binary reads `--seed`. Both use the case runner's report line,
-digest and failure text, and both exit unsuccessfully when the nested role panics. The diagnostic stays out
-of the graded case list so ordinary sweeps do not run it.
+The exact test name `engine::tests::nested_panic_fixture` names a test fixture, the nested-panic diagnostic
+case. The unit test of that name runs it at the seed that `TOD_SEED` gives, and `crates/tod-sim/tests/replay.rs`
+runs it in process through the library function `cli::run` with a case list that holds it, at the seed that
+`--seed` gives. Both use the case runner's report line, digest and failure text; the unit test fails and
+`cli::run` returns status 1 when the nested role panics. The failure text prints both replay lines, and the
+test's line is the one that replays the fixture: the binary resolves `--case` against `cases::all()` alone and
+answers the fixture's name as an unknown case. The diagnostic stays out of the graded case list so ordinary
+sweeps do not run it.
 
 The exact test name `engine::tests::opaque_panic_fixture` selects the opaque-payload panic, whose payload's own
 destructor panics, in the unit tests alone: its payload type stands in the test build, so the binary refuses the
