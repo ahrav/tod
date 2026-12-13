@@ -740,16 +740,16 @@ mod mix {
                 "burst_intake",
             ] {
                 assert_eq!(
-                    footprint::bench(name, &scratch_dir),
-                    ExitCode::FAILURE,
-                    "{name}"
-                );
-                assert_eq!(
                     footprint::run(name, &scratch_dir, 30).err(),
                     Some(
                         "the bench failed to name a measured measure: \"the name is outside MEASURED\""
                             .to_owned()
                     )
+                );
+                assert_eq!(
+                    footprint::bench(name, &scratch_dir),
+                    ExitCode::FAILURE,
+                    "{name}"
                 );
                 assert_eq!(
                     fs::read(sentinel.join(BLOBS).join("LAYOUT")).ok(),
@@ -830,11 +830,12 @@ mod mix {
         fn a_failed_bench_writes_one_line_to_standard_error_alone() {
             const CASE: &str =
                 "mix::on_disk::a_failed_bench_writes_one_line_to_standard_error_alone";
-            let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mix-bench-child-absent");
+            assert!(!scratch.exists(), "the child's scratch directory is absent");
             if let Some(name) =
                 std::env::args().find_map(|arg| arg.strip_prefix(CHILD).map(str::to_owned))
             {
-                let failed = footprint::bench(&name, scratch) == ExitCode::FAILURE;
+                let failed = footprint::bench(&name, &scratch) == ExitCode::FAILURE;
                 std::process::exit(if failed { 7 } else { 0 });
             }
             let child =
