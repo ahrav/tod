@@ -715,8 +715,12 @@ mod tests {
         assert_eq!(verdict, unrun("no pin for cbmc"));
         assert!(run.is_none());
         let pins = [("kani", "0.68.0"), ("cbmc", "6.11.0")];
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let name = format!("formal-no-manifest-{}-{nanos}", std::process::id());
+        let empty = std::env::temp_dir().join(name);
+        std::fs::create_dir(&empty).unwrap();
         for (dir, cause) in [
-            (nowhere, "kani table: Cargo.toml unreadable"),
+            (&*empty, "kani table: Cargo.toml unreadable"),
             (
                 crate_dir,
                 "kani table: crates/tod-core/Cargo.toml unreadable",
@@ -726,6 +730,7 @@ mod tests {
             assert_eq!(verdict, unrun(cause), "{}", dir.display());
             assert!(run.is_none(), "{}", dir.display());
         }
+        std::fs::remove_dir(&empty).unwrap();
     }
 
     /// The stand-in's log exposes an early `cargo` probe even when the verdict stays the same. The child
