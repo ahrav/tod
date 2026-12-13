@@ -4,9 +4,11 @@ pub mod intake;
 pub mod tasks;
 pub mod waits;
 
+use tod_core::ports::record_store::Record;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot};
 use tod_core::records::{
-    Event, EventStatus, Operation, OperationState, Task, TaskState, WaitState,
+    CorrelationId, DestinationId, Event, EventStatus, Key, Operation, OperationState, Task, TaskId,
+    TaskState, WaitState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, Kernel, KernelError};
@@ -14,6 +16,7 @@ use tod_kernel::{DenialKind, Kernel, KernelError};
 use crate::ports::Verb;
 use crate::report::{Failure, FailureId};
 use crate::slot::{Attempt, SlotContext};
+use crate::world::World;
 
 /// The decision kind of a claim's pick: the candidate count and the chosen task's plan ordinal.
 pub const CLAIM: u16 = 0x0200;
@@ -105,39 +108,96 @@ pub fn task_of<'a>(snapshot: &'a Snapshot, planned: &PlannedTask) -> Option<&'a 
 /// destination is `Confirmed`. Two operations of the task at that destination leave the row open. A passed row
 /// reads the operation alone.
 pub fn rows(snapshot: &Snapshot, task: &Task, planned: &PlannedTask) -> Vec<RowState> {
-    let row_state = |row: &Row| {
-        let handled = event_of(snapshot, row).is_some_and(|event| {
-            event.status == EventStatus::Handled && event.task == Some(task.id)
-        });
-        let closed = match &row.kind {
-            RowKind::Wait(id) => snapshot
-                .wait(*id)
-                .is_some_and(|wait| wait.task == task.id && wait.state != WaitState::Open),
-            RowKind::Effect(to) => {
-                let mine = |held: &&Operation| held.task == task.id && held.destination == *to;
-                let mut ours = snapshot.operations();
-                let operation = ours.find(mine).filter(|_| ours.find(mine).is_none());
-                let written = |id| {
-                    let log = snapshot.destinations().get(to);
-                    log.is_some_and(|log| log.writes.iter().any(|write| write.operation == id))
-                };
-                let unknown = |held: &&Operation| held.state == OperationState::Unknown;
-                if operation
-                    .filter(unknown)
-                    .is_some_and(|held| !written(held.id))
-                {
-                    return RowState::Passed;
-                }
-                operation.is_some_and(|held| held.state == OperationState::Confirmed)
-            }
+    row_states(
+        planned,
+        |row| event_of(snapshot, row).is_some_and(|event| handled(event, task.id)),
+        |id| {
+            snapshot
+                .wait(id)
+                .is_some_and(|wait| wait.task == task.id && wait.state != WaitState::Open)
+        },
+        |to| {
+            effect_state(
+                snapshot
+                    .operations()
+                    .filter(|op| op.task == task.id && &op.destination == to),
+                |op| {
+                    snapshot
+                        .destinations()
+                        .get(to)
+                        .is_some_and(|log| log.writes.iter().any(|write| write.operation == op.id))
+                },
+            )
+        },
+    )
+    .collect()
+}
+
+fn handled(event: &Event, task: TaskId) -> bool {
+    event.status == EventStatus::Handled && event.task == Some(task)
+}
+
+fn effect_state<'a>(
+    mut matches: impl Iterator<Item = &'a Operation>,
+    written: impl FnOnce(&Operation) -> bool,
+) -> RowState {
+    match matches.next().filter(|_| matches.next().is_none()) {
+        Some(op) if op.state == OperationState::Confirmed => RowState::Closed,
+        Some(op) if op.state == OperationState::Unknown && !written(op) => RowState::Passed,
+        _ => RowState::Open,
+    }
+}
+
+fn row_states(
+    planned: &PlannedTask,
+    handled: impl Fn(&Row) -> bool,
+    settled: impl Fn(CorrelationId) -> bool,
+    mut effect: impl FnMut(&DestinationId) -> RowState,
+) -> impl Iterator<Item = RowState> {
+    planned.rows.iter().map(move |row| {
+        let progress = match &row.kind {
+            RowKind::Wait(id) if settled(*id) => RowState::Closed,
+            RowKind::Wait(_) => RowState::Open,
+            RowKind::Effect(to) => effect(to),
         };
-        if handled && closed {
-            RowState::Closed
-        } else {
+        if progress == RowState::Closed && !handled(row) {
             RowState::Open
+        } else {
+            progress
         }
-    };
-    planned.rows.iter().map(row_state).collect()
+    })
+}
+
+fn live_progress(world: &World, task: TaskId, planned: &PlannedTask, first: &Event) -> RowState {
+    let mut operations = None;
+    let rows = row_states(
+        planned,
+        |row| {
+            if row.delivery == first.delivery_id {
+                handled(first, task)
+            } else {
+                world
+                    .unique_event(&row.delivery)
+                    .is_some_and(|event| handled(&event, task))
+            }
+        },
+        |id| matches!(world.read(&Key::Wait(id)), Some(Record::Wait(wait)) if wait.task == task && wait.state != WaitState::Open),
+        |to| {
+            let ops = operations.get_or_insert_with(|| world.task_operations(task));
+            effect_state(ops.iter().filter(|op| &op.destination == to), |op| {
+                world.holds_write(op)
+            })
+        },
+    );
+    let mut progress = RowState::Closed;
+    for row in rows {
+        match row {
+            RowState::Open => return RowState::Open,
+            RowState::Passed => progress = RowState::Passed,
+            RowState::Closed => (),
+        }
+    }
+    progress
 }
 
 /// Runs `act`, which returns the class of its verb's error, unless the memory holds `attempt` on the current
@@ -181,11 +241,10 @@ pub fn fenced<T>(
     Some(result)
 }
 
-/// The start mark of `step`: its handled events, its waits' correlation ids and its intents' destinations, so
-/// the mark the call rules read is the step the kernel commits.
 pub fn step_verb(step: &Step) -> Verb {
     let destinations = step.effects.iter().map(|e| e.destination.clone()).collect();
     Verb::CommitStep {
+        then: step.then,
         handled: step.handled.clone(),
         waits: step.waits.iter().map(|wait| wait.correlation_id).collect(),
         destinations,
@@ -195,14 +254,18 @@ pub fn step_verb(step: &Step) -> Verb {
 /// A task the slot may claim: `Pending` or `Running`, with an open row or with every row closed, and held by
 /// the slot's own worker only past the stored expiry. A task whose rows that are not closed are all passed is no
 /// candidate.
-fn claimable(ctx: &SlotContext, snapshot: &Snapshot, task: &Task, planned: &PlannedTask) -> bool {
+fn claimable(ctx: &SlotContext, first: &Event, task: &Task, planned: &PlannedTask) -> bool {
     if !matches!(task.state, TaskState::Pending | TaskState::Running) {
         return false;
     }
-    let rows = rows(snapshot, task, planned);
-    let work = rows.contains(&RowState::Open) || !rows.contains(&RowState::Passed);
-    let live = task.lease_expires_at.is_some_and(|at| snapshot.at() <= at);
-    work && !(live && task.lease_holder == Some(ctx.worker()))
+    if task.lease_holder == Some(ctx.worker())
+        && task
+            .lease_expires_at
+            .is_some_and(|at| ctx.world().store_time() <= at)
+    {
+        return false;
+    }
+    live_progress(ctx.world(), task.id, planned, first) != RowState::Passed
 }
 
 /// A slot with no lease value claims one planned task, drawn among the candidates in plan order. It accepts
@@ -215,13 +278,16 @@ pub fn claim(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure>
     if ctx.lease().is_some() {
         return Ok(Did::Idle);
     }
-    let snapshot = ctx.world().snapshot();
     let mut candidates = Vec::new();
     for (ordinal, planned) in work.tasks.iter().enumerate() {
         let key = Attempt("claim", ordinal, 0);
-        let task = task_of(&snapshot, planned);
-        if let Some(task) = task.filter(|task| claimable(ctx, &snapshot, task, planned))
-            && !ctx.tried(key)
+        if !ctx.tried(key)
+            && let Some(first) = planned
+                .rows
+                .first()
+                .and_then(|row| ctx.world().unique_event(&row.delivery))
+            && let Some(task) = first.task.and_then(|id| ctx.world().task(id))
+            && claimable(ctx, &first, &task, planned)
         {
             candidates.push((ordinal, (key, task.id)));
         }
@@ -236,8 +302,10 @@ pub fn claim(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure>
                 Ok(None)
             }
             Err(error) => {
-                let state = ctx.world().snapshot().task(task).map(|held| held.state);
-                let moved = matches!(state, Some(TaskState::Done | TaskState::Cancelled));
+                let moved = matches!(error, KernelError::IllegalTransition)
+                    && ctx.world().task(task).is_some_and(|held| {
+                        matches!(held.state, TaskState::Done | TaskState::Cancelled)
+                    });
                 classify(&error, moved).map(Some)
             }
         }
@@ -257,23 +325,29 @@ pub fn finish(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure
     let Some(task) = ctx.lease().map(|lease| lease.task) else {
         return Ok(Did::Idle);
     };
-    let snapshot = ctx.world().snapshot();
     let mut tasks = work.tasks.iter().enumerate();
     let planned = tasks.find_map(|(ordinal, planned)| {
-        let held = task_of(&snapshot, planned).filter(|held| held.id == task)?;
-        Some((ordinal, held, planned))
+        let first = ctx.world().unique_event(&planned.rows.first()?.delivery)?;
+        (first.task == Some(task)).then_some((ordinal, first, planned))
     });
-    let Some((ordinal, held, planned)) = planned else {
+    let Some((ordinal, first, planned)) = planned else {
         return Ok(Did::Idle);
     };
-    let rows = rows(&snapshot, held, planned);
-    let blocked = !rows.contains(&RowState::Open) && rows.contains(&RowState::Passed);
-    if blocked || held.state != TaskState::Running {
+    let Some(held) = ctx.world().task(task) else {
+        return Ok(Did::Idle);
+    };
+    if held.state == TaskState::Running {
+        match live_progress(ctx.world(), task, planned, &first) {
+            RowState::Open => return Ok(Did::Idle),
+            RowState::Passed => {
+                ctx.drop_lease();
+                return Ok(Did::Acted);
+            }
+            RowState::Closed => (),
+        }
+    } else {
         ctx.drop_lease();
         return Ok(Did::Acted);
-    }
-    if !rows.iter().all(|&row| row == RowState::Closed) {
-        return Ok(Did::Idle);
     }
     let step = Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Finish);
     attempt(ctx, Attempt("finish", ordinal, 0), |ctx| {
@@ -319,6 +393,31 @@ mod tests {
     use crate::seed::below;
     use crate::slot::{Attempt, Phase, SlotContext};
     use crate::world::testing::{A, B, Rig, START, arrival, put_again, rig, source, to};
+
+    #[test]
+    fn claim_and_finish_select_and_close_a_task_without_full_snapshots() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        let mut rig = rig();
+        let builds = Arc::new(AtomicU64::new(0));
+        Arc::get_mut(&mut rig.shared.world)
+            .expect("the rig has no slots")
+            .snapshot_builds = Some(Arc::clone(&builds));
+        let mut slot = rig.slot(A, 0);
+        let (work, task) = planned(&rig, &mut slot);
+        assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
+        assert_eq!(finish(&mut slot, &work), Ok(Did::Idle));
+        assert_eq!(builds.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            step_and_dispatch(&rig, &mut slot, task),
+            OperationState::Confirmed
+        );
+        assert_eq!(finish(&mut slot, &work), Ok(Did::Acted));
+        assert_eq!(builds.load(Ordering::Relaxed), 0);
+        assert_eq!(rig.shared.world.task(task).unwrap().state, TaskState::Done);
+    }
 
     #[test]
     fn a_task_with_only_an_unknown_unwritten_operation_is_set_aside() {
@@ -461,6 +560,7 @@ mod tests {
         });
         let any = requested.expect("a lease").expect("an intent");
         let verb = Verb::CommitStep {
+            then: StepEnd::Continue,
             handled: Vec::new(),
             waits: Vec::new(),
             destinations: Vec::new(),
@@ -951,6 +1051,7 @@ mod tests {
             StepEnd::Park,
         );
         let expected = Verb::CommitStep {
+            then: StepEnd::Park,
             handled: events.to_vec(),
             waits: waits.to_vec(),
             destinations: vec![to(0), to(1)],

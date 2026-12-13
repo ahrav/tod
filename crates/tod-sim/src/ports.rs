@@ -20,7 +20,7 @@ use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DestinationId, EventId, FencingToken,
     Key, Operation, OperationId, Position, Receipt, SourceId, TaskId, Timestamp,
 };
-use tod_core::verbs::{IntakeHealth, Lease, Settlement};
+use tod_core::verbs::{IntakeHealth, Lease, Settlement, StepEnd};
 
 use crate::report::Decision;
 
@@ -44,6 +44,7 @@ pub enum Verb {
     Bind(EventId),
     Claim(TaskId),
     CommitStep {
+        then: StepEnd,
         handled: Vec<EventId>,
         waits: Vec<CorrelationId>,
         destinations: Vec<DestinationId>,
@@ -855,19 +856,32 @@ mod tests {
     }
 
     const fn plain(method: Method) -> Call {
-        Call::plain(method)
+        Call {
+            method,
+            keys: Keys::None,
+            fences: Vec::new(),
+        }
     }
 
     fn source_call(method: Method) -> Call {
-        Call::keyed(method, Keys::Source(source()))
+        Call {
+            keys: Keys::Source(source()),
+            ..plain(method)
+        }
     }
 
     fn operation_call(method: Method, operation: &Operation) -> Call {
-        Call::keyed(method, Keys::Operation(operation.id, to()))
+        Call {
+            keys: Keys::Operation(operation.id, to()),
+            ..plain(method)
+        }
     }
 
     fn commit_call(task: &Task) -> Call {
-        Call::commit(&put(task))
+        Call {
+            keys: Keys::Puts(vec![Key::Task(task.id)]),
+            ..plain(Method::Commit)
+        }
     }
 
     fn failed<T>(result: Result<T, PortError>) -> Option<PortErrorKind> {
@@ -1239,7 +1253,10 @@ mod tests {
             let seen = tasks.each_ref().map(|task| stored(&watched, task));
             assert_eq!(seen, expected_rows, "`after` sees both applied rows");
         });
-        let call = Call::commit(&both());
+        let call = Call {
+            keys: Keys::Puts(vec![Key::Task(first.id), Key::Task(second.id)]),
+            ..plain(Method::Commit)
+        };
         rig.engine.grant(A, 0, Grant::ApplyAndFail);
         rig.engine.grant(A, 1, Grant::ApplyAndFail);
         assert_eq!(
@@ -2214,10 +2231,12 @@ mod tests {
     fn a_refused_commit_returns_the_stores_answer_under_either_grant() {
         let (task, absent) = (task(2), task(8).id);
         let token = FencingToken::new(1).expect("a token");
+        let second = FencingToken::new(2).expect("a token");
         let row = || Record::Task(task.clone());
         let fenced = || {
             Transaction::new()
                 .fence(absent, token)
+                .fence(task.id, second)
                 .put(row(), Expect::Absent)
         };
         let invalid = || {
@@ -2227,17 +2246,33 @@ mod tests {
         let fence_alone = Transaction::new().fence(absent, token);
         let key = Key::Task(task.id);
         let refusals = [
-            (fenced(), vec![key.clone()], CommitError::Fenced(absent)),
-            (invalid(), vec![key.clone(), key], CommitError::Invalid),
-            (fence_alone, vec![], CommitError::Fenced(absent)),
+            (
+                fenced(),
+                vec![key.clone()],
+                vec![(absent, token), (task.id, second)],
+                CommitError::Fenced(absent),
+            ),
+            (
+                invalid(),
+                vec![key.clone(), key],
+                vec![],
+                CommitError::Invalid,
+            ),
+            (
+                fence_alone,
+                vec![],
+                vec![(absent, token)],
+                CommitError::Fenced(absent),
+            ),
         ];
         for grant in [Grant::Proceed, Grant::ApplyAndFail] {
-            for (transaction, puts, refusal) in refusals.clone() {
+            for (transaction, puts, fences, refusal) in refusals.clone() {
                 let rig = rig();
                 rig.engine.grant(A, 0, grant);
                 let call = Call {
+                    method: Method::Commit,
                     keys: Keys::Puts(puts),
-                    ..Call::commit(&transaction)
+                    fences,
                 };
                 let result = rig.a.record_store.commit(transaction);
                 assert_eq!(result, Err(refusal.clone()), "{grant:?}");

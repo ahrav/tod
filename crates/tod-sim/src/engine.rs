@@ -9,6 +9,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::mem::ManuallyDrop;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -16,11 +17,12 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{CommitError, Record, RecordKind, RecordStore, Versioned};
 use tod_core::predicates::{
-    Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
+    Concern, ExpectedWork, RecordDiff, Snapshot, Tally, check_end, check_state, check_step, i5_e,
+    i6_c,
 };
 use tod_core::records::{
-    FencingToken, Key, OperationId, OperationState, Position, SourceId, Task, TaskId, TaskState,
-    Timestamp, WaitState, WorkerId,
+    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, SourceId, TaskId,
+    TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease};
 
@@ -34,7 +36,7 @@ use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
-use crate::slot::{Mark, Phase, Shared, SlotContext, commit_step, registration};
+use crate::slot::{Evidence, Mark, Phase, Shared, SlotContext, commit_step, registration};
 use crate::world::World;
 
 pub const KIND_PICK: u16 = 0x0300;
@@ -73,8 +75,9 @@ struct Flight {
     mark: Mark,
     /// The run's last snapshot at the start mark.
     start: Option<Arc<Snapshot>>,
-    /// The slot's own commits that applied inside the verb.
-    applied: u32,
+    has_applied: bool,
+    opened: Vec<CorrelationId>,
+    commit_attempts: u32,
     /// The lease's token differed from its task's stored token at the start mark.
     stale: bool,
 }
@@ -87,9 +90,11 @@ struct StaleWatch {
     token: FencingToken,
 }
 
+type Roles = Vec<ManuallyDrop<Box<dyn Role>>>;
+
 struct Seat {
     ctx: SlotContext,
-    roles: Vec<Box<dyn Role>>,
+    roles: Roles,
     next: usize,
 }
 
@@ -97,6 +102,7 @@ struct Seat {
 struct Core {
     plan: FaultPlan,
     report: Report,
+    evidence: Vec<Arc<Mutex<Evidence>>>,
     phase: Phase,
     /// Per slot, the count of its port calls that reached `before`.
     calls: Vec<u32>,
@@ -190,7 +196,6 @@ pub(crate) struct Hooks {
     pub(crate) check: Option<TestCheck>,
     #[cfg(test)]
     pub(crate) watch: Option<TestWatch>,
-    /// Counts the oracle's snapshots as the engine builds them.
     #[cfg(test)]
     pub(crate) built: Option<Arc<AtomicU64>>,
     /// Tests can upgrade the `Weak<Run>` before the run's first step.
@@ -202,7 +207,7 @@ pub(crate) struct Hooks {
 pub struct Run {
     core: Mutex<Core>,
     seats: Mutex<Vec<Option<Seat>>>,
-    arrivals: Mutex<Vec<Option<Push>>>,
+    arrivals: Mutex<Vec<Option<ManuallyDrop<Push>>>>,
     world: Arc<World>,
     applied: Arc<AtomicU64>,
     expected: ExpectedWork,
@@ -252,6 +257,11 @@ fn text(payload: &(dyn Any + Send)) -> String {
 /// Runs `scenario` as case `case` at `seed` and returns its report. The first failure ends the run, and a panic
 /// inside a verb, also in a nested step, becomes a failed report: `dead-slot-bound` where its payload is the
 /// dead-slot text of the wrappers, else `panic` with the payload text.
+/// After a caught panic the engine releases its slot contexts but leaks any remaining scenario callbacks and
+/// their captures. Resources owned by a leaked capture, including adapter handles, stay live. Dropping these
+/// callbacks could replace the first panic or abort the process during unwinding.
+/// The process aborts if a callback's own destructor panics during unwinding, or on the first panic when built
+/// with `panic = "abort"`.
 ///
 /// # Panics
 ///
@@ -277,13 +287,21 @@ pub(crate) fn execute(
     } = scenario;
     let count = u16::try_from(slots.len()).expect("a scenario holds at most u16::MAX slots");
     let streams = Streams::new(case, seed, count);
-    let world = Arc::new(World::new(streams.ports, STORE_START, fixture));
+    let world = World::new(streams.ports, STORE_START, fixture);
+    #[cfg(test)]
+    let world = {
+        let mut world = world;
+        world.snapshot_builds = hooks.built.clone();
+        world
+    };
+    let world = Arc::new(world);
     let plan = FaultPlan::new(seed, count, &profile, streams.fault, streams.clock);
     let words = plan.enabled().clone();
     let n = slots.len();
     let core = Core {
         plan,
         report: Report::new(case, seed),
+        evidence: Vec::with_capacity(n),
         phase: Phase::Fault,
         calls: vec![0; n],
         spent: [0; 2],
@@ -309,7 +327,12 @@ pub(crate) fn execute(
     let run = Arc::new(Run {
         core: Mutex::new(core),
         seats: Mutex::new(Vec::new()),
-        arrivals: Mutex::new(arrivals.into_iter().map(Some).collect()),
+        arrivals: Mutex::new(
+            arrivals
+                .into_iter()
+                .map(|push| Some(ManuallyDrop::new(push)))
+                .collect(),
+        ),
         world,
         applied: Arc::new(AtomicU64::new(0)),
         expected,
@@ -322,6 +345,10 @@ pub(crate) fn execute(
     if let Some(handle) = &run.hooks.run {
         *hold(handle, "the test's run handle") = Arc::downgrade(&run);
     }
+    let slots = slots
+        .into_iter()
+        .map(|roles| roles.into_iter().map(ManuallyDrop::new).collect())
+        .collect();
     let driven = std::panic::catch_unwind(AssertUnwindSafe(|| {
         // If `eprintln!` fails to write the banner to stderr, the report records `FailureId::Panic`.
         eprintln!("tod-sim: case {case} seed {seed}");
@@ -378,7 +405,7 @@ impl Run {
 
     fn drive(
         self: &Arc<Self>,
-        slots: Vec<Vec<Box<dyn Role>>>,
+        slots: Vec<Roles>,
         streams: Vec<InMemoryEntropy>,
         words: BTreeSet<Word>,
     ) {
@@ -399,7 +426,11 @@ impl Run {
             let slot = SlotId(u16::try_from(at).expect("a slot number fits in u16"));
             let offset = self.offset(slot);
             let ctx = SlotContext::new(slot, shared.clone(), stream, offset);
-            self.core().workers[at] = Some(ctx.worker());
+            {
+                let mut core = self.core();
+                core.workers[at] = Some(ctx.worker());
+                core.evidence.push(Arc::clone(&ctx.evidence));
+            }
             let seat = Seat {
                 ctx,
                 roles,
@@ -482,9 +513,10 @@ impl Run {
                 }
             }
         }
+        let words = seat.ctx.take_changed();
         let mut core = self.core();
         core.stack.pop();
-        for word in seat.ctx.take_changed() {
+        for word in words {
             core.plan.land(word);
         }
         if did == Did::Acted && core.calls[at] == calls {
@@ -524,7 +556,7 @@ impl Run {
             }
             let arrival = (push.content)(&view);
             self.world.push(push.source, arrival);
-            *held = None;
+            Self::drop_arrival(held.take().expect("the arrival just pushed"));
             pushed += 1;
             let mut core = self.core();
             core.changed();
@@ -594,19 +626,6 @@ impl Run {
         }
     }
 
-    fn read(&self, key: &Key) -> Option<Record> {
-        let row = self.world.host().record_store().get(key);
-        row.expect("the in-memory store answers every read")
-            .map(Versioned::into_record)
-    }
-
-    fn task(&self, task: TaskId) -> Option<Task> {
-        match self.read(&Key::Task(task)) {
-            Some(Record::Task(held)) => Some(held),
-            _ => None,
-        }
-    }
-
     fn scan(&self, kind: RecordKind) -> Vec<Record> {
         let rows = self.world.host().record_store().scan(kind);
         let rows = rows.expect("the in-memory store answers every read");
@@ -670,39 +689,29 @@ impl Run {
         })
     }
 
-    /// The in-memory intake numbers each source's pushes from 1, so the delivery count through `position` equals
-    /// `position` exactly when that push exists.
-    fn delivered(&self, source: &SourceId, position: u64) -> bool {
-        let Some(at) = Position::new(position) else {
-            return false;
-        };
-        let through = self.world.host().intake().delivered_through(source, at);
-        u64::try_from(through.len()).is_ok_and(|count| count == position)
-    }
-
     /// The source positions that the call may move, read just before it reaches its adapter.
     fn positions(&self, call: &Call) -> Vec<(SourceId, u64)> {
+        let entry = |source: &SourceId| (source.clone(), self.position(source, call.method));
         match &call.keys {
             Keys::Puts(puts) => puts
                 .iter()
                 .filter_map(|key| match key {
-                    Key::SourceCursor(source) => {
-                        let position = match self.read(key) {
-                            Some(Record::SourceCursor(cursor)) => cursor.position.get(),
-                            _ => 0,
-                        };
-                        Some((source.clone(), position))
-                    }
+                    Key::SourceCursor(source) => Some(entry(source)),
                     _ => None,
                 })
                 .collect(),
-            Keys::Source(source) if call.method == Method::Ack => {
-                vec![(
-                    source.clone(),
-                    self.world.host().intake().acked(source).get(),
-                )]
-            }
+            Keys::Source(source) if call.method == Method::Ack => vec![entry(source)],
             _ => Vec::new(),
+        }
+    }
+
+    fn position(&self, source: &SourceId, method: Method) -> u64 {
+        if method == Method::Ack {
+            return self.world.host().intake().acked(source).get();
+        }
+        match self.world.read(&Key::SourceCursor(source.clone())) {
+            Some(Record::SourceCursor(cursor)) => cursor.position.get(),
+            _ => 0,
         }
     }
 
@@ -718,7 +727,7 @@ impl Run {
         match claimed {
             Ok(lease) => seat.ctx.keep_lease(lease),
             Err(error) => {
-                let state = self.task(task).map(|held| held.state);
+                let state = self.world.task(task).map(|held| held.state);
                 let moved = matches!(state, Some(TaskState::Done | TaskState::Cancelled));
                 if let Err(failure) = classify(&error, moved) {
                     self.fail(failure);
@@ -756,12 +765,19 @@ impl Run {
         let at = slot_index(slot);
         let after_commit = std::mem::replace(&mut core.committed[at], false);
         core.grants[at] = grant;
+        core.plan.use_grant(slot, call.method, grant);
+        if call.method == Method::Commit
+            && let Some(flight) = core.flights.get_mut(&slot)
+        {
+            flight.commit_attempts = flight.commit_attempts.saturating_add(1);
+        }
         let source = match &call.keys {
             Keys::Source(source) => Some(source.clone()),
             _ => None,
         };
         match (grant, call.method) {
             (Grant::Crash, method) => {
+                core.crashed.extend(core.workers[at]);
                 if after_commit {
                     core.count(witness::CRASH_AFTER_COMMIT);
                 }
@@ -785,18 +801,49 @@ impl Run {
 
     /// Builds the snapshot of a change, takes it as the run's last, and judges it through `evaluate`.
     fn judge(&self, fence: Option<Lease>, rules: Rules) {
-        #[cfg(test)]
-        if let Some(built) = &self.hooks.built {
-            built.fetch_add(1, Ordering::Relaxed);
-        }
         let after = Arc::new(self.world.snapshot());
         let (before, ordinal) = {
             let mut core = self.core();
             core.snapshots = core.snapshots.wrapping_add(1);
             (core.last.replace(Arc::clone(&after)), core.snapshots)
         };
-        let fence = fence.map(|lease| (lease.task, lease.token));
         let registration = rules.registration.as_ref();
+        let creation = rules
+            .step
+            .as_ref()
+            .or_else(|| registration.map(|(mark, _)| mark));
+        if let (Some(mark), Some(before), Some(lease)) =
+            (creation, before.as_deref(), fence.as_ref())
+        {
+            let waits = match &mark.verb {
+                Verb::RegisterWait(id) => std::slice::from_ref(id),
+                Verb::CommitStep { waits, .. } => waits.as_slice(),
+                _ => unreachable!(),
+            };
+            let opened = waits
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    before.wait(id).is_none()
+                        && after
+                            .wait(id)
+                            .is_some_and(|w| w.task == lease.task && w.state == WaitState::Open)
+                })
+                .collect();
+            self.core()
+                .flights
+                .get_mut(&mark.slot)
+                .expect("the creating verb is in flight")
+                .opened = opened;
+        }
+        let fence = fence
+            .filter(|lease| {
+                rules.opened.is_empty()
+                    || !before.as_deref().is_some_and(|before| {
+                        settles_opened_wait(lease.task, &rules.opened, before, &after)
+                    })
+            })
+            .map(|lease| (lease.task, lease.token));
         let point = Point::Change {
             before: before.as_deref(),
             after: &after,
@@ -813,7 +860,7 @@ impl Run {
                 ordinal,
                 &after,
                 check(before.as_deref(), &after, ordinal),
-                false,
+                None,
             );
         }
         self.merge(scratch);
@@ -832,9 +879,19 @@ impl Run {
     /// The end of the run: the slots' counters join the report, and the slot table empties, so the run frees
     /// its adapters.
     fn finish(&self) -> Report {
-        self.release();
+        hold(&self.seats, SEATS).clear();
         let mut core = self.core();
         let mut report = std::mem::take(&mut core.report);
+        for evidence in std::mem::take(&mut core.evidence) {
+            let mut evidence = hold(&evidence, "the slot's evidence");
+            add_all(
+                &mut report.witnesses,
+                std::mem::take(&mut evidence.counters),
+            );
+            for word in std::mem::take(&mut evidence.changed) {
+                core.plan.land(word);
+            }
+        }
         report.words = core.plan.landed().clone();
         report.fault_calls = core.spent[0];
         report.liveness_calls = core.spent[1];
@@ -842,24 +899,24 @@ impl Run {
         report
     }
 
-    /// Folds the counters of the seats in the table into the report, then drops the seats and the held
-    /// arrivals. `drive` calls it inside the run's catch, so a destructor's panic there fails the run.
     fn release(&self) {
         let seats = std::mem::take(&mut *hold(&self.seats, SEATS));
-        {
-            let mut core = self.core();
-            for seat in seats.iter().flatten() {
-                let counters = seat
-                    .ctx
-                    .counters()
-                    .iter()
-                    .map(|(&name, &count)| (name, count));
-                add_all(&mut core.report.witnesses, counters);
+        for seat in seats.into_iter().flatten() {
+            for role in seat.roles {
+                drop(ManuallyDrop::into_inner(role));
             }
         }
-        drop(seats);
         let arrivals = std::mem::take(&mut *hold(&self.arrivals, ARRIVALS));
-        drop(arrivals);
+        for arrival in arrivals.into_iter().flatten() {
+            Self::drop_arrival(arrival);
+        }
+    }
+
+    fn drop_arrival(arrival: ManuallyDrop<Push>) {
+        let Push { ready, content, .. } = ManuallyDrop::into_inner(arrival);
+        let content = ManuallyDrop::new(content);
+        drop(ready);
+        drop(ManuallyDrop::into_inner(content));
     }
 }
 
@@ -869,6 +926,52 @@ impl Run {
 struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
+    opened: Vec<CorrelationId>,
+}
+
+fn settles_opened_wait(
+    task: TaskId,
+    opened: &[CorrelationId],
+    before: &Snapshot,
+    after: &Snapshot,
+) -> bool {
+    let diff = RecordDiff::between(before, after);
+    let keys = diff.keys();
+    let Some(event) = keys.iter().find_map(|k| match k {
+        Key::Event(id) => before.event(*id),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let Some(id) = event.correlation_id.filter(|id| opened.contains(id)) else {
+        return false;
+    };
+    let Some(wait) = before.wait(id).filter(|w| w.task == task) else {
+        return false;
+    };
+    if event.status != EventStatus::Pending || event.task.is_some_and(|owner| owner != task) {
+        return false;
+    }
+    let mut handled = event.clone();
+    handled.status = EventStatus::Handled;
+    handled.task = Some(task);
+    if after.event(event.id) != Some(&handled) {
+        return false;
+    }
+    if wait.state != WaitState::Open {
+        return keys.len() == 1;
+    }
+    let mut completed = wait.clone();
+    completed.state = WaitState::Completed;
+    if after.wait(id) != Some(&completed) {
+        return false;
+    }
+    if let Some(waiting) = before.task(task).filter(|t| t.state == TaskState::Waiting) {
+        let mut woken = waiting.clone();
+        woken.state = TaskState::Pending;
+        return keys.len() == 3 && after.task(task) == Some(&woken);
+    }
+    keys.len() == 2
 }
 
 impl Engine for Run {
@@ -884,7 +987,7 @@ impl Engine for Run {
             .map(|flight| flight.mark.clone());
         let verb = mark.as_ref().map(|mark| &mark.verb);
         let lease = mark.as_ref().and_then(|mark| mark.lease.as_ref());
-        let stored = lease.and_then(|lease| self.task(lease.task));
+        let stored = lease.and_then(|lease| self.world.task(lease.task));
         let (delay, bounded) = {
             let core = self.core();
             let spent = core.spent[0].saturating_add(core.silent[0]);
@@ -895,7 +998,7 @@ impl Engine for Run {
         let cancel_planned = delivery && lease.is_some_and(|lease| self.cancel_planned(lease.task));
         let from_intended = match verb {
             Some(Verb::Dispatch(operation)) if call.method == Method::Commit => matches!(
-                self.read(&Key::Operation(*operation)),
+                self.world.read(&Key::Operation(*operation)),
                 Some(Record::Operation(held)) if held.state == OperationState::Intended
             ),
             _ => false,
@@ -940,7 +1043,7 @@ impl Engine for Run {
                     instants: &instants,
                 };
                 let fired = plan.fired();
-                let answer = plan.at_call(&ctx);
+                let answer = plan.choose(&ctx);
                 core.drain();
                 let episode_1 = core.plan.episode() == Some(Episode::CrashBeforeDeliver);
                 if !fired
@@ -949,11 +1052,6 @@ impl Engine for Run {
                     && let Keys::Operation(operation, _) = &call.keys
                 {
                     core.lost_send = Some((*operation, core.workers[at]));
-                }
-                if answer.grant == Grant::Crash
-                    && let Some(worker) = core.workers[at]
-                {
-                    core.crashed.insert(worker);
                 }
                 answer
             }
@@ -974,7 +1072,7 @@ impl Engine for Run {
         let positions = self.positions(call);
         let predecessor = match verb {
             Some(Verb::Claim(task)) if call.method == Method::Commit => {
-                self.task(*task).and_then(|held| held.lease_holder)
+                self.world.task(*task).and_then(|held| held.lease_holder)
             }
             _ => None,
         };
@@ -1001,11 +1099,15 @@ impl Engine for Run {
         if applied {
             self.applied.fetch_add(1, Ordering::Relaxed);
         }
-        let mark = self
-            .core()
-            .flights
-            .get(&slot)
-            .map(|flight| flight.mark.clone());
+        let (mark, first, mut positions) = {
+            let mut core = self.core();
+            let flight = core.flights.get(&slot);
+            (
+                flight.map(|f| f.mark.clone()),
+                applied && flight.is_some_and(|f| !f.has_applied),
+                std::mem::take(&mut core.positions[at]),
+            )
+        };
         let verb = mark.as_ref().map(|mark| &mark.verb);
         let lease_task = mark
             .as_ref()
@@ -1016,25 +1118,33 @@ impl Engine for Run {
             _ => &[],
         };
         let claimed = match verb {
-            Some(Verb::Claim(task)) if applied => self.task(*task),
+            Some(Verb::Claim(task)) if applied => self.world.task(*task),
             _ => None,
         };
         let done = lease_task
             .filter(|_| applied)
-            .and_then(|task| self.task(task))
+            .and_then(|task| self.world.task(task))
             .filter(|task| task.state == TaskState::Done);
         let intake = matches!(verb, Some(Verb::Intake(_))) && applied;
         let lone = intake
             && puts.iter().any(|key| matches!(key, Key::Event(_)))
             && self.scan(RecordKind::Task).is_empty();
-        let positions: Vec<_> = self
-            .positions(call)
-            .into_iter()
-            .map(|(source, now)| {
-                let delivered = call.method != Method::Ack && self.delivered(&source, now);
-                (source, now, delivered)
-            })
-            .collect();
+        positions.retain(|(source, then)| {
+            if !applied && !acked {
+                return false;
+            }
+            let now = self.position(source, call.method);
+            *then < now
+                && (acked || usize::try_from(now).is_ok_and(|n| n <= self.world.pushed_on(source)))
+        });
+        let carries_step_work = match verb {
+            Some(Verb::CommitStep { waits, destinations, .. }) if first => puts.iter().any(|key| match key {
+                Key::Wait(id) => waits.contains(id),
+                Key::Operation(_) if !destinations.is_empty() => matches!(self.world.read(key), Some(Record::Operation(op)) if Some(op.task) == lease_task && destinations.contains(&op.destination)),
+                _ => false,
+            }),
+            _ => false,
+        };
         let (fence, rules) = {
             let mut core = self.core();
             core.plan.outcome(slot, outcome);
@@ -1052,20 +1162,13 @@ impl Engine for Run {
                 core.count(witness::APPLIED_UNAVAILABLE);
             }
             core.committed[at] = applied;
-            let earlier = std::mem::take(&mut core.positions[at]);
-            for (source, now, delivered) in positions {
-                let moved = earlier
-                    .iter()
-                    .any(|(seen, then)| *seen == source && *then < now);
-                if !moved || !matches!(outcome, Outcome::Done) {
-                    continue;
-                }
-                if call.method == Method::Ack {
+            for (source, _) in positions {
+                if acked {
                     core.count(witness::ROW_1_ACKED);
                     if core.lost_acks.remove(&source) {
                         core.count(witness::ACK_AGAIN);
                     }
-                } else if delivered {
+                } else {
                     core.count(witness::ROW_1_STORED);
                 }
             }
@@ -1103,34 +1206,30 @@ impl Engine for Run {
                 self.judged(changed, None, Rules::default());
                 return;
             };
-            let first = applied && flight.applied == 0;
-            flight.applied = flight.applied.saturating_add(u32::from(applied));
+            flight.has_applied |= applied;
             let fenced_out = matches!(outcome, Outcome::Refused(CommitError::Fenced(_)));
             let stale = flight.stale;
             let mark = flight.mark.clone();
             let start = flight.start.clone();
             let mut rules = Rules::default();
+            if applied && !first && call.fences.is_empty() {
+                rules.opened.clone_from(&flight.opened);
+            }
             match &mark.verb {
-                Verb::CommitStep {
-                    waits,
-                    destinations,
-                    ..
-                } if first => {
-                    let carried = |key: &Key| {
-                        matches!(key, Key::Wait(id) if waits.contains(id))
-                            || matches!(key, Key::Operation(_)) && !destinations.is_empty()
-                    };
-                    if puts.iter().any(carried) {
+                Verb::CommitStep { .. } if first => {
+                    if carries_step_work {
                         core.count(witness::ROW_2);
                     }
                     rules.step = Some(mark.clone());
                 }
                 Verb::RegisterWait(correlation)
-                    if applied && puts.contains(&Key::Wait(*correlation)) =>
+                    if first && puts.contains(&Key::Wait(*correlation)) =>
                 {
                     rules.registration = start.map(|start| (mark.clone(), start));
                 }
-                Verb::CancelTask(_) if first => core.count(witness::ROW_14),
+                Verb::CancelTask(_) if applied && flight.commit_attempts == 1 => {
+                    core.count(witness::ROW_14)
+                }
                 _ => {}
             }
             if fenced_out && stale {
@@ -1146,7 +1245,8 @@ impl Engine for Run {
             return;
         }
         let stale = lease.is_some_and(|lease| {
-            self.task(lease.task)
+            self.world
+                .task(lease.task)
                 .is_none_or(|task| task.fencing_token != lease.token)
         });
         let mut core = self.core();
@@ -1157,7 +1257,9 @@ impl Engine for Run {
                 lease: lease.cloned(),
             },
             start: core.last.clone(),
-            applied: 0,
+            has_applied: false,
+            opened: Vec::new(),
+            commit_attempts: 0,
             stale,
         };
         core.flights.insert(slot, flight);
@@ -1287,11 +1389,16 @@ pub fn evaluate(report: &mut Report, ordinal: u64, point: &Point<'_>) -> bool {
         Point::Probe { at, source, answer } => (*at, i5_e(at, source, answer)),
         Point::End { last, expected } => (*last, check_end(last, expected)),
     };
-    let end = matches!(point, Point::End { .. });
-    fold(report, ordinal, at, tally, end)
+    fold(report, ordinal, at, tally, Some(point))
 }
 
-fn fold(report: &mut Report, ordinal: u64, at: &Snapshot, tally: Tally, end: bool) -> bool {
+fn fold(
+    report: &mut Report,
+    ordinal: u64,
+    at: &Snapshot,
+    tally: Tally,
+    point: Option<&Point<'_>>,
+) -> bool {
     add_all(&mut report.premises, tally.premises);
     add_all(&mut report.accepted, tally.accepted);
     let Some(first) = tally.violations.first() else {
@@ -1300,7 +1407,7 @@ fn fold(report: &mut Report, ordinal: u64, at: &Snapshot, tally: Tally, end: boo
     if report.failure.is_some() {
         return true;
     }
-    let id = if end {
+    let id = if matches!(point, Some(Point::End { .. })) {
         let mut clauses: Vec<String> = Vec::new();
         let own = tally
             .violations
@@ -1329,7 +1436,13 @@ fn fold(report: &mut Report, ordinal: u64, at: &Snapshot, tally: Tally, end: boo
                 .records()
                 .get(key)
                 .map_or_else(|| format!("{key:?} absent"), |held| format!("{held:?}")),
-            Concern::Source(source) => format!("{:?}", at.sources().get(source)),
+            Concern::Source(source) => match point {
+                Some(Point::Probe { answer, .. }) => format!(
+                    "source: {source:?}, answer: {answer:?}, cursor: {:?}",
+                    at.cursor(source.clone())
+                ),
+                _ => format!("{:?}", at.sources().get(source)),
+            },
             Concern::Delivery(delivery) => format!("{delivery:?}"),
             Concern::Planned(ordinal) => format!("planned task {ordinal}"),
         };
