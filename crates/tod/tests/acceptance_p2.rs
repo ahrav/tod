@@ -1,5 +1,7 @@
 //! The `p2` tests exercise the producer-to-kernel hand-over through the spool, the SQLite record store and the
-//! local blob store. Run one case with `cargo test -p tod --test acceptance_p2 -- acceptance::p2::<case> --exact`.
+//! local blob store. Run one case with
+//! `TOD_SEED=<seed> cargo test -p tod --test acceptance_p2 -- acceptance::p2::<case> --exact`, where `TOD_SEED` is
+//! a decimal u64 that defaults to 0. The filter `acceptance::p2::` selects the two hand-over cases.
 #![cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 
 #[path = "../../tod-intake-spool/tests/support/kill.rs"]
@@ -38,7 +40,8 @@ mod bounds {
     use tod_core::ports::intake::Arrival;
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
     use tod_core::records::{
-        CancelRule, CompartmentId, Key, Serves, Task, TaskId, Timestamp, Trigger, Wait,
+        CancelRule, CompartmentId, ContentHash, DeliveryId, Event, EventId, Key, Serves, SourceId,
+        Task, TaskId, Timestamp, Trigger, Wait,
     };
     use tod_intake_spool::IntakeSpool;
     use tod_kernel::Kernel;
@@ -46,7 +49,17 @@ mod bounds {
 
     use crate::kill::{self, Draws};
     use crate::seam::{self, Seam};
-    use crate::shared::{Case, HOUR, entropy, register, source, worker};
+    use crate::shared::{Case, HOUR, entropy, register, source, spool_time, worker};
+
+    fn stored(records: &SqliteStore, id: EventId) -> (Event, u64) {
+        let row = records.get(&Key::Event(id)).expect("a read of the event");
+        let row = row.expect("the event is stored");
+        let version = row.version();
+        let Record::Event(event) = row.into_record() else {
+            panic!("an event under an event key");
+        };
+        (event, version)
+    }
 
     fn wait(
         records: &SqliteStore,
@@ -84,19 +97,20 @@ mod bounds {
     fn the_largest_arrival_append_takes_is_taken_in_and_bound() {
         let seed = kill::seed();
         let mut draws = Draws::new(seed);
-        let arrival = crate::burst::largest(&mut draws, false);
+        let arrival = crate::burst::largest(&mut draws);
+        let now = Timestamp::from_millis(spool_time(&mut draws));
+        let (scope, task) = (u128::from(draws.next()), u128::from(draws.next()));
         let case = Case::new("bounds");
-        let now = Timestamp::from_millis(draws.within(1_690_000_000_000, 1_790_000_000_000));
         let spool = Arc::new(IntakeSpool::create(&case.spool, now).expect("the spool is made"));
-        let ci = source(&"s".repeat(256));
+        let ci = source(&"s".repeat(SourceId::MAX_LEN));
         spool
             .append(&ci, &arrival)
             .expect("append takes the arrival");
         let made = stores::create(&case.root).expect("both stores are made");
         let records = Arc::new(made.records);
         let blobs = Arc::new(made.blobs);
-        let compartment = register(&records, &ci, u128::from(draws.next()));
-        let waiting = wait(&records, &arrival, compartment, u128::from(draws.next()));
+        let compartment = register(&records, &ci, scope);
+        let waiting = wait(&records, &arrival, compartment, task);
         let seam = Seam::child(None);
         let ports = seam::ports(
             &seam,
@@ -110,18 +124,38 @@ mod bounds {
         let [event] = outcome.stored[..] else {
             panic!("one stored event: {outcome:?}");
         };
+        let (taken_in, version) = stored(&records, event);
+        let delivery = DeliveryId::new(ci.clone(), arrival.key().clone());
+        let fields = (
+            &taken_in.delivery_id,
+            &taken_in.kind,
+            &taken_in.subjects[..],
+            taken_in.correlation_id,
+            taken_in.task,
+        );
+        let expected = (
+            &delivery,
+            arrival.kind(),
+            arrival.subjects(),
+            arrival.correlation_id(),
+            None,
+        );
+        assert_eq!(fields, expected, "intake keeps the arrival's fields");
+        let reference = (taken_in.payload_hash, taken_in.compartment);
+        let hash = ContentHash::of(arrival.payload());
+        assert_eq!(reference, (hash, compartment), "the payload's reference");
         let task = kernel.bind(event).expect("the binding commits");
-        let row = records
-            .get(&Key::Event(event))
-            .expect("a read of the event");
-        let Some(Record::Event(stored)) = row.map(|row| row.into_record()) else {
-            panic!("the event is stored");
-        };
         assert_eq!(task, Some(waiting), "the binding names the waiting task");
-        assert_eq!(stored.task, task, "the event is bound to its task");
-        let hash = stored.payload_hash;
+        let (bound, moved) = stored(&records, event);
+        assert!(moved > version, "the binding writes the event");
+        let mut expected = taken_in;
+        expected.task = task;
+        assert_eq!(
+            bound, expected,
+            "the binding changes the event's task alone"
+        );
         let payload = blobs
-            .get(compartment, &hash)
+            .get(bound.compartment, &bound.payload_hash)
             .expect("a read of the payload");
         assert_eq!(
             payload.as_deref(),

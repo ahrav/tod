@@ -1,8 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use tod::stores::{self, RECORDS};
 use tod_blob_fs::FsBlobStore;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::{Arrival, Intake};
@@ -16,8 +15,8 @@ use tod_store_sqlite::SqliteStore;
 use crate::kill::{self, Child, Draws, Tally};
 use crate::seam::{self, Cut, Seam};
 use crate::shared::{
-    Case, HOUR, Held, Ledger, Oracle, SPOOL, STORES, bundle, cursor, entropy, firsts, producer,
-    register, source, view, worker,
+    Case, HOUR, Held, Ledger, Oracle, SPOOL, STORES, bundle, count, cursor, entropy, events,
+    payloads, producer, register, source, spool_time, view, worker,
 };
 
 struct Plan {
@@ -27,12 +26,13 @@ struct Plan {
     repeats: usize,
     planned: Vec<Arrival>,
     window: Vec<Arrival>,
+    scope: u128,
 }
 
 impl Plan {
     fn draw(seed: u64) -> Self {
         let mut draws = Draws::new(seed);
-        let now = draws.within(1_690_000_000_000, 1_790_000_000_000);
+        let now = spool_time(&mut draws);
         let max = draws.count(2, 4);
         let repeats = draws.count(1, 2);
         let fits: Vec<usize> = (5..=8)
@@ -54,7 +54,7 @@ impl Plan {
                 let from = found.expect("the original stands in the list") + 1;
                 list.insert(draws.count(from, list.len()), original);
             }
-            if chunks_hold_new(&list, max) {
+            if chunks_hold_new(&list, max) && crosses(&list, max) {
                 break list;
             }
         };
@@ -67,6 +67,11 @@ impl Plan {
             chunks_hold_new(&planned, max),
             "each chunk holds a new delivery id"
         );
+        assert!(
+            crosses(&planned, max),
+            "a repeat stands in a later chunk than its original"
+        );
+        let scope = u128::from(Draws::new(seed ^ 0xc075).next()) << 64 | 1;
         Self {
             now,
             max,
@@ -74,13 +79,14 @@ impl Plan {
             repeats,
             planned,
             window,
+            scope,
         }
     }
 }
 
 fn rows_through(case: &Case, source: &SourceId, through: Position) -> i64 {
     let flags =
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let path = case.spool.join(tod_intake_spool::FILE_NAME);
     let connection =
         rusqlite::Connection::open_with_flags(path, flags).expect("open the spool file");
@@ -105,22 +111,36 @@ fn chunks_hold_new(list: &[Arrival], max: usize) -> bool {
     })
 }
 
+fn crosses(list: &[Arrival], max: usize) -> bool {
+    list.iter().enumerate().any(|(at, arrival)| {
+        let original = list.iter().position(|other| other.key() == arrival.key());
+        original.is_some_and(|original| original / max < at / max)
+    })
+}
+
 fn child(role: &str, plan: &Plan, ci: &SourceId, seed: u64) -> ! {
     let dir = kill::dir();
     let words: Vec<&str> = role.split(' ').collect();
-    let number = |at: usize| -> usize { words[at].parse().expect("a number in the role") };
-    match words[0] {
-        "produce" => {
+    let number = |word: &str| -> usize { word.parse().expect("a number in the role") };
+    let ordinal = |word: &str| -> u64 { word.parse().expect("a kernel's ordinal in the role") };
+    match words[..] {
+        ["produce"] => {
             let planned = plan
                 .planned
                 .iter()
                 .map(|arrival| (ci.clone(), arrival.clone()));
             producer(&dir, &planned.collect::<Vec<_>>())
         }
-        "window" => producer(&dir, &[(ci.clone(), plan.window[number(1)].clone())]),
-        "kernel" => {
-            let armed = (words[2] != "none").then(|| (Cut::parse(words[2]), number(3)));
-            kernel(&dir, number(1) as u64, armed, plan, ci, seed)
+        ["window", index] => {
+            let bundle = plan.window.get(number(index)).expect("a window bundle");
+            producer(&dir, &[(ci.clone(), bundle.clone())])
+        }
+        ["kernel", at, "none"] => kernel(&dir, ordinal(at), None, plan, ci, seed),
+        ["kernel", at, cut, armed] => {
+            let armed = number(armed);
+            assert!(armed >= 1, "a cut's ordinal counts from 1 in {role}");
+            let armed = Some((Cut::parse(cut), armed));
+            kernel(&dir, ordinal(at), armed, plan, ci, seed)
         }
         _ => panic!("an unknown role {role}"),
     }
@@ -134,7 +154,7 @@ fn kernel(
     ci: &SourceId,
     seed: u64,
 ) -> ! {
-    let stores = stores::open(&dir.join(STORES)).expect("the kernel opens the stores");
+    let stores = tod::stores::open(&dir.join(STORES)).expect("the kernel opens the stores");
     let spool = IntakeSpool::open(&dir.join(SPOOL)).expect("the kernel opens the spool");
     let seam = Seam::child(armed);
     let stream = entropy(seed, ordinal);
@@ -149,6 +169,7 @@ fn kernel(
     ));
     kill::block()
 }
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
     Read,
@@ -184,7 +205,7 @@ struct Run<'a> {
     spool: IntakeSpool,
     records: SqliteStore,
     blobs: FsBlobStore,
-    compartment: CompartmentId,
+    compartments: BTreeMap<SourceId, CompartmentId>,
     ledger: Ledger,
     oracle: Oracle,
     tally: Tally,
@@ -211,7 +232,7 @@ impl Run<'_> {
 
     fn chunk(&self) -> Chunk {
         let list = self.ledger.deliveries(&self.ci);
-        let from = list.partition_point(|(at, _)| *at <= self.position.get());
+        let from = count(list, self.position);
         let taken = &list[from..(from + self.plan.max).min(list.len())];
         let mut seen = self.stored.clone();
         let fresh = taken
@@ -221,7 +242,7 @@ impl Run<'_> {
         let (last, _) = taken.last().expect("a chunk holds a delivery");
         Chunk {
             p0: self.position,
-            p1: crate::shared::at(*last),
+            p1: Position::new(*last).expect("a reported position"),
             taken: taken.len(),
             new,
         }
@@ -243,33 +264,42 @@ impl Run<'_> {
             self.ledger
                 .produce(self.test, &role, self.case, &deliveries);
             self.windows += 1;
-            let view = view(&self.records, &self.spool, &self.ledger);
+            let snapshot = view(&self.records, &self.spool, &self.ledger);
             self.oracle
-                .judge(&view, &format!("the producer's end at {site}"));
+                .judge(&snapshot, &format!("the producer's end at {site}"));
         }
         child.kill(&site);
         self.tally.killed += 1;
         self.check(chunk, row, &site);
         self.tally.checked += 1;
     }
+
     fn check(&mut self, chunk: &Chunk, row: Row, site: &str) {
         let ci = &self.ci;
+        let committed = matches!(row, Row::Commit | Row::Ack);
         let acked = if row == Row::Ack {
             chunk.p1
         } else {
             self.acked
         };
         assert_eq!(self.spool.acked(ci), Ok(acked), "acked after {site}");
-        assert_eq!(
+        let after = self.ledger.after(ci, acked);
+        let (last, _) = self
+            .ledger
+            .deliveries(ci)
+            .last()
+            .expect("a reported delivery");
+        let last = Position::new(*last).expect("a reported position");
+        let rows = (
             rows_through(self.case, ci, acked),
-            0,
-            "no row at or below acked after {site}"
+            rows_through(self.case, ci, last),
         );
+        let retained = i64::try_from(after.len()).expect("a count below 2^63");
+        assert_eq!(rows, (0, retained), "the spool's rows after {site}");
         let batch = self
             .spool
-            .read(ci, Position::START, usize::MAX)
-            .expect("a whole read");
-        let after = self.ledger.after(ci, acked);
+            .read(ci, Position::START, after.len() + 1)
+            .expect("a read of the spool");
         assert_eq!(
             batch.arrivals(),
             &after[..],
@@ -277,10 +307,7 @@ impl Run<'_> {
         );
         let (stored, version) = cursor(&self.records, ci);
         let mut keys = self.stored.clone();
-        if let Row::Read | Row::Put(_) = row {
-            let found = (stored.position, version);
-            assert_eq!(found, (chunk.p0, self.version), "the cursor after {site}");
-        } else {
+        if committed {
             assert_eq!(stored.position, chunk.p1, "the cursor after {site}");
             assert!(
                 !chunk.new.is_empty(),
@@ -295,78 +322,56 @@ impl Run<'_> {
                 "the commit moved the cursor after {site}"
             );
             keys.extend(chunk.new.iter().map(|arrival| arrival.key().clone()));
+        } else {
+            let found = (stored.position, version);
+            assert_eq!(found, (chunk.p0, self.version), "the cursor after {site}");
         }
-        let view = view(&self.records, &self.spool, &self.ledger);
-        let found: BTreeSet<DeliveryKey> = view
-            .events
-            .iter()
+        let snapshot = view(&self.records, &self.spool, &self.ledger);
+        let found: BTreeSet<DeliveryKey> = events(&snapshot)
             .map(|event| event.delivery_id.key().clone())
             .collect();
         assert_eq!(
-            (&found, view.events.len()),
+            (&found, events(&snapshot).count()),
             (&keys, keys.len()),
             "the events after {site}"
         );
-        let read = |hash: &ContentHash| self.blobs.get(self.compartment, hash).expect("a read");
-        let puts = match row {
-            Row::Read => Some(0),
-            Row::Put(puts) => Some(puts),
-            Row::Commit | Row::Ack => None,
-        };
-        if let Some(puts) = puts {
-            for arrival in &chunk.new[puts..] {
-                let bytes = read(&ContentHash::of(arrival.payload()));
-                assert_eq!(bytes, None, "a payload not yet put after {site}");
-            }
-            for arrival in &chunk.new[..puts] {
-                let bytes = read(&ContentHash::of(arrival.payload()));
-                assert_eq!(
-                    bytes.as_deref(),
-                    Some(arrival.payload()),
-                    "a put payload after {site}"
-                );
-            }
-        }
-        if let Row::Commit | Row::Ack = row {
-            let deliveries = self.ledger.deliveries(ci).to_vec();
-            let firsts = firsts(&deliveries);
-            for event in &view.events {
-                let first = firsts
-                    .iter()
-                    .find(|arrival| arrival.key() == event.delivery_id.key());
-                let payload = first.expect("a reported delivery").payload();
-                let hash = ContentHash::of(payload);
-                assert_eq!(
-                    event.payload_hash, hash,
-                    "the hash of the first delivery after {site}"
-                );
-                let fresh = chunk
-                    .new
-                    .iter()
-                    .any(|arrival| arrival.key() == event.delivery_id.key());
-                if fresh {
-                    assert_eq!(
-                        event.status,
-                        EventStatus::Pending,
-                        "a new event after {site}"
-                    );
-                }
-                {
-                    let bytes = read(&hash);
-                    assert_eq!(
-                        bytes.as_deref(),
-                        Some(payload),
-                        "a stored payload after {site}"
-                    );
+        if committed {
+            for event in events(&snapshot) {
+                let key = event.delivery_id.key();
+                if chunk.new.iter().any(|arrival| arrival.key() == key) {
+                    let status = event.status;
+                    assert_eq!(status, EventStatus::Pending, "a new event after {site}");
                 }
             }
+            payloads(
+                &snapshot,
+                &self.ledger,
+                &self.blobs,
+                &self.compartments,
+                site,
+            );
             self.stored = keys;
             self.position = chunk.p1;
             self.version = version;
             self.checked_at = stored.checked_at;
+        } else {
+            let puts = if let Row::Put(puts) = row { puts } else { 0 };
+            let compartment = self.compartments[ci];
+            let read = |arrival: &Arrival| {
+                let hash = ContentHash::of(arrival.payload());
+                self.blobs.get(compartment, &hash).expect("a read")
+            };
+            for arrival in &chunk.new[puts..] {
+                assert_eq!(read(arrival), None, "a payload not yet put after {site}");
+            }
+            for arrival in &chunk.new[..puts] {
+                let bytes = read(arrival);
+                let put = bytes.as_deref();
+                assert_eq!(put, Some(arrival.payload()), "a put payload after {site}");
+            }
         }
         self.acked = acked;
-        self.oracle.judge(&view, site);
+        self.oracle.judge(&snapshot, site);
     }
 
     fn take(&mut self, chunk: &Chunk) {
@@ -389,8 +394,22 @@ impl Run<'_> {
         self.returned += duplicates;
         if chunk.p1 == chunk.p0 {
             assert_eq!(duplicates, 0, "an empty read returns no duplicate");
-            let view = view(&self.records, &self.spool, &self.ledger);
-            self.oracle.judge(&view, &site);
+            let (cursor, version) = cursor(&self.records, &self.ci);
+            let found = (cursor.position, version);
+            let expected = (chunk.p0, self.version + 1);
+            assert_eq!(found, expected, "the empty read commits the cursor once");
+            let good = cursor.checked_at.is_some() && cursor.last_failure.is_none();
+            let later = cursor.checked_at >= self.checked_at;
+            assert!(good && later, "a good check, no older, after {site}");
+            let snapshot = view(&self.records, &self.spool, &self.ledger);
+            payloads(
+                &snapshot,
+                &self.ledger,
+                &self.blobs,
+                &self.compartments,
+                &site,
+            );
+            self.oracle.judge(&snapshot, &site);
         } else {
             self.check(chunk, Row::Ack, &site);
         }
@@ -407,13 +426,9 @@ pub fn run(test: &str) {
     let case = Case::new("cuts");
     let now = Timestamp::from_millis(plan.now);
     let spool = IntakeSpool::create(&case.spool, now).expect("the spool is made");
-    let made = stores::create(&case.root).expect("both stores are made");
-    drop(made.records);
     let held = Held::new(tod_store_sqlite::system_clock().as_millis() - HOUR);
-    let records = SqliteStore::open(&case.root.join(RECORDS), held.clock());
-    let records = records.expect("the record store opens");
-    let mut draws = Draws::new(seed ^ 0xc075);
-    let compartment = register(&records, &ci, u128::from(draws.next()) << 64 | 1);
+    let (records, blobs) = case.stores(&held);
+    let compartment = register(&records, &ci, plan.scope);
     let (_, version) = cursor(&records, &ci);
     let acked = spool.acked(&ci).expect("the spool's acked");
     let chunks = plan.planned.len() / plan.max;
@@ -425,8 +440,8 @@ pub fn run(test: &str) {
         case: &case,
         spool,
         records,
-        blobs: made.blobs,
-        compartment,
+        blobs,
+        compartments: BTreeMap::from([(ci.clone(), compartment)]),
         ledger: Ledger::default(),
         oracle: Oracle::default(),
         tally: Tally {

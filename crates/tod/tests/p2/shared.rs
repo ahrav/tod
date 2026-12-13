@@ -1,20 +1,23 @@
+//! Both hand-over cases use the case directory, held clock, producer children, reported-position ledger,
+//! snapshot and oracle defined here.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tod::stores::{BLOBS, RECORDS};
+use tod::stores::{self, BLOBS, RECORDS};
+use tod_blob_fs::FsBlobStore;
+use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::failure_bundles::{BundleKey, FailureBundle};
 use tod_core::ports::intake::Arrival;
-use tod_core::ports::record_store::{
-    Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
-};
+use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::predicates::{
     DestinationLog, Snapshot, SourceLog, Tally, end_intake, i1_a, i1_b, i5_e,
 };
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DeliveryKey, Event, Locator, Position, Scope, ScopeId,
-    SourceCursor, SourceId, Timestamp, WorkerId,
+    Authority, Budget, CompartmentId, ContentHash, Cost, DeliveryKey, Event, Locator, Position,
+    Scope, ScopeId, SourceCursor, SourceId, Timestamp, WorkerId,
 };
 use tod_core::verbs::IntakeHealth;
 use tod_intake_spool::IntakeSpool;
@@ -32,8 +35,14 @@ pub fn source(name: &str) -> SourceId {
     SourceId::new(name).expect("a valid source")
 }
 
-pub fn at(value: u64) -> Position {
-    Position::new(value).expect("a position above 0")
+/// Spool creation times range from 1_690_000_000_000 to 1_790_000_000_000 milliseconds inclusive.
+pub fn spool_time(draws: &mut Draws) -> u64 {
+    draws.within(1_690_000_000_000, 1_790_000_000_000)
+}
+
+/// Minted ids use this draw as their random component.
+pub fn id(draws: &mut Draws) -> u128 {
+    u128::from(draws.next()) << 64 | u128::from(draws.next())
 }
 
 pub fn entropy(seed: u64, ordinal: u64) -> u64 {
@@ -65,6 +74,14 @@ impl Case {
 
     pub fn dir(&self) -> &Path {
         self.scratch.path()
+    }
+
+    /// Reopening the record store on `held` lets the case control the time the parent's handle reads.
+    pub fn stores(&self, held: &Held) -> (SqliteStore, FsBlobStore) {
+        let made = stores::create(&self.root).expect("both stores are made");
+        drop(made.records);
+        let records = SqliteStore::open(&self.root.join(RECORDS), held.clock());
+        (records.expect("the record store opens"), made.blobs)
     }
 
     pub fn remove(mut self, compartments: &[CompartmentId]) {
@@ -189,17 +206,26 @@ impl Ledger {
 
     pub fn through(&self, source: &SourceId, through: Position) -> &[(u64, Arrival)] {
         let list = self.deliveries(source);
-        &list[..list.partition_point(|(at, _)| *at <= through.get())]
+        &list[..count(list, through)]
     }
 
     pub fn after(&self, source: &SourceId, through: Position) -> Vec<Arrival> {
         let list = self.deliveries(source);
-        let from = list.partition_point(|(at, _)| *at <= through.get());
-        list[from..]
+        list[count(list, through)..]
             .iter()
             .map(|(_, arrival)| arrival.clone())
             .collect()
     }
+}
+
+/// `count` requires `list` in rising position order, as the ledger keeps it.
+pub fn count(list: &[(u64, Arrival)], through: Position) -> usize {
+    list.partition_point(|(at, _)| *at <= through.get())
+}
+
+pub fn first<'a>(list: &'a [(u64, Arrival)], key: &DeliveryKey) -> Option<&'a Arrival> {
+    let found = list.iter().find(|(_, arrival)| arrival.key() == key);
+    found.map(|(_, arrival)| arrival)
 }
 
 /// `firsts` returns the first arrival for each distinct key, in order of first position.
@@ -210,46 +236,82 @@ pub fn firsts(deliveries: &[(u64, Arrival)]) -> Vec<&Arrival> {
         .filter(|arrival| seen.insert(arrival.key()))
         .collect()
 }
-pub struct View {
-    pub snapshot: Snapshot,
-    pub rows: Vec<Versioned>,
-    pub events: Vec<Event>,
+/// `events` preserves separate event records with the same delivery id.
+pub fn events(snapshot: &Snapshot) -> impl Iterator<Item = &Event> {
+    let records = snapshot.records().values();
+    records.filter_map(|row| match row.record() {
+        Record::Event(event) => Some(event),
+        _ => None,
+    })
 }
 
-/// Each `SourceLog` expresses progress in ledger entries: its stored and acknowledged lengths count entries
-/// through the source cursor and `spool.acked(source)`, respectively.
-pub fn view(records: &SqliteStore, spool: &IntakeSpool, ledger: &Ledger) -> View {
+/// Each `SourceLog` counts ledger entries through the source cursor for its stored length and through
+/// `spool.acked(source)` for its acknowledged length. `view` reads the record store and the spool one after the
+/// other, so its caller keeps both still while it reads, with every completed append in the ledger.
+pub fn view(records: &SqliteStore, spool: &IntakeSpool, ledger: &Ledger) -> Snapshot {
     let at = records.now().expect("the store's time");
     let scans = RecordKind::ALL
         .into_iter()
         .map(|kind| records.scan(kind).expect("a scan"));
-    let rows: Vec<Versioned> = scans.flatten().collect();
-    let mut events = Vec::new();
+    let rows: Vec<_> = scans.flatten().collect();
     let mut cursors = BTreeMap::new();
     for row in &rows {
-        match row.record() {
-            Record::Event(event) => events.push(event.clone()),
-            Record::SourceCursor(cursor) => {
-                cursors.insert(cursor.source.clone(), cursor.position);
-            }
-            _ => {}
+        if let Record::SourceCursor(cursor) = row.record() {
+            cursors.insert(cursor.source.clone(), cursor.position);
         }
     }
     let logs = ledger.0.iter().map(|(source, list)| {
-        let stored = cursors.get(source).copied().unwrap_or(Position::START);
+        let stored = *cursors
+            .get(source)
+            .expect("a cursor for each ledger source");
         let acked = spool.acked(source).expect("the spool's acked");
-        let count = |through: Position| list.partition_point(|(at, _)| *at <= through.get());
+        let reported = |position: Position| list.iter().any(|(at, _)| *at == position.get());
+        let legal = stored == Position::START || reported(stored);
+        assert!(
+            legal,
+            "{source:?}'s cursor at {stored:?} is a reported position"
+        );
+        let base = list.first().is_some_and(|(at, _)| acked.get() < *at);
+        assert!(
+            base || reported(acked),
+            "{source:?}'s acked {acked:?} is reported"
+        );
         let keys = list
             .iter()
             .map(|(_, arrival)| arrival.key().clone())
             .collect();
-        SourceLog::new(source.clone(), keys, count(stored), count(acked))
+        SourceLog::new(
+            source.clone(),
+            keys,
+            count(list, stored),
+            count(list, acked),
+        )
     });
-    let snapshot = Snapshot::new(at, rows.clone(), logs, Vec::<DestinationLog>::new());
-    View {
-        snapshot,
-        rows,
-        events,
+    Snapshot::new(at, rows, logs, Vec::<DestinationLog>::new())
+}
+
+/// `payloads` reads the referenced bytes through `blobs` and checks them against the first reported payload of
+/// the event's delivery key.
+pub fn payloads(
+    snapshot: &Snapshot,
+    ledger: &Ledger,
+    blobs: &FsBlobStore,
+    compartments: &BTreeMap<SourceId, CompartmentId>,
+    site: &str,
+) {
+    for event in events(snapshot) {
+        let source = event.delivery_id.source();
+        let list = ledger.deliveries(source);
+        let found = first(list, event.delivery_id.key()).expect("a reported delivery");
+        let hash = ContentHash::of(found.payload());
+        let expected = (hash, compartments[source]);
+        let named = (event.payload_hash, event.compartment);
+        assert_eq!(named, expected, "the event's payload reference at {site}");
+        let bytes = blobs
+            .get(event.compartment, &event.payload_hash)
+            .expect("a read of the payload");
+        let read = bytes.as_deref();
+        assert_eq!(read, Some(found.payload()), "a stored payload at {site}");
     }
 }
 
@@ -266,23 +328,29 @@ impl Oracle {
         self.0 = std::mem::take(&mut self.0).join(tally);
     }
 
-    pub fn judge(&mut self, view: &View, site: &str) {
-        self.take(i1_a(&view.snapshot).join(i1_b(&view.snapshot)), site);
+    pub fn judge(&mut self, snapshot: &Snapshot, site: &str) {
+        self.take(i1_a(snapshot).join(i1_b(snapshot)), site);
         let mut seen = BTreeSet::new();
-        for event in &view.events {
+        for event in events(snapshot) {
             let first = seen.insert(&event.delivery_id);
             assert!(first, "a second event of {:?} at {site}", event.delivery_id);
         }
     }
 
-    pub fn probe(&mut self, view: &View, source: &SourceId, answer: &IntakeHealth, site: &str) {
-        self.judge(view, site);
-        self.take(i5_e(&view.snapshot, source, answer), site);
+    pub fn probe(
+        &mut self,
+        snapshot: &Snapshot,
+        source: &SourceId,
+        answer: &IntakeHealth,
+        site: &str,
+    ) {
+        self.judge(snapshot, site);
+        self.take(i5_e(snapshot, source, answer), site);
     }
 
-    pub fn end(&mut self, view: &View, site: &str) {
-        self.judge(view, site);
-        self.take(end_intake(&view.snapshot), site);
+    pub fn end(&mut self, snapshot: &Snapshot, site: &str) {
+        self.judge(snapshot, site);
+        self.take(end_intake(snapshot), site);
     }
 
     pub fn close(&self, functions: &[&str]) {
@@ -291,8 +359,4 @@ impl Oracle {
             assert!(count > 0, "{function} counts a premise over the case");
         }
     }
-}
-
-pub fn key(text: &str) -> DeliveryKey {
-    DeliveryKey::new(text).expect("a valid key")
 }

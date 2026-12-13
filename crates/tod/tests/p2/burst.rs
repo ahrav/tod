@@ -1,14 +1,16 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use tod::stores::{self, RECORDS};
+use tod::stores::BLOBS;
 use tod_blob_fs::FsBlobStore;
-use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::intake::Arrival;
-use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+use tod_core::ports::intake::{Arrival, COMMIT_BOUND};
+use tod_core::ports::record_store::{
+    Expect, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
+};
+use tod_core::predicates::Snapshot;
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventKind,
-    EventStatus, MAX_BODY_LEN, SourceId, SubjectId, TaskId, Timestamp,
+    CompartmentId, CorrelationId, DeliveryId, DeliveryKey, Event, EventKind, EventStatus,
+    MAX_BODY_LEN, Position, SourceId, SubjectId, TaskId, Timestamp,
 };
 use tod_core::verbs::HealthState;
 use tod_intake_spool::{IntakeSpool, MAX_SUBJECTS};
@@ -18,11 +20,15 @@ use tod_store_sqlite::SqliteStore;
 use crate::kill::{self, Draws};
 use crate::seam::{self, Cut, Seam};
 use crate::shared::{
-    Case, HOUR, Held, Ledger, Oracle, View, bundle, cursor, entropy, firsts, key, producer,
-    register, source, view, worker,
+    Case, HOUR, Held, Ledger, Oracle, bundle, cursor, entropy, events, firsts, id, payloads,
+    producer, register, source, spool_time, view, worker,
 };
 
 const LARGE: usize = 1_000;
+const FIXTURE_PUTS: usize = 64;
+
+const _: () = assert!(COMMIT_BOUND == 30);
+const _: () = assert!(FIXTURE_PUTS <= TRANSACTION_BOUND);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Placement {
@@ -38,11 +44,7 @@ struct Plan {
     first: usize,
     third: usize,
     repeats: usize,
-    largest: Arrival,
-}
-
-fn id(draws: &mut Draws) -> u128 {
-    u128::from(draws.next()) << 64 | u128::from(draws.next())
+    scopes: [u128; 2],
 }
 
 fn insert_after(draws: &mut Draws, list: &mut Vec<Arrival>, from: usize, arrival: &Arrival) {
@@ -50,16 +52,15 @@ fn insert_after(draws: &mut Draws, list: &mut Vec<Arrival>, from: usize, arrival
     list.insert(at, arrival.clone());
 }
 
-/// `largest` exercises `append` with `MAX_BODY_LEN` payload bytes, `MAX_SUBJECTS` subjects, and a 256-byte key
-/// in one arrival.
-pub fn largest(draws: &mut Draws, with_task: bool) -> Arrival {
+/// `largest` exercises the payload, subject-count, key and kind limits in a single `Arrival` with a correlation
+/// id.
+pub fn largest(draws: &mut Draws) -> Arrival {
     let stamp = Timestamp::from_millis(draws.within(1, 1 << 40));
     let mut text = String::from("\u{7}\u{e9}");
-    while text.len() < 256 {
+    while text.len() < DeliveryKey::MAX_LEN {
         text.push(char::from(b'a' + (draws.next() % 26) as u8));
     }
-    assert_eq!(text.len(), 256, "the key holds 256 bytes");
-    let subjects = (0..MAX_SUBJECTS)
+    let subjects: Vec<SubjectId> = (0..MAX_SUBJECTS)
         .map(|_| SubjectId::mint(stamp, id(draws)).expect("a subject id"))
         .collect();
     let mut payload = Vec::with_capacity(MAX_BODY_LEN);
@@ -68,20 +69,27 @@ pub fn largest(draws: &mut Draws, with_task: bool) -> Arrival {
     }
     payload.truncate(MAX_BODY_LEN);
     let kind = EventKind::new(&"k".repeat(EventKind::MAX_LEN)).expect("a valid kind");
+    let dimensions = (
+        text.len(),
+        subjects.len(),
+        payload.len(),
+        kind.as_str().len(),
+    );
+    assert_eq!(
+        dimensions,
+        (256, 65_280, 1_048_576, 64),
+        "the arrival stands at the ticket's bounds"
+    );
     let correlation = CorrelationId::mint(stamp, id(draws)).expect("a correlation id");
-    let arrival =
-        Arrival::new(key(&text), kind, subjects, payload).with_correlation_id(correlation);
-    if !with_task {
-        return arrival;
-    }
-    arrival.with_task(TaskId::mint(stamp, id(draws)).expect("a task id"))
+    let key = DeliveryKey::new(&text).expect("a valid key");
+    Arrival::new(key, kind, subjects, payload).with_correlation_id(correlation)
 }
 
 impl Plan {
     fn draw(seed: u64) -> Self {
         use Placement::{AfterTheAck, InALaterRead, InTheRead};
         let mut draws = Draws::new(seed);
-        let now = draws.within(1_690_000_000_000, 1_790_000_000_000);
+        let now = spool_time(&mut draws);
         let distinct = draws.count(35, 60);
         let repeats = draws.count(4, 12);
         let tag = draws.next();
@@ -92,8 +100,6 @@ impl Plan {
         while placements.len() < repeats {
             placements.push([InTheRead, InALaterRead, AfterTheAck][draws.count(0, 2)]);
         }
-        // `window` counts distinct bundles in the first source's first read; `first` includes repeats in that
-        // read.
         let window = draws.count(1, (distinct - 33).min(15));
         let later = draws.count(31, distinct - window - 2);
         let tail = draws.count(0, later);
@@ -123,19 +129,23 @@ impl Plan {
             }
         }
         let first = a0.len();
-        assert!(first < 30, "the first call's max stands below 30");
+        assert!(first < COMMIT_BOUND, "the first call's max stands below 30");
         a0.extend(a_tail);
         let pending = a0.len() - first + a1.len();
-        let third = draws.count(31, pending);
-        let largest = largest(&mut draws, true);
+        let third = draws.count(COMMIT_BOUND + 1, pending - 1);
+        let stamp = Timestamp::from_millis(now);
+        let task = TaskId::mint(stamp, id(&mut draws)).expect("a task id");
+        let largest = largest(&mut draws).with_task(task);
+        let mut scope_draws = Draws::new(seed ^ 0x5c0e);
+        let scopes = [id(&mut scope_draws), id(&mut scope_draws)];
         Self {
             now,
             sources: [source("ci-alpha"), source("ci-beta")],
-            waves: [[a0, b0], [a1, b1], [Vec::new(), vec![largest.clone()]]],
+            waves: [[a0, b0], [a1, b1], [Vec::new(), vec![largest]]],
             first,
             third,
             repeats,
-            largest,
+            scopes,
         }
     }
 
@@ -146,36 +156,57 @@ impl Plan {
     }
 }
 
+#[derive(Default)]
+struct Books {
+    ledger: Ledger,
+    oracle: Oracle,
+    cuts: Vec<Cut>,
+}
+
 struct Watch {
     records: Arc<SqliteStore>,
     spool: Arc<IntakeSpool>,
-    books: Mutex<(Ledger, Oracle)>,
+    blobs: FsBlobStore,
+    compartments: BTreeMap<SourceId, CompartmentId>,
+    books: Mutex<Books>,
 }
 
 impl Watch {
-    fn with<T>(&self, body: impl FnOnce(&mut Ledger, &mut Oracle) -> T) -> T {
+    fn with<T>(&self, body: impl FnOnce(&mut Books) -> T) -> T {
         let mut books = self.books.lock().unwrap_or_else(PoisonError::into_inner);
-        let (ledger, oracle) = &mut *books;
-        body(ledger, oracle)
+        body(&mut books)
     }
 
-    fn view(&self) -> View {
-        self.with(|ledger, _| view(&self.records, &self.spool, ledger))
+    fn view(&self) -> Snapshot {
+        self.with(|books| view(&self.records, &self.spool, &books.ledger))
     }
 
-    fn judge(&self, site: &str) {
-        self.with(|ledger, oracle| oracle.judge(&view(&self.records, &self.spool, ledger), site));
+    fn cut(&self, cut: Cut, ordinal: usize, ok: bool) {
+        let site = format!("{} {ordinal}", cut.name());
+        assert!(ok, "the kernel's {site} returned an error");
+        self.with(|books| {
+            let snapshot = view(&self.records, &self.spool, &books.ledger);
+            books.oracle.judge(&snapshot, &site);
+            payloads(
+                &snapshot,
+                &books.ledger,
+                &self.blobs,
+                &self.compartments,
+                &site,
+            );
+            books.cuts.push(cut);
+        });
     }
 }
+
 struct Burst {
     plan: Plan,
     case: Case,
     watch: Arc<Watch>,
-    blobs: Arc<FsBlobStore>,
     held: Held,
     clock: u64,
     kernel: Kernel,
-    compartments: [CompartmentId; 2],
+    consumed: [usize; 2],
     duplicates: usize,
     created: BTreeMap<(SourceId, DeliveryKey), u64>,
     handled: bool,
@@ -189,64 +220,90 @@ impl Burst {
             if !deliveries.is_empty() {
                 let role = format!("produce {wave} {side}");
                 self.watch
-                    .with(|ledger, _| ledger.produce(test, &role, &self.case, &deliveries));
+                    .with(|books| books.ledger.produce(test, &role, &self.case, &deliveries));
             }
         }
+    }
+
+    fn unread(&self, side: usize) -> usize {
+        let source = &self.plan.sources[side];
+        let reported = self
+            .watch
+            .with(|books| books.ledger.deliveries(source).len());
+        reported - self.consumed[side]
     }
 
     fn call(&mut self, side: usize, max: usize) -> usize {
         self.clock += 1_000;
         self.held.set(self.clock);
-        let source = &self.plan.sources[side];
-        let outcome = self.kernel.intake(source, max).expect("intake answers");
+        let source = self.plan.sources[side].clone();
+        let site = format!("the call on {source:?} with max {max}");
+        let from = self.consumed[side];
+        let taken = max.min(self.unread(side));
+        self.watch.with(|books| books.cuts.clear());
+        let outcome = self.kernel.intake(&source, max).expect("intake answers");
+        let cuts = self.watch.with(|books| std::mem::take(&mut books.cuts));
+        let chunks = taken.div_ceil(COMMIT_BOUND) + usize::from(taken < max);
+        let expected: Vec<Cut> = (0..chunks).flat_map(|_| [Cut::Commit, Cut::Ack]).collect();
+        assert_eq!(
+            cuts, expected,
+            "a commit, then an ack, for each chunk of {site}"
+        );
+        let consumed = outcome.stored.len() + outcome.duplicates;
+        assert_eq!(consumed, taken, "the deliveries {site} consumes");
+        let last = (from + taken).checked_sub(1).expect("a consumed delivery");
+        let end = self
+            .watch
+            .with(|books| books.ledger.deliveries(&source)[last].0);
+        let end = Position::new(end).expect("a reported position");
+        let (stored, _) = cursor(&self.watch.records, &source);
+        let acked = self.watch.spool.acked(&source).expect("the spool's acked");
+        let found = (outcome.position, stored.position, acked);
+        assert_eq!(found, (end, end, end), "the positions after {site}");
+        self.consumed[side] = from + taken;
         self.checked[side] = Some(self.clock);
         self.duplicates += outcome.duplicates;
-        self.check(&format!("the call on {source:?} with max {max}"));
+        self.check(&site);
         for side in 0..2 {
             self.probe(side);
         }
-        outcome.stored.len() + outcome.duplicates
+        taken
     }
 
     /// `check` requires a one-to-one correspondence between stored events and distinct deliveries through each
     /// source's stored cursor.
     fn check(&mut self, site: &str) {
-        let view = self.watch.view();
-        let (mut events, mut repeats) = (0, 0);
-        for (side, source) in self.plan.sources.iter().enumerate() {
+        let snapshot = self.watch.view();
+        let (mut count, mut repeats) = (0, 0);
+        for source in &self.plan.sources {
             let (stored, _) = cursor(&self.watch.records, source);
             let taken = self
                 .watch
-                .with(|ledger, _| ledger.through(source, stored.position).to_vec());
+                .with(|books| books.ledger.through(source, stored.position).to_vec());
             let firsts = firsts(&taken);
             repeats += taken.len() - firsts.len();
-            events += firsts.len();
+            count += firsts.len();
             for arrival in firsts {
                 let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
-                let found: Vec<&Event> = view
-                    .events
-                    .iter()
+                let found: Vec<&Event> = events(&snapshot)
                     .filter(|event| event.delivery_id == delivery)
                     .collect();
                 let [event] = found[..] else {
                     panic!("one event of {delivery:?} after {site}: {found:?}");
                 };
-                let hash = ContentHash::of(arrival.payload());
-                let compartment = self.compartments[side];
-                assert_eq!(
-                    (event.payload_hash, event.compartment),
-                    (hash, compartment),
-                    "{site}"
+                let fields = (
+                    &event.subjects[..],
+                    event.task,
+                    event.correlation_id,
+                    &event.kind,
                 );
-                let bytes = self
-                    .blobs
-                    .get(compartment, &hash)
-                    .expect("a read of the payload");
-                assert_eq!(
-                    bytes.as_deref(),
-                    Some(arrival.payload()),
-                    "the payload after {site}"
+                let expected = (
+                    arrival.subjects(),
+                    arrival.task(),
+                    arrival.correlation_id(),
+                    arrival.kind(),
                 );
+                assert_eq!(fields, expected, "the arrival's fields after {site}");
                 let made = *self
                     .created
                     .entry((source.clone(), arrival.key().clone()))
@@ -254,31 +311,44 @@ impl Burst {
                 assert_eq!(event.created_at, Timestamp::from_millis(made), "{site}");
             }
         }
+        let stored = events(&snapshot).count();
         assert_eq!(
-            view.events.len(),
-            events,
+            stored, count,
             "one event per distinct delivery after {site}"
         );
         assert_eq!(
             self.duplicates, repeats,
             "the summed duplicates after {site}"
         );
-        self.watch.with(|_, oracle| oracle.judge(&view, site));
+        let watch = &self.watch;
+        watch.with(|books| {
+            payloads(
+                &snapshot,
+                &books.ledger,
+                &watch.blobs,
+                &watch.compartments,
+                site,
+            );
+            books.oracle.judge(&snapshot, site);
+        });
     }
 
     fn probe(&self, side: usize) {
         let source = &self.plan.sources[side];
         let site = format!("the probe of {source:?}");
         let records = &self.watch.records;
-        let before = (self.watch.view().rows, records.now());
+        let before = (self.watch.view(), records.now());
         let answer = self
             .kernel
             .intake_health(source)
             .expect("the probe answers");
-        let view = self.watch.view();
+        let after = (self.watch.view(), records.now());
+        let cuts = self.watch.with(|books| books.cuts.len());
+        assert_eq!(cuts, 0, "{site} commits nothing");
+        assert!(after.1.is_ok(), "{site} reads the store's time");
         assert_eq!(
-            (view.rows.clone(), records.now()),
-            before,
+            (after.0.records(), &after.1),
+            (before.0.records(), &before.1),
             "{site} moves no time and no record"
         );
         let pending = self
@@ -296,8 +366,10 @@ impl Burst {
         assert_eq!(found, (state, times.len(), oldest), "{site}");
         let checked = self.checked[side].map(Timestamp::from_millis);
         assert_eq!(answer.checked_at, checked, "the last good check of {site}");
-        self.watch
-            .with(|_, oracle| oracle.probe(&view, source, &answer, &site));
+        self.watch.with(|books| {
+            books.oracle.judge(&before.0, &site);
+            books.oracle.probe(&after.0, source, &answer, &site);
+        });
     }
 
     fn handle_all(&mut self) {
@@ -305,7 +377,7 @@ impl Burst {
         let rows = records
             .scan(RecordKind::Event)
             .expect("a scan of the events");
-        for chunk in rows.chunks(64) {
+        for chunk in rows.chunks(FIXTURE_PUTS) {
             let mut fixture = Transaction::new();
             for row in chunk {
                 let Record::Event(mut event) = row.record().clone() else {
@@ -319,19 +391,25 @@ impl Burst {
         self.handled = true;
     }
 }
+
+fn role(role: &str) -> (usize, usize) {
+    let words: Vec<&str> = role.split(' ').collect();
+    let ["produce", wave, side] = words[..] else {
+        panic!("a producer's role: {role}");
+    };
+    let index = |word: &str, bound: usize| -> usize {
+        let index = word.parse().expect("an index in the role");
+        assert!(index < bound, "an index below {bound} in the role {role}");
+        index
+    };
+    (index(wave, 3), index(side, 2))
+}
+
 pub fn run(test: &str) {
     let seed = kill::seed();
     let plan = Plan::draw(seed);
     if let Some(role) = kill::role() {
-        let mut parts = role.split(' ');
-        assert_eq!(parts.next(), Some("produce"), "a producer's role");
-        let mut index = || {
-            parts
-                .next()
-                .and_then(|part| part.parse().ok())
-                .expect("an index")
-        };
-        let (wave, side) = (index(), index());
+        let (wave, side) = self::role(&role);
         producer(&kill::dir(), &plan.deliveries(wave, side));
     }
     let case = Case::new("burst");
@@ -339,7 +417,6 @@ pub fn run(test: &str) {
     let spool = Arc::new(IntakeSpool::create(&case.spool, now).expect("the spool is made"));
     let host = tod_store_sqlite::system_clock().as_millis();
     let held = Held::new(host - HOUR);
-    // The first wave tests that producers can spool deliveries before `stores::create` creates the stores.
     let mut first_wave = Ledger::default();
     for side in 0..2 {
         let role = format!("produce 0 {side}");
@@ -351,70 +428,64 @@ pub fn run(test: &str) {
         Some(std::io::ErrorKind::NotFound),
         "no producer made the stores"
     );
-    let made = stores::create(&case.root).expect("both stores are made");
-    drop(made.records);
-    let blobs = Arc::new(made.blobs);
-    let records = SqliteStore::open(&case.root.join(RECORDS), held.clock());
-    let records = Arc::new(records.expect("the record store opens"));
-    let mut draws = Draws::new(seed ^ 0x5c0e);
-    let compartments = plan.sources.clone().map(|source| {
-        let draw = u128::from(draws.next()) << 64 | u128::from(draws.next());
-        register(&records, &source, draw)
-    });
+    let (records, blobs) = case.stores(&held);
+    let (records, blobs) = (Arc::new(records), Arc::new(blobs));
+    let compartments =
+        [0, 1].map(|side| register(&records, &plan.sources[side], plan.scopes[side]));
+    let reader = FsBlobStore::open(&case.root.join(BLOBS)).expect("a second blob store handle");
     let watch = Arc::new(Watch {
         records: Arc::clone(&records),
         spool: Arc::clone(&spool),
-        books: Mutex::new((first_wave, Oracle::default())),
+        blobs: reader,
+        compartments: plan.sources.iter().cloned().zip(compartments).collect(),
+        books: Mutex::new(Books {
+            ledger: first_wave,
+            ..Books::default()
+        }),
     });
     let seen = Arc::clone(&watch);
-    let seam = Seam::new(Box::new(move |cut, ordinal| {
+    let seam = Seam::new(Box::new(move |cut, ordinal, ok| {
         if matches!(cut, Cut::Commit | Cut::Ack) {
-            seen.judge(&format!("{} {ordinal}", cut.name()));
+            seen.cut(cut, ordinal, ok);
         }
     }));
-    let ports = seam::ports(&seam, records, blobs.clone(), spool, entropy(seed, 0));
+    let ports = seam::ports(&seam, records, blobs, spool, entropy(seed, 0));
     let mut burst = Burst {
         kernel: Kernel::new(ports, worker(seed)),
         plan,
         case,
         watch,
-        blobs,
         held,
         clock: host - HOUR,
-        compartments,
+        consumed: [0; 2],
         duplicates: 0,
         created: BTreeMap::new(),
         handled: false,
         checked: [None; 2],
     };
     let first = burst.plan.first;
+    let taken = burst.call(0, first);
+    assert_eq!(taken, first, "the call with max below 30 takes its window");
+    let early = burst.plan.waves[0][1].len();
+    let taken = burst.call(1, COMMIT_BOUND);
     assert_eq!(
-        burst.call(0, first),
-        first,
-        "the call with max below 30 takes its window"
+        taken, early,
+        "the call at 30 takes the second source's first wave"
     );
-    burst.call(1, 30);
     burst.produce(test, 1);
     let third = burst.plan.third;
-    let pending = burst.watch.with(|ledger, _| {
-        let source = &burst.plan.sources[0];
-        ledger
-            .after(source, burst.watch.spool.acked(source).expect("acked"))
-            .len()
-    });
+    let unread = burst.unread(0);
     assert!(
-        pending > 30,
-        "the first source holds 31 deliveries at least"
+        unread > third && third > COMMIT_BOUND,
+        "the first source holds more than {third} deliveries, and {third} stands above 30"
     );
-    assert!(
-        burst.call(0, third) > 30,
-        "the call with max above 30 consumes more than 30"
-    );
+    let taken = burst.call(0, third);
+    assert_eq!(taken, third, "the call with max above 30 consumes {third}");
     burst.call(0, LARGE);
     burst.call(1, LARGE);
     burst.produce(test, 2);
-    burst.call(1, LARGE);
-    burst.check_largest();
+    let taken = burst.call(1, LARGE);
+    assert_eq!(taken, 1, "the last call takes the largest arrival in");
     let repeats = burst.plan.repeats;
     assert_eq!(
         burst.duplicates, repeats,
@@ -425,44 +496,16 @@ pub fn run(test: &str) {
         burst.probe(side);
     }
     let last = burst.watch.view();
-    burst.watch.with(|_, oracle| {
-        oracle.end(&last, "the case's end");
-        oracle.close(&["i1_a", "i1_b", "end_intake", "i5_e"]);
+    burst.watch.with(|books| {
+        books.oracle.end(&last, "the case's end");
+        books.oracle.close(&["i1_a", "i1_b", "end_intake", "i5_e"]);
     });
     let Burst {
         case,
-        compartments,
         kernel,
         watch,
-        blobs,
         ..
     } = burst;
-    drop((kernel, seam, watch, blobs));
+    drop((kernel, seam, watch));
     case.remove(&compartments);
-}
-
-impl Burst {
-    fn check_largest(&self) {
-        let largest = &self.plan.largest;
-        let view = self.watch.view();
-        let delivery = DeliveryId::new(self.plan.sources[1].clone(), largest.key().clone());
-        let event = view
-            .events
-            .iter()
-            .find(|event| event.delivery_id == delivery);
-        let event = event.expect("the largest arrival's event");
-        let found = (
-            &event.subjects[..],
-            event.task,
-            event.correlation_id,
-            &event.kind,
-        );
-        let expected = (
-            largest.subjects(),
-            largest.task(),
-            largest.correlation_id(),
-            largest.kind(),
-        );
-        assert_eq!(found, expected, "the largest arrival's fields on its event");
-    }
 }

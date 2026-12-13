@@ -1,14 +1,15 @@
 //! The intake, blob store and record store wrappers can share one `Seam`. After a wrapped `read`, `ack`, `put`
-//! or `commit` returns, the seam counts the call by its kind and passes the kind and the ordinal to its action.
+//! or `commit` returns, the seam counts the call by its kind and passes the kind, the ordinal and whether the
+//! call succeeded to its action. A failed call consumes its ordinal, so a retry receives a later ordinal.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::destination::InMemoryDestination;
 use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::intake::{Batch, Intake};
+use tod_core::ports::intake::{Batch, COMMIT_BOUND, Intake};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, RecordStore,
     Transaction, Versioned,
@@ -45,9 +46,9 @@ impl Cut {
     }
 }
 
-/// The action takes the kind of the call that returned and its ordinal among the seam's calls of that kind,
-/// counted from 1.
-pub type Action = Box<dyn Fn(Cut, usize) + Send + Sync>;
+/// The action takes the kind of the call that returned, its ordinal among the seam's calls of that kind, counted
+/// from 1, and whether the call returned `Ok`.
+pub type Action = Box<dyn Fn(Cut, usize, bool) + Send + Sync>;
 
 pub struct Seam {
     counts: Mutex<[usize; 4]>,
@@ -62,26 +63,28 @@ impl Seam {
         })
     }
 
+    /// For the armed cut and ordinal, the seam reports and blocks on `Ok` or panics before reporting on `Err`.
     pub fn child(armed: Option<(Cut, usize)>) -> Arc<Self> {
-        Self::new(Box::new(move |cut, ordinal| {
+        Self::new(Box::new(move |cut, ordinal, ok| {
             if armed == Some((cut, ordinal)) {
+                assert!(
+                    ok,
+                    "the armed {} {ordinal} call returned an error",
+                    cut.name()
+                );
                 crate::kill::report(&format!("cut {} {ordinal}", cut.name()));
                 crate::kill::block();
             }
         }))
     }
 
-    fn lock(&self) -> MutexGuard<'_, [usize; 4]> {
-        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn after<T>(&self, cut: Cut, answer: T) -> T {
+    fn after<T, E>(&self, cut: Cut, answer: Result<T, E>) -> Result<T, E> {
         let ordinal = {
-            let mut counts = self.lock();
+            let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
             counts[cut as usize] += 1;
             counts[cut as usize]
         };
-        (self.action)(cut, ordinal);
+        (self.action)(cut, ordinal, answer.is_ok());
         answer
     }
 }
@@ -92,6 +95,10 @@ pub struct SeamIntake {
 
 impl Intake for SeamIntake {
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
+        assert!(
+            max <= COMMIT_BOUND,
+            "a read asks for {max}, above COMMIT_BOUND"
+        );
         let answer = self.inner.read(source, after, max);
         self.seam.after(Cut::Read, answer)
     }
