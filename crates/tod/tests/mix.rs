@@ -260,13 +260,17 @@ mod mix {
             bytes: full.distinct_bytes,
             ..full
         };
-        assert!(measured_line("hot_bytes", &at_floor).is_some());
+        assert_eq!(
+            measured_line("hot_bytes", &at_floor).as_deref(),
+            Some(r#"tod-measure {"measure": "hot_bytes", "value": 307200000}"#)
+        );
         let above = Footprint {
             distinct_bytes: full.distinct_bytes + 1,
             ..full
         };
-        assert!(
-            measured_line("hot_bytes", &above).is_some(),
+        assert_eq!(
+            measured_line("hot_bytes", &above).as_deref(),
+            Some(r#"tod-measure {"measure": "hot_bytes", "value": 400012345}"#),
             "a distinct sum above the floor"
         );
         for short in [
@@ -313,7 +317,7 @@ mod mix {
     mod on_disk {
         use std::collections::{BTreeMap, BTreeSet};
         use std::fs::{self, DirBuilder, File, Permissions};
-        use std::io::ErrorKind;
+        use std::io::{ErrorKind, Write};
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
         use std::path::{Path, PathBuf};
         use std::process::ExitCode;
@@ -333,16 +337,8 @@ mod mix {
         use tod_store_sqlite::{OpenError, SqliteStore};
 
         pub(super) fn scratch(case: &str, compartments: &[CompartmentId]) -> (PathBuf, File) {
-            let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
-            let lock = File::options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(tmp.join(format!("mix-{case}.lock")))
-                .expect("the case's lock file opens");
-            lock.try_lock().expect("no other run holds the case");
-            let dir = tmp.join(format!("mix-{case}"));
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("mix-{case}"));
+            let lock = stores::claim(&dir).expect("no other run holds the case");
             stores::remove(&dir, compartments).expect("an earlier run's files are removed by name");
             (dir, lock)
         }
@@ -352,6 +348,13 @@ mod mix {
                 .mode(0o700)
                 .create(dir)
                 .expect("a private directory");
+            fs::set_permissions(dir, Permissions::from_mode(0o700)).expect("the mode is set");
+        }
+
+        fn plant(file: &Path, bytes: &[u8]) {
+            File::create_new(file)
+                .and_then(|mut planted| planted.write_all(bytes))
+                .expect("a planted file");
         }
 
         pub(super) fn compartments() -> [CompartmentId; 4] {
@@ -371,9 +374,21 @@ mod mix {
                 .is_none()
         }
 
+        fn store_bytes(root: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+            (
+                fs::read(root.join("records").join("store.db")).ok(),
+                fs::read(root.join("blobs").join("LAYOUT")).ok(),
+            )
+        }
+
         #[test]
         fn stores_create_and_open_both_and_refuse_one_of_two() {
             let (root, _lock) = scratch("stores", &[]);
+            assert_eq!(
+                stores::open(&root).err(),
+                Some(Error::Root(ErrorKind::NotFound))
+            );
+            assert!(!root.exists(), "open on an absent root creates nothing");
             let made = stores::create(&root).expect("both stores are made");
             assert_eq!(made.blobs.durability(), Durability::Full);
             assert_eq!(fs::metadata(&root).expect("the root").mode() & 0o777, 0o700);
@@ -390,6 +405,31 @@ mod mix {
             );
             stores::remove(&root, &[]).expect("the stores are removed by name");
 
+            let (pair, _lock) = scratch("stores-dotdot", &[]);
+            private_dir(&pair);
+            private_dir(&pair.join("anchor"));
+            drop(stores::create(&pair.join("anchor").join("..")).expect("both stores are made"));
+            assert!(pair.join("records").join("store.db").is_file());
+            assert!(pair.join("blobs").join("LAYOUT").is_file());
+            fs::remove_dir(pair.join("anchor")).expect("the anchor is removed");
+            stores::remove(&pair, &[]).expect("the stores are removed by name");
+
+            let (root, _lock) = scratch("stores-0755", &[]);
+            private_dir(&root);
+            fs::set_permissions(&root, Permissions::from_mode(0o755)).expect("the mode is set");
+            drop(stores::create(&root).expect("a root of mode 0755 takes both stores"));
+            assert_eq!(fs::metadata(&root).expect("the root").mode() & 0o777, 0o755);
+            drop(stores::open(&root).expect("a root of mode 0755 opens"));
+            stores::remove(&root, &[]).expect("the stores are removed by name");
+
+            let (root, _lock) = scratch("stores-file", &[]);
+            plant(&root, b"a file");
+            for refused in [stores::create(&root).err(), stores::open(&root).err()] {
+                assert_eq!(refused, Some(Error::Root(ErrorKind::NotADirectory)));
+            }
+            assert_eq!(fs::read(&root).ok(), Some(b"a file".to_vec()));
+            fs::remove_file(&root).expect("the file is removed");
+
             let (root, _lock) = scratch("stores-empty", &[]);
             private_dir(&root);
             assert_eq!(
@@ -399,6 +439,25 @@ mod mix {
             );
             assert!(empty(&root), "open on an empty root creates nothing");
             stores::remove(&root, &[]).expect("the root is removed");
+
+            let (parent, _lock) = scratch("stores-parent", &[]);
+            private_dir(&parent);
+            let root = parent.join("root");
+            fs::set_permissions(&parent, Permissions::from_mode(0o300)).expect("the mode is set");
+            let reads_anyway = File::open(&parent).is_ok();
+            let refused = stores::create(&root).err();
+            fs::set_permissions(&parent, Permissions::from_mode(0o700)).expect("the mode is set");
+            if !reads_anyway {
+                assert_eq!(
+                    refused,
+                    Some(Error::Root(ErrorKind::PermissionDenied)),
+                    "create stops at the sync of the root's parent"
+                );
+                assert!(empty(&root), "no store precedes the parent's sync");
+            }
+            drop(stores::create(&root).expect("both stores are made on a retry"));
+            stores::remove(&root, &[]).expect("the stores are removed by name");
+            fs::remove_dir(&parent).expect("the parent is removed");
 
             let (root, _lock) = scratch("stores-records-only", &[]);
             private_dir(&root);
@@ -411,6 +470,7 @@ mod mix {
             let (root, _lock) = scratch("stores-blobs-only", &[]);
             private_dir(&root);
             drop(FsBlobStore::create(&root.join("blobs"), Durability::Full).expect("a blob store"));
+            let marker = store_bytes(&root).1;
             assert_eq!(stores::create(&root).err(), Some(Error::OneOfTwo));
             assert_eq!(stores::open(&root).err(), Some(Error::OneOfTwo));
             assert!(
@@ -425,6 +485,11 @@ mod mix {
             assert!(
                 !root.join(RECORDS).exists(),
                 "the footprint's refusal makes no record store"
+            );
+            assert_eq!(
+                store_bytes(&root).1,
+                marker,
+                "the blob store stays as it was"
             );
             assert_eq!(stores::open(&root).err(), Some(Error::OneOfTwo));
             stores::remove(&root, &[]).expect("the root is removed");
@@ -453,10 +518,39 @@ mod mix {
                         "{mode:o}"
                     );
                 }
+                assert_eq!(
+                    footprint::footprint(&root, 30).err(),
+                    Some(FootprintError::Dir(ErrorKind::PermissionDenied)),
+                    "{mode:o}"
+                );
                 assert!(empty(&root), "a refused root stays empty");
+                assert_eq!(fs::metadata(&root).expect("the root").mode() & 0o777, mode);
             }
             fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("the mode is set");
+            drop(stores::create(&root).expect("both stores are made"));
+            let held = store_bytes(&root);
+            for (dir, mode) in [
+                (root.clone(), 0o770),
+                (root.clone(), 0o757),
+                (root.join(RECORDS), 0o770),
+                (root.join(BLOBS), 0o757),
+            ] {
+                fs::set_permissions(&dir, Permissions::from_mode(mode)).expect("the mode is set");
+                assert_eq!(
+                    stores::remove(&root, &[]).map_err(|error| error.kind()),
+                    Err(ErrorKind::PermissionDenied),
+                    "{dir:?} {mode:o}"
+                );
+                assert_eq!(
+                    store_bytes(&root),
+                    held,
+                    "a refused removal deletes nothing"
+                );
+                fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("the mode is set");
+            }
+            stores::remove(&root, &[]).expect("the stores are removed by name");
 
+            private_dir(&root);
             let target = root.join("target");
             let link = root.join("link");
             private_dir(&target);
@@ -466,13 +560,37 @@ mod mix {
                     assert_eq!(refused, Some(Error::Root(ErrorKind::NotADirectory)));
                 }
                 assert_eq!(
-                    stores::remove(&path, &[]).map_err(|error| error.kind()),
-                    Err(ErrorKind::NotADirectory)
+                    footprint::footprint(&path, 30).err(),
+                    Some(FootprintError::Dir(ErrorKind::NotADirectory))
                 );
             }
             assert!(empty(&target), "the link's target stays empty");
+            drop(stores::create(&target).expect("a pair of stores behind the link"));
+            let held = store_bytes(&target);
+            assert!(held.0.is_some() && held.1.is_some());
+            for path in [link.clone(), link.join("")] {
+                assert_eq!(
+                    stores::remove(&path, &[]).map_err(|error| error.kind()),
+                    Err(ErrorKind::NotADirectory)
+                );
+                assert_eq!(
+                    store_bytes(&target),
+                    held,
+                    "the link's target keeps its stores"
+                );
+            }
             fs::remove_file(&link).expect("the link is removed");
-            fs::remove_dir(&target).expect("the target is removed");
+            stores::remove(&target, &[]).expect("the target's stores are removed by name");
+
+            let existing = root.join("existing");
+            private_dir(&existing);
+            let compartments = compartments();
+            let taken = footprint::footprint(&existing, 30).expect("an existing private directory");
+            assert_eq!(taken.events, 30);
+            let blobs = FsBlobStore::open(&existing.join(BLOBS)).expect("the blob store opens");
+            assert_eq!(blobs.durability(), Durability::NoSync);
+            drop(blobs);
+            stores::remove(&existing, &compartments).expect("the stores are removed by name");
             stores::remove(&root, &[]).expect("the root is removed");
         }
 
@@ -480,28 +598,45 @@ mod mix {
         fn remove_refuses_a_linked_store_and_an_unexpected_name() {
             let (outside, _outside_lock) = scratch("remove-sentinel", &[]);
             drop(stores::create(&outside).expect("a sentinel pair of stores"));
-            let sentinel = outside.join(BLOBS).join("LAYOUT");
-            let marker = fs::read(&sentinel).expect("the sentinel's marker");
+            let held = store_bytes(&outside);
             let (root, _lock) = scratch("remove-linked", &[]);
-            for name in [RECORDS, BLOBS] {
+            for (name, sibling, file) in [(RECORDS, BLOBS, "LAYOUT"), (BLOBS, RECORDS, "store.db")]
+            {
                 private_dir(&root);
                 symlink(outside.join(name), root.join(name)).expect("a linked store");
+                private_dir(&root.join(sibling));
+                plant(&root.join(sibling).join(file), b"sibling");
                 assert_eq!(
                     stores::remove(&root, &[]).map_err(|error| error.kind()),
                     Err(ErrorKind::NotADirectory),
                     "{name}"
                 );
-                assert_eq!(fs::read(&sentinel).ok(), Some(marker.clone()));
-                assert!(outside.join(RECORDS).join("store.db").is_file());
+                assert_eq!(
+                    store_bytes(&outside),
+                    held,
+                    "the linked store keeps its files"
+                );
+                assert_eq!(
+                    fs::read(root.join(sibling).join(file)).ok(),
+                    Some(b"sibling".to_vec()),
+                    "the check precedes every removal"
+                );
                 fs::remove_file(root.join(name)).expect("the link is removed");
+                fs::remove_file(root.join(sibling).join(file))
+                    .expect("the sibling's file is removed");
+                fs::remove_dir(root.join(sibling)).expect("the sibling is removed");
                 fs::remove_dir(&root).expect("the root is removed");
             }
 
             drop(stores::create(&root).expect("both stores are made"));
             let planted = root.join(RECORDS).join("planted");
-            fs::write(&planted, b"kept").expect("an unexpected name");
-            assert!(
-                stores::remove(&root, &[]).is_err(),
+            plant(&planted, b"kept");
+            let nonempty = fs::remove_dir(root.join(RECORDS))
+                .expect_err("the record store's directory holds files")
+                .kind();
+            assert_eq!(
+                stores::remove(&root, &[]).map_err(|error| error.kind()),
+                Err(nonempty),
                 "a name outside the list stops it"
             );
             assert_eq!(fs::read(&planted).ok(), Some(b"kept".to_vec()));
@@ -512,13 +647,13 @@ mod mix {
         }
 
         #[test]
-        fn bench_refuses_another_name_and_an_unexpected_file() {
+        fn the_bench_refuses_another_name_a_held_lock_and_an_unexpected_file() {
             let (scratch_dir, _lock) = scratch("bench", &[]);
             private_dir(&scratch_dir);
             let sentinel = scratch_dir.join("sentinel");
             private_dir(&sentinel);
             private_dir(&sentinel.join(BLOBS));
-            fs::write(sentinel.join(BLOBS).join("LAYOUT"), b"kept").expect("a sentinel");
+            plant(&sentinel.join(BLOBS).join("LAYOUT"), b"kept");
             let absolute = sentinel.to_str().expect("a text path").to_owned();
             for name in [
                 "sentinel",
@@ -532,28 +667,66 @@ mod mix {
                     "{name}"
                 );
                 assert_eq!(
+                    footprint::run(name, &scratch_dir, 30).err(),
+                    Some(
+                        "the bench failed to name a measured measure: \"the name is outside MEASURED\""
+                            .to_owned()
+                    )
+                );
+                assert_eq!(
                     fs::read(sentinel.join(BLOBS).join("LAYOUT")).ok(),
                     Some(b"kept".to_vec()),
                     "{name}"
                 );
             }
+
             let dir = scratch_dir.join("hot_bytes");
             private_dir(&dir);
             private_dir(&dir.join(RECORDS));
+            private_dir(&dir.join(BLOBS));
             let planted = dir.join(RECORDS).join("planted");
-            fs::write(&planted, b"kept").expect("an unexpected name");
-            assert_eq!(
-                footprint::bench("hot_bytes", &scratch_dir),
-                ExitCode::FAILURE
+            let layout = dir.join(BLOBS).join("LAYOUT");
+            plant(&planted, b"kept");
+            plant(&layout, b"a run's marker");
+            let held = stores::claim(&dir).expect("the test holds the bench's lock");
+            let refused = footprint::run("hot_bytes", &scratch_dir, 30).expect_err("a held lock");
+            assert!(
+                refused.starts_with("the bench failed to lock the scratch directory"),
+                "{refused}"
+            );
+            assert_eq!(fs::read(&layout).ok(), Some(b"a run's marker".to_vec()));
+            drop(held);
+
+            let refused =
+                footprint::run("hot_bytes", &scratch_dir, 30).expect_err("a planted name");
+            assert!(
+                refused
+                    .starts_with("the bench failed to remove the scratch directory before the run"),
+                "{refused}"
             );
             assert_eq!(fs::read(&planted).ok(), Some(b"kept".to_vec()));
             assert!(
-                !dir.join(BLOBS).exists(),
-                "the failed bench makes no blob store"
+                !layout.exists(),
+                "the removal before the run deletes the named marker"
             );
             fs::remove_file(&planted).expect("the planted name is removed");
+            for dir in [dir.join(RECORDS), dir.join(BLOBS)] {
+                fs::remove_dir(dir).expect("a store directory of the case is removed");
+            }
+            fs::remove_dir(&dir).expect("the measure's directory is removed");
+
+            let short = footprint::run("hot_bytes", &scratch_dir, 30).expect_err("a short take-in");
+            assert!(
+                short.starts_with("the bench failed to read a line from the footprint"),
+                "{short}"
+            );
+            assert!(
+                !dir.exists(),
+                "the run removes its stores after a short take-in"
+            );
+
             fs::remove_file(sentinel.join(BLOBS).join("LAYOUT")).expect("the sentinel is removed");
-            for dir in [dir.join(RECORDS), dir, sentinel.join(BLOBS), sentinel] {
+            for dir in [sentinel.join(BLOBS), sentinel] {
                 fs::remove_dir(dir).expect("a directory of the case is removed");
             }
             fs::remove_file(scratch_dir.join("hot_bytes.lock")).expect("the lock is removed");
@@ -761,7 +934,7 @@ mod mix {
             let nested = dir.join(BLOBS).join("nested");
             private_dir(&nested);
             let file = nested.join("file");
-            fs::write(&file, vec![7_u8; 10_000]).expect("a nested file");
+            plant(&file, &[7_u8; 10_000]);
             fs::File::open(&file)
                 .and_then(|file| file.sync_all())
                 .expect("the nested file syncs");
@@ -796,9 +969,8 @@ mod mix {
             let taken = footprint::footprint(&dir, 30).expect("the footprint takes one chunk in");
             let (linked, _linked_lock) = scratch("footprint-linked-root", &[]);
             private_dir(&linked);
-            for (name, target) in [(RECORDS, BLOBS), (BLOBS, RECORDS)] {
-                symlink(dir.join(target), linked.join(name)).expect("a linked store directory");
-                let other = if name == RECORDS { BLOBS } else { RECORDS };
+            for (name, other) in [(RECORDS, BLOBS), (BLOBS, RECORDS)] {
+                symlink(dir.join(other), linked.join(name)).expect("a linked store directory");
                 private_dir(&linked.join(other));
                 assert_eq!(
                     footprint::allocated(&linked),
@@ -807,6 +979,12 @@ mod mix {
                 fs::remove_file(linked.join(name)).expect("the link is removed");
                 fs::remove_dir(linked.join(other)).expect("the directory is removed");
             }
+            let root_link = linked.join("root");
+            symlink(&dir, &root_link).expect("a linked common root");
+            for path in [root_link.clone(), root_link.join("")] {
+                assert_eq!(footprint::allocated(&path), Err(FootprintError::Unexpected));
+            }
+            fs::remove_file(&root_link).expect("the link is removed");
             assert_eq!(footprint::allocated(&dir), Ok(taken.bytes));
             fs::remove_dir(&linked).expect("the linked root is removed");
             stores::remove(&dir, &compartments).expect("the stores are removed by name");
