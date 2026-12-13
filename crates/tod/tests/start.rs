@@ -2,6 +2,7 @@
 //! table first. The case starts this test binary again under a shell whose redirection opens descriptor 7 with
 //! close-on-exec clear, so the started process holds it, and the routine there refuses with the descriptor's
 //! number. The control starts it with every such descriptor closed, and the routine builds the runner.
+#![cfg(target_os = "linux")]
 
 use std::process::Command;
 
@@ -39,17 +40,19 @@ fn started(opens: &str) -> i32 {
 }
 
 #[test]
-fn a_descriptor_open_across_exec_refuses_the_start() {
+fn a_descriptor_open_across_exec_refuses_the_runner() {
     let held = descriptors::inherited().expect("the descriptor table reads");
-    let others = held.iter().filter(|fd| **fd != 7);
-    let closed: String = others.map(|fd| format!(" {fd}<&-")).collect();
+    let closing = |fds: &mut dyn Iterator<Item = &u32>| -> String {
+        fds.map(|fd| format!(" {fd}<&-")).collect()
+    };
+    let others = closing(&mut held.iter().filter(|fd| **fd != 7));
     assert_eq!(
-        started(&format!("7</dev/null{closed}")),
+        started(&format!("7</dev/null{others}")),
         7,
         "the routine refuses descriptor 7"
     );
     assert_eq!(
-        started(&closed),
+        started(&closing(&mut held.iter())),
         0,
         "with no such descriptor the routine builds the runner"
     );
