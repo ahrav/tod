@@ -370,7 +370,7 @@ impl DeliveryId {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::ScopeId;
     use super::{
         Alias, AliasSet, AliasSetError, CommitId, DeliveryId, DeliveryKey, DestinationId,
@@ -563,7 +563,7 @@ mod tests {
     }
 
     /// The hidden set as decision 4 of the specification lists it, range by range.
-    const HIDDEN: [(u32, u32); 21] = [
+    pub(in crate::records) const HIDDEN: [(u32, u32); 21] = [
         (0x0000, 0x001f),
         (0x007f, 0x009f),
         (0x2028, 0x2029),
