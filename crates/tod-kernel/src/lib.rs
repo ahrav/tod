@@ -27,7 +27,7 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Claim, Event, Key, Link, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
+    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
 };
 use tod_core::trace::TraceError;
 
@@ -35,6 +35,7 @@ mod gate;
 mod intake;
 mod leases;
 mod ledger;
+mod operator;
 mod queue;
 mod router;
 mod tasks;
@@ -96,7 +97,8 @@ pub enum KernelError {
     /// expiry leaves no later store time, or an operation's store version leaves too few versions for
     /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
     /// its state-only answers and its admission, which come first. A payload replacement of an `Intended`
-    /// operation that would leave fewer than three is refused the same way.
+    /// operation that would leave fewer than three is refused the same way. An alert whose onset passes the
+    /// time range of an id is refused by `raise_alerts` with nothing written.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,
@@ -225,7 +227,8 @@ stored!(
     Operation,
     SourceCursor,
     Link,
-    Claim
+    Claim,
+    Note
 );
 
 /// A row of another variant under a key of `T::KIND` breaks the store's contract and ends the verb with

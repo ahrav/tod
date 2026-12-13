@@ -30,25 +30,35 @@ struct Served {
     version: u64,
 }
 
-/// The gate's answer to a send: `Allow` with the scope chain the mark guards, `Block` where a scope of the chain
-/// lacks the destination or the chain cannot be resolved, and `Defer` where the task row holds both facts.
+/// A scope chain as the pause reads it: `paused` holds where the store's scope or a scope of the resolved chain
+/// holds a pause time, and `chain` is `None` for a chain that cannot be resolved.
+pub(crate) struct Judged {
+    pub(crate) paused: bool,
+    pub(crate) chain: Option<Vec<(Scope, u64)>>,
+}
+
+/// The expectation that a guard on a row read at `version` carries: that version, or `Absent`.
+pub(crate) fn expect_of(version: Option<u64>) -> Expect {
+    version.map_or(Expect::Absent, Expect::Version)
+}
+
+/// The gate's answer to a send: `Allow` with the scope chain the mark guards, `Block` where the chain is paused,
+/// a scope of the chain lacks the destination or the chain cannot be resolved, and `Defer` where the task row
+/// holds both facts.
 pub(crate) enum Admission {
     Allow(Vec<(Scope, u64)>),
     Block,
     Defer,
 }
 
-/// The admission of a send to `to` by `task`, whose scope chain is `chain`, `None` for a chain that cannot be
-/// resolved. A block is judged first, so an answer that is both reads as a block.
-pub(crate) fn admission(
-    chain: Option<Vec<(Scope, u64)>>,
-    task: &Task,
-    to: &DestinationId,
-) -> Admission {
-    let granted = chain.filter(|chain| {
-        chain
-            .iter()
-            .all(|(scope, _)| scope.authority.can_publish(to))
+/// The admission of a send to `to` by `task`, whose scope chain is `judged`. A block is judged first, so an
+/// answer that is both reads as a block.
+pub(crate) fn admission(judged: Judged, task: &Task, to: &DestinationId) -> Admission {
+    let granted = judged.chain.filter(|chain| {
+        !judged.paused
+            && chain
+                .iter()
+                .all(|(scope, _)| scope.authority.can_publish(to))
     });
     match granted {
         None => Admission::Block,
@@ -269,6 +279,32 @@ impl Kernel {
             chain.push((record, version));
         }
         Ok(Some(chain))
+    }
+
+    /// The store's scope with its store version, `None` where no pause was ever written.
+    pub(crate) fn store_scope(&self) -> Result<Option<(Scope, u64)>, KernelError> {
+        self.load::<Scope>(&Key::Scope(ScopeId::STORE))
+    }
+
+    /// Judges the pause of `scope`'s chain from `store`, the store's scope as the caller read it, and the chain
+    /// walk that follows that read. `rows` gains the store's scope and then each scope the walk loaded, each with
+    /// its version or as absent, so the caller guards every row the judgment rests on. For a chain the walk
+    /// cannot resolve only the store's pause counts: a time on a scope loaded before the walk stopped pauses
+    /// nothing.
+    pub(crate) fn judged_chain(
+        &self,
+        store: Option<&(Scope, u64)>,
+        scope: ScopeId,
+        rows: &mut Vec<(Key, Option<u64>)>,
+    ) -> Result<Judged, KernelError> {
+        rows.push((
+            Key::Scope(ScopeId::STORE),
+            store.map(|(_, version)| *version),
+        ));
+        let chain = self.scope_chain(scope, rows)?;
+        let held = |(scope, _): &(Scope, u64)| scope.paused_at.is_some();
+        let paused = store.is_some_and(held) || chain.iter().flatten().any(held);
+        Ok(Judged { paused, chain })
     }
 }
 

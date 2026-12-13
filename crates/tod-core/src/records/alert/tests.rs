@@ -9,7 +9,10 @@ const PAUSED: u64 = 1_700_000_000_000;
 const LAST_MILLI: u64 = (1 << 48) - 1;
 
 fn hex(id: NoteId) -> String {
-    id.to_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
+    id.to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn at(millis: u64) -> Timestamp {
@@ -177,7 +180,13 @@ fn the_store_s_scope_is_the_last_id_and_holds_nothing() {
     let store = Scope::store(created);
     let zero = Budget::capped_at(Cost::from_billionths(0));
     let compartment = CompartmentId::of(ScopeId::STORE);
-    let built = Scope::new(ScopeId::STORE, Authority::empty(), zero, compartment, created);
+    let built = Scope::new(
+        ScopeId::STORE,
+        Authority::empty(),
+        zero,
+        compartment,
+        created,
+    );
     assert_eq!(store, built);
     assert_eq!(store.parent, None);
     assert_eq!(store.paused_at, None);

@@ -1,6 +1,7 @@
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{Event, EventId, Key, Serves, Task, TaskId, Wait};
 
+use crate::gate::expect_of;
 use crate::tasks::completes;
 use crate::{Kernel, KernelError, Plan};
 
@@ -9,6 +10,12 @@ impl Kernel {
     /// land in one commit with the event, and a new task is stored `exposed`, since its event is untrusted
     /// content it took in. A completion binds to its wait's task only where the event's compartment is the
     /// wait's; otherwise it stays unbound and nothing is committed.
+    ///
+    /// Before it creates a task, `bind` reads the store's scope and then walks the event's scope chain, ahead of
+    /// the mint and of the store's clock. A paused chain leaves the event `Pending` and unbound, draws nothing
+    /// and writes nothing. Otherwise the commit checks every row the walk read, at its version or as absent, and
+    /// the store's scope, so a pause that lands between the reads and the commit fails it and the next plan
+    /// returns no task. An event that names a task and a completion read no pause.
     pub fn bind(&self, event: EventId) -> Result<Option<TaskId>, KernelError> {
         self.attempt(|| {
             let (mut stored, version) = self.fetch::<Event>(Key::Event(event))?;
@@ -22,6 +29,17 @@ impl Kernel {
                     _ => return Ok(Plan::Done(None)),
                 }
             } else {
+                let store = self.store_scope()?;
+                let mut rows = Vec::new();
+                if self
+                    .judged_chain(store.as_ref(), stored.scope, &mut rows)?
+                    .paused
+                {
+                    return Ok(Plan::Done(None));
+                }
+                for (key, version) in rows {
+                    transaction = transaction.check(key, expect_of(version));
+                }
                 let serves = stored
                     .subjects
                     .first()

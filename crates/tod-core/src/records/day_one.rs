@@ -240,7 +240,13 @@ impl Scope {
     pub fn store(created_at: Timestamp) -> Self {
         let id = ScopeId::STORE;
         let budget = Budget::capped_at(Cost::from_billionths(0));
-        Self::new(id, Authority::empty(), budget, CompartmentId::of(id), created_at)
+        Self::new(
+            id,
+            Authority::empty(),
+            budget,
+            CompartmentId::of(id),
+            created_at,
+        )
     }
 
     /// `true` when `scope` equals `id`. It reads no other field.
