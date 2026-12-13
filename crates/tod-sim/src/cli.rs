@@ -1,1 +1,206 @@
 //! The command line of the `tod-sim` binary: a seed list, a seed or a case, and the exit status of a run.
+//!
+//! `tod-sim --seeds <file>` or `tod-sim --seed <n>`, each with an optional `--case <name>`, runs the named case,
+//! or every case of the list, at each seed and writes one report line for each run. A failed run's failure text
+//! follows its line.
+
+use std::fmt::Write as _;
+use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use crate::report::{Case, run_case};
+use crate::seed::parse_seed;
+
+/// Every run passed.
+pub const PASSED: u8 = 0;
+/// A run failed, its case panicked, or a line could not be written.
+pub const FAILED: u8 = 1;
+/// The arguments or the seed file do not parse, the case list is empty, or the named case is absent from it.
+pub const REFUSED: u8 = 2;
+
+pub const USAGE: &str = "usage: tod-sim (--seeds <file> | --seed <n>) [--case <name>]";
+
+/// Runs the command line `args`, the arguments after the program's name, over `cases`, writes each run's
+/// report line to `out`, and returns the exit status: `PASSED`, `FAILED` or `REFUSED`. Where the arguments are
+/// refused, `out` holds the reason and `USAGE`, and no case runs. Every seed and case runs, also after a
+/// failure.
+pub fn run(cases: &[Case], args: &[String], out: &mut dyn Write) -> u8 {
+    let (seeds, chosen) = match plan(cases, args) {
+        Ok(plan) => plan,
+        Err(reason) => {
+            let _ = writeln!(out, "tod-sim: {reason}\n{USAGE}");
+            return REFUSED;
+        }
+    };
+    let mut status = PASSED;
+    for seed in seeds {
+        for case in &chosen {
+            if !one(cases, case, seed, out) {
+                status = FAILED;
+            }
+        }
+    }
+    status
+}
+
+/// Runs one case at one seed; `true` where it passed and its line was written.
+fn one(cases: &[Case], name: &str, seed: u64, out: &mut dyn Write) -> bool {
+    let ran = catch_unwind(AssertUnwindSafe(|| run_case(cases, name, Ok(seed), out)));
+    let text = match ran {
+        Ok(Ok(_)) => return true,
+        Ok(Err(text)) => text,
+        Err(payload) => {
+            let payload = payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "a panic payload that is not text".to_owned());
+            let mut text =
+                format!("tod-sim: case {name} failed at seed {seed}\nfailure: panic: {payload}\n");
+            let _ = write!(
+                text,
+                "replay: TOD_SEED={seed} cargo test -p tod-sim -- {name} --exact\n\
+                 replay: cargo run --release --locked --bin tod-sim -- --seed {seed} --case {name}\n"
+            );
+            text
+        }
+    };
+    let _ = out.write_all(text.as_bytes());
+    if !text.ends_with('\n') {
+        let _ = out.write_all(b"\n");
+    }
+    false
+}
+
+/// The seeds and the case names that `args` select.
+fn plan(cases: &[Case], args: &[String]) -> Result<(Vec<u64>, Vec<&'static str>), String> {
+    let mut seeds: Option<Vec<u64>> = None;
+    let mut case: Option<&str> = None;
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or_else(|| format!("{flag} takes a value"));
+        match flag.as_str() {
+            "--seed" | "--seeds" if seeds.is_some() => {
+                return Err("give one of --seed and --seeds, once".to_owned());
+            }
+            "--seed" => {
+                let value = value?;
+                let seed =
+                    parse_seed(Some(value)).map_err(|error| format!("--seed {value}: {error}"))?;
+                seeds = Some(vec![seed]);
+            }
+            "--seeds" => {
+                let path = value?;
+                let text = std::fs::read_to_string(path)
+                    .map_err(|error| format!("--seeds {path}: {error}"))?;
+                let listed = parse_seeds(&text).map_err(|error| format!("{path}: {error}"))?;
+                seeds = Some(listed);
+            }
+            "--case" if case.is_some() => return Err("give --case once".to_owned()),
+            "--case" => case = Some(value?),
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let seeds = seeds.ok_or_else(|| "give --seed or --seeds".to_owned())?;
+    if cases.is_empty() {
+        return Err("the case list is empty".to_owned());
+    }
+    let chosen = match case {
+        None => cases.iter().map(|case| case.name).collect(),
+        Some(name) => {
+            let found = cases.iter().find(|case| case.name == name);
+            vec![
+                found
+                    .ok_or_else(|| format!("no case of the list is named {name}"))?
+                    .name,
+            ]
+        }
+    };
+    Ok((seeds, chosen))
+}
+
+/// Parses a seed list: one decimal seed a line, then `#` and what the seed found. Blank lines and lines that
+/// start with `#` are skipped.
+///
+/// # Errors
+///
+/// The 1-based line number with the line and the reason, for a line with no comment, a negative value, a value
+/// past 64 bits or a value that is not decimal digits; and for a list that holds no seed.
+pub fn parse_seeds(text: &str) -> Result<Vec<u64>, String> {
+    let mut seeds = Vec::new();
+    for (at, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let refused = |reason: &str| format!("line {}: {reason}: {line}", at + 1);
+        let Some((value, comment)) = trimmed.split_once('#') else {
+            return Err(refused("a seed needs a comment after #"));
+        };
+        if comment.trim().is_empty() {
+            return Err(refused("a seed needs a comment after #"));
+        }
+        let value = value.trim();
+        if value.starts_with('-') {
+            return Err(refused("a seed is not negative"));
+        }
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(refused("a seed is decimal digits"));
+        }
+        let seed = value
+            .parse::<u64>()
+            .map_err(|_| refused("a seed fits in 64 bits"))?;
+        seeds.push(seed);
+    }
+    if seeds.is_empty() {
+        return Err("the seed list holds no seed".to_owned());
+    }
+    Ok(seeds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_seeds;
+
+    #[test]
+    fn a_seed_with_its_comment_parses_and_skipped_lines_stand_beside_it() {
+        let text = "# the list\n\n7 # found: sim::i1::case I1.a at 0123abc\n  42#starter\n";
+        assert_eq!(parse_seeds(text), Ok(vec![7, 42]));
+        let largest = "18446744073709551615 # the largest seed";
+        assert_eq!(parse_seeds(largest), Ok(vec![u64::MAX]));
+    }
+
+    #[test]
+    fn a_refused_line_is_named_with_its_number_and_its_text() {
+        let refused = [
+            ("7", "line 2: a seed needs a comment after #: 7"),
+            ("7 #  ", "line 2: a seed needs a comment after #: 7 #  "),
+            (
+                "-1 # a value",
+                "line 2: a seed is not negative: -1 # a value",
+            ),
+            (
+                "18446744073709551616 # past",
+                "line 2: a seed fits in 64 bits: 18446744073709551616 # past",
+            ),
+            (
+                "+7 # signed",
+                "line 2: a seed is decimal digits: +7 # signed",
+            ),
+            ("0x7 # hex", "line 2: a seed is decimal digits: 0x7 # hex"),
+            ("7a # word", "line 2: a seed is decimal digits: 7a # word"),
+        ];
+        for (line, reason) in refused {
+            let text = format!("0 # first\n{line}\n9 # last\n");
+            assert_eq!(parse_seeds(&text), Err(reason.to_owned()), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_holds_no_seed_is_refused() {
+        assert_eq!(
+            parse_seeds("# comments alone\n\n"),
+            Err("the seed list holds no seed".to_owned())
+        );
+    }
+}

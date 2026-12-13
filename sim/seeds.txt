@@ -1,0 +1,14 @@
+# The seed list of the simulation rig. The gate's seed run replays each seed for every case the binary lists:
+#   cargo run --release --locked --bin tod-sim -- --seeds sim/seeds.txt
+# One decimal seed a line, then `#` and what the seed found: for a failed seed its case, its failure id and
+# the short commit it failed on, for a starter seed its cohort (seed % 8) and its episode digit
+# ((seed / 8) % 8). Blank lines and lines that start with `#` are skipped. Failed seeds stand ahead of the
+# starters.
+0 # starter: cohort 0, episode digit 0
+9 # starter: cohort 1, episode digit 1
+18 # starter: cohort 2, episode digit 2
+27 # starter: cohort 3, episode digit 3
+36 # starter: cohort 4, episode digit 4
+45 # starter: cohort 5, episode digit 5
+54 # starter: cohort 6, episode digit 6
+63 # starter: cohort 7, episode digit 7
