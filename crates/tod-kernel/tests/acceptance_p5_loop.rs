@@ -3295,55 +3295,96 @@ mod acceptance {
             let seed = tod_seed();
             let mut stream = Stream::new(seed, "step_past_the_transaction_bound_stores_no_payload");
             let page = stream.between(4, 16);
-            // A continuing step of new effects alone commits its fence, one operation an effect and its task.
-            for count in [TRANSACTION_BOUND - 2, TRANSACTION_BOUND - 1] {
+            // A continuing step commits its fence, one operation for each new effect, each event it marks and its
+            // task. A leg holds its count of new effects, whether it marks the task's goal event, and whether it
+            // rewords an effect that was sent, which adds no entry.
+            let legs = [
+                (TRANSACTION_BOUND - 2, false, false),
+                (TRANSACTION_BOUND - 1, false, false),
+                (TRANSACTION_BOUND - 3, true, false),
+                (TRANSACTION_BOUND - 2, true, false),
+                (TRANSACTION_BOUND - 2, false, true),
+            ];
+            for (count, marks, rewords) in legs {
+                let leg = format!("{count} new effects, marks: {marks}, rewords: {rewords}");
+                let fits = count + usize::from(marks) + 2 <= TRANSACTION_BOUND;
                 let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
                 let task = fx.task("many-effects");
-                let payloads: Vec<Vec<u8>> = (0..count)
+                let store = fx.rig.observer();
+                let entry = IndexEntry::PendingEventTask(task);
+                let bound = store.records_with(&entry, None, PageLimit::MAX).unwrap();
+                let [Key::Event(goal)] = bound
+                    .iter()
+                    .map(|row| row.record().key())
+                    .collect::<Vec<_>>()[..]
+                else {
+                    panic!("the task holds its goal event: {bound:?}");
+                };
+                let payloads: Vec<Vec<u8>> = (1..=count)
                     .map(|place| script::payload(seed, place))
                     .collect();
                 let effects = payloads.iter().enumerate().map(|(place, payload)| {
                     let kind = EffectKind::new(&format!("send-{place}")).unwrap();
                     EffectRequest::new(kind, tracker(), payload.clone())
                 });
-                let step = tod_core::verbs::Step::new(
-                    vec![],
-                    vec![],
-                    effects.collect(),
-                    StepEnd::Continue,
-                );
-                let steps = vec![Step::Ask(RunRequest::CommitStep(step)), Step::Hang];
+                let mut effects: Vec<EffectRequest> = effects.collect();
+                let later = b"a later wording of a sent effect".to_vec();
+                let mut steps = vec![];
+                if rewords {
+                    steps.push(effect("sent"));
+                    let kind = EffectKind::new("sent").unwrap();
+                    effects.push(EffectRequest::new(kind, tracker(), later.clone()));
+                }
+                let handled = if marks { vec![goal] } else { vec![] };
+                let step = tod_core::verbs::Step::new(handled, vec![], effects, StepEnd::Continue);
+                steps.extend([Step::Ask(RunRequest::CommitStep(step)), Step::Hang]);
                 fx.play(seed, move |_| Role::once(steps.clone()));
                 fx.start();
-                let before = snapshot(fx.rig.observer());
                 assert_eq!(locked(&fx.blobs.puts).len(), 0, "a wake puts no payload");
+                if rewords {
+                    assert!(turn(fx.did(), RequestKind::RequestEffect).dispatched);
+                    let sent =
+                        matches!(fx.reply(1), RunReply::Effect(_, OperationState::Confirmed));
+                    assert!(sent, "{leg}");
+                }
+                let seq = 1 + u64::from(rewords);
+                let before = snapshot(fx.rig.observer());
+                let puts = locked(&fx.blobs.puts).len();
                 let relayed = turn(fx.did(), RequestKind::CommitStep);
+                let puts = locked(&fx.blobs.puts).len() - puts;
                 let blobs = fx.rig.ports.ports().blob_store;
                 let compartment = CompartmentId::of(fx.rig.scope);
-                let stored = payloads.iter().filter(|payload| {
+                let holds = |payload: &Vec<u8>| {
                     let held = blobs.get(compartment, &ContentHash::of(payload));
                     held.unwrap().is_some()
-                });
-                let stored = stored.count();
-                let entry = IndexEntry::OperationTask(task);
-                let store = fx.rig.observer();
-                let operations = store.records_with(&entry, None, PageLimit::MAX);
-                let operations = operations.unwrap().len();
-                let puts = locked(&fx.blobs.puts).len();
-                if count + 2 > TRANSACTION_BOUND {
-                    assert_eq!(relayed.refused, Some(KernelError::TooLarge));
-                    assert_eq!(fx.reply(1), RunReply::Refused(RunRefusal::Invalid));
+                };
+                let stored = payloads.iter().filter(|payload| holds(payload)).count();
+                assert!(!holds(&later), "{leg}: the dropped wording stays unstored");
+                if fits {
+                    assert_eq!(relayed.refused, None, "{leg}");
+                    assert_eq!(fx.reply(seq), RunReply::Stepped, "{leg}");
+                    assert_eq!((puts, stored), (count, count), "{leg}");
+                    let entry = IndexEntry::OperationTask(task);
+                    let store = fx.rig.observer();
+                    let operations = store.records_with(&entry, None, PageLimit::MAX);
+                    let operations = operations.unwrap().len();
+                    assert_eq!(operations, count + usize::from(rewords), "{leg}");
+                    let marked = fx.rig.event_status(goal) == EventStatus::Handled;
+                    assert_eq!(marked, marks, "{leg}");
+                } else {
+                    assert_eq!(relayed.refused, Some(KernelError::TooLarge), "{leg}");
+                    let invalid = RunReply::Refused(RunRefusal::Invalid);
+                    assert_eq!(fx.reply(seq), invalid, "{leg}");
                     assert_eq!(
                         snapshot(fx.rig.observer()),
                         before,
-                        "the refused step writes no record"
+                        "{leg}: the refused step writes no record"
                     );
-                    assert_eq!(puts, 0, "the refused step puts no payload");
-                    assert_eq!(stored, 0, "the blob store holds no payload of the step");
-                } else {
-                    assert_eq!(relayed.refused, None);
-                    assert_eq!(fx.reply(1), RunReply::Stepped);
-                    assert_eq!((puts, stored, operations), (count, count, count));
+                    assert_eq!(puts, 0, "{leg}: the refused step puts no payload");
+                    assert_eq!(
+                        stored, 0,
+                        "{leg}: the blob store holds no payload of the step"
+                    );
                 }
             }
         }
