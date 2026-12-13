@@ -4,20 +4,28 @@
 //! target of `recovery_throughput` runs the driver over the SQLite record store on disk, and the driver's test
 //! over the in-memory ports; both run the same checks.
 
+#[cfg(feature = "store-sqlite")]
+mod disk;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::time::{Duration, Instant};
 
 use tod_core::ports::intake::Arrival;
-use tod_core::ports::record_store::{Expect, PageLimit, Record, Transaction, Versioned};
+use tod_core::ports::record_store::{
+    Expect, IndexEntry, PageLimit, Record, Transaction, Versioned,
+};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, CorrelationId, Cost, DeliveryKey, EventId,
     EventKind, EventStatus, Key, Scope, ScopeId, SourceCursor, SourceId, TaskId, TaskState,
-    Timestamp, Trigger, WorkerId,
+    Timestamp, Trigger, WaitState, WorkerId,
 };
 use tod_core::verbs::{Lease, Step, StepEnd, WaitRequest, WakeContext};
 use tod_kernel::{Kernel, KernelError};
+
+#[cfg(feature = "store-sqlite")]
+pub use disk::on_disk;
 
 pub const MEASURE: &str = "recovery_throughput";
 pub const TASKS: usize = 512;
@@ -28,6 +36,11 @@ pub const PARKED: usize = 128;
 pub const ITEMS: u64 = (TASKS - PARKED) as u64;
 /// The successor's `next_work` pages list at most this many tasks.
 pub const PAGE: usize = 64;
+const _: () = assert!(
+    TASKS == 512 && CLAIMED == 256 && PARKED == 128 && PAGE == 64 && ITEMS == 384,
+    "decision 18 fixes 512 tasks, 256 claimed, 128 parked, pages of 64 and 384 items"
+);
+const LIMIT: PageLimit = PageLimit::new(PAGE).expect("PAGE stands within the store's page bound");
 /// The successor calls `wake_context` at most `CONTEXT_TRIES` times per item, retrying on `Contended`.
 const CONTEXT_TRIES: usize = 8;
 /// A parked wait's deadline lies one day of store time past its lease's expiry, so every wait stays open
@@ -47,14 +60,18 @@ pub struct Drained {
     pub elapsed: Duration,
 }
 
-/// Runs the workload over the one store behind `worker`, which returns a fresh worker's ports with a record
-/// store handle of its own. `advance` moves that store's clock by milliseconds, and `push` puts an arrival into
-/// the intake the ports read. `advance` expires the first worker's leases before timing starts; the timed span
-/// runs from the successor's `worker` call to its last parking step.
+/// `drain_after_stop` requires `worker` to access an empty store, because the driver writes the `recovery`
+/// cursor and binds every stored task. `worker` returns ports for a fresh worker with its own record store
+/// handle and worker id. A run that returns `Ok` calls `worker` exactly twice: for the first worker, then at
+/// the start of the timed span for the successor. During the run, only `advance` moves the store clock, in
+/// milliseconds. The driver calls `advance` once before timing to expire the first worker's leases. `push`
+/// puts an arrival into the intake the ports read. The timed span runs from the successor's `worker` call to
+/// its last parking step.
 ///
 /// # Errors
 ///
-/// The error names the first check that failed or the first verb that refused.
+/// The error names the first check that failed or the first verb that refused. Commits made before the error
+/// persist, so a retry takes a fresh store.
 pub fn drain_after_stop(
     worker: &dyn Fn() -> Ports,
     advance: &dyn Fn(u64),
@@ -67,12 +84,17 @@ pub fn drain_after_stop(
     let successor_id = worker_id(&ports)?;
     let successor = Kernel::new(ports.clone(), successor_id);
     let mut drained = Drained::default();
-    let limit = PageLimit::new(PAGE).ok_or("a page limit of PAGE")?;
     while drained.items < ITEMS {
-        let work = successor.next_work(limit).map_err(failed("next_work"))?;
+        let work = successor.next_work(LIMIT).map_err(failed("next_work"))?;
         drained.polls += 1;
         if !work.due.is_empty() {
             return Err(format!("next_work offered {} due waits", work.due.len()));
+        }
+        if work.claimable.len() > PAGE {
+            return Err(format!(
+                "next_work listed {} tasks in a page of {PAGE}",
+                work.claimable.len()
+            ));
         }
         if work.claimable.is_empty() {
             break;
@@ -87,9 +109,14 @@ pub fn drain_after_stop(
             let [event] = context.pending_events[..] else {
                 return Err(format!("{task:?} woke with {:?}", context.pending_events));
             };
-            if stop.event_of.get(&task) != Some(&event) || !stop.handled.insert(event) {
+            if stop.event_of.get(&task) != Some(&event) {
                 return Err(format!(
-                    "{task:?} woke with {event:?}, an event of another task or a handled one"
+                    "{task:?} woke with {event:?}, an event of another task"
+                ));
+            }
+            if !stop.handled.insert(event) {
+                return Err(format!(
+                    "{task:?} woke with {event:?}, which an earlier step handled"
                 ));
             }
             let ordinal = PARKED as u64 + drained.items;
@@ -111,7 +138,7 @@ pub fn drain_after_stop(
     }
     rows(&ports, &stop, "after the drain", |n| {
         let holder = if n < PARKED { stop.first } else { successor_id };
-        (TaskState::Waiting, EventStatus::Handled, Some(holder))
+        (TaskState::Waiting, EventStatus::Handled, Some(holder), 1)
     })?;
     Ok(drained)
 }
@@ -165,26 +192,44 @@ fn stop_first(
         }
         stop.tasks.push(task);
     }
-    let mut expiry = Timestamp::from_millis(0);
+    let mut running = Vec::with_capacity(CLAIMED - PARKED);
     for (n, &task) in (0..).zip(&stop.tasks[..CLAIMED]) {
         let lease = kernel
             .claim(task)
             .map_err(failed("the first worker's claim"))?;
-        expiry = expiry.max(lease.expires_at);
-        if n < PARKED as u64 {
-            let event = stop.event_of[&task];
-            park(&kernel, &ports, &lease, event, n)?;
-            stop.handled.insert(event);
+        if n >= PARKED as u64 {
+            running.push(lease);
+            continue;
+        }
+        let event = stop.event_of[&task];
+        let Record::Event(stored) = load(&ports, Key::Event(event))? else {
+            return Err(format!("the event of task {n} holds another record"));
+        };
+        if (stored.status, stored.task) != (EventStatus::Pending, Some(task)) {
+            return Err(format!(
+                "the event of task {n} stands {:?} under {:?} before its park",
+                stored.status, stored.task
+            ));
+        }
+        park(&kernel, &ports, &lease, event, n)?;
+        if !stop.handled.insert(event) {
+            return Err(format!("the first worker handled {event:?} twice"));
         }
     }
     rows(&ports, &stop, "after the stop", |n| match n {
-        n if n < PARKED => (TaskState::Waiting, EventStatus::Handled, Some(first)),
-        n if n < CLAIMED => (TaskState::Running, EventStatus::Pending, Some(first)),
-        _ => (TaskState::Pending, EventStatus::Pending, None),
+        n if n < PARKED => (TaskState::Waiting, EventStatus::Handled, Some(first), 1),
+        n if n < CLAIMED => (TaskState::Running, EventStatus::Pending, Some(first), 0),
+        _ => (TaskState::Pending, EventStatus::Pending, None, 0),
     })?;
-    let now = store_now(&ports)?;
-    advance(expiry.as_millis() - now.as_millis() + 1);
-    if store_now(&ports)?.as_millis() != expiry.as_millis() + 1 {
+    let target = stored_expiry(&ports, &running)?
+        .checked_add(1)
+        .ok_or("the takeover point lies past the clock's range")?;
+    let now = store_now(&ports)?.as_millis();
+    let step = target.checked_sub(now).ok_or_else(|| {
+        format!("the store's clock stands at {now}, past the takeover point {target}")
+    })?;
+    advance(step);
+    if store_now(&ports)?.as_millis() != target {
         return Err(
             "the store's clock stands elsewhere than one millisecond past the leases".into(),
         );
@@ -192,12 +237,33 @@ fn stop_first(
     Ok(stop)
 }
 
-/// Requires task `n` of bind order, its event and its lease holder to stand as `expect(n)` gives them.
+/// Returns the greatest stored lease expiry of the `Running` tasks, in milliseconds, and requires each task's
+/// stored expiry and fencing token to match `grant.expires_at` and `grant.token`.
+fn stored_expiry(ports: &Ports, grants: &[Lease]) -> Result<u64, String> {
+    let mut expiry = 0;
+    for grant in grants {
+        let Record::Task(task) = load(ports, Key::Task(grant.task))? else {
+            return Err(format!("{:?} holds another record", grant.task));
+        };
+        if (task.lease_expires_at, task.fencing_token) != (Some(grant.expires_at), grant.token) {
+            return Err(format!(
+                "{:?} stores a lease other than its grant",
+                grant.task
+            ));
+        }
+        expiry = expiry.max(grant.expires_at.as_millis());
+    }
+    Ok(expiry)
+}
+
+/// For bind-order index `n`, `expect(n)` specifies the task state, event status, lease holder and wait count.
+/// `rows` requires the event to remain bound to the task and each indexed wait to be `Open` and owned by the
+/// task. `lease_expires_at` must be present if and only if `lease_holder` is present.
 fn rows(
     ports: &Ports,
     stop: &Stopped,
     when: &str,
-    expect: impl Fn(usize) -> (TaskState, EventStatus, Option<WorkerId>),
+    expect: impl Fn(usize) -> (TaskState, EventStatus, Option<WorkerId>, usize),
 ) -> Result<(), String> {
     for (n, task) in stop.tasks.iter().enumerate() {
         let Record::Task(stored) = load(ports, Key::Task(*task))? else {
@@ -206,7 +272,28 @@ fn rows(
         let Record::Event(event) = load(ports, Key::Event(stop.event_of[task]))? else {
             return Err(format!("the event of task {n} holds another record"));
         };
-        let found = (stored.state, event.status, stored.lease_holder);
+        if event.task != Some(*task) {
+            return Err(format!(
+                "the event of task {n} is bound to {:?} {when}",
+                event.task
+            ));
+        }
+        if stored.lease_expires_at.is_some() != stored.lease_holder.is_some() {
+            return Err(format!(
+                "task {n} holds a lease holder or an expiry alone {when}"
+            ));
+        }
+        let waits = ports
+            .record_store
+            .records_with(&IndexEntry::WaitTask(*task), None, LIMIT)
+            .map_err(failed("read a task's waits"))?;
+        for wait in &waits {
+            match wait.record() {
+                Record::Wait(wait) if wait.task == *task && wait.state == WaitState::Open => {}
+                other => return Err(format!("task {n} holds the wait {other:?} {when}")),
+            }
+        }
+        let found = (stored.state, event.status, stored.lease_holder, waits.len());
         if found != expect(n) {
             return Err(format!("task {n} stands at {found:?} {when}"));
         }
@@ -224,8 +311,10 @@ fn park(
     let at = ports.clock.now();
     let correlation =
         CorrelationId::mint(at, u128::from(ordinal)).ok_or("mint a correlation id")?;
-    let deadline = Timestamp::from_millis(lease.expires_at.as_millis() + WAIT_MS);
+    let deadline = lease.expires_at.as_millis().checked_add(WAIT_MS);
+    let deadline = deadline.ok_or("a wait's deadline lies past the clock's range")?;
     let rule = CancelRule::WithTask;
+    let deadline = Timestamp::from_millis(deadline);
     let wait = WaitRequest::new(correlation, Trigger::CompletionEvent, deadline, rule);
     let step = Step::new(vec![event], vec![wait], Vec::new(), StepEnd::Park);
     kernel

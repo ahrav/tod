@@ -4,7 +4,7 @@ Area: Measures
 This entry replaces in part "Bench targets print budgets, and a budget only tightens", by which a bench target
 prints its measure's budget until the ticket that builds the measure's path measures it, and "bytes_per_event and
 hot_bytes are measured; the budget table holds four rows". It holds decision 18 of the specification of tasks,
-leases and waits, and it keeps decision 12 of the M0 contract: each bench target prints one line
+leases and waits (#52), and it keeps decision 12 of the M0 contract (#1): each bench target prints one line
 `tod-measure {"measure": "<name>", "value": <number>}`, and a measured value replaces the budget only where it is
 no worse than it. The budget of 32 items a second for `recovery_throughput` was an estimate and was never
 measured.
@@ -16,59 +16,83 @@ The bench target `recovery_throughput` now runs the recovery driver, the public 
    the record store port.
 2. 512 arrivals with no correlation id are pushed; `intake` stores 512 pending events, and `bind` makes one task
    for each.
-3. The first worker claims 256 of the tasks and makes a parking step for the first 128 of them: the task's event
-   handled, one new wait whose deadline lies one day of store time past the lease's expiry, and a park. Then it
-   stops: the driver calls it no more and drops its ports.
-4. The driver checks that 128 tasks stand `Waiting` with their events handled, 128 `Running` under the first
-   worker's lease with their events pending, and 256 `Pending`.
-5. The store's clock moves one millisecond past the stored lease expiries.
-6. The timed drain: a successor with fresh ports and a new worker id loops over `next_work` with a page of 64.
-   For each listed task it calls `claim`, `wake_context` (again on `Contended`, at most eight times, counting no
-   item for a `Contended` answer) and one parking step that handles the context's one pending event and stores
-   one wait. It ends at 384 items.
+3. The first worker claims 256 of the tasks and makes a parking step for the first 128 of them: the task's event,
+   read `Pending` and bound to the task just before the step, handled; one new wait whose deadline lies one day of
+   store time past the lease's expiry; and a park. Then it stops: the driver calls it no more.
+4. The driver checks that 128 tasks stand `Waiting` with their events handled and one open wait each, 128
+   `Running` under the first worker's lease with their events pending and no wait, and 256 `Pending` with no
+   lease holder, no expiry and no wait. Each event stays bound to its task, and each `Running` task's stored
+   expiry and fencing token equal the grant its claim returned.
+5. The store's clock moves to one millisecond past the greatest stored expiry of the 128 `Running` tasks. A clock
+   that already stands past that point, or a deadline or a takeover point past the clock's range, is an error.
+6. The timed drain: a successor with fresh ports and a new worker id loops over `next_work` with a page of 64,
+   and a page that lists more than 64 tasks is an error. For each listed task it calls `claim`, `wake_context`
+   (again on `Contended`, at most eight times, counting no item for a `Contended` answer, by the lead's ruling
+   for this ticket) and one parking step that handles the context's one pending event and stores one wait. It
+   ends at 384 items.
 7. The checks: 384 items drained, each claimed after a `next_work` page and given one answered context and one
    step; each context held exactly its task's own pending event, handled by no earlier step; the successor's id
-   differs from the first worker's; and every one of the 512 tasks stands `Waiting` with its event `Handled`,
-   the first 128 under the first worker's lease and the other 384 under the successor's. No `settle_wait`,
-   reconcile or `dispatch` runs, and `next_work` offers no due wait. `drained_line` checks the counts again: 384
-   claims, contexts, steps and items, and from one page to one page for each claim.
+   differs from the first worker's; and every one of the 512 tasks stands `Waiting` with its event `Handled` and
+   bound to it and one open wait of its own, the first 128 under the first worker's lease and the other 384 under
+   the successor's. No `settle_wait`, reconcile or `dispatch` runs, and `next_work` offers no due wait.
+   `drained_line` checks the counts again: 384 claims, contexts, steps and items, and from 6 polls, 384 over pages
+   of 64, to one poll for each claim.
 
 **One item** is one pending event handled in the commit that stores its wait, with no dispatch. The value is 384
 over the elapsed host time of the drain. The timed span starts at the successor's call for its ports and ends
 after its last parking step, so the lease term of 30 seconds of store time and the first worker's work stand
 outside it. A wait's correlation id is minted from the item's ordinal, and each worker takes its own ports from
 one family of in-memory ports with the record store replaced by a handle of its own, so the two workers mint
-different ids.
+different ids. The row checks read the end state, so they show each wait stored and each event handled, and the
+commit that holds both is the kernel's parking step. The store's clock stands still through the timed drain, so
+the successor's first commit raises the store's clock mark and the later ones leave it as it stands; a store on a
+moving clock raises it in more of its commits.
 
-The bench target makes a new store directory under the target's temporary directory, named by the measure and
-the process id, through the adapter's own `create`, which fails where the name exists; the successor's handle
-comes from the adapter's `open` on that directory before the driver runs. The store's clock is a host-clock
-function over a counter that the bench target starts at a fixed time and moves only by the driver's `advance`.
-After the run the bench target removes the store file, the engine's three files beside it and the directory, each
-by name, with no walk, and does the same after a `create` that failed with any error but `PathExists`; it
-removes nothing before the run, and nothing where the name stood before it. It reads no environment variable at run time. Where the
-driver returns an error, the removal fails or `drained_line` returns `None`, it prints no `tod-measure` line and
+The bench target's main is one call of `recovery::on_disk`, which compiles with the feature `store-sqlite`. The
+main names a run directory under the target's temporary directory by the measure, the process id and the host
+time in nanoseconds, and `on_disk` makes it with mode 0700 by a call that fails where the name exists; on that
+failure it returns the error and leaves the name as it stands. The store is made inside the run directory, in
+`store`, through the adapter's own `create`, and the successor's handle comes from the adapter's `open` on that
+directory before the driver runs. The store's clock is a host-clock function over a counter that starts at a
+fixed time and moves only by the driver's `advance`. After the run, whatever its outcome, `on_disk` checks that
+the run directory's name still holds the device and inode it made and that `store`, where present, is a
+directory and no link, then removes the store file, the engine's three files beside it, `store` and the run
+directory, each by name, with no walk; an entry of another name keeps its directory and fails the run. The checks
+read each entry once, at the check, and the removal relies on the caller keeping the run directory in place
+through it. Nothing is removed before the run. The bench target reads no environment variable at run time. Where
+the driver returns an error, the removal fails or `drained_line` returns `None`, it prints no `tod-measure` line,
+one line on standard error that names the failed step (both errors where the run and the removal both fail), and
 exits with a failure. The target takes `required-features = ["store-sqlite"]`, since the blob store, the intake
-and the destination stay in memory.
+and the destination stay in memory. Since each run has a name of its own, this target takes no scratch lock: the
+lock of "The footprint takes the mix in as intake will, and its counting rule" stays with the two footprint
+targets.
 
 The budget table `BUDGETS` goes from four rows to three; its length stands in its type, and that change is the
 one changed public item. `drained_line` stands in the library beside `measured_line`: it returns the line only for
 a drain whose counts are the driver's and a value that is finite and positive, and prints the value as Rust's
 shortest decimal form of the `f64`. `MEASURED` keeps its two names, and `recovery::MEASURE` names the third
 measured target. The unit test `budget_lines_match_decision_12` loses the row of `recovery_throughput`, reads no
-budget line for it and gains a known answer for `drained_line` with its refusals; the unit test
+budget line for it and gains two known answers for `drained_line` with its refusals; the unit test
 `each_measure_has_a_bench_target` compares the manifest's bench targets with the three rows, the two names of
 `MEASURED` and `recovery::MEASURE`, and requires the feature `store-sqlite` alone on the drain's target.
-`tod-kernel` moves from the package's dev-dependencies to its dependencies; the lock file and the set of external
-packages under `tod` stay as they were.
+`tod-kernel` moves from the package's dev-dependencies, where "A model request is a trace entry whose payload is
+a manifest blob" put it, to its dependencies. The lock file and the set of 21 external packages under `tod` stay as
+they were; `cargo tree -p tod -e normal` now lists 25 packages under `tod`, the four workspace crates `tod-core`,
+`tod-kernel`, `tod-store-sqlite` and `tod-blob-fs` beside the 21 external ones, in place of the 24 of "The
+package tod wires the two stores behind two features".
 
 The driver's test `recovery::successor_drains_the_backlog` runs the same driver and checks over the in-memory
 ports, reads no seed and prints nothing. A `next_work` that lists no task whose lease expired turns it red at the
-count of 384 items.
+count of 384 items. Cases of other names drive the driver's refusals through its closures: a clock move one
+millisecond short, a successor over another store, an event put back to `Pending` before the drain, and a store
+clock near the end of its range. Two cases run `on_disk` itself: a standing name keeps its files, and a run
+gives its line and leaves no directory.
 
 | Measure | Budget it replaces | First five readings on the aarch64 build host (items/s) | Median | Least | Greatest |
 |---|---|---|---|---|---|
 | `recovery_throughput` | 32, never measured | 370.80, 357.60, 360.03, 359.30, 359.13 | 359.30 | 357.60 | 370.80 |
 
-The first reading stands above its budget, so the stop of the specification's tenth constraint did not apply. A
-budget still only tightens, and every other line of the two replaced entries stands.
+The five readings are five calls of `cargo bench -p tod --bench recovery_throughput` at commit 03386ba, with
+`CARGO_TARGET_TMPDIR` on a local NVMe volume under an XFS filesystem. They are a sample of that revision and set
+no tolerance for the measure gate. The first reading stands above its budget, so the stop of C10 of #52 did not
+apply. A budget still only tightens, and every other line of the two replaced entries stands.

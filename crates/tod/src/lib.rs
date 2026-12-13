@@ -77,6 +77,11 @@ pub fn measured_line(measure: &str, footprint: &Footprint) -> Option<String> {
     whole.then(|| format!(r#"tod-measure {{"measure": "{measure}", "value": {value}}}"#))
 }
 
+/// Returns `tod-measure {"measure": "recovery_throughput", "value": <value>}` for a drain whose `claims`,
+/// `contexts`, `steps` and `items` each equal `recovery::ITEMS`, whose `polls` lie from
+/// `ITEMS.div_ceil(PAGE)` to `claims`, both included, and whose value, `items` over `elapsed` in seconds, is
+/// finite and greater than zero. Otherwise it returns `None`. `drained_line` bases its decision solely on the
+/// supplied `recovery::Drained`.
 #[must_use]
 pub fn drained_line(drained: &recovery::Drained) -> Option<String> {
     let counts = [
@@ -85,7 +90,8 @@ pub fn drained_line(drained: &recovery::Drained) -> Option<String> {
         drained.steps,
         drained.items,
     ];
-    let whole = counts == [recovery::ITEMS; 4] && (1..=drained.claims).contains(&drained.polls);
+    let polls = recovery::ITEMS.div_ceil(recovery::PAGE as u64)..=drained.claims;
+    let whole = counts == [recovery::ITEMS; 4] && polls.contains(&drained.polls);
     let value = drained.items as f64 / drained.elapsed.as_secs_f64();
     let measure = recovery::MEASURE;
     (whole && value.is_finite() && value > 0.0)
@@ -148,6 +154,7 @@ mod tests {
         assert_eq!(short(|d| d.contexts = 383), None, "a context short");
         assert_eq!(short(|d| d.steps = 383), None, "a step short");
         assert_eq!(short(|d| d.polls = 0), None, "no poll");
+        assert_eq!(short(|d| d.polls = 5), None, "a page longer than PAGE");
         assert_eq!(short(|d| d.polls = 385), None, "more polls than claims");
         assert_eq!(
             short(|d| d.elapsed = Duration::ZERO),
@@ -157,9 +164,12 @@ mod tests {
         let mut max = drained;
         max.polls = 384;
         assert!(drained_line(&max).is_some(), "one poll for each claim");
-        let mut one = drained;
-        one.polls = 1;
-        assert!(drained_line(&one).is_some(), "one page");
+        let mut slower = drained;
+        slower.elapsed = Duration::from_secs(4);
+        assert_eq!(
+            drained_line(&slower).as_deref(),
+            Some(r#"tod-measure {"measure": "recovery_throughput", "value": 96}"#)
+        );
     }
 
     /// `autobenches = false` makes the manifest's `[[bench]]` tables the whole set of bench targets.
