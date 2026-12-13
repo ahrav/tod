@@ -260,8 +260,8 @@ impl Scratch {
             None => Place::Root,
         };
         let gone = |path: &Path, done: io::Result<()>| match done.map_err(|e| e.kind()) {
-            Err(kind) if kind != ErrorKind::NotFound => Err(Unremoved(place(path), kind)),
-            _ => Ok(()),
+            Err(ErrorKind::NotFound) if path != self.dir => Ok(()),
+            done => done.map_err(|kind| Unremoved(place(path), kind)),
         };
         for path in &names {
             self.check_above(path)
@@ -301,24 +301,31 @@ impl Scratch {
         if !confined.is_ok_and(|below| below.iter().all(|part| part != "..")) {
             return Err((path, ErrorKind::InvalidInput));
         }
-        for dir in path.ancestors().skip(1) {
-            let above = !dir.starts_with(&self.root);
-            let absent = |kind| kind == ErrorKind::NotFound && !above && dir != self.root;
-            let found = match fs::symlink_metadata(dir) {
-                Err(error) if absent(error.kind()) => continue,
-                found => found.map_err(|error| (dir, error.kind()))?,
-            };
-            let owned = found.uid() == self.uid || (above && found.uid() == 0);
-            let closed = found.mode() & 0o022 == 0 || (above && found.mode() & 0o1000 != 0);
-            if !found.is_dir() {
-                return Err((dir, ErrorKind::NotADirectory));
-            }
-            if !(owned && closed) {
-                return Err((dir, ErrorKind::PermissionDenied));
-            }
+        let beneath = |dir: &Path| dir != self.dir && dir.starts_with(&self.dir);
+        match refused(path, &self.root, self.uid) {
+            Some((dir, ErrorKind::NotFound)) if beneath(dir) => Ok(()),
+            first => first.map_or(Ok(()), Err),
         }
-        Ok(())
     }
+}
+
+fn refused<'a>(path: &'a Path, root: &Path, uid: u32) -> Option<(&'a Path, ErrorKind)> {
+    let chain: Vec<&Path> = path.ancestors().skip(1).collect();
+    chain.into_iter().rev().find_map(|dir| {
+        let above = !dir.starts_with(root);
+        let kind = match fs::symlink_metadata(dir) {
+            Err(error) => error.kind(),
+            Ok(found) if !found.is_dir() => ErrorKind::NotADirectory,
+            Ok(found) if closed(found.uid(), found.mode(), above, uid) => return None,
+            Ok(_) => ErrorKind::PermissionDenied,
+        };
+        Some((dir, kind))
+    })
+}
+
+fn closed(owner: u32, mode: u32, above: bool, uid: u32) -> bool {
+    let owned = owner == uid || (above && owner == 0);
+    owned && (mode & 0o022 == 0 || (above && mode & 0o1000 != 0))
 }
 
 pub(crate) const ENGINE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -336,7 +343,9 @@ mod tests {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
 
-    use super::{BLOBS, Error, RECORDS, Scratch, create_with, restore_private};
+    use super::{
+        BLOBS, Error, Place, RECORDS, Scratch, Unremoved, closed, create_with, restore_private,
+    };
 
     fn scratch(case: &str) -> Scratch {
         let binary = std::env::current_exe().expect("the test binary");
@@ -424,6 +433,52 @@ mod tests {
         );
         case.remove(&[], &[made, other, masked, case.path().to_path_buf()])
             .expect("the case's directories are removed");
+    }
+
+    #[test]
+    fn a_directory_of_another_owner_is_refused() {
+        let case = scratch("owner");
+        let file = case.path().join("file");
+        File::create_new(&file)
+            .and_then(|mut made| made.write_all(b"kept"))
+            .expect("a regular file");
+        let found = fs::symlink_metadata(case.path()).expect("the run's directory reads");
+        let (user, bits) = (found.uid(), found.mode());
+        let other = user.max(1) + 1;
+        println!(
+            "this worker makes no directory that another user owns, so the case plants the owner ids: \
+             it passes `closed` another user's id as a directory's owner, and gives a `Scratch` \
+             another user's id as the run's user"
+        );
+        for above in [false, true] {
+            assert!(closed(user, bits, above, user), "{above}: the run's user");
+            assert!(!closed(other, bits, above, user), "{above}: another user");
+        }
+        assert!(
+            closed(0, bits, true, other),
+            "user 0 owns a directory above the scratch root"
+        );
+        assert!(
+            !closed(0, bits, false, other),
+            "user 0 owns a directory at or below the scratch root of another user's run"
+        );
+        let planted = Scratch {
+            root: case.root.clone(),
+            dir: case.dir.clone(),
+            uid: other,
+        };
+        assert_eq!(
+            planted.remove(std::slice::from_ref(&file), &[]),
+            Err(Unremoved(Place::Root, ErrorKind::PermissionDenied)),
+            "a run of another user takes no removal beneath the worker's directories"
+        );
+        assert_eq!(
+            fs::read(&file).ok(),
+            Some(b"kept".to_vec()),
+            "the file keeps its bytes"
+        );
+        case.remove(&[file], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
     }
 
     #[test]

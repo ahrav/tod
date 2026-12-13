@@ -1496,6 +1496,128 @@ mod mix {
         }
 
         #[test]
+        fn a_removal_fails_where_the_runs_directory_is_absent() {
+            let compartments = compartments();
+            let case = scratch("absent-run");
+            let (above, run, held) = run_under_a_private_root(&case);
+            let (root, moved) = (above.join("root"), case.path().join("moved"));
+            let absent = Err(Unremoved(Place::Run, ErrorKind::NotFound));
+            fs::rename(run.path(), &moved).expect("the run's directory is renamed");
+            assert_eq!(
+                run.remove_stores(run.path(), &compartments),
+                absent,
+                "the stores and the run's directory"
+            );
+            assert_eq!(
+                run.remove(&[], &[run.path().to_path_buf()]),
+                absent,
+                "the run's directory alone, as behind a failed create"
+            );
+            assert!(
+                pair_bytes(&moved) == held,
+                "every file of the run stands at the moved place with its bytes"
+            );
+            fs::rename(&moved, run.path()).expect("the directory is renamed back");
+            run.remove_stores(run.path(), &compartments)
+                .expect("in its place the run is removed");
+            assert!(names(&root).is_empty(), "the run's directory is gone");
+
+            let mut held = Vec::new();
+            let line = footprint::run("hot_bytes", &root, |dir| {
+                let taken = short(dir);
+                held = pair_bytes(dir);
+                fs::rename(dir, &moved).expect("the run's directory is renamed");
+                taken
+            })
+            .expect_err("a run's directory that is absent at the removal");
+            assert_eq!(
+                line,
+                "the bench failed to remove the run's directory after the run: \
+                 Unremoved(Run, NotFound)"
+            );
+            assert!(
+                held.len() >= 6 && pair_bytes(&moved) == held,
+                "every file of the bench's run stands at the moved place with its bytes"
+            );
+            case.remove_stores(&moved, &compartments)
+                .expect("the bench's run is removed by name");
+            case.remove(&[], &[root, above])
+                .expect("the two directories are removed");
+            close(case);
+        }
+
+        #[test]
+        fn a_file_in_the_chain_takes_the_label_of_its_place() {
+            let compartments = compartments();
+            let case = scratch("file-in-chain");
+            let (above, run, held) = run_under_a_private_root(&case);
+            let (root, moved) = (above.join("root"), case.path().join("moved"));
+            let name = run.path().file_name().expect("the run's name");
+            let beside = run.path().join("beside");
+            let file = Unremoved(Place::Root, ErrorKind::NotADirectory);
+            for (from, at) in [(&above, moved.join("root")), (&root, moved.clone())] {
+                fs::rename(from, &moved).expect("the directory is renamed");
+                plant(from, b"a file");
+                assert_eq!(
+                    run.remove_stores(run.path(), &compartments),
+                    Err(file.clone()),
+                    "{from:?}: a file at the scratch root's place or above it"
+                );
+                assert_eq!(
+                    run.remove(std::slice::from_ref(&beside), &[]),
+                    Err(file.clone()),
+                    "{from:?}: the same label for a name `remove` takes"
+                );
+                assert_eq!(
+                    case.remove_stores(run.path(), &compartments),
+                    Err(Unremoved(Place::Above, ErrorKind::NotADirectory)),
+                    "{from:?}: a file between the run's directory and the one given"
+                );
+                assert!(
+                    pair_bytes(&at.join(name)) == held,
+                    "{from:?}: every file of the run stands at the moved place with its bytes"
+                );
+                assert_eq!(fs::read(from).ok(), Some(b"a file".to_vec()), "{from:?}");
+                case.remove(std::slice::from_ref(from), &[])
+                    .expect("the planted file is removed");
+                fs::rename(&moved, from).expect("the directory is renamed back");
+            }
+            run.remove_stores(run.path(), &compartments)
+                .expect("beneath the directories in their place the removal runs");
+            case.remove(&[], &[root, above])
+                .expect("the two directories are removed");
+            close(case);
+        }
+
+        #[test]
+        fn stores_renamed_out_of_the_runs_directory_read_as_removed() {
+            let compartments = compartments();
+            let case = scratch("moved-stores");
+            let (above, run, held) = run_under_a_private_root(&case);
+            let moved = case.path().join("moved");
+            private_dir(&moved);
+            for store in [RECORDS, BLOBS] {
+                fs::rename(run.path().join(store), moved.join(store))
+                    .expect("the store is renamed out of the run's directory");
+            }
+            assert_eq!(
+                run.remove_stores(run.path(), &compartments),
+                Ok(()),
+                "each name the removal takes is absent beneath the run's directory"
+            );
+            assert!(!run.path().exists(), "the run's directory is gone");
+            assert!(
+                pair_bytes(&moved) == held,
+                "every file of both stores stands at the moved names with its bytes"
+            );
+            case.remove_stores(&moved, &compartments)
+                .expect("the moved stores are removed by name");
+            case.remove(&[], &[above.join("root"), above])
+                .expect("the two directories are removed");
+            close(case);
+        }
+
+        #[test]
         fn a_removal_beneath_a_directory_another_account_can_change_removes_nothing() {
             let compartments = compartments();
             let case = scratch("open-above");
