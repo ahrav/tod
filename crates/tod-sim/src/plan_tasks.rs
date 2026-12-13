@@ -65,7 +65,11 @@ pub struct TaskPlan {
     pub expected: ExpectedWork,
 }
 
-fn draw_in(params: &InMemoryEntropy, (low, high): (u64, u64)) -> u64 {
+fn draw_in(params: &InMemoryEntropy, (low, high): (u64, u64), (min, max): (u64, u64)) -> u64 {
+    assert!(
+        min <= low && low <= high && high <= max,
+        "{low}..={high} in {min}..={max}"
+    );
     low + below(params, high - low + 1)
 }
 
@@ -122,22 +126,24 @@ impl TaskPlan {
     #[must_use]
     pub fn new(shape: &Shape, case: &str, seed: u64) -> Self {
         let params = stream(case, seed, Stream::Params);
-        let slots = usize::try_from(draw_in(&params, shape.slots)).expect("a small count");
+        let slots = usize::try_from(draw_in(&params, shape.slots, (2, 3))).expect("a small count");
         let goal = |_| PlanTask {
             finding: None,
             rows: vec![RowPlan::Effect(0)],
             cancelled: false,
         };
         let mut tasks: Vec<PlanTask> = (0..2).filter(|_| shape.goal_pair).map(goal).collect();
-        let count = usize::try_from(draw_in(&params, shape.tasks)).expect("a small count");
+        let goals = 2 * u64::from(shape.goal_pair);
+        let bounds = (u64::from(goals == 0 || shape.cancel), 4 - goals);
+        let count = usize::try_from(draw_in(&params, shape.tasks, bounds)).expect("a small count");
         for finding in 0..count {
             let used: usize = tasks.iter().map(|task| task.rows.len()).sum();
-            let later = count - finding - 1;
+            let later = count - finding;
             let room = MAX_ROWS
                 .checked_sub(used + later)
                 .expect("a shape fits in MAX_ROWS rows");
             let room = u64::try_from(room).expect("a small count");
-            let size = draw_in(&params, (1, MAX_TASK_ROWS)).min(room);
+            let size = draw_in(&params, (1, MAX_TASK_ROWS), (1, MAX_TASK_ROWS)).min(room + 1);
             tasks.push(PlanTask {
                 finding: Some(finding),
                 rows: rows_of(&params, size.min(EFFECT_ROWS)),
