@@ -660,11 +660,14 @@ impl Run {
     /// The ordinals of the scenario's arrivals that the engine has not pushed, in the scenario's order.
     pub(crate) fn held_arrivals(&self) -> Vec<usize> {
         let arrivals = hold(&self.arrivals, ARRIVALS);
-        let held = arrivals
-            .iter()
-            .enumerate()
-            .filter(|(_, push)| push.is_some());
-        held.map(|(ordinal, _)| ordinal).collect()
+        (0..arrivals.len())
+            .filter(|&at| arrivals[at].is_some())
+            .collect()
+    }
+
+    /// The stored position of `source`'s cursor, 0 where the store holds no cursor of it.
+    fn stored_position(&self, source: &SourceId) -> u64 {
+        crate::roles::intake::cursor(&self.world, source).map_or(0, |cursor| cursor.position.get())
     }
 
     /// Pushes each held arrival whose condition holds, in the scenario's order, and returns how many it
@@ -1272,10 +1275,7 @@ impl Engine for Run {
         let positions = self.positions(call);
         let backlog = match (verb, &call.keys) {
             (Some(Verb::Intake(_)), Keys::Source(source)) if call.method == Method::Read => {
-                let stored = match self.read(&Key::SourceCursor(source.clone())) {
-                    Some(Record::SourceCursor(cursor)) => cursor.position.get(),
-                    _ => 0,
-                };
+                let stored = self.stored_position(source);
                 let pushed = u64::try_from(self.world.pushed_on(source)).unwrap_or(u64::MAX);
                 Some(pushed.saturating_sub(stored))
             }
@@ -1506,10 +1506,7 @@ impl Engine for Run {
                 .is_none_or(|task| task.fencing_token != lease.token)
         });
         let position = match verb {
-            Verb::Intake(source) => match self.read(&Key::SourceCursor(source.clone())) {
-                Some(Record::SourceCursor(cursor)) => Some(cursor.position.get()),
-                _ => Some(0),
-            },
+            Verb::Intake(source) => Some(self.stored_position(source)),
             _ => None,
         };
         let mut core = self.core();
