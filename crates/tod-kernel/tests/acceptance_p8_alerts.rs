@@ -335,6 +335,21 @@ impl World {
         assert_eq!(self.caller().commits(), commits, "{label}: no commit");
     }
 
+    #[track_caller]
+    fn unwritten<T>(&self, label: &str, call: impl FnOnce() -> T) -> T {
+        let before = (support::snapshot(self.observer()), self.caller().commits());
+        let log = self.rig.destination.log();
+        let answer = call();
+        let after = (support::snapshot(self.observer()), self.caller().commits());
+        assert_eq!(after, before, "{label}: no row moves and no commit");
+        assert_eq!(
+            self.rig.destination.log(),
+            log,
+            "{label}: no destination call"
+        );
+        answer
+    }
+
     fn raise(&self) -> Vec<NoteId> {
         self.kernel().raise_alerts(&self.rig.source).unwrap()
     }
@@ -1191,18 +1206,24 @@ mod acceptance {
             assert_eq!(world.kernel().reconcile(looked), confirmed);
             assert_eq!(world.kernel().cancel_task(c.task), Ok(()));
             assert_eq!(world.rig.task(c.task).0.state, TaskState::Cancelled);
-            let answer = world.kernel().dispatch(&c, cancelled);
+            let answer = world.unwritten("a cancelled task", || {
+                world.kernel().dispatch(&c, cancelled)
+            });
             assert_eq!(answer, Err(KernelError::TaskCancelled));
-            let answer = world.kernel().dispatch(&stale, stale_op);
+            let answer = world.unwritten("a stale lease", || {
+                world.kernel().dispatch(&stale, stale_op)
+            });
             assert_eq!(answer, Err(KernelError::LeaseLost));
-            assert_eq!(
-                world.kernel().dispatch(&a, looked),
-                confirmed,
-                "a settled operation"
-            );
-            let answer = world.kernel().dispatch(&u, unknown);
+            let answer = world.unwritten("a settled operation", || {
+                world.kernel().dispatch(&a, looked)
+            });
+            assert_eq!(answer, confirmed, "a settled operation");
+            let answer = world.unwritten("an unknown outcome", || {
+                world.kernel().dispatch(&u, unknown)
+            });
             assert_eq!(answer, Err(KernelError::OutcomeUnknown));
-            let answer = world.kernel().dispatch(&u, failed);
+            let answer =
+                world.unwritten("a failed operation", || world.kernel().dispatch(&u, failed));
             assert_eq!(answer, Ok(OperationState::Failed));
 
             world.resume(ScopeId::STORE);
