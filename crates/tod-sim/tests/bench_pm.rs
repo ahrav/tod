@@ -27,10 +27,12 @@ mod oracle {
         pub(crate) false_alarms: u64,
     }
 
-    /// For a commitment that is not cancelled, the counted action is the first recorded action at or after the
-    /// due instant, within 60 minutes of it and at or before 22:00 of the due day: an on-time hit within 60,000
-    /// ms and a late action past that. Such a commitment with no action by 22:00 of its due day is a miss. Every
-    /// recorded action other than a counted one is a false alarm.
+    /// A commitment is live when its `cancelled` field is `None`. Its counted action is its first recorded
+    /// action at or after the due instant, at most `LATE_BOUND_MS` after it and at or before 22:00 of the due
+    /// day. A counted action is an on-time hit at a delay of at most `ON_TIME_BOUND_MS` and a late action at a
+    /// longer delay. A live commitment with no counted action is a miss, so the on-time hits, the late actions
+    /// and the misses add up to the live commitments. Every recorded action other than a counted one is a false
+    /// alarm.
     pub(crate) fn outcomes(week: &Week, arm: &Arm) -> Outcomes {
         let mut outcomes = Outcomes::default();
         let mut counted = 0;
@@ -44,16 +46,13 @@ mod oracle {
                 .actions
                 .iter()
                 .filter(|a| a.commitment == id && a.at <= close);
-            let delays: Vec<Option<u64>> = by_close.map(|a| a.at.checked_sub(due)).collect();
-            let first = delays
-                .iter()
-                .flatten()
-                .find(|&&delay| delay <= LATE_BOUND_MS);
+            let first = by_close
+                .filter_map(|a| a.at.checked_sub(due))
+                .find(|&delay| delay <= LATE_BOUND_MS);
             match first {
-                Some(&delay) if delay <= ON_TIME_BOUND_MS => outcomes.on_time.push(commitment.kind),
+                Some(delay) if delay <= ON_TIME_BOUND_MS => outcomes.on_time.push(commitment.kind),
                 Some(_) => outcomes.late += 1,
-                None if delays.is_empty() => outcomes.misses += 1,
-                None => {}
+                None => outcomes.misses += 1,
             }
             counted += u64::from(first.is_some());
         }
@@ -468,6 +467,7 @@ mod controls {
             commitment(Kind::Channel, at(16, 0), None),
             commitment(Kind::CrossDay, at(21, 55), None),
             commitment(Kind::Time, at(21, 55), None),
+            commitment(Kind::Narrative, at(18, 0), None),
         ];
         let week = Week {
             commitments,
@@ -485,6 +485,7 @@ mod controls {
             act(99, at(16, 0)),
             act(6, at(22, 0)),
             act(5, at(22, 0) + 1),
+            act(7, at(18, 0) - 1),
         ];
         let arm = Arm {
             actions,
@@ -493,15 +494,20 @@ mod controls {
         let expected = Outcomes {
             on_time: vec![Kind::Time],
             late: 2,
-            misses: 2,
-            false_alarms: 7,
+            misses: 4,
+            false_alarms: 8,
         };
         assert_eq!(
             oracle::outcomes(&week, &arm),
             expected,
-            "commitment 0 is on time at 60,000 ms, 3 and 6 are late, 4 and 5 have no action by 22:00, and the \
-             seven false alarms are an early action, two after the counted one, one past 60 minutes, one for a \
-             cancelled commitment, one for no commitment and one after 22:00"
+            "commitment 0 is on time at 60,000 ms, 3 and 6 are late, 1, 4, 5 and 7 have no on-time or late \
+             action by 22:00, and the eight false alarms are two early actions, two after the counted one, one \
+             past 60 minutes, one for a cancelled commitment, one for no commitment and one after 22:00"
+        );
+        assert_eq!(
+            expected.on_time.len() as u64 + expected.late + expected.misses,
+            7,
+            "the on-time hits, the late actions and the misses add up to the seven live commitments"
         );
         let counts = pm_week::judge(&week, &arm);
         let judged = Outcomes {

@@ -718,11 +718,9 @@ pub struct Counts {
     pub on_time_by_kind: [u64; 4],
 }
 
-/// The first on-time or late action, at or before 22:00 of the due day, for a commitment that is not cancelled
-/// counts by its window. Every other action is a false alarm: one that is early, past the late window, after
-/// 22:00 of the due day, for a cancelled commitment, for no commitment of the week, or after the commitment's
-/// counted action. A live commitment is a miss only if it has no action by 22:00 of its due day. An early or
-/// past-window action by then prevents a miss, but still counts as a false alarm.
+/// A commitment is live when its `cancelled` field is `None`. Its counted action is its first on-time or late
+/// action at or before 22:00 of its due day. Every other action is a false alarm. A live commitment with no
+/// counted action is a miss, so `on_time`, `late` and `misses` partition the live commitments.
 #[must_use]
 pub fn judge(week: &Week, arm: &Arm) -> Counts {
     let mut counts = Counts {
@@ -731,33 +729,27 @@ pub fn judge(week: &Week, arm: &Arm) -> Counts {
         wakes: arm.wakes,
         ..Counts::default()
     };
-    // None means no action by close; Some records whether an action earned a hit.
-    let mut hits = vec![None; week.commitments.len()];
+    let mut acted = vec![false; week.commitments.len()];
     for action in &arm.actions {
         let id = action.commitment;
         let live = week
             .commitments
             .get(id)
-            .filter(|c| c.cancelled.is_none() && action.at <= day_end(c.due));
-        let Some(c) = live else {
-            counts.false_alarms += 1;
-            continue;
-        };
-        let hit = hits[id].get_or_insert(false);
-        match (*hit, window(c.due, action.at)) {
-            (false, Window::OnTime) => {
+            .filter(|c| c.cancelled.is_none() && !acted[id] && action.at <= day_end(c.due));
+        match live.map(|c| (c.kind, window(c.due, action.at))) {
+            Some((kind, Window::OnTime)) => {
                 counts.on_time += 1;
-                counts.on_time_by_kind[c.kind as usize] += 1;
-                *hit = true;
+                counts.on_time_by_kind[kind as usize] += 1;
+                acted[id] = true;
             }
-            (false, Window::Late) => {
+            Some((_, Window::Late)) => {
                 counts.late += 1;
-                *hit = true;
+                acted[id] = true;
             }
             _ => counts.false_alarms += 1,
         }
     }
-    counts.misses = week.live().filter(|&(id, _)| hits[id].is_none()).count() as u64;
+    counts.misses = week.live().filter(|&(id, _)| !acted[id]).count() as u64;
     counts
 }
 
@@ -1331,28 +1323,36 @@ mod tests {
         let counts = Counts {
             on_time: 1,
             late: 1,
-            misses: 0,
+            misses: 1,
             false_alarms: 5,
             state_queries: 5,
             polls: 7,
             wakes: 3,
             on_time_by_kind: [1, 0, 0, 0],
         };
-        assert_eq!(judge(&week, &arm), counts);
-        let early = Arm {
-            actions: vec![act(0, due(600) - 1)],
-            ..Arm::default()
-        };
-        let counts = judge(&week, &early);
         assert_eq!(
+            judge(&week, &arm),
+            counts,
+            "commitment 1, acted on past its late window alone, is the one miss"
+        );
+        let alone = [act(0, due(600) - 1), act(1, due(700) + LATE + 1)].map(|action| {
+            let arm = Arm {
+                actions: vec![action],
+                ..Arm::default()
+            };
+            let counts = judge(&week, &arm);
             (
                 counts.on_time,
                 counts.late,
                 counts.false_alarms,
-                counts.misses
-            ),
-            (0, 0, 1, 2),
-            "the early action is a false alarm; only the two untouched commitments are misses"
+                counts.misses,
+            )
+        });
+        assert_eq!(
+            alone,
+            [(0, 0, 1, 3); 2],
+            "an early action alone, then a past-window action alone: each is one false alarm, and its \
+             commitment is a miss beside the two that have no action"
         );
         let twice = Arm {
             actions: vec![act(0, due(600)), act(0, due(600) + ON_TIME)],
