@@ -2273,10 +2273,11 @@ fn question_commit_legs(label: &str) {
     assert_eq!(world.blobs.fired(), KINDS.to_vec(), "each put fault fired");
     assert_eq!(locked(&world.gets.fired).len(), 1, "the failed read fired");
 
-    let (task, _) = world.rig.task(lease.task);
+    let (mut task, _) = world.rig.task(lease.task);
+    task.read_private = true;
     world
         .store
-        .before_commit(peer_put(&world.rig, Record::Task(task)));
+        .before_commit(peer_put(&world.rig, Record::Task(task.clone())));
     let puts = world.blobs.puts();
     let asked = kernel.ask_person(&lease, ask()).unwrap();
     assert_eq!(world.store.ran().before_commit, 1, "the peer's write fired");
@@ -2284,6 +2285,11 @@ fn question_commit_legs(label: &str) {
     assert!(
         matches!(attempts[..], [.., Err(_), Ok(())]),
         "the task put conflicts and the call plans again: {attempts:?}"
+    );
+    assert_eq!(
+        world.rig.task(lease.task).0,
+        task,
+        "the second plan puts the task as the peer left it"
     );
     assert_eq!(world.rig.wait(asked).state, WaitState::Open);
     assert_eq!(world.blobs.puts(), puts + 1, "one blob put across the call");
@@ -3131,6 +3137,55 @@ fn row_legs(label: &str) {
             (world.caller().commits(), rig.task(lease.task).1),
             (commits, version),
             "{kind:?}: the read commits nothing and the task row stands"
+        );
+    }
+
+    let denied = KernelError::Denied(DenialKind::Read);
+    for kind in [RecordKind::Wait, RecordKind::Note, RecordKind::Task] {
+        let (world, lease, job, bytes) = logged(label);
+        let rig = &world.rig;
+        let far = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+        let both = rig.scope_record(rig.scope, None, &[rig.scope, far]);
+        rig.put(Record::Scope(both));
+        let away = CompartmentId::of(far);
+        let (row, want) = if kind == RecordKind::Wait {
+            let mut wait = rig.wait(job);
+            wait.task = world.task();
+            (Record::Wait(wait), KernelError::WrongTask)
+        } else if kind == RecordKind::Note {
+            let mut note = world.note(CallKind::Tool, job).expect("a call note");
+            note.compartment = away;
+            (Record::Note(note), denied.clone())
+        } else {
+            let (mut task, _) = rig.task(lease.task);
+            task.compartment = away;
+            (Record::Task(task), denied.clone())
+        };
+        let (_, version) = rig.task(lease.task);
+        let (handoff, observer, write) = (Handoff::new(), rig.worker_store(), peer_put(rig, row));
+        let handed = handoff.clone();
+        world.sandbox.during_log(move || {
+            write();
+            handed.hand(&observer);
+        });
+        assert_refused_after_hook(
+            world.observer(),
+            world.caller(),
+            &rig.destination,
+            &handoff,
+            want,
+            || world.kernel.job_log(&lease, job, 0, 8),
+        );
+        assert_eq!(
+            (world.sandbox.logs(), world.sandbox.served()),
+            (1, vec![bytes[..8].to_vec()]),
+            "{kind:?}: the one read's bytes are discarded"
+        );
+        let moved = u64::from(kind == RecordKind::Task);
+        assert_eq!(
+            rig.task(lease.task).1,
+            version + moved,
+            "{kind:?}: the task row's version moves with the peer's write of it alone"
         );
     }
 }
