@@ -2312,6 +2312,7 @@ mod acceptance {
             // The mark's leaf occupies `chain[60]`, so `stream.index(60)` selects an ancestor.
             let ancestor = stream.index(60);
             let grown = format!("grown {}", stream.draw());
+            let cancelled = format!("cancelled {}", stream.draw());
             // `chain(n)` gives `n + 1` scopes with the root: bind takes 61 and refuses 62.
             for (depth, binds) in [(60, true), (61, false)] {
                 let world = World::new();
@@ -2431,6 +2432,62 @@ mod acceptance {
             );
             assert_eq!(world.store.ran().after_get, 1, "the hook fired");
             assert_eq!(world.draws(), draws);
+
+            // A store pause after bind reads the store row takes precedence over the 62-scope size error.
+            let world = World::new();
+            let leaf = *world.chain(61).last().unwrap();
+            let event = world.event_in(leaf, "paused behind the store's read");
+            let pause = world.pause_hook(ScopeId::STORE);
+            world.store.after_get(Key::Scope(leaf), pause);
+            let (row, draws) = (world.event_row(event), world.draws());
+            let attempts = world.store.commit_attempts().len();
+            assert_eq!(
+                world.kernel().bind(event),
+                Ok(None),
+                "an oversized bind whose store row moved plans again and meets the pause"
+            );
+            assert_eq!(world.store.ran().after_get, 1, "the hook fired");
+            assert!(world.scope(ScopeId::STORE).unwrap().0.paused_at.is_some());
+            assert_eq!(world.event_row(event), row, "the event stays");
+            assert_eq!(world.draws(), draws, "the bind draws nothing");
+            let tried = world.store.commit_attempts().len();
+            assert_eq!(tried, attempts, "the bind tries no commit");
+
+            // A task cancel after the first send's mark reads the task row takes precedence over the 61-scope
+            // size error.
+            let world = World::new();
+            let leaf = *world.chain(60).last().unwrap();
+            let lease = world.kernel().claim(world.task_in(leaf)).unwrap();
+            let request = world.effect("deep", &cancelled);
+            let operation = world.kernel().request_effect(&lease, request).unwrap();
+            let (peer, task) = (world.rig.other_worker(), lease.task);
+            world.store.after_get(Key::Scope(leaf), move || {
+                assert_eq!(peer.cancel_task(task), Ok(()));
+            });
+            let (before, log) = (world.operation(operation), world.rig.destination.log());
+            let scopes = support::snapshot(world.observer());
+            let scopes = scopes
+                .into_iter()
+                .filter(|row| row.record().kind() == RecordKind::Scope);
+            let scopes: Vec<Versioned> = scopes.collect();
+            let attempts = world.store.commit_attempts().len();
+            let sent = world.kernel().dispatch(&lease, operation);
+            assert_eq!(world.store.ran().after_get, 1, "the hook fired");
+            assert_eq!(
+                sent,
+                Err(KernelError::TaskCancelled),
+                "an oversized first mark whose task row moved plans again and meets the cancel"
+            );
+            assert_eq!(world.rig.task(task).0.state, TaskState::Cancelled);
+            assert_eq!(world.operation(operation), before, "no mark is stored");
+            assert_eq!(
+                world.observer().scan(RecordKind::Scope).unwrap(),
+                scopes,
+                "the peer moved the task row alone"
+            );
+            assert_eq!(world.rig.destination.log(), log, "no destination call");
+            let tried = world.store.commit_attempts().len();
+            assert_eq!(tried, attempts, "the mark tries no commit");
 
             let world = World::new();
             let (leaf, shorten) = shortened(&world, 60);
