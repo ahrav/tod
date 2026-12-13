@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::records::CompartmentId;
-use tod_store_sqlite::SqliteStore;
+use tod_store_sqlite::{SqliteStore, system_clock};
 
 pub const RECORDS: &str = "records";
 pub const BLOBS: &str = "blobs";
@@ -78,19 +78,20 @@ impl std::error::Error for Error {
 /// new handle holds a fault. After a `Quarantined` or `Blobs` error, `root/records` holds the record store that
 /// `create` made, and a second `create` on that root returns `OneOfTwo` or `Records(PathExists)`.
 pub fn create(root: &Path) -> Result<Stores, Error> {
+    create_with(root, File::sync_all)
+}
+
+fn create_with(root: &Path, sync: impl FnOnce(&File) -> io::Result<()>) -> Result<Stores, Error> {
     let root = resolve(root).map_err(root_error)?;
     make_private_root(&root).map_err(root_error)?;
     if one_of_two(&root)? {
         return Err(Error::Records(tod_store_sqlite::OpenError::PathExists));
     }
     File::open(root.join(".."))
-        .and_then(|dir| dir.sync_all())
+        .and_then(|parent| sync(&parent))
         .map_err(root_error)?;
-    let records = SqliteStore::create(
-        &root.join(RECORDS),
-        Arc::new(tod_store_sqlite::system_clock),
-    )
-    .map_err(Error::Records)?;
+    let records =
+        SqliteStore::create(&root.join(RECORDS), Arc::new(system_clock)).map_err(Error::Records)?;
     check_fault(&records)?;
     let blobs = FsBlobStore::create(&root.join(BLOBS), Durability::Full).map_err(Error::Blobs)?;
     Ok(Stores { records, blobs })
@@ -113,20 +114,15 @@ pub fn open(root: &Path) -> Result<Stores, Error> {
     if blobs.durability() != Durability::Full {
         return Err(Error::NotFull(blobs.durability()));
     }
-    let records = SqliteStore::open(
-        &root.join(RECORDS),
-        Arc::new(tod_store_sqlite::system_clock),
-    )
-    .map_err(Error::Records)?;
+    let records =
+        SqliteStore::open(&root.join(RECORDS), Arc::new(system_clock)).map_err(Error::Records)?;
     check_fault(&records)?;
     Ok(Stores { records, blobs })
 }
 
 /// `create` and `open` return `Error::Quarantined` when the adapter returns a faulted handle.
 pub fn check_fault(records: &SqliteStore) -> Result<(), Error> {
-    records
-        .fault()
-        .map_or(Ok(()), |fault| Err(Error::Quarantined(fault)))
+    records.fault().map(Error::Quarantined).map_or(Ok(()), Err)
 }
 
 fn root_error(error: io::Error) -> Error {
@@ -140,52 +136,75 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
 
 pub(crate) fn make_private_root(root: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(0o700).create(root) {
-        Ok(()) => {
-            let dir = File::open(root)?;
-            let (made, named) = (dir.metadata()?, fs::symlink_metadata(root)?);
-            if (made.dev(), made.ino()) != (named.dev(), named.ino()) {
-                return Err(ErrorKind::NotADirectory.into());
-            }
-            dir.set_permissions(Permissions::from_mode(0o700))?;
-        }
+        Ok(()) => restore_private(root, |dir, mode| fs::set_permissions(dir, mode)).map(drop)?,
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
     check_private_root(root).map(drop)
 }
 
+fn restore_private(
+    dir: &Path,
+    set: impl FnOnce(&Path, Permissions) -> io::Result<()>,
+) -> io::Result<Metadata> {
+    let made = fs::symlink_metadata(dir)?;
+    let same = |now: &Metadata| now.is_dir() && (now.dev(), now.ino()) == (made.dev(), made.ino());
+    if same(&made) {
+        if made.mode() & 0o777 == 0o700 {
+            return Ok(made);
+        }
+        set(dir, Permissions::from_mode(0o700))?;
+        let now = fs::symlink_metadata(dir)?;
+        if same(&now) {
+            return Ok(now);
+        }
+    }
+    Err(ErrorKind::NotADirectory.into())
+}
+
 pub(crate) fn check_private_root(root: &Path) -> io::Result<Metadata> {
     let metadata = fs::symlink_metadata(root)?;
-    if !metadata.is_dir() {
-        return Err(ErrorKind::NotADirectory.into());
+    match metadata.mode() & 0o022 {
+        _ if !metadata.is_dir() => Err(ErrorKind::NotADirectory.into()),
+        0 => Ok(metadata),
+        _ => Err(ErrorKind::PermissionDenied.into()),
     }
-    if metadata.mode() & 0o022 != 0 {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    Ok(metadata)
 }
 
 pub(crate) fn stands(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+        found => found.map(|_| true),
     }
 }
 
 fn one_of_two(root: &Path) -> Result<bool, Error> {
     let records = stands(&root.join(RECORDS)).map_err(root_error)?;
     let blobs = stands(&root.join(BLOBS)).map_err(root_error)?;
-    if records == blobs {
-        Ok(records)
-    } else {
-        Err(Error::OneOfTwo)
-    }
+    (records == blobs).then_some(records).ok_or(Error::OneOfTwo)
 }
 
-/// `Unremoved` identifies the path where a `Scratch` removal stopped and the `ErrorKind` that stopped it.
+/// `Place` identifies where a `Scratch` removal stopped by filesystem role or argument index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Root,
+    Run,
+    /// The record store's directory or one of its files.
+    Records,
+    /// The blob store's directory, its `LAYOUT` or its `.new-LAYOUT`.
+    Blobs,
+    /// A file of the compartment at this index of the list `remove_stores` takes.
+    Compartment(usize),
+    /// The directory `remove_stores` takes, where it differs from the run's directory.
+    Stores,
+    /// The name at this index of the files and then the directories `remove` takes.
+    Named(usize),
+    Above,
+}
+
+/// `Unremoved` names the place where a `Scratch` removal stopped and the `ErrorKind` that stopped it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unremoved(pub PathBuf, pub ErrorKind);
+pub struct Unremoved(pub Place, pub ErrorKind);
 
 static MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -201,24 +220,28 @@ impl Scratch {
     /// `new` makes `root/<name>-<process id>-<nanoseconds since the epoch>-<count>` with mode 0700 through
     /// `DirBuilder::create`, which fails where the name exists; the count rises by one with each call in the
     /// process. The process's user owns the new directory. `remove` checks ancestor directories for the same
-    /// owner.
+    /// owner. Where the process's umask masks an owner permission bit, `new` restores mode 0700.
     ///
     /// # Errors
     ///
     /// `new` returns `InvalidInput` where the name with its suffix is more than one plain path component, and
     /// the error of the clock reading, of resolving `root` or of making the directory.
     pub fn new(root: &Path, name: &str) -> io::Result<Self> {
-        let root = resolve(root)?;
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         let nanos = since.map_err(io::Error::other)?.as_nanos();
         let count = MADE.fetch_add(1, Ordering::Relaxed);
         let name = format!("{name}-{}-{nanos}-{count}", std::process::id());
-        if Path::new(&name).file_name() != Some(name.as_ref()) {
+        Self::at(root, &name)
+    }
+
+    pub(crate) fn at(root: &Path, name: &str) -> io::Result<Self> {
+        let root = resolve(root)?;
+        if Path::new(name).file_name() != Some(name.as_ref()) {
             return Err(ErrorKind::InvalidInput.into());
         }
         let dir = root.join(name);
         DirBuilder::new().mode(0o700).create(&dir)?;
-        let uid = fs::symlink_metadata(&dir)?.uid();
+        let uid = restore_private(&dir, |dir, mode| fs::set_permissions(dir, mode))?.uid();
         Ok(Self { root, dir, uid })
     }
 
@@ -228,14 +251,26 @@ impl Scratch {
     }
 
     pub fn remove(&self, files: &[PathBuf], dirs: &[PathBuf]) -> Result<(), Unremoved> {
-        for path in files.iter().chain(dirs) {
-            self.check_above(path)?;
+        let names: Vec<&PathBuf> = files.iter().chain(dirs).collect();
+        let place = |path: &Path| match names.iter().position(|name| *name == path) {
+            _ if path == self.dir => Place::Run,
+            Some(named) => Place::Named(named),
+            None if path.starts_with(&self.dir) => Place::Above,
+            None => Place::Root,
+        };
+        let gone = |path: &Path, done: io::Result<()>| match done.map_err(|e| e.kind()) {
+            Err(kind) if kind != ErrorKind::NotFound => Err(Unremoved(place(path), kind)),
+            _ => Ok(()),
+        };
+        for path in &names {
+            self.check_above(path)
+                .map_err(|(dir, kind)| Unremoved(place(dir), kind))?;
         }
         for file in files {
-            absent_is_removed(file, fs::remove_file(file))?;
+            gone(file, fs::remove_file(file))?;
         }
         for dir in dirs {
-            absent_is_removed(dir, fs::remove_dir(dir))?;
+            gone(dir, fs::remove_dir(dir))?;
         }
         Ok(())
     }
@@ -244,27 +279,37 @@ impl Scratch {
         let (records, blobs) = (dir.join(RECORDS), dir.join(BLOBS));
         let mut files = vec![blobs.join("LAYOUT"), blobs.join(".new-LAYOUT")];
         files.extend(engine_files(&records, tod_store_sqlite::FILE_NAME));
-        for compartment in scopes {
+        let mut places = vec![Place::Blobs; 2];
+        places.resize(files.len(), Place::Records);
+        for (at, compartment) in scopes.iter().enumerate() {
             let bytes = compartment.scope().to_bytes();
             let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
             files.extend(engine_files(&blobs, &(hex + ".db")));
+            places.resize(files.len(), Place::Compartment(at));
         }
-        self.remove(&files, &[records, blobs, dir.to_path_buf()])
+        places.extend([Place::Records, Place::Blobs, Place::Stores]);
+        let removed = self.remove(&files, &[records, blobs, dir.to_path_buf()]);
+        removed.map_err(|Unremoved(place, kind)| match place {
+            Place::Named(at) => Unremoved(places[at], kind),
+            place => Unremoved(place, kind),
+        })
     }
 
-    fn check_above(&self, path: &Path) -> Result<(), Unremoved> {
-        if !path.starts_with(&self.dir) || path.iter().any(|part| part == "..") {
-            return Err(Unremoved(path.to_path_buf(), ErrorKind::InvalidInput));
+    fn check_above<'a>(&self, path: &'a Path) -> Result<(), (&'a Path, ErrorKind)> {
+        let confined = path.strip_prefix(&self.dir);
+        if !confined.is_ok_and(|below| below.iter().all(|part| part != "..")) {
+            return Err((path, ErrorKind::InvalidInput));
         }
         let above = path.ancestors().skip(1);
         for dir in above.take_while(|dir| dir.starts_with(&self.root)) {
-            let refused = match check_private_root(dir) {
-                Ok(metadata) if metadata.uid() != self.uid => Some(ErrorKind::PermissionDenied),
-                Err(error) if error.kind() != ErrorKind::NotFound => Some(error.kind()),
-                _ => None,
-            };
-            if let Some(kind) = refused {
-                return Err(Unremoved(dir.to_path_buf(), kind));
+            match check_private_root(dir) {
+                Ok(found) if found.uid() != self.uid => {
+                    return Err((dir, ErrorKind::PermissionDenied));
+                }
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err((dir, error.kind()));
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -273,21 +318,241 @@ impl Scratch {
 
 pub(crate) const ENGINE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
-fn engine_files(dir: &Path, base: &str) -> Vec<PathBuf> {
-    let mut files = vec![dir.join(base)];
-    files.extend(
-        ENGINE_SUFFIXES
-            .iter()
-            .map(|suffix| dir.join(format!("{base}{suffix}"))),
-    );
-    files
+fn engine_files(dir: &Path, base: &str) -> impl Iterator<Item = PathBuf> {
+    let suffixes = std::iter::once("").chain(ENGINE_SUFFIXES);
+    suffixes.map(move |suffix| dir.join(format!("{base}{suffix}")))
 }
 
-fn absent_is_removed(path: &Path, result: io::Result<()>) -> Result<(), Unremoved> {
-    match result {
-        Err(error) if error.kind() != ErrorKind::NotFound => {
-            Err(Unremoved(path.to_path_buf(), error.kind()))
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, DirBuilder, File, Permissions};
+    use std::io::{ErrorKind, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+    use std::path::Path;
+
+    use super::{BLOBS, Error, RECORDS, Scratch, create_with, restore_private};
+
+    fn scratch(case: &str) -> Scratch {
+        let binary = std::env::current_exe().expect("the test binary");
+        let root = binary.parent().expect("the test binary's directory");
+        Scratch::new(root, &format!("stores-{case}")).expect("a new scratch directory")
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).expect("the name reads").mode() & 0o7777
+    }
+
+    #[test]
+    fn the_mode_is_set_only_on_a_directory() {
+        let case = scratch("restore");
+        let file = case.path().join("file");
+        File::create_new(&file)
+            .and_then(|mut made| made.write_all(b"a file"))
+            .expect("a regular file");
+        fs::set_permissions(&file, Permissions::from_mode(0o640)).expect("the mode is set");
+        let refused = restore_private(&file, set).err().map(|error| error.kind());
+        assert_eq!(
+            refused,
+            Some(ErrorKind::NotADirectory),
+            "a regular file is refused"
+        );
+        assert_eq!(mode(&file), 0o640, "the file keeps its mode");
+        let target = case.path().join("target");
+        DirBuilder::new()
+            .mode(0o750)
+            .create(&target)
+            .expect("a directory");
+        fs::set_permissions(&target, Permissions::from_mode(0o750)).expect("the mode is set");
+        let link = case.path().join("link");
+        symlink(&target, &link).expect("a link to the directory");
+        let refused = restore_private(&link, set).err().map(|error| error.kind());
+        assert_eq!(refused, Some(ErrorKind::NotADirectory), "a link is refused");
+        assert_eq!(mode(&target), 0o750, "the link's target keeps its mode");
+        case.remove(&[file, link], &[target, case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    fn set(dir: &Path, mode: Permissions) -> std::io::Result<()> {
+        fs::set_permissions(dir, mode)
+    }
+
+    #[test]
+    fn a_directory_made_at_0700_takes_no_change_of_mode() {
+        let case = scratch("unchanged");
+        let (made, aside) = (case.path().join("made"), case.path().join("aside"));
+        let (other, masked) = (case.path().join("other"), case.path().join("masked"));
+        for (dir, at) in [(&made, 0o700), (&other, 0o750), (&masked, 0o600)] {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("a directory");
+            fs::set_permissions(dir, Permissions::from_mode(at)).expect("the mode is set");
         }
-        _ => Ok(()),
+        let mut calls = 0;
+        let kept = restore_private(&made, |dir, mode| {
+            calls += 1;
+            fs::rename(dir, &aside)?;
+            symlink(&other, dir)?;
+            set(dir, mode)
+        });
+        assert_eq!(calls, 0, "a directory of mode 0700 takes no change of mode");
+        assert_eq!(
+            mode(&other),
+            0o750,
+            "a link planted behind the read keeps its target's mode"
+        );
+        let kept = kept.expect("the directory of mode 0700 is accepted");
+        let found = fs::symlink_metadata(&made).expect("the directory reads");
+        assert_eq!((kept.dev(), kept.ino()), (found.dev(), found.ino()));
+        assert_eq!(mode(&made), 0o700);
+        let mut calls = 0;
+        let changed = restore_private(&masked, |dir, mode| {
+            calls += 1;
+            set(dir, mode)
+        });
+        assert!(changed.is_ok(), "{changed:?}");
+        assert_eq!(
+            (calls, mode(&masked)),
+            (1, 0o700),
+            "a directory whose owner bits a mask took takes mode 0700 by one change"
+        );
+        case.remove(&[], &[made, other, masked, case.path().to_path_buf()])
+            .expect("the case's directories are removed");
+    }
+
+    #[test]
+    fn a_name_that_exists_is_refused_and_kept() {
+        let case = scratch("exists");
+        let held = case.path().join("held");
+        let file = held.join("file");
+        DirBuilder::new()
+            .mode(0o750)
+            .create(&held)
+            .expect("a directory at the name");
+        fs::set_permissions(&held, Permissions::from_mode(0o750)).expect("the mode is set");
+        File::create_new(&file)
+            .and_then(|mut made| made.write_all(b"kept"))
+            .expect("a file in the directory");
+        let names = |dir: &Path| {
+            let listed = fs::read_dir(dir).expect("the directory lists");
+            let mut names: Vec<_> = listed
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let identity = |path: &Path| {
+            let found = fs::symlink_metadata(path).expect("the directory reads");
+            (found.dev(), found.ino(), found.mode() & 0o7777)
+        };
+        let before = identity(&held);
+        assert_eq!(mode(case.path()), 0o700, "the root is owner-only");
+        let refused = Scratch::at(case.path(), "held")
+            .err()
+            .map(|error| error.kind());
+        assert_eq!(refused, Some(ErrorKind::AlreadyExists), "the name exists");
+        assert_eq!(
+            identity(&held),
+            before,
+            "the directory keeps its inode and mode"
+        );
+        assert_eq!(names(&held), ["file"], "the directory keeps its one entry");
+        assert_eq!(
+            fs::read(&file).ok(),
+            Some(b"kept".to_vec()),
+            "the file keeps its bytes"
+        );
+        assert_eq!(
+            names(case.path()),
+            ["held"],
+            "nothing else is made beneath the root"
+        );
+        case.remove(&[file], &[held, case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    const ALONE: &str = "stores-alone-child";
+
+    /// The child process runs this case alone, so each open takes the lowest free descriptor number.
+    #[test]
+    fn the_roots_parent_is_closed_before_either_store_is_made() {
+        const CASE: &str = "stores::tests::the_roots_parent_is_closed_before_either_store_is_made";
+        if !std::env::args().any(|arg| arg == ALONE) {
+            let binary = std::env::current_exe().expect("the test binary");
+            let child = std::process::Command::new(binary)
+                .args(["--exact", CASE, "--test-threads=1", ALONE])
+                .output()
+                .expect("the child runs");
+            let out = String::from_utf8_lossy(&child.stdout);
+            let err = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success(), "{out} {err}");
+            return;
+        }
+        let case = scratch("parent");
+        let root = case.path().join("root");
+        let mut parent = None;
+        let made = create_with(&root, |dir| {
+            parent = Some(dir.as_raw_fd());
+            dir.sync_all()
+        })
+        .expect("both stores are made");
+        let fd = parent.expect("the sync ran");
+        let identity = |found: fs::Metadata| (found.dev(), found.ino());
+        let held = fs::metadata(format!("/dev/fd/{fd}")).map(identity);
+        let store = fs::metadata(root.join(RECORDS).join(tod_store_sqlite::FILE_NAME));
+        assert_eq!(
+            held.ok(),
+            Some(identity(store.expect("the record store's file"))),
+            "the record store's file takes the number of the parent's descriptor, closed behind its sync"
+        );
+        drop(made);
+        case.remove_stores(&root, &[])
+            .expect("the stores are removed by name");
+        case.remove(&[], &[case.path().to_path_buf()])
+            .expect("the case's directory is removed");
+    }
+
+    #[test]
+    fn create_stops_at_a_failed_sync_of_the_roots_parent() {
+        let case = scratch("sync");
+        let parent = case.path().join("parent");
+        let anchor = parent.join("anchor");
+        for dir in [&parent, &anchor] {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("a private directory");
+        }
+        let identity = |path: &Path| {
+            let found = fs::metadata(path).expect("the directory reads");
+            (found.dev(), found.ino())
+        };
+        let plain = parent.join("root");
+        for (root, holder) in [
+            (&plain, &parent),
+            (&anchor.join(".."), &case.path().to_path_buf()),
+        ] {
+            let stores = || root.join(RECORDS).exists() || root.join(BLOBS).exists();
+            let mut synced = None;
+            let refused = create_with(root, |dir| {
+                let found = dir.metadata()?;
+                synced = Some(((found.dev(), found.ino()), stores()));
+                Err(ErrorKind::PermissionDenied.into())
+            });
+            assert_eq!(
+                refused.err(),
+                Some(Error::Root(ErrorKind::PermissionDenied)),
+                "{root:?}"
+            );
+            assert_eq!(
+                synced,
+                Some((identity(holder), false)),
+                "{root:?}: the sync takes the directory that holds the root, before either store"
+            );
+            assert!(!stores(), "{root:?}: a failed sync makes no store");
+        }
+        case.remove(&[], &[plain, anchor, parent, case.path().to_path_buf()])
+            .expect("the case's directories are removed");
     }
 }

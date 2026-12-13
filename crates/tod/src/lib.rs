@@ -180,10 +180,14 @@ mod tests {
             .collect()
     }
 
+    fn unquoted(text: &str) -> &str {
+        text.trim().trim_matches(['"', '\''])
+    }
+
     fn value<'a>(table: &[&'a str], key: &str) -> Option<&'a str> {
         table.iter().find_map(|line| {
             let (name, value) = line.split_once('=')?;
-            (name.trim().trim_matches('"') == key).then_some(value.trim())
+            (unquoted(name) == key).then_some(value.trim())
         })
     }
 
@@ -194,7 +198,7 @@ mod tests {
             .unwrap_or_else(|| panic!("a feature list stands on one line: {value}"));
         inner
             .split(',')
-            .map(|feature| feature.trim().trim_matches('"'))
+            .map(unquoted)
             .filter(|feature| !feature.is_empty())
             .collect()
     }
@@ -202,7 +206,160 @@ mod tests {
     /// `autobenches = false` makes the manifest's `[[bench]]` tables the whole set of bench targets.
     #[test]
     fn each_measure_has_a_bench_target() {
+        check_manifest(include_str!("../Cargo.toml"));
+    }
+
+    #[test]
+    fn the_manifest_check_reads_both_quote_characters() {
         let manifest = include_str!("../Cargo.toml");
+        let refusal = |text: &str| {
+            let refused = std::panic::catch_unwind(|| check_manifest(text))
+                .expect_err("the check refuses the changed manifest");
+            refused
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default()
+        };
+        let budget = "name = \"burst_intake\"\nharness = false\n";
+        let gated = format!("{budget}'required-features' = [\"blob-fs\"]\n");
+        let gated = manifest.replacen(budget, &gated, 1);
+        assert_ne!(gated, manifest, "the budget bench's table is found");
+        let message = refusal(&gated);
+        assert!(
+            message.contains("a budget bench target needs no feature: burst_intake"),
+            "{message}"
+        );
+        let both = "[\"store-sqlite\", \"blob-fs\"]";
+        let literal = manifest
+            .replace(both, "['blob-fs', 'store-sqlite']")
+            .replace("name = \"hot_bytes\"", "name = 'hot_bytes'");
+        assert_eq!(literal.matches("'store-sqlite'").count(), 4, "{literal}");
+        check_manifest(&literal);
+        let measured =
+            "name = \"bytes_per_event\"\nharness = false\nrequired-features = ['blob-fs'";
+        let one = literal.replacen(
+            &format!("{measured}, 'store-sqlite']"),
+            &format!("{measured}]"),
+            1,
+        );
+        assert_ne!(one, literal, "a measured bench's list is found");
+        let message = refusal(&one);
+        assert!(
+            message.contains("a measured bench target needs both store features"),
+            "{message}"
+        );
+    }
+
+    const FIXTURE: &str = r#"[package]
+name = "fixture"
+autobenches = false
+
+[[bench]]
+name = "burst_intake"
+harness = false
+
+[[bench]]
+name = "recovery_throughput"
+harness = false
+required-features = ["store-sqlite", "blob-fs"]
+
+[[bench]]
+name = "oldest_pending_age"
+harness = false
+
+[[bench]]
+name = "cost_per_accepted_report"
+harness = false
+
+[[bench]]
+name = "bytes_per_event"
+harness = false
+required-features = ["store-sqlite", "blob-fs"]
+
+[[bench]]
+name = "hot_bytes"
+harness = false
+required-features = ["store-sqlite", "blob-fs"]
+
+[features]
+default = ["store-sqlite", "blob-fs"]
+"#;
+
+    fn refusal(manifest: &str) -> String {
+        let refused = std::panic::catch_unwind(|| check_manifest(manifest))
+            .expect_err("the check refuses the fixture");
+        refused
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn changed(from: &str, to: &str) -> String {
+        let fixture = FIXTURE.replacen(from, to, 1);
+        assert_ne!(fixture, FIXTURE, "the fixture holds {from:?}");
+        fixture
+    }
+
+    #[test]
+    fn the_fixture_passes_the_manifest_check() {
+        check_manifest(FIXTURE);
+    }
+
+    #[test]
+    fn the_manifest_check_refuses_a_backslash() {
+        let budget = "name = \"burst_intake\"\nharness = false\n";
+        let key = changed(
+            budget,
+            &format!("{budget}{}\n", r#""\u0072equired-features" = ["blob-fs"]"#),
+        );
+        let value = changed(
+            "\"blob-fs\"]\n\n[features]",
+            "\"blob\\u002dfs\"]\n\n[features]",
+        );
+        for fixture in [key, value] {
+            let message = refusal(&fixture);
+            assert!(
+                message
+                    .starts_with("a manifest line holds a backslash or opens a multi-line string"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_manifest_check_refuses_a_multi_line_string() {
+        for quotes in [r#"""""#, "'''"] {
+            let hidden = format!("description = {quotes}\nautobenches = false\n{quotes}\n");
+            let message = refusal(&changed("autobenches = false\n", &hidden));
+            assert!(
+                message
+                    .starts_with("a manifest line holds a backslash or opens a multi-line string"),
+                "{quotes}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_manifest_check_refuses_a_bench_path() {
+        let budget = "name = \"burst_intake\"\nharness = false\n";
+        let pathed = changed(
+            budget,
+            &format!("{budget}path = \"benches/hot_bytes.rs\"\n"),
+        );
+        let message = refusal(&pathed);
+        assert!(
+            message.starts_with("a bench target takes its source from benches/<name>.rs"),
+            "{message}"
+        );
+    }
+
+    fn check_manifest(manifest: &str) {
+        for line in manifest.lines() {
+            assert!(
+                !line.contains('\\') && !line.contains(r#"""""#) && !line.contains("'''"),
+                "a manifest line holds a backslash or opens a multi-line string: {line}"
+            );
+        }
         let lines: Vec<&str> = manifest
             .lines()
             .map(|line| line.split('#').next().unwrap_or_default().trim())
@@ -234,9 +391,11 @@ mod tests {
                 Some("false"),
                 "a bench target keeps the default harness: {table:?}"
             );
-            let name = value(&table, "name")
-                .expect("each bench target has a name")
-                .trim_matches('"');
+            let name = unquoted(value(&table, "name").expect("each bench target has a name"));
+            assert!(
+                value(&table, "path").is_none(),
+                "a bench target takes its source from benches/<name>.rs: {name}"
+            );
             let required = value(&table, "required-features");
             if MEASURED.contains(&name) {
                 let required = list(required.expect("a measured bench target needs features"));

@@ -182,7 +182,7 @@ fn remove(run: &Scratch, held: (u64, u64), made: Option<(u64, u64)>) -> Result<(
     }
     dirs.push(dir.to_path_buf());
     run.remove(&files, &dirs)
-        .map_err(|Unremoved(path, kind)| format!("{path:?}: {kind}"))
+        .map_err(|Unremoved(place, kind)| format!("{place:?}: {kind}"))
 }
 
 fn unchanged(path: &Path, id: (u64, u64), other: &str) -> Result<(), String> {
@@ -731,9 +731,9 @@ mod tests {
             )
         });
         let error = error.expect_err("a root that a group can write at the removal");
-        let refused = format!("{case:?}: permission denied");
+        let refused = "Root: permission denied";
         assert!(
-            error.contains("remove the run directory") && error.contains(&refused),
+            error.contains("remove the run directory") && error.contains(refused),
             "{error}"
         );
         let store = ran.join(STORE);
