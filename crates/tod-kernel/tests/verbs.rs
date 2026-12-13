@@ -4733,21 +4733,24 @@ fn an_owner_send_mark_with_two_store_versions_left_answers_for_its_payload_first
             &owner,
             true,
             KernelError::OutOfRange,
+            1,
         ),
         (
             "owner, its payload absent",
             &owner,
             false,
             KernelError::PayloadMissing,
+            1,
         ),
         (
             "tracker, its payload absent",
             &tracker(),
             false,
             KernelError::OutOfRange,
+            0,
         ),
     ];
-    for (row, to, present, want) in rows {
+    for (row, to, present, want, loads) in rows {
         let rig = Rig::new();
         let Record::Scope(mut scope) = rig.row(&Key::Scope(rig.scope)).into_record() else {
             panic!("a record other than a scope under the root's key");
@@ -4763,10 +4766,24 @@ fn an_owner_send_mark_with_two_store_versions_left_answers_for_its_payload_first
             lost.payload_hash = ContentHash::of(b"a hash that names no blob");
             rig.put(Record::Operation(lost));
         }
-        let (store, destination, kernel) = near_the_top(&rig, operation, u64::MAX - 2);
+        let store = Shifted::at(&rig, Key::Operation(operation), u64::MAX - 2);
+        let destination = Scripted::over(&rig, vec![]);
+        let mut ports: Ports = rig.ports.worker().ports();
+        ports.record_store = store.clone();
+        ports.destination = destination.clone();
+        let blobs = Counted::under(&mut ports);
+        let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
         let held = rig.row(&Key::Operation(operation));
         let (before, commits) = (snapshot(rig.observer()), store.inner.commits());
         assert_eq!(kernel.dispatch(&lease, operation), Err(want), "{row}");
+        let rule = "the mark at the version bound loads a payload for owner alone and puts no blob";
+        let gets = blobs.gets.load(std::sync::atomic::Ordering::SeqCst);
+        let calls = (gets, blobs.puts_since(0));
+        assert_eq!(
+            calls,
+            (loads, vec![]),
+            "{rule}: the blob gets and puts, {row}"
+        );
         assert_eq!(rig.row(&Key::Operation(operation)), held, "no mark: {row}");
         let rule = "the answer at the version bound writes nothing";
         assert_eq!(snapshot(rig.observer()), before, "{rule}: the store, {row}");
