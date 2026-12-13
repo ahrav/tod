@@ -260,10 +260,13 @@ mod tests {
                 "a later {call} reads the final result of the stop status: {read:?}"
             );
         }
-        let status = late
-            .child
-            .wait()
-            .expect("the case collects the killed child");
+        let (status, late) = roles::guarded("the collection", move || {
+            let status = late
+                .child
+                .wait()
+                .expect("the case collects the killed child");
+            (status, late)
+        });
         assert_eq!(
             status.signal(),
             Some(9),
