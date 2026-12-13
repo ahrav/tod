@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::process::{Child, ChildStdin, ChildStdout};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,8 +36,8 @@ struct State {
     input: Option<ChildStdin>,
     /// The child while the run holds it. An end attempt at work or the reaper thread holds it in its place.
     child: Option<Child>,
-    /// The deadline of the end attempt at work.
-    ending: Option<Instant>,
+    /// The end attempt at work, shared with each caller that waits behind it.
+    ending: Option<Arc<Attempt>>,
     /// The count of end attempts; the first alone waits out the grace.
     attempts: u32,
     /// The count of kills sent; the end sequence sends one.
@@ -47,6 +47,14 @@ struct State {
     reaped: bool,
     #[cfg(test)]
     trace: Vec<Traced>,
+    #[cfg(test)]
+    behind: u32,
+}
+
+/// `Attempt` ties each waiting caller to the result of the end attempt it joined.
+struct Attempt {
+    deadline: Instant,
+    result: OnceLock<Result<(), PortError>>,
 }
 
 #[cfg(test)]
@@ -248,8 +256,8 @@ impl Run {
         if state.reaped {
             return Ok(());
         }
-        if let Some(deadline) = state.ending {
-            return self.behind(state, deadline);
+        if let Some(attempt) = state.ending.clone() {
+            return self.behind(state, &attempt);
         }
         let Some(mut process) = state.child.take() else {
             return Err(state.unended.clone().unwrap_or_else(overrun));
@@ -262,8 +270,11 @@ impl Run {
         state.attempts += 1;
         let begun = Instant::now();
         let grace_end = begun + grace;
-        let deadline = grace_end + reap_bound;
-        state.ending = Some(deadline);
+        let attempt = Arc::new(Attempt {
+            deadline: grace_end + reap_bound,
+            result: OnceLock::new(),
+        });
+        state.ending = Some(Arc::clone(&attempt));
         state.unended = None;
         let kill = state.kills == 0;
         #[cfg(test)]
@@ -273,7 +284,7 @@ impl Run {
             ended: None,
         });
         drop(state);
-        let (killed, outcome) = child::end(&mut process, grace_end, deadline, kill);
+        let (killed, outcome) = child::end(&mut process, grace_end, attempt.deadline, kill);
         let mut state = self.lock();
         #[cfg(test)]
         if let Some(last) = state.trace.last_mut() {
@@ -282,38 +293,43 @@ impl Run {
         }
         state.ending = None;
         state.kills += u32::from(killed.is_some());
-        self.changed.notify_all();
-        let unended = match outcome {
+        let result = match outcome {
             Outcome::Reaped => {
                 state.reaped = true;
-                return Ok(());
+                Ok(())
             }
             Outcome::Failed(error) => {
                 state.child = Some(process);
-                child::unavailable("the child could not be ended", &error)
+                Err(child::unavailable("the child could not be ended", &error))
             }
-            Outcome::Late => self.hand_over(&mut state, process),
+            Outcome::Late => Err(self.hand_over(&mut state, process)),
         };
-        state.unended = Some(unended.clone());
-        Err(unended)
+        state.unended = result.clone().err();
+        let _ = attempt.result.set(result.clone());
+        self.changed.notify_all();
+        result
     }
 
-    /// A call behind the end attempt at work returns with that attempt, at the latest at its deadline.
-    fn behind(&self, mut state: MutexGuard<'_, State>, deadline: Instant) -> Result<(), PortError> {
-        let attempt = state.attempts;
-        while state.ending.is_some() && state.attempts == attempt {
+    /// A waiting caller returns the result of the end attempt it joined, even if another attempt starts before the
+    /// caller wakes.
+    fn behind(&self, mut state: MutexGuard<'_, State>, joined: &Attempt) -> Result<(), PortError> {
+        #[cfg(test)]
+        {
+            state.behind += 1;
+        }
+        loop {
+            if let Some(result) = joined.result.get() {
+                return result.clone();
+            }
             let now = Instant::now();
-            if now >= deadline {
+            if now >= joined.deadline {
                 break;
             }
             state = self
                 .changed
-                .wait_timeout(state, deadline - now)
+                .wait_timeout(state, joined.deadline - now)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
-        }
-        if state.ending.is_none() && state.attempts == attempt {
-            return state.unended.clone().map_or(Ok(()), Err);
         }
         if state.reaped {
             return Ok(());
@@ -422,15 +438,15 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, OnceLock, mpsc};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::runner::{RunEnd, RunPoll};
 
-    use super::Run;
-    use crate::child::Launch;
+    use super::{Attempt, Run};
+    use crate::child::{self, Launch, REAP_BOUND};
     use crate::roles;
 
     const PACE: Duration = Duration::from_millis(1);
@@ -536,6 +552,67 @@ mod tests {
             (1, 1),
             "two callers made one end attempt, so one grace, and one kill"
         );
+    }
+
+    #[test]
+    fn a_caller_behind_an_attempt_returns_that_attempts_own_result() {
+        let (run, pid) = lingering(Duration::from_millis(200));
+        run.close(RunEnd::Stopped);
+        let first = Arc::new(Attempt {
+            deadline: Instant::now() + roles::HANG_GUARD,
+            result: OnceLock::new(),
+        });
+        {
+            let mut state = run.lock();
+            state.attempts = 1;
+            state.ending = Some(Arc::clone(&first));
+        }
+        let (done, joined) = mpsc::channel();
+        let waiter = Arc::clone(&run);
+        thread::spawn(move || {
+            let _ = done.send(waiter.finish(waiter.grace(), REAP_BOUND));
+        });
+        let mut paces = 0;
+        while run.lock().behind == 0 {
+            paces += 1;
+            assert!(
+                paces < BOUND,
+                "the caller enters the wait behind the first attempt"
+            );
+            thread::sleep(PACE);
+        }
+        let refused = child::unavailable(
+            "the child could not be ended",
+            &std::io::Error::from_raw_os_error(1),
+        );
+        let second = Arc::new(Attempt {
+            deadline: Instant::now() + roles::HANG_GUARD,
+            result: OnceLock::new(),
+        });
+        {
+            let mut state = run.lock();
+            let _ = first.result.set(Err(refused.clone()));
+            state.unended = None;
+            state.attempts = 2;
+            state.ending = Some(Arc::clone(&second));
+            run.changed.notify_all();
+        }
+        let joined = joined
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("the caller returns inside the hang guard");
+        assert_eq!(
+            joined,
+            Err(refused),
+            "the caller returns the first attempt's own detail and error number, though a second attempt began before it woke"
+        );
+        {
+            let mut state = run.lock();
+            let _ = second.result.set(Ok(()));
+            state.ending = None;
+        }
+        roles::guarded("the stop", move || run.end(RunEnd::Stopped))
+            .expect("a later attempt kills and reaps the child");
+        assert!(roles::gone(pid), "the stop reaps the child");
     }
 
     #[test]
