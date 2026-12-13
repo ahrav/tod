@@ -322,14 +322,15 @@ mod conformance {
             Lookup,
         }
 
-        /// A third open of the file takes its lock as another process would. Under a shared lock a `lookup`
-        /// answers and a `deliver` is still waiting after the wait window; under an exclusive one a `deliver` and
-        /// a `lookup` on another handle are still waiting, and once the lock is released the `deliver` finds the
-        /// line appended under that lock and appends none of its own. The case observes waits on another holder's
-        /// lock; whether a `deliver` keeps its own lock from its key check through its append is left to the
-        /// racing rounds of `conformance_shared`, which see a gap by chance. A wait window shows a waiting call
-        /// only where the call reached the file lock inside it, so a slow host can let a lock-free adapter pass;
-        /// a correct adapter passes whenever each expected reply arrives within the 30 s answer bound.
+        /// A third open of the file takes its lock as another process would. Under a shared lock a `lookup` answers
+        /// and a `deliver` is still waiting after the wait window; under an exclusive one a `deliver` and a `lookup`
+        /// on another handle are still waiting, and once the lock is released the `deliver` finds the line appended
+        /// under that lock and appends none of its own. Once every call has answered, the file's lock is free. The
+        /// case observes waits on another holder's lock and a lock kept past an answer; whether a `deliver` keeps its
+        /// own lock from its key check through its append is left to the racing rounds of `conformance_shared`, which
+        /// see a gap by chance. A wait window shows a waiting call only where the call reached the file lock inside
+        /// it, so a slow host can let a lock-free adapter pass; a correct adapter passes whenever each expected reply
+        /// arrives within the 30 s answer bound.
         #[test]
         fn a_call_waits_for_a_conflicting_file_lock() {
             let scratch = Scratch::new("lock");
@@ -402,6 +403,10 @@ mod conformance {
                 "one line under the key"
             );
             assert_eq!(lines(&scratch.file).len(), 2, "two lines in all");
+            other
+                .try_lock()
+                .expect("no call keeps the file's lock past its answer");
+            other.unlock().expect("the release");
             scratch.finish();
         }
 
