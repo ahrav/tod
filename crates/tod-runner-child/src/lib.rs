@@ -224,9 +224,23 @@ mod tests {
             pid,
             "the reaper collects the killed child with no further port call",
         );
+        let mut polls = 0;
+        let end = loop {
+            match runner.poll(id) {
+                Ok(poll) => break poll,
+                Err(error) => assert_eq!(
+                    Err(error),
+                    ended,
+                    "a poll before the reaper marks the run reads the hand-over"
+                ),
+            }
+            polls += 1;
+            assert!(polls < roles::BOUND, "the reaper marks the run reaped");
+            std::thread::sleep(Duration::from_millis(1));
+        };
         assert_eq!(
-            runner.poll(id),
-            Ok(RunPoll::Ended(RunEnd::Stopped)),
+            end,
+            RunPoll::Ended(RunEnd::Stopped),
             "a poll behind the reap reads the run's end"
         );
     }
