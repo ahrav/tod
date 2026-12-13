@@ -3,16 +3,20 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tod_core::predicates::{Snapshot, Tally};
-use tod_core::records::{EventId, EventStatus, Key, OperationState, TaskId, TaskState, WaitState};
+use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot, Tally};
+use tod_core::records::{
+    DeliveryId, DeliveryKey, Event, EventId, EventStatus, Key, OperationState, Task, TaskId,
+    TaskState, Timestamp, WaitState,
+};
 use tod_core::verbs::{Settlement, Step, StepEnd};
 
 use super::{
     CASE, Hooks, arrival, execute, one_arrival, passed, pump, run, scenario, taken, witness,
 };
-use crate::faults::{KIND_STEP_CLOCK, Profile};
+use crate::faults::{KIND_FIRED, KIND_STEP_CLOCK, Profile};
 use crate::ports::{Call, Grant, Keys, Method, Outcome, SlotId, Verb, hold};
-use crate::report::{Failure, Oracle, Report};
+use crate::report::{Failure, FailureId, Oracle, Report};
 use crate::roles::fixture::send_request;
 use crate::roles::{Did, Role, attempt, classify, fenced};
 use crate::scenarios::{Push, Scenario};
@@ -31,7 +35,7 @@ enum When {
 struct Work {
     claims: bool,
     registers: When,
-    /// The registration waits until the store holds the wait's completion.
+    /// The registration and the request wait until the store holds an event with the wait's correlation id.
     behind_completion: bool,
     sends: When,
     finish: When,
@@ -45,10 +49,14 @@ const PLAIN: Work = Work {
     finish: When::Always,
 };
 
-/// The stored event of the delivery `k0`, with the task it is bound to.
+/// The stored event of the delivery `k0`, the bound one where two are stored, with the task it is bound to.
 fn task_event(snapshot: &Snapshot) -> Option<(EventId, Option<TaskId>)> {
-    let mut events = snapshot.events();
-    let event = events.find(|event| event.delivery_id.key().as_str() == "k0")?;
+    let of_k0 = |event: &&Event| event.delivery_id.key().as_str() == "k0";
+    let bound = snapshot
+        .events()
+        .filter(of_k0)
+        .find(|event| event.task.is_some());
+    let event = bound.or_else(|| snapshot.events().find(of_k0))?;
     Some((event.id, event.task))
 }
 
@@ -155,11 +163,19 @@ fn worker_seen(work: Work, unmet: Arc<AtomicBool>) -> Box<dyn Role> {
         let operation = snapshot.operations().find(|held| held.task == task);
         match operation {
             _ if !due(work.sends) => {}
+            None if !ready => return Ok(Did::Idle),
             None => {
                 return named(ctx, "request", |ctx| {
                     judged(fenced(ctx, Verb::RequestEffect(to(0)), |kernel, lease| {
                         kernel.request_effect(lease, send_request())
                     }))
+                });
+            }
+            Some(held) if held.state == OperationState::Unknown => {
+                let id = held.id;
+                return named(ctx, "reconcile", |ctx| {
+                    let read = ctx.call(Verb::Reconcile(id), None, |kernel| kernel.reconcile(id));
+                    taken(read.map(|_| ()))
                 });
             }
             Some(held) if held.state != OperationState::Confirmed => {
@@ -575,5 +591,409 @@ fn row_9_counts_no_claim_behind_a_second_holder_although_the_first_holder_crashe
     assert!(
         reached > 0,
         "some lap crashes the first holder behind the other slot's claim"
+    );
+}
+
+const GIVEN: Work = Work {
+    claims: false,
+    ..SENDS
+};
+
+#[test]
+fn episode_2_counts_row_13_for_request_effect_and_for_dispatch_under_its_own_name() {
+    let names = [
+        witness::ROW_13_REGISTER_WAIT,
+        witness::ROW_13_REQUEST_EFFECT,
+        witness::ROW_13_DISPATCH,
+    ];
+    for (digit, name) in [(3, names[1]), (4, names[2])] {
+        let mut fired_laps = 0;
+        for lap in 0..16 {
+            let seed = seed_of(digit) + 64 * lap;
+            let (report, states) = ended(working(vec![SENDS, GIVEN], &[2], false), seed);
+            passed(&report);
+            if fired(&report) != Some(2) {
+                continue;
+            }
+            fired_laps += 1;
+            assert_eq!(
+                states,
+                [TaskState::Done],
+                "seed {seed}: the other slot finishes the work"
+            );
+            for other in names {
+                let expected = u64::from(other == name);
+                assert_eq!(
+                    count(&report, other),
+                    expected,
+                    "seed {seed}, {other}: {}",
+                    report.line()
+                );
+            }
+        }
+        assert!(
+            fired_laps > 0,
+            "some lap fires the episode at the verb of digit {digit}"
+        );
+    }
+}
+
+fn plan(key: &str, cancelled: bool) -> ExpectedWork {
+    let key = DeliveryKey::new(key).expect("a valid key");
+    let delivery = DeliveryId::new(super::source(0), key);
+    let row = Row::new(delivery, RowKind::Effect(to(0)));
+    ExpectedWork::new(vec![PlannedTask::new(vec![row], cancelled)])
+}
+
+/// The episode that `report`'s trace says fired.
+fn fired(report: &Report) -> Option<u64> {
+    let records = report.trace.records();
+    let fired = records.iter().find(|d| d.kind == KIND_FIRED);
+    fired.map(|d| d.value)
+}
+
+/// The profile and the seed of episode 1 or 4, in cohort 1.
+fn aimed(episode: u8) -> (&'static [u8], u64) {
+    match episode {
+        1 => (&[1], seed_of(1)),
+        4 => (&[4], seed_of(6)),
+        other => panic!("episode 1 or 4: {other}"),
+    }
+}
+
+#[test]
+fn episodes_1_and_4_fire_by_whether_the_plan_cancels_the_dispatching_task() {
+    for cancelled in [false, true] {
+        for episode in [1, 4] {
+            let (episodes, seed) = aimed(episode);
+            let scenario = Scenario {
+                expected: plan("k0", cancelled),
+                ..working(vec![SENDS, IDLE], episodes, false)
+            };
+            let report = run(scenario, CASE, seed, Oracle::On);
+            passed(&report);
+            let expected = ((episode == 4) == cancelled).then_some(u64::from(episode));
+            assert_eq!(
+                fired(&report),
+                expected,
+                "episode {episode}, cancelled {cancelled}"
+            );
+            let lost = u64::from(episode == 1 && !cancelled);
+            assert_eq!(count(&report, witness::ROW_11), lost, "{}", report.line());
+        }
+    }
+}
+
+/// Asserts that `scenario`'s task reads as not planned for cancellation under each episode's profile: episode 1
+/// fires and episode 4 does not. The run then passes or ends at `end_work`, whose plan row the stored events
+/// may leave unmet.
+fn reads_as_not_cancelled(name: &str, scenario: impl Fn(&'static [u8]) -> Scenario) {
+    for episode in [1, 4] {
+        let (episodes, seed) = aimed(episode);
+        let report = run(scenario(episodes), CASE, seed, Oracle::On);
+        let expected = (episode == 1).then_some(1);
+        assert_eq!(fired(&report), expected, "{name}, episode {episode}");
+        let at_end_work = |failure: &Failure| matches!(&failure.id, FailureId::End { name, .. } if name == "end_work");
+        assert!(
+            report.failure.as_ref().is_none_or(at_end_work),
+            "{name}, episode {episode}: {:?}",
+            report.failure
+        );
+    }
+}
+
+#[test]
+fn a_correlated_event_of_the_planned_delivery_names_no_cancelled_task() {
+    let behind = Work {
+        behind_completion: true,
+        ..SENDS
+    };
+    reads_as_not_cancelled("a correlated event", |episodes| {
+        let mut scenario = Scenario {
+            expected: plan("c0", true),
+            ..working(vec![behind, IDLE], episodes, false)
+        };
+        scenario.arrivals.push(Push {
+            source: 0,
+            ready: Box::new(|view| view.world.snapshot().tasks().next().is_some()),
+            content: Box::new(|view| {
+                let snapshot = view.world.snapshot();
+                let task = snapshot.tasks().next().expect("the bound task").id;
+                let correlated = arrival("c0").with_correlation_id(super::correlation());
+                correlated.with_task(task)
+            }),
+        });
+        scenario
+    });
+}
+
+/// A role that runs `setup` ahead of `inner` in each step and enters `inner` once `setup` returns `None`.
+fn behind(
+    mut setup: impl FnMut(&mut SlotContext) -> Option<Stepped> + Send + 'static,
+    mut inner: Box<dyn Role>,
+) -> Box<dyn Role> {
+    super::script(move |ctx| match setup(ctx) {
+        Some(stepped) => stepped,
+        None => inner.step(ctx),
+    })
+}
+
+fn events_of<'a>(snapshot: &'a Snapshot, key: &'a str) -> impl Iterator<Item = &'a Event> {
+    let events = snapshot.events();
+    events.filter(move |event| event.delivery_id.key().as_str() == key)
+}
+
+/// Puts `record` through the host handle, over `version` where the store holds the key.
+fn host_put(ctx: &SlotContext, record: Record, version: Option<u64>) {
+    let expect = version.map_or(Expect::Absent, Expect::Version);
+    let store = ctx.world().host().record_store();
+    let put = Transaction::new().put(record, expect);
+    store.commit(put).expect("the host handle's put applies");
+}
+
+#[test]
+fn a_planned_delivery_with_two_events_names_no_cancelled_task_in_either_key_order() {
+    for twin_first in [false, true] {
+        reads_as_not_cancelled("two events of one delivery", |episodes| {
+            let twin = move |ctx: &mut SlotContext| {
+                let snapshot = ctx.world().snapshot();
+                let mut stored = events_of(&snapshot, "k0");
+                let (Some(event), None) = (stored.next(), stored.next()) else {
+                    return None;
+                };
+                event.task?;
+                let later = crate::engine::STORE_START.as_millis() + 10_000_000;
+                let at = Timestamp::from_millis(if twin_first { 1 } else { later });
+                let twin = Event {
+                    id: EventId::mint(at, 7).expect("a time inside the id range"),
+                    task: None,
+                    ..event.clone()
+                };
+                assert_eq!(
+                    twin.id < event.id,
+                    twin_first,
+                    "the twin's place in key order"
+                );
+                host_put(ctx, Record::Event(twin), None);
+                None
+            };
+            let mut scenario = Scenario {
+                expected: plan("k0", true),
+                ..working(vec![IDLE, IDLE], episodes, false)
+            };
+            scenario.slots[0][1] = behind(twin, worker(SENDS));
+            scenario
+        });
+    }
+}
+
+#[test]
+fn a_planned_delivery_bound_to_another_task_names_no_cancelled_task() {
+    reads_as_not_cancelled("another task's delivery", |episodes| {
+        let bind_k1 = |ctx: &mut SlotContext| {
+            let snapshot = ctx.world().snapshot();
+            let Some(event) = events_of(&snapshot, "k1").next() else {
+                return Some(Ok(Did::Idle));
+            };
+            if event.task.is_some() {
+                return None;
+            }
+            let id = event.id;
+            Some(named(ctx, "bind the other task", |ctx| {
+                let bound = ctx.call(Verb::Bind(id), None, |kernel| kernel.bind(id));
+                taken(bound.map(|_| ()))
+            }))
+        };
+        let mut scenario = Scenario {
+            expected: plan("k1", true),
+            ..working(vec![IDLE, IDLE], episodes, false)
+        };
+        scenario.slots[0][1] = behind(bind_k1, worker(SENDS));
+        scenario.arrivals.push(Push {
+            source: 0,
+            ready: Box::new(|_| true),
+            content: Box::new(|_| arrival("k1")),
+        });
+        scenario
+    });
+}
+
+/// The stored task of `k0` with its store version.
+fn stored_task(ctx: &SlotContext) -> Option<(Task, u64)> {
+    let (_, task) = task_event(&ctx.world().snapshot())?;
+    let store = ctx.world().host().record_store();
+    let row = store.get(&Key::Task(task?)).expect("a read")?;
+    match row.record() {
+        Record::Task(task) => Some((task.clone(), row.version())),
+        other => panic!("a task record: {other:?}"),
+    }
+}
+
+#[test]
+fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2() {
+    let far = Timestamp::from_millis(1 << 50);
+    let stretch = move |ctx: &mut SlotContext| {
+        let (task, version) = stored_task(ctx)?;
+        if ctx.lease().is_some() && task.lease_expires_at != Some(far) {
+            let stretched = Task {
+                lease_expires_at: Some(far),
+                ..task
+            };
+            host_put(ctx, Record::Task(stretched), Some(version));
+        }
+        None
+    };
+    let scenario = |edited: bool| {
+        let mut scenario = working(vec![IDLE, IDLE], &[2], false);
+        let registers = worker(REGISTERS);
+        scenario.slots[0][1] = if edited {
+            behind(stretch, registers)
+        } else {
+            registers
+        };
+        scenario
+    };
+    let seed = seed_of(2);
+    let edited = run(scenario(true), CASE, seed, Oracle::On);
+    passed(&edited);
+    assert_eq!(fired(&edited), None, "{}", edited.line());
+    assert_eq!(count(&edited, witness::ROW_13_REGISTER_WAIT), 0);
+    let stored = run(scenario(false), CASE, seed, Oracle::On);
+    passed(&stored);
+    assert_eq!(
+        fired(&stored),
+        Some(2),
+        "the kernel's own expiry arms the episode"
+    );
+}
+
+#[test]
+fn a_later_holder_s_fenced_verb_fires_no_episode_3() {
+    let holds = Work {
+        finish: When::Never,
+        ..PLAIN
+    };
+    let mut later_in_the_fault_phase = 0;
+    for lap in 0..64 {
+        let seed = 5 + 8 * 5 + 64 * lap;
+        let aimed = (crate::seed::cohort(seed), crate::seed::episode_digit(seed));
+        assert_eq!(
+            aimed,
+            (5, 5),
+            "a cohort with delay and the digit of episode 3"
+        );
+        let calls = Arc::new(AtomicU64::new(0));
+        let claims = Arc::new(Mutex::new(Vec::new()));
+        let (counted, at, sink) = (Arc::clone(&calls), Arc::clone(&calls), Arc::clone(&claims));
+        let hooks = Hooks {
+            grant: Some(Box::new(move |_, _: &Call, _| {
+                counted.fetch_add(1, Ordering::Relaxed);
+            })),
+            watch: Some(Box::new(move |slot, call: &Call, outcome, _| {
+                let claim =
+                    matches!(&call.keys, Keys::Puts(puts) if matches!(puts[..], [Key::Task(_)]));
+                if claim && *outcome == Outcome::Done {
+                    hold(&sink, "claims").push((slot, at.load(Ordering::Relaxed)));
+                }
+            })),
+            ..Hooks::default()
+        };
+        let scenario = working(vec![holds, PLAIN], &[3], false);
+        let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
+        passed(&report);
+        let claims = hold(&claims, "claims").clone();
+        if claims.first().map(|(slot, _)| *slot) != Some(SlotId(0)) {
+            continue;
+        }
+        let faulted = |(slot, call): &(SlotId, u64)| {
+            *slot == SlotId(1) && *call <= u64::from(report.fault_calls)
+        };
+        later_in_the_fault_phase += u32::from(claims.iter().any(faulted));
+        assert_eq!(fired(&report), None, "seed {seed}: {}", report.line());
+        assert_eq!(count(&report, witness::EPISODE_3), 0, "seed {seed}");
+    }
+    assert!(
+        later_in_the_fault_phase > 0,
+        "some lap has the other slot claim behind the first holder while faults run"
+    );
+}
+
+/// The instants the fault plan reads over `snapshot`: every stored lease expiry, the deadline of each `Open`
+/// wait and every staleness bound, in ascending order.
+fn instants_of(snapshot: &Snapshot) -> Vec<u64> {
+    let expiries = snapshot.tasks().filter_map(|task| task.lease_expires_at);
+    let open = |wait: &&tod_core::records::Wait| wait.state == WaitState::Open;
+    let deadlines = snapshot.waits().filter(open).map(|wait| wait.deadline);
+    let bounds = snapshot.cursors().map(|cursor| {
+        let since = cursor.checked_at.unwrap_or(cursor.created_at);
+        Timestamp::from_millis(since.as_millis() + cursor.stale_after_ms)
+    });
+    let mut instants: Vec<u64> = expiries
+        .chain(deadlines)
+        .chain(bounds)
+        .map(Timestamp::as_millis)
+        .collect();
+    instants.sort_unstable();
+    instants
+}
+
+/// What the hooks of the instants test saw, in the run's order: the instants a call handed the fault plan, or a
+/// snapshot's instants with whether it holds a finished task's expiry beside a settled wait.
+enum Read {
+    Asked(Vec<u64>),
+    Held(Vec<u64>, bool),
+}
+
+#[test]
+fn the_fault_plan_gets_every_stored_expiry_each_open_deadline_and_every_staleness_bound() {
+    let finishes = Work {
+        registers: When::Always,
+        ..PLAIN
+    };
+    let mut behind_the_finish = 0;
+    for lap in 0..16 {
+        let seed = 2 + 64 * lap;
+        assert_eq!(crate::seed::cohort(seed), 2, "a cohort with delay");
+        let log: Arc<Mutex<Vec<Read>>> = Arc::default();
+        let (asked, held) = (Arc::clone(&log), Arc::clone(&log));
+        let hooks = Hooks {
+            instants: Some(Box::new(move |instants| {
+                let mut instants: Vec<u64> = instants.iter().map(|at| at.as_millis()).collect();
+                instants.sort_unstable();
+                hold(&asked, "log").push(Read::Asked(instants));
+            })),
+            check: Some(Box::new(move |_, after, _| {
+                let finished =
+                    |task: &Task| task.state == TaskState::Done && task.lease_expires_at.is_some();
+                let settled = after.waits().any(|wait| wait.state != WaitState::Open);
+                let ended = after.tasks().any(finished) && settled;
+                hold(&held, "log").push(Read::Held(instants_of(after), ended));
+                Tally::default()
+            })),
+            ..Hooks::default()
+        };
+        let open = Box::new(|view: &crate::scenarios::View<'_>| {
+            let snapshot = view.world.snapshot();
+            snapshot.wait(super::correlation()).is_some()
+        });
+        let scenario = completed(vec![finishes, IDLE], open);
+        let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
+        passed(&report);
+        let log = std::mem::take(&mut *hold(&log, "log"));
+        let mut last: Option<(&Vec<u64>, bool)> = None;
+        for read in &log {
+            match read {
+                Read::Held(instants, ended) => last = Some((instants, *ended)),
+                Read::Asked(instants) => {
+                    let (held, ended) = last.expect("the fixture's snapshot stands first");
+                    assert_eq!(instants, held, "seed {seed}");
+                    behind_the_finish += u32::from(ended);
+                }
+            }
+        }
+    }
+    assert!(
+        behind_the_finish > 0,
+        "some call asks the plan over a finished task's expiry beside a settled wait"
     );
 }

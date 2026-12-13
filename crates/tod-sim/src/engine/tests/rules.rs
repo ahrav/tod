@@ -752,3 +752,160 @@ fn the_liveness_clock_skips_the_deadline_of_a_wait_that_left_open() {
     );
     assert_eq!(clock_moves(&report), Vec::<u64>::new(), "{}", report.line());
 }
+
+fn fired(report: &Report) -> Option<u64> {
+    let records = report.trace.records();
+    let fired = records.iter().find(|d| d.kind == crate::faults::KIND_FIRED);
+    fired.map(|d| d.value)
+}
+
+#[test]
+fn a_holder_whose_token_the_store_does_not_hold_arms_no_episode_2() {
+    let mut done = false;
+    let role = holder(move |ctx, _, lease| {
+        if done {
+            return None;
+        }
+        done = true;
+        let token = lease.token.successor().expect("a later token");
+        let stale = tod_core::verbs::Lease::new(lease.task, token, lease.expires_at);
+        let request = super::wait_request(ctx);
+        let verb = Verb::RegisterWait(correlation());
+        let result = ctx.call(verb, Some(&stale), |kernel| {
+            kernel.register_wait(&stale, request)
+        });
+        Some(taken(result.map(|_| ())))
+    });
+    let scenario = Scenario {
+        profile: Profile {
+            drawn_crashes: false,
+            ..profile(&[2])
+        },
+        ..scenario(vec![vec![pump(), role], vec![pump()]], one_arrival())
+    };
+    let report = run(scenario, CASE, 17, Oracle::On);
+    passed(&report);
+    assert_eq!(fired(&report), None, "{}", report.line());
+    assert_eq!(report.witnesses.get(witness::ROW_13_REGISTER_WAIT), None);
+    assert_eq!(
+        report.witnesses.get(witness::ROW_10),
+        Some(&1),
+        "{}",
+        report.line()
+    );
+}
+
+fn claim_answering(error: tod_kernel::KernelError) -> Report {
+    let hooks = Hooks {
+        ordered_claim: Some(error),
+        ..Hooks::default()
+    };
+    execute(registering(&[2]), CASE, 17, Oracle::On, hooks).0
+}
+
+#[test]
+fn an_unclassified_error_of_episode_2_s_claim_fails_the_run_and_a_refusal_passes() {
+    let failed = claim_answering(tod_kernel::KernelError::IllegalTransition);
+    let failure = failed
+        .failure
+        .as_ref()
+        .expect("the claim's error fails the run");
+    assert_eq!(
+        failure.id,
+        FailureId::UnclassifiedError,
+        "{}",
+        failure.detail
+    );
+    assert!(
+        failure.detail.contains("IllegalTransition"),
+        "{}",
+        failure.detail
+    );
+    let refused = claim_answering(tod_kernel::KernelError::LeaseHeld);
+    passed(&refused);
+    assert_eq!(fired(&refused), Some(2));
+    assert_eq!(
+        refused.witnesses.get(witness::ROW_13_REGISTER_WAIT),
+        None,
+        "a claim that did not apply fences no holder: {}",
+        refused.line()
+    );
+}
+
+#[test]
+fn episode_2_s_claim_of_a_finished_task_reads_as_moved_and_the_run_passes() {
+    let mut stage = 0;
+    let role = holder(move |ctx, event, lease| {
+        stage += 1;
+        match stage {
+            1 => {
+                let step = tod_core::verbs::Step::new(
+                    vec![event],
+                    Vec::new(),
+                    Vec::new(),
+                    tod_core::verbs::StepEnd::Finish,
+                );
+                let verb = crate::roles::step_verb(&step);
+                let result = ctx.call(verb, Some(&lease), |kernel| {
+                    kernel.commit_step(&lease, step)
+                });
+                Some(taken(result))
+            }
+            2 => {
+                let verb = Verb::RegisterWait(correlation());
+                let taken_in = ctx.call(verb, Some(&lease), |kernel| kernel.intake(&source(1), 1));
+                Some(taken(taken_in.map(|_| ())))
+            }
+            _ => None,
+        }
+    });
+    let mut scenario = under_the_mark(&[2], Ahead::IntakeAlone);
+    scenario.slots[0][1] = role;
+    let report = run(scenario, CASE, 17, Oracle::On);
+    passed(&report);
+    assert_eq!(fired(&report), Some(2), "{}", report.line());
+    assert_eq!(report.witnesses.get(witness::ROW_13_REGISTER_WAIT), None);
+}
+
+#[test]
+fn an_acknowledgement_ahead_of_the_stored_position_fails_the_run_with_i1_b() {
+    let mut done = false;
+    let ahead = script(move |ctx| {
+        if done {
+            return Ok(Did::Idle);
+        }
+        done = true;
+        let through = tod_core::records::Position::new(1).expect("the first position");
+        let intake = ctx.world().host().intake();
+        tod_core::ports::intake::Intake::ack(intake, &source(0), through).expect("the host's ack");
+        let taken_in = ctx.call(Verb::Intake(source(1)), None, |kernel| {
+            kernel.intake(&source(1), 1)
+        });
+        taken(taken_in.map(|_| ())).map(|_| Did::Acted)
+    });
+    let arrivals = vec![
+        Push {
+            source: 0,
+            ready: Box::new(|_| true),
+            content: Box::new(|_| arrival("k0")),
+        },
+        Push {
+            source: 1,
+            ready: Box::new(|_| true),
+            content: Box::new(|_| arrival("x0")),
+        },
+    ];
+    let report = run(
+        calm(scenario(vec![vec![ahead]], arrivals)),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    let failure = report.failure.as_ref().expect("the next snapshot fails");
+    assert_eq!(
+        failure.id,
+        FailureId::Clause("I1.b".to_owned()),
+        "{}",
+        failure.detail
+    );
+}

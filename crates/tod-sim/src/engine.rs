@@ -189,6 +189,10 @@ pub(crate) type TestWatch = Box<dyn Fn(SlotId, &Call, &Outcome, &[SlotId]) + Sen
 #[cfg(test)]
 pub(crate) type TestGrant = Box<dyn Fn(SlotId, &Call, Grant) + Send + Sync>;
 
+/// A unit test's view of the stored instants that a call of the fault phase hands the fault plan.
+#[cfg(test)]
+pub(crate) type TestInstants = Box<dyn Fn(&[Timestamp]) + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct Hooks {
     #[cfg(test)]
@@ -197,6 +201,11 @@ pub(crate) struct Hooks {
     pub(crate) watch: Option<TestWatch>,
     #[cfg(test)]
     pub(crate) grant: Option<TestGrant>,
+    #[cfg(test)]
+    pub(crate) instants: Option<TestInstants>,
+    /// The answer of episode 2's claim, in place of the kernel's.
+    #[cfg(test)]
+    pub(crate) ordered_claim: Option<tod_kernel::KernelError>,
     /// Counts the oracle's snapshots as the engine builds them.
     #[cfg(test)]
     pub(crate) built: Option<Arc<AtomicU64>>,
@@ -753,9 +762,13 @@ impl Run {
         let before = self.applied();
         let mut seat = self.take(other);
         self.core().stack.push(other);
-        let claimed = seat
-            .ctx
-            .call(Verb::Claim(task), None, |kernel| kernel.claim(task));
+        let claimed = seat.ctx.call(Verb::Claim(task), None, |kernel| {
+            #[cfg(test)]
+            if let Some(error) = &self.hooks.ordered_claim {
+                return Err(error.clone());
+            }
+            kernel.claim(task)
+        });
         self.core().stack.pop();
         match claimed {
             Ok(lease) => seat.ctx.keep_lease(lease),
@@ -1005,6 +1018,10 @@ impl Engine for Run {
         } else {
             Vec::new()
         };
+        #[cfg(test)]
+        if let Some(seen) = self.hooks.instants.as_ref().filter(|_| faulting && delay) {
+            seen(&instants);
+        }
         let answer = {
             let mut core = self.core();
             let at = slot_index(slot);
