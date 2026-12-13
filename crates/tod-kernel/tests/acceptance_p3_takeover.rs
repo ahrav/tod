@@ -78,7 +78,7 @@ impl fmt::Display for Cut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "after {} commits", self.after)?;
         let stop = if self.sends {
-            "with a send landing"
+            "with destination calls allowed"
         } else {
             "before its next destination call"
         };
@@ -1184,22 +1184,22 @@ impl Worker<'_> {
     fn ahead(&self, lease: &Lease, step: &Realized) -> Option<()> {
         let run = self.fx.run;
         if let Some(request) = step.request(self.claimed.get()) {
-            let early = self.early(step);
             let found = self.fx.watch.get(&Key::Wait(request.correlation_id));
+            let early = found.is_none() && step.planned.arrives == Arrives::Early;
+            let expected = match found.map(Versioned::into_record) {
+                Some(Record::Wait(wait)) => wait.state,
+                Some(other) => panic!("{run}: {other:?} under a wait key"),
+                None if early => WaitState::Completed,
+                None => WaitState::Open,
+            };
+            let correlation = request.correlation_id;
             let registered = self.kernel.register_wait(lease, request);
             let state = self.answered("register_wait ahead of its step", registered)?;
-            if let Some(Record::Wait(found)) = found.map(Versioned::into_record) {
-                assert_eq!(
-                    state, found.state,
-                    "{run}: register_wait answers the state of the wait it finds stored"
-                );
-            }
-            if let Some(correlation) = early {
-                assert_eq!(
-                    state,
-                    WaitState::Completed,
-                    "{run}: register_wait answers the state of its further look"
-                );
+            assert_eq!(
+                state, expected,
+                "{run}: register_wait reply for {correlation:?}"
+            );
+            if early {
                 self.settled_inside(correlation, "register_wait");
             }
         } else {
@@ -1422,6 +1422,18 @@ impl Fx {
             "{run}: each operation the script names has one row"
         );
         let to = self.rig.ports.destination();
+        let deliveries = [tracker(), board()].map(|destination| {
+            let sends = to.sends(&destination);
+            let writes = to.writes(&destination);
+            (destination, sends, writes)
+        });
+        let sends: usize = deliveries.iter().map(|(_, sends, _)| sends.len()).sum();
+        let writes: usize = deliveries.iter().map(|(_, _, writes)| writes.len()).sum();
+        assert_eq!(
+            (sends, writes),
+            (want.len(), want.len()),
+            "{run}: total sends and writes across both destinations"
+        );
         for operation in &operations {
             let (id, request) = (operation.id, want[&operation.id]);
             let destination = &request.destination;
@@ -1429,12 +1441,11 @@ impl Fx {
                 &operation.destination, destination,
                 "{run}: {id:?} names its requested destination"
             );
-            let sends = to
-                .sends(destination)
+            let (_, sends, writes) = deliveries
                 .iter()
-                .filter(|&&sent| sent == id)
-                .count();
-            let writes = to.writes(destination);
+                .find(|(to, _, _)| to == destination)
+                .expect("a scripted destination");
+            let sends = sends.iter().filter(|&&sent| sent == id).count();
             let writes: Vec<&Write> = (writes.iter())
                 .filter(|write| write.operation_id() == id)
                 .collect();
