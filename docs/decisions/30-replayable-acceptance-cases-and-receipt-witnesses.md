@@ -7,3 +7,8 @@ This decision amends `30-the-effect-row-case-the-two-acceptance-cases-and-their-
 After either closing verb returns `Confirmed`, the host counts the row 4 witness only where a keyed store read
 shows the operation `Confirmed` with the receipt of its held write. A later retry can repair a wrong answer
 before the end check reads the store, so the witness reads the record in the same role step as the call.
+
+The test file and the binary run the two acceptance cases from one library module, `replay_cases`, under
+their exact libtest names. The binary adds them to the cases it replays one at a time, and `cases::all()`,
+the list of the seed runs, stays as it was. A missing premise or an edit that the oracle passes returns a
+failed report, so the failure text holds the case name, the seed, the trace and both replay commands.

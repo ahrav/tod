@@ -1,0 +1,471 @@
+use std::collections::BTreeMap;
+
+use crate::engine::{Point, STORE_START, evaluate};
+use crate::faults::Profile;
+use crate::plan_tasks::{Shape, delivery, destination, request, source};
+use crate::ports::{SlotId, Verb};
+use crate::report::{Case, Failure, FailureId, Oracle, Report, Word};
+use crate::scenarios::tasks::{I2_SHAPE, run_shape};
+use crate::slot::Mark;
+use crate::world::{Fixture, FixtureSource, World};
+use tod_core::ports::intake::Arrival;
+use tod_core::ports::record_store::{Record, Versioned};
+use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot, SourceLog};
+use tod_core::records::{
+    CancelRule, CorrelationId, DeliveryKey, EventKind, EventStatus, FencingToken, Key,
+    OperationState, Receipt, TaskId, TaskState, Timestamp, Trigger, WaitState, WorkerId,
+};
+use tod_core::verbs::{HealthState, IntakeHealth, Lease, StepEnd, WaitRequest};
+use tod_kernel::Kernel;
+
+pub const ALL_WORDS: &str = "acceptance::p10::every_word_at_once_passes_the_whole_oracle";
+const EDITED: &str = "acceptance::p10::each_edited_value_is_rejected_by_exactly_its_clause";
+
+pub const ALL_WORDS_SHAPE: Shape = Shape {
+    profile: Profile {
+        episodes: &[1, 2, 3, 4],
+        drawn_crashes: true,
+        all_words: true,
+    },
+    ..I2_SHAPE
+};
+
+/// Failure reports use each case's exact name in both replay commands.
+pub const CASES: [Case; 2] = [
+    Case {
+        name: ALL_WORDS,
+        invariant: 0,
+        run: all_words,
+    },
+    Case {
+        name: EDITED,
+        invariant: 0,
+        run: edited_values,
+    },
+];
+
+fn all_words(seed: u64, oracle: Oracle) -> Report {
+    let mut report = run_shape(&ALL_WORDS_SHAPE, ALL_WORDS, seed, oracle);
+    if report.failure.is_none() && oracle == Oracle::On {
+        check_coverage(&mut report);
+    }
+    report
+}
+
+fn check_coverage(report: &mut Report) {
+    let held = [
+        "i1_a",
+        "i1_b",
+        "i6_c",
+        "i2_a",
+        "commit_step",
+        "end_intake",
+        "end_operations",
+        "end_work",
+    ];
+    let waits = ["i3_a", "i3_c", "i3_d", "i6_h", "end_waits"];
+    let count = |name: &&str| report.premises.get(*name).copied();
+    let missing: Vec<_> = held
+        .iter()
+        .filter(|name| count(name).unwrap_or(0) == 0)
+        .collect();
+    let unjudged: Vec<_> = waits.iter().filter(|name| count(name).is_none()).collect();
+    if !missing.is_empty() || !unjudged.is_empty() {
+        report.failure = Some(Failure {
+            id: FailureId::Clause("acceptance.coverage".into()),
+            detail: format!("no premise: {missing:?}; never evaluated: {unjudged:?}"),
+        });
+    }
+}
+
+/// A store after a few verbs of the reference kernel, with the snapshots the edits start from.
+struct Base {
+    /// Two pushes stored and acknowledged, the task bound and claimed, the completion pending.
+    claimed: Snapshot,
+    /// `claimed` with an `Open` wait of another correlation id, which no completion settles.
+    open: Snapshot,
+    /// `open` with the completion's wait registered, born `Completed`, and an intent stored.
+    settled: Snapshot,
+    lease: Lease,
+    task: TaskId,
+    completion: CorrelationId,
+    other: CorrelationId,
+}
+
+fn base() -> Base {
+    let fixture = Fixture {
+        sources: vec![FixtureSource {
+            source: source(),
+            stale_after_ms: 60_000,
+        }],
+        destinations: vec![destination(0)],
+        subjects: 1,
+    };
+    let world = World::new(1, STORE_START, fixture);
+    let id = |n| CorrelationId::mint(STORE_START, n).expect("an id");
+    let (completion, other) = (id(7), id(8));
+    let kind = |text| EventKind::new(text).expect("a label");
+    let key = |text| DeliveryKey::new(text).expect("a key");
+    let first = delivery(0, 0).key().clone();
+    world.push(
+        0,
+        Arrival::new(
+            first,
+            kind("request"),
+            vec![world.subject(0)],
+            b"a".to_vec(),
+        ),
+    );
+    let done = Arrival::new(key("c"), kind("completion"), Vec::new(), b"c".to_vec());
+    world.push(0, done.with_correlation_id(completion));
+    let worker = WorkerId::mint(STORE_START, 3).expect("an id");
+    let kernel = Kernel::new(world.host().ports(), worker);
+    kernel.intake(&source(), 8).expect("an intake");
+    let events = world.snapshot();
+    let request_event = events
+        .events()
+        .find(|event| event.delivery_id == delivery(0, 0));
+    let request_event = request_event.expect("the request event").id;
+    let task = kernel.bind(request_event).expect("a bind").expect("a task");
+    let lease = kernel.claim(task).expect("a claim");
+    let claimed = world.snapshot();
+    let deadline = Timestamp::from_millis(world.store_time().as_millis() + 5_000);
+    let wait = |id| WaitRequest::new(id, Trigger::CompletionEvent, deadline, CancelRule::WithTask);
+    kernel
+        .register_wait(&lease, wait(other))
+        .expect("an open wait");
+    let open = world.snapshot();
+    kernel
+        .register_wait(&lease, wait(completion))
+        .expect("a completed wait");
+    kernel
+        .request_effect(&lease, request(0, b"x".to_vec()))
+        .expect("an intent");
+    let settled = world.snapshot();
+    Base {
+        claimed,
+        open,
+        settled,
+        lease,
+        task,
+        completion,
+        other,
+    }
+}
+
+/// `snapshot` with `change` applied to its records and its source logs.
+fn edited(
+    snapshot: &Snapshot,
+    change: impl FnOnce(&mut BTreeMap<Key, Versioned>, &mut Vec<SourceLog>),
+) -> Snapshot {
+    let mut records = snapshot.records().clone();
+    let mut sources: Vec<SourceLog> = snapshot.sources().values().cloned().collect();
+    change(&mut records, &mut sources);
+    let destinations = snapshot.destinations().values().cloned();
+    Snapshot::new(snapshot.at(), records.into_values(), sources, destinations)
+}
+
+/// The record under `key` put again with `change` and its version raised by one.
+fn put(records: &mut BTreeMap<Key, Versioned>, key: &Key, change: impl FnOnce(&mut Record)) {
+    let held = records.get(key).expect("the record");
+    let (mut record, version) = (held.record().clone(), held.version());
+    change(&mut record);
+    records.insert(key.clone(), Versioned::new(record, version + 1));
+}
+
+/// One edit of a clean value for each of the nine predicate functions (the eight of the specification
+/// and `i2_a`), the four end conditions and the two call rules, each passed through the engine's
+/// evaluation entry. Each is rejected with exactly its
+/// clause, and the failure text holds the seed, the words, the clause and both replay commands.
+fn edited_values(seed: u64, _: Oracle) -> Report {
+    let path = EDITED;
+    let b = base();
+    let (task, lease) = (b.task, b.lease.clone());
+    let event = |snapshot: &Snapshot, correlated: bool| {
+        let mut events = snapshot
+            .events()
+            .filter(|event| event.correlation_id.is_some() == correlated);
+        Key::Event(events.next().expect("the event").id)
+    };
+    let first = event(&b.claimed, false);
+    let done = event(&b.claimed, true);
+    let no_event = edited(&b.claimed, |records, _| {
+        records.remove(&first);
+    });
+    let acked = edited(&b.claimed, |_, sources| {
+        sources[0].acked = sources[0].stored + 1
+    });
+    let handled = edited(&b.claimed, |records, _| {
+        put(records, &done, |record| {
+            if let Record::Event(event) = record {
+                event.status = EventStatus::Handled;
+            }
+        });
+    });
+    let completed = Key::Wait(b.completion);
+    let rewritten = edited(&b.settled, |records, _| put(records, &completed, |_| {}));
+    let early_timeout = edited(&b.open, |records, _| {
+        put(records, &Key::Wait(b.other), |record| {
+            if let Record::Wait(wait) = record {
+                wait.state = WaitState::TimedOut;
+            }
+        });
+    });
+    let cancelled = edited(&b.claimed, |records, _| {
+        put(records, &Key::Task(task), |record| {
+            if let Record::Task(held) = record {
+                held.state = TaskState::Cancelled;
+            }
+        });
+    });
+    let bumped = edited(&b.claimed, |records, _| put(records, &first, |_| {}));
+    let unpushed = edited(&b.claimed, |_, sources| {
+        sources[0]
+            .pushed
+            .push(DeliveryKey::new("late").expect("a key"));
+    });
+    let confirmed = edited(&b.settled, |records, _| {
+        records.remove(&Key::Wait(b.other));
+        let operation = records
+            .keys()
+            .find(|key| matches!(key, Key::Operation(_)))
+            .cloned();
+        put(records, &operation.expect("the intent"), |record| {
+            if let Record::Operation(held) = record {
+                held.state = OperationState::Confirmed;
+                held.receipt = Some(Receipt::new("r").expect("a receipt"));
+            }
+        });
+    });
+    let opened = edited(&b.claimed, |records, _| {
+        let open = b.open.records()[&Key::Wait(b.other)].record().clone();
+        let Record::Wait(mut wait) = open else {
+            panic!("a wait")
+        };
+        wait.correlation_id = b.completion;
+        records.insert(
+            Key::Wait(b.completion),
+            Versioned::new(Record::Wait(wait), 1),
+        );
+    });
+    let rehomed = edited(&b.settled, |records, _| {
+        let operation = records
+            .keys()
+            .find(|key| matches!(key, Key::Operation(_)))
+            .cloned();
+        put(records, &operation.expect("the intent"), |record| {
+            if let Record::Operation(held) = record {
+                held.destination = destination(1);
+            }
+        });
+    });
+    let none = ExpectedWork::new(Vec::new());
+    let planned = ExpectedWork::new(vec![PlannedTask::new(
+        vec![Row::new(delivery(0, 0), RowKind::Effect(destination(0)))],
+        false,
+    )]);
+    let mark = |verb| Mark {
+        slot: SlotId(0),
+        verb,
+        lease: Some(lease.clone()),
+    };
+    let Key::Event(first_id) = first else {
+        panic!("an event key")
+    };
+    let step = mark(Verb::CommitStep {
+        then: StepEnd::Continue,
+        handled: vec![first_id],
+        waits: Vec::new(),
+        destinations: Vec::new(),
+    });
+    let registration = mark(Verb::RegisterWait(b.completion));
+    let quiet = IntakeHealth::new(HealthState::Quiet, tod_core::records::Position::START, 0);
+    let stale = FencingToken::new(lease.token.get() + 1).expect("a token");
+    let alpha = source();
+    let change = |before, after| Point::Change {
+        before,
+        after,
+        fence: None,
+        step: None,
+        registration: None,
+    };
+    let edits: Vec<(&str, Point<'_>)> = vec![
+        ("I1.a", change(None, &no_event)),
+        ("I1.b", change(None, &acked)),
+        ("I3.a", change(None, &handled)),
+        (
+            "I5.e",
+            Point::Probe {
+                at: &b.claimed,
+                source: &alpha,
+                answer: &quiet,
+            },
+        ),
+        ("I3.c", change(Some(&b.settled), &rewritten)),
+        ("I3.d", change(Some(&b.open), &early_timeout)),
+        ("I6.h", change(Some(&b.claimed), &cancelled)),
+        ("I2.a", change(Some(&b.settled), &rehomed)),
+        (
+            "I6.c, I6.d",
+            Point::Change {
+                before: Some(&b.claimed),
+                after: &bumped,
+                fence: Some((task, stale)),
+                step: None,
+                registration: None,
+            },
+        ),
+        (
+            "end_intake(I1.e)",
+            Point::End {
+                last: &unpushed,
+                expected: &none,
+            },
+        ),
+        (
+            "end_operations(I2.e)",
+            Point::End {
+                last: &confirmed,
+                expected: &none,
+            },
+        ),
+        (
+            "end_waits(end_waits)",
+            Point::End {
+                last: &b.open,
+                expected: &none,
+            },
+        ),
+        (
+            "end_work(I6.i)",
+            Point::End {
+                last: &b.claimed,
+                expected: &planned,
+            },
+        ),
+        (
+            "I1.f",
+            Point::Change {
+                before: None,
+                after: &b.claimed,
+                fence: None,
+                step: Some(&step),
+                registration: None,
+            },
+        ),
+        (
+            "I3.b",
+            Point::Change {
+                before: None,
+                after: &opened,
+                fence: None,
+                step: None,
+                registration: Some((&registration, &b.claimed)),
+            },
+        ),
+    ];
+    let mut passed = Report::new(path, seed);
+    for (clause, point) in &edits {
+        let mut report = Report::new(path, seed);
+        report.words = [Word::Crash, Word::Delay].into();
+        evaluate(&mut report, 1, point);
+        check_edit(&mut report, clause);
+        if report.failure.is_some() {
+            return report;
+        }
+        *passed.witnesses.entry("edits.rejected").or_default() += 1;
+    }
+    passed
+}
+
+fn check_edit(report: &mut Report, clause: &str) {
+    let (seed, path) = (report.seed, report.case);
+    let text = report.failure_text().unwrap_or_default();
+    let id = report
+        .failure
+        .as_ref()
+        .map(|failure| failure.id.to_string());
+    let bare = clause
+        .split_once('(')
+        .map_or(clause, |(_, rest)| rest.trim_end_matches(')'));
+    let rows = usize::from(clause.starts_with("end_intake")) + 1;
+    let label = |line: &&str| {
+        let (_, rest) = line.trim_start().split_once(' ')?;
+        Some(rest.split_once(": ")?.0 == bare)
+    };
+    let lines = text
+        .lines()
+        .filter(|line| line.starts_with("  ") && !line.starts_with("  #"));
+    let (named, others): (Vec<&str>, Vec<&str>) = lines.partition(|line| label(line) == Some(true));
+    let replays = [
+        format!("replay: TOD_SEED={seed} cargo test -p tod-sim -- {path} --exact"),
+        format!(
+            "replay: cargo run --release --locked --bin tod-sim -- --seed {seed} --case {path}"
+        ),
+    ];
+    let holds = text.contains(&format!("failed at seed {seed}"))
+        && text.contains(&format!("failure: {clause}: "))
+        && named.len() == rows
+        && text.contains("words: crash,delay")
+        && replays.iter().all(|replay| text.contains(replay));
+    if id.as_deref() != Some(clause) || !others.is_empty() || !holds {
+        report.failure = Some(Failure {
+            id: FailureId::Clause("acceptance.edit".into()),
+            detail: format!(
+                "expected {clause}: got {id:?}, {} of {rows} lines, other lines {others:?}; oracle detail: {}",
+                named.len(),
+                report
+                    .failure
+                    .as_ref()
+                    .map_or("no failure", |failure| failure.detail.as_str())
+            ),
+        });
+    } else {
+        report.failure = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_premises_return_a_failed_report() {
+        let clean = all_words(19, Oracle::On);
+        assert!(clean.failure.is_none(), "{}", clean.line());
+        for name in ["end_work", "end_waits"] {
+            let mut report = clean.clone();
+            if name == "end_work" {
+                report.premises.insert(name, 0);
+            } else {
+                report.premises.remove(name);
+            }
+            check_coverage(&mut report);
+            check_failure(&report, name);
+            assert_eq!(report.trace, clean.trace);
+        }
+    }
+
+    #[test]
+    fn an_unrejected_edit_returns_a_failed_report() {
+        let mut report = Report::new(EDITED, 19);
+        check_edit(&mut report, "I1.f");
+        check_failure(&report, "I1.f");
+    }
+
+    fn check_failure(report: &Report, detail: &str) {
+        let name = report.case;
+        assert!(report.line().contains(" verdict=fail:"));
+        let text = report.failure_text().expect("acceptance failure");
+        for field in [
+            detail,
+            "digest:",
+            "words:",
+            "decisions, oldest first:",
+            &format!("TOD_SEED=19 cargo test -p tod-sim -- {name} --exact"),
+            &format!("--seed 19 --case {name}"),
+        ] {
+            assert!(text.contains(field), "{text}");
+        }
+    }
+}

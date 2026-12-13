@@ -19,6 +19,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let mut cases = cases::all();
+    cases.extend(tod_sim::replay_cases::CASES);
     if name == NESTED_PANIC.name {
         cases.push(NESTED_PANIC);
     }
