@@ -381,11 +381,11 @@ pub fn drive(
         .flatten()
         .min()
         .ok_or(Error::NoPending)?;
-    let age = end
+    let millis = end
         .as_millis()
         .checked_sub(oldest.as_millis())
         .ok_or(Error::Age)?;
-    let age = Duration::from_millis(age);
+    let age = Duration::from_millis(millis);
     let low = h2.saturating_sub(h1).saturating_sub(SLACK);
     let high = h2.saturating_sub(h0) + SLACK;
     if age < low || age > high {
@@ -395,7 +395,7 @@ pub fn drive(
         stored,
         duplicates,
         burst_intake: stored as f64 / h2.saturating_sub(h0).as_secs_f64(),
-        oldest_pending_age: age.as_secs_f64(),
+        oldest_pending_age: millis as f64 / 1_000.0,
     })
 }
 
