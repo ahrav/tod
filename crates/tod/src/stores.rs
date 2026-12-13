@@ -78,13 +78,17 @@ impl std::error::Error for Error {
 /// new handle holds a fault. After a `Quarantined` or `Blobs` error, `root/records` holds the record store that
 /// `create` made, and a second `create` on that root returns `OneOfTwo` or `Records(PathExists)`.
 pub fn create(root: &Path) -> Result<Stores, Error> {
+    create_with(root, File::sync_all)
+}
+
+fn create_with(root: &Path, sync: impl FnOnce(&File) -> io::Result<()>) -> Result<Stores, Error> {
     let root = resolve(root).map_err(root_error)?;
     make_private_root(&root).map_err(root_error)?;
     if one_of_two(&root)? {
         return Err(Error::Records(tod_store_sqlite::OpenError::PathExists));
     }
     File::open(root.join(".."))
-        .and_then(|dir| dir.sync_all())
+        .and_then(|dir| sync(&dir))
         .map_err(root_error)?;
     let records = SqliteStore::create(
         &root.join(RECORDS),
@@ -301,24 +305,17 @@ fn absent_is_removed(path: &Path, result: io::Result<()>) -> Result<(), Unremove
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, File, Permissions};
+    use std::fs::{self, DirBuilder, File, Permissions};
     use std::io::{ErrorKind, Write};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
 
-    use super::{Scratch, restore_private};
+    use super::{BLOBS, Error, RECORDS, Scratch, create_with, restore_private};
 
     fn scratch(case: &str) -> Scratch {
         let binary = std::env::current_exe().expect("the test binary");
-        let root = binary
-            .ancestors()
-            .nth(3)
-            .expect("the target directory")
-            .join("tmp");
-        if let Err(error) = fs::create_dir(&root) {
-            assert_eq!(error.kind(), ErrorKind::AlreadyExists, "the scratch root");
-        }
-        Scratch::new(&root, &format!("stores-{case}")).expect("a new scratch directory")
+        let root = binary.parent().expect("the test binary's directory");
+        Scratch::new(root, &format!("stores-{case}")).expect("a new scratch directory")
     }
 
     fn mode(path: &Path) -> u32 {
@@ -341,7 +338,7 @@ mod tests {
         );
         assert_eq!(mode(&file), 0o640, "the file keeps its mode");
         let target = case.path().join("target");
-        std::fs::DirBuilder::new()
+        DirBuilder::new()
             .mode(0o750)
             .create(&target)
             .expect("a directory");
@@ -353,5 +350,48 @@ mod tests {
         assert_eq!(mode(&target), 0o750, "the link's target keeps its mode");
         case.remove(&[file, link], &[target, case.path().to_path_buf()])
             .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn create_stops_at_a_failed_sync_of_the_roots_parent() {
+        let case = scratch("sync");
+        let parent = case.path().join("parent");
+        let anchor = parent.join("anchor");
+        for dir in [&parent, &anchor] {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("a private directory");
+        }
+        let identity = |path: &Path| {
+            let found = fs::metadata(path).expect("the directory reads");
+            (found.dev(), found.ino())
+        };
+        let plain = parent.join("root");
+        for (root, holder) in [
+            (&plain, &parent),
+            (&anchor.join(".."), &case.path().to_path_buf()),
+        ] {
+            let stores = || root.join(RECORDS).exists() || root.join(BLOBS).exists();
+            let mut synced = None;
+            let refused = create_with(root, |dir| {
+                let found = dir.metadata()?;
+                synced = Some(((found.dev(), found.ino()), stores()));
+                Err(ErrorKind::PermissionDenied.into())
+            });
+            assert_eq!(
+                refused.err(),
+                Some(Error::Root(ErrorKind::PermissionDenied)),
+                "{root:?}"
+            );
+            assert_eq!(
+                synced,
+                Some((identity(holder), false)),
+                "{root:?}: the sync takes the directory that holds the root, before either store"
+            );
+            assert!(!stores(), "{root:?}: a failed sync makes no store");
+        }
+        case.remove(&[], &[plain, anchor, parent, case.path().to_path_buf()])
+            .expect("the case's directories are removed");
     }
 }
