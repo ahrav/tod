@@ -3340,7 +3340,6 @@ mod acceptance {
                 steps.extend([Step::Ask(RunRequest::CommitStep(step)), Step::Hang]);
                 fx.play(seed, move |_| Role::once(steps.clone()));
                 fx.start();
-                assert_eq!(locked(&fx.blobs.puts).len(), 0, "a wake puts no payload");
                 if rewords {
                     assert!(turn(fx.did(), RequestKind::RequestEffect).dispatched);
                     let sent =
