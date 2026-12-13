@@ -2,14 +2,14 @@
 //! `from_connection` validates a store on a connection the caller opened. Each returns a handle once the
 //! checks pass and any pending layout steps have run. `now` reads the store's clock.
 //!
-//! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed commentlint: allow(JUDGE)
-//! reads use the index columns that every put writes. A handle is quarantined when its commit meets an engine commentlint: allow(JUDGE)
-//! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it commentlint: allow(JUDGE)
-//! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets commentlint: allow(JUDGE)
-//! damage; or when a call finds a transaction a panic left open. `fault()` names the first fault, `Phase` lists commentlint: allow(JUDGE)
-//! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads, commentlint: allow(JUDGE)
-//! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the commentlint: allow(JUDGE)
-//! transaction open, the handle closed its connection, and every later read and `now` on it returns commentlint: allow(JUDGE)
+//! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed
+//! reads use the index columns that every put writes. A handle is quarantined when its commit meets an engine
+//! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it
+//! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets
+//! damage; or when a call finds a transaction a panic left open. `fault()` names the first fault, `Phase` lists
+//! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads,
+//! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the
+//! transaction open, the handle closed its connection, and every later read and `now` on it returns
 //! `Unavailable`; a caller reads through another handle. A malformed key is damage even when the body uses a
 //! newer form. With a valid key, a newer form returns `Refused` and leaves the handle usable.
 //! `put` refuses bodies longer than `MAX_BODY_LEN`. SQLite can load an oversized cell from an external writer
@@ -81,11 +81,11 @@ pub struct SqliteStore {
 }
 
 struct Inner {
-    /// `None` once a `ROLLBACK` left the transaction open and the handle closed its connection. commentlint: allow(JUDGE)
+    /// `None` once a `ROLLBACK` left the transaction open and the handle closed its connection.
     connection: Option<Connection>,
     /// The greatest reading `now` has returned on this handle, in milliseconds.
     last: u64,
-    /// A commit requires the `meta` row and the schema to hold what the handle's checks found. commentlint: allow(JUDGE)
+    /// A commit requires the `meta` row and the schema to hold what the handle's checks found.
     meta: Meta,
     schema: Vec<layout::SchemaRow>,
     fault: Option<Fault>,
@@ -97,7 +97,7 @@ struct Meta {
     level: i64,
 }
 
-/// `check` and every commit read the `meta` row with this statement. commentlint: allow(JUDGE)
+/// `check` and every commit read the `meta` row with this statement.
 const META: &str = "SELECT layout, form_level, clock_mark FROM main.meta WHERE id = 1";
 
 impl std::fmt::Debug for SqliteStore {
@@ -219,8 +219,8 @@ impl SqliteStore {
     /// A refused handle keeps the close checkpoint disabled, so the log retains all frames, including those
     /// a peer commits during close. A separate connection removes the log and index only under an exclusive
     /// lock on the main file and only when the log is empty. Cleanup uses the original path bytes.
-    /// A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before commentlint: allow(JUDGE)
-    /// the step failed; recovery reads past them. commentlint: allow(JUDGE)
+    /// A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before
+    /// the step failed; recovery reads past them.
     ///
     /// # Errors
     ///
@@ -309,28 +309,28 @@ impl SqliteStore {
     /// opened the file in: a rollback-mode file beside a non-empty log opens in write-ahead-log mode until a
     /// close removes the log.
     ///
-    /// The caller's connection owns its SQLite handle, holds no unfinalized statement and is the source of no commentlint: allow(JUDGE)
-    /// unfinished backup: the handle closes that connection, to free the write lock, when a `ROLLBACK` leaves its commentlint: allow(JUDGE)
-    /// transaction open. The handle checks that commentlint: allow(JUDGE)
-    /// `BEGIN`, `COMMIT` and `ROLLBACK` change the transaction state. An authorizer the caller installed that commentlint: allow(JUDGE)
-    /// answers `Ignore` or `Deny` for the store's data statements or columns is outside this adapter's contract: commentlint: allow(JUDGE)
-    /// such a hook can drop a write that the engine then reports as done. commentlint: allow(JUDGE)
+    /// The caller's connection owns its SQLite handle, holds no unfinalized statement and is the source of no
+    /// unfinished backup: the handle closes that connection, to free the write lock, when a `ROLLBACK` leaves its
+    /// transaction open. The handle checks that
+    /// `BEGIN`, `COMMIT` and `ROLLBACK` change the transaction state. An authorizer the caller installed that
+    /// answers `Ignore` or `Deny` for the store's data statements or columns is outside this adapter's contract:
+    /// such a hook can drop a write that the engine then reports as done.
     ///
     /// # Errors
     ///
-    /// `InTransaction` for a connection inside a transaction or with an active statement. commentlint: allow(JUDGE)
-    /// `NotRegularFile` where the entry at the main file's name is no regular file. commentlint: allow(JUDGE)
-    /// `ApplicationId { found: 0 }` for a main file of 0 or 1 bytes. commentlint: allow(JUDGE)
-    /// `Damaged` where the engine answers "not a database" or "corrupt" at any step, where the main file's length commentlint: allow(JUDGE)
-    /// is no whole number of pages, and where the main file, beside an absent or empty log, is shorter than its commentlint: allow(JUDGE)
-    /// page count times its page size. commentlint: allow(JUDGE)
-    /// Then the first reason that holds from `ApplicationId` to `PopulatedOlderLayout`, in `OpenError`'s order. commentlint: allow(JUDGE)
-    /// `Failed` for each refusal of the connection named above that has no variant of its own (a read-only or commentlint: allow(JUDGE)
-    /// `query_only` connection, an attachment, a rollback journal, exclusive locking, the schema repair setting, a commentlint: allow(JUDGE)
-    /// `temp` object), for a setting that reads back other than as set, and for any other engine or filesystem commentlint: allow(JUDGE)
-    /// error, with "read the store file's metadata" where the main file's metadata reads with an error before the commentlint: allow(JUDGE)
-    /// first read, and "check that the store file stands at its name" where the connection's file no longer commentlint: allow(JUDGE)
-    /// stands at its name. commentlint: allow(JUDGE)
+    /// `InTransaction` for a connection inside a transaction or with an active statement.
+    /// `NotRegularFile` where the entry at the main file's name is no regular file.
+    /// `ApplicationId { found: 0 }` for a main file of 0 or 1 bytes.
+    /// `Damaged` where the engine answers "not a database" or "corrupt" at any step, where the main file's length
+    /// is no whole number of pages, and where the main file, beside an absent or empty log, is shorter than its
+    /// page count times its page size.
+    /// Then the first reason that holds from `ApplicationId` to `PopulatedOlderLayout`, in `OpenError`'s order.
+    /// `Failed` for each refusal of the connection named above that has no variant of its own (a read-only or
+    /// `query_only` connection, an attachment, a rollback journal, exclusive locking, the schema repair setting, a
+    /// `temp` object), for a setting that reads back other than as set, and for any other engine or filesystem
+    /// error, with "read the store file's metadata" where the main file's metadata reads with an error before the
+    /// first read, and "check that the store file stands at its name" where the connection's file no longer
+    /// stands at its name.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
         Self::with_steps(connection, clock, layout::STEPS)
     }
@@ -417,15 +417,15 @@ impl SqliteStore {
     }
 
     /// The store's time: the greatest of the host clock, this handle's last reading and the `meta` row's
-    /// `clock_mark`, read with one statement. Readings on one handle are nondecreasing. commentlint: allow(JUDGE)
+    /// `clock_mark`, read with one statement. Readings on one handle are nondecreasing.
     ///
     /// `now` calls the host clock before it takes the handle's lock, also on a call that then fails.
     ///
     /// # Errors
     ///
-    /// `Unavailable` where the clock mark is unreadable, while a transaction of this handle stays open, or once commentlint: allow(JUDGE)
-    /// the handle closed its connection after a `ROLLBACK` left its transaction open. A missing `meta` row and commentlint: allow(JUDGE)
-    /// a mark that is negative or of another storage class quarantine the handle as damage. commentlint: allow(JUDGE)
+    /// `Unavailable` where the clock mark is unreadable, while a transaction of this handle stays open, or once
+    /// the handle closed its connection after a `ROLLBACK` left its transaction open. A missing `meta` row and
+    /// a mark that is negative or of another storage class quarantine the handle as damage.
     pub fn now(&self) -> Result<Timestamp, PortError> {
         let host = (self.clock)().as_millis();
         let mut inner = self.settled();
@@ -466,8 +466,8 @@ fn validate(
     Ok((meta, schema))
 }
 
-/// `check` reports the first failure in validation order. On success, it returns the store's validated commentlint: allow(JUDGE)
-/// `user_version`, the `meta` row's layout and form level, and the schema rows of that layout. commentlint: allow(JUDGE)
+/// `check` reports the first failure in validation order. On success, it returns the store's validated
+/// `user_version`, the `meta` row's layout and form level, and the schema rows of that layout.
 fn check(
     connection: &Connection,
     steps: &[&str],
@@ -603,9 +603,9 @@ fn check_attachment(name: rusqlite::Result<String>) -> Result<(), OpenError> {
     }
 }
 
-/// `admit` returns the main file's path, which is empty for a database with no file. A readback of commentlint: allow(JUDGE)
-/// `synchronous=FULL` sets `full`, also where `admit` then refuses, `InTransaction` after a rollback that left commentlint: allow(JUDGE)
-/// the connection idle among them. commentlint: allow(JUDGE)
+/// `admit` returns the main file's path, which is empty for a database with no file. A readback of
+/// `synchronous=FULL` sets `full`, also where `admit` then refuses, `InTransaction` after a rollback that left
+/// the connection idle among them.
 fn admit(connection: &Connection, full: &mut bool) -> Result<PathBuf, OpenError> {
     const WRITES: &str = "check that the connection writes";
     const LOCKING: &str = "check the main locking mode";

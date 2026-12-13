@@ -295,7 +295,7 @@ fn system_clock_reads_milliseconds_since_the_epoch() {
     );
 }
 
-/// A negative or missing mark is damage to the record store's handle, which quarantines it and still reads. commentlint: allow(JUDGE)
+/// A negative or missing mark is damage to the record store's handle, which quarantines it and still reads.
 const MARK_DAMAGED: &str = "a stored record is damaged";
 
 #[test]
@@ -2398,9 +2398,9 @@ fn a_warm_connection_at_synchronous_off_refused_before_full_keeps_its_empty_log(
     remove(&parent);
 }
 
-/// A peer's commit at `FULL` can reach the log after a refusal samples it and before the refused connection commentlint: allow(JUDGE)
-/// closes last. A connection refused before `FULL` is verified therefore closes with its checkpoint off, and the commentlint: allow(JUDGE)
-/// empty log and its index stay beside the file for the next connection that closes last. commentlint: allow(JUDGE)
+/// A peer's commit at `FULL` can reach the log after a refusal samples it and before the refused connection
+/// closes last. A connection refused before `FULL` is verified therefore closes with its checkpoint off, and the
+/// empty log and its index stay beside the file for the next connection that closes last.
 #[test]
 fn a_warm_refusal_before_full_is_verified_keeps_the_empty_log_and_index() {
     use rusqlite::config::DbConfig::{

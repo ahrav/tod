@@ -404,8 +404,8 @@ mod acceptance {
                 store.now().expect("the control store answers its clock");
                 drop(store);
                 SqliteStore::open(&base_dir, clock()).expect("the closed base store opens");
-                // `build` and the control made each fixture directory and its `store` beneath it, with the store commentlint: allow(JUDGE)
-                // file, a directory at the file's name in the fixture `directory`. commentlint: allow(JUDGE)
+                // `build` and the control made each fixture directory and its `store` beneath it, with the store
+                // file, a directory at the file's name in the fixture `directory`.
                 let names = fixtures.iter().map(|fixture| fixture.name);
                 for fixture in names.chain(["control"]) {
                     let root = scratch.made_dir(Scratch::CASE, fixture);
@@ -450,10 +450,10 @@ mod acceptance {
         use crate::scratch::Scratch;
         use crate::steps::files;
 
-        /// Both kinds of child, the step child and the commit child, are started with three case directories that commentlint: allow(JUDGE)
-        /// resolve outside the scratch root: a directory beside the root, a link beneath the root to that directory, commentlint: allow(JUDGE)
-        /// and the root itself. Each child reports the refusal and ends with the test harness's failure status, and commentlint: allow(JUDGE)
-        /// the directory beside the root stays empty, as do the store names the children would make in the root. commentlint: allow(JUDGE)
+        /// Both kinds of child, the step child and the commit child, are started with three case directories that
+        /// resolve outside the scratch root: a directory beside the root, a link beneath the root to that directory,
+        /// and the root itself. Each child reports the refusal and ends with the test harness's failure status, and
+        /// the directory beside the root stays empty, as do the store names the children would make in the root.
         #[test]
         fn refuse_a_case_directory_outside_the_scratch_root() {
             let seed = seed();
@@ -687,9 +687,9 @@ mod acceptance {
             case.remove();
         }
 
-        /// The step child's site wait is given one second while its child repeats an accepted reading line and commentlint: allow(JUDGE)
-        /// reports no site. The wait ends by its timeout within twenty seconds, and its message names the site and commentlint: allow(JUDGE)
-        /// the last line heard. commentlint: allow(JUDGE)
+        /// The step child's site wait is given one second while its child repeats an accepted reading line and
+        /// reports no site. The wait ends by its timeout within twenty seconds, and its message names the site and
+        /// the last line heard.
         #[test]
         fn end_a_site_wait_that_hears_no_site() {
             crate::steps::repeats();
