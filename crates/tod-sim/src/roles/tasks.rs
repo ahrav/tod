@@ -10,7 +10,7 @@ use tod_core::ports::record_store::Record;
 use tod_core::predicates::Snapshot;
 use tod_core::records::{
     DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId, OperationState, Receipt,
-    Serves, Task, TaskId, TaskState,
+    Serves, TaskId, TaskState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::KernelError;
@@ -160,6 +160,10 @@ fn class_after(
 
 fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
     move |snapshot| matches!(snapshot.task(task), Some(held) if held.state != Running)
+}
+
+fn done(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
+    move |snapshot| matches!(snapshot.task(task), Some(held) if held.state == TaskState::Done)
 }
 
 fn stored_with(ctx: &SlotContext, key: &Key, receipt: &Receipt) -> bool {
@@ -353,10 +357,7 @@ impl Host {
             let Err(error) = ctx.call(verb, None, |kernel| kernel.cancel_task(task)) else {
                 return Ok(None);
             };
-            let done = |held: &Task| held.state == TaskState::Done;
-            class_after(ctx, &error, |snapshot| {
-                snapshot.task(task).is_some_and(done)
-            })
+            class_after(ctx, &error, done(task))
         })
     }
 }
@@ -643,22 +644,28 @@ mod tests {
     use crate::plan_tasks::PlanTask;
     use crate::ports::scripted::{Scripted, Seen};
     use crate::ports::{Grant, Method, Outcome, SlotId};
+    use crate::report::FailureId;
     use crate::roles::faults::grant_delivery;
-    use crate::roles::fixture::{another, before_calls, past, planned, step_and_dispatch, step_to};
+    use crate::roles::fixture::{
+        another, before_calls, past, planned, row_event, step_and_dispatch, step_to,
+    };
     use crate::world::World;
-    use crate::world::testing::{A, B, Rig, rig};
+    use crate::world::testing::{A, B, Rig, START, rig};
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
     use tod_core::predicates::ExpectedWork;
+    use tod_core::records::WorkerId;
+    use tod_kernel::Kernel;
 
-    /// A plan of one goal-serving task with one effect row at the first destination, which the plan cancels.
-    fn cancelled_plan(closing: Closing, expected: ExpectedWork) -> Arc<TaskPlan> {
+    /// A plan of one goal-serving task with one effect row at the first destination. With `closing` the plan
+    /// cancels the task and closes its operation by that verb.
+    fn plan(expected: ExpectedWork, closing: Option<Closing>) -> Arc<TaskPlan> {
         Arc::new(TaskPlan {
             tasks: vec![PlanTask {
                 finding: None,
                 rows: vec![RowPlan::Effect(0)],
-                cancelled: true,
+                cancelled: closing.is_some(),
             }],
-            closing,
+            closing: closing.unwrap_or(Closing::Reconcile),
             expected,
             slots: 2,
             findings: 0,
@@ -720,7 +727,7 @@ mod tests {
             let mut outer = rig.slot(A, 0);
             let (planned, task) = another(&rig, &mut outer, "t0r0", 0);
             let expected = ExpectedWork::new(vec![planned]);
-            let plan = cancelled_plan(closing, expected.clone());
+            let plan = plan(expected.clone(), Some(closing));
             let sending = Sending::default();
             let mut first = Run::new(Arc::clone(&plan), Arc::clone(&sending));
             let second = Run::new(Arc::clone(&plan), sending);
@@ -778,6 +785,178 @@ mod tests {
     }
 
     #[test]
+    fn a_successor_is_another_worker_s_encoding_of_the_row() {
+        let own = |id: u8, text: &str| [&[id; 16][..], text.as_bytes()].concat();
+        let ours = [own(1, "t0r0"), own(1, "t0r0a")];
+        for (payload, counted) in [
+            (own(2, "t0r0"), true),
+            (own(2, "t0r0a"), true),
+            (own(1, "t0r0"), false),
+            (own(1, "t0r0a"), false),
+            (own(2, "t0r1"), false),
+            (own(2, "t1r0a"), false),
+            (own(2, "t0r0b"), false),
+            (own(2, ""), false),
+            (b"x".to_vec(), false),
+            (Vec::new(), false),
+        ] {
+            assert_eq!(succeeds(&payload, &ours), counted, "{payload:?}");
+        }
+    }
+
+    /// Puts `task` again through the host handle with `state`.
+    fn store_state(world: &World, task: TaskId, state: TaskState) {
+        let store = world.host().record_store();
+        let row = store.get(&Key::Task(task)).unwrap().unwrap();
+        let Record::Task(mut held) = row.record().clone() else {
+            panic!("a task under its key");
+        };
+        held.state = state;
+        let put = Transaction::new().put(Record::Task(held), Expect::Version(row.version()));
+        store.commit(put).unwrap();
+    }
+
+    /// For each task state, whether `IllegalTransition` reads as a move under `reading`; then the same for a
+    /// task that the store does not hold. Every reading that is no move is an unclassified error.
+    fn moves<R: FnOnce(&Snapshot) -> bool>(reading: fn(TaskId) -> R) -> Vec<bool> {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (_, task) = planned(&rig, &mut slot);
+        let absent = TaskId::mint(START, 77).expect("an id");
+        let mut moves = Vec::new();
+        let stored = [
+            TaskState::Pending,
+            Running,
+            TaskState::Waiting,
+            TaskState::Done,
+            TaskState::Cancelled,
+        ];
+        for state in stored.map(Some).into_iter().chain([None]) {
+            let read = state.map_or(absent, |state| {
+                store_state(&rig.shared.world, task, state);
+                task
+            });
+            let class = class_after(&slot, &KernelError::IllegalTransition, reading(read));
+            match &class {
+                Ok(class) => assert_eq!(*class, Some(Class::Moved), "{state:?}"),
+                Err(failure) => assert_eq!(failure.id, FailureId::UnclassifiedError, "{state:?}"),
+            }
+            moves.push(class.is_ok());
+        }
+        moves
+    }
+
+    #[test]
+    fn a_request_or_a_step_reads_a_move_from_a_stored_task_that_is_not_running() {
+        assert_eq!(moves(not_running), [true, false, true, true, true, false]);
+    }
+
+    #[test]
+    fn a_cancel_reads_a_move_from_a_done_task_alone() {
+        assert_eq!(moves(done), [false, false, false, true, false, false]);
+    }
+
+    #[test]
+    fn an_error_other_than_illegal_transition_leaves_the_store_unread() {
+        let rig = rig();
+        let slot = rig.slot(A, 0);
+        let read =
+            |_: &Snapshot| -> bool { panic!("the reading runs for IllegalTransition alone") };
+        let class = class_after(&slot, &KernelError::Unavailable, read);
+        assert_eq!(class, Ok(Some(Class::Unavailable)));
+    }
+
+    /// The slot's lease value on the planned task, with the request `Run::request` makes for row 0.
+    fn ask(run: &mut Run, slot: &mut SlotContext, step: Option<EventId>) -> Result<Did, Failure> {
+        let held = run.held(slot).expect("a lease value on the planned task");
+        run.request(slot, &held, 0, 0, step)
+    }
+
+    /// The bytes of a request follow the stored payload. A repeat sends this worker's encoding that differs
+    /// from it, also behind a repeat whose commit applied and answered `Unavailable`; the step of the worker
+    /// that built the stored payload restates it.
+    #[test]
+    fn a_request_s_bytes_follow_the_stored_payload() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+        let expected = ExpectedWork::new(vec![planned]);
+        let mut run = Run::new(plan(expected.clone(), None), Sending::default());
+        assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+        let event = row_event(&rig, task, &expected.tasks[0].rows[0]);
+        let id = slot.worker().to_bytes();
+        let ours = ["t0r0", "t0r0a"].map(|text| [&id[..], text.as_bytes()].concat());
+        let sent = |slot: &SlotContext| payload(slot, &world.task_operations(task)[0]);
+        let count = |slot: &SlotContext, name| slot.counters().get(name).copied().unwrap_or(0);
+
+        assert_eq!(ask(&mut run, &mut slot, None), Ok(Did::Acted));
+        assert_eq!(sent(&slot).as_ref(), Some(&ours[0]), "the first request");
+
+        script(&rig, A, vec![lose(A, Method::Commit)]);
+        assert_eq!(ask(&mut run, &mut slot, None), Ok(Did::Acted));
+        assert_eq!(sent(&slot).as_ref(), Some(&ours[1]), "the repeat applied");
+        assert_eq!(
+            count(&slot, witness::ROW_3_AGAIN),
+            0,
+            "and answered an error"
+        );
+        assert!(slot.take_changed().is_empty(), "so it reports no word");
+
+        assert_eq!(ask(&mut run, &mut slot, Some(event)), Ok(Did::Acted));
+        assert_eq!(sent(&slot).as_ref(), Some(&ours[1]), "the step restates");
+        assert_eq!(count(&slot, witness::NAMED_STORED), 1);
+
+        assert_eq!(ask(&mut run, &mut slot, None), Ok(Did::Acted));
+        assert_eq!(
+            sent(&slot).as_ref(),
+            Some(&ours[0]),
+            "the repeat made again"
+        );
+        assert_eq!(count(&slot, witness::ROW_3_AGAIN), 1);
+        assert_eq!(slot.take_changed(), [Word::Duplicate].into());
+        rig.engine.release();
+    }
+
+    /// A repeat for an operation past `Intended` replaces nothing. A receipt nested inside it confirms the
+    /// same operation, and the repeat reports no word, since the operation's payload stands.
+    #[test]
+    fn a_repeat_that_replaces_no_payload_reports_no_word() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+        let expected = ExpectedWork::new(vec![planned]);
+        let mut run = Run::new(plan(expected.clone(), None), Sending::default());
+        assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+        grant_delivery(&rig, Grant::ApplyAndFail);
+        let row = &expected.tasks[0].rows[0];
+        assert_eq!(
+            step_and_dispatch(&rig, &mut slot, task, row),
+            OperationState::Unknown
+        );
+        let held = world.task_operations(task).remove(0);
+        let receipt = receipt_of(&world.snapshot(), &held).expect("a held write");
+        let (id, host) = (held.id, Arc::clone(&world));
+        rig.engine.nest(A, before_calls(&rig, A), move || {
+            let worker = WorkerId::mint(START, 99).expect("an id");
+            let kernel = Kernel::new(host.host().ports(), worker);
+            assert_eq!(kernel.record_receipt(id, receipt), Ok(Confirmed));
+        });
+        assert_eq!(ask(&mut run, &mut slot, None), Ok(Did::Acted));
+        assert!(rig.engine.unused().is_empty(), "the nested receipt ran");
+        let after = stored(&world, id);
+        assert_eq!(
+            (after.state, after.payload_hash),
+            (Confirmed, held.payload_hash)
+        );
+        let again = slot.counters().get(witness::ROW_3_AGAIN).copied();
+        assert_eq!(again, Some(1), "the repeat answered Ok");
+        assert!(slot.take_changed().is_empty(), "the payload stands");
+        rig.engine.release();
+    }
+
+    #[test]
     fn row4_counts_only_confirmed_with_the_held_receipt() {
         for (closing, counter) in [
             (Closing::RecordReceipt, witness::ROW_4_RECORD_RECEIPT),
@@ -817,7 +996,7 @@ mod tests {
                         store.commit(put).unwrap();
                     }
                 });
-                let mut host = Host::new(cancelled_plan(closing, expected));
+                let mut host = Host::new(plan(expected, Some(closing)));
                 assert_eq!(host.receipt(&mut slot), Ok(Did::Acted));
                 assert_eq!(
                     slot.counters().get(counter).copied().unwrap_or(0),
