@@ -372,22 +372,7 @@ impl World {
     /// entry to that `deliver` to be `Dispatched` one version above the row before the call.
     #[track_caller]
     fn sent_after_mark<T>(&self, handle: &Handle, id: OperationId, send: impl FnOnce() -> T) -> T {
-        let prior = self.rig.row(&Key::Operation(id)).version();
-        let view = self.rig.ports.worker();
-        handle.destination.on_deliver(move || {
-            let row = world_row(&view, id);
-            let rule = "the send follows a mark of its own";
-            assert_eq!(row.version(), prior + 1, "{rule}");
-            let Record::Operation(operation) = row.into_record() else {
-                panic!("a record other than an operation under {id:?}");
-            };
-            assert_eq!(operation.state, OperationState::Dispatched, "{rule}");
-        });
-        let hooks = handle.destination.hooks_ran();
-        let sent = send();
-        let rule = "the send's entry was checked";
-        assert_eq!(handle.destination.hooks_ran(), hooks + 1, "{rule}");
-        sent
+        sent_after_mark(&self.rig, &handle.destination, id, send)
     }
 
     fn land(&self, id: OperationId, payload: &[u8]) -> Receipt {
@@ -595,9 +580,23 @@ fn intent_on(
 /// entry to its `deliver` to be `Dispatched` one version above the row before the call.
 #[track_caller]
 fn marked_dispatch(rig: &Rig, lease: &Lease, id: OperationId, said: &str) {
+    sent_after_mark(rig, &rig.destination, id, || {
+        assert_eq!(rig.kernel.dispatch(lease, id), CONFIRMED, "{said}");
+    });
+}
+
+/// `send` must trigger exactly one `deliver` hook on `destination`. At hook entry, operation `id` must be
+/// `Dispatched`, and its row version must be exactly one greater than before `send`.
+#[track_caller]
+fn sent_after_mark<T>(
+    rig: &Rig,
+    destination: &Scripted,
+    id: OperationId,
+    send: impl FnOnce() -> T,
+) -> T {
     let prior = rig.row(&Key::Operation(id)).version();
     let view = rig.ports.worker();
-    rig.destination.on_deliver(move || {
+    destination.on_deliver(move || {
         let row = world_row(&view, id);
         let rule = "the send follows a mark of its own";
         assert_eq!(row.version(), prior + 1, "{rule}: {id:?}");
@@ -610,10 +609,11 @@ fn marked_dispatch(rig: &Rig, lease: &Lease, id: OperationId, said: &str) {
             "{rule}: {id:?}"
         );
     });
-    let hooks = rig.destination.hooks_ran();
-    assert_eq!(rig.kernel.dispatch(lease, id), CONFIRMED, "{said}");
+    let hooks = destination.hooks_ran();
+    let sent = send();
     let rule = "the send's entry was checked";
-    assert_eq!(rig.destination.hooks_ran(), hooks + 1, "{rule}: {id:?}");
+    assert_eq!(destination.hooks_ran(), hooks + 1, "{rule}: {id:?}");
+    sent
 }
 
 fn by_hand(task: TaskId, scope: ScopeId, label: &[u8], body: &[u8]) -> Vec<u8> {
