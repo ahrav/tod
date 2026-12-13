@@ -759,69 +759,82 @@ mod binary {
     fn a_writer_parked_on_the_seed_file_sleeps_through_a_refused_command_line() {
         use std::os::unix::fs::OpenOptionsExt;
         use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
 
         /// The test requires a Linux ABI that assigns `0o4000` to `O_NONBLOCK`.
         const O_NONBLOCK: i32 = 0o4000;
         let tmp = env!("CARGO_TARGET_TMPDIR");
         let dir = format!("{tmp}/seed-audit-{}", std::process::id());
         std::fs::create_dir(&dir).expect("a new scratch directory");
-        let fifo = format!("{dir}/seeds.fifo");
-        let made = Command::new("mkfifo").arg(&fifo).status();
+        // Separate FIFOs isolate each writer's blocking open from the other command line's reader.
+        let fifos = [0, 1].map(|at| format!("{dir}/seeds-{at}.fifo"));
+        let made = Command::new("mkfifo").args(&fifos).status();
         if !made.as_ref().is_ok_and(|status| status.success()) {
+            for fifo in &fifos {
+                let _ = std::fs::remove_file(fifo);
+            }
             std::fs::remove_dir(&dir).expect("remove the scratch directory");
-            panic!("mkfifo {fifo}: {made:?}");
+            panic!("mkfifo {fifos:?}: {made:?}");
         }
-        let audits = [["--case", "binary::absent"], ["--sed", "1"]].map(|tail| {
-            let returned = Arc::new(AtomicBool::new(false));
-            let (path, flag) = (fifo.clone(), Arc::clone(&returned));
+        let tails = [["--case", "binary::absent"], ["--sed", "1"]];
+        let audits = [0, 1].map(|at| {
+            let (tail, fifo) = (tails[at], fifos[at].as_str());
+            // The `asleep` check uses stage 1 to distinguish a writer sleeping in `open` from one sleeping during
+            // setup.
+            let stage = Arc::new(AtomicUsize::new(0));
+            let (path, at_stage) = (fifo.to_owned(), Arc::clone(&stage));
             let (task, told) = std::sync::mpsc::channel();
             let writer = std::thread::spawn(move || {
                 let _ = task.send(std::fs::read_link("/proc/thread-self"));
-                let opened = std::fs::OpenOptions::new().write(true).open(&path);
-                flag.store(true, Ordering::SeqCst);
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true);
+                at_stage.store(1, Ordering::SeqCst);
+                let opened = options.open(&path);
+                at_stage.store(2, Ordering::SeqCst);
                 opened.map(drop)
             });
-            let task = told.recv().expect("the writer names its thread");
-            let task = task.expect("/proc/thread-self reads");
-            let stat = format!("/proc/{}/stat", task.display());
+            let task = told.recv().ok().and_then(Result::ok);
             // In `stat` the state letter follows the thread's name, which ends at the last `)`.
             let state = || {
-                let stat = std::fs::read_to_string(&stat).ok()?;
+                let stat = format!("/proc/{}/stat", task.as_ref()?.display());
+                let stat = std::fs::read_to_string(stat).ok()?;
                 let (_, fields) = stat.rsplit_once(") ")?;
                 fields.bytes().next()
             };
-            let asleep = || state() == Some(b'S') && !returned.load(Ordering::SeqCst);
-            while !asleep() {
-                assert!(
-                    state().is_some() && !returned.load(Ordering::SeqCst),
-                    "{tail:?}: the writer's open ended with no reader"
-                );
+            let asleep = || stage.load(Ordering::SeqCst) == 1 && state() == Some(b'S');
+            let mut settled = asleep();
+            while !settled && state().is_some() && stage.load(Ordering::SeqCst) < 2 {
                 std::thread::yield_now();
+                settled = asleep();
             }
-            let ran = driven(&list(), &["--seeds", fifo.as_str(), tail[0], tail[1]]);
-            let parked = asleep();
+            let ran = driven(&list(), &["--seeds", fifo, tail[0], tail[1]]);
+            let parked = settled && asleep();
             let mut reader = std::fs::OpenOptions::new();
-            drop(reader.read(true).custom_flags(O_NONBLOCK).open(&fifo));
+            drop(reader.read(true).custom_flags(O_NONBLOCK).open(fifo));
             let woken = !asleep();
-            let opened = writer.join().expect("the writer's thread returns");
-            (tail, parked, woken, opened.is_ok(), ran)
+            let opened = writer.join().is_ok_and(|opened| opened.is_ok());
+            (tail, settled, parked, woken && opened, ran)
         });
-        std::fs::remove_file(&fifo).expect("remove the FIFO");
+        for fifo in &fifos {
+            std::fs::remove_file(fifo).expect("remove the FIFO");
+        }
         std::fs::remove_dir(&dir).expect("remove the scratch directory");
         let expected = [
             "tod-sim: no case of the list is named binary::absent\n",
             "tod-sim: unknown argument --sed\n",
         ];
-        for ((tail, parked, woken, opened, (status, out)), expected) in
+        for ((tail, settled, parked, woken, (status, out)), expected) in
             audits.into_iter().zip(expected)
         {
+            assert!(
+                settled,
+                "{tail:?}: the writer sleeps in its open ahead of the command line"
+            );
             assert!(
                 parked,
                 "{tail:?}: the seed file was opened: its writer woke"
             );
             assert!(
-                woken && opened,
+                woken,
                 "{tail:?}: the test's open for reading, closed at once, wakes the writer"
             );
             assert_eq!(status, 2, "{tail:?}");
