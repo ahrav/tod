@@ -171,3 +171,8 @@ fn the_adapter_writes_nothing_on_its_hosts_output() {
         String::from_utf8_lossy(&control.stdout)
     );
 }
+
+#[test]
+fn the_cases_write_nothing_on_standard_output() {
+    peer::silent("the_cases_write_nothing_on_standard_output");
+}

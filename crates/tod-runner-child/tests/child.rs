@@ -100,6 +100,7 @@ fn refused<T: std::fmt::Debug>(result: &Result<T, tod_core::port_error::PortErro
 #[test]
 fn a_failed_start_leaves_the_id_free() {
     peer::play(roles);
+    let _alone = peer::alone();
     let host = Host::new(
         Launch::new("/nonexistent/tod-runner-child-program")
             .arg("argword")
@@ -562,4 +563,9 @@ fn a_refusing_answer_waits_the_grace(host: &Host) {
         Vec::<u8>::new(),
         "the refused reply 3 reaches the peer in no form: the peer reads no byte between reply 2 and its input's end"
     );
+}
+
+#[test]
+fn the_cases_write_nothing_on_standard_output() {
+    peer::silent("the_cases_write_nothing_on_standard_output");
 }

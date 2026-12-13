@@ -99,3 +99,8 @@ fn drop_honors_each_runs_grace() {
         );
     }
 }
+
+#[test]
+fn the_cases_write_nothing_on_standard_output() {
+    peer::silent("the_cases_write_nothing_on_standard_output");
+}

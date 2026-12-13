@@ -25,6 +25,9 @@ mod reaper;
 #[cfg(test)]
 #[path = "../tests/support/roles.rs"]
 mod roles;
+#[cfg(test)]
+#[path = "../tests/support/silence.rs"]
+mod silence;
 pub mod wire;
 
 use std::collections::BTreeMap;
@@ -182,7 +185,7 @@ mod tests {
     use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply};
 
     use super::pump::{Run, Traced};
-    use super::{ChildRunner, Launch, child, reaper, roles};
+    use super::{ChildRunner, Launch, child, reaper, roles, silence};
 
     const PACE: Duration = Duration::from_millis(1);
     const GRACE: Duration = Duration::from_millis(200);
@@ -438,6 +441,11 @@ mod tests {
         );
         roles::await_gone(watched, "the drop reaps the second run's child");
         roles::await_gone(watcher, "the first run's child is reaped behind its exit");
+    }
+
+    #[test]
+    fn the_unit_cases_write_nothing_on_standard_output() {
+        silence::check("tests::the_unit_cases_write_nothing_on_standard_output");
     }
 
     #[test]

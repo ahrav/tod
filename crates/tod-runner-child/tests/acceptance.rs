@@ -562,3 +562,8 @@ mod acceptance {
         }
     }
 }
+
+#[test]
+fn the_cases_write_nothing_on_standard_output() {
+    peer::silent("the_cases_write_nothing_on_standard_output");
+}

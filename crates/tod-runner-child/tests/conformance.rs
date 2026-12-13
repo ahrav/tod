@@ -194,6 +194,7 @@ mod conformance {
         #[test]
         fn child_process() {
             peer::play(roles);
+            let _alone = peer::alone();
             let tasks = [1, 2].map(peer::task_of);
             let hang = || peer::launch(CASE, "hang", 0, GRACE);
             let first = Arc::new(ChildRunner::new(hang()));
@@ -251,4 +252,9 @@ mod conformance {
             );
         }
     }
+}
+
+#[test]
+fn the_cases_write_nothing_on_standard_output() {
+    peer::silent("the_cases_write_nothing_on_standard_output");
 }

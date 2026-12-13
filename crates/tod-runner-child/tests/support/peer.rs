@@ -15,7 +15,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -24,6 +24,22 @@ use tod_core::ports::runner::{PeerMove, RunPoll, Runner, ScriptedPeer, Submitted
 use tod_core::records::{CorrelationId, TaskId, Timestamp};
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
 use tod_runner_child::{ChildRunner, Launch, wire};
+
+#[path = "silence.rs"]
+pub mod silence;
+
+static ALONE: Mutex<()> = Mutex::new(());
+
+/// Hold the guard while counting the host's children or their page faults to exclude concurrent `silence::check`
+/// calls from `silent`.
+pub fn alone() -> MutexGuard<'static, ()> {
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn silent(this: &str) {
+    let _alone = alone();
+    silence::check(this);
+}
 
 pub const ROLE: &str = "TOD_RUNNER_CHILD_ROLE";
 pub const SEED: &str = "TOD_SEED";
