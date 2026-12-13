@@ -3398,7 +3398,7 @@ fn nesting_plan(seed: u64) -> crate::faults::FaultPlan {
     crate::faults::FaultPlan::new(seed, 2, &profile, streams.fault, streams.clock)
 }
 
-fn nested_retry(nest: u64, outer: crate::ports::Grant) -> (Report, bool) {
+fn nested_retry(nest: u64, outer: crate::ports::Grant, one_verb: bool) -> (Report, bool) {
     use crate::ports::Grant;
     use std::sync::atomic::AtomicUsize;
 
@@ -3414,10 +3414,24 @@ fn nested_retry(nest: u64, outer: crate::ports::Grant) -> (Report, bool) {
         Arc::clone(&in_ack),
         Arc::clone(&in_ack),
     );
-    let first: Box<dyn Role> = Box::new(Pump {
-        batch: 2..=2,
-        hold: Box::new(|_| false),
-    });
+    let mut entered = false;
+    let first: Box<dyn Role> = if one_verb {
+        script(move |ctx| {
+            if std::mem::replace(&mut entered, true) {
+                return Ok(Did::Idle);
+            }
+            let _ = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+                let _ = kernel.intake(&source(0), 2);
+                kernel.intake(&source(0), 2)
+            });
+            Ok(Did::Acted)
+        })
+    } else {
+        Box::new(Pump {
+            batch: 2..=2,
+            hold: Box::new(|_| false),
+        })
+    };
     let second: Box<dyn Role> = Box::new(Pump {
         batch: 2..=2,
         hold: Box::new(move |_| !open.load(Ordering::Relaxed)),
@@ -3480,7 +3494,7 @@ fn ack_again_counts_a_retry_nested_in_a_peer_s_ack_that_is_refused_or_crashed() 
         (Grant::Crash, 1),
         (Grant::Proceed, 0),
     ] {
-        let (report, nested) = nested_retry(177, outer);
+        let (report, nested) = nested_retry(177, outer, false);
         let line = report.line();
         assert!(
             nested,
@@ -3507,6 +3521,19 @@ fn ack_again_counts_a_retry_nested_in_a_peer_s_ack_that_is_refused_or_crashed() 
             "{outer:?}: the nested ack covered slot 0's position ahead of the cut: {line}"
         );
     }
+    let (report, nested) = nested_retry(177, Grant::Proceed, true);
+    let line = report.line();
+    assert!(
+        nested,
+        "slot 0's two intakes stand in one verb, and slot 1 acknowledges inside the second one's ack: {line}"
+    );
+    assert_eq!(counted(&report, FAILED_ACK), 1, "{line}");
+    assert_eq!(
+        counted(&report, ACK_AGAIN),
+        0,
+        "the mark of slot 0's refused ack ended where its grant was applied, so the verb's next pending \
+         position covers the loss: {line}"
+    );
 }
 
 /// The pump and the probe share a scenario over seeds 0 to 63: every failed store read inside `intake` is a
