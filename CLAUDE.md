@@ -24,6 +24,11 @@ each file the change adds or renames in a language other than Rust, by extension
 entry with a ruling in `languages.toml`, and each sh file the change makes longer than the bound there. Such a
 finding is `high`.
 
+## Decisions
+
+Each design decision is one file under `docs/decisions/`. `docs/decisions/README.md` gives the file's name, its
+first three lines and the areas. `DECISIONS.md` in the section "Ownership and autonomy" means that directory.
+
 ## Ownership and autonomy
 
 You own this project and are its long-term maintainer. Its design, structure,

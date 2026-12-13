@@ -1,4 +1,4 @@
-//! The test checks each decision file's name against the `<ticket>-<slug>.md` pattern and its first two lines
+//! The test checks each decision file's name against the `<ticket>-<slug>.md` pattern and its first three lines
 //! against `docs/decisions/README.md`. It requires regular files throughout `docs/decisions/` and reports a fault
 //! if `docs` lists an entry named `DECISIONS.md`. It finds `decisions` and `DECISIONS.md` among the names that
 //! `docs` lists, compared byte for byte, so a volume that folds case counts neither name under another case. Every
@@ -10,6 +10,8 @@
 //! `/proc`. On every other target `decision_files_keep_their_form` stands ignored with the reason that names those
 //! targets, and fails with that reason in a run that includes ignored tests. The tests of the rules run in memory
 //! and compile on every host.
+//!
+//! The test checks each decision file's final line end against `docs/decisions/README.md`.
 
 use std::ffi::OsString;
 use std::io::{self, BufRead};
@@ -26,7 +28,7 @@ use std::io::{self, BufRead};
     )
 ))]
 mod tree {
-    use super::{areas, head_faults, name_in_form, reserved_names};
+    use super::{entry_faults, name_in_form, readme_areas, reserved_names};
     use std::fs::{self, File};
     use std::io::{self, BufReader, ErrorKind};
     use std::os::fd::AsRawFd;
@@ -35,22 +37,105 @@ mod tree {
 
     #[test]
     fn decision_files_keep_their_form() {
-        let report = walk().join("\n");
+        let report = walk(&checkout_docs()).join("\n");
         assert!(
             report.is_empty(),
             "docs/decisions out of form, by the rules of docs/decisions/README.md:\n{report}"
         );
     }
 
-    fn walk() -> Vec<String> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+    /// A walk over `docs/` reports a fault for a listed `DECISIONS.md` and for a listing without `decisions`.
+    #[test]
+    fn walk_reports_the_names_docs_lists() {
+        let scratch = scratch("decisions-walk");
+        let docs = scratch.join("docs");
+        let legacy = docs.join("DECISIONS.md");
+        fs::create_dir(&scratch).unwrap();
+        fs::create_dir(&docs).unwrap();
+        File::create(&legacy).unwrap();
+        let report = walk(&docs);
+        fs::remove_file(&legacy).unwrap();
+        fs::remove_dir(&docs).unwrap();
+        fs::remove_dir(&scratch).unwrap();
+        let name = scratch.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            scratch.parent(),
+            Some(Path::new(env!("CARGO_TARGET_TMPDIR")))
+        );
+        assert!(name.starts_with(&format!("decisions-walk-{}-", std::process::id())));
+        assert_eq!(
+            report,
+            [
+                "docs/DECISIONS.md: a decision file stands outside docs/decisions/",
+                "docs/decisions: missing or no directory",
+            ]
+        );
+    }
+
+    #[test]
+    fn walk_reports_the_tail_faults_of_an_entry() {
+        let scratch = scratch("decisions-tail");
+        let docs = scratch.join("docs");
+        let (dir, legacy) = (docs.join("decisions"), docs.join("DECISIONS.md"));
+        let (readme, entry) = (dir.join("README.md"), dir.join("12-a.md"));
+        let (second, long) = (dir.join("13-B.md"), dir.join("14-c.md"));
+        let title = "T".repeat(4094);
+        fs::create_dir(&scratch).unwrap();
+        fs::create_dir(&docs).unwrap();
+        fs::create_dir(&dir).unwrap();
+        File::create(&legacy).unwrap();
+        fs::write(&readme, format!("# {title}\n- Records\n")).unwrap();
+        fs::write(&entry, "# T\nArea: Records\nX\n").unwrap();
+        fs::write(&second, "# T\nArea: X\n\nText.").unwrap();
+        fs::write(&long, format!("# {title}\nArea: Records\n\nText.\n")).unwrap();
+        let report = walk(&docs);
+        fs::remove_file(&long).unwrap();
+        fs::remove_file(&second).unwrap();
+        fs::remove_file(&entry).unwrap();
+        fs::remove_file(&readme).unwrap();
+        fs::remove_file(&legacy).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        fs::remove_dir(&docs).unwrap();
+        fs::remove_dir(&scratch).unwrap();
+        assert_eq!(
+            report,
+            [
+                "12-a.md: line 3 is not empty",
+                "13-B.md: line 2 is not `Area: ` and a listed area",
+                "13-B.md: the name is not <ticket>-<slug>.md",
+                "13-B.md: the text does not end with one line end",
+                "14-c.md: line 1 is longer than 4096 bytes",
+                "docs/DECISIONS.md: a decision file stands outside docs/decisions/",
+                "docs/decisions/README.md: line 1 is longer than 4096 bytes",
+            ]
+        );
+    }
+
+    /// The process id and the time in the scratch name reduce the risk of a collision with a directory that an
+    /// earlier run left behind.
+    fn scratch(prefix: &str) -> PathBuf {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("{prefix}-{}-{since}", std::process::id()))
+    }
+
+    fn checkout_docs() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)
-            .unwrap();
-        let docs = root.join("docs");
-        let flags = pin_flags(&docs);
+            .unwrap()
+            .join("docs")
+    }
+
+    /// A fault names `docs`, `docs/decisions`, `docs/DECISIONS.md` or `docs/decisions/README.md`, or an entry of
+    /// `docs/decisions` by its escaped file name, for any path the walk is given.
+    fn walk(docs: &Path) -> Vec<String> {
+        let flags = pin_flags(docs);
         let mut faults = Vec::new();
-        let visited = in_directory(flags, &docs, |docs| {
+        let visited = in_directory(flags, docs, |docs| {
             let listed = fs::read_dir(docs).and_then(|entries| {
                 entries
                     .map(|entry| entry.map(|entry| entry.file_name()))
@@ -143,10 +228,17 @@ mod tree {
 
     fn check_dir(flags: i32, dir: &Path, faults: &mut Vec<String>) {
         let readme = open_regular(flags, &dir.join("README.md"));
-        let areas = match readme
-            .and_then(|file| file.map(|file| areas(BufReader::new(file))).transpose())
-        {
-            Ok(Some(areas)) => areas,
+        let areas = match readme.and_then(|file| {
+            file.map(|file| readme_areas(BufReader::new(file)))
+                .transpose()
+        }) {
+            Ok(Some((areas, long))) => {
+                faults.extend(
+                    long.into_iter()
+                        .map(|fault| format!("docs/decisions/README.md: {fault}")),
+                );
+                areas
+            }
             Ok(None) => {
                 faults.push("docs/decisions/README.md: missing or no regular file".to_owned());
                 Vec::new()
@@ -183,7 +275,7 @@ mod tree {
                 faults.push(format!("{shown}: the name is not <ticket>-<slug>.md"));
             }
             let head = file.and_then(|file| {
-                file.map(|file| head_faults(BufReader::new(file), &areas))
+                file.map(|file| entry_faults(BufReader::new(file), &areas))
                     .transpose()
             });
             match head {
@@ -218,11 +310,7 @@ mod tree {
     fn acquiring_file_identity_does_not_open_data() {
         use std::io::Read;
 
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap();
-        let docs = root.join("docs");
+        let docs = checkout_docs();
         let flags = pin_flags(&docs);
         in_directory(flags, &docs, |docs| {
             in_directory(flags, &docs.join("decisions"), |dir| {
@@ -247,10 +335,12 @@ mod tree {
         target_arch = "riscv64"
     )
 )))]
-#[test]
-#[ignore = "the tree is judged on Linux with glibc on aarch64, arm, x86_64, x86 and riscv64"]
-fn decision_files_keep_their_form() {
-    panic!("the tree is judged on Linux with glibc on aarch64, arm, x86_64, x86 and riscv64");
+mod tree {
+    #[test]
+    #[ignore = "the tree is judged on Linux with glibc on aarch64, arm, x86_64, x86 and riscv64"]
+    fn decision_files_keep_their_form() {
+        panic!("the tree is judged on Linux with glibc on aarch64, arm, x86_64, x86 and riscv64");
+    }
 }
 
 /// Reports whether the names hold `decisions` and whether they hold `DECISIONS.md`, each compared byte for byte.
@@ -259,18 +349,73 @@ fn reserved_names(names: &[OsString]) -> (bool, bool) {
     (holds("decisions"), holds("DECISIONS.md"))
 }
 
-/// Each nonblank README bullet defines a valid `Area:` value. Matching preserves whitespace after the `- ` prefix.
-fn areas(mut reader: impl BufRead) -> io::Result<Vec<String>> {
-    let (mut areas, mut line) = (Vec::new(), Vec::new());
-    while reader.read_until(b'\n', &mut line)? > 0 {
-        if let Some(area) = text(&line).and_then(|line| line.strip_prefix("- "))
-            && !area.trim().is_empty()
-        {
-            areas.push(area.to_owned());
-        }
-        line.clear();
+/// `LINE_MAX` counts bytes through the line end when present.
+const LINE_MAX: usize = 4096;
+
+/// `Long` holds the number of a line that exceeds `LINE_MAX`.
+struct Long(u64);
+
+impl std::fmt::Display for Long {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {} is longer than {LINE_MAX} bytes", self.0)
     }
-    Ok(areas)
+}
+
+/// `bounded_line` replaces `line` with the next line, including its line end when present, and returns its byte
+/// length. A zero return indicates the end of the text. `line` holds at most `LINE_MAX` bytes. For a longer line,
+/// `bounded_line` returns `Long(number)` before it consumes the fill that passes the bound.
+fn bounded_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    number: u64,
+) -> io::Result<Result<usize, Long>> {
+    line.clear();
+    loop {
+        let buffer = match reader.fill_buf() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            buffer => buffer?,
+        };
+        let end = buffer.iter().position(|&byte| byte == b'\n');
+        let taken = end.map_or(buffer.len(), |end| end + 1);
+        if line.len() + taken > LINE_MAX {
+            return Ok(Err(Long(number)));
+        }
+        line.extend_from_slice(&buffer[..taken]);
+        reader.consume(taken);
+        if taken == 0 || end.is_some() {
+            return Ok(Ok(line.len()));
+        }
+    }
+}
+
+/// Returns the area list from `readme_areas`.
+fn areas(reader: impl BufRead) -> io::Result<Vec<String>> {
+    readme_areas(reader).map(|(areas, _)| areas)
+}
+
+/// Each nonblank README bullet defines a valid `Area:` value. Matching preserves whitespace after the `- ` prefix.
+/// `readme_areas` returns the areas and one fault for each line over the bound. After such a line,
+/// `skip_until` reads through that line's end, and area parsing resumes with the next line.
+fn readme_areas(mut reader: impl BufRead) -> io::Result<(Vec<String>, Vec<String>)> {
+    let (mut areas, mut faults, mut line) = (Vec::new(), Vec::new(), Vec::new());
+    let mut number: u64 = 1;
+    loop {
+        match bounded_line(&mut reader, &mut line, number)? {
+            Ok(0) => return Ok((areas, faults)),
+            Ok(_) => {
+                if let Some(area) = text(&line).and_then(|line| line.strip_prefix("- "))
+                    && !area.trim().is_empty()
+                {
+                    areas.push(area.to_owned());
+                }
+            }
+            Err(long) => {
+                faults.push(long.to_string());
+                reader.skip_until(b'\n')?;
+            }
+        }
+        number += 1;
+    }
 }
 
 /// Returns the faults of lines 1 and 2 of a decision file, reading up to the second line end.
@@ -301,6 +446,63 @@ fn head_faults(mut reader: impl BufRead, areas: &[String]) -> io::Result<Vec<&'s
     }
     if !area {
         faults.push("line 2 is not `Area: ` and a listed area");
+    }
+    Ok(faults)
+}
+
+/// `bounded_line` reads lines 1 and 2 into memory, so `head_faults` reads at most twice `LINE_MAX` bytes.
+/// `entry_faults` stops reading the file when a line exceeds `LINE_MAX`.
+fn entry_faults(mut reader: impl BufRead, areas: &[String]) -> io::Result<Vec<String>> {
+    let (mut head, mut line) = (Vec::new(), Vec::new());
+    let (mut absent, mut long) = (2, None);
+    for number in 1..=2 {
+        match bounded_line(&mut reader, &mut line, number)? {
+            Ok(_) => head.extend_from_slice(&line),
+            Err(found) => {
+                long = Some(found);
+                break;
+            }
+        }
+        absent -= 1;
+    }
+    let mut faults: Vec<_> = head_faults(&head[..], areas)?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    match long {
+        Some(long) => {
+            // `absent` counts the missing lines in `head`.
+            faults.truncate(faults.len() - absent);
+            faults.push(long.to_string());
+        }
+        None => faults.extend(tail_faults(reader)?),
+    }
+    Ok(faults)
+}
+
+/// Returns the faults of the text behind line 2: line 3 is present and empty, and the last line ends with one line
+/// end and holds a byte besides it. A line end is LF or CRLF. An empty tail has the line 3 fault alone.
+/// `tail_faults` retains one line at a time. `open` marks an empty or unterminated last line.
+fn tail_faults(mut reader: impl BufRead) -> io::Result<Vec<String>> {
+    let empty = |line: &[u8]| matches!(line, b"\n" | b"\r\n");
+    let (mut line, mut number, mut open) = (Vec::new(), 3u64, false);
+    let mut faults = Vec::new();
+    loop {
+        if let Err(long) = bounded_line(&mut reader, &mut line, number)? {
+            faults.push(long.to_string());
+            return Ok(faults);
+        }
+        if number == 3 && !empty(&line) {
+            faults.push("line 3 is not empty".to_owned());
+        }
+        if line.is_empty() {
+            break;
+        }
+        open = !line.ends_with(b"\n") || empty(&line);
+        number += 1;
+    }
+    if open {
+        faults.push("the text does not end with one line end".to_owned());
     }
     Ok(faults)
 }
@@ -400,5 +602,68 @@ fn each_rule_refuses_its_broken_case() {
             "{}",
             head.escape_ascii()
         );
+    }
+    let (line_3, line_end) = (
+        "line 3 is not empty",
+        "the text does not end with one line end",
+    );
+    let tails: [(&[u8], &[&str]); 13] = [
+        (b"\nText.\n", &[]),
+        (b"\r\nText.\r\n", &[]),
+        (b"X\n", &[line_3]),
+        (b"", &[line_3]),
+        (b"\nText.", &[line_end]),
+        (b"\nText.\n\n", &[line_end]),
+        (b"\n", &[line_end]),
+        (b"X", &[line_3, line_end]),
+        (b"\nText.\r", &[line_end]),
+        (b" \n", &[line_3]),
+        (b"\r", &[line_3, line_end]),
+        (b"\r\nText.\r\n\r\n", &[line_end]),
+        (b"\nText.\n \n", &[]),
+    ];
+    for (tail, faults) in tails {
+        assert_eq!(
+            tail_faults(tail).unwrap(),
+            faults,
+            "{}",
+            tail.escape_ascii()
+        );
+    }
+    let (fits, over) = ("a".repeat(4095) + "\n", "a".repeat(4096) + "\n");
+    let chunks = |text: String| io::BufReader::with_capacity(7, io::Cursor::new(text));
+    let long = |number: u64| format!("line {number} is longer than 4096 bytes");
+    let behind = readme_areas(chunks(format!("- Records\n{over}"))).unwrap();
+    assert_eq!(behind, (vec!["Records".to_owned()], vec![long(2)]));
+    let readme = format!(
+        "# Decisions\n{}- Stray\n- Records\n- Ports\n",
+        over.trim_end()
+    );
+    // `- Stray` starts at byte 4097 of line 2; treating that suffix as a new line would add `Stray` to `ahead`.
+    let bytes = io::BufReader::with_capacity(1, io::Cursor::new(readme));
+    let (ahead, faults) = readme_areas(bytes).unwrap();
+    assert_eq!(ahead, ["Records", "Ports"]);
+    assert_eq!(faults, [long(2)]);
+    let under = entry_faults(&b"# T\nArea: Ports\n\nText.\n"[..], &ahead);
+    let head = entry_faults(chunks(format!("# T\n{over}")), &listed);
+    let title = entry_faults(chunks(format!("## T\n{over}")), &listed);
+    let kept = entry_faults(chunks(format!("# T\nArea: Ports\nX\n{over}")), &listed);
+    let tail = tail_faults(chunks(format!("\nText.\n{over}")));
+    let entry = format!("# {}Area: Records\n\n{fits}", &fits[2..]);
+    let fitting = entry_faults(chunks(entry), &listed);
+    let bounds = [
+        ("under", under, vec![]),
+        ("head", head, vec![long(2)]),
+        ("title", title, vec![line_1.to_owned(), long(2)]),
+        (
+            "kept",
+            kept,
+            vec![line_2.to_owned(), line_3.to_owned(), long(4)],
+        ),
+        ("tail", tail, vec![long(5)]),
+        ("fitting", fitting, vec![]),
+    ];
+    for (reader, read, faults) in bounds {
+        assert_eq!(read.unwrap(), faults, "{reader}");
     }
 }
