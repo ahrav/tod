@@ -204,7 +204,7 @@ impl Child {
         let (send, lines) = mpsc::channel();
         let reader = std::thread::spawn(move || {
             for line in BufReader::new(out).lines() {
-                let Ok(line) = line else { break };
+                let line = line.unwrap_or_else(|error| panic!("read the child's pipe: {error}"));
                 if let Some(at) = line.find(TOKEN) {
                     let _ = send.send(line[at + TOKEN.len()..].to_owned());
                 }
@@ -241,7 +241,7 @@ impl Child {
                 last()
             ),
             Some(Err(RecvTimeoutError::Disconnected)) => panic!(
-                "the child ended before {site}; the last line heard was {:?}",
+                "the child ended, or the reader of its pipe failed, before {site}; the last line heard was {:?}",
                 last()
             ),
         }
