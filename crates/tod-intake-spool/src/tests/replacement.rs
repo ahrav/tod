@@ -108,7 +108,10 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
         "the floor is the base the handle holds"
     );
     assert!(absent(&free), "no entry at the free path");
-    drop((old, next, later));
+    let held = old
+        .replacement(&case.spool("held"), Timestamp::from_millis(NOW + 2))
+        .expect("two milliseconds after the handle's base passes");
+    drop((old, next, later, held));
     case.remove();
 }
 
