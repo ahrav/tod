@@ -561,24 +561,21 @@ fn words(words: &[&str]) -> Vec<OsString> {
 }
 
 struct Case {
-    dir: PathBuf,
+    scratch: stores::Scratch,
     roots: Vec<PathBuf>,
 }
 
 impl Case {
     fn new(name: &str) -> Self {
         let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        let dir = tmp.join(format!("p8-{name}-{}", std::process::id()));
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .expect("a new case directory");
+        let scratch = stores::Scratch::new(tmp, &format!("p8-{name}"));
+        let scratch = scratch.expect("a new case directory");
         let roots = Vec::new();
-        Self { dir, roots }
+        Self { scratch, roots }
     }
 
     fn stores(&mut self, name: &str) -> (PathBuf, stores::Stores) {
-        let root = self.dir.join(name);
+        let root = self.scratch.path().join(name);
         let stores = stores::create(&root).expect("the two stores");
         self.roots.push(root.clone());
         (root, stores)
@@ -597,9 +594,12 @@ impl Case {
             .collect();
         compartments.push(CompartmentId::of(ScopeId::STORE));
         for root in &self.roots {
-            stores::remove(root, &compartments).expect("the store files are removed by name");
+            let removed = self.scratch.remove_stores(root, &compartments);
+            removed.expect("the store files are removed by name");
         }
-        fs::remove_dir(&self.dir).expect("the case directory is removed");
+        let dir = self.scratch.path().to_path_buf();
+        let removed = self.scratch.remove(&[], &[dir]);
+        removed.expect("the case directory is removed");
     }
 }
 
@@ -1286,7 +1286,7 @@ mod acceptance {
             let rule = "a source whose reads fail never prints as an idle one";
             assert_ne!(nameless(&lines[3]), nameless(&lines[0]), "{rule}");
 
-            let empty = case.dir.join("empty");
+            let empty = case.scratch.path().join("empty");
             DirBuilder::new()
                 .mode(0o700)
                 .create(&empty)

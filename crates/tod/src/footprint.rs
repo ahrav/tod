@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tod_blob_fs::{Durability, FsBlobStore};
+use tod_blob_fs::{Durability, FsBlobStore, OpenError::PathExists as BlobsExist};
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::COMMIT_BOUND;
@@ -19,11 +19,11 @@ use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId, EventKind,
     ScopeId, SourceCursor, SourceId, SubjectId, TaskId, TextError, Timestamp,
 };
-use tod_store_sqlite::SqliteStore;
+use tod_store_sqlite::{OpenError::PathExists as RecordsExist, SqliteStore};
 
 use crate::mix::{self, MixEvent, Stream};
-use crate::stores::{self, BLOBS, RECORDS};
-use crate::{Footprint, MEASURED, measured_line};
+use crate::stores::{self, BLOBS, RECORDS, Scratch};
+use crate::{Footprint, measured_line};
 
 pub const SEED: u64 = 0;
 /// Scope, task, and subject IDs use `START`; event `i` and its IDs use `START + i` milliseconds.
@@ -71,12 +71,8 @@ fn mint<T>(mint: fn(Timestamp, u128) -> Option<T>, at: u64, n: u64) -> Result<T,
 ///
 /// `scopes` returns `Error::Mint` if any `ScopeId::mint` call returns `None`.
 pub fn scopes() -> Result<[ScopeId; COMPARTMENTS], Error> {
-    Ok([
-        mint(ScopeId::mint, START, 0)?,
-        mint(ScopeId::mint, START, 1)?,
-        mint(ScopeId::mint, START, 2)?,
-        mint(ScopeId::mint, START, 3)?,
-    ])
+    let scope = |n| mint(ScopeId::mint, START, n);
+    Ok([scope(0)?, scope(1)?, scope(2)?, scope(3)?])
 }
 
 struct Ids {
@@ -137,27 +133,46 @@ fn source(source: u64) -> Result<SourceId, Error> {
 pub fn footprint(dir: &Path, events: usize) -> Result<Footprint, Error> {
     let dir_error = |error: std::io::Error| Error::Dir(error.kind());
     let dir = &stores::resolve(dir).map_err(dir_error)?;
-    let ids = Ids::mint()?;
     stores::make_private_root(dir).map_err(dir_error)?;
     for name in [RECORDS, BLOBS] {
         if stores::stands(&dir.join(name)).map_err(dir_error)? {
             return Err(Error::Dir(ErrorKind::AlreadyExists));
         }
     }
-    let mix = mix::events(SEED);
-    let mix = &mix[..events.min(mix.len())];
     let now = Arc::new(AtomicU64::new(START));
     let clock = Arc::clone(&now);
     let clock = Arc::new(move || Timestamp::from_millis(clock.load(Ordering::Relaxed)));
     let records = SqliteStore::create(&dir.join(RECORDS), clock).map_err(Error::Records)?;
     let blobs = FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync).map_err(Error::Blobs)?;
+    let step = |at| now.store(at, Ordering::Relaxed);
+    let mut tally = take_in(&records, &blobs, &step, events)?;
+    drop((records, blobs));
+    tally.bytes = allocated(dir)?;
+    Ok(tally)
+}
+
+/// `take_in` processes up to `events` events of the mix at `SEED` in mix order, in chunks of at most `CHUNK`
+/// events, through `records` and `blobs`.
+///
+/// # Errors
+///
+/// `take_in` propagates errors from ID minting, event construction, and payload writes.
+pub fn take_in(
+    records: &dyn RecordStore,
+    blobs: &dyn BlobStore,
+    step: &dyn Fn(u64),
+    events: usize,
+) -> Result<Footprint, Error> {
+    let ids = Ids::mint()?;
+    let mix = mix::events(SEED);
+    let mix = &mix[..events.min(mix.len())];
     let mut cursors: [Option<(SourceCursor, u64)>; SOURCES] = Default::default();
     let mut seen = BTreeSet::new();
     let mut tally = Footprint::default();
     for (first, chunk) in (0..).step_by(CHUNK).zip(mix.chunks(CHUNK)) {
         let mut transaction = Transaction::new();
         for (i, event) in (first..).zip(chunk) {
-            now.store(START + i, Ordering::Relaxed);
+            step(START + i);
             let compartment = CompartmentId::of(ids.scopes[event.compartment as usize]);
             let bytes = mix::payload(SEED, event.payload, event.len);
             let hash = blobs.put(compartment, &bytes).map_err(Error::Put)?;
@@ -173,14 +188,9 @@ pub fn footprint(dir: &Path, events: usize) -> Result<Footprint, Error> {
             Some((cursor, version)) => (cursor, Expect::Version(version)),
             None => {
                 let scope = ids.scopes[lead.compartment as usize];
+                let (id, compartment) = (source(lead.source)?, CompartmentId::of(scope));
                 let at = Timestamp::from_millis(START + first);
-                let cursor = SourceCursor::new(
-                    source(lead.source)?,
-                    STALE_AFTER_MS,
-                    scope,
-                    CompartmentId::of(scope),
-                    at,
-                );
+                let cursor = SourceCursor::new(id, STALE_AFTER_MS, scope, compartment, at);
                 (cursor, Expect::Absent)
             }
         };
@@ -190,9 +200,6 @@ pub fn footprint(dir: &Path, events: usize) -> Result<Footprint, Error> {
         cursors[lead.source as usize] = expect.next().map(|version| (cursor, version));
         tally.events += chunk.len() as u64;
     }
-    drop(records);
-    drop(blobs);
-    tally.bytes = allocated(dir)?;
     Ok(tally)
 }
 
@@ -215,10 +222,8 @@ fn allocated_under(dir: &Path) -> Result<u64, Error> {
         let entry = entry.map_err(walk)?;
         let name = entry.file_name();
         let name = name.as_encoded_bytes();
-        if stores::ENGINE_SUFFIXES
-            .iter()
-            .any(|suffix| name.ends_with(suffix.as_bytes()))
-        {
+        let log = |suffix: &&str| name.ends_with(suffix.as_bytes());
+        if stores::ENGINE_SUFFIXES.iter().any(log) {
             return Err(Error::LogRemains);
         }
         let metadata = entry.metadata().map_err(walk)?;
@@ -233,8 +238,9 @@ fn allocated_under(dir: &Path) -> Result<u64, Error> {
     Ok(bytes)
 }
 
-pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
-    match run(measure, scratch, mix::EVENTS as usize) {
+pub fn bench(measure: &str, scratch: impl AsRef<Path>) -> ExitCode {
+    let scratch = scratch.as_ref();
+    match run(measure, scratch, |dir| footprint(dir, mix::EVENTS as usize)) {
         Ok(line) => {
             println!("{line}");
             ExitCode::SUCCESS
@@ -249,29 +255,23 @@ pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
 /// # Errors
 ///
 /// `run` returns the line that names the failed step.
-pub fn run(measure: &str, scratch: &Path, events: usize) -> Result<String, String> {
-    if !MEASURED.contains(&measure) {
-        return Err(failed(
-            "name a measured measure",
-            &"the name is outside MEASURED",
-        ));
-    }
-    let scratch =
-        stores::resolve(scratch).map_err(|error| failed("resolve the scratch", &error))?;
-    let dir = scratch.join(measure);
-    let _lock =
-        stores::claim(&dir).map_err(|error| failed("lock the scratch directory", &error))?;
+pub fn run(
+    measure: &str,
+    scratch: &Path,
+    take: impl FnOnce(&Path) -> Result<Footprint, Error>,
+) -> Result<String, String> {
     let compartments = scopes().map_err(|error| failed("mint the scopes", &error))?;
-    let compartments = compartments.map(CompartmentId::of);
-    stores::remove(&dir, &compartments)
-        .map_err(|error| failed("remove the scratch directory before the run", &error))?;
-    let taken = footprint(&dir, events);
-    let removed = match taken {
-        Err(Error::Dir(_) | Error::Mint) => Ok(()),
-        _ => stores::remove(&dir, &compartments),
+    let dir = Scratch::new(scratch, &format!("{measure}-{SEED}"))
+        .map_err(|error| failed("make the run's directory", &error.kind()))?;
+    let taken = take(dir.path());
+    let removed = match &taken {
+        Err(Error::Dir(_) | Error::Records(RecordsExist) | Error::Blobs(BlobsExist)) => {
+            dir.remove(&[], &[dir.path().to_path_buf()])
+        }
+        _ => dir.remove_stores(dir.path(), &compartments.map(CompartmentId::of)),
     };
     let taken = taken.map_err(|error| failed("take the mix in", &error))?;
-    removed.map_err(|error| failed("remove the scratch directory after the run", &error))?;
+    removed.map_err(|error| failed("remove the run's directory after the run", &error))?;
     measured_line(measure, &taken).ok_or_else(|| failed("read a line from the footprint", &taken))
 }
 

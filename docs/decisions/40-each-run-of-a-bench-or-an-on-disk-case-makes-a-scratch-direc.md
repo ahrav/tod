@@ -1,0 +1,93 @@
+# Each run of a bench or an on-disk case makes a scratch directory that is new
+Area: Workspace
+
+Each run of the benches `bytes_per_event` and `hot_bytes`, and each on-disk case of the package `tod` that keeps
+stores (those of `tests/mix.rs` and `tests/acceptance.rs`), makes its scratch directory with
+`stores::Scratch::new(root, name)` under the build's scratch root, `CARGO_TARGET_TMPDIR`, as the unit cases of the
+module `stores` make theirs under the test binary's directory; the cases of `crates/tod/tests/decisions.rs` and
+`crates/tod/tests/publisher.rs`, which keep no store, follow the same rule by their own calls: where one of them
+makes a directory, it makes it under `CARGO_TARGET_TMPDIR` with a new name that holds the process id and the time,
+through `fs::create_dir`, which fails where the name exists, and removes what it made by name.
+The directory's name is the given name, which holds the measure and the seed (`hot_bytes-0`, `bytes_per_event-0`)
+or the case (`mix-<case>`, and `prompt-rebuilt-exactly-on-disk-<seed>` for the acceptance case), followed by the
+process id, the time in nanoseconds since the epoch and a count that rises with each call in the process.
+`DirBuilder::create` makes it with mode 0700 and fails where the name exists, so a run never adopts a directory
+that an earlier run, a person or another process left; `new` then sets mode 0700 on it through the step that
+`stores::create` takes for a new root (read with no link followed, a directory, mode 0700 by path, the same device
+and inode read again), so the directory is owner-only whatever the process's umask. The case
+`a_new_directory_is_owner_only_whatever_the_umask` runs the test binary as a child under the masks 0100 and 0400
+and reads 700 on both directories. `new` refuses with `InvalidInput` a name that, with its
+suffix, is more than one plain path component, so no name places the directory outside the scratch root.
+
+Nothing is removed before use. `footprint::run` takes no lock, removes nothing before the take-in and holds no
+measure allowlist: the removal before the run, the lock `stores::claim`, the removal's own type and mode checks in
+`stores::remove` and the allowlist that guarded that removal have left the library, and so has the case
+`the_bench_refuses_another_name_a_held_lock_and_an_unexpected_file`, which asserted that the removal before the
+run deleted a marker the run had not written. A measure outside `MEASURED` now takes the mix in and fails at the
+line step, since `measured_line` returns no line for it. A pair of stores, or any other entry, at a name an
+earlier bench used (`<scratch>/hot_bytes`) stands unchanged through a run; the case
+`a_run_makes_a_new_directory_and_leaves_a_pair_at_the_measures_name` holds it.
+
+After the run, the run removes what it made, by name. `Scratch::remove_stores(dir, compartments)` removes the
+files the two stores make: `records/store.db` with its `-wal`, `-shm` and `-journal` names, `blobs/LAYOUT`,
+`blobs/.new-LAYOUT`, and each compartment's file with its three log names; then `records`, `blobs` and `dir`,
+each with `fs::remove_dir`, which removes an empty directory. `Scratch::remove(files, dirs)` removes the other
+names a case made, files first, then directories in order. An absent name counts as removed. The removal walks no
+tree, follows no link (`fs::remove_file` on a link removes the link), changes no mode and calls no recursive
+removal. `footprint::run(measure, scratch, take)` takes the footprint step as a value, which each bench passes as
+`footprint` over the whole mix, and chooses the removal by what the step returned. Where the take-in refused the
+run's directory because a store path already stood there (`footprint::Error::Dir`, or an adapter's `PathExists`
+for the records or the blobs), the run removes its own directory alone, with `fs::remove_dir`, which fails on a
+directory that holds entries, and unlinks no file of that pair: the pair keeps every byte, the directory stays
+with it, and the line names the take-in. After `Blobs(PathExists)` the record store that the take-in made stays
+there too. After every other outcome the run removes its stores by name, and where the take-in and the removal
+both fail, its line names the take-in. The cases `a_run_keeps_every_byte_of_a_pair_its_take_in_refused`,
+`a_run_removes_its_stores_behind_a_failed_take_in` and `a_run_reports_the_take_in_where_the_removal_fails_too`
+hold these three rules, each through a step that the case passes to `run`.
+
+The removal runs only beneath a chain of directories that the run's user alone can change. Before its first
+deletion, `remove` reads, for each path it is given, each directory from the path's parent up to the scratch root,
+the root included, with `fs::symlink_metadata`: each one present is a directory and no link, writable by no group
+and no other (the check `stores::create` and `stores::open` hold for a store's root), and owned by the user that
+owns the run's directory, which `new` made, so the process's user. A path outside the run's directory, or whose
+part below the run's directory holds a `..`, is refused with `InvalidInput`; the test reads that part alone, so a
+scratch root spelled with a `..` (a relative `CARGO_TARGET_DIR` such as `../t` gives one) keeps its removals, and
+the chain check reads each directory of the root's chain as the system resolves it. The case
+`a_scratch_root_spelled_with_dotdot_removes_what_its_run_made` makes a run under `<case>/sub/../tmp`, takes one
+chunk in there and removes the run's stores and its directory, with nothing left under the root, and a `..` below
+the run's directory is refused. Where a read fails, `remove` removes nothing and returns
+`Unremoved(Place, ErrorKind)`, a tuple struct whose first field is a label of the refused place, as constraint C7
+of issue 19 asks of every error value and log line: `Root` for the scratch root, `Run` for the run's directory,
+`Records` and `Blobs` for a store's directory or one of its files, `Compartment(i)` for a file of the compartment
+at index `i` of the list `remove_stores` takes, `Stores` for the directory `remove_stores` takes where it differs
+from the run's directory, and `Named(i)` for the name at index `i` of the files and then the directories `remove`
+takes, or for a directory between that name and the run's directory. The bench fails with the line "the bench
+failed to remove the run's directory after the run" followed by that value, and leaves the directory. The case
+`a_run_beneath_a_group_writable_directory_removes_nothing` runs the bench's call under a scratch root of mode 0770
+with a distinctive name and requires the line "the bench failed to remove the run's directory after the run:
+Unremoved(Root, PermissionDenied)", with no `/` and no part of that name, and the run's stores in place; it then
+reads `Compartment(2)` for a directory planted at a compartment's log name and `Run` for a run's directory that
+holds an entry. A directory absent at the read holds nothing to remove.
+
+What is left: a process of the same user can change a path between this read and an unlink, and such a process
+can unlink the files itself. The read covers each directory as it stands at the read, and each unlink resolves its
+path again. No case reaches the owner comparison, since making a directory that another user owns takes a
+privilege the tests do not hold.
+
+A removal that cannot finish fails the run with the label of the place it could not remove, and leaves it. A failed or killed
+run leaves its directory under the build's scratch root, where the build's own clean (`cargo clean`) removes it,
+and a later run meets no leftover, since its name is new. The same holds after a failing case under a mutation
+run, so a red case no longer turns the cases behind it red.
+
+This replaces the words "remove their directory before and after" of decision 11 of the records-and-store
+specification (issue 19) and "removed before use and after success" of issue 40's acceptance line A9, for these
+directories, by the lead's ruling behind the decision panel's three holds on finding C19 of the second review
+round of this ticket's pull request, and the seat's ruling on finding C20 that named the chain rule. It replaces
+in part `40-the-footprint-takes-the-mix-in-as-intake-will-and-its-counti.md` (the bench's lock, its removal
+before the take-in, its measure allowlist, and the call `footprint::run(measure, scratch, 100,000)` with its
+removal after the take-in, which `run(measure, scratch, take)` above replaces), `40-the-package-tod-wires-the-two-stores-behind-two-features.md`
+(`stores::remove` and `stores::claim`) and the last sentence of
+`40-the-wiring-refuses-a-quarantined-record-store-handle.md` (its case now removes its directory through
+`Scratch::remove_stores`). The step `40-scratch-new` had the removal's error and the bench's line carry the
+refused path; by the lead's ruling in the step `40-refused-pair`, constraint C7 of issue 19 holds for the wiring
+too, and both carry the label.
