@@ -512,8 +512,8 @@ impl Kernel {
     }
 
     /// Cancellation visits `task` and its descendants in parent-first order through `IndexEntry::ChildOf`, and
-    /// reads a node's children after processing that node. Each node is processed once, so a parent cycle that
-    /// a stored row holds ends the walk at the repeated node.
+    /// reads a node's children after processing that node. A task met again is skipped and the walk goes on
+    /// with the other tasks it holds, so a parent cycle that stored rows hold cannot keep it running.
     pub fn cancel_task(&self, task: TaskId) -> Result<(), KernelError> {
         let mut nodes = vec![(task, true)];
         let mut visited = BTreeSet::new();

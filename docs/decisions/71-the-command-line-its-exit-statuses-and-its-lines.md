@@ -35,7 +35,7 @@ store's scope with `paused_at` at the store's time, under `Absent` or the versio
 built by the core's builder with that expected version (0 where the record is absent), under `Absent`. A paused store
 prints the stored time and writes nothing, and a commit that loses to another writer of the store's scope reads again;
 a note that already stands at the alert's id ends the command with exit 1. `resume` reads the store's scope as the
-kernel does, so it lifts every pause the kernel honours, a record that `pause` refuses included, and commits the
+kernel does, so it lifts every pause the kernel honours at the store's scope, a record that `pause` refuses included, and commits the
 record with no pause time and every other field as stored under the version read; it refuses a record of another
 kind. Each attempt of both reads the store's scope before the store's time, so a pause time is no earlier than a
 pause the read saw. `resume` on a store that is not paused, or
@@ -43,4 +43,7 @@ never was, writes nothing and exits 0. `cancel <task>` calls `cancel_task`, then
 line; an absent and a `Done` task leave standard output empty and the store unchanged, and an already `Cancelled`
 task exits 0. A commit whose outcome the store leaves unknown ends `pause` or `resume` with exit 1, no second read and its own
 reason, which names `tod status` as the way to see the pause; a cancel walk that stops on an unavailable store
-or on contention says that it may stand in part; a second `tod pause` prints the stored time where the first one landed.
+or on contention says that it may stand in part; a second `tod pause` prints the stored time while a pause stands, whichever writer made it, and records a new pause
+and note after a resume. Each of `pause` and `resume` makes at most 8 attempts, and losing every one to another
+writer of the store's scope ends it with exit 1 and no record committed, though a pause's alert text can stand in
+the blob store; a store time past the range of an id ends a new pause with exit 1 and nothing written.

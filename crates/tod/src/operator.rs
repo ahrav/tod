@@ -53,9 +53,10 @@ pub struct Header {
 }
 
 /// `run` acts on `ports`, which the caller opens for `command.root()`; it opens nothing itself. `Exit::Failed`
-/// can follow committed effects: a cancel walk that stopped part way, a commit whose outcome is unknown, or an
-/// output write that failed after the command's work. The fixed worker id is enough because no command claims
-/// a lease.
+/// can follow committed effects, among them alert notes that `status` recorded before a later raise or its
+/// second read failed, a cancel walk that stopped part way or whose read after it failed, a commit whose outcome
+/// is unknown, and an output write that failed after the command's work. The fixed worker id is enough because
+/// no command claims a lease.
 pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
     let worker =
         WorkerId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range");
@@ -167,8 +168,9 @@ pub fn pause(records: &dyn RecordStore, blobs: &dyn BlobStore) -> Result<Header,
 }
 
 /// For a paused scope, `resume` clears `paused_at` with `Expect::Version`, so a concurrent update triggers a
-/// retry. It reads the store's scope as the kernel does, so it lifts every pause the kernel honours, and keeps
-/// every other field of the record as stored.
+/// retry. It reads the store's scope as the kernel does, so it lifts every pause the kernel honours at the
+/// store's scope, one on a record that `pause` refuses included, and keeps every other field of the record as
+/// stored. A pause on a scope of a cursor's chain is outside the command.
 ///
 /// # Errors
 ///
@@ -197,8 +199,9 @@ pub fn resume(records: &dyn RecordStore) -> Result<Header, Failure> {
     Err(failure(CONTENDED))
 }
 
-/// The store's scope with its version, read as the kernel reads it, then the store's time. The time follows the
-/// read, so it is no earlier than the commit that made the version read.
+/// The store's scope with its version, read as the kernel reads it, then the store's time. The clock reading
+/// follows the read, so it is no earlier than the store-clock readings that the writer of the version read took
+/// before its commit.
 fn store_scope(records: &dyn RecordStore) -> Result<(Timestamp, Option<(Scope, u64)>), Failure> {
     let key = Key::Scope(ScopeId::STORE);
     let row = records.get(&key).map_err(|_| failure(UNAVAILABLE))?;
