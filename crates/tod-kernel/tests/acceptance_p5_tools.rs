@@ -2836,7 +2836,19 @@ fn grant_legs(label: &str) {
         );
     }
 
-    for task_moves in [true, false] {
+    let (world, lease, job, _) = logged(label);
+    let rig = &world.rig;
+    let absent = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    let leaf = rig.scope_record(rig.scope, Some(absent), &[rig.scope]);
+    rig.put(Record::Scope(leaf));
+    world.refused(denied.clone(), || world.kernel.job_log(&lease, job, 0, 8));
+    assert_eq!(
+        world.sandbox.logs(),
+        0,
+        "a granting leaf under an absent parent reaches no log"
+    );
+
+    for moved in [RecordKind::Task, RecordKind::Note, RecordKind::Wait] {
         let (world, lease, job, bytes) = logged(label);
         let rig = &world.rig;
         let far = ScopeId::mint(rig.at(), rig.draw()).unwrap();
@@ -2849,20 +2861,25 @@ fn grant_legs(label: &str) {
             Ok(bytes[..8].to_vec()),
             "the task, the wait and the note stand in one compartment"
         );
-        if task_moves {
+        let away = CompartmentId::of(far);
+        if moved == RecordKind::Task {
             let (mut task, _) = rig.task(lease.task);
-            task.compartment = CompartmentId::of(far);
+            task.compartment = away;
             rig.put(Record::Task(task));
-        } else {
+        } else if moved == RecordKind::Note {
             let mut note = world.note(CallKind::Tool, job).expect("a call note");
-            note.compartment = CompartmentId::of(far);
+            note.compartment = away;
             rig.put(Record::Note(note));
+        } else {
+            let mut wait = rig.wait(job);
+            wait.compartment = away;
+            rig.put(Record::Wait(wait));
         }
         world.refused(denied.clone(), read);
         assert_eq!(
             world.sandbox.logs(),
             1,
-            "a task or a note outside the wait's compartment reaches no log"
+            "{moved:?}: a task, a note or a wait outside the others' compartment reaches no log"
         );
     }
 }
