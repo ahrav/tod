@@ -3449,6 +3449,47 @@ fn an_ill_formed_scope_or_lease_grants_nothing() {
 }
 
 #[test]
+fn a_claim_over_half_a_lease_is_refused_and_writes_nothing() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let lease = rig.leased_task("start");
+    let rival_store = Hooked::over(rig.worker_store());
+    let rival = kernel_on(&rig, rival_store.clone());
+    let whole = rig.task(lease.task).0;
+    let (mut holder_alone, mut expiry_alone) = (whole.clone(), whole.clone());
+    holder_alone.lease_expires_at = None;
+    expiry_alone.lease_holder = None;
+    for half in [holder_alone, expiry_alone] {
+        let form = (half.lease_holder, half.lease_expires_at);
+        rig.put(Record::Task(half));
+        let claims = [
+            (&rig.kernel, store.records()),
+            (&rival, rival_store.records()),
+        ];
+        for (kernel, caller) in claims {
+            assert_refused(
+                rig.observer(),
+                caller,
+                &rig.destination,
+                KernelError::NotLeased,
+                || kernel.claim(lease.task),
+            );
+        }
+        assert_eq!(
+            rig.task(lease.task).0.fencing_token,
+            lease.token,
+            "{form:?}"
+        );
+    }
+    rig.put(Record::Task(whole));
+    let again = rig.kernel.claim(lease.task).unwrap();
+    assert_eq!(
+        Some(again.token),
+        lease.token.successor(),
+        "the holder claims the row again once both lease fields stand"
+    );
+}
+
+#[test]
 fn a_read_by_an_actor_whose_lease_fields_are_half_set_is_denied_and_writes_nothing() {
     let (rig, store) = Rig::over(Hooked::over);
     let at = rig.at();
@@ -5287,6 +5328,52 @@ fn a_payload_replacement_that_leaves_a_send_three_versions_is_sent() {
         let writes = rig.ports.destination().writes(&tracker());
         assert_eq!(writes.len(), 1, "by step: {by_step}");
         assert_eq!(writes[0].payload(), b"y", "by step: {by_step}");
+    }
+}
+
+/// `commit_step` validates all effects before storing any payload.
+#[test]
+fn a_step_whose_later_effect_is_refused_stores_no_payload_of_an_earlier_one() {
+    for below in [3, 4] {
+        let rig = Rig::new();
+        let lease = rig.leased_task("start");
+        let effect = |kind: &str, body: &[u8]| {
+            EffectRequest::new(EffectKind::new(kind).unwrap(), tracker(), body.to_vec())
+        };
+        let mut intents = ["comment", "label"].map(|kind| {
+            let intent = rig.kernel.request_effect(&lease, effect(kind, b"x"));
+            (intent.unwrap(), kind)
+        });
+        // A step's plan walks its effects in the order of their operation ids.
+        intents.sort_unstable();
+        let [(first, earlier), (last, later)] = intents;
+        let (store, _, kernel) = near_the_top(&rig, last, u64::MAX - below);
+        let (one, two) = (b"an earlier rewording", b"a later rewording");
+        let effects = vec![effect(later, two), effect(earlier, one)];
+        let step = Step::new(vec![], vec![], effects, StepEnd::Continue);
+        let before = snapshot(rig.observer());
+        let stepped = kernel.commit_step(&lease, step);
+        let blobs = rig.ports.ports().blob_store;
+        let stored = |body: &[u8]| {
+            let held = blobs.get(CompartmentId::of(rig.scope), &ContentHash::of(body));
+            held.unwrap().is_some()
+        };
+        if below == 3 {
+            assert_eq!(stepped, Err(KernelError::OutOfRange));
+            assert_eq!(
+                snapshot(rig.observer()),
+                before,
+                "the refused step writes no record"
+            );
+            assert!(!stored(one), "the earlier effect's payload stays unstored");
+            assert!(!stored(two), "the refused effect's payload stays unstored");
+        } else {
+            assert_eq!(stepped, Ok(()));
+            assert_eq!(rig.operation(first).payload_hash, ContentHash::of(one));
+            assert_eq!(rig.operation(last).payload_hash, ContentHash::of(two));
+            assert_eq!(store.version(), u64::MAX - 3);
+            assert!(stored(one) && stored(two), "a step that fits stores both");
+        }
     }
 }
 

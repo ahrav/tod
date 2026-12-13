@@ -5,7 +5,8 @@ use tod_core::ports::record_store::{
     Expect, IndexEntry, PageLimit, Record, TRANSACTION_BOUND, Transaction,
 };
 use tod_core::records::{
-    CorrelationId, Event, EventId, EventStatus, Key, Task, TaskId, TaskState, Wait, WaitState,
+    CorrelationId, Event, EventId, EventStatus, Key, Operation, OperationState, Task, TaskId,
+    TaskState, Wait, WaitState,
 };
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 
@@ -26,6 +27,22 @@ pub(crate) enum Reach<'a> {
 
 /// One row of a read that asks for the first match alone.
 const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
+
+/// The store versions a replaced intent needs above its stored one: its own put and the three of a send.
+const REPLACEMENT_VERSIONS: u64 = 4;
+
+/// The step checks every intent before `plan_effect` stores the first payload.
+fn puts_intent(current: Option<&(Operation, Expect)>) -> Result<bool, KernelError> {
+    match current {
+        Some((operation, _)) if operation.state != OperationState::Intended => Ok(false),
+        Some((_, Expect::Version(version)))
+            if version.checked_add(REPLACEMENT_VERSIONS).is_none() =>
+        {
+            Err(KernelError::OutOfRange)
+        }
+        _ => Ok(true),
+    }
+}
 
 /// Callers must establish the correlation ID match before using `completes` to accept an event for `wait`.
 pub(crate) fn completes(event: &Event, wait: &Wait) -> Result<(), KernelError> {
@@ -86,7 +103,9 @@ impl Kernel {
     /// One fenced commit of the handled events, the step's waits and effect intents, and the task's next
     /// state, so an event is marked handled together with what continues it. After the fence and the task's
     /// state, the step judges its waits, its handled events, the continuation of a `Continue` mark, and then
-    /// the park's witness or the finish's wait check and stages, all before any payload is stored. A park whose
+    /// the park's witness or the finish's wait check and stages before the step stores a payload. A step that
+    /// continues or parks also checks each effect's store versions and compares the step's commit size with
+    /// `TRANSACTION_BOUND` before it stores a payload. A park whose
     /// new wait is born `Completed` lists that completion as handled. A wait this commit stores `Open` takes one
     /// further look for its completion after the commit.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
@@ -95,6 +114,8 @@ impl Kernel {
 
     /// Each planning attempt returns `WrongTask` if the step names a wait registered to a task other than the
     /// leased task.
+    /// With `refuse_foreign_waits` enabled, the planner returns `WrongTask` when a pending event's correlation ID
+    /// resolves through storage to another task's wait.
     pub(crate) fn commit_own_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         self.commit(lease, &step, true)
     }
@@ -220,9 +241,12 @@ impl Kernel {
             {
                 let state = match named.get(&correlation) {
                     Some(&(_, state, put)) if put || state != WaitState::Open => Some(state),
-                    _ => self
-                        .load::<Wait>(&Key::Wait(correlation))?
-                        .map(|(wait, _)| wait.state),
+                    _ => match self.load::<Wait>(&Key::Wait(correlation))? {
+                        Some((wait, _)) if refuse_foreign_waits && wait.task != task.id => {
+                            return Err(KernelError::WrongTask);
+                        }
+                        stored => stored.map(|(wait, _)| wait.state),
+                    },
                 };
                 if state.is_none_or(|state| state == WaitState::Open) {
                     return Err(KernelError::IllegalTransition);
@@ -287,11 +311,18 @@ impl Kernel {
                 transaction = transaction.check(key, Expect::Version(expect));
             }
         } else {
-            let mut stored = Vec::new();
+            let mut intents = Vec::new();
             for (id, request) in requests {
-                stored.push((request, self.stored_operation(&task, id)?));
+                let current = self.stored_operation(&task, id)?;
+                if puts_intent(current.as_ref())? {
+                    intents.push((request, current));
+                }
             }
-            for (request, current) in stored {
+            // The bound check reserves one entry for the task before `plan_effect` stores any payload.
+            if transaction.len() + intents.len() + events.len() + 1 > TRANSACTION_BOUND {
+                return Err(KernelError::TooLarge);
+            }
+            for (request, current) in intents {
                 if let Some((operation, expect)) = self.plan_effect(&task, request, current)? {
                     transaction = transaction.put(Record::Operation(operation), expect);
                 }

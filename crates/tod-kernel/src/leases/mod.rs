@@ -26,10 +26,14 @@ impl Kernel {
     /// A lease is live while the store's clock stands at or before its expiry; another worker's claim is
     /// granted once the clock passes it. Each grant raises the fencing token. If the raised token would reach
     /// `u64::MAX`, `claim` returns `OutOfRange`.
+    /// `claim` returns `NotLeased` when exactly one of `lease_holder` and `lease_expires_at` is set.
     pub fn claim(&self, task: TaskId) -> Result<Lease, KernelError> {
         self.attempt(|| {
             let (mut held, version) = self.fetch::<Task>(Key::Task(task))?;
             let state = machines::task(held.state, TaskState::Running, false)?;
+            if !held.is_well_formed() {
+                return Err(KernelError::NotLeased);
+            }
             let now = self.now()?;
             let live = held.lease_expires_at.is_some_and(|expiry| now <= expiry);
             if live

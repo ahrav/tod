@@ -11,11 +11,11 @@ use tod_core::ports::record_store::{
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, Key, Position, Scope,
-    SourceCursor, SourceId, TaskId, Timestamp, WaitState,
+    CompartmentId, CorrelationId, DeliveryId, DeliveryKey, EventId, EventStatus, Key, Position,
+    Scope, SourceCursor, SourceId, TaskId, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::Settlement;
-use tod_kernel::{RunLimits, Worker};
+use tod_kernel::{RunLimits, TakeIn, Worker};
 
 fn worker(ports: Ports, sources: Vec<SourceId>) -> Worker {
     let limits = RunLimits::new(200, 600_000, PageLimit::new(1).unwrap());
@@ -41,6 +41,14 @@ fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
     let store = Hooked::over(rig.worker_store());
     let visits = Arc::new(Mutex::new(vec![]));
     for src in [&side, &rig.source] {
+        for key in ["held-a", "held-b"] {
+            rig.ports.intake().push(src, arrival(key));
+        }
+        let held = rig.kernel.intake(src, 2).unwrap().stored.len();
+        assert_eq!(
+            held, 2,
+            "two events of the source stand stored before the scan"
+        );
         for key in ["a", "b"] {
             rig.ports.intake().push(src, arrival(key));
         }
@@ -51,13 +59,28 @@ fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
         });
     }
     let mut ports = rig.ports.worker().ports();
-    ports.record_store = store;
+    ports.record_store = store.clone();
     let mut worker = worker(ports, vec![side.clone(), rig.source.clone(), side.clone()]);
-    assert_eq!(worker.take_in().stored, 2);
-    assert_eq!(*locked(&visits), [side, rig.source]);
+    let took = worker.take_in();
+    assert_eq!(took.stored, 2);
+    assert_eq!(
+        took.bound, 2,
+        "each source holds three stored events and binds one, the count of the worker's page"
+    );
+    assert_eq!(*locked(&visits), [side.clone(), rig.source.clone()]);
+    let mut pages = store.page_reads();
+    pages.retain(|(entry, _)| matches!(entry, IndexEntry::PendingSource(_)));
+    assert_eq!(
+        pages,
+        [side, rig.source.clone()].map(|source| (IndexEntry::PendingSource(source), 1)),
+        "the take-in reads one pending page of each source, at the worker's page of one"
+    );
 }
 
-struct FailedAck(Arc<dyn Intake>);
+struct FailedAck {
+    inner: Arc<dyn Intake>,
+    acks: Mutex<Vec<(SourceId, Position)>>,
+}
 
 struct KeyFault {
     store: Arc<dyn RecordStore>,
@@ -96,10 +119,153 @@ impl RecordStore for KeyFault {
 
 impl Intake for FailedAck {
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
-        self.0.read(source, after, max)
+        self.inner.read(source, after, max)
     }
-    fn ack(&self, _: &SourceId, _: Position) -> Result<(), PortError> {
+    fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+        locked(&self.acks).push((source.clone(), through));
         Err(PortError::new(PortErrorKind::Unavailable, "ack failed"))
+    }
+}
+
+/// `BentPages` applies `Bent` to a single page: the next `PendingSource` read.
+#[derive(Clone, Copy, Debug)]
+enum Bent {
+    Foreign,
+    Handled,
+    Long,
+    Reversed,
+    Inclusive,
+}
+
+/// `cursors` holds the `after` of each `PendingSource` read, in call order.
+struct BentPages {
+    store: Arc<dyn RecordStore>,
+    foreign: Versioned,
+    bend: Mutex<Option<Bent>>,
+    cursors: Mutex<Vec<Option<Key>>>,
+}
+
+impl RecordStore for BentPages {
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        if !matches!(entry, IndexEntry::PendingSource(_)) {
+            return self.store.records_with(entry, after, limit);
+        }
+        locked(&self.cursors).push(after.cloned());
+        let Some(bend) = locked(&self.bend).take() else {
+            return self.store.records_with(entry, after, limit);
+        };
+        let all = self.store.records_with(entry, None, PageLimit::MAX)?;
+        let from = all.iter().position(|row| {
+            let key = row.record().key();
+            after.is_none_or(|after| match bend {
+                Bent::Inclusive => key >= *after,
+                _ => key > *after,
+            })
+        });
+        let len = limit.get() + usize::from(matches!(bend, Bent::Long));
+        let rows = all.into_iter().skip(from.unwrap_or(usize::MAX));
+        let mut page: Vec<Versioned> = rows.take(len).collect();
+        let last = page.last_mut().expect("a bent page holds a row");
+        match bend {
+            Bent::Foreign => *last = self.foreign.clone(),
+            Bent::Handled => {
+                let Record::Event(mut event) = last.record().clone() else {
+                    panic!("a pending page holds events")
+                };
+                event.status = EventStatus::Handled;
+                *last = Versioned::new(Record::Event(event), last.version());
+            }
+            Bent::Reversed => page.reverse(),
+            Bent::Long | Bent::Inclusive => {}
+        }
+        Ok(page)
+    }
+    forward! {
+        fn now() -> Result<Timestamp, PortError>;
+        fn get(key: &Key) -> Result<Option<Versioned>, PortError>;
+        fn scan(kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
+        fn event_by_delivery(delivery: &DeliveryId) -> Result<Option<Versioned>, PortError>;
+        fn pending_event_summary(source: &SourceId) -> Result<PendingSummary, PortError>;
+        fn pending_events_by_correlation(id: CorrelationId, after: Option<EventId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn open_waits_of_task(task: TaskId, after: Option<CorrelationId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn records_due(index: DueIndex, through: Timestamp, after: Option<&(Timestamp, Key)>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn commit(tx: Transaction) -> Result<(), CommitError>;
+    }
+}
+
+#[test]
+fn a_page_outside_the_ports_contract_binds_nothing_and_keeps_the_cursor() {
+    let bends = [
+        Bent::Foreign,
+        Bent::Handled,
+        Bent::Long,
+        Bent::Reversed,
+        Bent::Inclusive,
+    ];
+    for bend in bends {
+        let rig = Rig::new();
+        let side = source(&rig, "side");
+        let plain: Vec<EventId> = (1..=5)
+            .map(|n| {
+                rig.ports.clock().set(Timestamp::from_millis(START + n));
+                rig.take_in(arrival(&format!("plain-{n}")))
+            })
+            .collect();
+        rig.ports.clock().set(Timestamp::from_millis(START + 6));
+        rig.ports.intake().push(&side, arrival("foreign"));
+        let foreign = rig.kernel.intake(&side, 1).unwrap().stored[0];
+        let mut ports = rig.worker_ports().0;
+        let store = Arc::new(BentPages {
+            store: ports.record_store.clone(),
+            foreign: rig.row(&Key::Event(foreign)),
+            bend: Mutex::default(),
+            cursors: Mutex::default(),
+        });
+        ports.record_store = store.clone();
+        let limits = RunLimits::new(200, 600_000, PageLimit::new(2).unwrap());
+        let runner = Arc::new(InMemoryRunner::default());
+        let mut worker = Worker::new(ports, runner, vec![rig.source.clone()], limits).unwrap();
+        assert_eq!(worker.take_in().bound, 2, "{bend:?}: the first page binds");
+        *locked(&store.bend) = Some(bend);
+        let rows = || {
+            let kinds = [RecordKind::Event, RecordKind::Task];
+            kinds.map(|kind| rig.observer().scan(kind).unwrap())
+        };
+        let before = rows();
+        assert_eq!(
+            worker.take_in(),
+            TakeIn::default(),
+            "{bend:?}: the take-in acts on no row of the page"
+        );
+        assert!(locked(&store.bend).is_none(), "{bend:?}: the page was read");
+        assert_eq!(
+            rows(),
+            before,
+            "{bend:?}: every event and task stands as it was"
+        );
+        assert_eq!(
+            worker.take_in().bound,
+            2,
+            "{bend:?}: the page is read again"
+        );
+        let cursor = Some(Key::Event(plain[1]));
+        assert_eq!(
+            *locked(&store.cursors),
+            [None, cursor.clone(), cursor],
+            "{bend:?}: the refused page advances no cursor"
+        );
+        let bound = plain.iter().map(|&id| rig.event(id).task.is_some());
+        assert_eq!(
+            bound.collect::<Vec<_>>(),
+            [true, true, true, true, false],
+            "{bend:?}"
+        );
+        assert_eq!(rig.event(foreign).task, None, "{bend:?}");
     }
 }
 
@@ -107,12 +273,48 @@ impl Intake for FailedAck {
 fn lost_ack_counts_the_durable_event_once() {
     let rig = Rig::new();
     let mut ports = rig.worker_ports().0;
-    ports.intake = Arc::new(FailedAck(ports.intake));
+    let intake = Arc::new(FailedAck {
+        inner: ports.intake.clone(),
+        acks: Mutex::default(),
+    });
+    ports.intake = intake.clone();
     let mut worker = worker(ports, vec![rig.source.clone()]);
     rig.ports.intake().push(&rig.source, arrival("unacked"));
     let took = worker.take_in();
     assert_eq!((took.stored, took.bound), (1, 1));
+    let cursor = rig.row(&Key::SourceCursor(rig.source.clone()));
+    let Record::SourceCursor(cursor) = cursor.into_record() else {
+        panic!("a source cursor under a cursor key");
+    };
+    assert!(
+        cursor.position > Position::START,
+        "the stored cursor moved to the arrival's position"
+    );
+    let acked = (rig.source.clone(), cursor.position);
+    assert_eq!(
+        locked(&intake.acks).as_slice(),
+        std::slice::from_ref(&acked),
+        "the take-in acknowledged through the stored position, and the call failed"
+    );
+    let delivery = DeliveryId::new(rig.source.clone(), DeliveryKey::new("unacked").unwrap());
+    let stored = rig.observer().event_by_delivery(&delivery).unwrap();
+    let stored = stored.expect("the arrival whose acknowledgement failed is a stored event");
+    let Record::Event(event) = stored.record() else {
+        panic!("an event under a delivery id");
+    };
+    assert_eq!(event.status, EventStatus::Pending);
+    assert!(event.task.is_some(), "the stored event is bound");
     assert_eq!(worker.take_in().stored, 0);
+    assert_eq!(
+        rig.observer().scan(RecordKind::Event).unwrap(),
+        [stored],
+        "the store holds the one event, as the first take-in stored and bound it"
+    );
+    assert_eq!(
+        *locked(&intake.acks),
+        [acked.clone(), acked],
+        "the next take-in acknowledges through the same position"
+    );
 }
 
 #[test]
@@ -144,14 +346,66 @@ fn full_pages_after_one_failed_count_revisit_the_paused_event() {
     store.fail_next_read(PortErrorKind::Unavailable);
     assert_eq!(worker.take_in().bound, 0);
     assert_eq!(store.ran().read_faults, 1);
+    let entry = IndexEntry::PendingSource(rig.source.clone());
+    let mut pages = store.page_reads();
+    pages.retain(|(read, _)| *read == entry);
+    assert_eq!(
+        pages,
+        [(entry, 1)],
+        "the pass whose count failed reads its source's page"
+    );
+    assert_eq!(
+        store.reads(&Key::Event(first)),
+        1,
+        "the pass whose count failed offers the page's event to bind"
+    );
     scope.paused_at = None;
     rig.put(Record::Scope(scope));
+    let mut revisited = vec![];
     for n in 1..=4 {
         rig.ports.clock().set(Timestamp::from_millis(START + n));
         rig.take_in(arrival(&format!("later-{n}")));
         worker.take_in();
+        revisited.push(rig.event(first).task.is_some());
     }
+    assert_eq!(
+        revisited,
+        [false, false, true, true],
+        "the failed pass left its scan past the paused event, and the third pass reads the first page again"
+    );
     assert!(rig.event(first).task.is_some());
+}
+
+#[test]
+fn a_cancelled_task_row_with_half_a_lease_retires_no_event() {
+    let at = Timestamp::from_millis(START);
+    let holder = WorkerId::mint(at, 9).unwrap();
+    for half in [(Some(holder), None), (None, Some(at))] {
+        let rig = Rig::new();
+        let event = rig.take_in(arrival("goal"));
+        let id = rig.kernel.bind(event).unwrap().expect("a new task");
+        rig.kernel.cancel_task(id).unwrap();
+        let mut task = rig.task(id).0;
+        (task.lease_holder, task.lease_expires_at) = half;
+        assert!(!task.is_well_formed(), "{half:?}");
+        rig.put(Record::Task(task.clone()));
+        let mut worker = worker(rig.worker_ports().0, vec![rig.source.clone()]);
+        let pending = rig.row(&Key::Event(event));
+        assert_eq!(worker.take_in().retired, 0, "{half:?}");
+        assert_eq!(
+            rig.row(&Key::Event(event)),
+            pending,
+            "{half:?}: the event stays pending at its version"
+        );
+        (task.lease_holder, task.lease_expires_at) = (Some(holder), Some(at));
+        rig.put(Record::Task(task));
+        assert_eq!(
+            worker.take_in().retired,
+            1,
+            "{half:?}: a cancelled row with both lease fields is evidence"
+        );
+        assert_eq!(rig.event(event).status, EventStatus::Handled, "{half:?}");
+    }
 }
 
 fn hidden_completion(rig: &Rig) -> (SourceId, CorrelationId, EventId, TaskId) {

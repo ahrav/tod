@@ -108,7 +108,7 @@ pub enum KernelError {
     /// operation that would leave fewer than three is refused the same way. An alert whose onset passes the
     /// time range of an id is refused by `raise_alerts` with no record committed.
     OutOfRange,
-    /// The token matches, but the task has yet to receive its first lease.
+    /// The task has at most one of `lease_holder` and `lease_expires_at` set.
     NotLeased,
     Trace(TraceError),
 }
