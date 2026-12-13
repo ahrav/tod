@@ -1331,6 +1331,64 @@ fn cancel_legs(label: &str) {
     assert_eq!(world.rig.wait(call.correlation).state, WaitState::Open);
     cancel_race_legs(label);
     cancel_contention_legs(label);
+    cancel_read_legs(label);
+}
+
+fn cancel_read_legs(label: &str) {
+    for submit in [PortErrorKind::Unavailable, PortErrorKind::Refused] {
+        for (kind, fails_wait) in KINDS
+            .into_iter()
+            .flat_map(|kind| [(kind, true), (kind, false)])
+        {
+            let world = World::new(label);
+            let lease = world.leased();
+            let (gets, task) = (world.gets.clone(), lease.task);
+            world.store.record_commits(move |transaction| {
+                let wait = transaction
+                    .puts()
+                    .iter()
+                    .find_map(|put| match put.record() {
+                        Record::Wait(wait) => Some(Key::Wait(wait.correlation_id)),
+                        _ => None,
+                    });
+                let wait = wait.expect("the call's commit puts its wait");
+                let key = if fails_wait { wait } else { Key::Task(task) };
+                gets.fail_next_get(key, kind);
+            });
+            world.rig.ports.sandbox().fail_next_submit(submit);
+            let commits = world.caller().commits();
+            let answer = world.kernel.run_tool(&lease, world.input(8));
+            let leg = format!("submit {submit:?}, read {kind:?}, of the wait {fails_wait}");
+            assert_eq!(
+                answer,
+                Err(KernelError::Unavailable),
+                "{leg}: the cancel's failed read stands"
+            );
+            assert_eq!(
+                locked(&world.gets.fired).clone(),
+                [kind],
+                "{leg}: the read fault fired in the cancel"
+            );
+            assert_eq!(
+                world.caller().commits(),
+                commits + 1,
+                "{leg}: the call's commit alone applies"
+            );
+            let [call] = world.submitted()[..] else {
+                panic!("{leg}: one submit")
+            };
+            assert_eq!(call.answer, Err(submit), "{leg}: the submit fault fired");
+            let job = call.correlation;
+            assert_eq!(world.rig.wait(job).state, WaitState::Open, "{leg}");
+            assert_eq!(
+                world.store.reads(&Key::Wait(job)),
+                usize::from(!fails_wait),
+                "{leg}: the cancel reads the wait, then the task"
+            );
+            assert!(world.rig.task(lease.task).0.exposed, "{leg}: the task");
+            assert!(world.note(CallKind::Tool, job).is_some(), "{leg}: the note");
+        }
+    }
 }
 
 /// The wait of `task`'s one open call, read through `store`.
