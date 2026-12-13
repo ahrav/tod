@@ -703,7 +703,7 @@ mod tests {
     use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
     use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
-    use tod_core::records::WorkerId;
+    use tod_core::records::{DeliveryKey, WorkerId};
     use tod_kernel::Kernel;
 
     /// A plan of one goal-serving task with one effect row at the first destination. With `closing` the plan
@@ -1356,6 +1356,58 @@ mod tests {
                 "moved={moved}"
             );
             assert_eq!(host.receipt(&mut slot), Ok(Did::Idle), "moved={moved}");
+            rig.engine.release();
+        }
+    }
+
+    /// `goal_pair` counts on the finish that leaves both goal-serving tasks `Done` in one compartment. The
+    /// finish of the first task counts nothing, and so does the finish of a pair whose second task was born of
+    /// the second source, which stands in a compartment of its own.
+    #[test]
+    fn the_goal_pair_counts_where_both_tasks_are_done_in_one_compartment() {
+        for (other, counted) in [(0, 1), (1, 0)] {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (first, one) = another(&rig, &mut slot, "t0r0", 0);
+            world.push(other, arrival("t1r0"));
+            let taken = slot.call(Verb::Intake(source(other)), None, |kernel| {
+                kernel.intake(&source(other), 1)
+            });
+            let event = taken.expect("an intake").stored[0];
+            let bound = slot.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+            let two = bound.expect("a bind").expect("a new task");
+            let key = DeliveryKey::new("t1r0").expect("a valid key");
+            let row = Row::new(
+                DeliveryId::new(source(other), key),
+                RowKind::Effect(destination(0)),
+            );
+            let expected = ExpectedWork::new(vec![first, PlannedTask::new(vec![row], false)]);
+            let goal = || PlanTask {
+                finding: None,
+                rows: vec![RowPlan::Effect(0)],
+                cancelled: false,
+            };
+            let plan = Arc::new(TaskPlan {
+                tasks: vec![goal(), goal()],
+                closing: Closing::Reconcile,
+                expected: expected.clone(),
+                slots: 2,
+                findings: 0,
+            });
+            let mut run = Run::new(plan, Sending::default());
+            for (at, task) in [one, two].into_iter().enumerate() {
+                let lease = slot.call(Verb::Claim(task), None, |kernel| kernel.claim(task));
+                slot.keep_lease(lease.expect("a claim"));
+                let row = &expected.tasks[at].rows[0];
+                assert_eq!(step_and_dispatch(&rig, &mut slot, task, row), Confirmed);
+                assert_eq!(run.finish(&mut slot), Ok(Did::Acted), "source {other}");
+                let state = world.task(task).map(|held| held.state);
+                assert_eq!(state, Some(TaskState::Done), "source {other}, task {at}");
+                let pairs = slot.counters().get(witness::GOAL_PAIR).copied();
+                let both = if at == 1 { counted } else { 0 };
+                assert_eq!(pairs.unwrap_or(0), both, "source {other}, task {at}");
+            }
             rig.engine.release();
         }
     }
