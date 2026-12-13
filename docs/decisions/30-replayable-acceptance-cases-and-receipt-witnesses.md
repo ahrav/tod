@@ -16,3 +16,6 @@ failed report, so the failure text holds the case name, the seed, the trace and 
 The `I1.f` edit starts from a committed `Continue` step whose named wait is stored, and the case first checks
 that the clean snapshot passes the `commit_step` rule. The edit puts the handled event back to `Pending` and
 keeps the continuation, so only the rule's check of the event's status can reject it.
+
+The all-words case fails where the plan enabled fewer than the five words. It asserts no word's landing,
+since some seed's schedule reaches none of a word's faults.

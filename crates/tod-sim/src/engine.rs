@@ -1040,6 +1040,7 @@ impl Run {
             }
         }
         report.words = core.plan.landed().clone();
+        report.enabled_words = core.plan.enabled().clone();
         report.fault_calls = core.spent[0];
         report.liveness_calls = core.spent[1];
         drop(core);

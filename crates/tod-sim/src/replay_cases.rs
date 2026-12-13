@@ -71,10 +71,21 @@ fn check_coverage(report: &mut Report) {
         .filter(|name| count(name).unwrap_or(0) == 0)
         .collect();
     let unjudged: Vec<_> = waits.iter().filter(|name| count(name).is_none()).collect();
-    if !missing.is_empty() || !unjudged.is_empty() {
+    let required = [
+        Word::Crash,
+        Word::Duplicate,
+        Word::Reorder,
+        Word::Delay,
+        Word::Skew,
+    ]
+    .into();
+    if !missing.is_empty() || !unjudged.is_empty() || report.enabled_words != required {
         report.failure = Some(Failure {
             id: FailureId::Clause("acceptance.coverage".into()),
-            detail: format!("no premise: {missing:?}; never evaluated: {unjudged:?}"),
+            detail: format!(
+                "no premise: {missing:?}; never evaluated: {unjudged:?}; enabled words: {:?}, expected {required:?}",
+                report.enabled_words
+            ),
         });
     }
 }
@@ -473,6 +484,16 @@ mod tests {
             check_failure(&report, name);
             assert_eq!(report.trace, clean.trace);
         }
+    }
+
+    #[test]
+    fn a_cohort_only_profile_fails_even_when_premises_hold() {
+        let mut report = run_shape(&I2_SHAPE, ALL_WORDS, 0, Oracle::On);
+        assert!(report.failure.is_none());
+        check_coverage(&mut report);
+        let text = report.failure_text().expect("missing enabled words");
+        let premises_held = "no premise: []; never evaluated: []; enabled words:";
+        assert!(text.contains(premises_held), "{text}");
     }
 
     #[test]
