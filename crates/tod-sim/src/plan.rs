@@ -353,8 +353,11 @@ mod tests {
     #[test]
     fn the_most_pushes_keep_the_liveness_bound_at_or_under_600_port_calls() {
         let most = usize::try_from(*PUSHES.end()).expect("a count");
-        let bound =
-            crate::liveness::bound(&tod_core::predicates::ExpectedWork::new(Vec::new()), most);
+        let bound = crate::liveness::bound(
+            &tod_core::predicates::ExpectedWork::new(Vec::new()),
+            most,
+            2,
+        );
         assert!(bound <= 600, "{bound}");
     }
 
