@@ -2,7 +2,9 @@
 //! snapshot and oracle defined here.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,12 +26,13 @@ use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::{HostClock, SqliteStore};
 
 use crate::kill::{Child, Draws};
-use crate::scratch::Scratch;
+use crate::scratch::{ENGINE_SUFFIXES, Scratch};
 
 pub const SPOOL: &str = "spool";
 pub const STORES: &str = "stores";
 pub const HOUR: u64 = 3_600_000;
 pub const STALE_AFTER_MS: u64 = HOUR;
+pub const SCRATCH_ROOT: &str = env!("CARGO_TARGET_TMPDIR");
 
 pub fn source(name: &str) -> SourceId {
     SourceId::new(name).expect("a valid source")
@@ -62,8 +65,12 @@ pub struct Case {
 
 impl Case {
     pub fn new(name: &str) -> Self {
-        let mut scratch = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), name);
-        let spool = scratch.spool(SPOOL);
+        Self::under(Path::new(SCRATCH_ROOT), name)
+    }
+
+    pub fn under(parent: &Path, name: &str) -> Self {
+        let scratch = Scratch::new(parent, name);
+        let spool = scratch.path().join(SPOOL);
         let root = scratch.path().join(STORES);
         Self {
             scratch,
@@ -84,20 +91,113 @@ impl Case {
         (records.expect("the record store opens"), made.blobs)
     }
 
-    pub fn remove(mut self, compartments: &[CompartmentId]) {
-        let scratch = &mut self.scratch;
-        scratch.dir(self.root.clone());
-        let records = scratch.dir(self.root.join(RECORDS));
-        scratch.database(records.join(tod_store_sqlite::FILE_NAME));
-        let blobs = scratch.dir(self.root.join(BLOBS));
-        scratch.file(blobs.join("LAYOUT"));
+    /// For complete teardown, `compartments` must include every compartment where the case stored blobs.
+    pub fn names(&self, compartments: &[CompartmentId]) -> Names {
+        let records = self.root.join(RECORDS);
+        let blobs = self.root.join(BLOBS);
+        let mut databases = vec![
+            self.spool.join(tod_intake_spool::FILE_NAME),
+            records.join(tod_store_sqlite::FILE_NAME),
+        ];
         for compartment in compartments {
             let bytes = compartment.scope().to_bytes();
             let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            scratch.database(blobs.join(format!("{hex}.db")));
+            databases.push(blobs.join(format!("{hex}.db")));
         }
+        let mut files = vec![blobs.join("LAYOUT")];
+        for database in databases {
+            let engine = ENGINE_SUFFIXES.map(|suffix| {
+                let mut name = database.clone().into_os_string();
+                name.push(suffix);
+                PathBuf::from(name)
+            });
+            files.push(database);
+            files.extend(engine);
+        }
+        let dirs = vec![self.spool.clone(), self.root.clone(), records, blobs];
+        Names { dirs, files }
+    }
+
+    /// `remove` requires every parent path to pass `Names::private` under `SCRATCH_ROOT` before teardown begins.
+    pub fn remove(mut self, compartments: &[CompartmentId]) {
+        let names = self.names(compartments);
+        if let Err(fault) = names.private(Path::new(SCRATCH_ROOT)) {
+            panic!("the teardown removes nothing: {fault}");
+        }
+        names.record(&mut self.scratch);
         self.scratch.remove();
     }
+}
+
+/// `dirs` lists parents before their children; `files` lists each database with the engine's files beside it.
+pub struct Names {
+    pub dirs: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
+}
+
+impl Names {
+    /// For each name's parent under `top`, `private` checks the metadata of `top` and of each successive path
+    /// component, treating a symlink as a link rather than its target. It reports the first path that is absent,
+    /// a link or another file, owned by a user other than the process's effective user, or writable by a group
+    /// or other user.
+    pub fn private(&self, top: &Path) -> Result<(), String> {
+        let user = geteuid();
+        let names = self.dirs.iter().chain(&self.files);
+        let parents: BTreeSet<&Path> = names.filter_map(|name| name.parent()).collect();
+        for parent in parents {
+            let Ok(rest) = parent.strip_prefix(top) else {
+                let (parent, top) = (parent.display(), top.display());
+                return Err(format!("{parent} lies outside the scratch root {top}"));
+            };
+            let mut dir = top.to_path_buf();
+            owned(&dir, user)?;
+            for part in rest.components() {
+                let Component::Normal(name) = part else {
+                    return Err(format!("{} holds {part:?}", parent.display()));
+                };
+                dir.push(name);
+                owned(&dir, user)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record(&self, scratch: &mut Scratch) {
+        for dir in &self.dirs {
+            scratch.dir(dir.clone());
+        }
+        for file in &self.files {
+            scratch.file(file.clone());
+        }
+    }
+}
+
+unsafe extern "C" {
+    /// POSIX guarantees that `geteuid` always succeeds.
+    safe fn geteuid() -> u32;
+}
+
+fn owned(dir: &Path, user: u32) -> Result<(), String> {
+    let shown = dir.display();
+    let metadata = fs::symlink_metadata(dir).map_err(|error| format!("read {shown}: {error}"))?;
+    if !metadata.is_dir() {
+        return Err(format!(
+            "{shown} is a link or a file other than a directory"
+        ));
+    }
+    let owner = metadata.uid();
+    if owner != user {
+        return Err(format!(
+            "{shown} belongs to user {owner}, the process runs as {user}"
+        ));
+    }
+    let mode = metadata.mode() & 0o7777;
+    if mode & 0o022 != 0 {
+        return Err(format!(
+            "{shown} lets a group or other user write, mode {mode:o}"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]

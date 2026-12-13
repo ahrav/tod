@@ -166,3 +166,69 @@ mod bounds {
         case.remove(&[compartment]);
     }
 }
+
+mod teardown {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+    use std::panic::{self, AssertUnwindSafe};
+    use std::path::Path;
+
+    use tod::stores;
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::records::Timestamp;
+    use tod_intake_spool::IntakeSpool;
+
+    use crate::kill::{self, Draws};
+    use crate::scratch::{ENGINE_SUFFIXES, Scratch};
+    use crate::shared::{Case, SCRATCH_ROOT, register, source, spool_time};
+
+    fn stands(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok()
+    }
+
+    #[test]
+    fn a_case_beneath_a_directory_a_group_can_write_removes_nothing() {
+        let mut draws = Draws::new(kill::seed());
+        let mut outer = Scratch::new(Path::new(SCRATCH_ROOT), "teardown");
+        let shared = outer.path().to_path_buf();
+        fs::set_permissions(&shared, Permissions::from_mode(0o770)).expect("set 0770");
+        let case = Case::under(&shared, "case");
+        let now = Timestamp::from_millis(spool_time(&mut draws));
+        drop(IntakeSpool::create(&case.spool, now).expect("the spool is made"));
+        let made = stores::create(&case.root).expect("both stores are made");
+        let compartment = register(&made.records, &source("s"), u128::from(draws.next()));
+        let stored = made.blobs.put(compartment, b"payload");
+        stored.expect("the blob store takes the payload");
+        drop(made);
+        let dir = case.dir().to_path_buf();
+        let names = case.names(&[compartment]);
+        let engine = |file: &Path| {
+            ENGINE_SUFFIXES
+                .iter()
+                .any(|end| file.as_os_str().to_string_lossy().ends_with(end))
+        };
+        let own: Vec<_> = names.files.iter().filter(|file| !engine(file)).collect();
+        assert_eq!(
+            own.len(),
+            4,
+            "the spool's, the record store's, the layout and one blob file"
+        );
+        assert!(own.iter().all(|file| stands(file)), "the four files stand");
+        let standing: Vec<_> = names.files.iter().filter(|file| stands(file)).collect();
+        let ended = panic::catch_unwind(AssertUnwindSafe(move || case.remove(&[compartment])));
+        let fault = ended.expect_err("the teardown fails");
+        let text = fault.downcast_ref::<String>().expect("a formatted panic");
+        let expected = format!(
+            "the teardown removes nothing: {} lets a group or other user write, mode 770",
+            shared.display()
+        );
+        assert_eq!(text, &expected, "the teardown names the directory");
+        for path in standing.iter().copied().chain(&names.dirs) {
+            assert!(stands(path), "{} stays in place", path.display());
+        }
+        fs::set_permissions(&shared, Permissions::from_mode(0o700)).expect("set 0700");
+        outer.dir(dir);
+        names.record(&mut outer);
+        outer.remove();
+    }
+}
