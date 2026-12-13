@@ -21,7 +21,8 @@ mod records {
     const DAY_ONE_FIELDS: [(&str, &str); 9] = [
         (
             "Scope",
-            "id: ScopeId; parent: Option<ScopeId>; goal_version: GoalVersion; authority: Authority; budget: Budget",
+            "id: ScopeId; parent: Option<ScopeId>; goal_version: GoalVersion; authority: Authority; budget: Budget; \
+             paused_at: Option<Timestamp>",
         ),
         (
             "Event",

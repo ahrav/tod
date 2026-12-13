@@ -27,7 +27,7 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Claim, Event, Key, Link, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
+    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
 };
 use tod_core::trace::TraceError;
 
@@ -35,6 +35,7 @@ mod gate;
 mod intake;
 mod leases;
 mod ledger;
+mod operator;
 mod queue;
 mod router;
 mod tasks;
@@ -96,7 +97,8 @@ pub enum KernelError {
     /// expiry leaves no later store time, or an operation's store version leaves too few versions for
     /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
     /// its state-only answers and its admission, which come first. A payload replacement of an `Intended`
-    /// operation that would leave fewer than three is refused the same way.
+    /// operation that would leave fewer than three is refused the same way. An alert whose onset passes the
+    /// time range of an id is refused by `raise_alerts` with no record committed.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,
@@ -225,7 +227,8 @@ stored!(
     Operation,
     SourceCursor,
     Link,
-    Claim
+    Claim,
+    Note
 );
 
 /// A row of another variant under a key of `T::KIND` breaks the store's contract and ends the verb with
@@ -374,12 +377,33 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::ports::record_store::{RecordKind, RecordStore};
+    use std::sync::Arc;
+
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::intake::{Batch, Intake};
+    use tod_core::ports::record_store::{
+        Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+    };
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
-    use tod_core::records::{FencingToken, Key, ScopeId, Statement, TaskId, Timestamp, WorkerId};
+    use tod_core::records::{
+        CompartmentId, FencingToken, Key, Position, ScopeId, SourceCursor, SourceId, Statement,
+        TaskId, Timestamp, WorkerId,
+    };
     use tod_core::verbs::{ChangeRequest, Lease, Question, ToolRequest};
 
     use super::{Kernel, KernelError};
+
+    struct Armed(PortError);
+
+    impl Intake for Armed {
+        fn read(&self, _: &SourceId, _: Position, _: usize) -> Result<Batch, PortError> {
+            Err(self.0.clone())
+        }
+
+        fn ack(&self, _: &SourceId, _: Position) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
 
     fn assert_store_empty(ports: &InMemoryPorts) {
         let store = ports.record_store();
@@ -424,6 +448,39 @@ mod tests {
             Err(KernelError::NotBuilt)
         );
         assert_store_empty(&ports);
+    }
+
+    #[test]
+    fn a_failed_read_stores_the_kind_and_the_detail_the_port_returned() {
+        let ports = InMemoryPorts::new(0);
+        let at = Timestamp::from_millis(5_000);
+        ports.record_store().set(at);
+        let source = SourceId::new("ci").unwrap();
+        let scope = ScopeId::mint(at, 3).expect("a time inside the 48-bit range");
+        let cursor = SourceCursor::new(source.clone(), 1_000, scope, CompartmentId::of(scope), at);
+        let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+        assert_eq!(ports.record_store().commit(put), Ok(()));
+        let error = PortError::new(PortErrorKind::OutcomeUnknown, "the read timed out");
+        let mut wired = ports.ports();
+        wired.intake = Arc::new(Armed(error.clone()));
+        let kernel = Kernel::new(wired, WorkerId::mint(at, 1).unwrap());
+        assert_eq!(
+            kernel.intake(&source, 8),
+            Err(KernelError::SourceUnreadable)
+        );
+        let row = ports
+            .record_store()
+            .get(&Key::SourceCursor(source))
+            .unwrap();
+        let Some(Record::SourceCursor(stored)) = row.map(Versioned::into_record) else {
+            panic!("the cursor stands");
+        };
+        let failure = stored.last_failure.expect("a stored failure");
+        assert_eq!(
+            (failure.reason().kind(), failure.reason().detail()),
+            (error.kind(), error.detail())
+        );
+        assert_eq!(failure.at(), at);
     }
 
     #[test]

@@ -44,6 +44,7 @@ fn scope_builds_empty_and_full() {
         goal_version: GoalVersion::INITIAL,
         authority,
         budget,
+        paused_at: None,
         scope: id,
         compartment,
         created_at,
@@ -467,13 +468,15 @@ fn claim_builds_empty_and_full() {
 fn source_cursor_builds_empty_and_full() {
     let (scope, compartment, created_at) = common();
     let source = SourceId::new("ci").unwrap();
-    let mut cursor = SourceCursor::new(source.clone(), 60_000, scope, compartment, created_at);
+    let mut cursor = SourceCursor::new(source.clone(), 45_000, scope, compartment, created_at);
     let expected = SourceCursor {
         source,
         position: Position::START,
         checked_at: None,
         last_failure: None,
-        stale_after_ms: 60_000,
+        stale_after_ms: 45_000,
+        pending_after_ms: 60_000,
+        pending_alert_at: None,
         scope,
         compartment,
         created_at,

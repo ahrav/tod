@@ -1,12 +1,13 @@
 use tod_core::machines;
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
+use tod_core::ports::record_store::{Expect, IndexEntry, Record, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
-    CorrelationId, Key, Operation, OperationId, OperationState, Receipt, Task, TaskId, TaskState,
+    CorrelationId, Key, Operation, OperationId, OperationState, Receipt, ScopeId, Task, TaskId,
+    TaskState,
 };
 use tod_core::verbs::{EffectRequest, Lease, Question};
 
-use crate::gate::{Admission, admission};
+use crate::gate::{Admission, admission, expect_of};
 use crate::leases::guarded;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
 
@@ -151,8 +152,9 @@ impl Kernel {
     /// Refuses a cancelled task before the fence is consulted. Then it checks the fence and the operation's
     /// task. An `Unknown`, `Confirmed` or `Failed` operation answers from its state once the task's version
     /// stands across both task reads, and writes nothing at any store version. For an `Intended` or
-    /// `Dispatched` one the gate's admission judges the send: a scope chain that cannot be resolved or lacks the
-    /// destination blocks it, and a task row that holds both `exposed` and `read_private` defers it; either
+    /// `Dispatched` one the gate's admission judges the send from the store's scope, read first, and the scope
+    /// chain: a paused chain, or one that cannot be resolved or lacks the destination, blocks it, and a task row
+    /// that holds both `exposed` and `read_private` defers it; either
     /// answers `Denied(Publish)` once the rows the mark read hold their versions, with nothing written, looked up
     /// or sent. The mark's commit checks the task row's version, so a fact committed after the admission fails
     /// the mark. On `Dispatched` an admitted send then looks the write up, and a held write's confirmation takes
@@ -160,7 +162,10 @@ impl Kernel {
     /// needs three versions left (the mark, the outcome, and the receipt or lookup that settles an `Unknown`
     /// outcome) and returns `OutOfRange` with fewer, before any mark or send. It commits the fenced mark with a
     /// guard on each scope version it read before the destination call. The call that meets an outcome it
-    /// cannot establish stores `Unknown` and returns it.
+    /// cannot establish stores `Unknown` and returns it. The mark's commit also checks the store's scope at the
+    /// version read, or as absent, so a pause that lands after the admission fails the mark. The no-lookup promise
+    /// of a denial holds for the attempt that reads the pause: an earlier attempt of a send again may have looked
+    /// the write up before a pause failed its mark. A dispatch that answers `Denied(Publish)` delivers nothing.
     pub fn dispatch(
         &self,
         lease: &Lease,
@@ -211,8 +216,9 @@ impl Kernel {
             (Key::Task(lease.task), Some(task_version)),
             (Key::Operation(id), Some(version)),
         ];
-        let chain = self.scope_chain(task.scope, &mut rows)?;
-        let allowed = match admission(chain, &task, &operation.destination) {
+        let store = self.load_store_scope()?;
+        let judged = self.judged_chain(store.as_ref(), task.scope, &mut rows)?;
+        let allowed = match admission(judged, &task, &operation.destination) {
             Admission::Allow(chain) => Some(chain),
             Admission::Block | Admission::Defer => None,
         };
@@ -234,7 +240,9 @@ impl Kernel {
         if version.checked_add(SEND_VERSIONS).is_none() {
             return Err(KernelError::OutOfRange);
         }
-        let mut transaction = guarded(lease, task_version);
+        let store_version = store.map(|(_, version)| version);
+        let mut transaction = guarded(lease, task_version)
+            .check(Key::Scope(ScopeId::STORE), expect_of(store_version));
         for (scope, scope_version) in chain {
             transaction = transaction.check(Key::Scope(scope.id), Expect::Version(scope_version));
         }
@@ -252,6 +260,10 @@ impl Kernel {
             bytes,
             admitted: first.then(|| version.saturating_add(1)),
         };
+        // A mark too large to commit is refused only from rows that held their versions together.
+        if transaction.len() + 1 > TRANSACTION_BOUND && !self.unchanged(&rows)? {
+            return Ok(Plan::Retry);
+        }
         let put = Record::Operation(operation);
         Ok(Plan::Commit(
             transaction.put(put, Expect::Version(version)),
