@@ -10,7 +10,8 @@ One catch covers the banner, the drive and normal teardown. Outside unit tests t
 error, and the binary writes its usage, unknown-case and failure texts the same way, so a refused standard
 error changes neither a run's verdict nor the binary's exit status; under `cfg(test)` the banner goes through
 `eprintln!`, which libtest captures. During normal execution each pushed arrival's
-callbacks drop after its push. Normal teardown drops the roles and held arrivals. If any callback or its
+callbacks drop after its push, behind its push record and outside the engine's lock, so a failed report's
+trace holds every delivery the intake holds. Normal teardown drops the roles and held arrivals. If any callback or its
 destructor panics, the engine releases the contexts, kernels and wrapper references it owns, and deliberately
 leaks any scenario callbacks whose destructors have not started. This includes their captures and any resources
 those captures own. Running another user destructor after the catch could lose the first report; running it

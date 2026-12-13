@@ -1579,6 +1579,45 @@ fn a_panicking_destructor_of_a_role_or_an_arrival_fails_the_run_inside_the_catch
     );
 }
 
+#[test]
+fn a_pushed_arrival_whose_capture_fails_to_drop_keeps_its_push_record() {
+    let capture = on_drop::OnDrop::new(|| panic!("a pushed arrival's capture fails to drop"));
+    let push = Push {
+        source: 0,
+        ready: Box::new(move |_| {
+            let _held = &capture;
+            true
+        }),
+        content: Box::new(|_| arrival("k0")),
+    };
+    let report = run(
+        scenario(vec![vec![pump()]], vec![push]),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("the drop's panic fails the run");
+    assert_eq!(failure.id, FailureId::Panic);
+    assert!(
+        failure
+            .detail
+            .contains("a pushed arrival's capture fails to drop"),
+        "{}",
+        failure.detail
+    );
+    let pushes: Vec<u64> = report
+        .trace
+        .records()
+        .iter()
+        .filter(|decision| decision.kind == super::KIND_PUSH)
+        .map(|decision| decision.value)
+        .collect();
+    assert_eq!(pushes, [0], "the delivered arrival's push record");
+}
+
 /// The variable that the child process of `a_banner_that_standard_error_refuses_ends_the_run_as_a_report` sets,
 /// so that `banner_child` runs its seed.
 #[cfg(target_os = "linux")]

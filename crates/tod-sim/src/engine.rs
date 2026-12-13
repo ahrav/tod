@@ -568,15 +568,19 @@ impl Run {
             }
             let arrival = (push.content)(&view);
             self.world.push(push.source, arrival);
-            Self::drop_arrival(held.take().expect("the arrival just pushed"));
+            let done = held.take().expect("the arrival just pushed");
             pushed += 1;
-            let mut core = self.core();
-            core.changed();
-            core.record(
-                None,
-                KIND_PUSH,
-                u64::try_from(ordinal).expect("an ordinal fits in u64"),
-            );
+            {
+                let mut core = self.core();
+                core.changed();
+                core.record(
+                    None,
+                    KIND_PUSH,
+                    u64::try_from(ordinal).expect("an ordinal fits in u64"),
+                );
+            }
+            // If a callback capture panics on drop, the engine retains the delivered arrival's KIND_PUSH record.
+            Self::drop_arrival(done);
         }
         *hold(&self.arrivals, ARRIVALS) = arrivals;
         pushed
