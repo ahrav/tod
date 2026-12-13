@@ -10,7 +10,8 @@ that the cut leaves at the end is dropped. Where two decisions of one ticket wou
 one appends `-2`, or the least free suffix from `-3` on, its stem cut so the name's slug fits 60 bytes, a
 hyphen at the stem's end dropped. A file keeps its name when its title is corrected, since later files cite
 that name. Line 1 is `# ` and the title, line 2 `Area: ` and a listed area, line 3 empty, and the text ends
-with one line end. Each line of this file that opens with `- ` is an area:
+with one line end. No line of this file or of an entry file is longer than 4,096 bytes with its line end. Each
+line of this file that opens with `- ` is an area:
 
 - Workspace
 - Records
@@ -20,6 +21,7 @@ with one line end. Each line of this file that opens with `- ` is an area:
 - Tasks, ledger and gate
 - Invariant tests
 - Local blob store
+- Intake spool
 - SQLite record store
 - Measures
 - Formal evidence
