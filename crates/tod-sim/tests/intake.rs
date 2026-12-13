@@ -232,6 +232,30 @@ mod witness {
         assert!(missing.is_empty(), "case I1 never reached {missing:?}");
     }
 
+    /// At seed 1761, I1 crashes after an `intake` commit but before its `ack`.
+    /// A later `intake` retries the acknowledgement.
+    #[test]
+    fn i1_crashes_before_ack_and_recovers_at_seed_1761() {
+        let report = tod_sim::report::run_case(
+            &crate::cases(),
+            tod_sim::scenarios::burst::I1,
+            Ok(1761),
+            &mut std::io::stderr(),
+        )
+        .unwrap_or_else(|text| panic!("{text}"));
+        for item in [CRASH_BEFORE_ACK, ACK_AGAIN] {
+            assert_eq!(report.witnesses.get(item), Some(&1), "{item}");
+        }
+        let lost = [FAILED_ACK, tod_sim::engine::witness::APPLIED_UNAVAILABLE];
+        for item in lost {
+            assert_eq!(
+                report.witnesses.get(item).copied().unwrap_or(0),
+                0,
+                "{item}"
+            );
+        }
+    }
+
     /// Case I5 alone reaches each item of `I5_PROFILE` somewhere in seeds 0 to 63: the witnesses of rows 7 and 8
     /// stand in runs under `sim::i5::`, the prefix that invariant 5 is read by.
     #[test]

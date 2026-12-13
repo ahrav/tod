@@ -2895,7 +2895,7 @@ fn two_pumps(grant: Option<super::TestForce>, rest: impl Fn() -> bool + Send + '
 /// `fault.crash_after_commit` alone.
 #[test]
 fn crash_before_ack_counts_a_crash_at_the_ack_behind_an_intake_commit_alone() {
-    use super::witness::{CRASH_AFTER_COMMIT, CRASH_BEFORE_ACK, FAILED_SOURCE_READ};
+    use super::witness::{ACK_AGAIN, CRASH_AFTER_COMMIT, CRASH_BEFORE_ACK, FAILED_SOURCE_READ};
     use crate::ports::Grant;
 
     let at_the_ack = two_pumps(scripted(vec![(Method::Ack, 0, Grant::Crash)]), || false);
@@ -2906,6 +2906,11 @@ fn crash_before_ack_counts_a_crash_at_the_ack_behind_an_intake_commit_alone() {
         at_the_ack.line()
     );
     assert_eq!(counted(&at_the_ack, CRASH_BEFORE_ACK), 1);
+    assert_eq!(
+        counted(&at_the_ack, ACK_AGAIN),
+        1,
+        "the other pump acknowledges the position the crash cut"
+    );
 
     let failed = AtomicBool::new(false);
     let crashed = Arc::new(AtomicBool::new(false));
