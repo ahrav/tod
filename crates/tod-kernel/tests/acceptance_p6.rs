@@ -1101,16 +1101,45 @@ mod acceptance {
             );
             let fired = Arc::new(AtomicBool::new(false));
             let read = read_in_hook(rig.other_worker(), lease.task, private.clone(), &fired);
-            world.store.before_commit(read);
+            let behind = Arc::new(Mutex::new(None));
+            let (kept, peer_view) = (behind.clone(), rig.worker_store());
+            world.store.before_commit(move || {
+                read();
+                *kept.lock().unwrap() = Some(snapshot(&peer_view));
+            });
             let calls = |verb: &str| {
                 let log = rig.destination.log().into_iter();
                 log.filter(|call| call.operation == id && call.verb == verb)
                     .count()
             };
+            let (commits, mut log) = (world.caller().commits(), rig.destination.log());
             assert_eq!(kernel.dispatch(&lease, id), Err(PUBLISH));
             assert!(
                 fired.load(Ordering::SeqCst),
                 "the private read landed after the lookup"
+            );
+            let behind = behind.lock().unwrap().take();
+            let behind = behind.expect("the peer's read took its snapshot");
+            assert_eq!(
+                snapshot(world.observer()),
+                behind,
+                "the raced resend writes nothing behind the peer's read"
+            );
+            assert_eq!(
+                world.caller().commits(),
+                commits,
+                "the raced resend commits nothing"
+            );
+            log.push(Call {
+                handle: "rig",
+                verb: "lookup",
+                operation: id,
+                payload: vec![],
+            });
+            assert_eq!(
+                rig.destination.log(),
+                log,
+                "the raced resend's one destination call is its lookup"
             );
             assert_eq!(world.facts(lease.task), (true, true));
             assert_eq!(rig.operation(id).state, OperationState::Dispatched);
