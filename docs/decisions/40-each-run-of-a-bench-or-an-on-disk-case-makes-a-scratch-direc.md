@@ -1,8 +1,13 @@
 # Each run of a bench or an on-disk case makes a scratch directory that is new
 Area: Workspace
 
-Each run of the benches `bytes_per_event` and `hot_bytes`, and each on-disk case of the package `tod`, makes its
-scratch directory with `stores::Scratch::new(root, name)` under the build's scratch root, `CARGO_TARGET_TMPDIR`.
+Each run of the benches `bytes_per_event` and `hot_bytes`, and each on-disk case of the package `tod` that keeps
+stores (those of `tests/mix.rs` and `tests/acceptance.rs`), makes its scratch directory with
+`stores::Scratch::new(root, name)` under the build's scratch root, `CARGO_TARGET_TMPDIR`, as the unit cases of the
+module `stores` make theirs under the test binary's directory; the cases of `crates/tod/tests/decisions.rs` and
+`crates/tod/tests/publisher.rs`, which keep no store, follow the same rule by their own calls: where one of them
+makes a directory, it makes it under `CARGO_TARGET_TMPDIR` with a new name that holds the process id and the time,
+through `fs::create_dir`, which fails where the name exists, and removes what it made by name.
 The directory's name is the given name, which holds the measure and the seed (`hot_bytes-0`, `bytes_per_event-0`)
 or the case (`mix-<case>`, and `prompt-rebuilt-exactly-on-disk-<seed>` for the acceptance case), followed by the
 process id, the time in nanoseconds since the epoch and a count that rises with each call in the process.

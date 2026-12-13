@@ -219,12 +219,16 @@ impl Scratch {
     /// `new` returns `InvalidInput` where the name with its suffix is more than one plain path component, and
     /// the error of the clock reading, of resolving `root` or of making the directory.
     pub fn new(root: &Path, name: &str) -> io::Result<Self> {
-        let root = resolve(root)?;
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         let nanos = since.map_err(io::Error::other)?.as_nanos();
         let count = MADE.fetch_add(1, Ordering::Relaxed);
         let name = format!("{name}-{}-{nanos}-{count}", std::process::id());
-        if Path::new(&name).file_name() != Some(name.as_ref()) {
+        Self::at(root, &name)
+    }
+
+    pub(crate) fn at(root: &Path, name: &str) -> io::Result<Self> {
+        let root = resolve(root)?;
+        if Path::new(name).file_name() != Some(name.as_ref()) {
             return Err(ErrorKind::InvalidInput.into());
         }
         let dir = root.join(name);
@@ -357,6 +361,57 @@ mod tests {
         assert_eq!(refused, Some(ErrorKind::NotADirectory), "a link is refused");
         assert_eq!(mode(&target), 0o750, "the link's target keeps its mode");
         case.remove(&[file, link], &[target, case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn a_name_that_exists_is_refused_and_kept() {
+        let case = scratch("exists");
+        let held = case.path().join("held");
+        let file = held.join("file");
+        DirBuilder::new()
+            .mode(0o750)
+            .create(&held)
+            .expect("a directory at the name");
+        fs::set_permissions(&held, Permissions::from_mode(0o750)).expect("the mode is set");
+        File::create_new(&file)
+            .and_then(|mut made| made.write_all(b"kept"))
+            .expect("a file in the directory");
+        let names = |dir: &Path| {
+            let listed = fs::read_dir(dir).expect("the directory lists");
+            let mut names: Vec<_> = listed
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let identity = |path: &Path| {
+            let found = fs::symlink_metadata(path).expect("the directory reads");
+            (found.dev(), found.ino(), found.mode() & 0o7777)
+        };
+        let before = identity(&held);
+        assert_eq!(mode(case.path()), 0o700, "the root is owner-only");
+        let refused = Scratch::at(case.path(), "held")
+            .err()
+            .map(|error| error.kind());
+        assert_eq!(refused, Some(ErrorKind::AlreadyExists), "the name exists");
+        assert_eq!(
+            identity(&held),
+            before,
+            "the directory keeps its inode and mode"
+        );
+        assert_eq!(names(&held), ["file"], "the directory keeps its one entry");
+        assert_eq!(
+            fs::read(&file).ok(),
+            Some(b"kept".to_vec()),
+            "the file keeps its bytes"
+        );
+        assert_eq!(
+            names(case.path()),
+            ["held"],
+            "nothing else is made beneath the root"
+        );
+        case.remove(&[file], &[held, case.path().to_path_buf()])
             .expect("the case's names are removed");
     }
 
