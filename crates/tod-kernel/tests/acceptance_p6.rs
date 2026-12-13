@@ -843,6 +843,35 @@ mod acceptance {
                 "the restored grant serves the read"
             );
             assert_eq!(world.facts(revoked), (false, true));
+
+            let overlapped = world.clean_task();
+            let narrowed = rig.scope_record(rig.scope, None, &[rig.scope]);
+            let narrow = peer_put(rig, Record::Scope(narrowed));
+            let (handoff, fired) = (Handoff::new(), Arc::new(AtomicBool::new(false)));
+            let (hand, peer_view, flag) = (handoff.clone(), rig.worker_store(), fired.clone());
+            world.store.after_get(private.clone(), move || {
+                narrow();
+                hand.hand(&peer_view);
+                flag.store(true, Ordering::SeqCst);
+            });
+            let call = || world.kernel().read(overlapped, &private);
+            assert_refused_after_hook(observer, caller, &rig.destination, &handoff, READ, call);
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "the revoking commit landed after the pass read the private row"
+            );
+            assert_eq!(
+                world.facts(overlapped),
+                (false, false),
+                "a pass whose scope row moved stores no fact"
+            );
+            world.put_scope(rig.scope, None, &[world.home(), world.far()], true);
+            assert_eq!(
+                world.kernel().read(overlapped, &private),
+                Ok(rig.row(&private).into_record()),
+                "the restored grant serves the read"
+            );
+            assert_eq!(world.facts(overlapped), (false, true));
         }
 
         #[test]
