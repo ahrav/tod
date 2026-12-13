@@ -29,6 +29,8 @@ mod source_text;
 #[path = "../../tests/support/nested_panic.rs"]
 mod nested;
 
+mod defining_commit;
+
 type Stepped = Result<Did, crate::report::Failure>;
 
 /// A role step of a test's own.

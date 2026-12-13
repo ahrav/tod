@@ -1020,11 +1020,19 @@ impl Engine for Run {
         };
         let delivery = matches!(verb, Some(Verb::Dispatch(_))) && call.method == Method::Deliver;
         let cancel_planned = delivery && lease.is_some_and(|lease| self.cancel_planned(lease.task));
+        let puts: &[Key] = match &call.keys {
+            Keys::Puts(puts) => puts,
+            _ => &[],
+        };
         let from_intended = match verb {
-            Some(Verb::Dispatch(operation)) if call.method == Method::Commit => matches!(
-                self.world.read(&Key::Operation(*operation)),
-                Some(Record::Operation(held)) if held.state == OperationState::Intended
-            ),
+            Some(Verb::Dispatch(operation))
+                if call.method == Method::Commit && puts.contains(&Key::Operation(*operation)) =>
+            {
+                matches!(
+                    self.world.read(&Key::Operation(*operation)),
+                    Some(Record::Operation(held)) if held.state == OperationState::Intended
+                )
+            }
             _ => false,
         };
         let now = self.world.store_time();
@@ -1095,7 +1103,9 @@ impl Engine for Run {
         }
         let positions = self.positions(call);
         let predecessor = match verb {
-            Some(Verb::Claim(task)) if call.method == Method::Commit => {
+            Some(Verb::Claim(task))
+                if call.method == Method::Commit && puts.contains(&Key::Task(*task)) =>
+            {
                 self.world.task(*task).and_then(|held| held.lease_holder)
             }
             _ => None,
@@ -1142,7 +1152,9 @@ impl Engine for Run {
             _ => &[],
         };
         let claimed = match verb {
-            Some(Verb::Claim(task)) if applied => self.world.task(*task),
+            Some(Verb::Claim(task)) if applied && puts.contains(&Key::Task(*task)) => {
+                self.world.task(*task)
+            }
             _ => None,
         };
         let done = lease_task

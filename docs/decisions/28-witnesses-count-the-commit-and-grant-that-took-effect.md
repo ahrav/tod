@@ -21,3 +21,12 @@ the crash budget and the last-live-slot rule hold. A failure in a nested step ca
 A clock move before that failure still lands `delay`. An `ApplyAndFail` commit still lands `duplicate` only
 on an applied adapter outcome. For a standalone call to `FaultPlan::at_call`, selecting and using the grant
 are one action.
+
+The engine takes a verb's defining commit from the commit's put keys, since the mark and the method alone also
+fit an earlier commit inside the same mark. Episode 2's trigger for `dispatch`, the commit that moves the
+operation from `Intended` (`26-how-each-episode-meets-its-trigger.md`), is met at a commit whose puts hold the
+marked operation's key while the store holds that operation `Intended`; the trigger reads no fence, so a mark
+that carries none still meets it. A claim's commit is the one whose puts hold the marked task's key: the engine
+reads the replaced holder just before that commit and records the task's first claim behind it, so row 9 and
+episode 3's first holder follow the commit that claims. A kernel that makes a further commit inside `dispatch`
+or `claim` ahead of that one meets the episode at its send mark and keeps its first claim's token.
