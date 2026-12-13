@@ -194,9 +194,7 @@ impl Holder<'_> {
     }
 }
 
-/// What the plan reads at one port call of a live slot, as plain values the engine supplies. After `stop` the
-/// plan reads `slot` and `stack` alone, and the engine fills the holder's stored fields, `cancel_planned`,
-/// `from_intended` and `instants` with no store read.
+/// What the plan reads at one port call of a live slot, as plain values the engine supplies.
 #[derive(Debug, Clone, Copy)]
 pub struct CallContext<'a> {
     pub slot: SlotId,
@@ -276,8 +274,6 @@ fn index(value: u64) -> usize {
     usize::try_from(value).expect("a draw below a small bound fits in usize")
 }
 
-/// The slot of a slot number.
-///
 /// # Panics
 ///
 /// Where `index` does not fit in `u16`.

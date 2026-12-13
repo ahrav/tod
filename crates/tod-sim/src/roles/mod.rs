@@ -142,9 +142,7 @@ pub fn rows(snapshot: &Snapshot, task: &Task, planned: &PlannedTask) -> Vec<RowS
 
 /// Runs `act`, which returns the class of its verb's error, unless the memory holds `attempt` on the current
 /// state. The memory holds `attempt` where `act` changed nothing, and after `Contended` with the state the
-/// attempt ended on, marked as answered `Contended`, which the engine reads at the run's end. A state change by
-/// any slot makes `attempt` eligible to run again, and an answer other than `Contended` that changed the state
-/// drops it from the memory.
+/// attempt ended on. A state change by any slot makes `attempt` eligible to run again.
 ///
 /// # Errors
 ///

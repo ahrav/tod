@@ -18,7 +18,8 @@ pub const PER_WAIT_ROW: u32 = 31;
 pub const PER_EFFECT_ROW: u32 = 20;
 /// The liveness bound's port calls for each arrival, where the scenario plans no task.
 pub const PER_ARRIVAL: u32 = 6;
-/// The arrivals counted for each source that receives one, where the scenario plans no task.
+/// For a taskless scenario, each source that receives an arrival contributes `MIN_ARRIVALS` to the aggregate
+/// arrival floor.
 pub const MIN_ARRIVALS: usize = 2;
 
 fn times(count: usize, each: u32) -> u32 {
@@ -27,10 +28,10 @@ fn times(count: usize, each: u32) -> u32 {
         .saturating_mul(each)
 }
 
-/// `bound` returns the liveness phase's port-call budget, twice a sum. Where `expected` plans a task the sum
-/// takes `PER_TASK` for each task, `PER_WAIT_ROW` for each wait row and `PER_EFFECT_ROW` for each effect row,
-/// and the arrivals count for nothing. Else it takes `PER_ARRIVAL` for each of `arrivals`, and for
-/// `MIN_ARRIVALS` on each of the `sources` that receive one at least, one source counted where none does.
+/// `bound` doubles the base port-call budget for the liveness phase. For a nonempty `expected.tasks`, the base is
+/// `PER_TASK` per task, `PER_WAIT_ROW` per wait row, and `PER_EFFECT_ROW` per effect row. For an empty
+/// `expected.tasks`, the base is `PER_ARRIVAL` times the greater of `arrivals` and
+/// `MIN_ARRIVALS.saturating_mul(sources.max(1))`.
 #[must_use]
 pub fn bound(expected: &ExpectedWork, arrivals: usize, sources: usize) -> u32 {
     let sum = if expected.tasks.is_empty() {
@@ -49,7 +50,7 @@ pub fn bound(expected: &ExpectedWork, arrivals: usize, sources: usize) -> u32 {
     sum.saturating_mul(2)
 }
 
-/// `next_move` targets one millisecond past the earliest supplied instant at or after `now`, and `u64::MAX` for
+/// `next_move` targets one millisecond past the earliest supplied instant at or after `now`, or `u64::MAX` for
 /// an instant at `u64::MAX`. It returns `None` when all instants precede `now` or the target is not past `now`.
 fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
     let nearest = instants.iter().filter(|at| **at >= now).min()?;
@@ -64,9 +65,7 @@ fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
 /// `Cancelled` stores a lease expiry, or an `Open` wait a deadline, that the store's time has not passed, the
 /// store clock moves one millisecond past the nearest, which also starts another round; else the phase ends.
 /// `fail_at_bound` checks the phase's spend against its bound at every port call that reaches the engine and
-/// after every step. A run that ends with an attempt whose last answer was `Contended` and
-/// that nothing has moved since fails as `not-live`. With the oracle on, the end conditions run once on the
-/// final snapshot.
+/// after every step. With the oracle on, the end conditions run once on the final snapshot.
 pub(crate) fn run(engine: &Run) {
     if engine.failed() {
         return;
@@ -122,10 +121,7 @@ fn yes(changed: bool) -> &'static str {
     if changed { "yes" } else { "no" }
 }
 
-/// `true` where the run has failed. In the liveness phase it first fails the run with `liveness-bound` where
-/// the phase's port calls, with each role step that acted with no port call, reached the bound. The engine
-/// asks it at every port call before the call reaches its adapter, so the call at the bound is answered with a
-/// crash and reaches no adapter.
+/// In the liveness phase, each port call costs one unit.
 pub(crate) fn fail_at_bound(engine: &Run) -> bool {
     if engine.failed() {
         return true;
@@ -149,8 +145,7 @@ pub(crate) fn fail_at_bound(engine: &Run) -> bool {
     true
 }
 
-/// Fails the run with `id`. With the oracle on, the end conditions run once on the final snapshot: their
-/// premise and accepted counts join the report and their violation joins `detail`.
+/// With the oracle enabled, the end conditions run once on the final snapshot.
 fn conclude(engine: &Run, id: FailureId, mut detail: String) {
     let Some(mut verdict) = engine.verdict() else {
         engine.fail(Failure { id, detail });
@@ -190,14 +185,12 @@ mod tests {
             PlannedTask::new(vec![row(wait()), row(RowKind::Effect(to(0)))], false),
             PlannedTask::new(vec![row(RowKind::Effect(to(1)))], true),
         ]);
-        // 2 * (2 * 8 + 1 * 31 + 2 * 20): the arrivals do not count where tasks are planned.
         assert_eq!(bound(&plan, 3, 1), 174);
         assert_eq!(bound(&plan, 40, 2), 174);
         let swapped = ExpectedWork::new(vec![PlannedTask::new(
             vec![row(wait()), row(wait()), row(RowKind::Effect(to(0)))],
             false,
         )]);
-        // 2 * (8 + 2 * 31 + 20).
         assert_eq!(bound(&swapped, 0, 0), 180);
         let none = ExpectedWork::new(Vec::new());
         assert_eq!(bound(&none, 5, 1), 60, "2 * 5 * 6");

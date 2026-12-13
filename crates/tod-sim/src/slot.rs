@@ -237,23 +237,23 @@ impl SlotContext {
             .is_some_and(|(stamp, _)| *stamp == self.stamp())
     }
 
-    /// Holds `attempt` on `stamp` after an answer other than `Contended`.
+    /// Holds `attempt` on `stamp`, unmarked, after an answer other than `Contended`.
     pub fn remember(&mut self, attempt: Attempt, stamp: Stamp) {
         self.memory.insert(attempt, (stamp, false));
     }
 
-    /// Holds `attempt` on `stamp` after the answer `Contended`.
+    /// Holds `attempt` on `stamp`, marked, after the answer `Contended`.
     pub fn remember_contended(&mut self, attempt: Attempt, stamp: Stamp) {
         self.memory.insert(attempt, (stamp, true));
     }
 
-    /// Drops `attempt` from the memory, so the slot may make it again.
+    /// Drops `attempt` from the memory, so the slot may make the attempt again.
     pub fn forget(&mut self, attempt: Attempt) {
         self.memory.remove(&attempt);
     }
 
-    /// The attempts that the memory holds on the current state after the answer `Contended`, in key order: the
-    /// last answer of each was `Contended`, and nothing has moved since.
+    /// The memory returns attempts whose last answer was `Contended` and whose stored stamp matches the current
+    /// stamp.
     pub fn held_contended(&self) -> Vec<Attempt> {
         let now = self.stamp();
         let held = self

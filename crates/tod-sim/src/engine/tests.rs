@@ -174,7 +174,7 @@ fn every_seed_of_the_pump_scenario_passes_refills_a_crashed_slot_and_ends_with_e
             .iter()
             .position(|d| d.kind == KIND_STOP)
             .unwrap_or(records.len());
-        // A refill at the stop runs in the liveness phase, which draws no pick.
+        // A refill at the stop runs in the liveness phase.
         for (at, refill) in records[..stop]
             .iter()
             .enumerate()
@@ -786,8 +786,6 @@ fn the_bound_names_a_completed_round_that_wrote_apart_from_the_round_in_progress
 
 #[test]
 fn the_bound_names_the_last_completed_round_and_not_an_earlier_one_that_wrote() {
-    // Round 1 stores the arrival and claims its task, round 2 writes nothing and ends with a clock move, and
-    // round 3 acts without end. One planned task gives the phase a bound of 2 * (8 + 31) port calls.
     let row = tod_core::predicates::Row::new(
         tod_core::records::DeliveryId::new(
             source(0),
@@ -860,7 +858,6 @@ fn an_idle_liveness_round_moves_the_store_clock_past_each_nearest_instant_until_
     passed(&report);
     let moves = clock_moves(&report);
     let start = super::STORE_START.as_millis();
-    // The cursors' staleness bounds stand at 60 000 ms past the start, which the liveness phase does not read.
     let (expiry, deadline) = (start + tod_core::verbs::LEASE_TERM_MS, start + 45_000);
     assert_eq!(
         moves,
@@ -1235,7 +1232,7 @@ fn a_verb_that_keeps_calling_stops_at_the_liveness_bound() {
                 }
                 Ok(())
             });
-            // The adapter's own state after the verb: the version of source 1's stored cursor.
+            // The version comes from source 1's stored cursor after the adapter executes the verb.
             let store = ctx.world().host().record_store();
             let cursor = store.get(&tod_core::records::Key::SourceCursor(source(1)));
             *hold(&seen, "version") = cursor.ok().flatten().map(|row| row.version());
@@ -1254,7 +1251,8 @@ fn a_verb_that_keeps_calling_stops_at_the_liveness_bound() {
         let counted = report.premises.get("end_intake").copied();
         assert_eq!(counted, (oracle == Oracle::On).then_some(2), "{oracle:?}");
         let stored = hold(&version, "version").expect("the cursor of source 1 is stored");
-        // The fixture stores the cursor at version 1, and each empty intake of six port calls commits it once.
+        // The cursor starts at version 1. Each six-call empty intake commits it once, so 24 calls bring it to
+        // version 5.
         assert_eq!(
             stored, 5,
             "the store applied the commits of 24 port calls and none past them"
@@ -1303,7 +1301,7 @@ fn a_lease_expiry_at_the_store_time_moves_the_clock_past_it() {
             drawn_crashes: false,
             ..profile(&[])
         },
-        // The wait's deadline falls one millisecond ahead of the lease's expiry, so the first move lands on it.
+        // The wait deadline and lease expiry are one millisecond apart.
         ..scenario(vec![vec![pump(), keeper(lease - 1)]], one_arrival())
     };
     let report = run(scenario, CASE, 0, Oracle::Off);
@@ -1465,7 +1463,7 @@ fn a_slot_crashed_at_the_fault_bound_is_refilled_at_the_stop_and_works_in_the_li
         );
         (report, seen.map(|seen| hold(&seen, "seen").clone()))
     };
-    // Seed 77 is the first of 0 to 3999 whose fault phase ends at its bound with a slot crashed.
+    // Seed 77 is the first of seeds 0 to 3999 whose fault phase ends at its bound with a slot crashed.
     let seed = 77;
     let (report, seen) = case(seed);
     passed(&report);

@@ -99,8 +99,7 @@ pub enum FailureId {
         clauses: Vec<String>,
     },
     LivenessBound,
-    /// At the run's end a slot's memory holds an attempt whose last answer was `Contended`, and nothing has moved
-    /// since.
+    /// At the run's end, a slot retains an attempt whose last answer was `Contended`.
     NotLive,
     DeadSlotBound,
     UnclassifiedError,
@@ -129,7 +128,7 @@ pub struct Failure {
 
 /// The oracle observes the run. For a run that satisfies the oracle checks, both settings produce the same trace
 /// digest and witness counters. `sweep` checks that equality at one seed per case. The switch turns off the
-/// predicates, the call rules and the end conditions alone: every other failure, such as a bound, a panic,
+/// predicates, the call rules and the end conditions alone; every other failure, such as a bound, a panic,
 /// `not-live` or an unclassified error of a role step, fails a run with the oracle off too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Oracle {

@@ -347,7 +347,6 @@ impl Run {
         self.liveness_bound
     }
 
-    /// `true` in the liveness phase.
     pub(crate) fn in_liveness(&self) -> bool {
         self.core().phase == Phase::Liveness
     }
