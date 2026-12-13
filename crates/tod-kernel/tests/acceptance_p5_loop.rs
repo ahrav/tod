@@ -1,0 +1,986 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::record_store::RecordStore as _;
+use tod_core::ports::record_store::{CommitError, PageLimit, Record};
+use tod_core::ports::runner::{
+    FailedCall, InMemoryRunner, RunEnd, RunEvent, RunPoll, Runner, Submitted,
+};
+use tod_core::records::{
+    CompartmentId, ContentHash, CorrelationId, EffectKind, EventStatus, Key, Note, NoteId,
+    OperationState, Scope, ScopeId, SourceCursor, SourceId, TaskId, TaskState, Timestamp,
+    WaitState,
+};
+use tod_core::run::{RunRefusal, RunReply, RunRequest};
+use tod_core::verbs::{EffectRequest, HealthState, LEASE_TERM_MS, StepEnd};
+use tod_kernel::{
+    DenialKind, EndCause, KernelError, PassKind, RequestKind, RunLimits, Turn, Worker, WorkerPass,
+};
+
+#[path = "support/script.rs"]
+mod script;
+mod support;
+
+use script::{Role, Step};
+use support::*;
+
+const LONG: u64 = 600_000;
+
+struct Fixture {
+    rig: Rig,
+    store: Arc<Hooked>,
+    runner: Arc<InMemoryRunner>,
+    logged: Arc<Logged>,
+    worker: Worker,
+}
+
+impl Fixture {
+    /// `skew` offsets the worker's initial clock from `START` in milliseconds. `extra` names sources that the
+    /// fixture registers beside the rig's.
+    fn new(limits: RunLimits, skew: i64, extra: &[&str]) -> Self {
+        let rig = Rig::new();
+        let mut sources = vec![rig.source.clone()];
+        for name in extra {
+            let source = SourceId::new(name).unwrap();
+            let compartment = CompartmentId::of(rig.scope);
+            let cursor = SourceCursor::new(
+                source.clone(),
+                STALE_AFTER_MS,
+                rig.scope,
+                compartment,
+                rig.at(),
+            );
+            rig.put(Record::SourceCursor(cursor));
+            sources.push(source);
+        }
+        let store = Hooked::over(rig.worker_store());
+        let own = rig.ports.worker();
+        let at = START.checked_add_signed(skew).unwrap();
+        own.clock().set(Timestamp::from_millis(at));
+        let destination = rig.destination.sharing("worker", vec![]);
+        let mut ports = own.ports();
+        ports.record_store = store.clone();
+        ports.destination = destination.clone();
+        let runner = Arc::new(InMemoryRunner::default());
+        let logged = Arc::new(Logged {
+            inner: runner.clone(),
+            submits: Mutex::new(vec![]),
+        });
+        let worker = Worker::new(ports, logged.clone(), sources, limits).unwrap();
+        Self {
+            rig,
+            store,
+            runner,
+            logged,
+            worker,
+        }
+    }
+
+    /// Subsequent submissions use `role(task)` and the same `seed`.
+    fn play(&self, seed: u64, role: impl Fn(TaskId) -> Role + Send + Sync + 'static) {
+        let make = move |task| script::peer(role(task), seed);
+        self.runner.on_submit(Box::new(make));
+    }
+
+    fn pass(&mut self) -> WorkerPass {
+        self.worker.pass()
+    }
+
+    fn did(&mut self) -> PassKind {
+        self.pass().did
+    }
+
+    fn at(&self, millis: u64) {
+        self.rig
+            .observer()
+            .set(Timestamp::from_millis(START + millis));
+    }
+
+    fn now(&self) -> u64 {
+        self.rig.observer().now().unwrap().as_millis()
+    }
+
+    fn task(&self, key: &str) -> TaskId {
+        let event = self.rig.take_in(arrival(key));
+        self.rig.kernel.bind(event).unwrap().expect("a new task")
+    }
+
+    fn run(&self) -> CorrelationId {
+        *self.runner.runs().last().expect("an accepted run")
+    }
+
+    fn log(&self) -> Vec<RunEvent> {
+        self.runner.log(self.run())
+    }
+
+    fn reply(&self, seq: u64) -> RunReply {
+        let log = self.log();
+        let found = log.into_iter().find_map(|event| match event {
+            RunEvent::Answered(n, reply) if n == seq => Some(reply),
+            _ => None,
+        });
+        found.unwrap_or_else(|| panic!("no answer to request {seq}"))
+    }
+
+    fn submits(&self) -> Vec<CorrelationId> {
+        locked(&self.logged.submits).clone()
+    }
+
+    /// `start` returns the store time of the claim pass, which precedes the start pass.
+    fn start(&mut self) -> u64 {
+        assert_eq!(self.did(), PassKind::Claimed);
+        let granted = self.now();
+        assert_eq!(self.did(), PassKind::Started);
+        granted
+    }
+
+    fn expiry(&self, task: TaskId) -> u64 {
+        let expiry = self.rig.task(task).0.lease_expires_at;
+        expiry.expect("a leased task").as_millis()
+    }
+
+    fn listed(&self, task: TaskId) -> bool {
+        let work = self.rig.kernel.next_work(PageLimit::MAX).unwrap();
+        work.claimable.contains(&task)
+    }
+
+    /// A `Running` task becomes claimable 1 ms after its lease expires.
+    fn listed_past_expiry(&self, task: TaskId) {
+        assert_eq!(self.rig.task(task).0.state, TaskState::Running);
+        let expiry = self.expiry(task);
+        self.at(expiry - START);
+        assert!(!self.listed(task), "the task stands unlisted at its expiry");
+        self.at(expiry + 1 - START);
+        assert!(self.listed(task), "the task is listed 1 ms past its expiry");
+    }
+
+    /// The new scope alone reads the note's compartment.
+    fn foreign_note(&self) -> Key {
+        let scope = ScopeId::mint(self.rig.at(), self.rig.draw()).unwrap();
+        self.rig
+            .put(Record::Scope(self.rig.scope_record(scope, None, &[scope])));
+        let id = NoteId::mint(self.rig.at(), self.rig.draw()).unwrap();
+        let body = ContentHash::of(b"a foreign note");
+        let note = Note::new(id, body, scope, CompartmentId::of(scope), self.rig.at());
+        self.rig.put(Record::Note(note));
+        Key::Note(id)
+    }
+}
+
+/// `submits` includes run ids from failed `submit` calls.
+struct Logged {
+    inner: Arc<InMemoryRunner>,
+    submits: Mutex<Vec<CorrelationId>>,
+}
+
+impl Runner for Logged {
+    fn submit(&self, run: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
+        locked(&self.submits).push(run);
+        self.inner.submit(run, task)
+    }
+
+    fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
+        self.inner.poll(run)
+    }
+
+    fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError> {
+        self.inner.answer(run, seq, reply)
+    }
+
+    fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
+        self.inner.stop(run)
+    }
+}
+
+fn limits(turns: u32, deadline_ms: u64, page: u64) -> RunLimits {
+    let page = PageLimit::new(usize::try_from(page).unwrap()).unwrap();
+    RunLimits::new(turns, deadline_ms, page)
+}
+
+fn turn(did: PassKind, request: RequestKind) -> Turn {
+    match did {
+        PassKind::Relayed(turn) if turn.request == request => turn,
+        other => panic!("a pass relays a {request:?} request, got {other:?}"),
+    }
+}
+
+fn effect(kind: &str) -> Step {
+    let kind = EffectKind::new(kind).unwrap();
+    Step::Effect {
+        kind,
+        destination: tracker(),
+    }
+}
+
+fn finisher() -> Role {
+    Role::once(vec![
+        Step::Ask(RunRequest::WakeContext),
+        Step::Handle(StepEnd::Finish),
+    ])
+}
+
+fn reader(key: Key) -> Role {
+    Role::looping(vec![Step::Ask(RunRequest::Read(key))])
+}
+
+fn first_then(
+    first: impl Fn(TaskId) -> Role + Send + Sync + 'static,
+    then: Role,
+) -> impl Fn(TaskId) -> Role + Send + Sync + 'static {
+    let runs = AtomicUsize::new(0);
+    move |task| match runs.fetch_add(1, Ordering::SeqCst) {
+        0 => first(task),
+        _ => then.clone(),
+    }
+}
+
+mod acceptance {
+    mod p5 {
+        use super::super::*;
+
+        #[test]
+        fn worker_walks_the_wake_path() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "worker_walks_the_wake_path");
+            let page = stream.between(4, 16);
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let task = fx.task("held");
+            let killed = Hooked::over(fx.rig.worker_store());
+            let handle = fx.rig.destination.sharing("earlier", vec![]);
+            let earlier = kernel_of(&fx.rig, killed.clone(), handle);
+            let lease = earlier.claim(task).unwrap();
+            let kind = EffectKind::new("held").unwrap();
+            let request = EffectRequest::new(kind, tracker(), b"held".to_vec());
+            let held = earlier.request_effect(&lease, request).unwrap();
+            let records = killed.records();
+            records.kill_after(records.commits() + 1);
+            assert_eq!(
+                earlier.dispatch(&lease, held),
+                Err(KernelError::Unavailable)
+            );
+            assert!(records.killed(), "the kill refused the outcome commit");
+            assert_eq!(fx.rig.operation(held).state, OperationState::Dispatched);
+
+            let listed = Arc::new(Mutex::new(Vec::new()));
+            let (seen, runner) = (listed.clone(), fx.runner.clone());
+            fx.store.record_commits(move |transaction| {
+                let confirms = transaction.puts().iter().any(|put| {
+                    matches!(put.record(), Record::Operation(operation)
+                        if operation.id == held && operation.state == OperationState::Confirmed)
+                });
+                if confirms {
+                    locked(&seen).push(runner.runs().len());
+                }
+            });
+            let steps = vec![
+                Step::Ask(RunRequest::WakeContext),
+                effect("send"),
+                effect("send"),
+                Step::Handle(StepEnd::Finish),
+            ];
+            fx.play(seed, move |_| Role::once(steps.clone()));
+            fx.at(lease.expires_at.as_millis() + 1 - START);
+            fx.start();
+            assert_eq!(
+                *locked(&listed),
+                [0],
+                "reconcile_task confirms the held write before submit"
+            );
+            assert_eq!(turn(fx.did(), RequestKind::WakeContext).refused, None);
+            let RunReply::WakeContext(context) = fx.reply(1) else {
+                panic!("request 1 is answered with the wake context");
+            };
+            let shown = context.operations.iter().find(|row| row.id == held);
+            assert_eq!(shown.map(|row| row.state), Some(OperationState::Confirmed));
+
+            assert!(turn(fx.did(), RequestKind::RequestEffect).dispatched);
+            let RunReply::Effect(sent, OperationState::Confirmed) = fx.reply(2) else {
+                panic!(
+                    "the requested effect is sent and confirmed: {:?}",
+                    fx.reply(2)
+                );
+            };
+            assert!(!turn(fx.did(), RequestKind::RequestEffect).dispatched);
+            assert_eq!(
+                fx.reply(3),
+                RunReply::Effect(sent, OperationState::Confirmed)
+            );
+            let sends = fx.rig.ports.destination().sends(&tracker());
+            assert_eq!(
+                sends.iter().filter(|id| **id == sent).count(),
+                1,
+                "one send"
+            );
+            let writes = fx.rig.ports.destination().writes(&tracker());
+            let write = writes
+                .iter()
+                .find(|write| write.operation_id() == sent)
+                .unwrap();
+            let (first, second) = (script::payload(seed, 1), script::payload(seed, 2));
+            assert_ne!(first, second, "the second ask carries other bytes");
+            assert_eq!(
+                write.payload(),
+                &first[..],
+                "the write holds the first bytes"
+            );
+            assert_eq!(fx.did(), PassKind::Ended(EndCause::Finished));
+            assert_eq!(fx.rig.task(task).0.state, TaskState::Done);
+
+            let lost = fx.task("lost");
+            let steps = vec![
+                Step::Ask(RunRequest::WakeContext),
+                effect("lost"),
+                effect("lost"),
+            ];
+            fx.play(
+                seed,
+                first_then(move |_| Role::once(steps.clone()), finisher()),
+            );
+            fx.start();
+            turn(fx.did(), RequestKind::WakeContext);
+            fx.rig.ports.destination().lose_next_response();
+            assert!(turn(fx.did(), RequestKind::RequestEffect).dispatched);
+            let RunReply::Effect(unknown, OperationState::Unknown) = fx.reply(2) else {
+                panic!("a lost response is replied as Unknown: {:?}", fx.reply(2));
+            };
+            assert!(!turn(fx.did(), RequestKind::RequestEffect).dispatched);
+            assert_eq!(
+                fx.reply(3),
+                RunReply::Effect(unknown, OperationState::Unknown)
+            );
+            let sends = fx.rig.ports.destination().sends(&tracker());
+            assert_eq!(
+                sends.iter().filter(|id| **id == unknown).count(),
+                1,
+                "one send"
+            );
+            assert_eq!(fx.did(), PassKind::Ended(EndCause::PeerGone));
+            fx.listed_past_expiry(lost);
+            fx.start();
+            turn(fx.did(), RequestKind::WakeContext);
+            let RunReply::WakeContext(context) = fx.reply(1) else {
+                panic!("the next wake's request 1 is answered with the wake context");
+            };
+            let shown = context.operations.iter().find(|row| row.id == unknown);
+            assert_eq!(shown.map(|row| row.state), Some(OperationState::Confirmed));
+            assert_eq!(fx.did(), PassKind::Ended(EndCause::Finished));
+        }
+
+        #[test]
+        fn relay_takes_one_request_at_a_time() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "relay_takes_one_request_at_a_time");
+            let page = stream.between(4, 16);
+            let waits = stream.between(1, 4);
+            let far = Timestamp::from_millis(START + 10 * LONG);
+            let mut steps = vec![Step::Ask(RunRequest::WakeContext)];
+            for _ in 0..waits {
+                for in_step in [false, true] {
+                    steps.push(Step::Wait {
+                        deadline: far,
+                        in_step,
+                    });
+                }
+            }
+            steps.push(Step::Handle(StepEnd::Park));
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let applied = Arc::new(AtomicUsize::new(0));
+            let counted = applied.clone();
+            fx.store.record_commits(move |transaction| {
+                if transaction
+                    .puts()
+                    .iter()
+                    .any(|put| matches!(put.record(), Record::Task(_) | Record::Wait(_)))
+                {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let role = Role::once(steps.clone());
+            fx.play(seed, move |_| role.clone());
+            let task = fx.task("one-at-a-time");
+            fx.start();
+            for (k, step) in (1..).zip(&steps) {
+                let before = applied.load(Ordering::SeqCst);
+                let did = fx.did();
+                let commits = applied.load(Ordering::SeqCst) - before;
+                let asked = fx
+                    .log()
+                    .iter()
+                    .filter(|event| matches!(event, RunEvent::Asked(_)))
+                    .count();
+                assert!(asked <= k, "{k} passes hand over at most {k} requests");
+                match step {
+                    Step::Wait { .. } => {
+                        assert!(matches!(did, PassKind::Relayed(_)), "{did:?}");
+                        assert_eq!(commits, 1, "a wait or a step is one applied transaction");
+                    }
+                    Step::Handle(_) => assert_eq!(did, PassKind::Ended(EndCause::Parked)),
+                    _ => assert_eq!(turn(did, RequestKind::WakeContext).refused, None),
+                }
+            }
+            let log = fx.log();
+            for (at, event) in log.iter().enumerate() {
+                if let RunEvent::Asked(n) = event
+                    && *n > 1
+                {
+                    let answered = matches!(&log[at - 1], RunEvent::Answered(m, _) if *m == n - 1);
+                    assert!(
+                        answered,
+                        "answer {} stands before hand-over {n}: {log:?}",
+                        n - 1
+                    );
+                }
+            }
+            assert_eq!(fx.rig.task(task).0.state, TaskState::Waiting);
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let applied = Arc::new(AtomicUsize::new(0));
+            let counted = applied.clone();
+            fx.store.record_commits(move |transaction| {
+                if transaction
+                    .puts()
+                    .iter()
+                    .any(|put| matches!(put.record(), Record::Task(_) | Record::Wait(_)))
+                {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let steps = vec![
+                Step::Ask(RunRequest::WakeContext),
+                Step::Wait {
+                    deadline: far,
+                    in_step: true,
+                },
+                Step::Hang,
+            ];
+            fx.play(seed, move |_| Role::once(steps.clone()));
+            fx.task("failed-answer");
+            fx.start();
+            turn(fx.did(), RequestKind::WakeContext);
+            fx.runner
+                .fail_next(FailedCall::Answer, PortErrorKind::Unavailable);
+            let before = applied.load(Ordering::SeqCst);
+            assert_eq!(fx.did(), PassKind::Ended(EndCause::AnswerFailed));
+            assert_eq!(
+                applied.load(Ordering::SeqCst) - before,
+                1,
+                "the step committed once"
+            );
+            let log = fx.log();
+            let answered = log
+                .iter()
+                .any(|event| matches!(event, RunEvent::Answered(2, _)));
+            assert!(!answered, "request 2 holds no answer: {log:?}");
+            let stops = log
+                .iter()
+                .filter(|event| **event == RunEvent::Stopped)
+                .count();
+            assert_eq!(stops, 1, "one stop");
+            for _ in 0..3 {
+                assert_eq!(fx.did(), PassKind::Idle);
+            }
+            assert_eq!(fx.log(), log, "no request of the run is handed over again");
+            assert_eq!(
+                applied.load(Ordering::SeqCst) - before,
+                1,
+                "no verb repeats"
+            );
+        }
+
+        #[test]
+        fn run_acts_as_the_task_of_its_lease() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "run_acts_as_the_task_of_its_lease");
+            let page = stream.between(4, 16);
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let other = fx.rig.leased_task("other");
+            let held = fx.rig.correlation();
+            let far = START + 10 * LONG;
+            let state = fx.rig.kernel.register_wait(&other, wait_on(held, far));
+            assert_eq!(state, Ok(WaitState::Open));
+            let rows = |fx: &Fixture| {
+                (
+                    fx.rig.row(&Key::Task(other.task)),
+                    fx.rig.row(&Key::Wait(held)),
+                )
+            };
+            let others = rows(&fx);
+            let denied = fx.foreign_note();
+            let cursor = Key::SourceCursor(fx.rig.source.clone());
+            let named = wait_on(held, far);
+            let in_step =
+                tod_core::verbs::Step::new(vec![], vec![named.clone()], vec![], StepEnd::Continue);
+            let steps = vec![
+                Step::Ask(RunRequest::Read(denied)),
+                Step::Ask(RunRequest::RegisterWait(named)),
+                Step::Ask(RunRequest::CommitStep(in_step)),
+                Step::Ask(RunRequest::Read(cursor.clone())),
+            ];
+            fx.play(seed, move |_| Role::once(steps.clone()));
+            fx.task("actor");
+            fx.start();
+
+            let read = turn(fx.did(), RequestKind::Read);
+            assert_eq!(read.refused, Some(KernelError::Denied(DenialKind::Read)));
+            assert!(matches!(fx.reply(1), RunReply::Refused(RunRefusal::Denied)));
+            for (seq, request) in [(2, RequestKind::RegisterWait), (3, RequestKind::CommitStep)] {
+                let before = snapshot(fx.rig.observer());
+                assert_eq!(
+                    turn(fx.did(), request).refused,
+                    None,
+                    "the relay calls no verb"
+                );
+                assert!(matches!(
+                    fx.reply(seq),
+                    RunReply::Refused(RunRefusal::WrongTask)
+                ));
+                assert_eq!(
+                    snapshot(fx.rig.observer()),
+                    before,
+                    "the store stands equal"
+                );
+            }
+
+            fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
+            let failed = fx.rig.kernel.intake(&fx.rig.source, 8);
+            assert_eq!(failed, Err(KernelError::SourceUnreadable));
+            let stored_failure = |fx: &Fixture| match fx.rig.row(&cursor).into_record() {
+                Record::SourceCursor(cursor) => cursor.last_failure.expect("a stored failure"),
+                other => panic!("{other:?} under a cursor key"),
+            };
+            let stored = stored_failure(&fx);
+            assert!(
+                !stored.reason().detail().is_empty(),
+                "the stored failure holds a text"
+            );
+            assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
+            let RunReply::Record(Record::SourceCursor(served)) = fx.reply(4) else {
+                panic!("the cursor is served: {:?}", fx.reply(4));
+            };
+            let crossed = served.last_failure.expect("the served failure");
+            assert_eq!(crossed.at(), stored.at());
+            assert_eq!(crossed.reason().kind(), stored.reason().kind());
+            assert_eq!(crossed.reason().detail(), "", "the detail stays home");
+            assert_eq!(stored_failure(&fx), stored, "the stored row keeps its text");
+            assert_eq!(fx.did(), PassKind::Ended(EndCause::PeerGone));
+            assert_eq!(rows(&fx), others, "the second task's rows stand equal");
+        }
+
+        #[test]
+        fn lease_is_renewed_by_the_stores_clock() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "lease_is_renewed_by_the_stores_clock");
+            let page = stream.between(4, 16);
+            let skew = i64::try_from(stream.between(1, 25_000)).unwrap();
+            let mut steps = Vec::new();
+            while steps.iter().sum::<u64>() <= 3 * LEASE_TERM_MS {
+                steps.push(stream.between(1_000, 10_000));
+            }
+            for skew in [skew, -skew] {
+                let mut fx = Fixture::new(limits(200, LONG, page), skew, &[]);
+                fx.play(seed, |_| Role::once(vec![Step::Hang]));
+                let task = fx.task("renewed");
+                let granted = fx.start() - START;
+                let held = fx.rig.task(task);
+                fx.at(granted + 9_999);
+                let early = fx.pass();
+                assert_eq!((early.renewed, early.did), (false, PassKind::Quiet));
+                assert_eq!(
+                    fx.rig.task(task),
+                    held,
+                    "the task keeps its expiry and version"
+                );
+                fx.at(granted + 10_000);
+                let due = fx.pass();
+                assert_eq!((due.renewed, due.did), (true, PassKind::Quiet));
+                let renewed = fx.rig.task(task).0;
+                assert_eq!(
+                    renewed.fencing_token, held.0.fencing_token,
+                    "the token stands"
+                );
+                assert_eq!(fx.expiry(task), fx.now() + LEASE_TERM_MS);
+                let second = fx.rig.other_worker();
+                for step in &steps {
+                    fx.at(fx.now() + step - START);
+                    assert_eq!(fx.did(), PassKind::Quiet);
+                    assert_eq!(second.claim(task), Err(KernelError::LeaseHeld));
+                }
+            }
+        }
+
+        #[test]
+        fn turn_cap_ends_a_looping_run() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "turn_cap_ends_a_looping_run");
+            let page = stream.between(4, 16);
+            let turns = u32::try_from(stream.between(2, 6)).unwrap();
+            for denied in [false, true] {
+                let mut fx = Fixture::new(limits(turns, LONG, page), 0, &[]);
+                let task = fx.task("looping");
+                let key = if denied {
+                    fx.foreign_note()
+                } else {
+                    Key::Task(task)
+                };
+                let looped = key.clone();
+                fx.play(
+                    seed,
+                    first_then(move |_| reader(looped.clone()), finisher()),
+                );
+                fx.start();
+                for _ in 0..turns {
+                    let read = turn(fx.did(), RequestKind::Read);
+                    assert_eq!(read.refused.is_some(), denied, "{read:?}");
+                }
+                let (before, reads) = (snapshot(fx.rig.observer()), fx.store.reads(&key));
+                assert_eq!(fx.did(), PassKind::Ended(EndCause::TurnCap));
+                assert_eq!(
+                    snapshot(fx.rig.observer()),
+                    before,
+                    "the store stands equal"
+                );
+                assert_eq!(
+                    fx.store.reads(&key),
+                    reads,
+                    "the request over the cap calls nothing"
+                );
+                let over = u64::from(turns) + 1;
+                let answered = fx
+                    .log()
+                    .iter()
+                    .any(|event| matches!(event, RunEvent::Answered(n, _) if *n == over));
+                assert!(!answered, "the request over the cap has no answer");
+                fx.listed_past_expiry(task);
+                fx.start();
+                turn(fx.did(), RequestKind::WakeContext);
+                assert_eq!(fx.did(), PassKind::Ended(EndCause::Finished));
+            }
+        }
+
+        #[test]
+        fn deadline_ends_a_run_by_the_stores_clock() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "deadline_ends_a_run_by_the_stores_clock");
+            let page = stream.between(4, 16);
+            let deadline = stream.between(2, 5_000);
+            let skew = i64::try_from(stream.between(1, 25_000)).unwrap();
+            for (hangs, skew) in [(false, skew), (false, -skew), (true, skew), (true, -skew)] {
+                let mut fx = Fixture::new(limits(200, deadline, page), skew, &[]);
+                let task = fx.task("deadline");
+                let read = Step::Ask(RunRequest::Read(Key::Task(task)));
+                let first = if hangs {
+                    Role::once(vec![read, Step::Hang])
+                } else {
+                    Role::looping(vec![read])
+                };
+                fx.play(seed, first_then(move |_| first.clone(), finisher()));
+                let started = fx.start() - START;
+                fx.at(started + deadline - 1);
+                turn(fx.did(), RequestKind::Read);
+                let asked = |fx: &Fixture| {
+                    fx.log()
+                        .iter()
+                        .filter(|event| matches!(event, RunEvent::Asked(_)))
+                        .count()
+                };
+                let handed = asked(&fx);
+                fx.at(started + deadline);
+                assert_eq!(fx.did(), PassKind::Ended(EndCause::Deadline));
+                assert_eq!(asked(&fx), handed, "the pass at the deadline polls nothing");
+                fx.listed_past_expiry(task);
+                fx.start();
+                turn(fx.did(), RequestKind::WakeContext);
+                assert_eq!(fx.did(), PassKind::Ended(EndCause::Finished));
+            }
+        }
+
+        #[test]
+        fn cancel_and_lost_lease_stop_the_peer() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "cancel_and_lost_lease_stop_the_peer");
+            let page = stream.between(4, 16);
+            let relayed = stream.between(1, 3);
+            for cancelled in [true, false] {
+                let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                let task = fx.task("stopped");
+                fx.play(seed, move |_| reader(Key::Task(task)));
+                let granted = fx.start() - START;
+                for _ in 0..relayed {
+                    turn(fx.did(), RequestKind::Read);
+                }
+                let second = fx.rig.other_worker();
+                if cancelled {
+                    fx.at(granted + LEASE_TERM_MS / 3);
+                    fx.rig.kernel.cancel_task(task).unwrap();
+                } else {
+                    fx.at(fx.expiry(task) + 1 - START);
+                    second.claim(task).unwrap();
+                }
+                let (log, rows) = (fx.log(), fx.rig.task(task));
+                let attempts = fx.store.commit_attempts().len();
+                let pass = fx.pass();
+                let cause = if cancelled {
+                    EndCause::Cancelled
+                } else {
+                    EndCause::LeaseLost
+                };
+                assert_eq!((pass.renewed, pass.did), (true, PassKind::Ended(cause)));
+                let after = fx.log();
+                assert_eq!(after[..log.len()], log[..]);
+                let tail = [RunEvent::Stopped, RunEvent::Ended(RunEnd::Stopped)];
+                assert_eq!(after[log.len()..], tail, "one stop, and no poll or reply");
+                assert_eq!(
+                    fx.rig.task(task),
+                    rows,
+                    "the end leaves the task's row as it stood"
+                );
+                let renewal = fx.store.commit_attempts().len() - attempts;
+                assert!(renewal <= 1, "renew alone runs: {renewal} commit attempts");
+            }
+        }
+
+        #[test]
+        fn unknown_submit_starts_one_peer() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "unknown_submit_starts_one_peer");
+            let page = stream.between(4, 16);
+            for form in [FailedCall::SubmitApplied, FailedCall::SubmitDropped] {
+                let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                let task = fx.task("unknown");
+                fx.play(seed, move |_| reader(Key::Task(task)));
+                assert_eq!(fx.did(), PassKind::Claimed);
+                fx.runner.fail_next(form, PortErrorKind::OutcomeUnknown);
+                assert_eq!(fx.did(), PassKind::Quiet);
+                assert_eq!(fx.did(), PassKind::Started);
+                let submits = fx.submits();
+                assert_eq!(submits.len(), 2);
+                assert_eq!(submits[0], submits[1], "the repeat uses the same id");
+                assert_eq!(fx.runner.runs(), [submits[0]], "the runner lists one run");
+                turn(fx.did(), RequestKind::Read);
+            }
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let task = fx.task("unknown-thrice");
+            fx.play(seed, move |_| reader(Key::Task(task)));
+            assert_eq!(fx.did(), PassKind::Claimed);
+            let forms = [
+                FailedCall::SubmitApplied,
+                FailedCall::SubmitDropped,
+                FailedCall::SubmitDropped,
+            ];
+            for (n, form) in (1..).zip(forms) {
+                fx.runner.fail_next(form, PortErrorKind::OutcomeUnknown);
+                let want = if n < 3 {
+                    PassKind::Quiet
+                } else {
+                    PassKind::Ended(EndCause::NotStarted)
+                };
+                assert_eq!(fx.did(), want);
+            }
+            let first = fx.run();
+            assert_eq!(fx.submits(), [first; 3]);
+            let log = fx.log();
+            assert!(
+                log.contains(&RunEvent::Stopped),
+                "the run is stopped: {log:?}"
+            );
+            let answered = log
+                .iter()
+                .any(|event| matches!(event, RunEvent::Answered(..)));
+            assert!(!answered, "no request was relayed");
+            fx.listed_past_expiry(task);
+            fx.start();
+            assert_eq!(fx.runner.runs().len(), 2);
+            assert_ne!(fx.run(), first, "the next run has another id");
+        }
+
+        #[test]
+        fn take_in_binds_and_settles_what_was_left_pending() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "take_in_binds_and_settles_what_was_left_pending");
+            let page = stream.between(4, 16);
+            let count = stream.between(1, 3);
+            let ahead = stream.between(1, 20_000);
+            let keys: Vec<String> = (0..count).map(|n| format!("left-{n}")).collect();
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let left: Vec<_> = keys
+                .iter()
+                .map(|key| fx.rig.take_in(arrival(key)))
+                .collect();
+            let took = fx.worker.take_in();
+            assert_eq!((took.stored, took.bound), (0, left.len()));
+            for &event in &left {
+                let task = fx
+                    .rig
+                    .event(event)
+                    .task
+                    .expect("the take-in bound the event");
+                assert_eq!(fx.rig.task(task).0.state, TaskState::Pending);
+            }
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let mut store = Scope::store(fx.rig.at());
+            store.paused_at = Some(fx.rig.at());
+            fx.rig.put(Record::Scope(store.clone()));
+            let paused: Vec<_> = keys
+                .iter()
+                .map(|key| fx.rig.take_in(arrival(key)))
+                .collect();
+            let before = snapshot(fx.rig.observer());
+            assert_eq!(
+                fx.worker.take_in().bound,
+                0,
+                "a paused store binds no event"
+            );
+            let tasks = |rows: &[tod_core::ports::record_store::Versioned]| {
+                rows.iter()
+                    .filter(|row| matches!(row.record(), Record::Task(_)))
+                    .count()
+            };
+            assert_eq!(
+                tasks(&snapshot(fx.rig.observer())),
+                tasks(&before),
+                "no task is made"
+            );
+            store.paused_at = None;
+            fx.rig.put(Record::Scope(store));
+            assert_eq!(
+                fx.worker.take_in().bound,
+                paused.len(),
+                "after the resume the take-in binds"
+            );
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let lease = fx.rig.leased_task("parked");
+            let awaited = fx.rig.correlation();
+            let deadline = START + ahead;
+            let wait = wait_on(awaited, deadline);
+            let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+            fx.rig.kernel.commit_step(&lease, park).unwrap();
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Waiting);
+            let completion = fx.rig.take_in(arrival("done").with_correlation_id(awaited));
+            fx.at(ahead);
+            let took = fx.worker.take_in();
+            assert_eq!((took.offered, took.settled), (1, 1));
+            assert_eq!(
+                fx.rig.wait(awaited).state,
+                WaitState::Completed,
+                "no timeout is offered"
+            );
+            assert_eq!(fx.rig.event_status(completion), EventStatus::Handled);
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Pending);
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let task = fx.task("in-flight");
+            fx.play(seed, move |_| reader(Key::Task(task)));
+            fx.start();
+            turn(fx.did(), RequestKind::Read);
+            let arrived = fx.rig.take_in(arrival("mid-run"));
+            assert_eq!(fx.worker.take_in().bound, 1);
+            assert!(
+                fx.rig
+                    .event(arrived)
+                    .task
+                    .is_some_and(|bound| bound != task)
+            );
+            turn(fx.did(), RequestKind::Read);
+        }
+
+        #[test]
+        fn take_in_retires_a_cancelled_tasks_events() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "take_in_retires_a_cancelled_tasks_events");
+            let page = stream.between(4, 16);
+            let pending_after = stream.between(1, 1_000);
+            let moved = pending_after + stream.between(1, 1_000);
+            for hooked in [false, true] {
+                let mut fx = Fixture::new(limits(200, LONG, page), 0, &["ci-2"]);
+                let first = fx.rig.source.clone();
+                let cursor_key = Key::SourceCursor(first.clone());
+                let cursor = |fx: &Fixture| match fx.rig.row(&cursor_key).into_record() {
+                    Record::SourceCursor(cursor) => cursor,
+                    other => panic!("{other:?} under a cursor key"),
+                };
+                let mut set = cursor(&fx);
+                set.pending_after_ms = pending_after;
+                set.stale_after_ms = moved + STALE_AFTER_MS;
+                fx.rig.put(Record::SourceCursor(set));
+                let trigger = fx.rig.take_in(arrival("doomed"));
+                let doomed = fx.rig.kernel.bind(trigger).unwrap().expect("a new task");
+                let retired = fx.rig.event(trigger);
+                assert_eq!(retired.task, Some(doomed));
+                fx.rig.kernel.cancel_task(doomed).unwrap();
+
+                let second = SourceId::new("ci-2").unwrap();
+                let push = |fx: &Fixture, arrival| {
+                    fx.rig.ports.intake().push(&second, arrival);
+                    let stored = fx.rig.kernel.intake(&second, 8).unwrap().stored;
+                    stored[0]
+                };
+                let live = push(&fx, arrival("live"));
+                fx.rig.kernel.bind(live).unwrap().expect("a live task");
+                let orphan = push(
+                    &fx,
+                    arrival("orphan").with_correlation_id(fx.rig.correlation()),
+                );
+                let named = arrival("named")
+                    .with_task(doomed)
+                    .with_correlation_id(fx.rig.correlation());
+                let named = push(&fx, named);
+                fx.at(moved);
+
+                let health = fx.rig.kernel.intake_health(&first).unwrap();
+                assert_eq!((health.state, health.pending), (HealthState::Busy, 1));
+                let oldest = health
+                    .oldest_pending_at
+                    .expect("a pending event")
+                    .as_millis();
+                assert!(
+                    fx.now() - oldest > pending_after,
+                    "the event stands past the threshold"
+                );
+                assert_eq!(
+                    fx.rig.kernel.raise_alerts(&first).unwrap().len(),
+                    1,
+                    "old work holds"
+                );
+                assert!(cursor(&fx).pending_alert_at.is_some());
+
+                if hooked {
+                    let row = fx.rig.task(doomed).0;
+                    fx.store
+                        .after_get(Key::Task(doomed), peer_put(&fx.rig, Record::Task(row)));
+                }
+                let attempts = fx.store.commit_attempts().len();
+                assert_eq!(fx.worker.take_in().retired, 1);
+                assert_eq!(fx.rig.event_status(retired.id), EventStatus::Handled);
+                if hooked {
+                    assert_eq!(fx.store.ran().after_get, 1, "the hook fired");
+                    let tried = &fx.store.commit_attempts()[attempts..];
+                    let conflict = tried
+                        .iter()
+                        .position(|tried| matches!(tried, Err(CommitError::Conflict(_))));
+                    let conflict = conflict.expect("the retire's first commit is refused");
+                    assert_eq!(
+                        tried[conflict + 1],
+                        Ok(()),
+                        "the retire plans again and commits"
+                    );
+                }
+                let health = fx.rig.kernel.intake_health(&first).unwrap();
+                assert_eq!(health.state, HealthState::Quiet);
+                assert_eq!(fx.rig.kernel.raise_alerts(&first), Ok(vec![]));
+                assert_eq!(cursor(&fx).pending_alert_at, None);
+                for control in [live, orphan, named] {
+                    assert_eq!(
+                        fx.rig.event_status(control),
+                        EventStatus::Pending,
+                        "{control:?}"
+                    );
+                }
+            }
+        }
+    }
+}
