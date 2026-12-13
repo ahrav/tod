@@ -2913,6 +2913,33 @@ mod owner_controls {
             );
             formed.push((row, sent, want));
         }
+        let denied = |state: &str, check: fn(&Scope) -> bool| {
+            let stored = scope_row(&rig, id);
+            assert!(check(&stored), "the fixture's row: {state}");
+            for (row, sent, _) in &formed {
+                eprintln!(
+                    "rule: a send passes only where every scope of the chain is well formed and grants \
+                     its destination (FD-PARTY); row: {row}, {state}, {sent:?}"
+                );
+                let dispatch = || rig.kernel.dispatch(&lease, *sent);
+                assert_refused(
+                    rig.observer(),
+                    store.records(),
+                    &rig.destination,
+                    KernelError::Denied(DenialKind::Publish),
+                    dispatch,
+                );
+            }
+        };
+        amend_scope(&rig, id, |scope| scope.scope = id);
+        denied("well formed, owner not granted", |scope| {
+            scope.is_well_formed() && !scope.authority.can_publish(&owner())
+        });
+        amend_scope(&rig, id, |scope| scope.scope = rig.scope);
+        grant(&rig, &[id], &owner());
+        denied("owner granted, not well formed", |scope| {
+            !scope.is_well_formed() && scope.authority.can_publish(&owner())
+        });
         amend_scope(&rig, id, |scope| scope.scope = id);
         grant(&rig, &[id], &owner());
         let rule = "the message formed under the odd row sends once the row is well formed and grants owner";
