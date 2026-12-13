@@ -32,6 +32,8 @@ pub const GRACE: Duration = Duration::from_millis(200);
 /// `IDLE_BOUND` idle polls at `PACE` span `HANG_GUARD`.
 pub const IDLE_BOUND: u32 = 20_000;
 pub const FLAGS: [&str; 3] = ["--exact", "--nocapture", "--test-threads=1"];
+/// `CHECKED` tells `Host::checked` that the peer's checks passed.
+pub const CHECKED: &[u8] = b"the peer's checks passed";
 
 pub type Hook = Box<dyn FnMut(u64, &[u8])>;
 
@@ -160,11 +162,16 @@ impl Peer {
         self.read_raw().map(|raw| decode_reply(&raw))
     }
 
-    /// Sends the peer's report as request 1 and reads its reply.
+    /// A report reply other than `Some(RunReply::Stepped)` makes the peer panic before its next request.
     pub fn report(&mut self) {
         let request = self.report_request();
         self.send(&request);
         assert_eq!(self.reply(), Some(RunReply::Stepped), "reply to the report");
+    }
+
+    /// A role calls `checked` once its own checks pass.
+    pub fn checked(&mut self) {
+        self.send(&RunRequest::ModelCall(CHECKED.to_vec()));
     }
 
     pub fn report_request(&self) -> RunRequest {
@@ -496,6 +503,17 @@ impl Host {
             "answer 1 is accepted"
         );
         report
+    }
+
+    pub fn checked(&self, run: CorrelationId, seq: u64) {
+        assert_eq!(
+            self.awaited(run),
+            RunPoll::Asked {
+                seq,
+                request: RunRequest::ModelCall(CHECKED.to_vec()),
+            },
+            "the peer sends its CHECKED request once its own checks pass"
+        );
     }
 }
 

@@ -79,10 +79,12 @@ mod acceptance {
                 }),
                 "allowlist" => own(|peer, _| {
                     peer.report();
+                    peer.checked();
                     peer.drain();
                 }),
                 "linger" => own(|peer, _| {
                     peer.report();
+                    peer.checked();
                     peer.drain();
                     peer.stall();
                 }),
@@ -257,6 +259,7 @@ mod acceptance {
             let host = Host::new(peer::launch(&case(ALLOWLIST), "allowlist", seed, GRACE));
             let run = run_id(1);
             let report = host.started(run);
+            host.checked(run, 2);
             judge(&report, seed, raw, &held);
             assert_eq!(
                 String::from_utf8_lossy(&report.cwd),
@@ -270,6 +273,11 @@ mod acceptance {
             );
             assert_eq!(host.stop(run), Ok(()), "stop on a live run is Ok");
             assert!(peer::gone(report.pid), "the peer's id is gone from /proc");
+            assert_eq!(
+                host.poll(run),
+                Ok(RunPoll::Ended(RunEnd::Stopped)),
+                "the run ends as Stopped"
+            );
             std::process::exit(HOST_DONE);
         }
 
@@ -379,6 +387,7 @@ mod acceptance {
             let host = Host::new(peer::launch(&name, "linger", seed, GRACE));
             let run = run_id(1);
             let report = host.started(run);
+            host.checked(run, 2);
             let other = host.clone();
             let pid = report.pid;
             let racing = thread::spawn(move || (other.stop(run), peer::gone(pid)));

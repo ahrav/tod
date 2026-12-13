@@ -30,7 +30,10 @@ fn roles(role: &str, _seed: u64) -> Part {
     match role {
         "exit" => Part::script(Ends(PeerMove::Exit)),
         "hang" => Part::script(Ends(PeerMove::Hang)),
-        "report-then-exit" => own(|peer| peer.report()),
+        "report-then-exit" => own(|peer| {
+            peer.report();
+            peer.checked();
+        }),
         "report-then-ask" => own(|peer| {
             peer.report();
             peer.send(&RunRequest::ModelCall(Vec::new()));
@@ -158,6 +161,7 @@ fn ends_reap_their_child(host: &Host) {
         .set_launch(peer::launch(CASE, "report-then-exit", 0, GRACE));
     let run = run_id(3);
     let report = host.started(run);
+    host.checked(run, 2);
     let mut answered = host.answer(run, 1, RunReply::Stepped);
     for _ in 0..IDLE_BOUND {
         if answered.is_err() {
@@ -174,7 +178,11 @@ fn ends_reap_their_child(host: &Host) {
         peer::gone(report.pid),
         "the answer that first observes the end reaps the child"
     );
-    assert_eq!(host.poll(run), Ok(RunPoll::Ended(RunEnd::Exited)));
+    assert_eq!(
+        host.poll(run),
+        Ok(RunPoll::Ended(RunEnd::Exited)),
+        "the peer's own exit behind its checks ends the run as Exited"
+    );
 
     host.0
         .set_launch(peer::launch(CASE, "report-then-ask", 0, GRACE));

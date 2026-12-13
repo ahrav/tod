@@ -17,6 +17,7 @@ fn roles(role: &str, seed: u64) -> Part {
     match role {
         "stall" => Part::Peer(Box::new(|peer| {
             peer.report();
+            peer.checked();
             peer.stall();
         })),
         "observe" => Part::Peer(Box::new(move |peer| {
@@ -44,6 +45,7 @@ fn drop_honors_each_runs_grace() {
     peer::play(roles);
     let host = Host::new(peer::launch(CASE, "stall", 0, Duration::ZERO));
     let short = host.started(run_id(2));
+    host.checked(run_id(2), 2);
     host.0
         .set_launch(peer::launch(CASE, "observe", short.pid.into(), GRACE));
     let long = run_id(1);
