@@ -67,15 +67,15 @@ impl Stream {
 
 type Hook = Box<dyn FnOnce() + Send>;
 
-struct NoScan(InMemoryRecordStore, std::sync::Mutex<Vec<Hook>>);
+struct NoScan(InMemoryRecordStore, std::sync::Mutex<Option<Hook>>);
 
 impl NoScan {
     fn over(handle: InMemoryRecordStore) -> Self {
-        Self(handle, std::sync::Mutex::new(Vec::new()))
+        Self(handle, std::sync::Mutex::new(None))
     }
 
     fn before_commit(&self, hook: impl FnOnce() + Send + 'static) {
-        self.1.lock().unwrap().push(Box::new(hook));
+        *self.1.lock().unwrap() = Some(Box::new(hook));
     }
 }
 
@@ -139,7 +139,7 @@ impl RecordStore for NoScan {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-        let hook = self.1.lock().unwrap().pop();
+        let hook = self.1.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
         }
@@ -697,6 +697,20 @@ mod acceptance {
             assert_eq!(operator::pause(&racing, &*raced.blobs), Ok(won), "{rule}");
             assert_eq!(notes(&raced.records).len(), 1, "{rule}");
 
+            let taken = Memory::new(at);
+            let first = alert(0).note(ScopeId::STORE, CompartmentId::of(ScopeId::STORE), at);
+            put(&taken.records, vec![Record::Note(first.unwrap())]);
+            let before = every_record(&taken.records);
+            let handle = taken.records.worker();
+            let refused = operator::pause(&handle, &*taken.blobs).unwrap_err();
+            let rule = "a note at the alert's id ends the pause at once";
+            assert_eq!(
+                refused.to_string(),
+                "a note stands at the alert's id",
+                "{rule}"
+            );
+            assert_eq!(every_record(&taken.records), before, "{rule}");
+
             for malformed in 0..2 {
                 let odd = Memory::new(at);
                 let mut scope = Scope::store(at);
@@ -987,10 +1001,15 @@ mod acceptance {
 
             let after = every_record(records);
             let unknown = TaskId::mint(at, draws[1] ^ 1).unwrap().to_string();
-            for refused in [unknown, done.id.to_string()] {
+            let reasons = [
+                (unknown, "no task stands at the id"),
+                (done.id.to_string(), "the task is done"),
+            ];
+            for (refused, reason) in reasons {
                 let (code, out, err) = Case::run(&root, "cancel", Some(&refused));
                 assert_eq!((code, out.as_str()), (1, ""), "{refused}");
-                assert!(err.contains(&refused), "the error names the id: {err}");
+                let line = format!("tod cancel: {refused}: {reason}\n");
+                assert_eq!(err, line, "the error names the id and the reason");
                 assert_eq!(every_record(records), after, "the store is unchanged");
             }
             assert_ne!(after, before);

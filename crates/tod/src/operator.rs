@@ -53,13 +53,10 @@ pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn 
     let records = &*ports.record_store;
     let result = match command {
         Command::Status { .. } => status(&kernel, out),
-        Command::Pause { .. } | Command::Resume { .. } => {
-            let head = match command {
-                Command::Pause { .. } => pause(records, &*ports.blob_store),
-                _ => resume(records),
-            };
-            head.and_then(|head| print(out, &[render::header(head.at, head.paused_at, None)]))
+        Command::Pause { .. } => {
+            pause(records, &*ports.blob_store).and_then(|head| header(out, head))
         }
+        Command::Resume { .. } => resume(records).and_then(|head| header(out, head)),
         Command::Cancel { task, .. } => cancel(&kernel, records, *task, out),
     };
     match result {
@@ -69,6 +66,10 @@ pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn 
             Exit::Failed
         }
     }
+}
+
+fn header(out: &mut dyn Write, head: Header) -> Result<(), Failure> {
+    print(out, &[render::header(head.at, head.paused_at, None)])
 }
 
 fn print(out: &mut dyn Write, lines: &[String]) -> Result<(), Failure> {

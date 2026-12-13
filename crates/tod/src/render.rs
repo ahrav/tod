@@ -184,7 +184,24 @@ mod tests {
             "alert kind=pause subject=store onset_ms=5 recorded=no"
         );
         let id = TaskId::mint(at(1), 2).unwrap();
-        let line = "task id=00000000000100000000000000000002 state=cancelled";
-        assert_eq!(task(id, TaskState::Cancelled), line);
+        let states = [
+            (TaskState::Pending, "pending"),
+            (TaskState::Running, "running"),
+            (TaskState::Waiting, "waiting"),
+            (TaskState::Done, "done"),
+            (TaskState::Cancelled, "cancelled"),
+        ];
+        for (state, word) in states {
+            let line = format!("task id=00000000000100000000000000000002 state={word}");
+            assert_eq!(task(id, state), line);
+        }
+        let old = Alert::OldWork {
+            source: SourceId::new("s").unwrap(),
+            onset: at(8),
+        };
+        assert_eq!(
+            alert(&StandingAlert::new(old, false)),
+            "alert kind=pending subject=s onset_ms=8 recorded=no"
+        );
     }
 }
