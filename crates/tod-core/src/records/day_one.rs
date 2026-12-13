@@ -236,8 +236,9 @@ impl Scope {
 
     /// The store's own scope record at `created_at`: the id [`ScopeId::STORE`], no parent, the empty
     /// authority, a budget of zero, no pause time and the compartment of its own id. The kernel's chain walk
-    /// stops at its id as an unresolved chain before it loads the row. Its writers reserve the key: the pause
-    /// command alone puts a record there, and neither `ScopeId::mint` nor the record's validation enforces it.
+    /// stops at its id as an unresolved chain before it loads the row. Its writers reserve the key: the operator's
+    /// `pause` and `resume` of U8, a later unit, are to be its only writers, and neither `ScopeId::mint` nor the
+    /// record's validation enforces it.
     #[must_use]
     pub fn store(created_at: Timestamp) -> Self {
         let id = ScopeId::STORE;

@@ -282,9 +282,19 @@ impl Kernel {
         Ok(Some(chain))
     }
 
-    /// The store's scope with its store version, `None` where no pause was ever written.
+    /// The store's scope with its store version, `None` where no pause was ever written. A row at the key
+    /// whose fields other than `created_at` and `paused_at` differ from [`Scope::store`]'s is `Unavailable`,
+    /// so bind and the mark judge the pause from the store's own record shape alone.
     pub(crate) fn load_store_scope(&self) -> Result<Option<(Scope, u64)>, KernelError> {
-        self.load::<Scope>(&Key::Scope(ScopeId::STORE))
+        let loaded = self.load::<Scope>(&Key::Scope(ScopeId::STORE))?;
+        if let Some((scope, _)) = &loaded {
+            let mut canonical = Scope::store(scope.created_at);
+            canonical.paused_at = scope.paused_at;
+            if *scope != canonical {
+                return Err(KernelError::Unavailable);
+            }
+        }
+        Ok(loaded)
     }
 
     /// Judges the pause of `scope`'s chain from `store`, the store's scope as the caller read it, and the chain

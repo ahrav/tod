@@ -1,6 +1,6 @@
 use tod_core::machines;
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
+use tod_core::ports::record_store::{Expect, IndexEntry, Record, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
     CorrelationId, Key, Operation, OperationId, OperationState, Receipt, ScopeId, Task, TaskId,
     TaskState,
@@ -260,6 +260,10 @@ impl Kernel {
             bytes,
             admitted: first.then(|| version.saturating_add(1)),
         };
+        // A mark too large to commit is refused only from rows that held their versions together.
+        if transaction.len() + 1 > TRANSACTION_BOUND && !self.unchanged(&rows)? {
+            return Ok(Plan::Retry);
+        }
         let put = Record::Operation(operation);
         Ok(Plan::Commit(
             transaction.put(put, Expect::Version(version)),

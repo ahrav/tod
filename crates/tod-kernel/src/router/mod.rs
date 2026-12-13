@@ -17,9 +17,10 @@ impl Kernel {
     /// the store's pause alone counts. The attempt that reads a paused chain leaves the event `Pending` and
     /// unbound, draws nothing and writes nothing. Otherwise the commit checks every row the walk read, at its
     /// version or as absent, and the store's scope, so a pause that lands between the reads and the commit fails
-    /// it and the next attempt returns no task; the failed attempt may have drawn its id. A chain whose guards
-    /// and the two puts exceed `TRANSACTION_BOUND` answers `TooLarge` before the mint, drawing nothing. An
-    /// event that names a task and a completion read no pause.
+    /// it and the next attempt reads the store and the chain again; the failed attempt may have drawn its id.
+    /// An attempt whose guards and two puts exceed `TRANSACTION_BOUND` answers `TooLarge` before the mint,
+    /// drawing nothing, once the rows it read and the event still hold their versions, and plans again
+    /// otherwise. An event that names a task and a completion read no pause.
     pub fn bind(&self, event: EventId) -> Result<Option<TaskId>, KernelError> {
         self.attempt(|| {
             let (mut stored, version) = self.fetch::<Event>(Key::Event(event))?;
@@ -42,6 +43,10 @@ impl Kernel {
                     return Ok(Plan::Done(None));
                 }
                 if rows.len() + 2 > TRANSACTION_BOUND {
+                    rows.push((Key::Event(event), Some(version)));
+                    if !self.unchanged(&rows)? {
+                        return Ok(Plan::Retry);
+                    }
                     return Err(KernelError::TooLarge);
                 }
                 for (key, version) in rows {

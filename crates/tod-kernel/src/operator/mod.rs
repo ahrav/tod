@@ -50,7 +50,9 @@ impl Kernel {
     /// # Errors
     ///
     /// `NotFound` for an unregistered source, `OutOfRange` for an onset past the time range of an id,
-    /// `Unavailable` for a failed port call and `Contended` after `ATTEMPTS` conflicts. An `OutOfRange` call
+    /// `Unavailable` for a failed port call, and `Contended` once `ATTEMPTS` attempts have each ended in a
+    /// changed verdict, a moved cursor or a commit conflict. `OutOfRange` and an empty answer require the
+    /// cursor to hold the version the attempt read. An `OutOfRange` call
     /// commits no record, and the attempt that meets the onset puts no blob; an earlier attempt that lost its
     /// commit to a conflict may have left an alert's fixed text in the blob store.
     pub fn raise_alerts(&self, source: &SourceId) -> Result<Vec<NoteId>, KernelError> {
@@ -83,16 +85,31 @@ impl Kernel {
                 }
                 (Some(_), Some(_)) | (None, None) => false,
             };
+            // A cursor version mismatch invalidates both `OutOfRange` and an empty `Plan::Done` and requires
+            // `Plan::Retry`.
+            let held_still = || -> Result<bool, KernelError> {
+                Ok(self.get(&key)?.map(|row| row.version()) == Some(version))
+            };
             let mut notes = Vec::new();
             for alert in planned {
                 let note = alert.note(cursor.scope, cursor.compartment, now);
-                let note = note.ok_or(KernelError::OutOfRange)?;
+                let Some(note) = note else {
+                    return if held_still()? {
+                        Err(KernelError::OutOfRange)
+                    } else {
+                        Ok(Plan::Retry)
+                    };
+                };
                 if self.load::<Note>(&Key::Note(note.id))?.is_none() {
                     notes.push((alert.text(), note));
                 }
             }
             if notes.is_empty() && !moved {
-                return Ok(Plan::Done(Vec::new()));
+                return Ok(if held_still()? {
+                    Plan::Done(Vec::new())
+                } else {
+                    Plan::Retry
+                });
             }
             let mut transaction = Transaction::new();
             let mut ids = Vec::new();
@@ -138,7 +155,6 @@ mod tests {
         }
         cursor.checked_at = None;
         let held = conditions(&cursor, Some(now), later);
-        let past = Some(later);
-        assert_eq!((held.stale, held.old_work), (None, Some(now)), "{past:?}");
+        assert_eq!((held.stale, held.old_work), (None, Some(now)));
     }
 }

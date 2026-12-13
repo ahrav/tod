@@ -488,6 +488,21 @@ mod acceptance {
                 let event = world.event_in(scope, key);
                 assert_eq!(world.kernel().bind(event), Ok(None), "{key}");
             }
+
+            let world = World::new();
+            let foreign = world
+                .rig
+                .scope_record(ScopeId::STORE, None, &[world.rig.scope]);
+            world.rig.put(Record::Scope(foreign));
+            let event = world.event_in(world.rig.scope, "foreign");
+            let before = support::snapshot(world.observer());
+            let bound = world.kernel().bind(event);
+            assert_eq!(
+                bound,
+                Err(KernelError::Unavailable),
+                "a foreign row at the store's key"
+            );
+            assert_eq!(support::snapshot(world.observer()), before);
         }
 
         #[test]
@@ -658,7 +673,8 @@ mod acceptance {
                         Ok(OperationState::Confirmed),
                         "a resume before the recheck"
                     );
-                    assert_eq!(calls.len(), 1, "the held write is looked up");
+                    let verbs: Vec<_> = calls.iter().map(|call| call.verb).collect();
+                    assert_eq!(verbs, ["lookup"], "the held write is looked up");
                 } else {
                     assert_eq!(sent, Err(PUBLISH), "a pause before the recheck");
                     assert_eq!(world.operation(operation), before);
@@ -1177,8 +1193,8 @@ mod acceptance {
             let clock = world.rig.worker_store();
             let to = Timestamp::from_millis(b_at + threshold + 1);
             world.store.before_read(move || {
-                put();
                 clock.set(to);
+                put();
             });
             assert_eq!(world.raise(), vec![]);
             assert_eq!(world.store.ran().before_read, 1, "the hook fired");
@@ -1362,6 +1378,10 @@ mod acceptance {
                     assert_eq!(bound, Err(KernelError::TooLarge), "62 scopes");
                     assert_eq!(support::snapshot(world.observer()), before);
                     assert_eq!(world.draws(), draws, "the refused bind draws nothing");
+                    world.pause(ScopeId::STORE);
+                    let draws = world.draws();
+                    assert_eq!(world.kernel().bind(event), Ok(None), "the pause wins");
+                    assert_eq!(world.draws(), draws, "a paused deep chain draws nothing");
                 }
             }
             // The mark takes 60 scopes and refuses 61.

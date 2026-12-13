@@ -10,7 +10,7 @@ row as its caller read it and collects each row with its version, or as absent. 
 before the store's time is read, so the attempt that reads a paused chain returns no task, draws nothing from the
 entropy port and writes nothing, and the event stays `Pending` and unbound. Otherwise its one commit holds the two puts, a check of each row
 the walk read (`Absent` for a row read absent) and a check of the store's scope. A pause that lands between the
-reads and the commit fails the commit, and the next attempt returns no task; the failed attempt may have drawn its
+reads and the commit fails the commit, and the next attempt reads the store and the chain again; the failed attempt may have drawn its
 id, so the no-draw promise holds for the attempt that reads the pause and not for the whole call. For a chain the walk cannot resolve only
 the store's pause counts: a time on a scope the walk loaded before it stopped pauses nothing, and the event binds as
 it did before this change. `bind` judges from the rows it read with no second pass, so a chain re-parented during
@@ -31,6 +31,7 @@ pause: intake, claims, steps, waits, effect requests, receipts, `reconcile`, `ca
 and an event that names a task and a completion that binds to its wait's task read none. Each verb checks one row
 for each scope of a chain and one more, so the mark refuses a chain deeper than 60 scopes as too large, and `bind`
 one deeper than 61, counting an absent scope the walk read. `bind` answers `TooLarge` after the pause judgment and
-before the mint, so the refused attempt draws nothing and writes nothing; the event stays unbindable while its chain
+before the mint, once the rows it read and the event still hold their versions (it plans again otherwise), so
+the refused attempt draws nothing and writes nothing; the event stays unbindable while its chain
 stays that deep. The shared walk stops at the store's own id as an unresolved chain, before it loads that row, so
 no scope whose parent is `ScopeId::STORE` takes the store's record as its root.

@@ -9,7 +9,8 @@ intake holds while `now - base > stale_after_ms`, with the onset `base + stale_a
 pending event exists and `now - oldest > pending_after_ms`, with the onset `oldest + pending_after_ms` at the
 evaluation that finds `pending_alert_at` empty. The judgment of the two conditions at one time is the crate's
 function `operator::conditions`; the status read of U8, a later unit, is to call it with its own reading of the
-clock. The store's clock is read before and after the pending summary; an attempt whose old-work verdict differs
+clock, judge from it whether old work holds, and report the cursor's `pending_alert_at` as the onset where the
+field is set, and the candidate onset `conditions` returns otherwise. The store's clock is read before and after the pending summary; an attempt whose old-work verdict differs
 between the two readings plans nothing and retries within `ATTEMPTS`, so the verdict holds at the summary's instant,
 and the later reading judges both conditions and dates the notes.
 
