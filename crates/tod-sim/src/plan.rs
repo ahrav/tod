@@ -213,3 +213,135 @@ fn holds(shape: Shape, sources: &[usize]) -> Vec<Hold> {
     }
     holds
 }
+
+#[cfg(test)]
+mod tests {
+    use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
+    use tod_core::ports::intake::COMMIT_BOUND;
+
+    use super::{BurstPlan, Hold, KIND_BATCH, KIND_PUSHES, KIND_REPEATS, PUSHES, Shape, burst};
+
+    fn plans() -> impl Iterator<Item = (u64, Shape, bool, BurstPlan)> {
+        let shapes = [Shape::Interleaved, Shape::Stopped];
+        (0..64).flat_map(move |seed| {
+            shapes.into_iter().flat_map(move |shape| {
+                [false, true].map(|repeats| {
+                    let plan = burst(&InMemoryEntropy::new(seed), shape, repeats);
+                    (seed, shape, repeats, plan)
+                })
+            })
+        })
+    }
+
+    #[test]
+    fn a_plan_holds_20_to_50_pushes_and_a_batch_range_across_the_commit_bound() {
+        for (seed, _, _, plan) in plans() {
+            let pushes = u64::try_from(plan.arrivals.len()).expect("a count");
+            assert!(PUSHES.contains(&pushes), "seed {seed}: {pushes}");
+            assert!(*plan.batch.start() <= 5 && *plan.batch.start() >= 2);
+            assert!(*plan.batch.end() > COMMIT_BOUND, "seed {seed}");
+            assert!(plan.expected.tasks.is_empty());
+            assert_eq!(plan.probed, [0, 1]);
+            assert_eq!(plan.decisions[0], (KIND_PUSHES, pushes), "seed {seed}");
+            assert_eq!(plan.decisions.last().map(|d| d.0), Some(KIND_BATCH));
+        }
+    }
+
+    #[test]
+    fn repeats_enter_where_the_run_enables_duplicate_and_each_stands_where_its_kind_needs() {
+        for (seed, shape, repeats, plan) in plans() {
+            let twins = plan.arrivals.iter().filter(|a| a.repeat).count();
+            assert_eq!(twins > 0, repeats, "seed {seed} {shape:?}");
+            let (mut inside, mut across) = (0, 0);
+            for (at, arrival) in plan.arrivals.iter().enumerate() {
+                if !arrival.repeat {
+                    continue;
+                }
+                let original = plan.arrivals.iter().position(|a| a.key == arrival.key);
+                let original = &plan.arrivals[original.expect("an original")];
+                assert!(!original.repeat && original.source == arrival.source);
+                if arrival.hold == Hold::Event(arrival.key) {
+                    across += 1;
+                    let later = &plan.arrivals[at..];
+                    assert!(
+                        later.iter().all(|a| a.hold == Hold::Event(a.key)),
+                        "seed {seed}"
+                    );
+                } else {
+                    inside += 1;
+                    let ahead = &plan.arrivals[at - 1];
+                    assert!(ahead.key == arrival.key && ahead.hold == arrival.hold);
+                }
+            }
+            let expected = if repeats { plan.decisions[1].1 } else { 0 };
+            assert_eq!(plan.decisions[1].0, KIND_REPEATS);
+            assert_eq!(
+                ((inside as u64) << 32) | across as u64,
+                expected,
+                "seed {seed}"
+            );
+            assert!(!repeats || (inside > 0 && across > 0), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_burst_waits_for_a_probe_and_the_second_source_stays_unread_in_some_plans() {
+        let (mut unread, mut shared) = (0, 0);
+        for (seed, shape, _, plan) in plans() {
+            let probe = plan
+                .arrivals
+                .iter()
+                .filter(|a| a.hold == Hold::Probe)
+                .count();
+            let second = plan.arrivals.iter().any(|a| a.source == 1);
+            match shape {
+                Shape::Stopped => {
+                    assert_eq!(plan.rest, probe, "seed {seed}");
+                    assert!(
+                        plan.arrivals
+                            .iter()
+                            .all(|a| a.hold == Hold::Probe || a.repeat)
+                    );
+                    if second { shared += 1 } else { unread += 1 }
+                }
+                Shape::Interleaved => {
+                    assert_eq!((plan.rest, probe), (0, 0), "seed {seed}");
+                    assert!(plan.arrivals.iter().any(|a| a.hold == Hold::Free));
+                }
+            }
+        }
+        assert!(unread > 0 && shared > 0, "{unread} {shared}");
+    }
+
+    /// An interleaved source's key at index `i` of its later half waits for `i / 2` stored deliveries, which
+    /// the source's first half, pushed at once, reaches.
+    #[test]
+    fn every_held_push_of_an_interleaved_plan_is_reached_by_its_source_s_first_half() {
+        for (seed, _, _, plan) in plans().filter(|p| p.1 == Shape::Interleaved) {
+            for source in [0, 1] {
+                let pushes = plan.arrivals.iter().filter(|a| a.source == source);
+                let free = pushes.clone().filter(|a| a.hold == Hold::Free).count();
+                for arrival in pushes {
+                    if let Hold::Stored(length) = arrival.hold {
+                        assert!(length <= free, "seed {seed} source {source}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_plan_takes_one_sequence_of_draws_whatever_its_shape_and_repeats() {
+        for seed in 0..64 {
+            let next: Vec<u128> = [(Shape::Interleaved, false), (Shape::Stopped, true)]
+                .into_iter()
+                .map(|(shape, repeats)| {
+                    let params = InMemoryEntropy::new(seed);
+                    let _ = burst(&params, shape, repeats);
+                    params.next_u128()
+                })
+                .collect();
+            assert_eq!(next[0], next[1], "seed {seed}");
+        }
+    }
+}

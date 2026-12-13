@@ -470,4 +470,135 @@ mod tests {
         assert!(cleared.expect("the cursor").last_failure.is_none());
         assert_eq!(pump.step(&mut slot), Ok(Did::Idle));
     }
+
+    use super::{PROBE, Probe, ROW_8_AT_BOUND, ROW_8_PAST_BOUND};
+    use tod_core::records::Timestamp;
+
+    fn probes(rig: &crate::world::testing::Rig) -> Vec<SourceIdOf> {
+        let seen = rig.engine.seen();
+        seen.iter()
+            .filter_map(|entry| match entry {
+                Seen::End(_, Verb::IntakeHealth(probed), Some(probe)) => {
+                    Some((probed.clone(), probe.judged))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    type SourceIdOf = (tod_core::records::SourceId, bool);
+
+    #[test]
+    fn the_probe_checks_each_source_once_until_a_commit_applies_or_the_store_time_moves() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let mut probe = Probe::new(vec![0, 1]);
+        assert_eq!(probe.step(&mut slot), Ok(Did::Acted));
+        assert_eq!(probe.step(&mut slot), Ok(Did::Acted));
+        assert_eq!(probe.step(&mut slot), Ok(Did::Idle), "both sources probed");
+        let mut checked: Vec<_> = probes(&rig).into_iter().map(|(source, _)| source).collect();
+        checked.sort();
+        assert_eq!(checked, [source(0), source(1)]);
+        rig.shared.world.push(0, arrival("k1"));
+        assert_eq!(
+            probe.step(&mut slot),
+            Ok(Did::Idle),
+            "a push moves neither the applied count nor the store's time"
+        );
+        let at = rig.shared.world.store_time();
+        rig.shared
+            .world
+            .move_store(Timestamp::from_millis(at.as_millis() + 1));
+        assert_eq!(
+            probe.step(&mut slot),
+            Ok(Did::Acted),
+            "the store's time moved"
+        );
+        assert_eq!(probe.step(&mut slot), Ok(Did::Acted));
+        assert_eq!(probe.step(&mut slot), Ok(Did::Idle));
+        assert_eq!(always().step(&mut slot), Ok(Did::Acted), "the pump commits");
+        assert_eq!(probe.step(&mut slot), Ok(Did::Acted), "a commit applied");
+        assert_eq!(probe.step(&mut slot), Ok(Did::Acted));
+        assert_eq!(probe.step(&mut slot), Ok(Did::Idle));
+        assert_eq!(probes(&rig).len(), 6);
+        assert!(probes(&rig).iter().all(|&(_, judged)| judged));
+        let picks = rig.decisions();
+        let picks: Vec<_> = picks
+            .iter()
+            .filter(|&&(_, kind, _)| kind == PROBE)
+            .collect();
+        assert_eq!(picks.len(), 6, "each probe records its pick");
+        assert_eq!(picks[0].2 >> 32, 2, "two candidates at the first pick");
+        assert_eq!(picks[1].2 >> 32, 1, "one candidate at the second");
+    }
+
+    #[test]
+    fn a_refilled_worker_probes_again_on_unchanged_state() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let mut probe = Probe::new(vec![0]);
+        assert_eq!(probe.step(&mut slot), Ok(Did::Acted));
+        assert_eq!(probe.step(&mut slot), Ok(Did::Idle));
+        slot.refill(0);
+        assert_eq!(probe.step(&mut slot), Ok(Did::Acted), "a fresh worker");
+        assert_eq!(probe.step(&mut slot), Ok(Did::Idle));
+    }
+
+    /// Probes source 0 with the store's time `past` milliseconds past its staleness bound, from the cursor's
+    /// creation, and returns the slot's counts of row 8's two witnesses.
+    fn bound_witnesses(past: i64, failed: bool, nested_move: bool) -> (u64, u64) {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let stale = rig.shared.world.fixture().sources[0].stale_after_ms;
+        let start = rig.shared.world.store_time().as_millis();
+        if failed {
+            let reason = PortError::new(PortErrorKind::Unavailable, "a failed read");
+            let at = rig.shared.world.store_time();
+            cursor(&rig.shared.world, |cursor| {
+                cursor.last_failure = Some(IntakeFailure::new(at, reason))
+            });
+        }
+        let bound = (start + stale).checked_add_signed(past).expect("a time");
+        rig.shared.world.move_store(Timestamp::from_millis(bound));
+        if nested_move {
+            let world = std::sync::Arc::clone(&rig.shared.world);
+            rig.engine.nest(A, 1, move || {
+                world.move_store(Timestamp::from_millis(bound + 1));
+            });
+        }
+        let mut probe = Probe::new(vec![0]);
+        assert_eq!(probe.step(&mut slot), Ok(Did::Acted));
+        let count = |name| slot.counters().get(name).copied().unwrap_or(0);
+        (count(ROW_8_AT_BOUND), count(ROW_8_PAST_BOUND))
+    }
+
+    #[test]
+    fn a_judged_probe_counts_row_8_at_the_bound_and_one_millisecond_past_it() {
+        assert_eq!(bound_witnesses(0, false, false), (1, 0));
+        assert_eq!(bound_witnesses(1, false, false), (0, 1));
+        assert_eq!(bound_witnesses(-1, false, false), (0, 0));
+        assert_eq!(bound_witnesses(2, false, false), (0, 0));
+        assert_eq!(bound_witnesses(0, true, false), (0, 0), "a stored failure");
+        assert_eq!(bound_witnesses(1, true, false), (0, 0), "a stored failure");
+        assert_eq!(
+            bound_witnesses(0, false, true),
+            (0, 0),
+            "the store's time moved inside the call, so the probe is not judged"
+        );
+    }
+
+    #[test]
+    fn the_pump_reports_duplicate_where_its_intake_met_a_repeated_delivery() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let mut pump = always();
+        rig.shared.world.push(0, arrival("k1"));
+        assert_eq!(pump.step(&mut slot), Ok(Did::Acted));
+        assert!(slot.take_changed().is_empty(), "a first delivery");
+        rig.shared.world.push(0, arrival("k1"));
+        assert_eq!(pump.step(&mut slot), Ok(Did::Acted));
+        let changed: Vec<_> = slot.take_changed().into_iter().collect();
+        assert_eq!(changed, [crate::report::Word::Duplicate]);
+        assert_eq!(rig.shared.world.snapshot().events().count(), 1);
+    }
 }
