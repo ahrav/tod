@@ -11,3 +11,7 @@ layer = "adapter"
 [dependencies]
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 tod-core = { path = "../tod-core" }
+
+[dev-dependencies]
+# The wired acceptance cases step the kernel's worker over the child-process runner.
+tod-kernel = { path = "../tod-kernel" }

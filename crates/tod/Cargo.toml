@@ -17,6 +17,10 @@ required-features = ["store-sqlite", "blob-fs"]
 name = "acceptance_p8"
 required-features = ["store-sqlite", "blob-fs"]
 
+[[test]]
+name = "start"
+required-features = ["runner-child"]
+
 [[bench]]
 name = "burst_intake"
 harness = false
@@ -44,15 +48,17 @@ name = "cost_per_accepted_report"
 harness = false
 
 [features]
-default = ["store-sqlite", "blob-fs"]
+default = ["store-sqlite", "blob-fs", "runner-child"]
 store-sqlite = ["dep:tod-store-sqlite"]
 blob-fs = ["dep:tod-blob-fs"]
+runner-child = ["dep:tod-runner-child"]
 
 [dependencies]
 tod-core = { path = "../tod-core" }
 tod-kernel = { path = "../tod-kernel" }
 tod-store-sqlite = { path = "../tod-store-sqlite", optional = true }
 tod-blob-fs = { path = "../tod-blob-fs", optional = true }
+tod-runner-child = { path = "../tod-runner-child", optional = true }
 
 [dev-dependencies]
 # The row count of a compartment's file in `tests/mix.rs` reads it through a connection of the test's own.

@@ -79,7 +79,7 @@ pub enum ModelFault {
 }
 
 /// `BackOff`, `Compact` and `Retry` permit a new `call` with a fresh correlation id and reservation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ModelRecovery {
     BackOff,
     Compact,

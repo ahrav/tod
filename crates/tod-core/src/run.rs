@@ -7,7 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ports::model_access::ModelRecovery;
 use crate::ports::record_store::{Record, RecordKind};
+use crate::ports::sandbox::Presence;
 use crate::records::{self, CorrelationId, Key, OperationId, OperationState, WaitState};
 use crate::verbs::{EffectRequest, Question, Step, ToolRequest, WaitRequest, WakeContext};
 
@@ -46,6 +48,7 @@ pub enum RunRequest {
     /// context, its policy and these bytes, and returns the model output's bytes in `RunReply::Model`.
     ModelCall(Vec<u8>),
     /// The host replies with `RunReply::JobLog`: at most `max` bytes of the log of `job` from offset `from`.
+    /// Where `max` is 0 the host replies with `RunReply::Presence`, the job's probe.
     JobRead {
         job: CorrelationId,
         from: u64,
@@ -71,10 +74,12 @@ pub enum RunReply {
         next: u64,
     },
     Refused(RunRefusal),
+    /// The probe of a job, the reply to a `RunRequest::JobRead` whose `max` is 0.
+    Presence(Presence),
 }
 
-/// Why the host refused a request. A refusal is a unit tag alone, so a run learns the class of the refusal and
-/// its retry rule from the tag.
+/// Why the host refused a request. A refusal is a tag that holds no text, so a run learns the class of the
+/// refusal and its retry rule from the tag; `Recover` adds the recovery that the model path named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunRefusal {
     /// The gate or the cap denied the call.
@@ -95,6 +100,8 @@ pub enum RunRefusal {
     TooLarge,
     /// Every refusal that no other tag names.
     Invalid,
+    /// The model call faulted, and the recovery permits a new call, which is a new turn.
+    Recover(ModelRecovery),
 }
 
 /// Adding a kind to `RecordKind::ALL` makes its code available to `kind_of`.
@@ -135,7 +142,9 @@ mod tests {
     use super::{
         MAX_FRAME_BODY_LEN, RECORD_REPLY_ENVELOPE_LEN, RunRefusal, RunReply, RunRequest, kind_of,
     };
+    use crate::ports::model_access::ModelRecovery;
     use crate::ports::record_store::{Record, RecordKind};
+    use crate::ports::sandbox::Presence;
     use crate::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DestinationId, EffectKind, EventId,
         FormError, GoalVersion, Key, MAX_BODY_LEN, Note, NoteId, Operation, OperationId,
@@ -197,7 +206,7 @@ mod tests {
         ]
     }
 
-    const REFUSALS: [RunRefusal; 7] = [
+    const REFUSALS: [RunRefusal; 11] = [
         RunRefusal::Denied,
         RunRefusal::WrongTask,
         RunRefusal::Busy,
@@ -205,7 +214,13 @@ mod tests {
         RunRefusal::Quiet,
         RunRefusal::TooLarge,
         RunRefusal::Invalid,
+        RunRefusal::Recover(ModelRecovery::BackOff),
+        RunRefusal::Recover(ModelRecovery::Compact),
+        RunRefusal::Recover(ModelRecovery::Retry),
+        RunRefusal::Recover(ModelRecovery::Stop),
     ];
+
+    const PRESENCES: [Presence; 3] = [Presence::Unknown, Presence::Gone, Presence::Live];
 
     /// One reply of each kind but `Refused`, which the refusal loop wraps around each refusal.
     fn replies() -> Vec<RunReply> {
@@ -248,6 +263,7 @@ mod tests {
                 bytes: b"log line\n".to_vec(),
                 next: 309,
             },
+            RunReply::Presence(Presence::Live),
         ]
     }
 
@@ -278,6 +294,7 @@ mod tests {
             RunReply::Model(_) => 6,
             RunReply::JobLog { .. } => 7,
             RunReply::Refused(_) => 8,
+            RunReply::Presence(_) => 9,
         }
     }
 
@@ -291,6 +308,7 @@ mod tests {
             RunRefusal::Quiet => 4,
             RunRefusal::TooLarge => 5,
             RunRefusal::Invalid => 6,
+            RunRefusal::Recover(_) => 7,
         }
     }
 
@@ -319,7 +337,7 @@ mod tests {
             round_trips(request_tag(request), request);
         }
         let replies = replies();
-        assert_eq!(replies.len(), 8, "one value of each reply kind but Refused");
+        assert_eq!(replies.len(), 9, "one value of each reply kind but Refused");
         for reply in &replies {
             round_trips(reply_tag(reply), reply);
         }
@@ -328,6 +346,51 @@ mod tests {
             let reply = RunReply::Refused(refusal);
             round_trips(reply_tag(&reply), &reply);
         }
+    }
+
+    /// The number one past the last variant of `T`, the first that the decoder refuses as no variant.
+    fn variant_count<T: serde::de::DeserializeOwned>() -> u8 {
+        (0..=u8::MAX)
+            .find(|number| {
+                let bytes = postcard::to_allocvec(number).expect("a number encodes");
+                postcard::from_bytes::<T>(&bytes)
+                    .is_err_and(|e| e == postcard::Error::SerdeDeCustom)
+            })
+            .expect("a number up to 255 names no variant")
+    }
+
+    #[test]
+    fn presence_and_recover_decode_to_themselves_and_stand_last() {
+        for presence in PRESENCES {
+            let reply = RunReply::Presence(presence);
+            round_trips(9, &reply);
+            let bytes = postcard::to_allocvec(&reply).expect("the reply encodes");
+            assert_eq!(
+                bytes.len(),
+                2,
+                "{reply:?} is its variant's number and the presence's"
+            );
+        }
+        assert_eq!(
+            variant_count::<RunReply>(),
+            10,
+            "Presence stands last among the replies"
+        );
+        for recovery in [
+            ModelRecovery::BackOff,
+            ModelRecovery::Compact,
+            ModelRecovery::Retry,
+            ModelRecovery::Stop,
+        ] {
+            let refusal = RunRefusal::Recover(recovery);
+            round_trips(7, &refusal);
+            round_trips(8, &RunReply::Refused(refusal));
+        }
+        assert_eq!(
+            variant_count::<RunRefusal>(),
+            8,
+            "Recover stands last among the refusals"
+        );
     }
 
     /// Checks that `value` encodes to `bytes` and that `bytes` decode to `value`.

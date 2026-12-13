@@ -280,6 +280,7 @@ dependencies = [
  "tod-core",
  "tod-destination-file",
  "tod-kernel",
+ "tod-runner-child",
  "tod-store-sqlite",
 ]
 
@@ -331,6 +332,7 @@ version = "0.1.0"
 dependencies = [
  "postcard",
  "tod-core",
+ "tod-kernel",
 ]
 
 [[package]]

@@ -7,6 +7,7 @@
 //! storage footprint of the fixed event mix.
 
 pub mod cli;
+pub mod descriptors;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod footprint;
 pub mod mix;
