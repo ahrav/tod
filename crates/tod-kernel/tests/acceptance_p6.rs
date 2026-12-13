@@ -504,6 +504,22 @@ mod acceptance {
                 "reads of the home compartment commit nothing"
             );
 
+            let cited = world.note_in(rig.scope, world.home(), vec![Key::Event(event)]);
+            let mut untrusted = vec![Key::Event(event), cited];
+            world.stream.borrow_mut().shuffle(&mut untrusted);
+            for key in untrusted {
+                let task = world.clean_task();
+                assert_eq!(
+                    world.kernel().read(task, &key),
+                    Ok(rig.row(&key).into_record())
+                );
+                assert_eq!(
+                    world.facts(task),
+                    (true, false),
+                    "{key:?} exposes its reader"
+                );
+            }
+
             let contended = world.clean_task();
             let fired = Arc::new(AtomicBool::new(false));
             world
