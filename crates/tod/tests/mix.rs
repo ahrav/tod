@@ -470,6 +470,20 @@ mod mix {
             )
         }
 
+        /// Waiting for `low > called` makes a clock frozen at a value at or below `called` read below `low`.
+        fn read_between(records: &SqliteStore) -> (Timestamp, Timestamp, Timestamp) {
+            let called = tod_store_sqlite::system_clock();
+            let low = loop {
+                let reading = tod_store_sqlite::system_clock();
+                if reading > called {
+                    break reading;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            let now = records.now().expect("the clock reads");
+            (low, now, tod_store_sqlite::system_clock())
+        }
+
         #[test]
         fn stores_create_and_open_both_and_refuse_one_of_two() {
             let case = scratch("stores");
@@ -481,9 +495,11 @@ mod mix {
             assert!(!root.exists(), "open on an absent root creates nothing");
             let before = tod_store_sqlite::system_clock();
             let made = stores::create(&root).expect("both stores are made");
+            let (low, now, high) = read_between(&made.records);
+            assert!(now >= before, "create passes the system clock");
             assert!(
-                made.records.now().expect("the clock reads") >= before,
-                "create passes the system clock"
+                (low..=high).contains(&now),
+                "create passes the system clock, read after the call: {low:?} <= {now:?} <= {high:?}"
             );
             assert_eq!(made.blobs.durability(), Durability::Full);
             assert_eq!(fs::metadata(&root).expect("the root").mode() & 0o777, 0o700);
@@ -491,9 +507,11 @@ mod mix {
             assert!(root.join("records").join("store.db").is_file());
             assert!(root.join("blobs").join("LAYOUT").is_file());
             let opened = stores::open(&root).expect("both stores open again");
+            let (low, now, high) = read_between(&opened.records);
+            assert!(now >= before, "open passes the system clock");
             assert!(
-                opened.records.now().expect("the clock reads") >= before,
-                "open passes the system clock"
+                (low..=high).contains(&now),
+                "open passes the system clock, read after the call: {low:?} <= {now:?} <= {high:?}"
             );
             assert_eq!(opened.blobs.durability(), Durability::Full);
             drop(opened);
@@ -586,8 +604,23 @@ mod mix {
             let root = case.path().join("records-only");
             private_dir(&root);
             drop(SqliteStore::create(&root.join("records"), clock()).expect("a record store"));
+            let held = file_bytes(&root.join(RECORDS));
+            assert!(
+                held.iter().any(|(name, _)| name == "store.db"),
+                "the lone record store holds its file"
+            );
             assert_eq!(stores::create(&root).err(), Some(Error::OneOfTwo));
+            assert!(
+                file_bytes(&root.join(RECORDS)) == held,
+                "create's refusal keeps the record store's files and bytes: {:?}",
+                names(&root.join(RECORDS))
+            );
             assert_eq!(stores::open(&root).err(), Some(Error::OneOfTwo));
+            assert!(
+                file_bytes(&root.join(RECORDS)) == held,
+                "open's refusal keeps the record store's files and bytes: {:?}",
+                names(&root.join(RECORDS))
+            );
             assert!(!root.join(BLOBS).exists(), "a refusal makes no blob store");
             case.remove_stores(&root, &[]).expect("the root is removed");
 
@@ -923,11 +956,20 @@ mod mix {
             close(case);
         }
 
+        fn file_bytes(dir: &Path) -> Vec<(String, Vec<u8>)> {
+            names(dir)
+                .into_iter()
+                .map(|name| {
+                    let bytes = fs::read(dir.join(&name)).expect("a store file reads");
+                    (name, bytes)
+                })
+                .collect()
+        }
+
         fn pair_bytes(root: &Path) -> Vec<(String, Vec<u8>)> {
             let mut held = Vec::new();
             for store in [RECORDS, BLOBS] {
-                for name in names(&root.join(store)) {
-                    let bytes = fs::read(root.join(store).join(&name)).expect("a store file reads");
+                for (name, bytes) in file_bytes(&root.join(store)) {
                     held.push((format!("{store}/{name}"), bytes));
                 }
             }
