@@ -1,8 +1,10 @@
 //! A verb's defining commit is the one whose puts hold the record the verb names: the operation of a `dispatch`
 //! and the task of a `claim`.
 
-use tod_core::ports::record_store::{Expect, Transaction};
-use tod_core::records::{FencingToken, Key, OperationId, OperationState, TaskId, WorkerId};
+use tod_core::ports::record_store::{Expect, Record, Transaction};
+use tod_core::records::{
+    FencingToken, Key, OperationId, OperationState, TaskId, TaskState, WaitState, WorkerId,
+};
 
 use super::*;
 use crate::roles::step_verb;
@@ -206,5 +208,142 @@ fn a_claim_s_first_token_is_read_at_the_commit_that_puts_the_task() {
         let (early, first, token, worker) = claims.expect("the claiming step ran");
         assert_eq!(early, None, "{oracle:?}: the cursor commit is no claim");
         assert_eq!(first, Some((token, worker)), "{oracle:?}");
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstPut {
+    Cursor,
+    LiveTask,
+    CancelledTask,
+}
+
+#[test]
+fn row_14_needs_a_put_of_the_marked_task_that_moves_it_to_cancelled() {
+    for form in [
+        FirstPut::Cursor,
+        FirstPut::LiveTask,
+        FirstPut::CancelledTask,
+    ] {
+        let (hooks, cell) = run_handle();
+        let mut done = false;
+        let role = script(move |ctx| {
+            if std::mem::replace(&mut done, true) {
+                return Ok(Did::Idle);
+            }
+            let ports = wrappers(&cell, ctx, SlotId(0));
+            let run = hold(&cell, "run").upgrade().unwrap();
+            let (host, task) = bound_by_the_host(&run.world);
+            if form == FirstPut::CancelledTask {
+                host.cancel_task(task).expect("the host's cancel");
+            }
+            let key = match form {
+                FirstPut::Cursor => Key::SourceCursor(source(0)),
+                FirstPut::LiveTask | FirstPut::CancelledTask => Key::Task(task),
+            };
+            let store = run.world.host().record_store();
+            let row = store.get(&key).expect("a read").expect("the record");
+            let put = Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+            let committed = ctx.call(Verb::CancelTask(task), None, |_| {
+                let answer = ports.record_store.commit(put);
+                answer.map_err(|_| KernelError::Unavailable)
+            });
+            committed.expect("the commit applies");
+            let state = run.world.task(task).map(|held| held.state);
+            assert_eq!(
+                state == Some(TaskState::Cancelled),
+                form == FirstPut::CancelledTask,
+                "{form:?}"
+            );
+            Ok(Did::Acted)
+        });
+        let scenario = scenario(vec![vec![role]], Vec::new());
+        let (report, _) = execute(scenario, CASE, 0, Oracle::Off, hooks);
+        passed(&report);
+        assert_eq!(
+            report.witnesses.get(witness::ROW_14),
+            None,
+            "{form:?}: {}",
+            report.line()
+        );
+    }
+}
+
+#[test]
+fn row_14_counts_no_retry_that_only_closes_the_cancelled_task_s_waits() {
+    let (hooks, cell) = run_handle();
+    let mut done = false;
+    let role = script(move |ctx| {
+        if std::mem::replace(&mut done, true) {
+            return Ok(Did::Idle);
+        }
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let run = hold(&cell, "run").upgrade().unwrap();
+        let (host, task) = bound_by_the_host(&run.world);
+        let lease = host.claim(task).expect("the host's claim");
+        let registered = host.register_wait(&lease, wait_request(ctx));
+        assert_eq!(registered, Ok(WaitState::Open));
+        let store = run.world.host().record_store();
+        let row = store.get(&Key::Task(task)).expect("a read");
+        let row = row.expect("the task");
+        let Record::Task(mut cancelled) = row.record().clone() else {
+            panic!("a task under the task's key");
+        };
+        cancelled.state = TaskState::Cancelled;
+        cancelled.fencing_token = cancelled.fencing_token.successor().expect("a later token");
+        let put = Transaction::new().put(Record::Task(cancelled), Expect::Version(row.version()));
+        let first = ctx.call(Verb::CancelTask(task), None, |_| {
+            let answer = ports.record_store.commit(put);
+            answer.map_err(|_| KernelError::Unavailable)
+        });
+        first.expect("the task's put applies");
+        let retried = ctx.call(Verb::CancelTask(task), None, |kernel| {
+            kernel.cancel_task(task)
+        });
+        retried.expect("the retry");
+        let wait = run.world.read(&Key::Wait(correlation()));
+        let closed = matches!(wait, Some(Record::Wait(wait)) if wait.state == WaitState::Cancelled);
+        assert!(closed, "the retry's commit closes the wait");
+        Ok(Did::Acted)
+    });
+    let scenario = scenario(vec![vec![role]], Vec::new());
+    let (report, _) = execute(scenario, CASE, 0, Oracle::Off, hooks);
+    passed(&report);
+    assert_eq!(
+        report.witnesses.get(witness::ROW_14),
+        Some(&1),
+        "{}",
+        report.line()
+    );
+}
+
+#[test]
+fn row_14_counts_the_kernel_s_cancel_of_a_stored_task() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let mut done = false;
+        let role = script(move |ctx| {
+            if std::mem::replace(&mut done, true) {
+                return Ok(Did::Idle);
+            }
+            let taken = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+                kernel.intake(&source(0), 1)
+            });
+            let event = taken.expect("an intake").stored[0];
+            let bound = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+            let task = bound.expect("a bind").expect("a new task");
+            let cancelled = ctx.call(Verb::CancelTask(task), None, |kernel| {
+                kernel.cancel_task(task)
+            });
+            cancelled.expect("a cancel");
+            Ok(Did::Acted)
+        });
+        let report = run(scenario(vec![vec![role]], one_arrival()), CASE, 0, oracle);
+        passed(&report);
+        assert_eq!(
+            report.witnesses.get(witness::ROW_14),
+            Some(&1),
+            "{oracle:?}: {}",
+            report.line()
+        );
     }
 }

@@ -120,6 +120,9 @@ struct Core {
     lost_acks: BTreeSet<SourceId>,
     /// `predecessors` records the prior task holder for each slot's pending claim.
     predecessors: Vec<Option<WorkerId>>,
+    /// `live_cancels[slot]` flags a pending commit that puts the marked `CancelTask` target while the store holds
+    /// that task in a state other than `Cancelled`.
+    live_cancels: Vec<bool>,
     /// `first_claims` records the token and worker from each task's first applied claim.
     first_claims: BTreeMap<TaskId, (FencingToken, WorkerId)>,
     crashed: BTreeSet<WorkerId>,
@@ -327,6 +330,7 @@ pub(crate) fn execute(
         positions: vec![Vec::new(); n],
         lost_acks: BTreeSet::new(),
         predecessors: vec![None; n],
+        live_cancels: vec![false; n],
         first_claims: BTreeMap::new(),
         crashed: BTreeSet::new(),
         taken_over: BTreeSet::new(),
@@ -1110,10 +1114,20 @@ impl Engine for Run {
             }
             _ => None,
         };
+        let live_cancel = match verb {
+            Some(Verb::CancelTask(task))
+                if call.method == Method::Commit && puts.contains(&Key::Task(*task)) =>
+            {
+                let stored = self.world.task(*task);
+                stored.is_some_and(|held| held.state != TaskState::Cancelled)
+            }
+            _ => false,
+        };
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant);
         core.positions[slot_index(slot)] = positions;
         core.predecessors[slot_index(slot)] = predecessor;
+        core.live_cancels[slot_index(slot)] = live_cancel;
         answer.grant
     }
 
@@ -1133,13 +1147,14 @@ impl Engine for Run {
         if applied {
             self.applied.fetch_add(1, Ordering::Relaxed);
         }
-        let (mark, first, mut positions) = {
+        let (mark, first, mut positions, live_cancel) = {
             let mut core = self.core();
             let flight = core.flights.get(&slot);
             (
                 flight.map(|f| f.mark.clone()),
                 applied && flight.is_some_and(|f| !f.has_applied),
                 std::mem::take(&mut core.positions[at]),
+                std::mem::take(&mut core.live_cancels[at]),
             )
         };
         let verb = mark.as_ref().map(|mark| &mark.verb);
@@ -1156,6 +1171,13 @@ impl Engine for Run {
                 self.world.task(*task)
             }
             _ => None,
+        };
+        let cancels = match verb {
+            Some(Verb::CancelTask(task)) if applied && live_cancel => {
+                let stored = self.world.task(*task);
+                stored.is_some_and(|held| held.state == TaskState::Cancelled)
+            }
+            _ => false,
         };
         let done = lease_task
             .filter(|_| applied)
@@ -1263,7 +1285,7 @@ impl Engine for Run {
                 {
                     rules.registration = start.map(|start| (mark.clone(), start));
                 }
-                Verb::CancelTask(_) if applied && flight.commit_attempts == 1 => {
+                Verb::CancelTask(_) if cancels && flight.commit_attempts == 1 => {
                     core.count(witness::ROW_14)
                 }
                 _ => {}

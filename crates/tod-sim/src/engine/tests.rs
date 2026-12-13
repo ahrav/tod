@@ -1847,10 +1847,18 @@ fn witness_operation_must_match_the_marked_destination_and_task() {
 
 #[test]
 fn witness_cancel_requires_the_first_attempt_to_apply() {
-    use tod_core::ports::record_store::{Expect, Transaction};
-    use tod_core::records::{Key, TaskId};
-    for (seed, refuse, count) in [(0, false, Some(&1)), (10, false, None), (0, true, None)] {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{Key, TaskState};
+    // The first commit returns `Err(Unavailable)` at seeds 10 and 142 but applies only at seed 142.
+    for (seed, refuse, applies, count) in [
+        (0, false, true, Some(&1)),
+        (10, false, false, None),
+        (0, true, false, None),
+        (142, false, true, Some(&1)),
+    ] {
         let (hooks, cell) = run_handle();
+        let first_applied = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&first_applied);
         let mut done = false;
         let role = script(move |ctx| {
             if std::mem::replace(&mut done, true) {
@@ -1858,22 +1866,25 @@ fn witness_cancel_requires_the_first_attempt_to_apply() {
             }
             let ports = wrappers(&cell, ctx, SlotId(0));
             let run = hold(&cell, "run").upgrade().unwrap();
-            let row = run
-                .world
-                .host()
-                .record_store()
-                .get(&Key::SourceCursor(source(0)))
-                .unwrap()
-                .unwrap();
-            let task = TaskId::mint(super::STORE_START, 3).unwrap();
+            let (_, task) = bound_by_the_host(&run.world);
+            let store = run.world.host().record_store();
+            let row = store.get(&Key::Task(task)).unwrap().unwrap();
+            let Record::Task(mut cancelled) = row.record().clone() else {
+                panic!("a task under the task's key");
+            };
+            cancelled.state = TaskState::Cancelled;
+            cancelled.fencing_token = cancelled.fencing_token.successor().unwrap();
+            let stored = |run: &super::Run| run.world.task(task).map(|held| held.state);
             ctx.call(Verb::CancelTask(task), None, |_| {
                 let expect = if refuse {
                     Expect::Absent
                 } else {
                     Expect::Version(row.version())
                 };
-                let put = |expect| Transaction::new().put(row.record().clone(), expect);
+                let put = |expect| Transaction::new().put(Record::Task(cancelled.clone()), expect);
                 let first = ports.record_store.commit(put(expect));
+                let applied = stored(&run) == Some(TaskState::Cancelled);
+                *hold(&seen, "applied") = Some(applied);
                 if seed != 0 {
                     assert_eq!(first, Err(CommitError::Unavailable));
                     run.core().plan.stop();
@@ -1882,7 +1893,7 @@ fn witness_cancel_requires_the_first_attempt_to_apply() {
                 } else {
                     first.unwrap();
                 }
-                if refuse || seed != 0 {
+                if !applied {
                     ports
                         .record_store
                         .commit(put(Expect::Version(row.version())))
@@ -1891,6 +1902,7 @@ fn witness_cancel_requires_the_first_attempt_to_apply() {
                 Ok(())
             })
             .unwrap();
+            assert_eq!(stored(&run), Some(TaskState::Cancelled));
             Ok(Did::Acted)
         });
         let (report, _) = execute(
@@ -1901,6 +1913,11 @@ fn witness_cancel_requires_the_first_attempt_to_apply() {
             hooks,
         );
         passed(&report);
+        assert_eq!(
+            *hold(&first_applied, "applied"),
+            Some(applies),
+            "{seed} {refuse}"
+        );
         assert_eq!(
             report.witnesses.get(witness::ROW_14),
             count,
@@ -2049,6 +2066,18 @@ fn wrappers(
     let engine: Arc<dyn crate::ports::Engine> = run.expect("the run stands while its step runs");
     let adapters = Arc::new(ctx.world().host().worker());
     crate::ports::slot_ports(slot, adapters, engine).0
+}
+
+/// The host kernel's port calls bypass the engine.
+fn bound_by_the_host(
+    world: &crate::world::World,
+) -> (tod_kernel::Kernel, tod_core::records::TaskId) {
+    let worker = tod_core::records::WorkerId::mint(super::STORE_START, 99).expect("an id");
+    let host = tod_kernel::Kernel::new(world.host().ports(), worker);
+    world.push(0, arrival("k0"));
+    let taken = host.intake(&source(0), 1).expect("an intake");
+    let bound = host.bind(taken.stored[0]).expect("a bind");
+    (host, bound.expect("a new task"))
 }
 
 /// One slot whose one step commits source 0's cursor at `position` through the slot's wrapped record store,
