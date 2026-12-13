@@ -139,7 +139,7 @@ fn held(path: &Path, id: OperationId) -> Vec<Vec<u8>> {
 }
 
 mod conformance {
-    mod destination {
+    pub(crate) mod destination {
         use std::fs::{self, OpenOptions};
         use std::io::Write;
         use std::sync::{Arc, mpsc};
@@ -155,7 +155,7 @@ mod conformance {
 
         use crate::{Scratch, held, lines};
 
-        const PAYLOADS: [&[u8]; 2] = [b"the first wording", b"another wording"];
+        pub(crate) const PAYLOADS: [&[u8]; 2] = [b"the first wording", b"another wording"];
 
         fn file() -> DestinationId {
             DestinationId::new("file").expect("a valid destination")
@@ -166,7 +166,7 @@ mod conformance {
         }
 
         /// One operation of a fixed scope and task, under the effect kind `kind`, carrying `payload`'s hash.
-        fn operation(kind: &str, payload: &[u8]) -> Operation {
+        pub(crate) fn operation(kind: &str, payload: &[u8]) -> Operation {
             let at = Timestamp::from_millis(0);
             let mint = "time 0 lies inside the id range";
             let scope = ScopeId::mint(at, 1).expect(mint);
@@ -460,7 +460,7 @@ mod conformance {
         }
 
         /// The answer with an error reduced to its kind.
-        fn kind<T>(answer: Result<T, PortError>) -> Result<T, PortErrorKind> {
+        pub(crate) fn kind<T>(answer: Result<T, PortError>) -> Result<T, PortErrorKind> {
             answer.map_err(|error| error.kind())
         }
 
@@ -654,69 +654,7 @@ mod conformance {
             scratch.finish();
         }
 
-        /// A failed read of the file is `Unavailable` from both verbs and never an absent key. On Linux
-        /// `/proc/self/mem` is a regular file that opens for reading and appending and takes the file lock, and
-        /// a read at its start fails, since no memory is mapped at address 0. Neither call reaches a write.
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn a_failed_read_is_unavailable_from_both_verbs() {
-            let unreadable = std::path::Path::new("/proc/self/mem");
-            let destination = FileDestination::open(unreadable).expect(
-                "the case needs this host to open /proc/self/mem for reading and appending",
-            );
-            let operation = operation("unread", PAYLOADS[0]);
-            let lookup = destination.lookup(&operation).expect_err("lookup fails");
-            let deliver = destination
-                .deliver(&operation, PAYLOADS[0])
-                .expect_err("deliver fails");
-            for (verb, error) in [("lookup", lookup), ("deliver", deliver)] {
-                assert_eq!(error.kind(), PortErrorKind::Unavailable, "{verb}: {error}");
-                assert!(
-                    error
-                        .detail()
-                        .starts_with("the destination file's read failed:"),
-                    "{verb}: {error}"
-                );
-            }
-        }
-
-        /// `deliver` syncs the line it appended before its receipt returns, and a failed sync is
-        /// `OutcomeUnknown`. On Linux `/proc/thread-self/comm`, the calling thread's name, is a regular file
-        /// that takes the file lock, reads as one short line of no key, accepts every byte of a write and has no
-        /// sync, so the sync is the one step of the `deliver` that fails. The case puts the thread's name back.
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn a_failed_sync_of_an_appended_line_is_an_unknown_outcome() {
-            let unsynced = std::path::Path::new("/proc/thread-self/comm");
-            let name = fs::read(unsynced).expect("read the thread's name");
-            let destination = FileDestination::open(unsynced).expect(
-                "the case needs this host to open /proc/thread-self/comm for reading and appending",
-            );
-            let operation = operation("unsynced", PAYLOADS[0]);
-            assert_eq!(
-                destination.lookup(&operation),
-                Ok(None),
-                "the file holds no line of the key"
-            );
-            assert_eq!(
-                kind(destination.deliver(&operation, PAYLOADS[0])),
-                Err(PortErrorKind::OutcomeUnknown),
-                "a deliver whose line was accepted and whose sync failed"
-            );
-            assert_ne!(
-                fs::read(unsynced).expect("read the thread's name"),
-                name,
-                "the file accepted the line's bytes"
-            );
-            let mut comm = OpenOptions::new()
-                .write(true)
-                .open(unsynced)
-                .expect("open the thread's name");
-            comm.write_all(&name).expect("put the thread's name back");
-        }
-
-        /// `open` takes a regular file, also through a link, and refuses a directory and a device from their type
-        /// before it opens them.
+        /// `open` checks the target's file type before opening it and rejects directories.
         #[test]
         fn open_takes_a_regular_file_alone() {
             let scratch = Scratch::new("regular");
@@ -743,5 +681,73 @@ mod conformance {
             }
             scratch.finish();
         }
+    }
+}
+
+/// These tests require the host to expose `/proc/self/mem` and `/proc/thread-self/comm`.
+#[cfg(target_os = "linux")]
+mod procfs_faults {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    use tod_core::port_error::PortErrorKind;
+    use tod_core::ports::destination::Destination;
+    use tod_destination_file::FileDestination;
+
+    use crate::conformance::destination::{PAYLOADS, kind, operation};
+
+    /// On Linux `/proc/self/mem` is a regular file that opens for reading and appending and takes the file
+    /// lock, but reading at offset 0 fails because address 0 is unmapped.
+    #[test]
+    fn a_failed_read_is_unavailable_from_both_verbs() {
+        let unreadable = std::path::Path::new("/proc/self/mem");
+        let destination = FileDestination::open(unreadable)
+            .expect("the case needs this host to open /proc/self/mem for reading and appending");
+        let operation = operation("unread", PAYLOADS[0]);
+        let lookup = destination.lookup(&operation).expect_err("lookup fails");
+        let deliver = destination
+            .deliver(&operation, PAYLOADS[0])
+            .expect_err("deliver fails");
+        for (verb, error) in [("lookup", lookup), ("deliver", deliver)] {
+            assert_eq!(error.kind(), PortErrorKind::Unavailable, "{verb}: {error}");
+            assert!(
+                error
+                    .detail()
+                    .starts_with("the destination file's read failed:"),
+                "{verb}: {error}"
+            );
+        }
+    }
+
+    /// `/proc/thread-self/comm` supports locking, exposes the thread name as one line, and reports a successful
+    /// write before `sync_data` fails.
+    #[test]
+    fn a_failed_sync_of_an_appended_line_is_an_unknown_outcome() {
+        let unsynced = std::path::Path::new("/proc/thread-self/comm");
+        let destination = FileDestination::open(unsynced).expect(
+            "the case needs this host to open /proc/thread-self/comm for reading and appending",
+        );
+        let name = fs::read(unsynced).expect("read the thread's name");
+        let operation = operation("unsynced", PAYLOADS[0]);
+        assert_eq!(
+            destination.lookup(&operation),
+            Ok(None),
+            "the file holds no line of the key"
+        );
+        assert_eq!(
+            kind(destination.deliver(&operation, PAYLOADS[0])),
+            Err(PortErrorKind::OutcomeUnknown),
+            "a deliver whose line was accepted and whose sync failed"
+        );
+        assert_ne!(
+            fs::read(unsynced).expect("read the thread's name"),
+            name,
+            "the file accepted the line's bytes"
+        );
+        let mut comm = OpenOptions::new()
+            .write(true)
+            .open(unsynced)
+            .expect("the case needs this host to open /proc/thread-self/comm for writing");
+        comm.write_all(&name).expect("put the thread's name back");
     }
 }

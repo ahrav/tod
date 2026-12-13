@@ -32,16 +32,18 @@ file lock with no bound.
 The contract asks this of its callers, and the adapter detects none of it. Every handle opens the same file,
 which stays in place, untruncated and unrewritten while it serves as the store. Every other writer takes the same
 file lock across its check and its append and follows the same line and key rule. The file's maker makes the
-file's directory entry durable. The file stands on a local filesystem with the `sync` mount option off and the
-file's sync attribute clear, where a write that returns an error has appended no byte. The filesystem's data
+file's directory entry durable. The file requires a filesystem where a failed write leaves the file's length
+unchanged: a write that returns an error has appended no byte. The `sync` mount option, the file's sync
+attribute, a filesystem's own synchronous-write policy, and a network or userspace filesystem each break this,
+and the list is not complete. The filesystem's data
 sync reaches stable storage and its file lock excludes across open files. Every sync of the file has succeeded:
 after a failed sync a later sync can succeed while the failed data never reached stable storage, so the
 found-line sync shows nothing for data whose own sync failed. A failed sync answers by the step that reports it:
 the sync after the append's last write answers `OutcomeUnknown`, and the sync of a found line answers
-`Unavailable`. With the `sync` mount option on, with the file's sync attribute set, or on a network filesystem,
+`Unavailable`. On a filesystem that breaks the property,
 a write can return an error after its bytes reached the file, a failed sync inside the write among them. The
 append then answers by its count of the bytes that successful writes report, `Unavailable` at a count of zero,
-while the line can stand in the file; the condition on the filesystem keeps the store out of that case.
+while the line can stand in the file; the callers' guarantee keeps the store out of that case.
 
 A failure before the first byte of the line is accepted (the lock, the read, the sync of a found line, a write
 that accepts no byte) is `Unavailable`. The append writes the line by repeated writes, writing again after an
@@ -60,12 +62,14 @@ closes too, and a conflicting call on another open waits for the lock until then
 The crate's unit tests drive the append over a scripted writer for the byte boundary and for a failed sync after
 the whole line, and pass a failed release to `settle`, the one function that handles the release's result,
 while the descriptor holds the file's lock. That failure is injected at `settle`; the tests observe no failed
-unlock of the system. On Linux two conformance cases reach a failed read through both verbs and a failed sync
+unlock of the system. On Linux two cases of the module `procfs_faults` reach a failed read through both verbs
+and a failed sync
 of an appended line through `deliver` over two files of the process filesystem, as
 `62-the-adapter-s-tests-reach-a-failed-read-and-a-failed-sync-th.md` records. On every other target the rule of
 the append's sync stands on the unit test alone and the rule of a failed read has no test. The sync of a found
 line, a failed file lock and the type read after the open have no test on any target and are checked by reading
-the code, since no file the tests can make fails those steps alone.
+the code, since no file the tests can make fails those steps alone. A failed write has no test through
+`append_synced` or `deliver` on any target; the unit test of the byte boundary calls `append_all` alone.
 
 The contract covers an empty file and a file of complete lines of the form above whose last byte is a line end. A
 file that holds a complete line of another form is outside the contract: the adapter counts that line among the
@@ -78,18 +82,23 @@ until the file is repaired, so `reconcile_task` stops at that operation. A `look
 partial line already leaves answers `None`, so the walk goes on past unrelated keys. A torn-tail repair and the
 refusal of a foreign line wait for the first process kill at a destination.
 
-The crate's own cases stand under `conformance::destination::`. They run `conformance` and `conformance_shared`
+The crate's cases over regular files stand under `conformance::destination::`, the graded filter. They run
+`conformance` and `conformance_shared`
 over two handles from two `open` calls, on a fresh file and again after both are dropped and the file is opened
 anew, with an `observe` that parses each line with `serde_json`, rebuilds the line from its five fields in their
 order and compares it with the line's bytes, checks its ordinal, its payload hash and its destination text, and
 decodes its hex. Further cases pin the bytes of one line; show `open` failing on an absent path with no file made
-and refusing a directory and a device by type; show that the lines of a file stand across `open` and that a held
+and refusing a directory by type, and on Unix refusing a device by type and opening a link to a regular file;
+show that the lines of a file stand across `open` and that a held
 key appends nothing; show the answers over a partial last line under a full key prefix, over one cut inside
 the key's field or before its first digit, and over a whole line that lacks its line end, with the file's bytes
 unchanged; and show in `a_key_that_differs_in_its_last_digit_is_another_key` that a line whose key differs from
 an operation's id in its last hex digit alone is another key's, so the operation's `lookup` answers `None` and
-its `deliver` appends a line of its own. On Linux `a_failed_read_is_unavailable_from_both_verbs` runs both verbs
-over `/proc/self/mem` and `a_failed_sync_of_an_appended_line_is_an_unknown_outcome` runs `deliver` over
+its `deliver` appends a line of its own. The two cases over the process filesystem stand in `procfs_faults`, a
+module of the same test file beside `conformance`, so the workspace's run holds them and the graded filter rests
+on regular files alone: a Linux host whose process files are masked passes the filter over a correct adapter. On
+Linux `procfs_faults::a_failed_read_is_unavailable_from_both_verbs` runs both verbs over `/proc/self/mem` and
+`procfs_faults::a_failed_sync_of_an_appended_line_is_an_unknown_outcome` runs `deliver` over
 `/proc/thread-self/comm`, two files of the process filesystem.
 The case `a_call_waits_for_a_conflicting_file_lock` holds the lock through a third open of the file,
 as another process would: under a shared lock a `lookup` answers and a `deliver` is still waiting after a wait

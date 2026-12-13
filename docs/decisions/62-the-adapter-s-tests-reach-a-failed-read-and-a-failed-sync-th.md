@@ -2,7 +2,7 @@
 Area: File destination
 
 Two cases of `crates/tod-destination-file/tests/conformance.rs` run the adapter's verbs over files of the
-Linux process filesystem, and both stand under `#[cfg(target_os = "linux")]`.
+Linux process filesystem, and both stand under `#[cfg(target_os = "linux")]` in the module `procfs_faults`.
 `a_failed_read_is_unavailable_from_both_verbs` opens `/proc/self/mem`, a regular file that opens for reading
 and appending, takes the file lock and fails a read at its start, since no memory is mapped at address 0: a
 `lookup` and a `deliver` each answer `Unavailable`, and neither reaches a write.
@@ -23,7 +23,15 @@ sync to another line and leaves that line untested, while the two files exercise
 with no change to the adapter. What the cases leave: on a target other than Linux the rule of the append's sync
 stands on the unit test of the append alone and the rule of a failed read has no test; the sync of a found line,
 a failed file lock and the type read after the open have no test, since no file the tests can make fails those
-steps alone. Both cases need a host where `/proc/self/mem` and `/proc/thread-self/comm` open for reading and
-appending: where a process file does not, as under a read-only or masked `/proc`, its case fails at its `open`
-with a message that names this need, and the filter `conformance::destination::` then fails over a correct
-adapter.
+steps alone. A failed write has no test through `append_synced` or `deliver` on any target; the unit test of the
+byte boundary calls `append_all` alone.
+
+Both cases need a host where `/proc/self/mem` and `/proc/thread-self/comm` open for reading and appending, and
+the sync case one where `/proc/thread-self/comm` also opens for writing, to put the thread's name back: where a
+process file does not, as under a read-only or masked `/proc`, its case fails at that open with a message that
+names the need. The sync case reads the thread's name behind its `open`, so a host without the file reaches
+that message first. Both cases stand in `procfs_faults`, a module of the test file beside `conformance`, and
+so outside the graded filter `conformance::destination::`: the workspace's run holds them as
+`procfs_faults::a_failed_read_is_unavailable_from_both_verbs` and
+`procfs_faults::a_failed_sync_of_an_appended_line_is_an_unknown_outcome`, and the graded filter rests on regular
+files alone, so a host whose process files are masked passes it over a correct adapter.

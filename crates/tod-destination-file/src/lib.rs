@@ -54,8 +54,7 @@ use tod_core::records::{Operation, Receipt};
 /// The contract asks this of its callers: every handle opens the same file, which stays in place, untruncated
 /// and unrewritten while it serves as the store; every other writer takes the same file lock across its check and
 /// its append and follows the same line and key rule; the file's maker makes the file's directory entry durable;
-/// the file stands on a local filesystem with the `sync` mount option off and the file's sync attribute clear,
-/// where a write that returns an error has appended no byte;
+/// the file requires a filesystem where a failed write leaves the file's length unchanged;
 /// the filesystem's data sync reaches stable storage and its file lock excludes across open files; and every sync
 /// of the file has succeeded, since a sync that succeeds after a failed one leaves the failed data's durability
 /// unknown. The adapter detects none of these.
