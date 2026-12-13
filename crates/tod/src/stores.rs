@@ -199,6 +199,7 @@ pub enum Place {
     Stores,
     /// The name at this index of the files and then the directories `remove` takes.
     Named(usize),
+    Above,
 }
 
 /// `Unremoved` names the place where a `Scratch` removal stopped and the `ErrorKind` that stopped it.
@@ -251,25 +252,25 @@ impl Scratch {
 
     pub fn remove(&self, files: &[PathBuf], dirs: &[PathBuf]) -> Result<(), Unremoved> {
         let names: Vec<&PathBuf> = files.iter().chain(dirs).collect();
-        let place = |at, path: &Path| match names.iter().position(|name| *name == path) {
+        let place = |path: &Path| match names.iter().position(|name| *name == path) {
             _ if path == self.dir => Place::Run,
             Some(named) => Place::Named(named),
-            None if path.starts_with(&self.dir) => Place::Named(at),
+            None if path.starts_with(&self.dir) => Place::Above,
             None => Place::Root,
         };
-        let gone = |at, path: &Path, done: io::Result<()>| match done.map_err(|e| e.kind()) {
-            Err(kind) if kind != ErrorKind::NotFound => Err(Unremoved(place(at, path), kind)),
+        let gone = |path: &Path, done: io::Result<()>| match done.map_err(|e| e.kind()) {
+            Err(kind) if kind != ErrorKind::NotFound => Err(Unremoved(place(path), kind)),
             _ => Ok(()),
         };
-        for (at, path) in names.iter().enumerate() {
+        for path in &names {
             self.check_above(path)
-                .map_err(|(dir, kind)| Unremoved(place(at, dir), kind))?;
+                .map_err(|(dir, kind)| Unremoved(place(dir), kind))?;
         }
-        for (at, file) in files.iter().enumerate() {
-            gone(at, file, fs::remove_file(file))?;
+        for file in files {
+            gone(file, fs::remove_file(file))?;
         }
-        for (at, dir) in (files.len()..).zip(dirs) {
-            gone(at, dir, fs::remove_dir(dir))?;
+        for dir in dirs {
+            gone(dir, fs::remove_dir(dir))?;
         }
         Ok(())
     }

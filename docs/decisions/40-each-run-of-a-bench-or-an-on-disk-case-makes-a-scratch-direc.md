@@ -69,13 +69,18 @@ the run's directory is refused. Where a read fails, `remove` removes nothing and
 of issue 19 asks of every error value and log line: `Root` for the scratch root, `Run` for the run's directory,
 `Records` and `Blobs` for a store's directory or one of its files, `Compartment(i)` for a file of the compartment
 at index `i` of the list `remove_stores` takes, `Stores` for the directory `remove_stores` takes where it differs
-from the run's directory, and `Named(i)` for the name at index `i` of the files and then the directories `remove`
-takes, or for a directory between that name and the run's directory. The bench fails with the line "the bench
-failed to remove the run's directory after the run" followed by that value, and leaves the directory. The case
+from the run's directory, `Named(i)` for the name at index `i` of the files and then the directories `remove`
+takes, and `Above` for a directory between a name the call takes and the run's directory, where the call takes that
+directory under no name of its list; `remove_stores` passes `Above` through as `remove` gives it, so a directory
+between the run's directory and the one `remove_stores` takes reads `Above` and no store's label. The bench fails
+with the line "the bench failed to remove the run's directory after the run" followed by that value, and leaves the
+directory. The case
 `a_run_beneath_a_group_writable_directory_removes_nothing` runs the bench's call under a scratch root of mode 0770
 with a distinctive name and requires the line "the bench failed to remove the run's directory after the run:
 Unremoved(Root, PermissionDenied)", with no `/` and no part of that name, and the run's stores in place; it then
-reads `Compartment(2)` for a directory planted at a compartment's log name and `Run` for a run's directory that
+reads `Above`, with every file of the stores and every byte in place, from `remove_stores` on the run beneath that
+0770 directory, which stands between the case's directory and the run's, and from `remove` on a file beside the
+run, `Compartment(2)` for a directory planted at a compartment's log name and `Run` for a run's directory that
 holds an entry. A directory absent at the read holds nothing to remove.
 
 What is left: a process of the same user can change a path between this read and an unlink, and such a process

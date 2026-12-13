@@ -924,6 +924,16 @@ mod mix {
                 "the store stays"
             );
             assert!(run.join(BLOBS).join("LAYOUT").is_file(), "the marker stays");
+            let held = pair_bytes(&run);
+            assert_eq!(
+                case.remove_stores(&run, &compartments),
+                Err(Unremoved(Place::Above, ErrorKind::PermissionDenied)),
+                "a directory between the run's directory and the one given takes a label of its own"
+            );
+            assert!(
+                pair_bytes(&run) == held,
+                "the refused removal keeps every file"
+            );
             fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
             let blocked = file_of(&run, compartments[2]).with_extension("db-wal");
             private_dir(&blocked);
@@ -946,8 +956,8 @@ mod mix {
             fs::set_permissions(&open, Permissions::from_mode(0o770)).expect("the mode is set");
             assert_eq!(
                 case.remove(std::slice::from_ref(&planted), &[]),
-                Err(Unremoved(Place::Named(0), ErrorKind::PermissionDenied)),
-                "a directory between a name and the run's directory takes that name's label"
+                Err(Unremoved(Place::Above, ErrorKind::PermissionDenied)),
+                "a directory between a name and the run's directory takes a label of its own"
             );
             fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
             assert_eq!(fs::read(&planted).ok(), Some(b"kept".to_vec()));
