@@ -13,7 +13,7 @@ mod acceptance {
 
         use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::compute::Instance;
-        use tod_core::ports::model_access::{ModelError, ModelFault};
+        use tod_core::ports::model_access::{ModelError, ModelFault, ModelRecovery};
         use tod_core::ports::record_store::{Record, RecordKind};
         use tod_core::ports::runner::{PeerMove, ScriptedPeer};
         use tod_core::ports::sandbox::{
@@ -21,10 +21,10 @@ mod acceptance {
         };
         use tod_core::ports::secrets::{InMemorySecrets, Secret};
         use tod_core::records::{CorrelationId, OperationId, OperationState, TaskState, WaitState};
-        use tod_core::run::{RunReply, RunRequest};
+        use tod_core::run::{RunRefusal, RunReply, RunRequest};
         use tod_core::trace::TraceLabel;
         use tod_core::verbs::ToolRequest;
-        use tod_kernel::{EndCause, PassKind};
+        use tod_kernel::{EndCause, KernelError, PassKind};
         use tod_runner_child::Launch;
 
         use crate::peer::{self, Draws, GRACE, Hook, Part, Peer};
@@ -46,13 +46,14 @@ mod acceptance {
                     peer.send(&RunRequest::RequestEffect(world::effect(seed)));
                 })),
                 CANARY_ROLE => {
-                    let hits = Arc::new(AtomicU32::new(0));
-                    let counted = hits.clone();
+                    let (hits, frames) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+                    let (counted, scanned) = (hits.clone(), frames.clone());
                     let canary = canary(seed);
                     let hook: Hook = Box::new(move |_, raw| {
                         counted.fetch_add(occurrences(raw, &canary), Ordering::SeqCst);
+                        scanned.fetch_add(1, Ordering::SeqCst);
                     });
-                    Part::Script(Box::new(CanaryPeer::new(seed, hits)), hook)
+                    Part::Script(Box::new(CanaryPeer::new(seed, hits, frames)), hook)
                 }
                 other => {
                     world::role(other, seed).unwrap_or_else(|| panic!("no role is named {other}"))
@@ -159,6 +160,7 @@ mod acceptance {
             let mut most = unarmed.starts;
             let planned: u64 = runs.iter().map(|run| run.answers() + 1).sum();
             let (mut reached, mut healed) = (0_u64, 0_u64);
+            let mut missed = Vec::new();
             for (at, unarmed_run) in runs.iter().enumerate() {
                 for site in 0..=unarmed_run.answers() {
                     let mut wired = Wired::new(World::new(seed, &labels), plain.clone());
@@ -181,16 +183,16 @@ mod acceptance {
                     } else {
                         armed == *unarmed_run
                     };
-                    assert!(
-                        fired,
-                        "the run {at} armed at site {site} ends as {armed:?} against the unarmed {unarmed_run:?}"
-                    );
-                    reached += 1;
-                    assert!(
-                        recovered(&wired.world),
-                        "a fresh peer finishes the task after the kill at run {at}, site {site}"
-                    );
-                    healed += 1;
+                    if fired {
+                        reached += 1;
+                    } else {
+                        missed.push(format!("run {at} site {site} ended {armed:?}"));
+                    }
+                    if recovered(&wired.world) {
+                        healed += 1;
+                    } else {
+                        missed.push(format!("run {at} site {site} did not recover"));
+                    }
                 }
             }
             let (directed, leg_starts) = directed_leg(seed, &labels, &plain);
@@ -201,7 +203,7 @@ mod acceptance {
             assert_eq!(
                 (reached, healed),
                 (planned, planned),
-                "the sites planned, reached and recovered are equal"
+                "the sites planned, reached and recovered are equal: {missed:?}"
             );
         }
 
@@ -285,24 +287,41 @@ mod acceptance {
         /// canary and exits where the scan finds none. It then asks a tool call whose submit the host's wrapper
         /// fails, a model call that meets the stand-in's scripted fault, and a tool call whose input is the
         /// version byte 1 and the count of canary hits in the frames it read, in four bytes, little-endian.
+        /// Behind the count stand the count of frames the hook scanned in four bytes, one byte that is 1 where
+        /// the first reply was `Refused(OutcomeUnknown)`, one that is 1 where the second was
+        /// `Refused(Recover(BackOff))`, and the peer's process id in four bytes.
         struct CanaryPeer {
             seed: u64,
             hits: Arc<AtomicU32>,
+            frames: Arc<AtomicU32>,
+            replies: Vec<u8>,
             asked: usize,
         }
 
         impl CanaryPeer {
-            fn new(seed: u64, hits: Arc<AtomicU32>) -> Self {
+            fn new(seed: u64, hits: Arc<AtomicU32>, frames: Arc<AtomicU32>) -> Self {
                 Self {
                     seed,
                     hits,
+                    frames,
+                    replies: Vec::new(),
                     asked: 0,
                 }
             }
         }
 
         impl ScriptedPeer for CanaryPeer {
-            fn next(&mut self, _reply: Option<&RunReply>) -> PeerMove {
+            fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+                let want = match self.asked {
+                    1 => Some(RunReply::Refused(RunRefusal::OutcomeUnknown)),
+                    2 => Some(RunReply::Refused(RunRefusal::Recover(
+                        ModelRecovery::BackOff,
+                    ))),
+                    _ => None,
+                };
+                if want.is_some() {
+                    self.replies.push(u8::from(reply == want.as_ref()));
+                }
                 let mut draws = Draws::new(self.seed);
                 let own = [&b"before "[..], &canary(self.seed), b" after"].concat();
                 if occurrences(&own, &canary(self.seed)) != 1 {
@@ -321,7 +340,9 @@ mod acceptance {
                     }
                     3 => {
                         let hits = self.hits.load(Ordering::SeqCst).to_le_bytes();
-                        let input = [&[1][..], &hits].concat();
+                        let frames = self.frames.load(Ordering::SeqCst).to_le_bytes();
+                        let pid = std::process::id().to_le_bytes();
+                        let input = [&[1][..], &hits, &frames, &self.replies, &pid].concat();
                         PeerMove::Ask(RunRequest::RunTool(ToolRequest::new(input)))
                     }
                     _ => PeerMove::Exit,
@@ -390,11 +411,23 @@ mod acceptance {
             });
             ports.sandbox = sandbox.clone();
             let mut wired = Wired::over(world, launch(CANARY, CANARY_ROLE, seed), ports);
-            let end = wired.drive(|_, did| matches!(did, PassKind::Ended(_)));
+            let mut turns = Vec::new();
+            let end = wired.drive(|_, did| {
+                if let PassKind::Relayed(turn) = did {
+                    turns.push(turn.clone());
+                }
+                matches!(did, PassKind::Ended(_))
+            });
             assert_eq!(
                 end,
                 PassKind::Ended(EndCause::PeerGone),
                 "the peer exits behind its report"
+            );
+            assert_eq!(turns.len(), 3, "three requests were relayed: {turns:?}");
+            assert_eq!(
+                turns[0].refused,
+                Some(KernelError::Unavailable),
+                "the failed submit"
             );
 
             assert!(
@@ -423,10 +456,27 @@ mod acceptance {
                 matches!(row, Record::TraceEntry(entry) if entry.kind == TraceLabel::Fault.kind())
             });
             assert_eq!(faults.count(), 1, "the scripted model fault fired");
-            let (version, hits) = report.split_first().expect("a reporting command");
-            assert_eq!(*version, 1, "the report's command is of version 1");
-            let hits = u32::from_le_bytes(hits.try_into().expect("four bytes of hits"));
-            assert_eq!(hits, 0, "no frame the peer read holds the canary");
+            let word =
+                |at: usize| u32::from_le_bytes(report[at..at + 4].try_into().expect("four bytes"));
+            assert_eq!(report.len(), 15, "the report's fields: {report:?}");
+            assert_eq!(report[0], 1, "the report's command is of version 1");
+            assert_eq!(
+                word(5),
+                2,
+                "the hook scanned the two frames the peer read before its report"
+            );
+            assert_eq!(
+                report[9..11],
+                [1, 1],
+                "the two replies crossed as OutcomeUnknown and Recover"
+            );
+            assert_eq!(word(1), 0, "no frame the peer read holds the canary");
+            let pid = word(11);
+            drop(wired);
+            assert!(
+                peer::gone(pid),
+                "the peer {pid} is reaped once the adapter drops"
+            );
         }
     }
 }

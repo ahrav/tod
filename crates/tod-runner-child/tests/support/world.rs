@@ -454,6 +454,28 @@ impl World {
     }
 
     /// The rows of `kind`, read through the observer handle.
+    /// The lines of a checkpoint entry with each line's id left out: the kind word and the state name, in the
+    /// checkpoint's order, so two worlds that minted different ids compare equal.
+    fn checkpoint_lines(&self, entry: &tod_core::records::TraceEntry) -> String {
+        let tod_core::records::PayloadRef::Stored(hash) = entry.payload_ref else {
+            return "a checkpoint held outside the blob store".to_owned();
+        };
+        let blobs = self.ports.ports().blob_store;
+        let bytes = blobs
+            .get(entry.compartment, &hash)
+            .expect("the blob store reads");
+        let text = String::from_utf8(bytes.expect("the checkpoint's blob stands")).expect("text");
+        let lines = text.lines().map(|line| {
+            let words: Vec<&str> = line.split(' ').collect();
+            format!(
+                "{} {}",
+                words.first().unwrap_or(&""),
+                words.last().unwrap_or(&"")
+            )
+        });
+        lines.collect::<Vec<_>>().join("; ")
+    }
+
     pub fn rows(&self, kind: RecordKind) -> Vec<Record> {
         let rows = self.observer().scan(kind).expect("the observer's scan");
         rows.into_iter().map(Versioned::into_record).collect()
@@ -652,6 +674,9 @@ impl World {
                 let sum = traces.entry(format!("{:?}", entry.kind)).or_default();
                 sum.0 += 1;
                 sum.1 += entry.cost.billionths();
+                if entry.kind == tod_core::trace::TraceLabel::Checkpoint.kind() {
+                    put(format!("{label} checkpoint"), self.checkpoint_lines(&entry));
+                }
             }
             for (kind, (count, cost)) in traces {
                 put(
