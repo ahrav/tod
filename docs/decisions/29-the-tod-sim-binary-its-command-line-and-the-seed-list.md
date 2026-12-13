@@ -17,7 +17,9 @@ standard output. Every seed and case runs, also after a failure. The statuses:
   standard error that refuses it ends the run as a failed report with `panic`, so the binary exits with 1.
 - 2: the arguments do not parse (an unknown flag, a flag with no value, `--seed` and `--seeds` together or
   twice, `--case` twice, neither seed flag, a seed that is not a decimal `u64`, an argument that is not
-  Unicode), the seed file cannot be read or does not parse, the case list is empty or holds two cases of one
+  Unicode), the seed file cannot be read, holds more than the 64 KiB of `cli::SEED_FILE_BOUND`
+  (`cli::read_seeds` reads at most the bound and one byte, through the standard library; a FIFO with no writer
+  still blocks its open) or does not parse, the case list is empty or holds two cases of one
   name, or no case of the list holds the name `--case` gives. An empty list counts, since it
   would otherwise pass the gate with nothing run. The writer holds the reason and the usage line, and no case
   runs. The flags and the case list are checked before the seed file is read, so a bad flag or case name is

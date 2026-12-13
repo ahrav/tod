@@ -4,7 +4,7 @@
 //! or every case of the list, at each seed and writes one report line for each run. A failed run's failure text
 //! follows its line.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::engine::panic_text;
@@ -20,6 +20,9 @@ pub const FAILED: u8 = 1;
 pub const REFUSED: u8 = 2;
 
 pub const USAGE: &str = "usage: tod-sim (--seeds <file> | --seed <n>) [--case <name>]";
+
+/// `SEED_FILE_BOUND` limits the entire `--seeds` input, including comments.
+pub const SEED_FILE_BOUND: usize = 64 * 1024;
 
 /// Runs the command line `args`, the arguments after the program's name, over `cases`, writes each run's
 /// report line to `out`, and returns the exit status: `PASSED`, `FAILED` or `REFUSED`. Where the arguments are
@@ -118,13 +121,31 @@ fn plan(cases: &[Case], args: &[String]) -> Result<(Vec<u64>, Vec<&'static str>)
     };
     let seeds = match seeds {
         Seeds::One(seed) => vec![seed],
-        Seeds::File(path) => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|error| format!("--seeds {path}: {error}"))?;
-            parse_seeds(&text).map_err(|error| format!("{path}: {error}"))?
-        }
+        Seeds::File(path) => read_seeds(path)?,
     };
     Ok((seeds, chosen))
+}
+
+/// `read_seeds` reads one extra byte to distinguish a file at `SEED_FILE_BOUND` from an oversized file, and its
+/// buffer holds at most `SEED_FILE_BOUND + 1` input bytes. Opening a FIFO with no writer blocks.
+///
+/// # Errors
+///
+/// Each error includes `path` and the cause: an I/O failure, input exceeding `SEED_FILE_BOUND`, invalid UTF-8,
+/// or a `parse_seeds` error.
+pub fn read_seeds(path: &str) -> Result<Vec<u64>, String> {
+    let refused = |reason: &dyn std::fmt::Display| format!("--seeds {path}: {reason}");
+    let file = std::fs::File::open(path).map_err(|error| refused(&error))?;
+    let mut bytes = Vec::with_capacity(SEED_FILE_BOUND + 1);
+    let limit = SEED_FILE_BOUND as u64 + 1;
+    let read = file.take(limit).read_to_end(&mut bytes);
+    read.map_err(|error| refused(&error))?;
+    if bytes.len() > SEED_FILE_BOUND {
+        let reason = format!("the file holds more than {SEED_FILE_BOUND} bytes, its bound");
+        return Err(refused(&reason));
+    }
+    let text = String::from_utf8(bytes).map_err(|error| refused(&error))?;
+    parse_seeds(&text).map_err(|error| format!("{path}: {error}"))
 }
 
 /// Parses a seed list: one decimal seed a line, then `#` and what the seed found. Blank lines and lines that

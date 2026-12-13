@@ -97,8 +97,7 @@ mod acceptance {
         #[test]
         fn the_seed_list_parses_and_its_entry_at_the_seed_replays_green() {
             let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sim/seeds.txt");
-            let text = std::fs::read_to_string(file).expect("the seed list reads");
-            let seeds = tod_sim::cli::parse_seeds(&text).unwrap_or_else(|error| panic!("{error}"));
+            let seeds = tod_sim::cli::read_seeds(file).unwrap_or_else(|error| panic!("{error}"));
             let starters = [0, 9, 18, 27, 36, 45, 54, 63];
             let missing: Vec<u64> = starters
                 .into_iter()
@@ -506,6 +505,43 @@ mod binary {
             out.contains("line 3: a seed needs a comment after #: 8"),
             "{out}"
         );
+    }
+
+    /// The 64 KiB `--seeds` limit counts comment bytes and trailing newlines.
+    #[test]
+    fn a_seed_file_one_byte_past_the_bound_is_refused_with_2_and_one_at_the_bound_runs() {
+        const BOUND: usize = 64 * 1024;
+        let tmp = env!("CARGO_TARGET_TMPDIR");
+        let dir = format!("{tmp}/seed-bound-{}", std::process::id());
+        std::fs::create_dir(&dir).expect("a new scratch directory");
+        let (at, past) = (format!("{dir}/at.txt"), format!("{dir}/past.txt"));
+        let head = "0 # the one seed of a file at the byte bound\n";
+        let mut text = format!("{head}{}\n", "#".repeat(BOUND - head.len() - 1));
+        assert_eq!(text.len(), BOUND);
+        std::fs::write(&at, &text).expect("the file at the bound is written");
+        text.push('\n');
+        std::fs::write(&past, &text).expect("the file past the bound is written");
+        let outputs = [&at, &past].map(|file| {
+            Command::new(env!("CARGO_BIN_EXE_tod-sim"))
+                .args(["--seeds", file.as_str(), "--case", I5])
+                .output()
+        });
+        std::fs::remove_file(&at).expect("remove the file at the bound");
+        std::fs::remove_file(&past).expect("remove the file past the bound");
+        std::fs::remove_dir(&dir).expect("remove the scratch directory");
+        let [at_bound, past_bound] = outputs.map(|output| output.expect("the binary runs"));
+        assert!(at_bound.status.success(), "{at_bound:?}");
+        let out = String::from_utf8(at_bound.stdout).expect("the report line is text");
+        assert!(
+            out.starts_with(&format!("tod-sim case={I5} seed=0 ")),
+            "{out}"
+        );
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert_eq!(past_bound.status.code(), Some(2), "{past_bound:?}");
+        let out = String::from_utf8(past_bound.stdout).expect("the refusal is text");
+        let line =
+            format!("tod-sim: --seeds {past}: the file holds more than {BOUND} bytes, its bound");
+        assert_eq!(out, format!("{line}\n{}\n", tod_sim::cli::USAGE));
     }
 
     /// The seed file is read after the flags and the case list are checked: a bad case name or flag beside an
