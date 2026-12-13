@@ -12,7 +12,7 @@ use tod_core::records::{
 use tod_core::verbs::EffectRequest;
 
 use crate::engine::STORE_START;
-use crate::faults::{COHORTS, Profile};
+use crate::faults::Profile;
 use crate::plan_waits::WaitRow;
 use crate::report::Word;
 use crate::scenarios::{Push, View};
@@ -30,6 +30,7 @@ pub const EFFECT_ROWS: u64 = 2;
 pub enum RowPlan {
     /// An effect row at the destination of this fixture ordinal.
     Effect(usize),
+    /// A wait row, with its wait and the arrival class of its completion.
     Wait(WaitRow),
 }
 
@@ -59,7 +60,8 @@ pub enum Closing {
 /// A case's sizes and rules for its plan. `tasks` bounds the count of finding-serving tasks, beside the pair of
 /// goal-serving tasks where `goal_pair` holds. With `cancel` a finding-serving task of effect rows alone is the
 /// cancel set of one: the first, or with `both` the second, since `both` gives the first one wait row and one
-/// effect row at least.
+/// effect row at least. `both` asks `Rows::Mixed`, and with `cancel` two finding-serving tasks at the low bound;
+/// `TaskPlan::new` refuses a shape that breaks either rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
     pub slots: (u64, u64),
@@ -132,7 +134,13 @@ fn arrival(task: usize, row: usize, subjects: Vec<tod_core::records::SubjectId>)
 }
 
 /// A task's rows: effect rows at the two destinations in drawn order, one at most at each, and wait rows; with
-/// `both` one wait row and one effect row at least, in drawn order.
+/// `both` one wait row and one effect row at least, in drawn order. The first draw gives both the order of the
+/// two kinds under `both` and the first destination. A mixed row drawn as an effect row takes a wait row once
+/// both destinations are used.
+///
+/// # Panics
+///
+/// Where `rows` is `Rows::Effects` and `count` passes the count of destinations.
 fn rows_of(
     params: &InMemoryEntropy,
     rows: Rows,
@@ -154,6 +162,10 @@ fn rows_of(
             Rows::Mixed => below(params, 2) == 0,
         };
         let room = effects < DESTINATIONS.len();
+        assert!(
+            room || rows != Rows::Effects,
+            "an effect row for each destination at most"
+        );
         kinds.push(if effect && room {
             RowPlan::Effect((first + effects) % DESTINATIONS.len())
         } else {
@@ -166,9 +178,25 @@ fn rows_of(
 impl TaskPlan {
     /// Draws the plan of case `case` at `seed` from the params stream, within `shape`'s sizes and at most
     /// `MAX_ROWS` rows. A cancelled task's operations close by `record_receipt` in odd cohorts and by
-    /// `reconcile` in even ones.
+    /// `reconcile` in even ones, and a wait row's completion arrives before its wait only where the profile
+    /// enables `reorder` at `seed`.
+    ///
+    /// # Panics
+    ///
+    /// Where `both` stands with rows other than `Rows::Mixed`, where `both` and `cancel` stand with fewer than two
+    /// finding-serving tasks at the low bound, or where the shape's largest plan passes `MAX_ROWS` rows with one
+    /// row for each task and two for the task of `both`.
     #[must_use]
     pub fn new(shape: &Shape, case: &str, seed: u64) -> Self {
+        assert!(
+            !shape.both || shape.rows == Rows::Mixed,
+            "`both` draws mixed rows"
+        );
+        let pair = shape.both && shape.cancel;
+        assert!(
+            !pair || shape.tasks.0 >= 2,
+            "`both` and `cancel` ask two tasks"
+        );
         let params = stream(case, seed, Stream::Params);
         let slots = usize::try_from(draw_in(&params, shape.slots)).expect("a small count");
         let goal = |_| PlanTask {
@@ -179,12 +207,7 @@ impl TaskPlan {
         let mut tasks: Vec<PlanTask> = (0..2).filter(|_| shape.goal_pair).map(goal).collect();
         let count = usize::try_from(draw_in(&params, shape.tasks)).expect("a small count");
         let cancelled = usize::from(shape.both);
-        let words = if shape.profile.all_words {
-            COHORTS[7]
-        } else {
-            COHORTS[usize::from(cohort(seed))]
-        };
-        let reorder = words.contains(&Word::Reorder);
+        let reorder = shape.profile.words(seed).contains(&Word::Reorder);
         for finding in 0..count {
             let used: usize = tasks.iter().map(|task| task.rows.len()).sum();
             let later = count - finding - 1;
@@ -192,9 +215,10 @@ impl TaskPlan {
                 .checked_sub(used + later)
                 .expect("a shape fits in MAX_ROWS rows");
             let room = u64::try_from(room).expect("a small count");
-            let size = draw_in(&params, (1, MAX_TASK_ROWS)).min(room);
             let cancel = shape.cancel && finding == cancelled;
             let both = shape.both && finding == 0;
+            assert!(room > u64::from(both), "a shape fits in MAX_ROWS rows");
+            let size = draw_in(&params, (1, MAX_TASK_ROWS)).min(room);
             let kinds = if cancel { Rows::Effects } else { shape.rows };
             let size = match kinds {
                 Rows::Effects => size.min(EFFECT_ROWS),

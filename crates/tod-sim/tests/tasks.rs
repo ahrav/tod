@@ -53,43 +53,105 @@ mod sim {
     }
 }
 
-/// The plan's rules over seeds 0 to 63, and seeds that failed while this file's cases were built.
+/// The plan's rules over seeds 0 to 63, the shapes it refuses, and seeds that failed while this file's cases
+/// were built.
 mod plan {
-    use tod_sim::plan_tasks::{EFFECT_ROWS, MAX_ROWS, MAX_TASK_ROWS, RowPlan, Shape, TaskPlan};
-    use tod_sim::report::Oracle;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use tod_sim::faults::Profile;
+    use tod_sim::plan_tasks::{
+        EFFECT_ROWS, MAX_ROWS, MAX_TASK_ROWS, RowPlan, Rows, Shape, TaskPlan,
+    };
+    use tod_sim::plan_waits::Arrives;
+    use tod_sim::report::{Oracle, Word};
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
     use tod_sim::scenarios::waits::{
         I3, I3_SHAPE, I6_CRASH, I6_CRASH_SHAPE, I6_STALE, I6_STALE_SHAPE,
     };
 
-    const SHAPES: [(&Shape, &str); 4] = [
-        (&I2_SHAPE, I2),
-        (&I3_SHAPE, I3),
-        (&I6_CRASH_SHAPE, I6_CRASH),
-        (&I6_STALE_SHAPE, I6_STALE),
-    ];
+    /// Decision 11's sizes of a case, written apart from its shape: the slot bounds, the count of goal-serving
+    /// tasks, the size of the cancel set, the row kinds, and whether the first task holds both kinds.
+    struct Sizes {
+        slots: (u64, u64),
+        goals: usize,
+        cancelled: usize,
+        rows: Rows,
+        both: bool,
+    }
 
-    /// At most `MAX_ROWS` rows, one to `MAX_TASK_ROWS` in a task, one effect row at most at each destination,
-    /// a finding of its own for each finding-serving task, the pair of goal-serving tasks where the shape asks
-    /// for it, a cancel set of one where it asks for one, holding effect rows alone, a wait row and an effect
-    /// row in the first task with `both`, and exactly two slots for both `sim::i6::` cases.
+    const SHAPES: [(&Shape, &str, Sizes); 4] = [
+        (
+            &I2_SHAPE,
+            I2,
+            Sizes {
+                slots: (2, 3),
+                goals: 2,
+                cancelled: 1,
+                rows: Rows::Effects,
+                both: false,
+            },
+        ),
+        (
+            &I3_SHAPE,
+            I3,
+            Sizes {
+                slots: (2, 3),
+                goals: 0,
+                cancelled: 0,
+                rows: Rows::Waits,
+                both: false,
+            },
+        ),
+        (
+            &I6_CRASH_SHAPE,
+            I6_CRASH,
+            Sizes {
+                slots: (2, 2),
+                goals: 0,
+                cancelled: 0,
+                rows: Rows::Mixed,
+                both: false,
+            },
+        ),
+        (
+            &I6_STALE_SHAPE,
+            I6_STALE,
+            Sizes {
+                slots: (2, 2),
+                goals: 0,
+                cancelled: 1,
+                rows: Rows::Mixed,
+                both: true,
+            },
+        ),
+    ];
+    /// Each shape holds decision 11's sizes, and each plan of seeds 0 to 63 keeps them: at most `MAX_ROWS`
+    /// rows, one to `MAX_TASK_ROWS` in a task, one effect row at most at each destination, a finding of its own
+    /// for each finding-serving task, the case's goal-serving tasks outside its cancel set, a cancelled task of
+    /// effect rows alone, the case's row kinds, a wait row and an effect row in the first task with `both`, and
+    /// a completion before its wait only where the seed's words hold `reorder`.
     #[test]
     fn each_plan_keeps_its_sizes() {
-        for (shape, case) in SHAPES {
+        for (shape, case, sizes) in SHAPES {
+            let (cancel, goal_pair) = (sizes.cancelled == 1, sizes.goals == 2);
+            assert_eq!(shape.slots, sizes.slots, "{case}");
+            assert_eq!((shape.rows, shape.both), (sizes.rows, sizes.both), "{case}");
+            assert_eq!(
+                (shape.cancel, shape.goal_pair),
+                (cancel, goal_pair),
+                "{case}"
+            );
             for seed in 0..64 {
                 let plan = TaskPlan::new(shape, case, seed);
                 let at = format!("{case} seed {seed}");
                 let rows: usize = plan.tasks.iter().map(|task| task.rows.len()).sum();
                 let slots = u64::try_from(plan.slots).expect("a small count");
-                assert!(
-                    rows <= MAX_ROWS && (shape.slots.0..=shape.slots.1).contains(&slots),
-                    "{at}"
-                );
-                assert!(!case.starts_with("sim::i6::") || plan.slots == 2, "{at}");
+                assert!(rows <= MAX_ROWS, "{at}");
+                assert!((sizes.slots.0..=sizes.slots.1).contains(&slots), "{at}");
+                let reorder = shape.profile.words(seed).contains(&Word::Reorder);
                 for task in &plan.tasks {
                     let size = u64::try_from(task.rows.len()).expect("a small count");
                     assert!((1..=MAX_TASK_ROWS).contains(&size), "{at}");
-                    let effect = |row: &&RowPlan| matches!(row, RowPlan::Effect(_));
                     let mut to: Vec<usize> = task
                         .rows
                         .iter()
@@ -102,14 +164,25 @@ mod plan {
                     to.sort_unstable();
                     to.dedup();
                     assert_eq!(to.len(), effects, "{at}: distinct destinations");
-                    assert!(
-                        u64::try_from(effects).expect("small") <= EFFECT_ROWS,
-                        "{at}"
-                    );
-                    assert!(
-                        !task.cancelled || task.rows.iter().all(|row| effect(&row)),
-                        "{at}"
-                    );
+                    let effects = u64::try_from(effects).expect("small");
+                    assert!(effects <= EFFECT_ROWS, "{at}");
+                    let kinds = if task.cancelled {
+                        Rows::Effects
+                    } else {
+                        sizes.rows
+                    };
+                    for row in &task.rows {
+                        match (kinds, row) {
+                            (Rows::Effects, RowPlan::Wait(_)) => panic!("{at}: a wait row"),
+                            (Rows::Waits, RowPlan::Effect(_)) => panic!("{at}: an effect row"),
+                            (_, RowPlan::Wait(wait)) => {
+                                let before =
+                                    matches!(wait.arrives, Arrives::Early | Arrives::Racing);
+                                assert!(!before || reorder, "{at}: a completion before its wait");
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 let findings: Vec<_> = plan.tasks.iter().filter_map(|task| task.finding).collect();
                 assert_eq!(findings, (0..plan.findings).collect::<Vec<_>>(), "{at}");
@@ -118,27 +191,83 @@ mod plan {
                     .iter()
                     .filter(|task| task.finding.is_none())
                     .collect();
-                assert_eq!(goals.len(), if shape.goal_pair { 2 } else { 0 }, "{at}");
+                assert_eq!(goals.len(), sizes.goals, "{at}");
                 assert!(goals.iter().all(|task| !task.cancelled), "{at}");
                 let cancelled = plan.tasks.iter().filter(|task| task.cancelled).count();
-                assert_eq!(cancelled, usize::from(shape.cancel), "{at}");
-                if shape.both {
+                assert_eq!(cancelled, sizes.cancelled, "{at}");
+                if sizes.both {
                     let first = &plan.tasks[0].rows;
-                    assert!(
-                        first.iter().any(|row| matches!(row, RowPlan::Wait(_))),
-                        "{at}"
-                    );
-                    assert!(
-                        first.iter().any(|row| matches!(row, RowPlan::Effect(_))),
-                        "{at}"
-                    );
+                    let wait = first.iter().any(|row| matches!(row, RowPlan::Wait(_)));
+                    let effect = first.iter().any(|row| matches!(row, RowPlan::Effect(_)));
+                    assert!(wait && effect, "{at}");
                 }
             }
         }
     }
 
+    /// The message of the panic that `TaskPlan::new` raises for `shape`, or `None` where it draws a plan.
+    fn refusal(shape: &Shape) -> Option<String> {
+        let drawn = catch_unwind(AssertUnwindSafe(|| TaskPlan::new(shape, I6_STALE, 0)));
+        let payload = drawn.err()?;
+        let text = payload.downcast_ref::<&str>().map(ToString::to_string);
+        text.or_else(|| payload.downcast_ref::<String>().cloned())
+    }
+
+    /// A shape whose rules leave a promised row or task out is refused before the first draw or at the task
+    /// that would lose it: `both` with rows of one kind, `both` and `cancel` with one task, a `both` task with
+    /// one row of room, and a task with no row of room.
+    #[test]
+    fn a_shape_that_drops_its_workload_is_refused() {
+        let profile = Profile {
+            episodes: &[],
+            drawn_crashes: false,
+            all_words: false,
+        };
+        let shape = |tasks, rows, goal_pair, cancel, both| Shape {
+            slots: (2, 2),
+            tasks,
+            rows,
+            goal_pair,
+            cancel,
+            both,
+            ahead: false,
+            profile,
+        };
+        let refused = [
+            (
+                shape((2, 3), Rows::Waits, false, false, true),
+                "`both` draws mixed rows",
+            ),
+            (
+                shape((2, 3), Rows::Effects, false, false, true),
+                "`both` draws mixed rows",
+            ),
+            (
+                shape((1, 2), Rows::Mixed, false, true, true),
+                "`both` and `cancel` ask two tasks",
+            ),
+            (
+                shape((6, 6), Rows::Mixed, true, true, true),
+                "a shape fits in MAX_ROWS rows",
+            ),
+            (
+                shape((7, 7), Rows::Effects, true, false, false),
+                "a shape fits in MAX_ROWS rows",
+            ),
+        ];
+        for (shape, text) in refused {
+            assert_eq!(refusal(&shape).as_deref(), Some(text), "{shape:?}");
+        }
+        for (shape, _, _) in SHAPES {
+            assert_eq!(refusal(shape), None, "{shape:?}");
+        }
+    }
+
     /// The liveness phase once ended with the store clock on a stored lease expiry, and an end condition
-    /// failed at these seeds; the phase now moves one millisecond past such an expiry.
+    /// failed at these seeds; the phase now moves one millisecond past such an expiry. These replays are smoke
+    /// runs that assert the run passes; the regression of the rule itself is the engine's unit test
+    /// `a_lease_expiry_at_the_store_time_moves_the_clock_past_it`, which observes the clock reach the expiry and
+    /// move one millisecond past it.
     #[test]
     fn a_lease_expiry_at_the_store_s_time_is_passed() {
         for (shape, case, seed) in REPLAYS {
@@ -170,7 +299,7 @@ mod witness {
     /// goal-serving tasks and the five fault kinds, each with the prefix whose cases must reach it. Rows 11, 13
     /// and 4 stand for episodes 1, 2 and 4; episode 3 has a counter of its own. A receipt recorded a second
     /// time is the destination that answers twice or late.
-    const WITNESSES: [(&str, Option<&str>); 28] = [
+    const WITNESSES: [(&str, Option<&str>); 33] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -197,8 +326,13 @@ mod witness {
         (engine::FAILED_STORE_READ, None),
         (engine::FAILED_ACK, None),
         (roles::RECEIPT_AGAIN, None),
-        (roles::NAMED_STORED, None),
+        (roles::NAMED_STORED, Some("sim::i2::")),
+        (roles::NAMED_STORED, Some("sim::i3::")),
         (waits::RACING, Some("sim::i3::")),
+        (waits::ROW_12_MINUS_ONE, Some("sim::i3::")),
+        (waits::AT_DEADLINE, Some("sim::i3::")),
+        (waits::AGAIN, Some("sim::i3::")),
+        (waits::PARK, None),
     ];
 
     /// `i6_c` must count a premise in each `sim::i6::` case with the oracle on.
@@ -236,16 +370,17 @@ mod acceptance {
 
         const ALL_WORDS: &str = "acceptance::p10::every_word_at_once_passes_the_whole_oracle";
 
-        /// Mixed rows with the pair of goal-serving tasks, a cancel set of one and all four episodes, with all
-        /// five words enabled whatever the cohort.
+        /// Mixed rows with the pair of goal-serving tasks, two finding-serving tasks (the first with a wait row
+        /// and an effect row at least, the second the cancel set of one), every continuation registered or
+        /// requested ahead of its step, and all four episodes, with all five words enabled whatever the cohort.
         const ALL_WORDS_SHAPE: Shape = Shape {
             slots: (2, 3),
-            tasks: (1, 2),
+            tasks: (2, 2),
             rows: Rows::Mixed,
             goal_pair: true,
             cancel: true,
-            both: false,
-            ahead: false,
+            both: true,
+            ahead: true,
             profile: Profile {
                 episodes: &[1, 2, 3, 4],
                 drawn_crashes: true,
@@ -258,9 +393,10 @@ mod acceptance {
         }
 
         /// The case passes, and every function that each run of the `tasks` scenario reaches was evaluated: the
-        /// state and step functions, the end conditions and the `commit_step` call rule. `i5_e` judges probes,
-        /// which no slot of the scenario makes, and the registration rule a `register_wait` that a plan may
-        /// lack. The case asserts no word, since some seed's schedule reaches none of a word's faults.
+        /// state and step functions, the end conditions and both call rules; the first finding-serving task
+        /// holds a wait row, which its run step registers ahead of the step, so a `register_wait` applies a put
+        /// of its wait in every run. `i5_e` judges probes, which no slot of the scenario makes. The case asserts
+        /// no word, since some seed's schedule reaches none of a word's faults.
         #[test]
         fn every_word_at_once_passes_the_whole_oracle() {
             let case = Case {
@@ -285,6 +421,7 @@ mod acceptance {
                 "i6_c",
                 "i2_a",
                 "commit_step",
+                "registration",
                 "end_intake",
                 "end_operations",
                 "end_waits",

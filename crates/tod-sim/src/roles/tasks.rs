@@ -19,8 +19,9 @@ use tod_kernel::KernelError;
 use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destination, request};
 use crate::ports::Verb;
 use crate::report::{Failure, Word};
+use crate::roles::waits::{self, Registration};
 use crate::roles::{
-    Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb, task_of, waits,
+    Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb, task_of,
 };
 use crate::slot::{Attempt, SlotContext, Stamp};
 
@@ -131,13 +132,14 @@ pub(crate) fn changed_again(ctx: &mut SlotContext, again: bool, before: Stamp) {
     }
 }
 
-/// Classifies a verb's error with `moved` read from the store after the call.
+/// Classifies a verb's error, with `moved` read from the store after the call for `IllegalTransition` alone.
 pub(crate) fn class_after(
     ctx: &SlotContext,
     error: &KernelError,
     moved: impl FnOnce(&Snapshot) -> bool,
 ) -> Result<Option<Class>, Failure> {
-    classify(error, moved(&ctx.world().snapshot())).map(Some)
+    let illegal = matches!(error, KernelError::IllegalTransition);
+    classify(error, illegal && moved(&ctx.world().snapshot())).map(Some)
 }
 
 pub(crate) fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
@@ -416,12 +418,13 @@ impl Run {
             }
             RowPlan::Wait(wait) => {
                 let ahead = held.view.wait(wait.correlation).is_none() && self.ahead(ctx);
-                let (view, lease, row) = (&held.view, &held.lease, (held.at, row));
-                return if ahead {
-                    waits::register(ctx, view, lease, row, wait, false)
+                let form = if ahead {
+                    Registration::Ahead
                 } else {
-                    waits::step(ctx, view, lease, row, wait, event)
+                    Registration::Step(event)
                 };
+                let (view, lease) = (&held.view, &held.lease);
+                return waits::register(ctx, view, lease, (held.at, row), wait, form);
             }
         };
         let ahead = operation_at(&held.view, held.lease.task, to).is_none() && self.ahead(ctx);
@@ -448,6 +451,7 @@ impl Run {
         );
         let effect = request(to, self.bytes(ctx, held.at, row));
         let task = held.lease.task;
+        let was = step.is_none() && not_running(task)(&held.view);
         let name = if step.is_some() { "step" } else { "request" };
         attempt(ctx, Attempt(name, held.at, row), |ctx| {
             let before = ctx.stamp();
@@ -478,7 +482,7 @@ impl Run {
                     }
                     Ok(None)
                 }
-                Some(Err(error)) => class_after(ctx, &error, not_running(task)),
+                Some(Err(error)) => class_after(ctx, &error, |view| was || not_running(task)(view)),
                 None => Ok(None),
             }
         })
@@ -553,10 +557,25 @@ impl Run {
         self.again.insert((held.at, row));
         match kind {
             RowPlan::Effect(to) => self.request(ctx, &held, row, to, None),
-            RowPlan::Wait(wait) => {
-                waits::register(ctx, &held.view, &held.lease, (held.at, row), wait, true)
-            }
+            RowPlan::Wait(wait) => waits::register(
+                ctx,
+                &held.view,
+                &held.lease,
+                (held.at, row),
+                wait,
+                Registration::Again,
+            ),
         }
+    }
+
+    /// Park, once every row's event is handled and a wait of the lease's task is `Open`.
+    fn park(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+        let held = self.held(ctx);
+        let rows = |held: &Held| 0..self.plan.tasks[held.at].rows.len();
+        let Some(held) = held.filter(|held| rows(held).all(|row| Self::handled(held, row))) else {
+            return Ok(Did::Idle);
+        };
+        waits::park(ctx, &held.view, held.lease.task, held.at)
     }
 
     fn finish(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
@@ -583,7 +602,7 @@ impl Role for Run {
             |run, ctx| claim(ctx, &run.plan.expected),
             Self::step_row,
             Self::dispatch,
-            |run, ctx| waits::park(ctx, &run.plan),
+            Self::park,
             Self::finish,
             Self::again,
         ];

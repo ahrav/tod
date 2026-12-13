@@ -2,16 +2,17 @@
 //! timeout.
 
 use tod_core::predicates::Snapshot;
-use tod_core::records::{EventId, EventStatus, WaitState};
+use tod_core::records::{EventId, EventStatus, TaskId, Timestamp, WaitState};
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd};
 use tod_kernel::KernelError;
 
 use crate::plan_tasks::{MAX_ROWS, RowPlan, TaskPlan, completion};
 use crate::plan_waits::{Arrives, WaitRow};
 use crate::ports::Verb;
-use crate::report::Failure;
-use crate::roles::tasks::{self, changed_again, class_after, event_at, not_running, ordinal};
-use crate::roles::{Class, Did, attempt, classify, fenced, step_verb};
+use crate::report::{Failure, Word};
+use crate::roles::tasks::witness::NAMED_STORED;
+use crate::roles::tasks::{changed_again, class_after, event_at, not_running};
+use crate::roles::{Did, attempt, classify, fenced, step_verb};
 use crate::slot::{Attempt, Phase, SlotContext};
 
 /// The witness counters of the wait rows, counted at the outcome through the slot context.
@@ -19,15 +20,31 @@ pub mod witness {
     pub const ROW_5_EARLY: &str = "row5.early";
     pub const ROW_5_UNREGISTERED: &str = "row5.unregistered";
     pub const ROW_5_REGISTRATION: &str = "row5.registration";
+    /// A second settlement of one wait answered as already settled: a completion after a timeout, or a due
+    /// timeout after a completion.
     pub const ROW_6: &str = "row6";
     pub const ROW_12_STORE: &str = "row12.store";
     pub const ROW_12_CLOCK: &str = "row12.clock";
-    /// A registration answered `Ok` whose completion's event was stored inside the call.
+    /// A timeout answered `NotDue` whose store's time stood one millisecond before the deadline.
+    pub const ROW_12_MINUS_ONE: &str = "row12.minus_one";
+    /// A timeout settled with the store's time on the deadline.
+    pub const AT_DEADLINE: &str = "wait.timeout_at_deadline";
+    /// A park answered `Ok`.
+    pub const PARK: &str = "wait.park";
+    /// A registration made again of a settled wait answered `Ok`.
+    pub const AGAIN: &str = "wait.again";
+    /// A registration answered `Ok` that created its wait while its completion's event was stored inside the
+    /// call.
     pub const RACING: &str = "wait.racing";
 }
 
 pub const KIND_SETTLE: u16 = 0x0510;
 pub const KIND_TIMEOUT: u16 = 0x0511;
+
+/// The store's time `now` stands one millisecond before `deadline`.
+fn minus_one(now: Timestamp, deadline: Timestamp) -> bool {
+    now.as_millis().checked_add(1) == Some(deadline.as_millis())
+}
 
 /// Each wait row of the plan, with its plan ordinal and its row.
 fn wait_rows(plan: &TaskPlan) -> impl Iterator<Item = (usize, usize, WaitRow)> + '_ {
@@ -55,104 +72,110 @@ fn early(snapshot: &Snapshot, (at, row): (usize, usize), wait: &WaitRow) -> bool
     pending && snapshot.wait(wait.correlation).is_none()
 }
 
-/// Counts what a registration answered `Ok` shows: `row5.early` where its completion was stored `Pending` with no
-/// wait stored at its start, and `wait.racing` where the completion's event was stored inside the call.
-fn registered(ctx: &mut SlotContext, rule: (usize, usize), found: bool, absent: bool) {
-    if found {
-        ctx.count(witness::ROW_5_EARLY);
-    }
-    let stored = event_at(&ctx.world().snapshot(), &completion(rule.0, rule.1)).is_some();
-    if absent && stored {
-        ctx.count(witness::RACING);
-    }
+/// How the run step registers a row's wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Registration {
+    /// The step that handles the row's event and carries the wait, also where it was registered ahead of it.
+    Step(EventId),
+    /// `register_wait` ahead of the row's step.
+    Ahead,
+    /// `register_wait` once more for a stored wait of the lease's task, with a deadline of its own.
+    Again,
 }
 
-/// The step for a wait row, which carries the row's wait also where it was registered ahead of it.
-pub(crate) fn step(
-    ctx: &mut SlotContext,
-    snapshot: &Snapshot,
-    lease: &Lease,
-    rule: (usize, usize),
-    wait: WaitRow,
-    event: EventId,
-) -> Result<Did, Failure> {
-    let found = early(snapshot, rule, &wait);
-    let absent = event_at(snapshot, &completion(rule.0, rule.1)).is_none();
-    let named = snapshot.wait(wait.correlation).is_some();
-    let request = wait.request(ctx.world().store_time());
-    let step = Step::new(vec![event], vec![request], Vec::new(), StepEnd::Continue);
-    let task = lease.task;
-    attempt(ctx, Attempt("step", rule.0, rule.1), |ctx| {
-        let verb = step_verb(&step);
-        match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
-            Some(Ok(())) => {
-                registered(ctx, rule, found, absent);
-                if named {
-                    ctx.count(tasks::witness::NAMED_STORED);
-                }
-                Ok(None)
-            }
-            Some(Err(error)) => class_after(ctx, &error, not_running(task)),
-            None => Ok(None),
-        }
-    })
-}
-
-/// `register_wait` for the row, ahead of its step or, with `again`, once more for a wait that is stored.
+/// Registers wait row `(at, row)` in `form`. Where it answers `Ok` it counts `row5.early` and reports `reorder`
+/// for a call that started with its completion stored `Pending` and no wait stored, `wait.racing` for a call
+/// that creates the wait while its completion's event is stored inside the call, `row5.registration` for such
+/// an early `register_wait` ahead of the step, `step.named_stored` for a step that names a stored wait, and
+/// `wait.again` for a registration made again of a settled wait. A refusal counts as a move where the task was
+/// not `Running` before the call or after it.
 pub(crate) fn register(
     ctx: &mut SlotContext,
     snapshot: &Snapshot,
     lease: &Lease,
-    rule: (usize, usize),
+    (at, row): (usize, usize),
     wait: WaitRow,
-    again: bool,
+    form: Registration,
 ) -> Result<Did, Failure> {
-    let found = early(snapshot, rule, &wait);
-    let absent = event_at(snapshot, &completion(rule.0, rule.1)).is_none();
-    let request = wait.request(ctx.world().store_time());
+    let found = early(snapshot, (at, row), &wait);
+    let absent = event_at(snapshot, &completion(at, row)).is_none();
+    let stored = snapshot.wait(wait.correlation);
+    let now = ctx.world().store_time();
+    let mut request = wait.request(now);
+    if form == Registration::Again
+        && stored.is_some_and(|stored| stored.deadline == request.deadline)
+    {
+        request = wait.request(Timestamp::from_millis(now.as_millis().saturating_add(1)));
+    }
     let task = lease.task;
-    let name = if again { "again" } else { "register" };
-    attempt(ctx, Attempt(name, rule.0, rule.1), |ctx| {
+    let was = not_running(task)(snapshot);
+    let name = match form {
+        Registration::Step(_) => "step",
+        Registration::Ahead => "register",
+        Registration::Again => "again",
+    };
+    attempt(ctx, Attempt(name, at, row), |ctx| {
         let before = ctx.stamp();
-        let verb = Verb::RegisterWait(wait.correlation);
-        match fenced(ctx, verb, |kernel, lease| {
-            kernel.register_wait(lease, request)
-        }) {
-            Some(Ok(_)) => {
-                changed_again(ctx, again, before);
-                registered(ctx, rule, found, absent);
-                if found && !again {
-                    ctx.count(witness::ROW_5_REGISTRATION);
+        let answer = if let Registration::Step(event) = form {
+            let step = Step::new(vec![event], vec![request], Vec::new(), StepEnd::Continue);
+            fenced(ctx, step_verb(&step), |kernel, lease| {
+                kernel.commit_step(lease, step)
+            })
+        } else {
+            let verb = Verb::RegisterWait(wait.correlation);
+            let answer = fenced(ctx, verb, |kernel, lease| {
+                kernel.register_wait(lease, request)
+            });
+            answer.map(|answer| answer.map(|_| ()))
+        };
+        match answer {
+            Some(Ok(())) => {
+                changed_again(ctx, form == Registration::Again, before);
+                if found {
+                    ctx.changed(Word::Reorder);
+                }
+                let racing = absent && stored.is_none() && {
+                    event_at(&ctx.world().snapshot(), &completion(at, row)).is_some()
+                };
+                let settled = stored.is_some_and(|stored| stored.state != WaitState::Open);
+                let counters = [
+                    (found, witness::ROW_5_EARLY),
+                    (racing, witness::RACING),
+                    (
+                        found && form == Registration::Ahead,
+                        witness::ROW_5_REGISTRATION,
+                    ),
+                    (
+                        stored.is_some() && matches!(form, Registration::Step(_)),
+                        NAMED_STORED,
+                    ),
+                    (settled && form == Registration::Again, witness::AGAIN),
+                ];
+                for (_, counter) in counters.into_iter().filter(|(counted, _)| *counted) {
+                    ctx.count(counter);
                 }
                 Ok(None)
             }
-            Some(Err(error)) => class_after(ctx, &error, not_running(task)),
+            Some(Err(error)) => class_after(ctx, &error, |view| was || not_running(task)(view)),
             None => Ok(None),
         }
     })
 }
 
-/// Parks the lease's task once every row's event is handled and a wait of the task is `Open`. The lease value
-/// is dropped when the park answers `Ok`.
-pub(crate) fn park(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<Did, Failure> {
-    let Some(lease) = ctx.lease().cloned() else {
-        return Ok(Did::Idle);
-    };
-    let snapshot = ctx.world().snapshot();
-    let Some(at) = ordinal(&snapshot, plan, lease.task) else {
-        return Ok(Did::Idle);
-    };
-    let handled = (0..plan.tasks[at].rows.len()).all(|row| {
-        let event = event_at(&snapshot, &crate::plan_tasks::delivery(at, row));
-        event.is_some_and(|event| {
-            event.status == EventStatus::Handled && event.task == Some(lease.task)
-        })
-    });
+/// Parks task `task` of plan ordinal `at` once a wait of the task is `Open`; the run step checks first that
+/// every row's event is handled. The lease value is dropped when the park answers `Ok`, which counts
+/// `wait.park`.
+pub(crate) fn park(
+    ctx: &mut SlotContext,
+    snapshot: &Snapshot,
+    task: TaskId,
+    at: usize,
+) -> Result<Did, Failure> {
     let open = |snapshot: &Snapshot| {
         let mut waits = snapshot.waits();
-        waits.any(|wait| wait.task == lease.task && wait.state == WaitState::Open)
+        waits.any(|wait| wait.task == task && wait.state == WaitState::Open)
     };
-    if !handled || !open(&snapshot) {
+    if !open(snapshot) {
         return Ok(Did::Idle);
     }
     let step = Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Park);
@@ -161,11 +184,11 @@ pub(crate) fn park(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<Did, Failur
         match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
             Some(Ok(())) => {
                 ctx.drop_lease();
+                ctx.count(witness::PARK);
                 Ok(None)
             }
             Some(Err(error)) => {
-                let moved =
-                    |snapshot: &Snapshot| not_running(lease.task)(snapshot) || !open(snapshot);
+                let moved = |snapshot: &Snapshot| not_running(task)(snapshot) || !open(snapshot);
                 class_after(ctx, &error, moved)
             }
             None => Ok(None),
@@ -174,8 +197,13 @@ pub(crate) fn park(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<Did, Failur
 }
 
 /// `settle_wait` with a completion for a `Pending` completion of a wait row whose wait is stored, and in the
-/// fault phase also where no wait is stored.
+/// fault phase also where no wait is stored. The snapshot enables the offer; the kernel answers by the wait and
+/// the event it reads inside the call, which a nested step or a clock move can change. `NotRegistered` counts
+/// `row5.unregistered`, and a loss to a timeout counts `row6`.
 pub(crate) fn settle_completion(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<Did, Failure> {
+    if wait_rows(plan).next().is_none() {
+        return Ok(Did::Idle);
+    }
     let snapshot = ctx.world().snapshot();
     let mut candidates = Vec::new();
     for (at, row, wait) in wait_rows(plan) {
@@ -199,7 +227,7 @@ pub(crate) fn settle_completion(ctx: &mut SlotContext, plan: &TaskPlan) -> Resul
             kernel.settle_wait(correlation, settlement)
         }) {
             Ok(SettleOutcome::NotRegistered) => ctx.count(witness::ROW_5_UNREGISTERED),
-            Ok(SettleOutcome::AlreadySettled(_)) => ctx.count(witness::ROW_6),
+            Ok(SettleOutcome::AlreadySettled(WaitState::TimedOut)) => ctx.count(witness::ROW_6),
             Ok(_) => {}
             Err(error) => return classify(&error, false).map(Some),
         }
@@ -208,9 +236,16 @@ pub(crate) fn settle_completion(ctx: &mut SlotContext, plan: &TaskPlan) -> Resul
 }
 
 /// `settle_wait` with a timeout for an `Open` wait at or past its deadline by the store's time. In the fault
-/// phase also an attempt that a correct kernel refuses: one millisecond before the deadline, or while the slot's
-/// own clock stands at or past it.
+/// phase also an attempt one millisecond before the deadline, or while the slot's own clock stands at or past it:
+/// the snapshot enables the offer, and the kernel judges the deadline by the store's time it reads inside the
+/// call, which a clock move can change. A due attempt that loses to a completion counts `row6`; `NotDue` while
+/// the store's time stays below the deadline counts `row12.store`, with `row12.clock` where the slot's clock was
+/// at or past it and `row12.minus_one` where the store's time stood one millisecond before it; a timeout
+/// settled with the store's time on the deadline counts `wait.timeout_at_deadline`.
 pub(crate) fn settle_timeout(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<Did, Failure> {
+    if wait_rows(plan).next().is_none() {
+        return Ok(Did::Idle);
+    }
     let snapshot = ctx.world().snapshot();
     let (now, own) = (snapshot.at(), ctx.clock());
     let mut candidates = Vec::new();
@@ -219,11 +254,10 @@ pub(crate) fn settle_timeout(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<D
             continue;
         };
         let deadline = stored.deadline;
-        let before =
-            now.as_millis().checked_add(1) == Some(deadline.as_millis()) || own >= deadline;
-        let early = ctx.phase() == Phase::Fault && now < deadline && before;
+        let premature =
+            ctx.phase() == Phase::Fault && (minus_one(now, deadline) || own >= deadline);
         let key = Attempt("timeout", at, row);
-        if stored.state == WaitState::Open && (now >= deadline || early) && !ctx.tried(key) {
+        if stored.state == WaitState::Open && (now >= deadline || premature) && !ctx.tried(key) {
             candidates.push((at * MAX_ROWS + row, (key, wait.correlation, deadline)));
         }
     }
@@ -231,23 +265,26 @@ pub(crate) fn settle_timeout(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<D
         return Ok(Did::Idle);
     };
     attempt(ctx, key, |ctx| {
-        let own = ctx.clock();
         let verb = Verb::SettleWait(correlation, Settlement::Timeout);
         let settled = ctx.call(verb, None, |kernel| {
             kernel.settle_wait(correlation, Settlement::Timeout)
         });
-        match settled {
-            Ok(SettleOutcome::AlreadySettled(_)) => ctx.count(witness::ROW_6),
-            Ok(_) => {}
+        match &settled {
+            Ok(SettleOutcome::AlreadySettled(WaitState::Completed)) if now >= deadline => {
+                ctx.count(witness::ROW_6);
+            }
+            Ok(SettleOutcome::Settled) if now == deadline => ctx.count(witness::AT_DEADLINE),
             Err(KernelError::NotDue) if ctx.world().store_time() < deadline => {
                 ctx.count(witness::ROW_12_STORE);
                 if own >= deadline {
                     ctx.count(witness::ROW_12_CLOCK);
                 }
-                return Ok(Some(Class::NotDue));
+                if minus_one(now, deadline) {
+                    ctx.count(witness::ROW_12_MINUS_ONE);
+                }
             }
-            Err(error) => return classify(&error, false).map(Some),
+            _ => {}
         }
-        Ok(None)
+        settled.map_or_else(|error| classify(&error, false).map(Some), |_| Ok(None))
     })
 }

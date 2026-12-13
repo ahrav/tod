@@ -16,10 +16,11 @@ use crate::seed::below;
 /// past two.
 pub const DEADLINES_MS: [u64; 4] = [5_000, 20_000, 45_000, 90_000];
 
-/// When a row's completion arrives: `Early`, a `reorder` form drawn only where the run enables `reorder`, at
-/// once, so it is stored before the wait registers; `Racing` while
+/// When a row's completion arrives: `Early` at once, so it is stored before the wait registers; `Racing` while
 /// a verb in flight registers its wait, or once the wait is stored; `Late` once the wait is stored; `Never`, so
-/// the wait times out.
+/// the wait times out. A completion taken in before its wait is stored is a `reorder` form of the fault table,
+/// so `Early` and `Racing` stand only where the run enables `reorder`: a `Racing` release inside a registration
+/// that then fails leaves the completion stored with no wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arrives {
     Early,
@@ -35,20 +36,24 @@ const CLASSES: [Arrives; 4] = [
     Arrives::Never,
 ];
 
+/// A wait row of the plan: the correlation id of its wait, its deadline as a duration, and the arrival class of
+/// its completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitRow {
     pub correlation: CorrelationId,
+    /// The deadline's distance from the store's time at which the run step builds the request.
     pub after_ms: u64,
     pub arrives: Arrives,
 }
 
-pub(crate) fn pick<T: Copy>(params: &InMemoryEntropy, from: &[T]) -> T {
+fn pick<T: Copy>(params: &InMemoryEntropy, from: &[T]) -> T {
     let at = below(params, u64::try_from(from.len()).expect("a short list"));
     from[usize::try_from(at).expect("a draw below a short list fits")]
 }
 
 impl WaitRow {
-    /// Draws the row with its id minted at `at`; `Early` stands among the classes only with `reorder`.
+    /// Draws the row with its id minted at `at`. Without `reorder` the class draw takes `Racing` as `Late` and
+    /// leaves `Early` out, so the count of draws stays the same and no completion arrives before its wait.
     ///
     /// # Panics
     ///
@@ -61,10 +66,15 @@ impl WaitRow {
             correlation: correlation
                 .expect("the store's start lies inside the time range of an id"),
             after_ms: pick(params, &DEADLINES_MS),
-            arrives: pick(params, classes),
+            arrives: match pick(params, classes) {
+                Arrives::Racing if !reorder => Arrives::Late,
+                arrives => arrives,
+            },
         }
     }
 
+    /// The registration of the row's wait, with the deadline `after_ms` past `now`, saturating at the largest
+    /// timestamp. The run step passes the store's time as `now`, which a skewed slot clock does not change.
     #[must_use]
     pub fn request(&self, now: Timestamp) -> WaitRequest {
         let deadline = Timestamp::from_millis(now.as_millis().saturating_add(self.after_ms));
@@ -72,7 +82,7 @@ impl WaitRow {
         WaitRequest::new(self.correlation, trigger, deadline, rule)
     }
 
-    /// The completion's arrival on fixture source 0 under the key of `delivery`.
+    /// The completion's arrival on fixture source 0 under the key of `delivery`; `None` for `Arrives::Never`.
     #[must_use]
     pub fn completion(&self, delivery: &DeliveryId) -> Option<Push> {
         let correlation = self.correlation;
