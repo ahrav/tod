@@ -1025,39 +1025,41 @@ mod acceptance {
             };
             let sent = delivers();
             let [
-                (reconciled, _),
+                (reconciled, reconciled_receipt),
                 (receipted, receipt),
                 (swept, swept_receipt),
             ] = &lost[..]
             else {
                 panic!("three lost responses")
             };
-            assert_eq!(kernel.reconcile(*reconciled), Ok(OperationState::Confirmed));
-            assert_eq!(
-                kernel.record_receipt(*receipted, receipt.clone()),
-                Ok(OperationState::Confirmed)
-            );
-            assert_eq!(world.facts(held.task), (true, true));
-            assert_eq!(kernel.reconcile_task(held.task), Ok(()));
-            for (id, want) in [
-                (reconciled, None),
-                (receipted, Some(receipt)),
-                (swept, Some(swept_receipt)),
-            ] {
+            let settled = |id: &OperationId, want: &Receipt| {
                 let stored = rig.operation(*id);
                 assert_eq!(
                     stored.state,
                     OperationState::Confirmed,
                     "{id:?} is confirmed"
                 );
-                if let Some(want) = want {
-                    assert_eq!(
-                        stored.receipt.as_ref(),
-                        Some(want),
-                        "{id:?} holds the issued receipt"
-                    );
-                }
-            }
+                assert_eq!(
+                    stored.receipt.as_ref(),
+                    Some(want),
+                    "{id:?} holds the issued receipt"
+                );
+            };
+            assert_eq!(kernel.reconcile(*reconciled), Ok(OperationState::Confirmed));
+            settled(reconciled, reconciled_receipt);
+            assert_eq!(
+                kernel.record_receipt(*receipted, receipt.clone()),
+                Ok(OperationState::Confirmed)
+            );
+            settled(receipted, receipt);
+            assert_eq!(
+                rig.operation(*swept).state,
+                OperationState::Unknown,
+                "the sweep's row is open"
+            );
+            assert_eq!(world.facts(held.task), (true, true));
+            assert_eq!(kernel.reconcile_task(held.task), Ok(()));
+            settled(swept, swept_receipt);
             assert_eq!(delivers(), sent, "no recovery verb delivers again");
             assert_eq!(
                 kernel.dispatch(&held, confirmed),

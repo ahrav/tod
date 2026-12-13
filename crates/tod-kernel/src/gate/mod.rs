@@ -67,8 +67,21 @@ pub(crate) fn chain_reads(chain: &[(Scope, u64)], compartment: CompartmentId) ->
 /// `true` for a claim with `untrusted_origin` set that is not `Verified` and stands in a scope other than
 /// `reader`, the scope of the actor's task.
 fn flagged_elsewhere(record: &Record, reader: ScopeId) -> bool {
-    matches!(record, Record::Claim(claim)
-        if claim.untrusted_origin && claim.state != ClaimState::Verified && claim.scope != reader)
+    match record {
+        Record::Claim(claim) => {
+            claim.untrusted_origin && claim.state != ClaimState::Verified && claim.scope != reader
+        }
+        Record::Scope(_)
+        | Record::Event(_)
+        | Record::Task(_)
+        | Record::Wait(_)
+        | Record::Operation(_)
+        | Record::TraceEntry(_)
+        | Record::Subject(_)
+        | Record::Link(_)
+        | Record::SourceCursor(_)
+        | Record::Note(_) => false,
+    }
 }
 
 fn untrusted(record: &Record) -> bool {
