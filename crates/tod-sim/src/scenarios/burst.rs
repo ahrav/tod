@@ -72,8 +72,9 @@ fn play(case: &'static str, shape: Shape, profile: Profile, seed: u64, oracle: O
 }
 
 /// The scenario of `plan`: slots 0 and 1 pump every source and rest while fewer than `plan.rest` pushes stand,
-/// and slot 2 probes both sources. In a stopped plan the pumps also rest while `unread_failure` holds, so the
-/// probe slot reads a stored failure before a pump's retry clears it.
+/// and slot 2 probes both sources. In a stopped plan, an unread failure holds new pump steps. An intake already
+/// on the stack can retry after a source cursor conflict and clear the failure with a successful commit before a
+/// probe runs.
 fn scenario(plan: BurstPlan, profile: Profile) -> Scenario {
     let BurstPlan {
         fixture,
@@ -495,6 +496,136 @@ mod tests {
             assert_eq!(count(&plain, PROBE_FAILURE_STORED), 0, "{}", plain.line());
             assert_eq!(plain.liveness_calls, 0, "{}", plain.line());
         }
+    }
+
+    /// `Entry` is one `after` of a run: its slot, method, outcome and stack, and whether a source's cursor holds
+    /// a failure when the call returns.
+    type Entry = (
+        crate::ports::SlotId,
+        crate::ports::Method,
+        crate::ports::Outcome,
+        Vec<crate::ports::SlotId>,
+        bool,
+    );
+
+    fn nested_read_failure(seed: u64) -> (Report, Vec<Entry>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use crate::engine::{Hooks, execute};
+        use crate::ports::{Call, Grant, Keys, Method, SlotId, hold};
+        use crate::roles::intake::cursor;
+
+        let plan = burst(&stream(I5, seed, Stream::Params), Shape::Stopped, false);
+        let reading: Arc<Mutex<Option<(SlotId, Keys)>>> = Arc::default();
+        let left = Arc::clone(&reading);
+        let failed = AtomicBool::new(false);
+        let mut hooks = Hooks::default();
+        hooks.forced = Some(Box::new(move |slot, call: &Call| {
+            if call.method != Method::Read {
+                return None;
+            }
+            let mut outer = hold(&reading, "the read in flight");
+            match &*outer {
+                Some((first, keys)) => {
+                    let nested = *first != slot && *keys == call.keys;
+                    (nested && !failed.swap(true, Ordering::Relaxed)).then_some(Grant::FailBefore)
+                }
+                None => {
+                    *outer = Some((slot, call.keys.clone()));
+                    None
+                }
+            }
+        }));
+        hooks.grant = Some(Box::new(move |slot, _: &Call, _| {
+            let mut outer = hold(&left, "the read in flight");
+            if outer.as_ref().is_some_and(|(first, _)| *first == slot) {
+                *outer = None;
+            }
+        }));
+        let cell = Arc::new(Mutex::new(std::sync::Weak::new()));
+        hooks.run = Some(Arc::clone(&cell));
+        let log: Arc<Mutex<Vec<Entry>>> = Arc::default();
+        let sink = Arc::clone(&log);
+        hooks.watch = Some(Box::new(move |slot, call: &Call, outcome, stack| {
+            let run = hold(&cell, "the run's handle").upgrade();
+            let run: Arc<crate::engine::Run> = run.expect("the run stands while its call returns");
+            let world = run.world();
+            let mut sources = world.fixture().sources.iter();
+            let stored = sources.any(|plan| {
+                cursor(world, &plan.source).is_some_and(|held| held.last_failure.is_some())
+            });
+            let entry = (slot, call.method, outcome.clone(), stack.to_vec(), stored);
+            hold(&sink, "the log").push(entry);
+        }));
+        let (report, _) = execute(
+            super::scenario(plan, I5_PROFILE),
+            I5,
+            seed,
+            Oracle::On,
+            hooks,
+        );
+        let log = std::mem::take(&mut *hold(&log, "the log"));
+        (report, log)
+    }
+
+    #[test]
+    fn an_intake_in_flight_clears_a_nested_pump_s_failure_ahead_of_any_probe() {
+        use tod_core::ports::record_store::CommitError;
+
+        use crate::engine::witness::FAILED_SOURCE_READ;
+        use crate::ports::{Method, Outcome};
+        use crate::roles::intake::PROBE_FAILURE_STORED;
+
+        let (report, log) = nested_read_failure(561);
+        assert!(report.failure.is_none(), "{:?}", report.failure_text());
+        let count = |name| report.witnesses.get(name).copied().unwrap_or(0);
+        assert_eq!(count(FAILED_SOURCE_READ), 1, "{}", report.line());
+        let stored = log.iter().position(|entry| entry.4);
+        let stored = stored.expect("a call that leaves a failure stored");
+        let (nested, method, outcome, stack, _) = &log[stored];
+        let [outer, top] = stack.as_slice() else {
+            panic!("the failure is stored inside one nested step: {stack:?}");
+        };
+        assert_eq!(
+            (top, method, outcome),
+            (nested, &Method::Commit, &Outcome::Done),
+            "the nested pump's failure record"
+        );
+        assert!(
+            outer != nested && outer.0 < 2 && nested.0 < 2,
+            "one pump's step runs inside the other pump's read: {stack:?}"
+        );
+        let later = log[stored + 1..].iter().enumerate();
+        let commits: Vec<_> = later
+            .filter(|(_, entry)| entry.0 == *outer && entry.1 == Method::Commit)
+            .map(|(at, entry)| (stored + 1 + at, &entry.2, entry.4))
+            .take(2)
+            .collect();
+        let [(_, conflict, unread), (cleared, retry, left)] = commits.as_slice() else {
+            panic!("the outer intake commits twice behind the nested failure: {commits:?}");
+        };
+        assert!(
+            matches!(conflict, Outcome::Refused(CommitError::Conflict(_))) && *unread,
+            "the outer commit meets the failure record's version: {conflict:?}"
+        );
+        assert_eq!(
+            (*retry, *left),
+            (&Outcome::Done, false),
+            "the retry inside the same verb clears the failure"
+        );
+        let between = &log[stored + 1..=*cleared];
+        assert!(
+            between.iter().all(|entry| entry.0 == *outer),
+            "the outer pump alone calls a port from the failure record to the retry's commit, so no \
+             probe and no new pump step comes between: {between:?}"
+        );
+        assert_eq!(
+            count(PROBE_FAILURE_STORED),
+            0,
+            "no probe judged the stored failure: {}",
+            report.line()
+        );
     }
 
     /// The registered digest case at seeds 0 and 64, which share their cohort and their episode digit, records two
