@@ -896,19 +896,42 @@ fn the_nested_panic_fixture_replays_its_seed_and_digest() {
     assert_eq!(failure.id, FailureId::Panic);
     assert_eq!(failure.detail, "the nested step's own panic");
     assert!(weak.upgrade().is_none());
+    let test_line =
+        "replay: TOD_SEED=1 cargo test -p tod-sim -- engine::tests::nested_panic_fixture --exact";
+    let binary_line = "replay: cargo run --release --locked --bin tod-sim -- --seed 1 --case \
+                       engine::tests::nested_panic_fixture";
+    let (ahead, filter) = test_line.split_once(" -- ").expect("a filter behind --");
+    let seed_1 = ahead.split(' ').find_map(|word| word.split_once('='));
+    assert_eq!(seed_1, Some(("TOD_SEED", "1")));
     for seed in [1, 0] {
         let expected = (case.run)(seed, Oracle::On);
-        let replay = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([case.name, "--exact", "--nocapture"])
+        let mut replay = std::process::Command::new(std::env::current_exe().unwrap());
+        if seed == 1 {
+            replay.args(filter.split(' '));
+        } else {
+            replay.args([case.name, "--exact"]);
+        }
+        let replay = replay
+            .arg("--nocapture")
             .env("TOD_SEED", seed.to_string())
             .output()
             .unwrap();
         assert_eq!(replay.status.success(), seed == 0);
         let output = String::from_utf8(replay.stdout).unwrap();
         assert!(output.contains(&expected.line()), "{output}");
+        assert!(
+            output.contains("running 1 test\n"),
+            "the filter selects the fixture: {output}"
+        );
         if let Some(text) = expected.failure_text() {
             let error = String::from_utf8(replay.stderr).unwrap();
             assert!(error.contains(&text), "{error}");
+            for line in [test_line, binary_line] {
+                assert!(
+                    error.lines().any(|printed| printed == line),
+                    "the child prints the line {line:?}: {error}"
+                );
+            }
         }
     }
     passed(&run(pumps(2), CASE, 5, Oracle::On));
