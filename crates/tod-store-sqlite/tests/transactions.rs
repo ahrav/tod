@@ -16,9 +16,9 @@ use tod_core::ports::record_store::{
     Transaction,
 };
 use tod_core::records::{
-    CancelRule, CompartmentId, CorrelationId, DeliveryId, DeliveryKey, Key, NoteId, SchemaVersion,
-    ScopeId, Serves, SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Task, TaskId,
-    Timestamp, Trigger, Wait,
+    CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
+    EventKind, Key, NoteId, SchemaVersion, ScopeId, Serves, SourceCursor, SourceId, Subject,
+    SubjectId, SubjectKind, Task, TaskId, Timestamp, Trigger, Wait,
 };
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
 
@@ -545,5 +545,100 @@ fn an_empty_due_key_reads_as_damage() {
             drop((store, scanned));
             remove(&dir);
         }
+    }
+}
+
+/// A row whose stored key is zero-length answers each other paged read as damage on its first page, and the
+/// column read of `records_with` also behind a cursor of an earlier kind: the pending events of a correlation, the
+/// open waits of a task, and the waits of a task by their column. Each read finds the row before the edit, and
+/// each damaged read starts on a handle with no fault and ends `Unavailable` with the handle quarantined at a read.
+#[test]
+fn an_empty_key_reads_as_damage_in_every_paged_read() {
+    let at = Timestamp::from_millis(1_700_000_000_000);
+    let scope = ScopeId::mint(at, 1).expect("an id time inside the id range");
+    let compartment = CompartmentId::of(scope);
+    let task = TaskId::mint(at, 2).expect("an id time inside the id range");
+    let correlation = CorrelationId::mint(at, 3).expect("an id time inside the id range");
+    let source = SourceId::new("feed").expect("a valid source name");
+    let delivery = DeliveryId::new(source, DeliveryKey::new("one").expect("a valid key"));
+    let mut event = Event::new(
+        EventId::mint(at, 4).expect("an id time inside the id range"),
+        delivery,
+        EventKind::new("build").expect("a valid label"),
+        ContentHash::of(b"one"),
+        scope,
+        compartment,
+        at,
+    );
+    event.correlation_id = Some(correlation);
+    let wait = Wait::new(
+        CorrelationId::mint(at, 5).expect("an id time inside the id range"),
+        task,
+        Trigger::CompletionEvent,
+        at,
+        CancelRule::WithTask,
+        scope,
+        compartment,
+        at,
+    );
+    let earlier = Key::Scope(scope);
+    type Read<'a> = Box<dyn Fn(&SqliteStore) -> Result<usize, PortErrorKind> + 'a>;
+    let count =
+        |rows: Result<Vec<_>, PortError>| rows.map(|rows| rows.len()).map_err(|error| error.kind());
+    let reads: [(&str, Record, Read<'_>); 4] = [
+        (
+            "the pending events of a correlation",
+            Record::Event(event),
+            Box::new(move |store| {
+                count(store.pending_events_by_correlation(correlation, None, PageLimit::MAX))
+            }),
+        ),
+        (
+            "the open waits of a task",
+            Record::Wait(wait.clone()),
+            Box::new(move |store| count(store.open_waits_of_task(task, None, PageLimit::MAX))),
+        ),
+        (
+            "the waits of a task by their column",
+            Record::Wait(wait.clone()),
+            Box::new(move |store| {
+                count(store.records_with(&IndexEntry::WaitTask(task), None, PageLimit::MAX))
+            }),
+        ),
+        (
+            "the waits of a task by their column behind a cursor of an earlier kind",
+            Record::Wait(wait),
+            Box::new(|store| {
+                let after = Some(&earlier);
+                count(store.records_with(&IndexEntry::WaitTask(task), after, PageLimit::MAX))
+            }),
+        ),
+    ];
+    for (name, record, read) in reads {
+        let dir = fresh("empty-key");
+        let (store, _) = adopt(&dir, clock());
+        assert_eq!(store.commit(put(record.clone())), Ok(()));
+        assert_eq!(read(&store), Ok(1), "{name}: the stored row");
+        drop(store);
+        let code = record.key().kind().code();
+        Connection::open(dir.join(FILE_NAME))
+            .and_then(|peer| {
+                peer.execute_batch(&format!("UPDATE record SET key = x'' WHERE kind = {code}"))
+            })
+            .expect("empty the row's key");
+        let (store, _) = adopt(&dir, clock());
+        assert_eq!(store.fault(), None, "{name}: a fresh handle");
+        assert_eq!(
+            read(&store),
+            Err(PortErrorKind::Unavailable),
+            "{name}: a zero-length key is damage"
+        );
+        assert_eq!(
+            fault_of(&store).map(|(phase, class, _)| (phase, class)),
+            Some((Phase::Read, ErrorClass::Corrupt)),
+            "{name}: the damage quarantines the handle"
+        );
+        drop(store);
+        remove(&dir);
     }
 }
