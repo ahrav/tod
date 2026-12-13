@@ -21,3 +21,11 @@ that operation. The run roles of one scenario now share one set of operation ids
 until the call returns, whatever the call answers, and the selection skips such an operation while the set
 holds its id. The set adds no draw to a slot's stream, and both oracle settings read it alike. An operation
 that stands `Dispatched` with no held write and no `dispatch` in flight stays a candidate.
+
+**The way into the scenario's roles.** This amends the paragraph "The way into the scenario" of
+`30-second-review-changes-to-the-tasks-scenario-s-effect-rows.md`. `Host::new`, `Run::new` and the `plan` field
+of each role are `pub(crate)`. The roles index a plan's tasks by an ordinal of its expected work and the
+expected work by an ordinal of its tasks, and a plan built by hand can hold the two at different lengths. The
+crate builds the roles in `scenarios::tasks::scenario`, over a plan that `TaskPlan::new` drew, and in its own
+unit tests. Another crate names the two types and builds neither, which a doc test of each type holds. The
+fields of `TaskPlan` stay public, since the plan tests of the graded file read them.

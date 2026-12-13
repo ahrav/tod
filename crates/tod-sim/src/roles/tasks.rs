@@ -170,8 +170,37 @@ fn stored_with(ctx: &SlotContext, key: &Key, receipt: &Receipt) -> bool {
 /// The host step: `bind`; `reconcile` or `record_receipt` for a held write, and `record_receipt` once more after
 /// `Confirmed`; the planned `cancel_task`, and the plan's closing verb for each operation of the cancelled task
 /// with a held write.
+///
+/// The crate builds each `Host` over a plan that `TaskPlan::new` drew, inside `scenarios::tasks::run_shape`.
+/// Another crate names the type and reaches neither its constructor nor its plan:
+///
+/// ```no_run
+/// use std::sync::Arc;
+/// use tod_sim::plan_tasks::TaskPlan;
+/// use tod_sim::roles::{Role, tasks::Host};
+/// use tod_sim::scenarios::tasks::{I2, I2_SHAPE};
+/// let plan = Arc::new(TaskPlan::new(&I2_SHAPE, I2, 0));
+/// fn role(host: Host) -> Box<dyn Role> {
+///     Box::new(host)
+/// }
+/// ```
+///
+/// ```compile_fail,E0624
+/// use std::sync::Arc;
+/// use tod_sim::plan_tasks::TaskPlan;
+/// use tod_sim::roles::tasks::Host;
+/// use tod_sim::scenarios::tasks::{I2, I2_SHAPE};
+/// let plan = Arc::new(TaskPlan::new(&I2_SHAPE, I2, 0));
+/// let _ = Host::new(plan);
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn plan(host: &tod_sim::roles::tasks::Host) {
+///     let _ = &host.plan;
+/// }
+/// ```
 pub struct Host {
-    pub plan: Arc<TaskPlan>,
+    pub(crate) plan: Arc<TaskPlan>,
     /// The operations whose receipt this slot recorded once more after `Confirmed`.
     again: BTreeSet<OperationId>,
 }
@@ -187,7 +216,7 @@ enum Form {
 
 impl Host {
     #[must_use]
-    pub const fn new(plan: Arc<TaskPlan>) -> Self {
+    pub(crate) const fn new(plan: Arc<TaskPlan>) -> Self {
         Self {
             plan,
             again: BTreeSet::new(),
@@ -342,8 +371,37 @@ impl Role for Host {
 /// The run step: `claim`; the step for the next open row, with the row's intent carried inside it or requested
 /// ahead of it; `dispatch`; finish; and, where the run enables `duplicate`, a request made again with new bytes
 /// for a row that already has an operation.
+///
+/// The crate builds each `Run` as it builds each `Host`, and another crate reaches neither its constructor nor
+/// its plan:
+///
+/// ```no_run
+/// use std::sync::Arc;
+/// use tod_sim::plan_tasks::TaskPlan;
+/// use tod_sim::roles::{Role, tasks::Run};
+/// use tod_sim::scenarios::tasks::{I2, I2_SHAPE};
+/// let plan = Arc::new(TaskPlan::new(&I2_SHAPE, I2, 0));
+/// fn role(run: Run) -> Box<dyn Role> {
+///     Box::new(run)
+/// }
+/// ```
+///
+/// ```compile_fail,E0624
+/// use std::sync::Arc;
+/// use tod_sim::plan_tasks::TaskPlan;
+/// use tod_sim::roles::tasks::Run;
+/// use tod_sim::scenarios::tasks::{I2, I2_SHAPE};
+/// let plan = Arc::new(TaskPlan::new(&I2_SHAPE, I2, 0));
+/// let _ = Run::new(plan, Default::default());
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn plan(run: &tod_sim::roles::tasks::Run) {
+///     let _ = &run.plan;
+/// }
+/// ```
 pub struct Run {
-    pub plan: Arc<TaskPlan>,
+    pub(crate) plan: Arc<TaskPlan>,
     /// The rows, by plan ordinal and row, that this slot requested again.
     again: BTreeSet<(usize, usize)>,
     sending: Sending,
@@ -364,7 +422,7 @@ struct Held {
 
 impl Run {
     #[must_use]
-    pub const fn new(plan: Arc<TaskPlan>, sending: Sending) -> Self {
+    pub(crate) const fn new(plan: Arc<TaskPlan>, sending: Sending) -> Self {
         Self {
             plan,
             again: BTreeSet::new(),
