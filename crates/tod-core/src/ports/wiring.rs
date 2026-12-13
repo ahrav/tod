@@ -371,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn workers_share_records_intake_blobs_destination_and_model_stand_in() {
+    fn workers_share_records_intake_blobs_and_destination() {
         let first = InMemoryPorts::new(3);
         let worker = first.worker();
         let (first_ports, worker_ports) = (first.ports(), worker.ports());
@@ -434,29 +434,35 @@ mod tests {
         let writes = worker.destination().writes(&to);
         assert_eq!(writes.len(), 1, "the destination holds one write");
         assert_eq!(writes[0].payload(), payload);
+    }
 
-        let quoted = worker_ports
-            .model_access
-            .quote(&ModelVersion::new("model-1").unwrap(), 3, 0);
-        assert_eq!(
-            quoted,
-            first_ports
-                .model_access
-                .quote(&ModelVersion::new("model-1").unwrap(), 3, 0)
-        );
+    #[test]
+    fn workers_share_the_model_stand_in() {
+        let first = InMemoryPorts::new(3);
+        let worker = first.worker();
+        let (first_ports, worker_ports) = (first.ports(), worker.ports());
+        let model = ModelVersion::new("model-1").unwrap();
+        let quoted = worker_ports.model_access.quote(&model, 3, 0);
+        assert_eq!(quoted, first_ports.model_access.quote(&model, 3, 0));
         let request = ModelRequest {
             prompt: b"abc",
             breakpoints: &[],
-            model: &ModelVersion::new("model-1").unwrap(),
+            model: &model,
             instructions: &InstructionVersion::new("rules-1").unwrap(),
             max_output: 4,
         };
+        let at = Timestamp::from_millis(1);
         let correlation = CorrelationId::mint(at, 4).expect("a time inside the 48-bit range");
         assert!(first_ports.model_access.call(correlation, &request).is_ok());
         assert_eq!(
             worker.model_access().calls().len(),
             1,
             "a worker's stand-in logs the first worker's call"
+        );
+        let spent = worker_ports.model_access.call(correlation, &request);
+        assert!(
+            spent.is_err(),
+            "a worker's stand-in holds the first worker's spent ids"
         );
     }
 

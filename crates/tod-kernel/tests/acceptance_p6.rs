@@ -496,7 +496,7 @@ mod acceptance {
                         assert_eq!(answer.commits, 0, "a held send commits nothing");
                     }
                     "claim" | "renew" | "register_wait" | "commit_step" | "request_effect"
-                    | "reserve_spend" | "settle_spend" => {
+                    | "reserve_spend" | "settle_spend" | "begin_run" | "model_call" => {
                         assert_eq!(answer.answer, Ok(()), "{} succeeds when held", answer.verb);
                         assert!(answer.commits >= 1, "{} commits when held", answer.verb);
                     }

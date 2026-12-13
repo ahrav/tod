@@ -29,9 +29,9 @@ mod p5;
 #[path = "support/p5_model.rs"]
 mod p5_model;
 
-use p5::{Observer, Worker, budget_note, new_scope, set_cap, spend_of};
+use p5::{Logged, Observer, Worker, budget_note, new_scope, set_cap, spend_of};
 use p5_model::{Blobs, entry_at, payload_of};
-use support::{Rig, Stream, assert_refused, snapshot, tod_seed, tracker, wait_on};
+use support::{Hooked, Rig, Stream, assert_refused, snapshot, tod_seed, tracker, wait_on};
 
 const NO_LIMIT: Cost = Cost::from_billionths(u64::MAX);
 const NOTHING: Cost = Cost::from_billionths(0);
@@ -195,11 +195,9 @@ impl Case {
             entry.kind.as_str(),
             entry.cost,
             entry.scope,
+            entry.compartment,
         );
-        assert_eq!(
-            (got, entry.compartment),
-            ((want.0, want.1, want.2, want.3, want.4, want.5), want.6)
-        );
+        assert_eq!(got, want, "{label:?}: the entry's fields");
         let versions = (
             entry.model_version.as_ref(),
             entry.instruction_version.as_ref(),
@@ -211,6 +209,29 @@ impl Case {
             "{label:?}: {rule}"
         );
     }
+}
+
+/// A turn's commits, in order: the reservation, the input entry, the request entry, the output or fault
+/// entry, and the settle.
+const INPUT_COMMIT: usize = 2;
+const REQUEST_COMMIT: usize = 3;
+
+/// Queues `hook` to run before the `n`-th commit, counted from 1, that `store`'s handle makes from now on:
+/// each queued hook queues the next until the `n`-th.
+fn before_commit(store: &Arc<Logged<Hooked>>, n: usize, hook: impl FnOnce() + Send + 'static) {
+    if n <= 1 {
+        store.inner().before_commit(hook);
+        return;
+    }
+    let next = store.clone();
+    store
+        .inner()
+        .before_commit(move || before_commit(&next, n - 1, hook));
+}
+
+/// The model path's refusal for a port failure of `kind`: the kind with an empty detail.
+fn kind_alone(kind: PortErrorKind) -> KernelError {
+    KernelError::Trace(tod_core::trace::TraceError::Port(PortError::new(kind, "")))
 }
 
 /// The outcome's charge.
@@ -278,7 +299,7 @@ fn printable_id(draws: &mut Stream) -> (CorrelationId, String) {
 /// The earlier turns' appends, the killed turn's append and the successor's append.
 type KillPlan = (Vec<Vec<u8>>, Vec<u8>, Vec<u8>);
 
-/// A turn's prompt before it: the previous request's bytes, its output where it stands, then the new append.
+/// A turn's request: `prefix`, the bytes the run's earlier entries give, then `append`.
 fn next_prompt(prefix: &[u8], append: &[u8]) -> Vec<u8> {
     [prefix, append].concat()
 }
@@ -301,7 +322,12 @@ mod acceptance {
             let bind_at = draws.between(1, turns as u64 - 1) as usize;
             let switch_at = draws.between(1, turns as u64 - 1) as usize;
             let (wait, printable) = printable_id(&mut draws);
-            let mut probes = [Presence::Unknown, Presence::Gone, Presence::Live];
+            let mut probes = [
+                Presence::Live,
+                Presence::Unknown,
+                Presence::Gone,
+                Presence::Live,
+            ];
             draws.shuffle(&mut probes);
 
             let case = Case::new(policy, ROOMY);
@@ -309,32 +335,104 @@ mod acceptance {
             let (first, second) = (case.handle(), case.handle());
             let lease = first.worker.lease(rig, case.scope);
             let task = lease.task;
-            let unknown = case.operation(task, "unknown", OperationState::Unknown);
-            let dispatched = case.operation(task, "dispatched", OperationState::Dispatched);
-            let confirmed = case.operation(task, "confirmed", OperationState::Confirmed);
-            let pending = case.pending_event(task, "pending");
+            let rows = [
+                ("unknown-a", OperationState::Unknown),
+                ("confirmed-a", OperationState::Confirmed),
+                ("dispatched", OperationState::Dispatched),
+                ("failed", OperationState::Failed),
+                ("unknown-b", OperationState::Unknown),
+                ("intended", OperationState::Intended),
+                ("confirmed-b", OperationState::Confirmed),
+            ];
+            let operations: Vec<(OperationId, OperationState)> = rows
+                .iter()
+                .map(|&(tag, state)| (case.operation(task, tag, state), state))
+                .collect();
+            let dispatched = operations[2].0;
+            let events = [
+                case.pending_event(task, "pending-a"),
+                case.pending_event(task, "pending-b"),
+            ];
             case.open_wait(task, wait);
+            let closed = rig.correlation();
+            case.open_wait(task, closed);
+            let Record::Wait(mut settled) =
+                rig.row(&tod_core::records::Key::Wait(closed)).into_record()
+            else {
+                unreachable!("a wait under a wait key")
+            };
+            settled.state = tod_core::records::WaitState::Completed;
+            rig.put(Record::Wait(settled));
+            assert!(
+                closed < wait,
+                "the closed wait's id sorts below the open one"
+            );
             let jobs: Vec<(CorrelationId, Presence)> = probes
                 .iter()
                 .map(|&probe| (rig.correlation(), probe))
                 .collect();
-            let job = |probe| jobs.iter().find(|(_, p)| *p == probe).unwrap().0;
 
+            let mut want = Vec::new();
+            let groups: [&[OperationState]; 2] = [
+                &[OperationState::Unknown, OperationState::Dispatched],
+                &[
+                    OperationState::Intended,
+                    OperationState::Failed,
+                    OperationState::Confirmed,
+                ],
+            ];
+            let grouped = |want: &mut Vec<String>, states: &[OperationState], names: &[&str]| {
+                for (state, name) in states.iter().zip(names) {
+                    let mut ids: Vec<[u8; 32]> = operations
+                        .iter()
+                        .filter(|(_, at)| at == state)
+                        .map(|(id, _)| *id.as_bytes())
+                        .collect();
+                    ids.sort_unstable();
+                    want.extend(ids.iter().map(|id| format!("operation {} {name}", hex(id))));
+                }
+            };
+            let jobs_of = |want: &mut Vec<String>, probe: Presence, name: &str| {
+                let held = jobs.iter().filter(|(_, at)| *at == probe);
+                want.extend(held.map(|(id, _)| format!("job {} {name}", hex(&id.to_bytes()))));
+            };
+            grouped(&mut want, groups[0], &["Unknown", "Dispatched"]);
+            jobs_of(&mut want, Presence::Unknown, "Unknown");
+            jobs_of(&mut want, Presence::Gone, "Gone");
+            grouped(&mut want, groups[1], &["Intended", "Failed", "Confirmed"]);
+            jobs_of(&mut want, Presence::Live, "Live");
+            want.push(format!("wait {} Open", hex(printable.as_bytes())));
+            want.push(format!("wait {} Completed", hex(&closed.to_bytes())));
+            let mut pending = events.map(|id| id.to_bytes());
+            pending.sort_unstable();
+            want.extend(
+                pending
+                    .iter()
+                    .map(|id| format!("event {} Pending", hex(id))),
+            );
+            let want: String = want.iter().map(|line| format!("{line}\n")).collect();
+
+            let raced = Arc::new(AtomicUsize::new(0));
+            let (racer, raced_lease, run) = (second.worker.kernel.clone(), lease.clone(), case.run);
+            let (raced_jobs, ran) = (jobs.clone(), raced.clone());
+            first.worker.hooked().before_commit(move || {
+                let id = racer.begin_run(&raced_lease, run, &raced_jobs);
+                assert!(id.is_ok(), "the racing begin_run commits first: {id:?}");
+                ran.fetch_add(1, Ordering::SeqCst);
+            });
             let id = first.kernel().begin_run(&lease, case.run, &jobs).unwrap();
-            assert_eq!(id, run_entry_id(case.run, TraceLabel::Checkpoint, 0));
+            assert_eq!(
+                raced.load(Ordering::SeqCst),
+                1,
+                "the racing begin_run ran inside the first"
+            );
+            assert_eq!(
+                id,
+                run_entry_id(case.run, TraceLabel::Checkpoint, 0),
+                "the taken id is returned"
+            );
             let stored = case.entry(TraceLabel::Checkpoint, 0).unwrap();
             let checkpoint = String::from_utf8(case.payload(&stored)).unwrap();
-            let want = [
-                format!("operation {} Unknown", hex(unknown.as_bytes())),
-                format!("operation {} Dispatched", hex(dispatched.as_bytes())),
-                format!("job {} Unknown", job(Presence::Unknown)),
-                format!("job {} Gone", job(Presence::Gone)),
-                format!("operation {} Confirmed", hex(confirmed.as_bytes())),
-                format!("job {} Live", job(Presence::Live)),
-                format!("wait {wait} Open"),
-                format!("event {pending} Pending"),
-            ];
-            let want: String = want.iter().map(|line| format!("{line}\n")).collect();
             assert_eq!(
                 checkpoint, want,
                 "the checkpoint lists the uncertain rows first"
@@ -343,23 +441,20 @@ mod acceptance {
                 !checkpoint.contains(&printable),
                 "no raw id byte stands in it"
             );
-            assert_eq!(checkpoint.matches(&wait.to_string()).count(), 1);
-            let zero = Cost::from_billionths(0);
-            assert_eq!(
-                (
-                    stored.cost,
-                    &stored.model_version,
-                    &stored.instruction_version
-                ),
-                (zero, &None, &None)
+            let versions = (
+                stored.cost,
+                &stored.model_version,
+                &stored.instruction_version,
             );
+            assert_eq!(versions, (NOTHING, &None, &None));
             for handle in [&first, &second] {
-                let commits = handle.records().commits();
+                let (commits, puts) = (handle.records().commits(), handle.blobs.puts().len());
                 assert_eq!(handle.kernel().begin_run(&lease, case.run, &[]), Ok(id));
+                let rule = "a second begin_run commits nothing and puts nothing";
                 assert_eq!(
-                    handle.records().commits(),
-                    commits,
-                    "a second begin_run commits nothing"
+                    (handle.records().commits(), handle.blobs.puts().len()),
+                    (commits, puts),
+                    "{rule}"
                 );
             }
             assert_eq!(case.entry(TraceLabel::Checkpoint, 0), Some(stored));
@@ -429,7 +524,9 @@ mod acceptance {
         #[test]
         fn model_call_is_charged_to_its_task() {
             let mut draws = stream("model_call_is_charged_to_its_task");
-            let policy = policy(&mut draws);
+            let mut policy = policy(&mut draws);
+            // An output limit past the stand-in's 32-byte answer makes an answer's cost fall below its quote.
+            policy.max_output = u32::try_from(draws.between(33, 48)).unwrap();
             let turns = draws.between(2, 5) as usize;
             let appends: Vec<Vec<u8>> = (0..turns)
                 .map(|n| text(&mut draws, &format!("turn {n}:")))
@@ -446,7 +543,47 @@ mod acceptance {
             assert_ne!(rig.scope, case.scope, "the task's scope is its own");
             let handle = case.handle();
             let lease = handle.worker.lease(rig, case.scope);
-            handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+            let token = lease.token.successor().unwrap();
+            let stale = Lease::new(lease.task, token, lease.expires_at);
+            let (kernel, caller) = (handle.kernel(), handle.records());
+            let destination = &handle.worker.destination;
+            let (run, policy) = (case.run, &case.policy);
+            let checkpoint =
+                tod_core::records::Key::TraceEntry(run_entry_id(run, TraceLabel::Checkpoint, 0));
+            let refusals = [
+                (&stale, KernelError::LeaseLost),
+                (&lease, KernelError::NotFound(checkpoint)),
+            ];
+            for (held, want) in refusals {
+                assert_refused(rig.observer(), caller, destination, want, || {
+                    kernel.model_call(held, run, policy, &appends[0], NO_LIMIT)
+                });
+            }
+            assert_refused(
+                rig.observer(),
+                caller,
+                destination,
+                KernelError::LeaseLost,
+                || kernel.begin_run(&stale, run, &[]),
+            );
+            kernel.begin_run(&lease, case.run, &[]).unwrap();
+            let first = case.quote(case.first_prefix().len() + appends[0].len());
+            let (before, puts) = (snapshot(rig.observer()), handle.blobs.puts().len());
+            let below = Cost::from_billionths(first.billionths() - 1);
+            let answer = kernel.model_call(&lease, run, policy, &appends[0], below);
+            assert_eq!(
+                answer,
+                Ok(ModelOutcome::OverLimit),
+                "a quote above the limit sends nothing"
+            );
+            assert_eq!(
+                (snapshot(rig.observer()), handle.blobs.puts().len()),
+                (before, puts)
+            );
+            assert!(
+                case.stand_in().calls().is_empty(),
+                "an over-limit turn sends nothing"
+            );
             let seen = Arc::new(Mutex::new(Vec::new()));
             let (kept, store) = (seen.clone(), rig.worker_store());
             let stand_in = Arc::downgrade(case.stand_in());
@@ -468,7 +605,13 @@ mod acceptance {
                     cached: Some(cached),
                 };
                 case.stand_in().shape_next(shape);
-                let outcome = handle.call(&case, &lease, append).unwrap();
+                let version = spend_of(rig, case.scope).map_or(0, |(_, version)| version);
+                let limit = if at == 0 { first } else { NO_LIMIT };
+                let outcome = kernel
+                    .model_call(&lease, run, policy, append, limit)
+                    .unwrap();
+                let moved = spend_of(rig, case.scope).unwrap().1 - version;
+                assert_eq!(moved, 2, "turn {at} reserves once and settles once");
                 let ModelOutcome::Answered {
                     stop: got, charge, ..
                 } = outcome
@@ -498,6 +641,19 @@ mod acceptance {
                 case.holds(TraceLabel::Output, position, lease.task, charge, &served);
                 let input = case.entry(TraceLabel::Input, position).unwrap();
                 assert_eq!(&case.payload(&input), append);
+                let sent = case.stand_in().calls().pop().unwrap();
+                let output = case.payload(&case.entry(TraceLabel::Output, position).unwrap());
+                let price = InMemoryModelAccess::PRICE_IN * sent.prompt.len() as u64
+                    + InMemoryModelAccess::PRICE_OUT * output.len() as u64;
+                assert_eq!(
+                    charge,
+                    Cost::from_billionths(price),
+                    "turn {at} charges the answer's cost"
+                );
+                assert!(
+                    charge < case.quote(sent.prompt.len()),
+                    "the answer's cost is below its hold"
+                );
                 settled += charge.billionths();
                 let spend = case.spend();
                 assert_eq!(
@@ -533,31 +689,37 @@ mod acceptance {
             let racer = case.handle();
             let (kernel, raced_lease) = (racer.worker.kernel.clone(), lease.clone());
             let (run, raced_policy, append) = (case.run, case.policy.clone(), winner.clone());
-            let raced = Arc::new(AtomicUsize::new(0));
-            let (ran, chain) = (raced.clone(), handle.worker.store.clone());
-            handle.worker.hooked().before_commit(move || {
-                chain.inner().before_commit(move || {
-                    let outcome =
-                        kernel.model_call(&raced_lease, run, &raced_policy, &append, NO_LIMIT);
-                    assert!(
-                        matches!(outcome, Ok(ModelOutcome::Answered { .. })),
-                        "{outcome:?}"
-                    );
-                    ran.fetch_add(1, Ordering::SeqCst);
-                });
+            let raced = Arc::new(Mutex::new(Vec::new()));
+            let ran = raced.clone();
+            before_commit(&handle.worker.store, INPUT_COMMIT, move || {
+                let outcome =
+                    kernel.model_call(&raced_lease, run, &raced_policy, &append, NO_LIMIT);
+                let charge = outcome.as_ref().map(charge_of);
+                assert!(charge.is_ok(), "the racing turn is answered: {outcome:?}");
+                ran.lock().unwrap().extend(charge);
             });
-            let version = spend_of(rig, case.scope).unwrap().1;
+            let (row, version) = spend_of(rig, case.scope).unwrap();
+            let logged = case.stand_in().calls().len();
             let answer = handle.call(&case, &lease, &lost);
             assert_eq!(
                 answer,
                 Err(KernelError::Contended),
                 "the turn lost its position"
             );
+            let raced = raced.lock().unwrap().clone();
             assert_eq!(
-                raced.load(Ordering::SeqCst),
+                raced.len(),
                 1,
                 "the racing turn ran before the input commit"
             );
+            assert_eq!(
+                case.stand_in().calls().len(),
+                logged + 1,
+                "the lost turn sent nothing"
+            );
+            let settled = row.settled.billionths() + raced[0].billionths();
+            let rule = "settled rose by the racing turn's charge alone";
+            assert_eq!(case.spend().settled.billionths(), settled, "{rule}");
             let (spend, now) = spend_of(rig, case.scope).unwrap();
             assert!(
                 spend.holds.is_empty(),
@@ -588,7 +750,9 @@ mod acceptance {
         #[test]
         fn model_call_survives_a_kill_at_each_commit() {
             let mut draws = stream("model_call_survives_a_kill_at_each_commit");
-            let policy = policy(&mut draws);
+            let mut policy = policy(&mut draws);
+            // An answer's cost then falls below its quote, so kill 5's charge tells the hold from the cost.
+            policy.max_output = u32::try_from(draws.between(33, 48)).unwrap();
             let plans: Vec<KillPlan> = (1..=5)
                 .map(|kill| {
                     let earlier = draws.between(0, 2);
@@ -622,15 +786,14 @@ mod acceptance {
                 let cap = settled + hold.billionths() + next.billionths();
                 let _ = set_cap(rig, &case.observer, case.scope, cap);
                 let (logged, puts) = (case.stand_in().calls().len(), first.blobs.puts().len());
+                rig.observer().advance(1 + kill);
                 let reserved_at = rig.observer().now().unwrap();
                 first
                     .records()
                     .kill_after(first.records().commits() + kill - 1);
                 let answer = first.call(&case, &lease, &killed);
                 assert!(first.records().killed(), "kill {kill} refused a commit");
-                let unknown = KernelError::Trace(tod_core::trace::TraceError::Port(
-                    PortError::new(PortErrorKind::OutcomeUnknown, ""),
-                ));
+                let unknown = kind_alone(PortErrorKind::OutcomeUnknown);
                 match kill {
                     1 => assert_eq!(answer, Err(KernelError::Unavailable)),
                     2..=4 => assert_eq!(answer, Err(unknown), "kill {kill}"),
@@ -720,6 +883,8 @@ mod acceptance {
             ];
             let (put_kind, get_kind) = (kinds[draws.index(3)], kinds[draws.index(3)]);
             let (put_append, get_append) = (text(&mut draws, "put:"), text(&mut draws, "get:"));
+            let (fault_kind, fault_append) =
+                (kinds[draws.index(3)], text(&mut draws, "fault entry:"));
 
             let case = Case::new(policy.clone(), ROOMY);
             let handle = case.handle();
@@ -763,9 +928,6 @@ mod acceptance {
                 );
             }
 
-            let failed = |kind| {
-                KernelError::Trace(tod_core::trace::TraceError::Port(PortError::new(kind, "")))
-            };
             for leg in ["put", "get"] {
                 let case = Case::new(policy.clone(), ROOMY);
                 let handle = case.handle();
@@ -778,24 +940,16 @@ mod acceptance {
                         .fail_put_of(&put_append, PortError::new(put_kind, detail));
                     (&put_append, put_kind)
                 } else {
-                    let (blobs, chain) = (handle.blobs.clone(), handle.worker.store.clone());
-                    handle.worker.hooked().before_commit(move || {
-                        let next = chain.clone();
-                        chain.inner().before_commit(move || {
-                            next.inner().before_commit(move || {
-                                blobs.fail_next_get(PortError::new(
-                                    get_kind,
-                                    "a blob store's own detail",
-                                ));
-                            });
-                        });
+                    let blobs = handle.blobs.clone();
+                    before_commit(&handle.worker.store, REQUEST_COMMIT, move || {
+                        blobs.fail_next_get(PortError::new(get_kind, "a blob store's own detail"));
                     });
                     (&get_append, get_kind)
                 };
                 let answer = handle.call(&case, &lease, append);
                 assert_eq!(
                     answer,
-                    Err(failed(kind)),
+                    Err(kind_alone(kind)),
                     "the {leg} leg returns the kind alone"
                 );
                 let refused = handle.blobs.refused();
@@ -822,8 +976,48 @@ mod acceptance {
                     case.stand_in().calls().is_empty(),
                     "the {leg} leg sends nothing"
                 );
-                assert!(case.entry(TraceLabel::Input, 0).is_some() == (leg == "get"));
+                assert_eq!(case.entry(TraceLabel::Input, 0).is_some(), leg == "get");
             }
+
+            // A failed fault write behind the send settles by the outcome, then returns the write's error.
+            let case = Case::new(policy, ROOMY);
+            let handle = case.handle();
+            let lease = handle.worker.lease(&case.rig, case.scope);
+            handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+            let name = ModelFault::Server.as_str().as_bytes();
+            let detail = "a blob store's own detail";
+            handle
+                .blobs
+                .fail_put_of(name, PortError::new(fault_kind, detail));
+            case.stand_in()
+                .fail_next(ModelError::new(ModelFault::Server, "a placed fault"));
+            let answer = handle.call(&case, &lease, &fault_append);
+            assert_eq!(
+                answer,
+                Err(kind_alone(fault_kind)),
+                "the write's error keeps its kind alone"
+            );
+            assert_eq!(
+                handle.blobs.refused(),
+                [ContentHash::of(name)],
+                "the fault's put failed"
+            );
+            let calls = case.stand_in().calls();
+            assert_eq!(calls.len(), 1, "the turn was sent once");
+            let hold = case.quote(calls[0].prompt.len());
+            let spend = case.spend();
+            assert_eq!(
+                (spend.holds.len(), spend.settled),
+                (0, hold),
+                "the server fault settles at its hold"
+            );
+            let stands = [TraceLabel::Input, TraceLabel::Request, TraceLabel::Fault]
+                .map(|label| case.entry(label, 0).is_some());
+            assert_eq!(
+                stands,
+                [true, true, false],
+                "the input and the request stand, and no fault entry"
+            );
         }
 
         #[test]

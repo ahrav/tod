@@ -2,9 +2,7 @@
 //! state names. The first committed checkpoint of a run stands, and a later call returns its id.
 
 use tod_core::ports::sandbox::Presence;
-use tod_core::records::{
-    CorrelationId, Cost, Key, OperationState, RunId, TraceEntry, TraceId, WaitState,
-};
+use tod_core::records::{CorrelationId, Cost, OperationState, RunId, TraceId, WaitState};
 use tod_core::trace::{TraceContext, TraceLabel, TracePayload, run_entry_id};
 use tod_core::verbs::{Lease, WakeContext};
 
@@ -26,7 +24,7 @@ impl Kernel {
     ) -> Result<TraceId, KernelError> {
         let (task, _) = self.running(lease)?;
         let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
-        if self.load::<TraceEntry>(&Key::TraceEntry(id))?.is_some() {
+        if self.entry_stands(id)? {
             return Ok(id);
         }
         let wake = self.wake_context(lease.task)?;
@@ -47,40 +45,44 @@ impl Kernel {
 /// name and a line feed.
 fn checkpoint(wake: &WakeContext, jobs: &[(CorrelationId, Presence)]) -> String {
     let mut text = String::new();
-    let operations = |text: &mut String, state: OperationState| {
-        let mut ids: Vec<_> = wake
-            .operations
-            .iter()
-            .filter(|row| row.state == state)
-            .map(|row| row.id)
-            .collect();
-        ids.sort_unstable();
-        for id in ids {
-            let digits: String = id
-                .as_bytes()
+    let operations = |text: &mut String, states: &[OperationState]| {
+        for &state in states {
+            let mut ids: Vec<_> = wake
+                .operations
                 .iter()
-                .map(|byte| format!("{byte:02x}"))
+                .filter(|row| row.state == state)
+                .map(|row| row.id)
                 .collect();
-            line(text, "operation", &digits, operation_state(state));
+            ids.sort_unstable();
+            for id in ids {
+                line(
+                    text,
+                    "operation",
+                    &hex(id.as_bytes()),
+                    operation_state(state),
+                );
+            }
         }
     };
-    let probed = |text: &mut String, presence: Presence| {
-        for (id, _) in jobs.iter().filter(|(_, probe)| *probe == presence) {
-            line(text, "job", &id.to_string(), presence_name(presence));
+    let probed = |text: &mut String, probes: &[Presence]| {
+        for &presence in probes {
+            for (id, _) in jobs.iter().filter(|(_, probe)| *probe == presence) {
+                line(text, "job", &id.to_string(), presence_name(presence));
+            }
         }
     };
-    operations(&mut text, OperationState::Unknown);
-    operations(&mut text, OperationState::Dispatched);
-    probed(&mut text, Presence::Unknown);
-    probed(&mut text, Presence::Gone);
-    for state in [
+    operations(
+        &mut text,
+        &[OperationState::Unknown, OperationState::Dispatched],
+    );
+    probed(&mut text, &[Presence::Unknown, Presence::Gone]);
+    let settled = [
         OperationState::Intended,
         OperationState::Failed,
         OperationState::Confirmed,
-    ] {
-        operations(&mut text, state);
-    }
-    probed(&mut text, Presence::Live);
+    ];
+    operations(&mut text, &settled);
+    probed(&mut text, &[Presence::Live]);
     let mut waits: Vec<_> = wake
         .waits
         .iter()
@@ -102,6 +104,10 @@ fn checkpoint(wake: &WakeContext, jobs: &[(CorrelationId, Presence)]) -> String 
         line(&mut text, "event", &id.to_string(), "Pending");
     }
     text
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn line(text: &mut String, kind: &str, id: &str, state: &str) {

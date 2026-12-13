@@ -227,7 +227,7 @@ pub struct AnswerShape {
     pub stop: Option<StopReason>,
     /// The model that serves in place of the model asked.
     pub served_by: Option<ModelVersion>,
-    /// The cached count in place of 0, held to at most the input count.
+    /// The cached count in place of the seeded one, held to at most the input count.
     pub cached: Option<u64>,
 }
 
@@ -416,9 +416,9 @@ impl ModelAccess for InMemoryModelAccess {
         if let Some(shape) = shape {
             answer.stop = shape.stop.unwrap_or(answer.stop);
             answer.model = shape.served_by.unwrap_or(answer.model);
-            answer.usage.cached = shape
-                .cached
-                .map_or(0, |cached| cached.min(answer.usage.input));
+            if let Some(cached) = shape.cached {
+                answer.usage.cached = cached.min(answer.usage.input);
+            }
         }
         Ok(answer)
     }
@@ -518,14 +518,15 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
     }
 }
 
-/// The suite of the fail-closed rule of `call`'s point 2: `model` serves `request`, which it can answer, once with
-/// no breakpoint and once with offsets that pass the prompt and fall, each under a fresh id and within its quote.
+/// The suite of the one face of `call`'s point 2 that the trait shows: `model` answers `request`, which it can
+/// answer, once with no breakpoint and once with offsets that pass the prompt and fall, each under a fresh id and
+/// within its quote, and refuses neither. The instruction role itself is outside what a caller observes.
 /// It calls under the two correlation ids it mints from `run` with the draws `0x8100` and `0x8101`, so a caller over
 /// a shared adapter passes a fresh `run` to each invocation.
 ///
 /// # Panics
 ///
-/// `conformance_offsets` panics at the first request the adapter does not serve as data.
+/// `conformance_offsets` panics at the first such request the adapter refuses or answers above its quote.
 pub fn conformance_offsets(model: &dyn ModelAccess, request: &ModelRequest<'_>, run: u64) {
     let past = request.prompt.len() as u64 + 1;
     let falling = [past, 0];
@@ -544,7 +545,7 @@ pub fn conformance_offsets(model: &dyn ModelAccess, request: &ModelRequest<'_>, 
             ..*request
         };
         let answer = model.call(correlation, &unmarked).unwrap_or_else(|error| {
-            panic!("a request with offsets {breakpoints:?} is served as data: {error:?}")
+            panic!("a request with offsets {breakpoints:?} is answered, not refused: {error:?}")
         });
         assert!(
             answer.cost <= quote,

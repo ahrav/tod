@@ -40,15 +40,14 @@ impl Kernel {
     ) -> Result<ModelOutcome, KernelError> {
         let (task, _) = self.running(lease)?;
         let checkpoint = run_entry_id(run, TraceLabel::Checkpoint, 0);
-        if self
-            .load::<TraceEntry>(&Key::TraceEntry(checkpoint))?
-            .is_none()
-        {
+        if !self.entry_stands(checkpoint)? {
             return Err(KernelError::NotFound(Key::TraceEntry(checkpoint)));
         }
-        let (position, stored) = self.turns(run, checkpoint)?;
+        let (position, stored) = self.history(run, checkpoint)?;
         let mut prompt = policy.instruction_text.clone();
         for (index, part) in stored.iter().enumerate() {
+            // The instruction text is part 0 of the manifest `Turn::send` builds, so a refusal names part
+            // `index + 1`, as a rebuild of that manifest names it.
             let bytes = self.read_part(task.compartment, index + 1, part);
             prompt.extend(bytes.map_err(kind_only)?);
         }
@@ -83,7 +82,7 @@ impl Kernel {
 
     /// The turn's position, the first with no input entry, and the stored parts of a request at it: the
     /// checkpoint, then each earlier turn's input and, where it stands, its output.
-    fn turns(
+    fn history(
         &self,
         run: RunId,
         checkpoint: TraceId,
@@ -92,18 +91,26 @@ impl Kernel {
         let mut position = 0;
         loop {
             let input = run_entry_id(run, TraceLabel::Input, position);
-            if self.load::<TraceEntry>(&Key::TraceEntry(input))?.is_none() {
+            if !self.entry_stands(input)? {
                 return Ok((position, parts));
             }
             parts.push(EvidenceRef::Trace(input));
             let output = run_entry_id(run, TraceLabel::Output, position);
-            if self.load::<TraceEntry>(&Key::TraceEntry(output))?.is_some() {
+            if self.entry_stands(output)? {
                 parts.push(EvidenceRef::Trace(output));
             }
             position = position.checked_add(1).ok_or(KernelError::OutOfRange)?;
         }
     }
+
+    /// Whether a trace entry stands at `id`, by a key read; a failed read is `Unavailable`.
+    pub(crate) fn entry_stands(&self, id: TraceId) -> Result<bool, KernelError> {
+        Ok(self.load::<TraceEntry>(&Key::TraceEntry(id))?.is_some())
+    }
 }
+
+/// The one send's result: the call ran, and this is its answer or its fault.
+type Reply = Result<ModelAnswer, ModelError>;
 
 /// A turn whose hold stands under `correlation`, with what its entries and its settle need.
 struct Turn<'a> {
@@ -137,7 +144,7 @@ impl Turn<'_> {
         append: &[u8],
         len: u64,
         hash: ContentHash,
-    ) -> Result<Result<ModelAnswer, ModelError>, KernelError> {
+    ) -> Result<Reply, KernelError> {
         let (kernel, policy) = (self.kernel, self.policy);
         let instructions = kernel
             .ports
@@ -166,7 +173,7 @@ impl Turn<'_> {
     }
 
     /// Records the output or the fault entry, settles the hold by the outcome, and returns the outcome.
-    fn settle(&self, sent: Result<ModelAnswer, ModelError>) -> Result<ModelOutcome, KernelError> {
+    fn settle(&self, sent: Reply) -> Result<ModelOutcome, KernelError> {
         let (label, context, payload) = match &sent {
             Ok(answer) => {
                 let mut context = self.context(answer.cost);
@@ -175,20 +182,21 @@ impl Turn<'_> {
             }
             Err(error) => {
                 let fault = error.fault();
-                let context = self.context(fault.charge(self.hold));
+                let name = fault.as_str().as_bytes().to_vec();
                 (
                     TraceLabel::Fault,
-                    context,
-                    fault.as_str().as_bytes().to_vec(),
+                    self.context(fault.charge(self.hold)),
+                    name,
                 )
             }
         };
-        let (kernel, charge) = (self.kernel, context.cost);
+        let (kernel, asked) = (self.kernel, context.cost);
         let payload = TracePayload::Bytes(payload);
         let wrote = kernel.write_entry_at(self.id(label), &context, label.kind(), payload);
-        let settled = kernel.settle_spend(self.task.scope, self.correlation, charge);
+        // The hold settles by the outcome whatever the write did, and only then does a failed write return.
+        let settled = kernel.settle_spend(self.task.scope, self.correlation, asked);
         taken(wrote)?;
-        let charge = if settled.is_ok() { charge } else { self.hold };
+        let charge = if settled.is_ok() { asked } else { self.hold };
         Ok(match sent {
             Ok(answer) => ModelOutcome::Answered {
                 output: answer.output,
