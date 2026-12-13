@@ -11,8 +11,8 @@ use tod_core::ports::record_store::{
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, Key, Position, Scope,
-    SourceCursor, SourceId, TaskId, Timestamp, WaitState, WorkerId,
+    CompartmentId, CorrelationId, DeliveryId, DeliveryKey, EventId, EventStatus, Key, Position,
+    Scope, SourceCursor, SourceId, TaskId, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::Settlement;
 use tod_kernel::{RunLimits, TakeIn, Worker};
@@ -77,7 +77,10 @@ fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
     );
 }
 
-struct FailedAck(Arc<dyn Intake>);
+struct FailedAck {
+    inner: Arc<dyn Intake>,
+    acks: Mutex<Vec<(SourceId, Position)>>,
+}
 
 struct KeyFault {
     store: Arc<dyn RecordStore>,
@@ -116,9 +119,10 @@ impl RecordStore for KeyFault {
 
 impl Intake for FailedAck {
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
-        self.0.read(source, after, max)
+        self.inner.read(source, after, max)
     }
-    fn ack(&self, _: &SourceId, _: Position) -> Result<(), PortError> {
+    fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+        locked(&self.acks).push((source.clone(), through));
         Err(PortError::new(PortErrorKind::Unavailable, "ack failed"))
     }
 }
@@ -269,12 +273,48 @@ fn a_page_outside_the_ports_contract_binds_nothing_and_keeps_the_cursor() {
 fn lost_ack_counts_the_durable_event_once() {
     let rig = Rig::new();
     let mut ports = rig.worker_ports().0;
-    ports.intake = Arc::new(FailedAck(ports.intake));
+    let intake = Arc::new(FailedAck {
+        inner: ports.intake.clone(),
+        acks: Mutex::default(),
+    });
+    ports.intake = intake.clone();
     let mut worker = worker(ports, vec![rig.source.clone()]);
     rig.ports.intake().push(&rig.source, arrival("unacked"));
     let took = worker.take_in();
     assert_eq!((took.stored, took.bound), (1, 1));
+    let cursor = rig.row(&Key::SourceCursor(rig.source.clone()));
+    let Record::SourceCursor(cursor) = cursor.into_record() else {
+        panic!("a source cursor under a cursor key");
+    };
+    assert!(
+        cursor.position > Position::START,
+        "the stored cursor moved to the arrival's position"
+    );
+    let acked = (rig.source.clone(), cursor.position);
+    assert_eq!(
+        locked(&intake.acks).as_slice(),
+        std::slice::from_ref(&acked),
+        "the take-in acknowledged through the stored position, and the call failed"
+    );
+    let delivery = DeliveryId::new(rig.source.clone(), DeliveryKey::new("unacked").unwrap());
+    let stored = rig.observer().event_by_delivery(&delivery).unwrap();
+    let stored = stored.expect("the arrival whose acknowledgement failed is a stored event");
+    let Record::Event(event) = stored.record() else {
+        panic!("an event under a delivery id");
+    };
+    assert_eq!(event.status, EventStatus::Pending);
+    assert!(event.task.is_some(), "the stored event is bound");
     assert_eq!(worker.take_in().stored, 0);
+    assert_eq!(
+        rig.observer().scan(RecordKind::Event).unwrap(),
+        [stored],
+        "the store holds the one event, as the first take-in stored and bound it"
+    );
+    assert_eq!(
+        *locked(&intake.acks),
+        [acked.clone(), acked],
+        "the next take-in acknowledges through the same position"
+    );
 }
 
 #[test]
