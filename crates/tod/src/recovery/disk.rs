@@ -110,11 +110,12 @@ fn run_in(
 }
 
 fn store_in(run: &Path) -> (Option<Held>, Result<Drained, String>) {
-    store_with(run, hold)
+    store_with(run, SqliteStore::create, hold)
 }
 
 fn store_with(
     run: &Path,
+    create: impl FnOnce(&Path, HostClock) -> Result<SqliteStore, OpenError>,
     open: impl FnOnce(&Path) -> io::Result<Held>,
 ) -> (Option<Held>, Result<Drained, String>) {
     let dir = run.join(STORE);
@@ -122,7 +123,7 @@ fn store_with(
     let reading = Arc::clone(&now);
     let clock: HostClock =
         Arc::new(move || Timestamp::from_millis(reading.load(Ordering::Relaxed)));
-    let first = SqliteStore::create(&dir, Arc::clone(&clock));
+    let first = create(&dir, Arc::clone(&clock));
     if let Err(OpenError::PathExists) = first {
         return (None, Err("create the store: PathExists".into()));
     }
@@ -205,7 +206,7 @@ mod tests {
 
     use tod_core::ports::record_store::{RecordKind, RecordStore};
     use tod_core::records::Timestamp;
-    use tod_store_sqlite::{FILE_NAME, HostClock, SqliteStore};
+    use tod_store_sqlite::{FILE_NAME, HostClock, OpenError, SqliteStore};
 
     use super::{STORE, hold, remove, report, run_in};
     use crate::recovery::{Drained, MEASURE};
@@ -421,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn a_standing_name_is_left_as_it_stands() {
+    fn an_entry_beside_the_run_is_left_as_it_stands() {
         let case = scratch("standing");
         let (standing, store) = (case.join(MEASURE), case.join(MEASURE).join(STORE));
         made(&standing);
@@ -524,12 +525,52 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_create_that_made_the_store_removes_it_and_the_run() {
+        let case = scratch("partial-store");
+        let mut ran = PathBuf::new();
+        let error = run_in(&case, |run| {
+            ran = run.to_path_buf();
+            let create = |dir: &Path, _| {
+                made(dir);
+                written(&dir.join(FILE_NAME), b"partial");
+                written(&dir.join(format!("{FILE_NAME}-wal")), b"partial");
+                Err(OpenError::ModeBits)
+            };
+            super::store_with(run, create, hold)
+        });
+        assert_eq!(error, Err("create the store: ModeBits".to_owned()));
+        assert!(
+            fs::symlink_metadata(&ran).is_err(),
+            "the run directory stands"
+        );
+        fs::remove_dir(&case).expect("the run left its case's directory empty");
+    }
+
+    #[test]
+    fn a_failed_create_that_made_nothing_removes_the_run() {
+        let case = scratch("unmade-store");
+        let mut ran = PathBuf::new();
+        let error = run_in(&case, |run| {
+            ran = run.to_path_buf();
+            super::store_with(run, |_, _| Err(OpenError::ModeBits), hold)
+        });
+        assert_eq!(error, Err("create the store: ModeBits".to_owned()));
+        assert!(
+            fs::symlink_metadata(&ran).is_err(),
+            "the run directory stands"
+        );
+        fs::remove_dir(&case).expect("the run left its case's directory empty");
+    }
+
+    #[test]
     fn a_failed_open_of_the_new_store_skips_the_drain_and_keeps_the_store() {
         let case = scratch("unopened-store");
         let mut ran = PathBuf::new();
         let error = run_in(&case, |run| {
             ran = run.to_path_buf();
-            super::store_with(run, |_| Err(io::Error::other("the open failed")))
+            super::store_with(run, SqliteStore::create, |_| {
+                Err(io::Error::other("the open failed"))
+            })
         });
         let error = error.expect_err("a store directory the run cannot open");
         let store = ran.join(STORE);

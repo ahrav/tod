@@ -115,9 +115,11 @@ cursor, each with no push, no acknowledgement and no scope, a clock move one mil
 long, each refused with the stop's rows at their versions and its 256 never-claimed tasks `Pending`, a successor
 over another store, an event put back to `Pending`, an event left unbound, a parked task's lease
 cleared and a wait's deadline moved before the drain, and a store clock near the end of its range. Unit cases run
-the run directory's steps with a drain of their own: a standing name, a standing store name met by the adapter's
-`create` and an entry of another name each keep their files, a failed or refused drain removes its run, a failed
-open of the new `store` ends the run before the drain and keeps `store`, a path with a line break gives a one-line
+the run directory's steps with a drain of their own: an entry beside the run directory, a standing store name met
+by the adapter's `create` and an entry of another name each keep their files, a failed or refused drain removes its
+run, a `create` that fails with an error other than `PathExists` removes its run, with the `store` it made and the
+store's file and a sidecar in it, or with nothing made, and names the create in its error, a failed open of the
+new `store` ends the run before the drain and keeps `store`, a path with a line break gives a one-line
 error, and a replaced run or store directory or a link at the store's name keeps the files behind it. Three cases
 run `on_disk` itself: one checks that the run gives its line and leaves its case's directory empty, and two that a
 scratch root a group can write and a scratch root that is a link get no run and no entry under them.
