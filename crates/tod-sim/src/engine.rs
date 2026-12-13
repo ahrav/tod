@@ -61,6 +61,8 @@ pub mod witness {
     pub const ROW_13_DISPATCH: &str = "row13.dispatch";
     pub const ROW_14: &str = "row14";
     pub const EPISODE_3: &str = "episode3";
+    /// Episode 4's lost answer, counted at the port call where the fault plan fires it.
+    pub const EPISODE_4: &str = "episode4";
     pub const NESTED_COMMIT: &str = "fault.nested_commit";
     pub const APPLIED_UNAVAILABLE: &str = "fault.applied_unavailable";
     pub const CRASH_AFTER_COMMIT: &str = "fault.crash_after_commit";
@@ -1275,6 +1277,10 @@ impl Engine for Run {
                     && let Keys::Operation(operation, _) = &call.keys
                 {
                     core.lost_send = Some((*operation, core.workers[at]));
+                }
+                let episode_4 = core.plan.episode() == Some(Episode::LostAnswer);
+                if !fired && core.plan.fired() && episode_4 {
+                    core.count(witness::EPISODE_4);
                 }
                 answer
             }

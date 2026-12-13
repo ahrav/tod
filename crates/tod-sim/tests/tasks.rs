@@ -238,15 +238,14 @@ mod plan {
 
 mod witness {
     use tod_sim::engine::witness as engine;
-    use tod_sim::report::{Oracle, sweep};
+    use tod_sim::faults::{KIND_FIRED, Profile};
+    use tod_sim::plan_tasks::Shape;
+    use tod_sim::report::{Decision, Oracle, sweep};
     use tod_sim::roles::tasks::witness as roles;
+    use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
 
-    /// The witnesses that the effect rows reach: rows 2 to 4, 9 to 11 and 14 of the specification's
-    /// wrong-kernel table, episodes 1, 3 and 4, the pair of goal-serving tasks and the five fault kinds, each
-    /// with the prefix whose cases must reach it. Rows 11 and 4 stand for episodes 1 and 4; episode 3 has a
-    /// counter of its own. A receipt recorded a second time is the destination that answers twice or late.
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 18] = [
+    const WITNESSES: [(&str, Option<&str>); 19] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -257,6 +256,7 @@ mod witness {
         (engine::ROW_11, Some("sim::i2::")),
         (engine::ROW_14, None),
         (engine::EPISODE_3, None),
+        (engine::EPISODE_4, Some("sim::i2::")),
         (roles::GOAL_PAIR, None),
         (engine::NESTED_COMMIT, None),
         (engine::APPLIED_UNAVAILABLE, None),
@@ -289,6 +289,32 @@ mod witness {
                 "{}: no fault inside a verb",
                 case.name
             );
+        }
+    }
+
+    /// `episode4` counts episode 4 firings. The episodes 1 and 3 profile isolates drawn lost answers, which
+    /// must leave `episode4` at zero.
+    #[test]
+    fn episode_4_s_counter_counts_each_firing_of_the_episode() {
+        let drawn_alone = Shape {
+            profile: Profile {
+                episodes: &[1, 3],
+                ..I2_SHAPE.profile
+            },
+            ..I2_SHAPE
+        };
+        for (shape, name) in [
+            (I2_SHAPE, "episodes 1, 3 and 4"),
+            (drawn_alone, "episodes 1 and 3"),
+        ] {
+            for seed in 0..64 {
+                let report = run_shape(&shape, I2, seed, Oracle::Off);
+                let fires = |d: &&Decision| d.kind == KIND_FIRED && d.value == 4;
+                let fired = report.trace.records().iter().filter(fires).count();
+                let counted = report.witnesses.get(engine::EPISODE_4).copied();
+                let fired = u64::try_from(fired).expect("a count fits in u64");
+                assert_eq!(counted.unwrap_or(0), fired, "{name}, seed {seed}");
+            }
         }
     }
 }
