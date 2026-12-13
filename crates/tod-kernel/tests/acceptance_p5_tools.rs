@@ -2974,8 +2974,6 @@ fn grant_legs(label: &str) {
     }
 }
 
-/// `job_log` rereads the task after the sandbox serves the bytes and returns `Unavailable` if that read reports
-/// `Unavailable`. A peer's rewrite of the task row during the log read starts a second attempt.
 fn revalidation_legs(label: &str) {
     let (world, lease, job, bytes) = logged(label);
     let (gets, key) = (world.gets.clone(), Key::Task(lease.task));
