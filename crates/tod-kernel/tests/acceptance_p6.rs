@@ -347,6 +347,11 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
         kernel.record_receipt(unknown[1], receipt)
     });
     let _ = sweep.run("reconcile_task", || kernel.reconcile_task(task));
+    let before = world.state();
+    let denial = kernel.publish_denial(task, &tracker());
+    let hold = held.then_some(tod_core::verbs::Denial::Hold);
+    assert_eq!(denial, Ok(hold), "publish_denial answers the hold alone");
+    assert_eq!(world.state(), before, "publish_denial writes nothing");
     let limit = tod_core::ports::record_store::PageLimit::new(8).unwrap();
     let _ = sweep.run("next_work", || kernel.next_work(limit));
     let _ = sweep.run("wake_context", || kernel.wake_context(task));
