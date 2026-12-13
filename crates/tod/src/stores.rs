@@ -34,6 +34,8 @@ pub enum Error {
     /// Resolving, making, checking or syncing the root failed. `NotADirectory` names a root that is a link or
     /// another file, and `PermissionDenied` a root that a group or other user can write.
     Root(ErrorKind),
+    /// The record store's adapter returned a handle whose `fault()` names this fault.
+    Quarantined(tod_store_sqlite::Fault),
 }
 
 impl fmt::Display for Error {
@@ -44,6 +46,9 @@ impl fmt::Display for Error {
             Self::OneOfTwo => f.write_str("the root holds one store of the two"),
             Self::NotFull(durability) => write!(f, "the blob store's durability is {durability:?}"),
             Self::Root(kind) => write!(f, "the root: {kind}"),
+            Self::Quarantined(fault) => {
+                write!(f, "the record store's handle is quarantined: {fault}")
+            }
         }
     }
 }
@@ -66,10 +71,10 @@ impl std::error::Error for Error {
 /// # Errors
 ///
 /// `create` returns `Root` when the root cannot be resolved, made, checked or synced, or is a link, another
-/// file or a directory a group or other user can write; `OneOfTwo` when exactly one store path exists; and
-/// `Records(PathExists)` for a root that already holds both stores. After a `Blobs` error, `root/records` holds
-/// the record store that `create` made, and a second `create` on that root returns `OneOfTwo` or
-/// `Records(PathExists)`.
+/// file or a directory a group or other user can write; `OneOfTwo` when exactly one store path exists;
+/// `Records(PathExists)` for a root that already holds both stores; and `Quarantined` when the record store's
+/// new handle holds a fault. After a `Quarantined` or `Blobs` error, `root/records` holds the record store that
+/// `create` made, and a second `create` on that root returns `OneOfTwo` or `Records(PathExists)`.
 pub fn create(root: &Path) -> Result<Stores, Error> {
     let root = resolve(root).map_err(root_error)?;
     make_private_root(&root).map_err(root_error)?;
@@ -84,6 +89,7 @@ pub fn create(root: &Path) -> Result<Stores, Error> {
         Arc::new(tod_store_sqlite::system_clock),
     )
     .map_err(Error::Records)?;
+    check_fault(&records)?;
     let blobs = FsBlobStore::create(&root.join(BLOBS), Durability::Full).map_err(Error::Blobs)?;
     Ok(Stores { records, blobs })
 }
@@ -94,8 +100,9 @@ pub fn create(root: &Path) -> Result<Stores, Error> {
 /// # Errors
 ///
 /// `open` returns `Root` for a root that is absent, a link, another file or a directory a group or other user
-/// can write; `OneOfTwo` when exactly one store path exists; and `NotFull` for a blob store of another
-/// durability. `open` wraps adapter errors in `Records` or `Blobs`.
+/// can write; `OneOfTwo` when exactly one store path exists; `NotFull` for a blob store of another durability;
+/// and `Quarantined` when the record store's handle holds a fault, with both handles dropped. `open` wraps
+/// adapter errors in `Records` or `Blobs`.
 pub fn open(root: &Path) -> Result<Stores, Error> {
     let root = resolve(root).map_err(root_error)?;
     check_private_root(&root).map_err(root_error)?;
@@ -109,7 +116,15 @@ pub fn open(root: &Path) -> Result<Stores, Error> {
         Arc::new(tod_store_sqlite::system_clock),
     )
     .map_err(Error::Records)?;
+    check_fault(&records)?;
     Ok(Stores { records, blobs })
+}
+
+/// `create` and `open` return `Error::Quarantined` when the adapter returns a faulted handle.
+pub fn check_fault(records: &SqliteStore) -> Result<(), Error> {
+    records
+        .fault()
+        .map_or(Ok(()), |fault| Err(Error::Quarantined(fault)))
 }
 
 fn root_error(error: io::Error) -> Error {

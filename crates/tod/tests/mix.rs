@@ -383,6 +383,7 @@ mod mix {
         use std::path::{Path, PathBuf};
         use std::process::ExitCode;
         use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
 
         use rusqlite::{Connection, OpenFlags};
         pub(super) use tod::footprint::{self, Error as FootprintError};
@@ -399,7 +400,7 @@ mod mix {
             CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
             EventKind, Key, ScopeId, SourceCursor, SourceId, SubjectId, TaskId, Timestamp,
         };
-        use tod_store_sqlite::{OpenError, SqliteStore};
+        use tod_store_sqlite::{OpenError, Phase, SqliteStore};
 
         pub(super) fn scratch(case: &str, compartments: &[CompartmentId]) -> (PathBuf, File) {
             let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("mix-{case}"));
@@ -954,6 +955,64 @@ mod mix {
                 assert_eq!(error.to_string(), text);
                 assert_eq!(error.source().map(ToString::to_string), source, "{text}");
             }
+        }
+
+        fn new_scratch(case: &str) -> PathBuf {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("a time after the epoch")
+                .as_nanos();
+            let name = format!("mix-{case}-{}-{nanos}", std::process::id());
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .expect("a new scratch directory");
+            dir
+        }
+
+        #[test]
+        fn the_wiring_refuses_a_quarantined_record_store() {
+            let root = new_scratch("stores-fault");
+            let made = stores::create(&root).expect("both stores are made");
+            assert_eq!(made.records.fault(), None);
+            assert_eq!(stores::check_fault(&made.records), Ok(()), "a fresh handle");
+            drop(made);
+            let opened = stores::open(&root).expect("open on a fresh root answers Ok");
+            assert_eq!(
+                stores::check_fault(&opened.records),
+                Ok(()),
+                "an opened handle"
+            );
+            Connection::open_with_flags(
+                root.join(RECORDS).join(tod_store_sqlite::FILE_NAME),
+                OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )
+            .and_then(|peer| peer.execute_batch("UPDATE meta SET form_level = 2"))
+            .expect("a peer moves the meta row");
+            let at = Timestamp::from_millis(START);
+            let scope = ScopeId::mint(at, 1).expect("a scope");
+            let source = SourceId::new("fault-source").expect("a source");
+            let cursor = SourceCursor::new(source, 60_000, scope, CompartmentId::of(scope), at);
+            let transaction = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+            assert_eq!(
+                opened.records.commit(transaction),
+                Err(CommitError::Unavailable)
+            );
+            let fault = opened
+                .records
+                .fault()
+                .expect("the moved meta row quarantines the handle");
+            assert_eq!(fault.phase(), Phase::Meta, "{fault}");
+            let refused = stores::check_fault(&opened.records);
+            assert_eq!(refused, Err(Error::Quarantined(fault)));
+            assert_eq!(
+                refused.map_err(|error| error.to_string()),
+                Err(format!("the record store's handle is quarantined: {fault}"))
+            );
+            drop(opened);
+            stores::remove(&root, &[]).expect("the case's files are removed by name");
+            assert!(!root.exists(), "the case's directory is removed");
         }
 
         pub(super) fn walk(dir: &Path) -> u64 {
