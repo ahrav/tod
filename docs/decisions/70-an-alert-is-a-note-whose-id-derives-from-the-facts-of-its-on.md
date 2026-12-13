@@ -6,7 +6,9 @@ Area: Records
 the source's cursor, and `Pause { scope, onset, expected }` is about the store's scope. Each kind has one text with
 no evaluation time: `tod alert v1: stale intake`, `tod alert v1: old work` and `tod alert v1: pause`.
 
-The id is `NoteId::mint(onset, draw)`, and none where the onset passes 2^48 - 1 ms. The draw is the first 16 bytes
+The id is `NoteId::mint(onset, draw)`, and none where the onset passes 2^48 - 1 ms. It keeps the layout of "Ids are
+48 bits of time and 80 random bits, minted by a pure function" and takes its time and draw from other sources: the
+onset, and a digest in place of the entropy port. The draw is the first 16 bytes
 of a BLAKE3 digest as a big-endian `u128`, of which `mint` keeps the low 80 bits. The digest's input is framed as
 the operation id's derivation frames its fields: the version byte `01`, then each field as its length in 8
 little-endian bytes and its bytes. Field 1 is the kind's code, one byte. Field 2 is the subject's record kind code
@@ -23,5 +25,5 @@ them: a stale-intake alert of the source `ci` with the onset 1,700,000,060,000 m
 
 `Alert::note(scope, compartment, at)` builds the alert's `Note` from the subject's scope and compartment and the
 store's time: the derived id, the hash of the kind's text as `body`, the subject's key as its one source and no
-subject id. The kernel's `raise_alerts` and the operator's `pause` both build their notes through it, so they put
-equal notes.
+subject id. The kernel's `raise_alerts` builds its notes through it, and the operator's `pause` of U8, a later unit, is to
+build the pause note through it too.

@@ -1,6 +1,6 @@
 use tod_core::machines;
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
+use tod_core::ports::record_store::{Expect, IndexEntry, Record, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
     CorrelationId, Key, Operation, OperationId, OperationState, Receipt, ScopeId, Task, TaskId,
     TaskState,
@@ -163,7 +163,8 @@ impl Kernel {
     /// outcome) and returns `OutOfRange` with fewer, before any mark or send. It commits the fenced mark with a
     /// guard on each scope version it read before the destination call. The call that meets an outcome it
     /// cannot establish stores `Unknown` and returns it. The mark's commit also checks the store's scope at the
-    /// version read, or as absent, so a pause that lands after the admission fails the mark.
+    /// version read, or as absent, so a pause that lands after the admission fails the mark. A dispatch that
+    /// answers `Denied(Publish)` delivers nothing.
     ///
     /// A conflict of the mark's commit after the lookup answers `Contended`, and a conflict before any lookup
     /// plans the mark again. `dispatch` returns `Denied(Publish)` before any lookup, send, or commit.
@@ -217,9 +218,10 @@ impl Kernel {
             (Key::Task(lease.task), Some(task_version)),
             (Key::Operation(id), Some(version)),
         ];
-        let store = self.store_scope()?;
+        let store = self.load_store_scope()?;
         let judged = self.judged_chain(store.as_ref(), task.scope, &mut rows)?;
-        let allowed = match admission(judged, &task, &operation.destination) {
+        let unpaused = judged.chain.filter(|_| !judged.paused);
+        let allowed = match admission(unpaused, &task, &operation.destination) {
             Admission::Allow(chain) => Some(chain),
             Admission::Block | Admission::Defer => None,
         };
@@ -261,6 +263,10 @@ impl Kernel {
             bytes,
             admitted: first.then(|| version.saturating_add(1)),
         };
+        // A mark too large to commit is refused only from rows that held their versions together.
+        if transaction.len() + 1 > TRANSACTION_BOUND && !self.unchanged(&rows)? {
+            return Ok(Plan::Retry);
+        }
         let put = Record::Operation(operation);
         let transaction = transaction.put(put, Expect::Version(version));
         if first {

@@ -221,6 +221,7 @@ fn full(kind: RecordKind) -> Record {
             cursor.checked_at = Some(at(400));
             let failure = PortError::new(PortErrorKind::OutcomeUnknown, "lost");
             cursor.last_failure = Some(IntakeFailure::new(at(401), failure));
+            cursor.pending_after_ms = 60_001;
             cursor.pending_alert_at = Some(at(402));
         }
         Record::Note(note) => {
@@ -436,7 +437,7 @@ goldens! {
         742030303033c80101";
     source_cursor_plain: SourceCursor, plain, "01026369000000e0d403e0d4030053636f70652069642030303030303031436f6d706172\
         746d656e742030303033c80101";
-    source_cursor_full: SourceCursor, full, "010263690901900301910302046c6f7374e0d403e0d40301920353636f706520696420303030\
+    source_cursor_full: SourceCursor, full, "010263690901900301910302046c6f7374e0d403e1d40301920353636f706520696420303030\
         30303031436f6d706172746d656e742030303033c80101";
     note_plain: Note, plain, "014e6f74652069642030303030303031360000404142434445464748494a4b4c\
         4d4e4f505152535455565758595a5b5c5d5e5f53636f70652069642030303030\
@@ -518,7 +519,7 @@ fn source_cursor_golden_by_hand() {
         &[1, 0x90, 0x03],                                // checked_at: Some(400)
         &[&[1, 0x91, 0x03, 2, 4][..], b"lost"].concat(), // last_failure: Some, at 401, OutcomeUnknown, detail
         &[0xe0, 0xd4, 0x03], // stale_after_ms: 60000 as a three-byte varint
-        &[0xe0, 0xd4, 0x03], // pending_after_ms: 60000, the default
+        &[0xe1, 0xd4, 0x03], // pending_after_ms: 60001, apart from stale_after_ms
         &[1, 0x92, 0x03],    // pending_alert_at: Some(402)
         b"Scope id 0000001", // scope
         b"Compartment 0003", // compartment
@@ -2457,8 +2458,9 @@ fn records_keep_the_largest_numbers() {
             Record::Scope(scope) => {
                 scope.goal_version = GoalVersion::new(u64::MAX).expect("above the start");
                 scope.budget = Budget::capped_at(Cost::from_billionths(u64::MAX));
+                scope.paused_at = Some(largest);
                 scope.created_at = largest;
-                3
+                4
             }
             Record::Task(task) => {
                 task.fencing_token = FencingToken::new(u64::MAX).expect("any number");
@@ -2482,8 +2484,10 @@ fn records_keep_the_largest_numbers() {
                 let failure = PortError::new(PortErrorKind::Refused, "no");
                 cursor.last_failure = Some(IntakeFailure::new(largest, failure));
                 cursor.stale_after_ms = u64::MAX;
+                cursor.pending_after_ms = u64::MAX;
+                cursor.pending_alert_at = Some(largest);
                 cursor.created_at = largest;
-                5
+                7
             }
             Record::Event(Event { created_at, .. })
             | Record::Operation(Operation { created_at, .. })
@@ -2650,6 +2654,7 @@ fn a_record_whose_fields_hold_one_value_decodes_as_stored() {
                 scope.parent = Some(scope.id);
                 scope.compartment = CompartmentId::of(scope.id);
                 scope.authority = Authority::empty().with_read(scope.compartment);
+                scope.paused_at = Some(scope.created_at);
             }
             Record::Task(task) => {
                 task.parent_task = Some(task.id);
@@ -2668,6 +2673,7 @@ fn a_record_whose_fields_hold_one_value_decodes_as_stored() {
                 cursor.checked_at = Some(cursor.created_at);
                 let failure = PortError::new(PortErrorKind::Refused, "ci");
                 cursor.last_failure = Some(IntakeFailure::new(cursor.created_at, failure));
+                cursor.pending_alert_at = Some(cursor.created_at);
             }
             Record::Note(note) => {
                 note.subjects = vec![SubjectId::from_bytes(note.id.to_bytes()); 2];

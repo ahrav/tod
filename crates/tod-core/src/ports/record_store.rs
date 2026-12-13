@@ -1092,6 +1092,7 @@ impl Mint {
                     let authority = Authority::empty().with_read(compartment);
                     record.authority = authority.with_publish(destination);
                     record.budget = Budget::capped_at(largest);
+                    record.paused_at = Some(Timestamp::from_millis(u64::MAX - 2));
                 }
                 Record::Scope(record)
             }
@@ -1261,6 +1262,8 @@ impl Mint {
                     let failed_at = Timestamp::from_millis(u64::MAX - 1);
                     cursor.last_failure = Some(IntakeFailure::new(failed_at, failure));
                     cursor.stale_after_ms = u64::MAX;
+                    cursor.pending_after_ms = u64::MAX - 3;
+                    cursor.pending_alert_at = Some(Timestamp::from_millis(u64::MAX - 4));
                 }
                 Record::SourceCursor(cursor)
             }
@@ -5743,8 +5746,8 @@ mod tests {
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
         ClaimState, CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, FormError,
-        MAX_BODY_LEN, OperationState, Origin, SchemaVersion, SourceId, TaskId, TaskState,
-        Timestamp, WaitState,
+        IntakeFailure, MAX_BODY_LEN, OperationState, Origin, SchemaVersion, SourceId, TaskId,
+        TaskState, Timestamp, WaitState,
     };
 
     /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
@@ -6461,6 +6464,7 @@ mod tests {
         SizesOnlyInserts,
         TaskKeepsItsFirst(Kept),
         TaskKeepsItsFactsBesideItsState,
+        KeepsTheLow63BitsOf(Wide),
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6468,6 +6472,15 @@ mod tests {
         State,
         Exposed,
         ReadPrivate,
+    }
+
+    /// A field whose value in the full fixture of its kind has bit 63 set.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Wide {
+        PausedAt,
+        FailedAt,
+        PendingAfterMs,
+        PendingAlertAt,
     }
 
     /// Each `Fault` injects a `RecordStore` contract violation for `conformance` or `conformance_indexed` to detect.
@@ -7005,6 +7018,35 @@ mod tests {
                     Some(commit(
                         guards,
                         &puts.iter().map(keeping).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::KeepsTheLow63BitsOf(wide) => {
+                    let low = |millis: u64| millis & (u64::MAX >> 1);
+                    let cut = |at: Timestamp| Timestamp::from_millis(low(at.as_millis()));
+                    let cutting = |put: &Put| {
+                        let mut put = put.clone();
+                        match (&mut put.record, wide) {
+                            (Record::Scope(scope), Wide::PausedAt) => {
+                                scope.paused_at = scope.paused_at.map(cut);
+                            }
+                            (Record::SourceCursor(cursor), Wide::FailedAt) => {
+                                cursor.last_failure = cursor.last_failure.take().map(|failure| {
+                                    IntakeFailure::new(cut(failure.at()), failure.reason().clone())
+                                });
+                            }
+                            (Record::SourceCursor(cursor), Wide::PendingAfterMs) => {
+                                cursor.pending_after_ms = low(cursor.pending_after_ms);
+                            }
+                            (Record::SourceCursor(cursor), Wide::PendingAlertAt) => {
+                                cursor.pending_alert_at = cursor.pending_alert_at.map(cut);
+                            }
+                            _ => {}
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(cutting).collect::<Vec<_>>(),
                     ))
                 }
                 Fault::CursorScanInCommitOrder => {
@@ -7933,6 +7975,33 @@ mod tests {
     #[should_panic(expected = "a Task keeps the state it was put in")]
     fn the_first_suite_catches_a_task_that_keeps_its_first_read_private() {
         run_first_faulty(Fault::TaskKeepsItsFirst(Kept::ReadPrivate));
+    }
+
+    /// Under `Fault::KeepsTheLow63BitsOf`, a put stores the selected field without bit 63, as a store that
+    /// holds the number signed would. The full fixture of the field's kind sets that bit, and each expected
+    /// text is the cut field of the row the suite read back.
+    #[test]
+    #[should_panic(expected = "paused_at: Some(Timestamp(9223372036854775805))")]
+    fn the_first_suite_catches_a_pause_time_cut_to_63_bits() {
+        run_first_faulty(Fault::KeepsTheLow63BitsOf(Wide::PausedAt));
+    }
+
+    #[test]
+    #[should_panic(expected = "IntakeFailure { at: Timestamp(9223372036854775806)")]
+    fn the_first_suite_catches_a_failure_time_cut_to_63_bits() {
+        run_first_faulty(Fault::KeepsTheLow63BitsOf(Wide::FailedAt));
+    }
+
+    #[test]
+    #[should_panic(expected = "pending_after_ms: 9223372036854775804,")]
+    fn the_first_suite_catches_an_old_work_threshold_cut_to_63_bits() {
+        run_first_faulty(Fault::KeepsTheLow63BitsOf(Wide::PendingAfterMs));
+    }
+
+    #[test]
+    #[should_panic(expected = "pending_alert_at: Some(Timestamp(9223372036854775803))")]
+    fn the_first_suite_catches_an_old_work_onset_cut_to_63_bits() {
+        run_first_faulty(Fault::KeepsTheLow63BitsOf(Wide::PendingAlertAt));
     }
 
     #[test]
