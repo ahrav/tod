@@ -2895,7 +2895,9 @@ fn two_pumps(grant: Option<super::TestForce>, rest: impl Fn() -> bool + Send + '
 /// `fault.crash_after_commit` alone.
 #[test]
 fn crash_before_ack_counts_a_crash_at_the_ack_behind_an_intake_commit_alone() {
-    use super::witness::{ACK_AGAIN, CRASH_AFTER_COMMIT, CRASH_BEFORE_ACK, FAILED_SOURCE_READ};
+    use super::witness::{
+        ACK_AGAIN, CRASH_AFTER_COMMIT, CRASH_BEFORE_ACK, FAILED_ACK, FAILED_SOURCE_READ,
+    };
     use crate::ports::Grant;
 
     let at_the_ack = two_pumps(scripted(vec![(Method::Ack, 0, Grant::Crash)]), || false);
@@ -2940,6 +2942,27 @@ fn crash_before_ack_counts_a_crash_at_the_ack_behind_an_intake_commit_alone() {
         counted(&behind_a_failure_record, CRASH_BEFORE_ACK),
         0,
         "the crashed call is no ack: {line}"
+    );
+
+    let repeated = two_pumps(
+        scripted(vec![
+            (Method::Ack, 0, Grant::FailBefore),
+            (Method::Ack, 1, Grant::Crash),
+        ]),
+        || false,
+    );
+    let line = repeated.line();
+    assert_eq!(counted(&repeated, FAILED_ACK), 1, "{line}");
+    assert_eq!(counted(&repeated, ACK_AGAIN), 1, "{line}");
+    assert_eq!(
+        counted(&repeated, CRASH_AFTER_COMMIT),
+        1,
+        "the crash lands at the repeated ack, behind an applied commit: {line}"
+    );
+    assert_eq!(
+        counted(&repeated, CRASH_BEFORE_ACK),
+        0,
+        "the repeated ack's verb holds no pending position: {line}"
     );
 }
 
