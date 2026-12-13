@@ -60,6 +60,7 @@ struct Attempt {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Traced {
+    pub(crate) begun: Instant,
     pub(crate) grace_end: Instant,
     pub(crate) killed: Option<Instant>,
     pub(crate) ended: Option<Instant>,
@@ -279,6 +280,7 @@ impl Run {
         let kill = state.kills == 0;
         #[cfg(test)]
         state.trace.push(Traced {
+            begun,
             grace_end,
             killed: None,
             ended: None,
@@ -437,7 +439,7 @@ impl Run {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::os::unix::process::ExitStatusExt;
     use std::sync::{Arc, OnceLock, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -479,7 +481,12 @@ mod tests {
     fn an_attempt_past_its_deadline_hands_the_killed_child_to_a_thread() {
         let (run, pid) = lingering(Duration::ZERO);
         run.close(RunEnd::Stopped);
-        let ended = run.finish(run.grace(), Duration::ZERO);
+        let ended = {
+            let run = Arc::clone(&run);
+            roles::guarded("the attempt", move || {
+                run.finish(run.grace(), Duration::ZERO)
+            })
+        };
         assert!(
             matches!(&ended, Err(error) if error.kind() == PortErrorKind::Unavailable
                 && error.detail()
@@ -489,7 +496,8 @@ mod tests {
         assert_eq!(counts(&run), (1, 1), "the attempt sent one kill");
         let mut polls = 0;
         let end = loop {
-            match run.poll() {
+            let polled = Arc::clone(&run);
+            match roles::guarded("a poll", move || polled.poll()) {
                 Ok(poll) => break poll,
                 Err(error) => assert_eq!(
                     Err(error),
@@ -511,34 +519,29 @@ mod tests {
             (1, 1),
             "the polls behind the hand-over make no attempt, so no second grace and no second kill"
         );
-        assert!(
-            !Path::new(&format!("/proc/{pid}"))
-                .try_exists()
-                .expect("the lookup in /proc succeeds"),
-            "the thread collected the child"
-        );
+        assert!(roles::gone(pid), "the thread collected the child");
     }
 
     #[test]
     fn a_caller_behind_an_end_attempt_returns_with_it() {
         let (run, _) = lingering(Duration::from_millis(200));
         run.close(RunEnd::Stopped);
-        let first = {
-            let run = Arc::clone(&run);
-            thread::spawn(move || run.finish(run.grace(), Duration::ZERO))
-        };
+        let (done, first) = mpsc::channel();
+        let leader = Arc::clone(&run);
+        thread::spawn(move || {
+            let _ = done.send(leader.finish(leader.grace(), Duration::ZERO));
+        });
         let mut paces = 0;
         while run.lock().attempts == 0 {
             paces += 1;
             assert!(paces < BOUND, "the first attempt begins");
             thread::sleep(PACE);
         }
-        assert!(
-            run.lock().ending.is_some(),
-            "the first attempt waits out its grace as the second caller arrives"
-        );
-        let second = run.end(RunEnd::Stopped);
-        let first = first.join().expect("the first caller returns");
+        let joiner = Arc::clone(&run);
+        let second = roles::guarded("the second caller", move || joiner.end(RunEnd::Stopped));
+        let first = first
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("the first caller returns inside the hang guard");
         assert!(
             matches!(&first, Err(error) if error.kind() == PortErrorKind::Unavailable),
             "a reap bound of zero leaves the killed child to the thread: {first:?}"
@@ -548,10 +551,77 @@ mod tests {
             "the caller behind the attempt returns with it, ahead of the thread's reap: {second:?}"
         );
         assert_eq!(
+            run.lock().behind,
+            1,
+            "the second caller entered the wait behind the first attempt"
+        );
+        assert_eq!(
             counts(&run),
             (1, 1),
             "two callers made one end attempt, so one grace, and one kill"
         );
+    }
+
+    #[test]
+    fn a_later_attempt_skips_the_grace_and_kills_only_where_no_kill_was_sent() {
+        let (run, pid) = lingering(Duration::from_millis(200));
+        run.close(RunEnd::Stopped);
+        run.preset(1, 0);
+        let ended = {
+            let run = Arc::clone(&run);
+            roles::guarded("the later attempt", move || {
+                run.finish(run.grace(), REAP_BOUND)
+            })
+        };
+        assert_eq!(ended, Ok(()), "the later attempt kills and reaps the child");
+        let attempt = *run.trace().last().expect("the attempt is recorded");
+        assert_eq!(
+            attempt.grace_end, attempt.begun,
+            "a later attempt starts its kill at once: {attempt:?}"
+        );
+        assert!(
+            attempt.killed.is_some(),
+            "a later attempt sends the kill where the run counts none"
+        );
+        assert_eq!(counts(&run), (2, 1), "the later attempt sent one kill");
+        assert!(roles::gone(pid), "the later attempt reaps the child");
+
+        let (hand, handed) = mpsc::channel();
+        let run = Run::start(&roles::launch("sleep", Duration::from_millis(200)), hand)
+            .expect("the shell starts");
+        run.close(RunEnd::Stopped);
+        run.preset(1, 1);
+        let ended = {
+            let run = Arc::clone(&run);
+            roles::guarded("the later attempt", move || {
+                run.finish(run.grace(), Duration::ZERO)
+            })
+        };
+        assert!(
+            matches!(&ended, Err(error) if error.kind() == PortErrorKind::Unavailable),
+            "the child stands at a deadline of zero: {ended:?}"
+        );
+        let attempt = *run.trace().last().expect("the attempt is recorded");
+        assert_eq!(
+            attempt.grace_end, attempt.begun,
+            "a later attempt starts its kill at once: {attempt:?}"
+        );
+        assert_eq!(
+            (attempt.killed, counts(&run)),
+            (None, (2, 1)),
+            "a later attempt sends the kill only where the run counts none"
+        );
+        let mut late = handed
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("the attempt hands the standing child over");
+        assert!(!late.kill, "the hand-over owes no kill");
+        assert!(
+            late.child.try_wait().expect("the status reads").is_none(),
+            "the child runs on behind an attempt that sent no kill"
+        );
+        late.child.kill().expect("the case kills the child");
+        let status = late.child.wait().expect("the case collects the child");
+        assert_eq!(status.signal(), Some(9), "the case's kill ends the child");
     }
 
     #[test]

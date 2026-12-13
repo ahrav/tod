@@ -170,6 +170,8 @@ fn a_failed_start_leaves_the_id_free() {
     assert_eq!(peer::children(), Vec::new(), "the kill reaps the child");
     stop_lets_a_peer_exit_at_its_inputs_end(&host);
     assert_eq!(peer::children(), Vec::new(), "the stop reaps the child");
+    a_refusing_answer_waits_the_grace(&host);
+    assert_eq!(peer::children(), Vec::new(), "the refusal reaps the child");
     a_duplicate_starts_no_process(&host);
 }
 
@@ -358,13 +360,7 @@ fn stop_lets_a_peer_exit_at_its_inputs_end(host: &Host) {
     host.0.set_launch(peer::launch(CASE, "tidy", 0, GRACE));
     let run = run_id(6);
     let report = host.started(run);
-    let helper = match host.awaited(run) {
-        RunPoll::Asked {
-            seq: 2,
-            request: RunRequest::ModelCall(bytes),
-        } => u32::from_le_bytes(bytes.try_into().expect("request 2 holds four bytes")),
-        other => panic!("request 2 names the peer's helper: {other:?}"),
-    };
+    let helper = helper_of(host.awaited(run));
     assert_eq!(
         host.answer(run, 2, RunReply::Stepped),
         Ok(()),
@@ -392,5 +388,53 @@ fn stop_lets_a_peer_exit_at_its_inputs_end(host: &Host) {
         host.poll(run),
         Ok(RunPoll::Ended(RunEnd::Stopped)),
         "the run ends as Stopped"
+    );
+}
+
+fn helper_of(poll: RunPoll) -> u32 {
+    match poll {
+        RunPoll::Asked {
+            seq: 2,
+            request: RunRequest::ModelCall(bytes),
+        } => u32::from_le_bytes(bytes.try_into().expect("request 2 holds four bytes")),
+        other => panic!("request 2 names the peer's helper: {other:?}"),
+    }
+}
+
+/// The `answer` that refuses a reply closes the peer's input and waits out the grace before any kill, so the
+/// tidy peer ends its helper before it exits.
+fn a_refusing_answer_waits_the_grace(host: &Host) {
+    host.0.set_launch(peer::launch(CASE, "tidy", 0, GRACE));
+    let run = run_id(10);
+    let report = host.started(run);
+    let helper = helper_of(host.awaited(run));
+    assert_eq!(
+        host.answer(run, 2, RunReply::Stepped),
+        Ok(()),
+        "answer 2 is accepted"
+    );
+    assert!(
+        matches!(host.awaited(run), RunPoll::Asked { seq: 3, .. }),
+        "request 3 is handed over once reply 2 was written whole, so no reply is in flight at the refusal"
+    );
+    assert!(
+        matches!(peer::stat(helper), Some((state, parent, _)) if state != 'Z' && parent == report.pid),
+        "the peer's helper runs as the peer's child before the refusal"
+    );
+    let refused = host.answer(run, 3, RunReply::Model(vec![0; MAX_FRAME_BODY_LEN]));
+    assert!(
+        matches!(&refused, Err(error) if error.kind() == PortErrorKind::Refused
+            && error.detail() == "the reply fails to encode or passes the frame bound"),
+        "a reply past the frame bound is Refused with the named reason: {refused:?}"
+    );
+    assert!(peer::gone(report.pid), "the refusing answer reaps the peer");
+    assert!(
+        peer::gone(helper),
+        "the peer ended its helper before it exited: the refusing answer closed the input and waited out the grace"
+    );
+    assert_eq!(
+        host.poll(run),
+        Ok(RunPoll::Ended(RunEnd::Broken)),
+        "the refused reply ends the run as Broken"
     );
 }

@@ -120,6 +120,14 @@ fn quiet_host() {
         Ok(RunPoll::Ended(RunEnd::Stopped)),
         "the run ends as Stopped"
     );
+    let live = run_id(2);
+    let second = host.started(live);
+    host.checked(live, 2);
+    peer::guarded("the host's drop", move || drop(host));
+    assert!(
+        peer::gone(second.pid),
+        "the drop ends the live run and reaps its peer"
+    );
     std::process::exit(HOST_DONE);
 }
 

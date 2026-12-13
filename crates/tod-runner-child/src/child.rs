@@ -306,4 +306,43 @@ mod tests {
             drop(held);
         }
     }
+
+    #[test]
+    fn end_sends_the_kill_only_where_its_flag_holds() {
+        let (mut child, input, _output) = Launch::new("/bin/sh").start().expect("the shell starts");
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || {
+            let now = Instant::now();
+            let unkilled = end(&mut child, now, now, false);
+            let standing = child.try_wait().map(|status| status.is_none());
+            let now = Instant::now();
+            let killed = end(&mut child, now, now + REAP_BOUND, true);
+            let _ = done.send((unkilled, standing, killed, child));
+        });
+        let ((first_kill, first), standing, (second_kill, second), mut child) = result
+            .recv_timeout(Duration::from_secs(20))
+            .expect("both calls return inside the hang guard");
+        assert!(
+            first_kill.is_none() && matches!(first, Outcome::Late),
+            "with its flag unset, end sends no kill and returns at the deadline"
+        );
+        assert!(
+            matches!(standing, Ok(true)),
+            "the shell, whose input stays open, runs on behind the first call"
+        );
+        assert!(
+            second_kill.is_some() && matches!(second, Outcome::Reaped),
+            "with its flag set, end kills and reaps the child"
+        );
+        let status = child
+            .try_wait()
+            .expect("the collected status")
+            .expect("the child exited");
+        assert_eq!(
+            status.signal(),
+            Some(9),
+            "the second call's kill ends the child"
+        );
+        drop(input);
+    }
 }

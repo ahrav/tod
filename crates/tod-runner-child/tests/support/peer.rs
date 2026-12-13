@@ -159,7 +159,8 @@ impl Peer {
     }
 
     pub fn reply(&mut self) -> Option<RunReply> {
-        self.read_raw().map(|raw| decode_reply(&raw))
+        self.read_raw()
+            .and_then(|raw| wire::read_reply(&mut &raw[..]).ok().flatten())
     }
 
     /// A report reply other than `Some(RunReply::Stepped)` makes the peer panic before its next request.
