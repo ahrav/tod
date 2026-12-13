@@ -57,7 +57,8 @@ after its last parking step, so the lease term of 30 seconds of store time and t
 outside it. A wait's correlation id is minted from the item's ordinal, and each worker takes its own ports from
 one family of in-memory ports with the record store replaced by a handle of its own, so the two workers mint
 different ids. The driver reads each successor event before and after the drain. It credits the item only if the
-event changes from `Pending` to `Handled` in one version increment and the requested wait is present. An in-memory
+event changes from `Pending` to `Handled` in one version increment and the requested wait is present. Each event
+the first worker handled keeps its version across the drain. An in-memory
 test checks all 384 applied successor parking transactions: each writes the handled event, the new open wait
 and the waiting task together. The store's clock stands still through the timed drain, so
 the successor's first commit raises the store's clock mark and the later ones leave it as it stands; a store on a
@@ -134,7 +135,8 @@ task listed twice, each behind a valid prefix, and a page of 65 distinct eligibl
 claim committed behind the refused page, a due wait, a context with two events, with another task's event, with a wait and with an operation, an event unbound
 before its park, a `bind` that answers an earlier task, a stored expiry apart from its grant, a lease expired
 before the stop and a parked event put again unchanged before the stop, each of these three with no call of
-`advance`, and a takeover that keeps the token. A `wake_context` that
+`advance`, and a takeover that keeps the token. A first-worker event put again unchanged at the successor's
+first applied commit ends the run at the version check after the drain. A `wake_context` that
 answers `Contended` seven times for one item still drains 384 items and counts 384 contexts, and eight such answers end the run. One case brackets
 the driver's elapsed time between readings of its own: it is no shorter than the time from the successor's call
 for its ports to its last commit, and no longer than the time from the clock move to the first read after the

@@ -6,7 +6,7 @@ mod recovery {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use tod::recovery::{CLAIMED, Drained, ITEMS, TASKS, drain_after_stop};
+    use tod::recovery::{CLAIMED, Drained, ITEMS, PARKED, TASKS, drain_after_stop};
     use tod_core::port_error::PortError;
     use tod_core::ports::intake::Arrival;
     use tod_core::ports::record_store::{
@@ -710,6 +710,54 @@ mod recovery {
         assert_eq!(ran, 1);
         let error = drained.expect_err("handling and parking must share one commit");
         assert!(error.contains("event version"), "{error}");
+    }
+
+    #[test]
+    fn a_first_worker_event_put_again_during_the_drain_fails_the_version_check() {
+        let stood = Arc::new(Mutex::new(None));
+        let noted = Arc::clone(&stood);
+        let (drained, ran, _) = faulty(
+            2,
+            Box::new(move |call, store, _| {
+                let mut noted = noted.lock().expect("lock the note");
+                if !matches!(call, Call::Committed(_)) || noted.is_some() {
+                    return false;
+                }
+                let events = store.scan(RecordKind::Event).expect("scan the events");
+                let mut handled = events.into_iter().filter(|row| {
+                    matches!(row.record(), Record::Event(event) if event.status == EventStatus::Handled)
+                });
+                let row = handled.next().expect("the first worker handled an event");
+                assert_eq!(
+                    handled.count(),
+                    PARKED - 1,
+                    "at the successor's first applied commit the first worker's events alone stand handled"
+                );
+                let again =
+                    Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+                store.commit(again).expect("put the handled event again");
+                *noted = Some(row.version());
+                true
+            }),
+        );
+        assert_eq!(ran, 1, "one put, at the successor's first applied commit");
+        let stood = stood.lock().expect("lock the note");
+        let stood = stood.expect("the fault put a handled event again");
+        let error = drained.expect_err("the driver refuses the run");
+        let task = error
+            .strip_prefix("task ")
+            .and_then(|rest| rest.split_once(' '));
+        let task: usize = task
+            .and_then(|(task, _)| task.parse().ok())
+            .unwrap_or_else(|| panic!("{error}"));
+        assert!(task < PARKED, "a task the successor parked: {error}");
+        assert_eq!(
+            error,
+            format!(
+                "task {task} moved its event version from {stood} to {} across the drain",
+                stood + 1
+            )
+        );
     }
 
     #[test]
