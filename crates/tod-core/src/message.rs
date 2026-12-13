@@ -13,16 +13,25 @@ pub const OWNER: &str = "owner";
 const FORMAT: u8 = 1;
 const _: () = assert!(ScopeName::MAX_LEN <= u8::MAX as usize);
 
+/// `is_owner_bound` compares `destination` with `OWNER` byte for byte. The kernel calls it at the intent and
+/// at the dispatch mark. It names the destination whose bytes the kernel wraps and checks; it grants nothing,
+/// and the destination adapter decides who receives the bytes.
 #[must_use]
 pub fn is_owner_bound(destination: &DestinationId) -> bool {
     destination.as_str() == OWNER
 }
 
+/// The parts of a format 1 envelope as `read` returns them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message<'a> {
+    /// The id of the task that formed the message.
     pub task: TaskId,
+    /// The id of that task's scope. The id, and only the id, names the scope.
     pub scope: ScopeId,
+    /// A copy for display: the name the scope held when the intent was planned, as the header states it.
     pub label: ScopeName,
+    /// The bytes behind the header, as stored. The kernel's writer stripped them; `read` returns them as found,
+    /// so they may hold ill-formed UTF-8 or characters of the hidden set when another writer formed them.
     pub body: &'a [u8],
 }
 
@@ -32,19 +41,23 @@ pub struct Message<'a> {
 #[must_use]
 pub fn envelope(task: TaskId, scope: ScopeId, label: &ScopeName, body: &[u8]) -> Vec<u8> {
     let label = label.as_str().as_bytes();
-    let body = strip(body);
-    let mut bytes = Vec::with_capacity(2 + 32 + label.len() + body.len());
+    let mut bytes = Vec::with_capacity(2 + 32 + label.len());
     bytes.push(FORMAT);
     bytes.extend(task.to_bytes());
     bytes.extend(scope.to_bytes());
     bytes.push(label.len() as u8);
     bytes.extend(label);
-    bytes.extend(body.as_bytes());
+    let mut encoded = [0; 4];
+    for kept in strip(body) {
+        bytes.extend(kept.encode_utf8(&mut encoded).as_bytes());
+    }
     bytes
 }
 
 /// `read` returns `None` for a truncated header, a format byte other than `1`, invalid UTF-8 in the label, or
-/// a label rejected by `ScopeName::new`. The body is every byte behind the header.
+/// a label rejected by `ScopeName::new`. The body is every byte behind the header. A `Some` establishes the
+/// header's format alone: who wrote the bytes, the label's agreement with any scope's name, and the body's
+/// content stand outside what `read` judges.
 #[must_use]
 pub fn read(bytes: &[u8]) -> Option<Message<'_>> {
     let (&format, rest) = bytes.split_first()?;
@@ -64,9 +77,16 @@ pub fn read(bytes: &[u8]) -> Option<Message<'_>> {
     })
 }
 
-fn strip(body: &[u8]) -> String {
-    let kept = |&c: &char| matches!(c, '\n' | '\t') || !is_hidden(c);
-    String::from_utf8_lossy(body).chars().filter(kept).collect()
+/// The characters of `body` that the envelope keeps. Each chunk of `body` yields its valid characters and then
+/// one U+FFFD for its invalid sequence, the replacement `String::from_utf8_lossy` makes.
+fn strip(body: &[u8]) -> impl Iterator<Item = char> + '_ {
+    let kept = |c: &char| matches!(c, '\n' | '\t') || !is_hidden(*c);
+    body.utf8_chunks()
+        .flat_map(|chunk| {
+            let invalid = (!chunk.invalid().is_empty()).then_some(char::REPLACEMENT_CHARACTER);
+            chunk.valid().chars().chain(invalid)
+        })
+        .filter(kept)
 }
 
 #[cfg(test)]
@@ -112,9 +132,12 @@ mod tests {
         let longest = "a".repeat(ScopeName::MAX_LEN);
         let at_bound = header(longest.as_bytes());
         assert_eq!(at_bound.len(), 98, "the longest header");
-        let rows: [(&str, &[u8], &str, &[u8]); 2] = [
+        let shortest = header(b"a");
+        assert_eq!(shortest.len(), 35, "the shortest header");
+        let rows: [(&str, &[u8], &str, &[u8]); 3] = [
             ("the fixed message", &LITERAL, "ops", b"hi"),
             ("a 64-byte label, no body", &at_bound, &longest, b""),
+            ("a 1-byte label, no body", &shortest, "a", b""),
         ];
         for (row, bytes, label, body) in rows {
             let want = Message {
@@ -154,9 +177,10 @@ mod tests {
             ("empty", b"", ""),
         ];
         for (row, given, kept) in rows {
-            let stripped = strip(given);
+            let stripped: String = strip(given).collect();
             assert_eq!(stripped, kept, "the strip of {row}");
-            assert_eq!(strip(stripped.as_bytes()), kept, "a second pass over {row}");
+            let again: String = strip(stripped.as_bytes()).collect();
+            assert_eq!(again, kept, "a second pass over {row}");
             let written = envelope(task, scope, &ScopeName::new("ops").unwrap(), given);
             let body = written
                 .strip_prefix(&header(b"ops")[..])
@@ -170,7 +194,7 @@ mod tests {
         let full = header(b"ops");
         let mut uppercase = header(b"oPs");
         uppercase.extend(b"hi");
-        let rows: [(&str, Vec<u8>); 11] = [
+        let rows: [(&str, Vec<u8>); 12] = [
             ("empty", vec![]),
             ("format 0", [&[0][..], &full[1..]].concat()),
             ("format 2", [&[2][..], &full[1..]].concat()),
@@ -182,6 +206,7 @@ mod tests {
             ("a label length of 0", [&full[..33], &[0], b"hi"].concat()),
             ("a label of 65 bytes", header("a".repeat(65).as_bytes())),
             ("a label with an uppercase byte", uppercase),
+            ("a label of the byte ff", header(&[0xff])),
         ];
         for (row, bytes) in rows {
             assert_eq!(read(&bytes), None, "{row} reads as nothing");

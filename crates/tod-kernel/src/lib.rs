@@ -70,7 +70,9 @@ pub enum KernelError {
     SourceUnreadable,
     /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown.
     Unavailable,
-    /// The record a call names is absent from the store.
+    /// The record a call names is absent from the store. A request to `owner`, through `request_effect` or a
+    /// step's effect, also returns it with the key of the leased task's own scope where that scope's row is
+    /// absent; requests to other destinations read no scope row.
     NotFound(Key),
     /// A timeout asked to settle a wait whose deadline the store's clock has yet to reach.
     NotDue,
@@ -94,8 +96,10 @@ pub enum KernelError {
     /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, a lease
     /// expiry leaves no later store time, or an operation's store version leaves too few versions for
     /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
-    /// its state-only answers and its publish check, which come first. A payload replacement of an `Intended`
-    /// operation that would leave fewer than three is refused the same way.
+    /// its state-only answers and its publish check, which come first. For an operation to `owner` alone, the
+    /// payload's load comes before the versions too, so an absent or unreadable payload answers
+    /// `PayloadMissing` or `Unavailable` in place of `OutOfRange`; every other destination keeps this order. A
+    /// payload replacement of an `Intended` operation that would leave fewer than three is refused the same way.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,

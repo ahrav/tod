@@ -63,7 +63,8 @@ impl Kernel {
     /// While the operation is `Intended` a later request replaces its task, its scope and its payload; a new
     /// or replaced intent needs a `Running` task. The commit puts the task unchanged under its version, so a
     /// finish that read the task before this intent conflicts and reads the task's operations again. A request
-    /// to `owner` stores the envelope, and `payload_hash` names it.
+    /// to `owner` stores the envelope, and `payload_hash` names it; where the leased task's own scope row is
+    /// absent, such a request returns `NotFound` with that scope's key and stores no envelope.
     pub fn request_effect(
         &self,
         lease: &Lease,
@@ -107,11 +108,12 @@ impl Kernel {
     /// The put that `request` makes over `current`, the operation its id names as stored or as planned: a new
     /// `Intended` operation, or the replaced task, scope and payload of one still `Intended`. An operation past
     /// its dispatch mark stays as stored, and the plan is `None`. A replacement whose put would leave fewer
-    /// versions than a send needs returns `OutOfRange` before the payload is stored. After the state and
-    /// version checks, a request to `owner` reads the scope row of the task's own scope and stores the envelope
-    /// of the task's id, that scope's id, the row's name and the request's bytes; an absent row returns
-    /// `NotFound` with the scope's key before any payload is put. A request to any other destination stores
-    /// its own bytes.
+    /// versions than a send needs returns `OutOfRange` before the payload is stored. A stored row whose
+    /// destination differs from the request's, where either is `owner`, returns `Unavailable` before the payload
+    /// is stored. After these checks, a request to `owner` reads the scope row of the task's own scope and
+    /// stores the envelope of the task's id, that scope's id, the row's name and the request's bytes; an absent
+    /// row returns `NotFound` with the scope's key before this call puts its payload. A request to any other
+    /// destination stores its own bytes.
     pub(crate) fn plan_effect(
         &self,
         task: &Task,
@@ -128,6 +130,14 @@ impl Kernel {
             && version.checked_add(1 + SEND_VERSIONS).is_none()
         {
             return Err(KernelError::OutOfRange);
+        }
+        // The id derives from the destination, so a stored row under it with another destination breaks the
+        // store's contract; where either destination is `owner`, the wrap would follow the wrong one.
+        if let Some((operation, _)) = &current
+            && operation.destination != request.destination
+            && (is_owner_bound(&operation.destination) || is_owner_bound(&request.destination))
+        {
+            return Err(KernelError::Unavailable);
         }
         let envelope;
         let bytes = if is_owner_bound(&request.destination) {
@@ -176,8 +186,10 @@ impl Kernel {
     /// stored bytes must read as an envelope whose task id is the leased task's and whose scope id is the
     /// `scope` of that task's row. On a mismatch the pass runs again where a row it read changed, and returns
     /// `Denied(Publish)` where every row held its version; both exits come before any lookup, mark or send.
-    /// For `owner`, `dispatch` reports `PayloadMissing` for an absent blob and `Unavailable` for a blob-store
-    /// error before checking for a held write or `OutOfRange`.
+    /// For `owner` alone, `dispatch` reports `PayloadMissing` for an absent blob and `Unavailable` for a
+    /// blob-store error before the lookup of a held write and before `OutOfRange`; every other destination
+    /// keeps the order above. The acceptance case `unlabelled_owner_message_passes_no_mark` observes the
+    /// header check.
     pub fn dispatch(
         &self,
         lease: &Lease,
@@ -235,19 +247,18 @@ impl Kernel {
                 .iter()
                 .all(|(scope, _)| scope.authority.can_publish(to))
         });
-        // A denial, and a lookup before any commit, rest on rows that held their versions together.
-        if (granted.is_none() || !first) && !self.unchanged(&rows)? {
+        let Some(chain) = granted else {
+            return self.denied(&rows);
+        };
+        // A lookup before any commit rests on rows that held their versions together.
+        if !first && !self.unchanged(&rows)? {
             return Ok(Plan::Retry);
         }
-        let chain = granted.ok_or(KernelError::Denied(DenialKind::Publish))?;
         let loaded = if is_owner_bound(&operation.destination) {
             let bytes = self.payload(&operation)?;
             let header = message::read(&bytes).map(|read| (read.task, read.scope));
             if header != Some((task.id, task.scope)) {
-                if !self.unchanged(&rows)? {
-                    return Ok(Plan::Retry);
-                }
-                return Err(KernelError::Denied(DenialKind::Publish));
+                return self.denied(&rows);
             }
             Some(bytes)
         } else {
@@ -287,6 +298,14 @@ impl Kernel {
             transaction.put(put, Expect::Version(version)),
             send,
         ))
+    }
+
+    /// A publish denial stands where every row the pass read held its version, and else the pass runs again.
+    fn denied<T>(&self, rows: &[(Key, Option<u64>)]) -> Result<Plan<T>, KernelError> {
+        if !self.unchanged(rows)? {
+            return Ok(Plan::Retry);
+        }
+        Err(KernelError::Denied(DenialKind::Publish))
     }
 
     fn payload(&self, operation: &Operation) -> Result<Vec<u8>, KernelError> {
