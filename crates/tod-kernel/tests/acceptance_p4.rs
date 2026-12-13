@@ -564,9 +564,21 @@ fn intent_of(
     to: DestinationId,
     body: &[u8],
 ) -> OperationId {
+    intent_on(rig, &rig.kernel, task, lease, kind, to, body)
+}
+
+fn intent_on(
+    rig: &Rig,
+    kernel: &Kernel,
+    task: &Task,
+    lease: &Lease,
+    kind: EffectKind,
+    to: DestinationId,
+    body: &[u8],
+) -> OperationId {
     let want = derived_for(task, &kind, &to);
     let request = EffectRequest::new(kind, to.clone(), body.to_vec());
-    let got = rig.kernel.request_effect(lease, request);
+    let got = kernel.request_effect(lease, request);
     let rule = "a request stores its intent under the id derived from its task, kind and destination (L-3)";
     assert_eq!(got, Ok(want), "{rule}: task {:?}, to {to:?}", task.id);
     let state = rig.operation(want).state;
@@ -2469,7 +2481,8 @@ mod owner_controls {
     #[test]
     fn an_intent_to_owner_under_an_absent_scope_row_is_refused() {
         let mut stream = Stream::new(tod_seed(), "an_intent_to_owner_under_an_absent_scope_row");
-        let (rig, store) = Rig::over(Hooked::over);
+        let rig = Rig::new();
+        let (kernel, store, counted) = counted_kernel(&rig);
         let absent = seeded_scope(&rig, stream.draw());
         let (task, lease) = planted(&rig, &mut stream, absent);
         let blobs = rig.ports.ports().blob_store;
@@ -2480,8 +2493,9 @@ mod owner_controls {
             "rule: an intent to owner whose task's scope row is absent stores nothing (F1); \
              row: {absent:?}"
         );
+        let puts_from = locked(&counted.puts).len();
         let not_found = KernelError::NotFound(Key::Scope(absent));
-        let ask = || rig.kernel.request_effect(&lease, request());
+        let ask = || kernel.request_effect(&lease, request());
         assert_refused(
             rig.observer(),
             store.records(),
@@ -2489,7 +2503,10 @@ mod owner_controls {
             not_found.clone(),
             ask,
         );
-        let step = || stepped(&rig, &lease, request());
+        let step = || {
+            let step = Step::new(vec![], vec![], vec![request()], StepEnd::Continue);
+            kernel.commit_step(&lease, step)
+        };
         assert_refused(
             rig.observer(),
             store.records(),
@@ -2502,20 +2519,39 @@ mod owner_controls {
             .get(task.compartment, &ContentHash::of(&body))
             .unwrap();
         assert_eq!(raw, None, "{rule}: the run's bytes");
+        let root = CompartmentId::of(rig.scope);
+        assert_ne!(
+            task.compartment, root,
+            "the task and the root hold two compartments"
+        );
+        let puts = counted.puts_since(puts_from);
+        assert_eq!(
+            puts,
+            Vec::<CompartmentId>::new(),
+            "{rule}: the compartment of each blob put of the two calls, none in {:?}, in {root:?} or in any other",
+            task.compartment
+        );
         let rule = "an intent to another destination reads no scope row (C3)";
         let comment = kind_of(&mut stream, "comment");
-        let tracked = intent_of(&rig, &task, &lease, comment, tracker(), &body);
+        let puts_from = locked(&counted.puts).len();
+        let tracked = intent_on(&rig, &kernel, &task, &lease, comment, tracker(), &body);
         let hash = rig.operation(tracked).payload_hash;
         assert_eq!(hash, ContentHash::of(&body), "{rule}: {tracked:?}");
+        let rule = "an intent puts one payload in its task's compartment";
+        let puts = counted.puts_since(puts_from);
+        assert_eq!(puts, [task.compartment], "{rule}: {tracked:?}");
         let name = name_of(&mut stream, "late");
         let mut scope = rig.scope_record(absent, None, &[absent]);
         scope.name = name.clone();
         rig.put(Record::Scope(scope));
         let rule = "the same request under a stored scope row stores its envelope";
-        let id = intent_of(&rig, &task, &lease, kind.clone(), owner(), &body);
+        let puts_from = locked(&counted.puts).len();
+        let id = intent_on(&rig, &kernel, &task, &lease, kind.clone(), owner(), &body);
         let want = by_hand(task.id, absent, name.as_str().as_bytes(), &body);
         let hash = rig.operation(id).payload_hash;
         assert_eq!(hash, ContentHash::of(&want), "{rule}: {id:?}");
+        let puts = counted.puts_since(puts_from);
+        assert_eq!(puts, [task.compartment], "{rule}, once: {id:?}");
     }
 
     /// A peer replaces the operation's payload between the pass's read of its row and its header check.
@@ -2640,15 +2676,24 @@ mod owner_controls {
         assert_eq!(rig.operation(id).receipt, Some(receipt), "{rule}: {id:?}");
     }
 
-    /// A blob store that counts its `get` calls and fails the next one once for each queued kind.
+    /// A blob store that counts its `get` calls, fails the next one once for each queued kind, and keeps the
+    /// compartment of each `put` in order.
     struct Counted {
         inner: Arc<dyn BlobStore>,
         gets: AtomicUsize,
+        puts: Mutex<Vec<CompartmentId>>,
         faults: Mutex<Vec<PortErrorKind>>,
+    }
+
+    impl Counted {
+        fn puts_since(&self, from: usize) -> Vec<CompartmentId> {
+            locked(&self.puts)[from..].to_vec()
+        }
     }
 
     impl BlobStore for Counted {
         fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+            locked(&self.puts).push(compartment);
             self.inner.put(compartment, bytes)
         }
 
@@ -2665,19 +2710,25 @@ mod owner_controls {
         }
     }
 
-    #[test]
-    fn the_mark_loads_a_payload_once_and_none_ahead_of_its_refusals() {
-        let mut stream = Stream::new(tod_seed(), "the_mark_loads_a_payload_once");
-        let rig = Rig::new();
+    fn counted_kernel(rig: &Rig) -> (Kernel, Arc<NoScan>, Arc<Counted>) {
         let (mut ports, store) = rig.worker_ports();
         let blobs = Arc::new(Counted {
             inner: ports.blob_store.clone(),
             gets: AtomicUsize::new(0),
+            puts: Mutex::default(),
             faults: Mutex::default(),
         });
         ports.blob_store = blobs.clone();
         ports.destination = rig.destination.clone();
         let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+        (kernel, store, blobs)
+    }
+
+    #[test]
+    fn the_mark_loads_a_payload_once_and_none_ahead_of_its_refusals() {
+        let mut stream = Stream::new(tod_seed(), "the_mark_loads_a_payload_once");
+        let rig = Rig::new();
+        let (kernel, store, blobs) = counted_kernel(&rig);
         let gets = || blobs.gets.load(Ordering::SeqCst);
         let name = name_of(&mut stream, "ops");
         amend_scope(&rig, rig.scope, |scope| scope.name = name.clone());
