@@ -68,6 +68,11 @@ const HOLD_STEP: &str = "hold the close checkpoint";
 const LIVE: &str = "hold the live spool";
 const LOG: &str = "find the spool's log as a regular file";
 const HEADER: &str = "read the log's header";
+const TIMEOUT: &str = "set the busy timeout";
+const TRUNCATE: &str = "truncate the log";
+const LOCK_FILE: &str = "spool.lock";
+const THRESHOLD: u64 = 1_000;
+const STEP: Duration = Duration::from_micros(100);
 /// The pinned engine's Unix index stores its count of mapped 32 KiB regions in the 16-bit `nRegion` field.
 /// `unixShmMap` rounds the requested region count up to a multiple of `max(1, system page size / 32 KiB)`, and
 /// a count past 65,535 wraps that field. With 256 KiB system pages (8 regions per group), the last region
@@ -92,6 +97,7 @@ pub struct IntakeSpool {
     path: PathBuf,
     // The count of frames that the spool's writes keep the log within: `MAX_FRAMES`, lowered by unit tests.
     frames: u64,
+    threshold: u64,
 }
 
 struct LiveConnection {
@@ -228,6 +234,17 @@ impl IntakeSpool {
         let live = File::open(dir).map_err(OpenError::io("open the spool directory"))?;
         live.try_lock()
             .map_err(|error| OpenError::io(LIVE)(error.into()))?;
+        let gate = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(OWNER_FILE)
+            .open(dir.join(LOCK_FILE))
+            .map_err(OpenError::io("create the spool's lock file"))?;
+        gate.set_permissions(Permissions::from_mode(OWNER_FILE))
+            .map_err(OpenError::io("set the spool's lock file's mode"))?;
+        gate.sync_all()
+            .map_err(OpenError::io("sync the spool's lock file"))?;
+        drop(gate);
         let path = dir.join(FILE_NAME);
         let file = OpenOptions::new()
             .write(true)
@@ -315,15 +332,9 @@ impl IntakeSpool {
     /// of. It never reports one that another descriptor was told of before this handle opened. The engine's own
     /// directory sync is such a descriptor. In the window that the limit below names, a
     /// joiner's passed sync is no evidence for the name of a log that another opener made.
-    /// A join under the shared lock keeps only a log that stood before its connection opened and after its read.
     /// A failed shared-lock join releases the lock, allowing the retry to acquire the exclusive lock.
-    /// `joined` identifies a log by `dev`, `ino` and `created`, so a remade log with equal values joins as the old
-    /// log.
     ///
-    /// Limit: if the first read recreates the log with a different identity, `joined` drops the connection with
-    /// `HOLD` set. The drop leaves the recreated log at `spool.db-wal`, where another shared-lock opener can join
-    /// it before the retry.
-    /// Where the second opener's sync fails, the maker's retry can join that log and adopt it on its own sync.
+    /// `open` waits up to the busy timeout for another `open` of the same directory.
     ///
     /// # Errors
     ///
@@ -373,13 +384,19 @@ impl IntakeSpool {
             return Err(OpenError::ModeBits);
         }
         sound(&path)?;
+        let gate = gate(dir);
         let live = hold(dir).map_err(OpenError::io("open the spool directory"))?;
         let started = std::time::Instant::now();
+        if let Some(gate) = &gate {
+            until(started, || gate.try_lock())?;
+        }
+        let shared = gate.is_some();
         let mut answer = OpenError::io(LIVE)(TryLockError::WouldBlock.into());
         loop {
             // Exclusive: no live handle. Shared: other holders, which the check below tells apart.
             let exclusive = match live.try_lock() {
                 Ok(()) => Some(true),
+                Err(TryLockError::WouldBlock) if !shared => None,
                 Err(TryLockError::WouldBlock) => match live.try_lock_shared() {
                     Ok(()) => Some(false),
                     Err(TryLockError::WouldBlock) => None,
@@ -391,7 +408,7 @@ impl IntakeSpool {
                 match check_quiescent(&path) {
                     Ok(base) if exclusive => {
                         let kept = kept(&connect, &path)?;
-                        return Self::adopt(kept, &path, Some(live), Some(base), sync);
+                        return Self::admit(kept, &path, Some(live), Some(base), sync, shared);
                     }
                     Ok(base) => {
                         if let Some(kept) = joined(&connect, &path)? {
@@ -435,6 +452,17 @@ impl IntakeSpool {
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
     ) -> Result<Self, OpenError> {
+        Self::admit(connection, path, live, expected, sync, true)
+    }
+
+    fn admit(
+        connection: Connection,
+        path: &Path,
+        live: Option<File>,
+        expected: Option<i64>,
+        sync: &dyn Fn(&File) -> std::io::Result<()>,
+        shared: bool,
+    ) -> Result<Self, OpenError> {
         use rusqlite::functions::FunctionFlags;
         let connection = LiveConnection {
             db: connection,
@@ -449,6 +477,14 @@ impl IntakeSpool {
                 step: CHECK,
                 code: 0,
             });
+        }
+        const AUTOMATIC: &str = "turn the automatic checkpoint off";
+        let automatic: i64 = connection
+            .query_row("PRAGMA wal_autocheckpoint = 0", [], |row| row.get(0))
+            .map_err(OpenError::engine(AUTOMATIC))?;
+        if automatic != 0 {
+            let (step, code) = (AUTOMATIC, 0);
+            return Err(OpenError::Failed { step, code });
         }
         connection
             .create_scalar_function(
@@ -482,7 +518,9 @@ impl IntakeSpool {
                 }
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
-            share(live, std::time::Instant::now())?;
+            if shared {
+                until(std::time::Instant::now(), || live.try_lock_shared())?;
+            }
         }
         connection
             .set_db_config(HOLD, false)
@@ -492,6 +530,7 @@ impl IntakeSpool {
             connection: Mutex::new(Some(connection)),
             path: path.to_owned(),
             frames: MAX_FRAMES,
+            threshold: THRESHOLD,
         })
     }
 
@@ -522,9 +561,7 @@ impl IntakeSpool {
                 return Err(Fault::Refused("the arrival names more than 65,280 subjects"));
             }
             let subjects: Vec<u8> = arrival.subjects().iter().flat_map(|id| id.to_bytes()).collect();
-            spare(connection, || {
-            let write = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
-                .map_err(Fault::engine(WRITE))?;
+            let write = begin(connection)?;
             // Under the write lock, `range` checks the source row and tests for a conflicting delivery in one
             // snapshot, so the position after `last` holds no delivery when the row passes.
             let (last, acked) = self.range(&write, source)?;
@@ -532,7 +569,7 @@ impl IntakeSpool {
                 return Err(Fault::Refused(EXHAUSTED));
             }
             let (name, last) = (source.as_str().as_bytes(), last + 1);
-            self.room(&write, 2 * GROWTH)?;
+            let long = self.room(&write, 2 * GROWTH)?;
             write
                 .execute(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)
@@ -558,8 +595,7 @@ impl IntakeSpool {
                 .map_err(Fault::engine(INSERT))?;
             let at = position(last)?;
             write.commit().map_err(Fault::Commit)?;
-            Ok(at)
-            })
+            Ok((at, long))
         })
     }
 
@@ -571,7 +607,7 @@ impl IntakeSpool {
     pub fn acked(&self, source: &SourceId) -> Result<Position, PortError> {
         self.run(|connection| {
             let (_, acked) = self.range(connection, source)?;
-            position(acked)
+            Ok((position(acked)?, false))
         })
     }
 
@@ -583,25 +619,62 @@ impl IntakeSpool {
     pub fn last(&self, source: &SourceId) -> Result<Position, PortError> {
         self.run(|connection| {
             let (last, _) = self.range(connection, source)?;
-            position(last)
+            Ok((position(last)?, false))
         })
     }
 
     /// `run` answers `Unavailable` on a failed handle before `body` runs, and settles `body`'s fault.
-    fn run<T>(&self, body: impl FnOnce(&Connection) -> Result<T, Fault>) -> Result<T, PortError> {
+    fn run<T>(
+        &self,
+        body: impl Fn(&Connection) -> Result<(T, bool), Fault>,
+    ) -> Result<T, PortError> {
         let mut slot = self.lock();
-        let Some(connection) = slot.as_ref() else {
+        let Some(connection) = slot.as_mut() else {
             let detail = "the spool handle closed after an engine error";
             return Err(PortError::new(PortErrorKind::Unavailable, detail));
         };
-        body(connection).map_err(|fault| {
-            let answer = fault.settle(&mut slot);
-            if slot.as_ref().is_some_and(|kept| !kept.is_autocommit()) {
-                // Dropping the kept connection releases the open transaction's lock.
-                *slot = None;
+        let mut answer = body(connection);
+        if let Err(Fault::Full) = answer {
+            answer = match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
+                Ok(Checkpoint::Complete) => body(connection),
+                Ok(Checkpoint::Held) => Err(Fault::Full),
+                Ok(Checkpoint::Failed(error)) => Err(Fault::Engine(TRUNCATE, error)),
+                Err(error) => Err(Fault::Engine(TIMEOUT, error)),
+            };
+        }
+        match answer {
+            Ok((value, long)) => {
+                if long && self.copy(connection).is_err() {
+                    *slot = None;
+                }
+                Ok(value)
             }
-            answer
-        })
+            Err(fault) => {
+                let answer = fault.settle(&mut slot);
+                if slot.as_ref().is_some_and(|kept| !kept.is_autocommit()) {
+                    // Dropping the kept connection releases the open transaction's lock.
+                    *slot = None;
+                }
+                Err(answer)
+            }
+        }
+    }
+
+    fn copy(&self, connection: &mut Connection) -> rusqlite::Result<()> {
+        let reading = connection.query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        });
+        let Ok((0, log, copied)) = reading else {
+            return Ok(());
+        };
+        if u64::try_from(log).is_ok_and(|log| log >= self.threshold) && log > copied {
+            checkpoint(connection, "PRAGMA main.wal_checkpoint(FULL)", false)?;
+        }
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<LiveConnection>> {
@@ -614,7 +687,7 @@ impl IntakeSpool {
     /// `spool.db` stays within the bound with the file's page count and `growth` frames more. An append
     /// reserves twice `GROWTH`, so that after any append the bound admits, an acknowledgement's `GROWTH` fits
     /// beside an empty log.
-    fn room(&self, write: &Connection, growth: u64) -> Result<(), Fault> {
+    fn room(&self, write: &Connection, growth: u64) -> Result<bool, Fault> {
         let number = |sql| {
             let found = write.query_row(sql, [], |row| row.get::<_, i64>(0));
             Ok(u64::try_from(found.map_err(Fault::engine("check the log's room"))?).unwrap_or(0))
@@ -624,7 +697,8 @@ impl IntakeSpool {
         let log = log.map_or(0, |log| log.len());
         let more = pages.saturating_add(growth);
         if within(&self.path, page, log, more, self.frames).map_err(Fault::Open)? {
-            return Ok(());
+            let frame = page.saturating_add(24);
+            return Ok(log >= self.threshold.saturating_mul(frame).saturating_add(32));
         }
         Err(Fault::Full)
     }
@@ -719,7 +793,8 @@ impl Intake for IntakeSpool {
             }
             drop(statement);
             read.commit().map_err(Fault::engine("end the read"))?;
-            Batch::new(position(start)?, entries).ok_or(Fault::Damage)
+            let batch = Batch::new(position(start)?, entries).ok_or(Fault::Damage)?;
+            Ok((batch, false))
         })
     }
 
@@ -736,57 +811,95 @@ impl Intake for IntakeSpool {
             let through = signed(through)?;
             let (_, acked) = self.range(connection, source)?;
             if through <= acked {
-                return Ok(());
+                return Ok(((), false));
             }
-            spare(connection, || {
-                let write = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
-                    .map_err(Fault::engine(WRITE))?;
-                let (last, acked) = self.range(&write, source)?;
-                if through > last || through <= acked {
-                    write.rollback().map_err(Fault::engine(UNDO))?;
-                    if through > last {
-                        let detail = "the acknowledgement passes the source's last position";
-                        return Err(Fault::Refused(detail));
-                    }
-                    return Ok(());
+            let write = begin(connection)?;
+            let (last, acked) = self.range(&write, source)?;
+            if through > last || through <= acked {
+                write.rollback().map_err(Fault::engine(UNDO))?;
+                if through > last {
+                    let detail = "the acknowledgement passes the source's last position";
+                    return Err(Fault::Refused(detail));
                 }
-                let name = source.as_str().as_bytes();
-                self.room(&write, GROWTH)?;
-                write
-                    .execute(
-                        "UPDATE source SET acked = ?2 WHERE name = ?1",
+                return Ok(((), false));
+            }
+            let name = source.as_str().as_bytes();
+            let long = self.room(&write, GROWTH)?;
+            write
+                .execute(
+                    "UPDATE source SET acked = ?2 WHERE name = ?1",
+                    params![name, through],
+                )
+                .and_then(|_| {
+                    write.execute(
+                        "DELETE FROM delivery WHERE source = ?1 AND position <= ?2",
                         params![name, through],
                     )
-                    .and_then(|_| {
-                        write.execute(
-                            "DELETE FROM delivery WHERE source = ?1 AND position <= ?2",
-                            params![name, through],
-                        )
-                    })
-                    .map_err(Fault::engine(SET))?;
-                write.commit().map_err(Fault::Commit)
-            })
+                })
+                .map_err(Fault::engine(SET))?;
+            write.commit().map_err(Fault::Commit)?;
+            Ok(((), long))
         })
     }
 }
 
-/// `spare` runs `write` and, where it answers `Fault::Full`, runs a checkpoint that truncates the log, outside
-/// the write's transaction, which `write` ends with no write, and then runs `write` once more in a new one. A
-/// checkpoint that a reader's snapshot or another writer holds back past the busy timeout answers `Fault::Full`.
-fn spare<T>(connection: &Connection, write: impl Fn() -> Result<T, Fault>) -> Result<T, Fault> {
-    match write() {
-        Err(Fault::Full) => {}
-        answer => return answer,
-    }
-    let held = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-        row.get::<_, i64>(0)
-    });
-    match held {
-        Ok(0) => write(),
-        Ok(_) => Err(Fault::Full),
-        Err(error) if busy(&error) => Err(Fault::Full),
-        Err(error) => Err(Fault::Engine("truncate the log", error)),
-    }
+enum Checkpoint {
+    Complete,
+    Held,
+    Failed(rusqlite::Error),
+}
+
+fn checkpoint(
+    connection: &mut Connection,
+    sql: &str,
+    patient: bool,
+) -> rusqlite::Result<Checkpoint> {
+    let wait = timeout(connection)?;
+    let interrupt = connection.get_interrupt_handle();
+    let started = std::time::Instant::now();
+    let handler = move |_| {
+        if patient && started.elapsed() < wait {
+            std::thread::sleep(STEP);
+            return true;
+        }
+        interrupt.interrupt();
+        false
+    };
+    let answer = match connection.busy_handler(Some(handler)) {
+        Err(_) => Checkpoint::Held,
+        Ok(()) => match connection.query_row(sql, [], |row| row.get::<_, i64>(0)) {
+            Ok(0) => Checkpoint::Complete,
+            Ok(_) => Checkpoint::Held,
+            Err(error) if matches!(code(&error) & 0xff, 5 | 9) => Checkpoint::Held,
+            Err(error) => Checkpoint::Failed(error),
+        },
+    };
+    connection.busy_timeout(wait)?;
+    timeout(connection)?;
+    Ok(answer)
+}
+
+fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
+    let millis: i64 = connection.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+    Ok(Duration::from_millis(u64::try_from(millis).unwrap_or(0)))
+}
+
+fn begin(connection: &Connection) -> Result<Transaction<'_>, Fault> {
+    let timeout = timeout(connection).map_err(Fault::engine(TIMEOUT))?;
+    connection
+        .busy_timeout(Duration::ZERO)
+        .map_err(Fault::engine(TIMEOUT))?;
+    let started = std::time::Instant::now();
+    let begun = loop {
+        match Transaction::new_unchecked(connection, TransactionBehavior::Immediate) {
+            Err(error) if busy(&error) && started.elapsed() < timeout => std::thread::sleep(STEP),
+            begun => break begun,
+        }
+    };
+    connection
+        .busy_timeout(timeout)
+        .map_err(Fault::engine(TIMEOUT))?;
+    begun.map_err(Fault::engine(WRITE))
 }
 
 /// `stored` reads one delivery row: its position and the arrival, `None` where a stored text or id fails the
@@ -968,10 +1081,7 @@ fn kept(
 
 /// `joined` opens the kept connection of an open under the shared lock beside the log that a live handle keeps,
 /// holds its close checkpoint and runs its first read. It answers `None` where no log stands at the name before
-/// the connection opens, or another log stands there after its first read, which a connection makes once the
-/// last handle's close has removed the log. The caller then retries, and the dropped connection's `HOLD` leaves
-/// the log that its read made at `spool.db-wal`, where another shared-lock opener can join it before the retry.
-/// A log's identity is its device, its inode and, where the file system keeps one, its birth time.
+/// the connection opens, and the caller then retries.
 /// If `spool.db` differs from the file at the start, `joined` returns `Failed` at `CHECK` with code 0.
 fn joined(
     connect: &impl Fn(&Path) -> Result<Connection, OpenError>,
@@ -980,12 +1090,10 @@ fn joined(
     use std::os::unix::fs::MetadataExt;
     let identity = || -> Result<_, OpenError> {
         let file = entry(path, fs::Metadata::is_file)?;
-        let log = optional_metadata(&sidecar(path, "-wal"))?;
-        let log = log.map(|log| (log.dev(), log.ino(), log.created().ok()));
-        Ok(((file.dev(), file.ino()), log))
+        Ok((file.dev(), file.ino()))
     };
     let before = identity()?;
-    if before.1.is_none() {
+    if optional_metadata(&sidecar(path, "-wal"))?.is_none() {
         return Ok(None);
     }
     let connection = kept(connect, path)?;
@@ -997,14 +1105,13 @@ fn joined(
             row.get::<_, i64>(0)
         })
         .map_err(OpenError::engine(CHECK))?;
-    let after = identity()?;
-    if after.0 != before.0 {
+    if identity()? != before {
         return Err(OpenError::Failed {
             step: CHECK,
             code: 0,
         });
     }
-    Ok((after.1 == before.1).then_some(connection))
+    Ok(Some(connection))
 }
 
 /// The caller holds the spool directory's lock across the check and its handoff to the live connection. A
@@ -1146,17 +1253,28 @@ fn resolve(dir: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-/// `share` turns the spool directory's exclusive lock into the shared lock that a live handle holds. A
-/// conversion that meets another opener's exclusive lock waits for it until the busy timeout from `started`.
-fn share(live: &File, started: std::time::Instant) -> Result<(), OpenError> {
+/// `until` waits for another holder's lock until the busy timeout measured from `started`.
+fn until(
+    started: std::time::Instant,
+    try_lock: impl Fn() -> Result<(), TryLockError>,
+) -> Result<(), OpenError> {
     loop {
-        match live.try_lock_shared() {
-            Ok(()) => return Ok(()),
+        match try_lock() {
             Err(TryLockError::WouldBlock) if started.elapsed() < BUSY_TIMEOUT => {
                 std::thread::sleep(RETRY);
             }
-            Err(error) => return Err(OpenError::io(LIVE)(error.into())),
+            answer => return answer.map_err(|error| OpenError::io(LIVE)(error.into())),
         }
+    }
+}
+
+/// `gate` opens `dir/LOCK_FILE` only when the directory entry itself is a regular file, and answers `None` for
+/// any other entry, a failed metadata lookup, or a failed open.
+fn gate(dir: &Path) -> Option<File> {
+    let path = dir.join(LOCK_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(found) if found.is_file() => File::open(&path).ok(),
+        _ => None,
     }
 }
 
