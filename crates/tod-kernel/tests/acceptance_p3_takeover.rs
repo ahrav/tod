@@ -344,6 +344,7 @@ impl Host {
         ports.clock().set(rig.at());
         let mut wired = ports.ports();
         wired.record_store = NoScan::over(rig.worker_store());
+        wired.destination = rig.destination.sharing("intake", vec![]);
         let kernel = Kernel::new(wired, WorkerId::mint(rig.at(), rig.draw()).unwrap());
         let source = rig.source.clone();
         Self {
@@ -1468,7 +1469,6 @@ impl Fx {
             assert_eq!(got, want, "{run}: event {n} ends Handled on the task");
         }
         self.settled_as_planned();
-        self.sends_follow_dispatch();
         self.retried_none();
         let past = self
             .task_row()
@@ -1498,6 +1498,7 @@ impl Fx {
             }
             Judge::Parks | Judge::Takes => {}
         }
+        self.sends_follow_dispatch();
     }
 
     fn retried_none(&self) {
@@ -1596,17 +1597,6 @@ impl Fx {
             (want.len(), want.len()),
             "{run}: total sends and writes across both destinations"
         );
-        let mut logged: BTreeMap<OperationId, usize> = BTreeMap::new();
-        for call in self.rig.destination.log() {
-            if call.verb == "deliver" {
-                *logged.entry(call.operation).or_default() += 1;
-            }
-        }
-        let once: BTreeMap<OperationId, usize> = want.keys().map(|&id| (id, 1)).collect();
-        assert_eq!(
-            logged, once,
-            "{run}: the call log of every handle holds one send of each operation, at any destination"
-        );
         for operation in &operations {
             let (id, request) = (operation.id, want[&operation.id]);
             let destination = &request.destination;
@@ -1656,6 +1646,17 @@ impl Fx {
             snapshot(self.rig.observer()),
             before,
             "{run}: the repeated offers {rule}"
+        );
+        let mut logged: BTreeMap<OperationId, usize> = BTreeMap::new();
+        for call in self.rig.destination.log() {
+            if call.verb == "deliver" {
+                *logged.entry(call.operation).or_default() += 1;
+            }
+        }
+        let once: BTreeMap<OperationId, usize> = want.keys().map(|&id| (id, 1)).collect();
+        assert_eq!(
+            logged, once,
+            "{run}: the call log of every handle holds one send of each operation, at any destination"
         );
     }
 }
