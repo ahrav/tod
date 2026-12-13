@@ -2,14 +2,16 @@
 Area: Simulation rig
 
 This decision replaces the rules for rows 1 (stored), 2, 9 and 14 in `28-the-engine-s-witness-counters.md`
-and the engine's grant-word timing in `26-the-fault-plan-answers-at-each-port-call-between-steps-and-a.md`.
-The remaining rules in both decisions stand. These counters supply evidence for a run even when its oracle
-is off, so each one must distinguish the required outcome from a request or a later retry.
+and the engine's grant-word timing in `26-the-fault-plan-answers-at-each-port-call-between-steps-and-a.md`,
+and it narrows episode 2's triggers at `register_wait` and `request_effect` in
+`26-how-each-episode-meets-its-trigger.md` from any writing commit under the mark to the commit that puts the
+verb's record. The remaining rules in the three decisions stand. These counters supply evidence for a run even
+when its oracle is off, so each one must distinguish the required outcome from a request or a later retry.
 
 | Counter | Evidence |
 |---|---|
 | `row1.stored` | A commit applies and advances the source's stored cursor to a position at or before its last push. The source numbers pushes consecutively from 1, so the length of its push log suffices. A move past that length counts nothing. |
-| `row2` | The first applied commit of `commit_step` puts a wait named by the mark whose stored task is the lease's task, or puts an operation that the store held no record of just before the commit, whose stored task matches the lease's task and whose stored destination is one named by the mark. A step that puts again an intent stored before it counts nothing for that intent: the call rule passes such a step on a kernel that stores a new intent in a later commit than the handled marks, so the step shows nothing of row 2's wrong kernel. The engine reads each stored record outside its lock, with the oracle on and off alike. |
+| `row2` | The first applied commit of `commit_step` puts a wait named by the mark whose stored task is the lease's task, or puts an operation whose stored task is the lease's task and whose stored destination is one named by the mark at which the store held no operation of the lease's task just before the commit. A step that puts again an intent stored before it, or that puts an operation of another effect kind at a destination where the task already holds one, counts nothing for that destination: the call rule reads whether the task holds an operation at the marked destination, and it passes such a step on a kernel that stores a new intent in a later commit than the handled marks, so the step shows nothing of row 2's wrong kernel. The engine reads the task's operations just before the commit and each stored record behind it, outside its lock, with the oracle on and off alike. |
 | `row9` | A task reaches `Done` after another worker takes it over from its crashed first holder. The fault plan reserves the crash before nesting to protect its crash budget. The witness records it when the engine grants the crash after nesting. A claim inside that nested step precedes the crash. |
 | `row14` | The first attempted commit inside a `cancel_task` applies, its puts hold the marked task's key, and the stored task reads other than `Cancelled` just before the commit and `Cancelled` behind it. The engine makes both reads outside its lock, with the oracle on and off alike. A refusal by the store or a `FailBefore` grant consumes that attempt; a later success in the same verb counts nothing. A first attempt that applies under an `ApplyAndFail` grant counts. A retry whose first commit only closes the waits of a task already `Cancelled`, a commit that puts the task again once it is `Cancelled`, and a commit that leaves the task in another state count nothing. |
 
@@ -22,11 +24,27 @@ A clock move before that failure still lands `delay`. An `ApplyAndFail` commit s
 on an applied adapter outcome. For a standalone call to `FaultPlan::at_call`, selecting and using the grant
 are one action.
 
-The engine takes a verb's defining commit from the commit's put keys, since the mark and the method alone also
-fit an earlier commit inside the same mark. Episode 2's trigger for `dispatch`, the commit that moves the
-operation from `Intended` (`26-how-each-episode-meets-its-trigger.md`), is met at a commit whose puts hold the
-marked operation's key while the store holds that operation `Intended`; the trigger reads no fence, so a mark
-that carries none still meets it. A claim's commit is the one whose puts hold the marked task's key: the engine
-reads the replaced holder just before that commit and records the task's first claim behind it, so row 9 and
-episode 3's first holder follow the commit that claims. A kernel that makes a further commit inside `dispatch`
-or `claim` ahead of that one meets the episode at its send mark and keeps its first claim's token.
+The engine takes a verb's defining commit from what the commit proposes, since the mark, the method and the
+put keys also fit an earlier commit inside the same mark. The port wrapper hands the engine, beside a commit's
+put keys, the id, the proposed state and the destination of each operation the commit puts
+(`ports::Call::operations`). Three rules follow.
+
+1. Episode 2's trigger (`26-how-each-episode-meets-its-trigger.md`) reads the state a commit proposes. For
+   `dispatch` it is met at a commit that proposes `Dispatched` for the marked operation while the store holds
+   that operation `Intended`; the trigger asks for no fence, so a send mark that carries none still meets it.
+   For `register_wait` it is met at a commit that puts the marked wait, and for `request_effect` at a commit
+   that puts an `Intended` operation at the marked destination. A commit inside the mark that puts the marked
+   operation again as `Intended`, or that puts another record, uses up no episode: a kernel that makes such a
+   commit ahead of the defining one meets the episode at its send mark, and `row13.dispatch` counts behind that
+   mark's refusal.
+2. A claim is the commit that raises the token. The engine reads the stored holder and token just before a
+   commit of `claim` that puts the marked task, and it takes the commit as the claim only where the stored task
+   then names the claiming slot's worker under a token above the one read before. Both reads stand outside the
+   engine's lock, with the oracle on and off alike. The task's first claim is recorded behind that commit, so
+   row 9 and episode 3's first holder follow it, and a put that leaves the task's token and holder as stored
+   records no first claim.
+3. Row 2 credits a destination the task held no operation at, as the table states.
+
+One limit stands. A fenced put of the stored intent, unchanged, inside a `request_effect` mark ahead of the
+kernel's call still takes the episode and counts `row13.request_effect`: the reference kernel's own repeated
+request puts an `Intended` operation over an `Intended` one, and the engine cannot tell the two by state.
