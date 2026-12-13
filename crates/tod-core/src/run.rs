@@ -555,6 +555,18 @@ mod tests {
             empty,
             "no text keeps both lines"
         );
+        let every: Vec<u8> = (0..=u8::MAX).collect();
+        let mut text = every.clone();
+        text.splice(0x3E..=0x3E, *b"&gt;");
+        text.splice(0x3C..=0x3C, *b"&lt;");
+        for (stored, text) in [(&every[..], &text[..]), (b"\n \n", b"\n \n")] {
+            let want = [&empty[..60], text, &empty[60..]].concat();
+            assert_eq!(
+                render_tool_result(job, stored),
+                want,
+                "every byte but the two angle brackets is copied"
+            );
+        }
     }
 
     #[test]

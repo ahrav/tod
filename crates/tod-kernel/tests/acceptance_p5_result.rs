@@ -6,8 +6,8 @@ use std::sync::Arc;
 use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
 use tod_core::ports::sandbox::{COMMAND_V1, JobLog, Sandbox};
-use tod_core::records::CorrelationId;
-use tod_core::run::{MAX_RESULT_STORED_LEN, RunReply, RunRequest, render_tool_result};
+use tod_core::records::{CorrelationId, Timestamp};
+use tod_core::run::{MAX_RESULT_STORED_LEN, RunReply, RunRequest};
 use tod_core::verbs::ToolRequest;
 use tod_kernel::{EndCause, PassKind, RequestKind, RunLimits, Worker};
 
@@ -85,10 +85,13 @@ impl ScriptedPeer for Reader {
     }
 }
 
+/// Each entry of `maxes` is the `max` of one read of the tool call's job, and each read starts at the previous
+/// reply's `next`. The peer then reads `stray` from offset 0, where the case names one.
 struct Pager {
     command: Vec<u8>,
     job: Option<CorrelationId>,
-    reads: u32,
+    maxes: std::vec::IntoIter<u32>,
+    stray: Option<CorrelationId>,
 }
 
 impl ScriptedPeer for Pager {
@@ -101,17 +104,32 @@ impl ScriptedPeer for Pager {
                 self.job = Some(*job);
                 0
             }
-            Some(RunReply::JobLog { next, .. }) if self.reads < 3 => *next,
+            Some(RunReply::JobLog { next, .. }) => *next,
             Some(_) => return PeerMove::Exit,
         };
-        self.reads += 1;
         let job = self.job.expect("the tool call's id");
-        PeerMove::Ask(RunRequest::JobRead {
-            job,
-            from,
-            max: u32::MAX,
-        })
+        if let Some(max) = self.maxes.next() {
+            return PeerMove::Ask(RunRequest::JobRead { job, from, max });
+        }
+        match self.stray.take() {
+            Some(job) => PeerMove::Ask(RunRequest::JobRead {
+                job,
+                from: 0,
+                max: u32::MAX,
+            }),
+            None => PeerMove::Exit,
+        }
     }
+}
+
+/// The tool result of `stored` under `job`, built by two passes that each replace one angle bracket.
+fn tool_result(job: CorrelationId, stored: &[u8]) -> Vec<u8> {
+    let pieces: Vec<&[u8]> = stored.split(|&byte| byte == b'<').collect();
+    let text = pieces.join(&b"&lt;"[..]);
+    let pieces: Vec<&[u8]> = text.split(|&byte| byte == b'>').collect();
+    let text = pieces.join(&b"&gt;"[..]);
+    let header = format!("<tool_result source=\"job {job}\">\n");
+    [header.as_bytes(), &text, b"\n</tool_result>\n"].concat()
 }
 
 fn relayed(pass: PassKind, request: RequestKind) {
@@ -128,6 +146,29 @@ fn answers(runner: &InMemoryRunner, run: CorrelationId) -> Vec<RunReply> {
         _ => None,
     })
     .collect()
+}
+
+/// Read `index` returns the tool result of the stored bytes `pages[index].0` and the stored offset
+/// `pages[index].1` as `next`.
+fn assert_pages(job: CorrelationId, reads: &[RunReply], pages: &[(&[u8], usize)]) {
+    assert_eq!(reads.len(), pages.len(), "one reply for each read");
+    for (index, (reply, (stored, next))) in reads.iter().zip(pages).enumerate() {
+        let RunReply::JobLog { bytes, next: got } = reply else {
+            panic!("read {index} answered {reply:?}");
+        };
+        let want = tool_result(job, stored);
+        assert!(
+            *bytes == want,
+            "read {index} renders {} bytes of {}",
+            bytes.len(),
+            want.len()
+        );
+        assert_eq!(
+            *got,
+            u64::try_from(*next).unwrap(),
+            "read {index} ends at the stored offset"
+        );
+    }
 }
 
 mod acceptance {
@@ -206,7 +247,8 @@ mod acceptance {
                 Box::new(Pager {
                     command,
                     job: None,
-                    reads: 0,
+                    maxes: vec![u32::MAX; 3].into_iter(),
+                    stray: None,
                 })
             }));
             let limits = RunLimits::new(200, 600_000, PageLimit::new(8).unwrap());
@@ -234,29 +276,72 @@ mod acceptance {
                 (&body[cut..], end),
                 (&body[end..], end),
             ];
-            let replies = answers(&runner, run);
-            assert_eq!(
-                replies.len(),
-                1 + pages.len(),
-                "a tool call and three reads"
+            assert_pages(job, &answers(&runner, run)[1..], &pages);
+        }
+
+        /// The log holds every byte value once, in seeded order. Two reads with a seeded `max` below the log's
+        /// length and a third with `max` at `u32::MAX` each return the tool result of the next `max` stored
+        /// bytes, and `next` counts stored bytes. A read of a job id that no tool call returned is refused.
+        #[test]
+        fn a_read_renders_at_most_max_stored_bytes() {
+            let mut stream = Stream::new(
+                tod_seed(),
+                "acceptance::p5::a_read_renders_at_most_max_stored_bytes",
             );
-            for (index, (reply, (stored, next))) in replies[1..].iter().zip(pages).enumerate() {
-                let RunReply::JobLog { bytes, next: got } = reply else {
-                    panic!("read {index} answered {reply:?}");
-                };
-                let want = render_tool_result(job, stored);
-                assert!(
-                    *bytes == want,
-                    "read {index} renders {} bytes of {}",
-                    bytes.len(),
-                    want.len()
-                );
-                assert_eq!(
-                    *got,
-                    u64::try_from(next).unwrap(),
-                    "read {index} ends at the stored offset"
-                );
+            let mut body: Vec<u8> = (0..=u8::MAX).collect();
+            stream.shuffle(&mut body);
+            let maxes = [stream.between(1, 100), stream.between(1, 100)].map(|max| max as u32);
+            let stray = CorrelationId::mint(Timestamp::from_millis(1), u128::from(stream.draw()));
+            let stray = stray.expect("1 ms lies in the id range");
+            let rig = Rig::new();
+            let (ports, _) = rig.worker_ports();
+            let runner = Arc::new(InMemoryRunner::default());
+            runner.on_submit(Box::new(move |_| {
+                Box::new(Pager {
+                    command: vec![COMMAND_V1],
+                    job: None,
+                    maxes: vec![maxes[0], maxes[1], u32::MAX].into_iter(),
+                    stray: Some(stray),
+                })
+            }));
+            let limits = RunLimits::new(200, 600_000, PageLimit::new(8).unwrap());
+            let mut worker = Worker::new(ports, runner.clone(), vec![], limits).unwrap();
+            let event = rig.take_in(arrival("mail"));
+            rig.kernel.bind(event).unwrap().expect("a new task");
+
+            assert_eq!(worker.pass().did, PassKind::Claimed);
+            assert_eq!(worker.pass().did, PassKind::Started);
+            relayed(worker.pass().did, RequestKind::RunTool);
+            let run = *runner.runs().last().expect("an accepted run");
+            let [RunReply::Correlation(job)] = answers(&runner, run)[..] else {
+                panic!("the tool call's reply: {:?}", answers(&runner, run));
+            };
+            assert_ne!(job, stray, "no tool call returned the stray id");
+            rig.ports.sandbox().append(job, &body);
+            for _ in 0..3 {
+                relayed(worker.pass().did, RequestKind::JobRead);
             }
+            let refused = worker.pass().did;
+            assert!(
+                matches!(&refused, PassKind::Relayed(turn) if turn.request == RequestKind::JobRead),
+                "the stray read is relayed, got {refused:?}"
+            );
+            assert_eq!(worker.pass().did, PassKind::Ended(EndCause::PeerGone));
+
+            let first = maxes[0] as usize;
+            let cut = first + maxes[1] as usize;
+            let pages = [
+                (&body[..first], first),
+                (&body[first..cut], cut),
+                (&body[cut..], body.len()),
+            ];
+            let replies = answers(&runner, run);
+            assert_pages(job, &replies[1..4], &pages);
+            assert!(
+                matches!(replies[4..], [RunReply::Refused(_)]),
+                "the stray read answered {:?}",
+                &replies[4..]
+            );
         }
     }
 }
