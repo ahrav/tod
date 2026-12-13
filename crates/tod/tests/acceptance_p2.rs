@@ -2,7 +2,7 @@
 //! local blob store. Run one case with
 //! `TOD_SEED=<seed> cargo test -p tod --test acceptance_p2 -- acceptance::p2::<case> --exact`, where `TOD_SEED` is
 //! a decimal u64 that defaults to 0. The filter `acceptance::p2::` selects the two hand-over cases.
-#![cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+#![cfg(all(unix, feature = "store-sqlite", feature = "blob-fs"))]
 
 #[path = "../../tod-intake-spool/tests/support/kill.rs"]
 mod kill;
