@@ -996,11 +996,36 @@ mod acceptance {
                     world.pause(ScopeId::STORE);
                 }
                 let peer = world.paused_scope(ScopeId::STORE, (!resumes).then(|| world.now()));
-                let hook = peer_put(&world.rig, Record::Scope(peer));
-                world.store.after_get(Key::Scope(ScopeId::STORE), hook);
+                let put = peer_put(&world.rig, Record::Scope(peer));
+                let handoff = Handoff::new();
+                let (hand, watch) = (handoff.clone(), world.rig.worker_store());
+                world.store.after_get(Key::Scope(ScopeId::STORE), move || {
+                    put();
+                    hand.hand(&watch);
+                });
                 let before = world.operation(operation);
                 let log = world.rig.destination.log().len();
-                let sent = world.kernel().dispatch(&lease, operation);
+                let sent = if resumes {
+                    world.kernel().dispatch(&lease, operation)
+                } else {
+                    let mut answer = None;
+                    let (observer, caller) = (world.observer(), world.caller());
+                    let call = || {
+                        let sent = world.kernel().dispatch(&lease, operation);
+                        answer = Some(sent.clone());
+                        sent
+                    };
+                    let destination = &world.rig.destination;
+                    assert_refused_after_hook(
+                        observer,
+                        caller,
+                        destination,
+                        &handoff,
+                        PUBLISH,
+                        call,
+                    );
+                    answer.expect("the dispatch ran")
+                };
                 assert_eq!(world.store.ran().after_get, 1, "{resumes}: the hook fired");
                 let calls = world.rig.destination.log()[log..].to_vec();
                 if resumes {
