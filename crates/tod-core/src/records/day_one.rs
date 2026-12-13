@@ -5,10 +5,11 @@
 //! derive line, and the field names and type texts freeze at the seal. At stored-form level 1 every record ends
 //! with the four common fields: `scope` and `compartment` place it, `created_at` is the store's time of its first
 //! write, and `schema_version` is the version of its form. `Task`'s two facts, `exposed` and `read_private`,
-//! stand before the common fields at level 1, which that entry allows until the first store that outlives a test
-//! run. A field added at a later level stands after `schema_version`, as "The rules that keep stored bytes
-//! stable" in `docs/decisions/` has it. Each `new` follows the rule under "What a record's constructor
-//! takes" in `docs/decisions/`.
+//! stand before the common fields at level 1, which "The rules that keep stored bytes stable" in
+//! `docs/decisions/` allows until the first store that outlives a test run. Discard stores whose `Task` layout
+//! predates `exposed` and `read_private`: if the first two `scope` bytes are each 0 or 1, the decoder can read
+//! them as those flags and shift the remaining fields. A field added at a later level stands after
+//! `schema_version`. Each `new` follows the rule under "What a record's constructor takes" in `docs/decisions/`.
 
 use super::{
     Alias, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,

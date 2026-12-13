@@ -1,6 +1,7 @@
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{Event, EventId, Key, Serves, Task, TaskId, Wait};
 
+use crate::tasks::completes;
 use crate::{Kernel, KernelError, Plan};
 
 impl Kernel {
@@ -17,7 +18,7 @@ impl Kernel {
             let mut transaction = Transaction::new();
             let task = if let Some(correlation) = stored.correlation_id {
                 match self.load::<Wait>(&Key::Wait(correlation))? {
-                    Some((wait, _)) if wait.compartment == stored.compartment => wait.task,
+                    Some((wait, _)) if completes(&stored, &wait).is_ok() => wait.task,
                     _ => return Ok(Plan::Done(None)),
                 }
             } else {

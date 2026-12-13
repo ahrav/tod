@@ -212,15 +212,15 @@ impl Kernel {
             (Key::Operation(id), Some(version)),
         ];
         let chain = self.scope_chain(task.scope, &mut rows)?;
-        let admitted = match admission(chain, &task, &operation.destination) {
+        let allowed = match admission(chain, &task, &operation.destination) {
             Admission::Allow(chain) => Some(chain),
             Admission::Block | Admission::Defer => None,
         };
         // A denial, and a lookup before any commit, rest on rows that held their versions together.
-        if (admitted.is_none() || !first) && !self.unchanged(&rows)? {
+        if (allowed.is_none() || !first) && !self.unchanged(&rows)? {
             return Ok(Plan::Retry);
         }
-        let chain = admitted.ok_or(KernelError::Denied(DenialKind::Publish))?;
+        let chain = allowed.ok_or(KernelError::Denied(DenialKind::Publish))?;
         if !first {
             let found = self.ports.destination.lookup(&operation);
             if let Some(receipt) = found.map_err(unavailable)? {

@@ -1,8 +1,10 @@
 # The scope bounds a flagged claim, and the compartment bounds a completion
 Area: Tasks, ledger and gate
 
-Decision 16 of the tasks, ledger and gate specification adds two bounds. It replaces the sentences on `read`,
-`bind` and `settle_wait` in "The reference kernel's verb bodies" where they differ, and it extends the entries
+Decision 16 of the tasks, ledger and gate specification adds two bounds. It replaces the sentences on `read` and
+`settle_wait` in "The reference kernel's verb bodies" where they differ. It narrows "`bind` returns an optional
+task id": its case of a correlated event bound to its wait's task now holds only where the event's compartment is
+the wait's. It extends the entries
 "Two refusals the integrity cases add to `dispatch` and `read`" and "The staged finish, a completion beside its
 settled wait, and a handled mark that names its continuation".
 
@@ -23,5 +25,5 @@ registering task's compartment.
   differs from the wait's, whatever the wait's state; `WrongTask`; then the wait's state. The doc comment of
   `NotCorrelated` names both causes, and its `Display` text stays.
 - The matching helper, `completion_of`, passes over an event of another compartment, so a registration, a step's
-  new wait, the further look and `next_work`'s offer never take it. That event stays `Pending` and unbound, and
-  intake health counts it.
+  new wait, the further look and `next_work`'s offer never take it. That event stays `Pending` and keeps its
+  stored binding, so an unbound one stays unbound, and intake health counts it.

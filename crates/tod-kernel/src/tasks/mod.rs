@@ -26,6 +26,17 @@ pub(crate) enum Reach {
 /// One row of a read that asks for the first match alone.
 const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
 
+/// Callers must establish the correlation ID match before using `completes` to accept an event for `wait`.
+pub(crate) fn completes(event: &Event, wait: &Wait) -> Result<(), KernelError> {
+    if event.compartment != wait.compartment {
+        return Err(KernelError::NotCorrelated);
+    }
+    if event.task.is_some_and(|bound| bound != wait.task) {
+        return Err(KernelError::WrongTask);
+    }
+    Ok(())
+}
+
 /// The refusals that `plan_step` treats as valid for the task version `leased` read.
 fn is_refusal(error: &KernelError) -> bool {
     match error {
@@ -402,9 +413,7 @@ impl Kernel {
                     let (event, version) = unpack::<Event>(row)?;
                     advances(after.as_ref(), &event.id)?;
                     after = Some(event.id);
-                    let home = event.compartment == wait.compartment;
-                    if found.is_none() && home && event.task.is_none_or(|bound| bound == wait.task)
-                    {
+                    if found.is_none() && completes(&event, wait).is_ok() {
                         found = Some((event, version));
                     }
                 }
@@ -455,14 +464,10 @@ impl Kernel {
             let to = match settlement {
                 Settlement::Completion(id) => {
                     let (mut event, event_version) = self.fetch::<Event>(Key::Event(id))?;
-                    if event.correlation_id != Some(correlation_id)
-                        || event.compartment != wait.compartment
-                    {
+                    if event.correlation_id != Some(correlation_id) {
                         return Err(KernelError::NotCorrelated);
                     }
-                    if event.task.is_some_and(|bound| bound != wait.task) {
-                        return Err(KernelError::WrongTask);
-                    }
+                    completes(&event, &wait)?;
                     let open = wait.state == WaitState::Open;
                     let unbound = event.task.is_none();
                     if event.status == EventStatus::Handled && !(open && unbound) {

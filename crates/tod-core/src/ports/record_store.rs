@@ -1120,6 +1120,7 @@ impl Mint {
                     task.lease_expires_at = Some(deadline);
                     task.state = TaskState::Running;
                     task.fencing_token = token(u64::MAX);
+                    (task.exposed, task.read_private) = (true, true);
                 }
                 Record::Task(task)
             }
@@ -1358,14 +1359,20 @@ fn touched(record: &Record) -> Record {
 
 fn states_the_fixtures_leave_out(record: &Record) -> Vec<Record> {
     match record.clone() {
-        Record::Task(task) => [TaskState::Waiting, TaskState::Done, TaskState::Cancelled]
-            .map(|state| {
-                Record::Task(Task {
-                    state,
-                    ..task.clone()
-                })
+        Record::Task(task) => [
+            (TaskState::Waiting, (true, false)),
+            (TaskState::Done, (false, true)),
+            (TaskState::Cancelled, (task.exposed, task.read_private)),
+        ]
+        .map(|(state, (exposed, read_private))| {
+            Record::Task(Task {
+                state,
+                exposed,
+                read_private,
+                ..task.clone()
             })
-            .to_vec(),
+        })
+        .to_vec(),
         Record::Wait(wait) => [WaitState::TimedOut, WaitState::Cancelled]
             .map(|state| {
                 Record::Wait(Wait {

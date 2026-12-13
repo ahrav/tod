@@ -14,10 +14,17 @@ kernel's verb bodies" that `dispatch` checks the publish set of the task's effec
   row's version, so a fact committed between the admission and the mark fails the mark, and the next plan defers.
   No grant lifts a defer: an intent stays `Intended`, the form in which it would wait for an approval that a later
   package builds, and a held task's `Dispatched` operation is neither looked up nor sent, and rests until a
-  reconcile or a receipt confirms it.
+  reconcile or a receipt confirms it. Where no send is outstanding, the destination holds no write and no valid
+  receipt arrives, such an operation stays `Dispatched`: the task's finish is refused at the Evidence stage, and
+  the task ends only by a cancel in this increment. A cancel ends the task and leaves the operation as stored, so
+  a late receipt or a lookup that finds the write still confirms it. How a later approval releases a held
+  `Dispatched` row, beside a held intent, is the specification's OQ3.
 - **The answer.** `dispatch` maps both to `Denied(Publish)`, in either order where both hold, only after the rows
-  the mark read are read again with their versions unchanged, as the block did before; nothing is written, looked
-  up or sent. A held task's `Confirmed` operation still answers `Confirmed` from its state.
+  the mark read are read again with their versions unchanged, as the block did before; the attempt that answers
+  writes, looks up and sends nothing. An earlier attempt of the same call may have admitted a `Dispatched` send,
+  looked its write up and then failed its mark on a fact committed after that lookup, so the call's destination
+  log can hold that lookup; the call sends nothing. A held task's `Confirmed` operation still answers `Confirmed`
+  from its state.
 - **What tests no fact.** `reconcile`, `reconcile_task` and `record_receipt` test no fact, and `request_effect`
   judges no authority, so it stays admitted for a held task. A parker's lease still dispatches an intent of its
   `Waiting` or woken task.

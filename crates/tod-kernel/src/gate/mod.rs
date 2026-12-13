@@ -71,12 +71,19 @@ fn flagged_elsewhere(record: &Record, reader: ScopeId) -> bool {
         if claim.untrusted_origin && claim.state != ClaimState::Verified && claim.scope != reader)
 }
 
-/// `true` for a record that makes its reader exposed: an event, or a claim with `untrusted_origin` set.
 fn untrusted(record: &Record) -> bool {
     match record {
         Record::Event(_) => true,
         Record::Claim(claim) => claim.untrusted_origin,
-        _ => false,
+        Record::Scope(_)
+        | Record::Task(_)
+        | Record::Wait(_)
+        | Record::Operation(_)
+        | Record::TraceEntry(_)
+        | Record::Subject(_)
+        | Record::Link(_)
+        | Record::SourceCursor(_)
+        | Record::Note(_) => false,
     }
 }
 
@@ -181,8 +188,7 @@ impl Kernel {
             scope: task.scope,
             home: task.compartment,
         };
-        let record = self.read_row(key, pass)?;
-        reader.admit(&record, pass)?;
+        let record = self.read_closure_row(key, &reader, pass)?;
         if let Record::Note(note) = &record {
             self.check_cited(note, 1, &reader, pass)?;
         }
@@ -193,11 +199,20 @@ impl Kernel {
         })
     }
 
-    fn read_row(&self, key: &Key, pass: &mut Pass) -> Result<Record, KernelError> {
+    /// `pass.rows` retains the observed version (`None` for an absent `key`) even when the read returns
+    /// `DENIED`.
+    fn read_closure_row(
+        &self,
+        key: &Key,
+        reader: &Reader<'_>,
+        pass: &mut Pass,
+    ) -> Result<Record, KernelError> {
         let row = self.get(key)?;
         pass.rows
             .push((key.clone(), row.as_ref().map(Versioned::version)));
-        Ok(row.ok_or(DENIED)?.into_record())
+        let record = row.ok_or(DENIED)?.into_record();
+        reader.admit(&record, pass)?;
+        Ok(record)
     }
 
     /// The sources of `note` sit `depth` citations from the note the read names. A source admitted at a depth
@@ -221,8 +236,7 @@ impl Kernel {
             {
                 continue;
             }
-            let cited = self.read_row(source, pass)?;
-            reader.admit(&cited, pass)?;
+            let cited = self.read_closure_row(source, reader, pass)?;
             if let Record::Note(next) = &cited {
                 self.check_cited(next, depth + 1, reader, pass)?;
             }
