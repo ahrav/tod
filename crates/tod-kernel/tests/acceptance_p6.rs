@@ -1435,61 +1435,104 @@ mod acceptance {
             );
             assert_eq!(kernel.dispatch(&lease, sent), Ok(OperationState::Confirmed));
 
-            let Key::Subject(audited) = world.subject_in(rig.scope, home) else {
-                unreachable!("a subject key")
+            let proofs = Arc::new(Mutex::new(Vec::new()));
+            let kept = proofs.clone();
+            world.store.record_commits(move |transaction| {
+                let rests_on = |kind: RecordKind| {
+                    let guards = transaction.guards().iter();
+                    let on_kind = guards.filter(|guard| match guard {
+                        tod_core::ports::record_store::Guard::Check(key, _) => key.kind() == kind,
+                        tod_core::ports::record_store::Guard::Fence(..) => false,
+                    });
+                    on_kind.count()
+                };
+                let rests = (rests_on(RecordKind::Link), rests_on(RecordKind::Claim));
+                kept.lock().unwrap().push(rests);
+            });
+            let judged_by = |links: &[(Origin, &[u8])]| {
+                let Key::Subject(audited) = world.subject_in(rig.scope, home) else {
+                    unreachable!("a subject key")
+                };
+                let Key::Subject(check) = world.subject_in(rig.scope, home) else {
+                    unreachable!("a subject key")
+                };
+                for &(origin, copy) in links {
+                    let id = LinkId::mint(at, rig.draw()).unwrap();
+                    let kind = LinkKind::new("judges").unwrap();
+                    let (scope, compartment) = (rig.scope, home);
+                    let link = tod_core::records::Link::new(
+                        id,
+                        check,
+                        audited,
+                        kind,
+                        origin,
+                        scope,
+                        compartment,
+                        at,
+                    );
+                    let evidence =
+                        vec![tod_core::records::EvidenceRef::Blob(ContentHash::of(copy))];
+                    rig.put(Record::Link(tod_core::records::Link { evidence, ..link }));
+                }
+                let builder = TaskId::mint(at, rig.draw()).unwrap();
+                let serves = Serves::Finding(audited);
+                rig.put(Record::Task(Task::new(
+                    builder, serves, rig.scope, home, at,
+                )));
+                (audited, kernel.claim(builder).unwrap())
             };
-            let Key::Subject(check) = world.subject_in(rig.scope, home) else {
-                unreachable!("a subject key")
-            };
-            let judges_link = |origin: Origin, copy: &[u8]| {
-                let id = LinkId::mint(at, rig.draw()).unwrap();
-                let kind = LinkKind::new("judges").unwrap();
-                let (scope, compartment) = (rig.scope, home);
-                let link = tod_core::records::Link::new(
-                    id,
-                    check,
-                    audited,
-                    kind,
-                    origin,
-                    scope,
-                    compartment,
-                    at,
+            let verify = |audited: SubjectId, copy: &[u8]| {
+                let id = ClaimId::mint(at, rig.draw()).unwrap();
+                let statement = Statement::new("the check passes").unwrap();
+                let run = RunId::mint(at, 2).unwrap();
+                let mut result = tod_core::records::Claim::new(
+                    id, audited, statement, run, false, rig.scope, home, at,
                 );
-                let evidence = vec![tod_core::records::EvidenceRef::Blob(ContentHash::of(copy))];
-                rig.put(Record::Link(tod_core::records::Link { evidence, ..link }));
+                result.state = ClaimState::Verified;
+                let copy = ContentHash::of(copy);
+                result.evidence = vec![tod_core::records::EvidenceRef::Blob(copy)];
+                rig.put(Record::Claim(result));
             };
-            let protected = format!("the protected copy {}", world.draw()).into_bytes();
-            let altered = format!("the run's altered copy {}", world.draw()).into_bytes();
-            judges_link(Origin::Owner, &protected);
-            judges_link(Origin::Agent, &altered);
-            let builder = TaskId::mint(at, rig.draw()).unwrap();
-            let serves = Serves::Finding(audited);
-            rig.put(Record::Task(Task::new(
-                builder, serves, rig.scope, home, at,
-            )));
-            let building = kernel.claim(builder).unwrap();
-            let finish = || {
+            let finish = |building: &Lease| {
                 let step = Step::new(vec![], vec![], vec![], StepEnd::Finish);
-                kernel.commit_step(&building, step)
+                kernel.commit_step(building, step)
             };
-            let unproven = KernelError::Unproven(tod_kernel::CheckStage::ProtectedCheck);
-            assert_refused(observer, caller, &rig.destination, unproven, finish);
-            let id = ClaimId::mint(at, rig.draw()).unwrap();
-            let statement = Statement::new("the protected check passes").unwrap();
-            let run = RunId::mint(at, 2).unwrap();
-            let mut result = tod_core::records::Claim::new(
-                id, audited, statement, run, false, rig.scope, home, at,
-            );
-            result.state = ClaimState::Verified;
-            let copy = ContentHash::of(&protected);
-            result.evidence = vec![tod_core::records::EvidenceRef::Blob(copy)];
-            rig.put(Record::Claim(result));
-            assert_eq!(
-                finish(),
-                Ok(()),
-                "a judges link of the run's own origin judges nothing"
-            );
-            assert_eq!(rig.task(builder).0.state, TaskState::Done);
+            let finished = |building: &Lease, rests: (usize, usize), what: &str| {
+                assert_eq!(finish(building), Ok(()), "{what}");
+                assert_eq!(rig.task(building.task).0.state, TaskState::Done);
+                let last = proofs.lock().unwrap().last().copied();
+                assert_eq!(
+                    last,
+                    Some(rests),
+                    "{what}: the link rows and result rows the finishing commit checks"
+                );
+            };
+            let unproven = || KernelError::Unproven(tod_kernel::CheckStage::ProtectedCheck);
+            let copy = |what: &str| format!("{what} {}", world.draw()).into_bytes();
+            let (protected, altered) = (copy("the protected copy"), copy("the altered copy"));
+
+            let (audited, building) =
+                judged_by(&[(Origin::Owner, &protected), (Origin::Agent, &altered)]);
+            let call = || finish(&building);
+            assert_refused(observer, caller, &rig.destination, unproven(), call);
+            verify(audited, &protected);
+            let what = "a judges link of the run's own origin judges nothing";
+            finished(&building, (1, 1), what);
+
+            let (audited, building) =
+                judged_by(&[(Origin::Agent, &altered), (Origin::Owner, &protected)]);
+            verify(audited, &altered);
+            let call = || finish(&building);
+            assert_refused(observer, caller, &rig.destination, unproven(), call);
+            verify(audited, &protected);
+            let what = "the owner's result lifts the refusal that the agent's Verified result left";
+            finished(&building, (1, 1), what);
+
+            let (audited, building) = judged_by(&[(Origin::Agent, &altered)]);
+            verify(audited, &altered);
+            let what =
+                "a finding whose only judges link is the agent's is not proven by its result";
+            finished(&building, (0, 0), what);
         }
 
         #[test]
