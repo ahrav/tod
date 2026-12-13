@@ -8,13 +8,26 @@ mod world;
 
 mod acceptance {
     mod p5 {
-        use tod_core::ports::sandbox::Submitted;
-        use tod_core::records::{OperationId, OperationState, TaskState};
-        use tod_core::run::RunRequest;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use tod_core::port_error::{PortError, PortErrorKind};
+        use tod_core::ports::compute::Instance;
+        use tod_core::ports::model_access::{ModelError, ModelFault};
+        use tod_core::ports::record_store::{Record, RecordKind};
+        use tod_core::ports::runner::{PeerMove, ScriptedPeer};
+        use tod_core::ports::sandbox::{
+            JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox, Submitted,
+        };
+        use tod_core::ports::secrets::{InMemorySecrets, Secret};
+        use tod_core::records::{CorrelationId, OperationId, OperationState, TaskState, WaitState};
+        use tod_core::run::{RunReply, RunRequest};
+        use tod_core::trace::TraceLabel;
+        use tod_core::verbs::ToolRequest;
         use tod_kernel::{EndCause, PassKind};
         use tod_runner_child::Launch;
 
-        use crate::peer::{self, Draws, GRACE, Part, Peer};
+        use crate::peer::{self, Draws, GRACE, Hook, Part, Peer};
         use crate::world::{self, Bare, TASK_ROLE, Wired, World};
 
         const PREFIX: &str = "acceptance::p5::";
@@ -23,12 +36,24 @@ mod acceptance {
         /// The directed leg's role writes the script's effect as its first request and exits before it reads
         /// the reply.
         const EFFECT_THEN_EXIT: &str = "effect-then-exit";
+        const CANARY: &str = "canary_reaches_no_child";
+        /// The canary role asks a tool call, a model call and the reporting tool call.
+        const CANARY_ROLE: &str = "canary";
 
         fn roles(role: &str, seed: u64) -> Part {
             match role {
                 EFFECT_THEN_EXIT => Part::Peer(Box::new(move |peer: &mut Peer| {
                     peer.send(&RunRequest::RequestEffect(world::effect(seed)));
                 })),
+                CANARY_ROLE => {
+                    let hits = Arc::new(AtomicU32::new(0));
+                    let counted = hits.clone();
+                    let canary = canary(seed);
+                    let hook: Hook = Box::new(move |_, raw| {
+                        counted.fetch_add(occurrences(raw, &canary), Ordering::SeqCst);
+                    });
+                    Part::Script(Box::new(CanaryPeer::new(seed, hits)), hook)
+                }
                 other => {
                     world::role(other, seed).unwrap_or_else(|| panic!("no role is named {other}"))
                 }
@@ -239,6 +264,169 @@ mod acceptance {
                 wrapped.world.outcome(),
                 "the bare and the wrapped peer end the seed's tasks in equal outcomes"
             );
+        }
+
+        /// The canary of `seed`: a text that both the host and the peer derive from the seed alone.
+        fn canary(seed: u64) -> Vec<u8> {
+            let mut draws = Draws::new(seed ^ 0x6361_6e61_7279);
+            format!("tod-canary-{:016x}{:016x}", draws.next(), draws.next()).into_bytes()
+        }
+
+        /// The count of places where `needle` starts in `haystack`.
+        fn occurrences(haystack: &[u8], needle: &[u8]) -> u32 {
+            let count = haystack
+                .windows(needle.len())
+                .filter(|window| *window == needle)
+                .count();
+            u32::try_from(count).expect("a count of a frame's bytes fits 32 bits")
+        }
+
+        /// The canary role's script. Before its first request it scans a buffer of its own that holds the
+        /// canary and exits where the scan finds none. It then asks a tool call whose submit the host's wrapper
+        /// fails, a model call that meets the stand-in's scripted fault, and a tool call whose input is the
+        /// version byte 1 and the count of canary hits in the frames it read, in four bytes, little-endian.
+        struct CanaryPeer {
+            seed: u64,
+            hits: Arc<AtomicU32>,
+            asked: usize,
+        }
+
+        impl CanaryPeer {
+            fn new(seed: u64, hits: Arc<AtomicU32>) -> Self {
+                Self {
+                    seed,
+                    hits,
+                    asked: 0,
+                }
+            }
+        }
+
+        impl ScriptedPeer for CanaryPeer {
+            fn next(&mut self, _reply: Option<&RunReply>) -> PeerMove {
+                let mut draws = Draws::new(self.seed);
+                let own = [&b"before "[..], &canary(self.seed), b" after"].concat();
+                if occurrences(&own, &canary(self.seed)) != 1 {
+                    return PeerMove::Exit;
+                }
+                self.asked += 1;
+                match self.asked {
+                    1 => {
+                        let len = draws.within(1, 16);
+                        let input = [vec![1], draws.bytes(len)].concat();
+                        PeerMove::Ask(RunRequest::RunTool(ToolRequest::new(input)))
+                    }
+                    2 => {
+                        let len = draws.within(1, 32);
+                        PeerMove::Ask(RunRequest::ModelCall(draws.bytes(len)))
+                    }
+                    3 => {
+                        let hits = self.hits.load(Ordering::SeqCst).to_le_bytes();
+                        let input = [&[1][..], &hits].concat();
+                        PeerMove::Ask(RunRequest::RunTool(ToolRequest::new(input)))
+                    }
+                    _ => PeerMove::Exit,
+                }
+            }
+        }
+
+        /// The host's sandbox wrapper: it keeps the command of every submit and fails the first one with an
+        /// `Unavailable` error whose text holds the canary.
+        struct FailFirst {
+            inner: Arc<dyn Sandbox>,
+            canary: String,
+            fired: AtomicBool,
+            commands: Mutex<Vec<(CorrelationId, Vec<u8>)>>,
+        }
+
+        impl Sandbox for FailFirst {
+            fn submit(
+                &self,
+                sandbox: Instance,
+                correlation: CorrelationId,
+                command: &[u8],
+            ) -> Result<Submitted, PortError> {
+                let mut commands = self.commands.lock().expect("the command log");
+                commands.push((correlation, command.to_vec()));
+                drop(commands);
+                if !self.fired.swap(true, Ordering::SeqCst) {
+                    return Err(PortError::new(PortErrorKind::Unavailable, &self.canary));
+                }
+                self.inner.submit(sandbox, correlation, command)
+            }
+
+            fn log(&self, job: CorrelationId, from: u64, max: usize) -> Result<JobLog, PortError> {
+                self.inner.log(job, from, max)
+            }
+
+            fn recovery(&self, kind: ResourceKind) -> Recovery {
+                self.inner.recovery(kind)
+            }
+
+            fn probe(&self, handle: ResourceHandle) -> Presence {
+                self.inner.probe(handle)
+            }
+        }
+
+        #[test]
+        fn canary_reaches_no_child() {
+            peer::play(roles);
+            let seed = peer::seed();
+            let canary = canary(seed);
+            let text = String::from_utf8(canary.clone()).expect("the canary is text");
+            let world = World::new(seed, &["canary-task".to_owned()]);
+            let secrets = InMemorySecrets::default();
+            secrets.set(world.scope, "canary", Secret::new(canary.clone()));
+            let fault = ModelFault::Throttled;
+            world
+                .ports
+                .model_access()
+                .fail_next(ModelError::new(fault, &text));
+            let mut ports = world.host_ports();
+            let sandbox = Arc::new(FailFirst {
+                inner: ports.sandbox.clone(),
+                canary: text,
+                fired: AtomicBool::new(false),
+                commands: Mutex::new(Vec::new()),
+            });
+            ports.sandbox = sandbox.clone();
+            let mut wired = Wired::over(world, launch(CANARY, CANARY_ROLE, seed), ports);
+            let end = wired.drive(|_, did| matches!(did, PassKind::Ended(_)));
+            assert_eq!(
+                end,
+                PassKind::Ended(EndCause::PeerGone),
+                "the peer exits behind its report"
+            );
+
+            assert!(
+                sandbox.fired.load(Ordering::SeqCst),
+                "the sandbox fault fired"
+            );
+            let commands = sandbox.commands.lock().expect("the command log").clone();
+            let [(failed, _), (_, report)] = &commands[..] else {
+                panic!("two submits, the failed one and the report: {commands:?}");
+            };
+            let waits = wired.world.rows(RecordKind::Wait);
+            let cancelled = waits.iter().any(|row| {
+                matches!(row, Record::Wait(wait)
+                    if wait.correlation_id == *failed && wait.state == WaitState::Cancelled)
+            });
+            assert!(
+                cancelled,
+                "run_tool cancelled the wait of the failed submit"
+            );
+            assert_eq!(
+                wired.world.ports.model_access().calls().len(),
+                1,
+                "the model call was sent"
+            );
+            let faults = wired.world.rows(RecordKind::TraceEntry).into_iter().filter(|row| {
+                matches!(row, Record::TraceEntry(entry) if entry.kind == TraceLabel::Fault.kind())
+            });
+            assert_eq!(faults.count(), 1, "the scripted model fault fired");
+            let (version, hits) = report.split_first().expect("a reporting command");
+            assert_eq!(*version, 1, "the report's command is of version 1");
+            let hits = u32::from_le_bytes(hits.try_into().expect("four bytes of hits"));
+            assert_eq!(hits, 0, "no frame the peer read holds the canary");
         }
     }
 }
