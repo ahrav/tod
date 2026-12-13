@@ -41,6 +41,14 @@ fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
     let store = Hooked::over(rig.worker_store());
     let visits = Arc::new(Mutex::new(vec![]));
     for src in [&side, &rig.source] {
+        for key in ["held-a", "held-b"] {
+            rig.ports.intake().push(src, arrival(key));
+        }
+        let held = rig.kernel.intake(src, 2).unwrap().stored.len();
+        assert_eq!(
+            held, 2,
+            "two events of the source stand stored before the scan"
+        );
         for key in ["a", "b"] {
             rig.ports.intake().push(src, arrival(key));
         }
@@ -51,10 +59,22 @@ fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
         });
     }
     let mut ports = rig.ports.worker().ports();
-    ports.record_store = store;
+    ports.record_store = store.clone();
     let mut worker = worker(ports, vec![side.clone(), rig.source.clone(), side.clone()]);
-    assert_eq!(worker.take_in().stored, 2);
-    assert_eq!(*locked(&visits), [side, rig.source]);
+    let took = worker.take_in();
+    assert_eq!(took.stored, 2);
+    assert_eq!(
+        took.bound, 2,
+        "each source holds three stored events and binds one, the count of the worker's page"
+    );
+    assert_eq!(*locked(&visits), [side.clone(), rig.source.clone()]);
+    let mut pages = store.page_reads();
+    pages.retain(|(entry, _)| matches!(entry, IndexEntry::PendingSource(_)));
+    assert_eq!(
+        pages,
+        [side, rig.source.clone()].map(|source| (IndexEntry::PendingSource(source), 1)),
+        "the take-in reads one pending page of each source, at the worker's page of one"
+    );
 }
 
 struct FailedAck(Arc<dyn Intake>);
