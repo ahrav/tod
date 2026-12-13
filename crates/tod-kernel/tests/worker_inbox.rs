@@ -1,0 +1,523 @@
+mod support;
+
+use std::sync::{Arc, Mutex};
+use support::{Hooked, Rig, STALE_AFTER_MS, START, arrival, locked, peer_put, wait_on};
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::intake::{Batch, Intake};
+use tod_core::ports::record_store::{
+    CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
+    Transaction, Versioned,
+};
+use tod_core::ports::runner::InMemoryRunner;
+use tod_core::ports::wiring::Ports;
+use tod_core::records::{
+    CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, Key, Position, Scope,
+    SourceCursor, SourceId, TaskId, Timestamp, WaitState, WorkerId,
+};
+use tod_core::verbs::Settlement;
+use tod_kernel::{RunLimits, TakeIn, Worker};
+
+fn worker(ports: Ports, sources: Vec<SourceId>) -> Worker {
+    let limits = RunLimits::new(200, 600_000, PageLimit::new(1).unwrap());
+    Worker::new(ports, Arc::new(InMemoryRunner::default()), sources, limits).unwrap()
+}
+
+fn source(rig: &Rig, name: &str) -> SourceId {
+    let source = SourceId::new(name).unwrap();
+    rig.put(Record::SourceCursor(SourceCursor::new(
+        source.clone(),
+        STALE_AFTER_MS,
+        rig.scope,
+        CompartmentId::of(rig.scope),
+        rig.at(),
+    )));
+    source
+}
+
+#[test]
+fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
+    let rig = Rig::new();
+    let side = source(&rig, "z-side");
+    let store = Hooked::over(rig.worker_store());
+    let visits = Arc::new(Mutex::new(vec![]));
+    for src in [&side, &rig.source] {
+        for key in ["a", "b"] {
+            rig.ports.intake().push(src, arrival(key));
+        }
+        let log = visits.clone();
+        let src = src.clone();
+        store.before_get(Key::SourceCursor(src.clone()), move || {
+            locked(&log).push(src)
+        });
+    }
+    let mut ports = rig.ports.worker().ports();
+    ports.record_store = store;
+    let mut worker = worker(ports, vec![side.clone(), rig.source.clone(), side.clone()]);
+    assert_eq!(worker.take_in().stored, 2);
+    assert_eq!(*locked(&visits), [side, rig.source]);
+}
+
+struct FailedAck(Arc<dyn Intake>);
+
+struct KeyFault {
+    store: Arc<dyn RecordStore>,
+    blocked: Mutex<Vec<Key>>,
+    faults: Mutex<usize>,
+}
+
+macro_rules! forward {
+    ($(fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {$(fn $name(&self, $($arg:$ty),*) -> $ret { self.store.$name($($arg),*) })*};
+}
+
+impl RecordStore for KeyFault {
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        if locked(&self.blocked).contains(key) {
+            *locked(&self.faults) += 1;
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "key unavailable",
+            ))
+        } else {
+            self.store.get(key)
+        }
+    }
+    forward! {
+        fn now() -> Result<Timestamp, PortError>;
+        fn scan(kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
+        fn event_by_delivery(delivery: &DeliveryId) -> Result<Option<Versioned>, PortError>;
+        fn pending_event_summary(source: &SourceId) -> Result<PendingSummary, PortError>;
+        fn pending_events_by_correlation(id: CorrelationId, after: Option<EventId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn open_waits_of_task(task: TaskId, after: Option<CorrelationId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn records_with(index: &IndexEntry, after: Option<&Key>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn records_due(index: DueIndex, through: Timestamp, after: Option<&(Timestamp, Key)>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn commit(tx: Transaction) -> Result<(), CommitError>;
+    }
+}
+
+impl Intake for FailedAck {
+    fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
+        self.0.read(source, after, max)
+    }
+    fn ack(&self, _: &SourceId, _: Position) -> Result<(), PortError> {
+        Err(PortError::new(PortErrorKind::Unavailable, "ack failed"))
+    }
+}
+
+/// `BentPages` applies `Bent` to a single page: the next `PendingSource` read.
+#[derive(Clone, Copy, Debug)]
+enum Bent {
+    Foreign,
+    Handled,
+    Long,
+    Reversed,
+    Inclusive,
+}
+
+/// `cursors` holds the `after` of each `PendingSource` read, in call order.
+struct BentPages {
+    store: Arc<dyn RecordStore>,
+    foreign: Versioned,
+    bend: Mutex<Option<Bent>>,
+    cursors: Mutex<Vec<Option<Key>>>,
+}
+
+impl RecordStore for BentPages {
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        if !matches!(entry, IndexEntry::PendingSource(_)) {
+            return self.store.records_with(entry, after, limit);
+        }
+        locked(&self.cursors).push(after.cloned());
+        let Some(bend) = locked(&self.bend).take() else {
+            return self.store.records_with(entry, after, limit);
+        };
+        let all = self.store.records_with(entry, None, PageLimit::MAX)?;
+        let from = all.iter().position(|row| {
+            let key = row.record().key();
+            after.is_none_or(|after| match bend {
+                Bent::Inclusive => key >= *after,
+                _ => key > *after,
+            })
+        });
+        let len = limit.get() + usize::from(matches!(bend, Bent::Long));
+        let rows = all.into_iter().skip(from.unwrap_or(usize::MAX));
+        let mut page: Vec<Versioned> = rows.take(len).collect();
+        let last = page.last_mut().expect("a bent page holds a row");
+        match bend {
+            Bent::Foreign => *last = self.foreign.clone(),
+            Bent::Handled => {
+                let Record::Event(mut event) = last.record().clone() else {
+                    panic!("a pending page holds events")
+                };
+                event.status = EventStatus::Handled;
+                *last = Versioned::new(Record::Event(event), last.version());
+            }
+            Bent::Reversed => page.reverse(),
+            Bent::Long | Bent::Inclusive => {}
+        }
+        Ok(page)
+    }
+    forward! {
+        fn now() -> Result<Timestamp, PortError>;
+        fn get(key: &Key) -> Result<Option<Versioned>, PortError>;
+        fn scan(kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
+        fn event_by_delivery(delivery: &DeliveryId) -> Result<Option<Versioned>, PortError>;
+        fn pending_event_summary(source: &SourceId) -> Result<PendingSummary, PortError>;
+        fn pending_events_by_correlation(id: CorrelationId, after: Option<EventId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn open_waits_of_task(task: TaskId, after: Option<CorrelationId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn records_due(index: DueIndex, through: Timestamp, after: Option<&(Timestamp, Key)>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn commit(tx: Transaction) -> Result<(), CommitError>;
+    }
+}
+
+#[test]
+fn a_page_outside_the_ports_contract_binds_nothing_and_keeps_the_cursor() {
+    let bends = [
+        Bent::Foreign,
+        Bent::Handled,
+        Bent::Long,
+        Bent::Reversed,
+        Bent::Inclusive,
+    ];
+    for bend in bends {
+        let rig = Rig::new();
+        let side = source(&rig, "side");
+        let plain: Vec<EventId> = (1..=5)
+            .map(|n| {
+                rig.ports.clock().set(Timestamp::from_millis(START + n));
+                rig.take_in(arrival(&format!("plain-{n}")))
+            })
+            .collect();
+        rig.ports.clock().set(Timestamp::from_millis(START + 6));
+        rig.ports.intake().push(&side, arrival("foreign"));
+        let foreign = rig.kernel.intake(&side, 1).unwrap().stored[0];
+        let mut ports = rig.worker_ports().0;
+        let store = Arc::new(BentPages {
+            store: ports.record_store.clone(),
+            foreign: rig.row(&Key::Event(foreign)),
+            bend: Mutex::default(),
+            cursors: Mutex::default(),
+        });
+        ports.record_store = store.clone();
+        let limits = RunLimits::new(200, 600_000, PageLimit::new(2).unwrap());
+        let runner = Arc::new(InMemoryRunner::default());
+        let mut worker = Worker::new(ports, runner, vec![rig.source.clone()], limits).unwrap();
+        assert_eq!(worker.take_in().bound, 2, "{bend:?}: the first page binds");
+        *locked(&store.bend) = Some(bend);
+        let rows = || {
+            let kinds = [RecordKind::Event, RecordKind::Task];
+            kinds.map(|kind| rig.observer().scan(kind).unwrap())
+        };
+        let before = rows();
+        assert_eq!(
+            worker.take_in(),
+            TakeIn::default(),
+            "{bend:?}: the take-in acts on no row of the page"
+        );
+        assert!(locked(&store.bend).is_none(), "{bend:?}: the page was read");
+        assert_eq!(
+            rows(),
+            before,
+            "{bend:?}: every event and task stands as it was"
+        );
+        assert_eq!(
+            worker.take_in().bound,
+            2,
+            "{bend:?}: the page is read again"
+        );
+        let cursor = Some(Key::Event(plain[1]));
+        assert_eq!(
+            *locked(&store.cursors),
+            [None, cursor.clone(), cursor],
+            "{bend:?}: the refused page advances no cursor"
+        );
+        let bound = plain.iter().map(|&id| rig.event(id).task.is_some());
+        assert_eq!(
+            bound.collect::<Vec<_>>(),
+            [true, true, true, true, false],
+            "{bend:?}"
+        );
+        assert_eq!(rig.event(foreign).task, None, "{bend:?}");
+    }
+}
+
+#[test]
+fn lost_ack_counts_the_durable_event_once() {
+    let rig = Rig::new();
+    let mut ports = rig.worker_ports().0;
+    ports.intake = Arc::new(FailedAck(ports.intake));
+    let mut worker = worker(ports, vec![rig.source.clone()]);
+    rig.ports.intake().push(&rig.source, arrival("unacked"));
+    let took = worker.take_in();
+    assert_eq!((took.stored, took.bound), (1, 1));
+    assert_eq!(worker.take_in().stored, 0);
+}
+
+#[test]
+fn peer_binding_after_page_read_counts_only_for_peer() {
+    let rig = Rig::new();
+    let event = rig.take_in(arrival("raced"));
+    let store = Hooked::over(rig.worker_store());
+    let peer = rig.other_worker();
+    store.before_get(Key::Event(event), move || {
+        assert!(peer.bind(event).unwrap().is_some());
+    });
+    let mut ports = rig.ports.worker().ports();
+    ports.record_store = store.clone();
+    assert_eq!(worker(ports, vec![rig.source.clone()]).take_in().bound, 0);
+    assert_eq!(store.ran().before_get, 1);
+}
+
+#[test]
+fn full_pages_after_one_failed_count_revisit_the_paused_event() {
+    let rig = Rig::new();
+    let first = rig.take_in(arrival("first"));
+    let mut scope = Scope::store(rig.at());
+    scope.paused_at = Some(rig.at());
+    rig.put(Record::Scope(scope.clone()));
+    let store = Hooked::over(rig.worker_store());
+    let mut ports = rig.ports.worker().ports();
+    ports.record_store = store.clone();
+    let mut worker = worker(ports, vec![rig.source.clone()]);
+    store.fail_next_read(PortErrorKind::Unavailable);
+    assert_eq!(worker.take_in().bound, 0);
+    assert_eq!(store.ran().read_faults, 1);
+    scope.paused_at = None;
+    rig.put(Record::Scope(scope));
+    for n in 1..=4 {
+        rig.ports.clock().set(Timestamp::from_millis(START + n));
+        rig.take_in(arrival(&format!("later-{n}")));
+        worker.take_in();
+    }
+    assert!(rig.event(first).task.is_some());
+}
+
+#[test]
+fn a_cancelled_task_row_with_half_a_lease_retires_no_event() {
+    let at = Timestamp::from_millis(START);
+    let holder = WorkerId::mint(at, 9).unwrap();
+    for half in [(Some(holder), None), (None, Some(at))] {
+        let rig = Rig::new();
+        let event = rig.take_in(arrival("goal"));
+        let id = rig.kernel.bind(event).unwrap().expect("a new task");
+        rig.kernel.cancel_task(id).unwrap();
+        let mut task = rig.task(id).0;
+        (task.lease_holder, task.lease_expires_at) = half;
+        assert!(!task.is_well_formed(), "{half:?}");
+        rig.put(Record::Task(task.clone()));
+        let mut worker = worker(rig.worker_ports().0, vec![rig.source.clone()]);
+        let pending = rig.row(&Key::Event(event));
+        assert_eq!(worker.take_in().retired, 0, "{half:?}");
+        assert_eq!(
+            rig.row(&Key::Event(event)),
+            pending,
+            "{half:?}: the event stays pending at its version"
+        );
+        (task.lease_holder, task.lease_expires_at) = (Some(holder), Some(at));
+        rig.put(Record::Task(task));
+        assert_eq!(
+            worker.take_in().retired,
+            1,
+            "{half:?}: a cancelled row with both lease fields is evidence"
+        );
+        assert_eq!(rig.event(event).status, EventStatus::Handled, "{half:?}");
+    }
+}
+
+fn hidden_completion(rig: &Rig) -> (SourceId, CorrelationId, EventId, TaskId) {
+    let lease = rig.leased_task("waiting");
+    let other = rig.leased_task("other");
+    let id = rig.correlation();
+    rig.kernel
+        .register_wait(&lease, wait_on(id, START))
+        .unwrap();
+    for n in 0..PageLimit::MAX.get() {
+        rig.take_in(
+            arrival(&format!("wrong-{n}"))
+                .with_correlation_id(id)
+                .with_task(other.task),
+        );
+    }
+    let side = source(rig, "side");
+    rig.ports.clock().set(Timestamp::from_millis(START + 1));
+    rig.ports.intake().push(
+        &side,
+        arrival("right")
+            .with_task(lease.task)
+            .with_correlation_id(id),
+    );
+    let event = rig.kernel.intake(&side, 1).unwrap().stored[0];
+    (side, id, event, other.task)
+}
+
+#[test]
+fn failed_offer_outside_due_lookup_retries_before_timeout() {
+    let rig = Rig::new();
+    let (side, id, _, _) = hidden_completion(&rig);
+    rig.ports.clock().set(Timestamp::from_millis(START + 2));
+    rig.ports.intake().push(&side, arrival("second-page"));
+    rig.kernel.intake(&side, 1).unwrap();
+    assert_eq!(
+        rig.kernel.next_work(PageLimit::MAX).unwrap().due[0].offer,
+        Settlement::Timeout
+    );
+    let store = Hooked::over(rig.worker_store());
+    let wait = Record::Wait(rig.wait(id));
+    let conflicts: Vec<_> = (0..8).map(|_| peer_put(&rig, wait.clone())).collect();
+    let hooks = store.clone();
+    store.before_get(Key::Wait(id), move || {
+        for conflict in conflicts {
+            hooks.before_commit(conflict);
+        }
+    });
+    let mut ports = rig.ports.worker().ports();
+    ports.record_store = store.clone();
+    let mut worker = worker(ports, vec![side]);
+    let first = worker.take_in();
+    assert_eq!(store.ran().before_commit, 8);
+    assert_eq!(
+        (first.offered, first.settled, rig.wait(id).state),
+        (1, 0, WaitState::Open)
+    );
+    let next = worker.take_in();
+    assert_eq!(
+        (next.offered, next.settled, rig.wait(id).state),
+        (1, 1, WaitState::Completed)
+    );
+}
+
+#[test]
+fn repeated_completion_fault_leaves_other_work_running() {
+    for fail_bind in [false, true] {
+        let rig = Rig::new();
+        let (side, id, completion, cancelled) = hidden_completion(&rig);
+        let independent = rig.leased_task("independent");
+        let due = rig.correlation();
+        rig.kernel
+            .register_wait(&independent, wait_on(due, START + 1))
+            .unwrap();
+        rig.ports
+            .record_store()
+            .set(Timestamp::from_millis(START + 1));
+        rig.kernel.cancel_task(cancelled).unwrap();
+        let mut ports = rig.worker_ports().0;
+        let store = Arc::new(KeyFault {
+            store: ports.record_store.clone(),
+            blocked: Mutex::default(),
+            faults: Mutex::default(),
+        });
+        ports.record_store = store.clone();
+        let mut worker = worker(ports, vec![side.clone()]);
+        let mut later = vec![];
+        for (n, arrival) in [
+            arrival("ordinary"),
+            arrival("cancelled").with_task(cancelled),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rig.ports
+                .clock()
+                .set(Timestamp::from_millis(START + 2 + n as u64));
+            rig.ports.intake().push(&side, arrival);
+            later.push(rig.kernel.intake(&side, 1).unwrap().stored[0]);
+        }
+        let key = if fail_bind {
+            Key::Event(completion)
+        } else {
+            Key::Wait(id)
+        };
+        locked(&store.blocked).push(key);
+        for _ in 1..=8 {
+            worker.take_in();
+            assert_eq!(rig.wait(id).state, WaitState::Open);
+        }
+        assert!(*locked(&store.faults) > 1);
+        assert!(rig.event(later[0]).task.is_some());
+        assert_eq!(rig.event(later[1]).status, EventStatus::Handled);
+        assert_eq!(rig.wait(due).state, WaitState::TimedOut);
+        locked(&store.blocked).clear();
+        for _ in 0..4 {
+            worker.take_in();
+        }
+        assert_eq!(rig.wait(id).state, WaitState::Completed);
+    }
+}
+
+#[test]
+fn fresh_worker_finishes_a_correlation_walk_before_timing_out() {
+    for matches in [true, false] {
+        let rig = Rig::new();
+        let (_, id, completion, other) = hidden_completion(&rig);
+        if !matches {
+            let mut row = rig.event(completion);
+            row.task = Some(other);
+            rig.put(Record::Event(row));
+        }
+        let mut worker = worker(rig.worker_ports().0, vec![]);
+        assert_eq!(worker.take_in().settled, 0);
+        assert_eq!(rig.wait(id).state, WaitState::Open);
+        assert_eq!(worker.take_in().settled, 1);
+        assert_eq!(
+            rig.wait(id).state,
+            if matches {
+                WaitState::Completed
+            } else {
+                WaitState::TimedOut
+            }
+        );
+    }
+}
+
+#[test]
+fn observed_completion_behind_the_correlation_cursor_invalidates_the_walk() {
+    let rig = Rig::new();
+    let (side, id, high, wrong_task) = hidden_completion(&rig);
+    let mut high = rig.event(high);
+    let owner = high.task.unwrap();
+    high.task = Some(wrong_task);
+    rig.put(Record::Event(high));
+    let first = rig
+        .worker_store()
+        .pending_events_by_correlation(id, None, PageLimit::MAX)
+        .unwrap();
+    let Record::Event(mut low) = first[0].record().clone() else {
+        panic!("pending event")
+    };
+    let earlier = low.id;
+    let store = Hooked::over(rig.worker_store());
+    let mut ports = rig.ports.worker().ports();
+    ports.record_store = store.clone();
+    let mut worker = worker(ports, vec![side.clone()]);
+    store.fail_read_of(
+        IndexEntry::PendingSource(side.clone()),
+        PortErrorKind::Unavailable,
+    );
+    assert_eq!(worker.take_in().settled, 0);
+    low.task = Some(owner);
+    low.delivery_id = DeliveryId::new(side.clone(), low.delivery_id.key().clone());
+    rig.put(Record::Event(low));
+    let wait = Record::Wait(rig.wait(id));
+    let conflicts: Vec<_> = (0..8).map(|_| peer_put(&rig, wait.clone())).collect();
+    let hooks = store.clone();
+    store.before_get(Key::Wait(id), move || {
+        for conflict in conflicts {
+            hooks.before_commit(conflict);
+        }
+    });
+    assert_eq!(worker.take_in().settled, 0);
+    assert_eq!(store.ran().before_commit, 8);
+    for _ in 0..4 {
+        store.fail_read_of(
+            IndexEntry::PendingSource(side.clone()),
+            PortErrorKind::Unavailable,
+        );
+        worker.take_in();
+    }
+    assert_eq!(rig.wait(id).state, WaitState::Completed);
+    assert_eq!(rig.event(earlier).status, EventStatus::Handled);
+}

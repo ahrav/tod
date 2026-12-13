@@ -83,6 +83,12 @@ fn the_onset_is_the_id_s_time() {
         assert_eq!(one[6..], other[6..], "{first:?} keeps its draw");
         let time = NoteId::mint(at(ONSET), 0).unwrap().to_bytes();
         assert_eq!(time[..6], one[..6], "{first:?} carries its onset");
+        let next = NoteId::mint(later, 0).unwrap().to_bytes();
+        assert_eq!(
+            next[..6],
+            other[..6],
+            "{second:?} carries its onset to the millisecond"
+        );
     }
 }
 

@@ -45,6 +45,9 @@ mod spend;
 mod tasks;
 mod tools;
 mod trace;
+mod worker;
+
+pub use worker::{EndCause, PassKind, RequestKind, RunLimits, TakeIn, Turn, Worker, WorkerPass};
 
 pub use operator::{FleetStatus, SourceState, SourceStatus, StandingAlert};
 
@@ -109,7 +112,7 @@ pub enum KernelError {
     /// operation that would leave fewer than three is refused the same way. An alert whose onset passes the
     /// time range of an id is refused by `raise_alerts` with no record committed.
     OutOfRange,
-    /// The token matches, but the task has yet to receive its first lease.
+    /// The task has at most one of `lease_holder` and `lease_expires_at` set.
     NotLeased,
     Trace(TraceError),
 }
@@ -453,35 +456,52 @@ mod tests {
 
     #[test]
     fn a_failed_read_stores_the_kind_and_the_detail_the_port_returned() {
-        let ports = InMemoryPorts::new(0);
-        let at = Timestamp::from_millis(5_000);
-        ports.record_store().set(at);
-        let source = SourceId::new("ci").unwrap();
-        let scope = ScopeId::mint(at, 3).expect("a time inside the 48-bit range");
-        let cursor = SourceCursor::new(source.clone(), 1_000, scope, CompartmentId::of(scope), at);
-        let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
-        assert_eq!(ports.record_store().commit(put), Ok(()));
-        let error = PortError::new(PortErrorKind::OutcomeUnknown, "the read timed out");
-        let mut wired = ports.ports();
-        wired.intake = Arc::new(Armed(error.clone()));
-        let kernel = Kernel::new(wired, WorkerId::mint(at, 1).unwrap());
-        assert_eq!(
-            kernel.intake(&source, 8),
-            Err(KernelError::SourceUnreadable)
-        );
-        let row = ports
-            .record_store()
-            .get(&Key::SourceCursor(source))
-            .unwrap();
-        let Some(Record::SourceCursor(stored)) = row.map(Versioned::into_record) else {
-            panic!("the cursor stands");
-        };
-        let failure = stored.last_failure.expect("a stored failure");
-        assert_eq!(
-            (failure.reason().kind(), failure.reason().detail()),
-            (error.kind(), error.detail())
-        );
-        assert_eq!(failure.at(), at);
+        let kinds = [
+            PortErrorKind::Unavailable,
+            PortErrorKind::Refused,
+            PortErrorKind::OutcomeUnknown,
+        ];
+        let long = "the read timed out; ".repeat(PortError::MAX_DETAIL_LEN);
+        let details = ["the read timed out", &long[..PortError::MAX_DETAIL_LEN]];
+        for (kind, detail) in kinds
+            .into_iter()
+            .flat_map(|kind| details.map(|detail| (kind, detail)))
+        {
+            let ports = InMemoryPorts::new(0);
+            let created = Timestamp::from_millis(5_000);
+            ports.record_store().set(created);
+            let source = SourceId::new("ci").unwrap();
+            let scope = ScopeId::mint(created, 3).expect("a time inside the 48-bit range");
+            let compartment = CompartmentId::of(scope);
+            let cursor = SourceCursor::new(source.clone(), 1_000, scope, compartment, created);
+            let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+            assert_eq!(ports.record_store().commit(put), Ok(()));
+            ports.record_store().advance(7);
+            let at = Timestamp::from_millis(5_007);
+            let error = PortError::new(kind, detail);
+            assert_eq!(error.detail(), detail, "the port's detail fits whole");
+            let mut wired = ports.ports();
+            wired.intake = Arc::new(Armed(error.clone()));
+            let kernel = Kernel::new(wired, WorkerId::mint(at, 1).unwrap());
+            assert_eq!(
+                kernel.intake(&source, 8),
+                Err(KernelError::SourceUnreadable)
+            );
+            let row = ports
+                .record_store()
+                .get(&Key::SourceCursor(source))
+                .unwrap();
+            let Some(Record::SourceCursor(stored)) = row.map(Versioned::into_record) else {
+                panic!("the cursor stands");
+            };
+            let failure = stored.last_failure.expect("a stored failure");
+            assert_eq!(
+                (failure.reason().kind(), failure.reason().detail()),
+                (error.kind(), error.detail()),
+                "{kind:?}"
+            );
+            assert_eq!(failure.at(), at, "{kind:?}: the store's time of the read");
+        }
     }
 
     #[test]
