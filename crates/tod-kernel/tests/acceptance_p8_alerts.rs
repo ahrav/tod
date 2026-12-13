@@ -42,6 +42,7 @@ struct CountedBlobs {
     inner: Arc<dyn BlobStore>,
     puts: AtomicUsize,
     fail_at: AtomicUsize,
+    after_get: Mutex<Option<Hook>>,
 }
 
 impl BlobStore for CountedBlobs {
@@ -61,7 +62,11 @@ impl BlobStore for CountedBlobs {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
-        self.inner.get(compartment, hash)
+        let bytes = self.inner.get(compartment, hash)?;
+        if let Some(hook) = locked(&self.after_get).take() {
+            hook();
+        }
+        Ok(bytes)
     }
 }
 
@@ -86,6 +91,7 @@ impl World {
             inner: ports.blob_store.clone(),
             puts: AtomicUsize::new(0),
             fail_at: AtomicUsize::new(0),
+            after_get: Mutex::default(),
         });
         ports.entropy = entropy.clone();
         ports.blob_store = blobs.clone();
@@ -2065,6 +2071,26 @@ mod acceptance {
                     assert_eq!(sent, Err(KernelError::TooLarge), "61 scopes");
                     assert_eq!(world.operation(operation), before);
                     assert_eq!(world.rig.destination.log(), log, "no destination call");
+                    let mut dispatched = world.rig.operation(operation);
+                    dispatched.state = OperationState::Dispatched;
+                    world.rig.put(Record::Operation(dispatched));
+                    let before = world.operation(operation);
+                    let attempts = world.store.commit_attempts().len();
+                    *locked(&world.blobs.after_get) =
+                        Some(Box::new(world.pause_hook(ScopeId::STORE)));
+                    let resend = world.kernel().dispatch(&lease, operation);
+                    assert_eq!(
+                        world.rig.destination.calls(),
+                        [("lookup", operation, vec![])]
+                    );
+                    assert_eq!(resend, Err(KernelError::Contended));
+                    assert_eq!(world.store.commit_attempts().len(), attempts);
+                    assert_eq!(world.operation(operation), before);
+                    assert_eq!(world.kernel().dispatch(&lease, operation), Err(PUBLISH));
+                    assert_eq!(
+                        world.rig.destination.calls(),
+                        [("lookup", operation, vec![])]
+                    );
                 }
             }
 

@@ -410,6 +410,34 @@ fn an_interrupted_read_leaves_the_handle_usable() {
     remove(&dir);
 }
 
+#[test]
+fn a_newer_body_is_refused_only_if_its_key_decodes() {
+    let dir = fresh("newer-body-key");
+    let peer = Connection::open(dir.join(FILE_NAME)).expect("open the fixture");
+    let mut body = tod_core::records::encode(&subject(1)).expect("encode the fixture");
+    assert_eq!(body[0], 1);
+    body[0] = 2;
+    assert_eq!(peer.execute("UPDATE record SET body = ?1", [body]), Ok(1));
+    let (store, _) = adopt(&dir, clock());
+    let scan = || {
+        store
+            .scan(RecordKind::Subject)
+            .expect_err("a newer body")
+            .kind()
+    };
+    assert_eq!(scan(), PortErrorKind::Refused);
+    assert_eq!(store.fault(), None);
+
+    assert_eq!(peer.execute("UPDATE record SET key = x'01'", []), Ok(1));
+    assert_eq!(scan(), PortErrorKind::Unavailable);
+    assert_eq!(
+        fault_of(&store).map(|(phase, class, _)| (phase, class)),
+        Some((Phase::Read, ErrorClass::Corrupt))
+    );
+    drop((peer, store));
+    remove(&dir);
+}
+
 /// A cursor row whose stored key is zero-length answers the first page of `Source`, and the page behind a cursor of
 /// an earlier kind, as damage: `Unavailable` with the handle quarantined, the reply `scan` gives the same row.
 #[test]

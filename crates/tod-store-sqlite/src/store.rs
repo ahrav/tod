@@ -412,15 +412,16 @@ enum Wanted<'a> {
     Due(DueIndex),
 }
 
-/// Decodes a row's body as `kind` from the engine's bytes and checks that the record's key equals the row's key,
-/// that its version is 1 or more and that it holds the `wanted` entry. A body above the binary's level is
-/// `Refused` with both numbers.
+/// The reader classifies a malformed key as damage at any body level. With a valid key, the reader refuses a
+/// body whose level exceeds the supported level and reports the stored and supported levels. A decoded record
+/// must match the key and the selected entry, and its row version must be positive.
 fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versioned, Bad> {
     let cells = (row.get_ref(0), row.get_ref(1), row.get_ref(2));
     let (Ok(ValueRef::Blob(key)), Ok(ValueRef::Integer(version)), Ok(ValueRef::Blob(body))) = cells
     else {
         return Err(Bad::Damaged);
     };
+    let key = Key::from_bytes(kind, key).map_err(|_| Bad::Damaged)?;
     let record = match decode(kind, body) {
         Ok(record) => record,
         Err(FormError::NewerThanReader { stored, reader, .. }) => {
@@ -434,7 +435,7 @@ fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versio
         }
         Err(_) => return Err(Bad::Damaged),
     };
-    let version = positive(version);
+    let version = positive(version).ok_or(Bad::Damaged)?;
     let held = match wanted {
         Wanted::Any => true,
         Wanted::Entry(entry) => index_entries(&record).contains(entry),
@@ -443,11 +444,10 @@ fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versio
             index.time_of(&record) == Some(at)
         }
     };
-    match (Key::from_bytes(kind, key), version) {
-        (Ok(key), Some(version)) if key == record.key() && held => {
-            Ok(Versioned::new(record, version))
-        }
-        _ => Err(Bad::Damaged),
+    if key == record.key() && held {
+        Ok(Versioned::new(record, version))
+    } else {
+        Err(Bad::Damaged)
     }
 }
 
@@ -596,6 +596,10 @@ fn limit(limit: PageLimit) -> i64 {
 }
 
 impl RecordStore for SqliteStore {
+    fn max_version(&self) -> u64 {
+        i64::MAX as u64
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         Self::now(self)
     }

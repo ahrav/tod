@@ -172,6 +172,10 @@ impl NoScan {
 }
 
 impl RecordStore for NoScan {
+    fn max_version(&self) -> u64 {
+        self.0.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.0.now()
     }
@@ -1536,8 +1540,59 @@ mod acceptance {
             case.remove(&[scope]);
         }
 
+        fn sqlite_pause_leaves_a_version_for_resume() {
+            let mut case = Case::new("pause-version");
+            for remaining in [1, 0, 2] {
+                let (root, stores) = case.stores(&format!("remaining-{remaining}"));
+                let scope = Scope::store(stores.records.now().unwrap());
+                put(&stores.records, vec![Record::Scope(scope.clone())]);
+                let version = i64::MAX - remaining;
+                let db = root.join(stores::RECORDS).join(tod_store_sqlite::FILE_NAME);
+                let db = rusqlite::Connection::open(db).unwrap();
+                assert_eq!(
+                    db.execute("UPDATE record SET version = ?1", [version])
+                        .unwrap(),
+                    1
+                );
+                drop(db);
+
+                let key = Key::Scope(ScopeId::STORE);
+                let (exit, out, err) = Case::run(&root, "pause", None);
+                if remaining < 2 {
+                    assert_eq!(exit, 1, "pause with {remaining} versions left: {out}{err}");
+                    assert!(out.is_empty());
+                    assert_eq!(
+                        err,
+                        "tod pause: the store's scope has no version left for its resume\n"
+                    );
+                    let hash =
+                        ContentHash::of(tod_core::records::AlertKind::Pause.text().as_bytes());
+                    assert_eq!(stores.blobs.get(scope.compartment, &hash).unwrap(), None);
+                    assert!(notes(&stores.records).is_empty());
+                    assert_eq!(
+                        record(&stores.records, key, as_scope),
+                        (scope, version as u64)
+                    );
+                } else {
+                    assert_eq!(exit, 0, "{err}");
+                    let (paused, version) = record(&stores.records, key.clone(), as_scope);
+                    assert!(paused.paused_at.is_some());
+                    assert_eq!(version, i64::MAX as u64 - 1);
+                    assert_eq!(notes(&stores.records).len(), 1);
+                    let (exit, _, err) = Case::run(&root, "resume", None);
+                    assert_eq!(exit, 0, "{err}");
+                    assert_eq!(
+                        record(&stores.records, key, as_scope),
+                        (scope, i64::MAX as u64)
+                    );
+                }
+            }
+            case.remove(&[]);
+        }
+
         #[test]
         fn pause_status_and_resume() {
+            sqlite_pause_leaves_a_version_for_resume();
             let mut stream = Stream::new("pause_status_and_resume");
             let pending = stream.between(1, 3);
             let back = stream.between(2 * HOUR, 12 * HOUR);

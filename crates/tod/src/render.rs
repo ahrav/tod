@@ -22,10 +22,6 @@ fn dash(value: Option<impl ToString>) -> String {
     value.map_or_else(|| "-".to_owned(), |value| value.to_string())
 }
 
-fn time(at: Option<Timestamp>) -> String {
-    dash(at.map(Timestamp::as_millis))
-}
-
 fn age(at: Timestamp, then: Option<Timestamp>) -> String {
     dash(then.map(|then| at.as_millis().saturating_sub(then.as_millis())))
 }
@@ -37,7 +33,7 @@ pub fn header(at: Timestamp, paused_at: Option<Timestamp>, sources: Option<usize
     format!(
         "status at_ms={} paused={paused} paused_at_ms={} sources={sources}",
         at.as_millis(),
-        time(paused_at)
+        dash(paused_at.map(Timestamp::as_millis))
     )
 }
 

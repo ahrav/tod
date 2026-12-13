@@ -869,22 +869,8 @@ fn crowd(mint: &mut Mint, owner: TaskId, matches: usize) -> Vec<Record> {
     records
 }
 
-/// Every key under `entry`, in the read's order.
-fn keys_under(store: &dyn RecordStore, entry: &IndexEntry) -> Vec<Key> {
-    let mut keys: Vec<Key> = Vec::new();
-    loop {
-        let page = store
-            .records_with(entry, keys.last(), PageLimit::MAX)
-            .expect("a page answers");
-        if page.is_empty() {
-            return keys;
-        }
-        keys.extend(page.iter().map(|row| row.record().key()));
-    }
-}
-
-/// The crowded entries of `owner`, each with the key that stands `TAIL` rows before its last in `store`.
-fn deep_cursors(store: &dyn RecordStore, owner: TaskId, matches: usize) -> Vec<(IndexEntry, Key)> {
+/// Every fixture record of an entry's kind holds that entry, and all due times within each kind match.
+fn deep_cursors(records: &[Record], owner: TaskId, matches: usize) -> Vec<(IndexEntry, Key)> {
     let entries = [
         IndexEntry::OperationTask(owner),
         IndexEntry::WaitTask(owner),
@@ -893,7 +879,12 @@ fn deep_cursors(store: &dyn RecordStore, owner: TaskId, matches: usize) -> Vec<(
         IndexEntry::Source,
     ];
     let cursor = |entry: IndexEntry| {
-        let keys = keys_under(store, &entry);
+        let mut keys: Vec<_> = records
+            .iter()
+            .filter(|record| record.kind() == entry.kind())
+            .map(Record::key)
+            .collect();
+        keys.sort_unstable();
         assert_eq!(keys.len(), matches, "{entry:?} holds every crowded record");
         let cursor = keys[keys.len() - TAIL - 1].clone();
         (entry, cursor)
@@ -963,7 +954,7 @@ fn a_page_costs_alike_after_ten_times_the_matching_rows() {
             }
         }
         drop(store);
-        let entries = deep_cursors(&memory, owner, matches);
+        let entries = deep_cursors(&records, owner, matches);
         let expected = crowded_reads(&memory, &entries, || {});
         assert_eq!(expected.len(), 14, "two pages of seven reads");
         assert!(

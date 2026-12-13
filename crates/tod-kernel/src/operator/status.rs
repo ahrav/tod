@@ -131,18 +131,14 @@ impl Kernel {
             // `pause` in the package `tod` commits a pause at the version it read plus one, and `resume`
             // clears it in a further commit, so a standing pause sits one version past the `expected` its id
             // took. A writer of the store's scope keeps that rule while the pause stands.
-            let expected = version.saturating_sub(1);
-            let scope = ScopeId::STORE;
             alerts.push(Alert::Pause {
-                scope,
+                scope: ScopeId::STORE,
                 onset,
-                expected,
+                expected: version.saturating_sub(1),
             });
         }
-        let cursors = self
-            .holding_as(&IndexEntry::Source, |(cursor, _): (SourceCursor, u64)| {
-                cursor
-            })?;
+        let cursors: Vec<SourceCursor> =
+            self.holding_as(&IndexEntry::Source, |(cursor, _)| cursor)?;
         let mut sources = Vec::with_capacity(cursors.len());
         for mut cursor in cursors {
             let health = self.intake_health(&cursor.source)?;
