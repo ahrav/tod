@@ -279,6 +279,46 @@ fn a_two_row_task_whose_open_row_is_passed_is_set_aside_and_not_claimed() {
 }
 
 #[test]
+fn a_write_with_the_same_id_at_another_destination_leaves_the_row_passed() {
+    use tod_core::ports::destination::Destination;
+
+    let rig = rig();
+    let mut slot = rig.slot(A, 0);
+    let (work, task) = planned(&rig, &mut slot);
+    assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
+    grant_delivery(&rig, Grant::FailBefore);
+    assert_eq!(
+        step_and_dispatch(&rig, &mut slot, task),
+        OperationState::Unknown
+    );
+
+    let world = &rig.shared.world;
+    let mut other = world
+        .task_operations(task)
+        .pop()
+        .expect("the stored operation");
+    assert_eq!(other.destination, to(0));
+    other.destination = to(1);
+    world
+        .host()
+        .destination()
+        .deliver(&other, b"x")
+        .expect("a held write");
+    let snapshot = world.snapshot();
+    assert_eq!(
+        snapshot.destinations()[&to(1)].writes[0].operation,
+        other.id
+    );
+    assert_eq!(
+        rows(&snapshot, snapshot.task(task).unwrap(), &work.tasks[0]),
+        [RowState::Passed]
+    );
+    assert_eq!(finish(&mut slot, &work), Ok(Did::Acted));
+    assert!(slot.lease().is_none());
+    assert_eq!(world.task(task).unwrap().state, TaskState::Running);
+}
+
+#[test]
 fn a_row_reads_the_held_write_of_its_own_destination() {
     let rig = rig();
     let mut slot = rig.slot(A, 0);

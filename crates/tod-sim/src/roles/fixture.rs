@@ -1,6 +1,7 @@
+use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore};
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
 use tod_core::records::{
-    DeliveryId, DeliveryKey, EffectKind, OperationId, OperationState, TaskId, Timestamp,
+    DeliveryId, DeliveryKey, EffectKind, Key, OperationId, OperationState, TaskId, Timestamp,
 };
 use tod_core::verbs::{EffectRequest, Step, StepEnd};
 use tod_kernel::KernelError;
@@ -65,25 +66,28 @@ pub(crate) fn step_to(
     task: TaskId,
     ordinal: usize,
 ) -> OperationId {
-    let snapshot = rig.shared.world.snapshot();
-    let mut events = snapshot.events();
-    let unhandled = |event: &&tod_core::records::Event| {
-        event.task == Some(task) && event.status == tod_core::records::EventStatus::Pending
+    let store = rig.shared.world.host().record_store();
+    let one = PageLimit::new(1).expect("a nonempty page");
+    let mut events = store
+        .records_with(&IndexEntry::PendingEventTask(task), None, one)
+        .expect("a read");
+    let Record::Event(event) = events.pop().expect("a pending event").into_record() else {
+        panic!("the task's pending event")
     };
-    let event = events.find(unhandled).expect("an event").id;
     let request = EffectRequest::new(
         EffectKind::new("send").expect("a label"),
         to(ordinal),
         b"x".to_vec(),
     );
-    let step = Step::new(vec![event], Vec::new(), vec![request], StepEnd::Continue);
+    let step = Step::new(vec![event.id], Vec::new(), vec![request], StepEnd::Continue);
     let verb = step_verb(&step);
     let stepped = fenced(slot, verb, |kernel, lease| kernel.commit_step(lease, step));
     assert_eq!(stepped, Some(Ok(())));
-    let snapshot = rig.shared.world.snapshot();
-    snapshot
-        .operations()
-        .find(|held| held.task == task && held.destination == to(ordinal))
+    rig.shared
+        .world
+        .task_operations(task)
+        .into_iter()
+        .find(|held| held.destination == to(ordinal))
         .expect("the intent")
         .id
 }
@@ -98,15 +102,17 @@ pub(crate) fn step_and_dispatch_to(
     let sent = fenced(slot, Verb::Dispatch(operation), |kernel, lease| {
         kernel.dispatch(lease, operation)
     });
-    let snapshot = rig.shared.world.snapshot();
-    let stored = snapshot.operations().find(|held| held.id == operation);
-    let state = stored.expect("the stored operation").state;
-    let held = &snapshot.destinations()[&to(ordinal)].writes;
-    let written = held.iter().any(|write| write.operation == operation);
+    let Some(Record::Operation(stored)) = rig.shared.world.read(&Key::Operation(operation)) else {
+        panic!("the stored operation")
+    };
+    let state = stored.state;
     match state {
         OperationState::Confirmed => {
             assert_eq!(sent, Some(Ok(OperationState::Confirmed)));
-            assert!(written, "a confirmed send holds its write");
+            assert!(
+                rig.shared.world.holds_write(&stored),
+                "a confirmed send holds its write"
+            );
         }
         OperationState::Unknown => assert!(
             matches!(
