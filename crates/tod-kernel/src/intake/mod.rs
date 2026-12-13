@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::COMMIT_BOUND;
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::records::{
@@ -9,6 +10,13 @@ use tod_core::records::{
 use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
 
 use crate::{Kernel, KernelError, Plan, unavailable};
+
+/// The detail of the `Refused` failure that a refused arrival leaves on its source's cursor.
+const REFUSAL: &str = "the arrival is too large to store or to bind";
+
+/// `Unread` carries the failure and the observed cursor version for `store_failure`, and the error that
+/// `intake_chunk` returns.
+type Unread = (IntakeFailure, u64, KernelError);
 
 impl Kernel {
     /// Takes up to `max` arrivals in chunks of at most `COMMIT_BOUND`. Each chunk is one read after the stored
@@ -20,7 +28,8 @@ impl Kernel {
     /// acknowledgement or a later chunk fails; it returns an error only where its outcome holds no stored id and
     /// no duplicate.
     ///
-    /// See `docs/decisions/171-intake-returns-every-chunk-it-knows-committed.md` for the `intake` contract.
+    /// See `docs/decisions/171-intake-returns-every-chunk-it-knows-committed.md` for the `intake` contract, and
+    /// `docs/decisions/173-a-refused-arrival-is-a-stored-failure-and-its-prefix-is-take.md` for a refused arrival.
     pub fn intake(&self, source: &SourceId, max: usize) -> Result<IntakeOutcome, KernelError> {
         let mut outcome = IntakeOutcome::new(Vec::new(), 0, Position::START);
         let mut remaining = max;
@@ -41,18 +50,20 @@ impl Kernel {
     }
 
     /// A committed chunk joins `outcome` ahead of its acknowledgement, so a chunk whose acknowledgement fails
-    /// stays in the call's answer.
+    /// stays in `outcome`. If `take_chunk` reports a failure, `intake_chunk` passes the failure and the observed
+    /// cursor version to `store_failure`; once that storing succeeds, `intake_chunk` returns the failure's error
+    /// before any acknowledgement.
     fn intake_chunk(
         &self,
         source: &SourceId,
-        chunk: usize,
+        mut chunk: usize,
         outcome: &mut IntakeOutcome,
     ) -> Result<usize, KernelError> {
-        let taken = match self.attempt(|| self.take_chunk(source, chunk))? {
+        let taken = match self.attempt(|| self.take_chunk(source, &mut chunk))? {
             Ok(taken) => taken,
-            Err((failure, seen)) => {
+            Err((failure, seen, answer)) => {
                 self.attempt(|| self.store_failure(source, &failure, seen))?;
-                return Err(KernelError::SourceUnreadable);
+                return Err(answer);
             }
         };
         let consumed = taken.stored.len() + taken.duplicates;
@@ -69,25 +80,26 @@ impl Kernel {
     /// One read of at most `chunk` arrivals and the commit that stores them, with what the chunk stored. The
     /// check carries a store reading taken when the read returned, and the new events one taken after their
     /// payloads were stored. A failed read plans no commit and gives the failure, with the store's time after
-    /// the read returned and the cursor version read after it. An unbound arrival whose event would pass
-    /// `MAX_BODY_LEN` once a task is bound to it ends the call with `TooLarge` before the commit.
-    #[expect(
-        clippy::type_complexity,
-        reason = "a chunk's plan holds its outcome or its failure, and is matched at once"
-    )]
+    /// the read returned and the cursor version read after it.
+    ///
+    /// `take_chunk` checks pending events with `admissible` in arrival order until the first refusal. For the
+    /// first refused arrival at index `nth` of the read, when `nth > 0`, `take_chunk` sets `chunk` to `nth` and
+    /// returns `Plan::Retry` to read the prefix again. When `nth == 0`, the plan pairs a `Refused` cursor failure
+    /// with `KernelError::TooLarge`.
     fn take_chunk(
         &self,
         source: &SourceId,
-        chunk: usize,
-    ) -> Result<Plan<Result<IntakeOutcome, (IntakeFailure, u64)>>, KernelError> {
+        chunk: &mut usize,
+    ) -> Result<Plan<Result<IntakeOutcome, Unread>>, KernelError> {
         let key = Key::SourceCursor(source.clone());
         let (mut cursor, version) = self.fetch::<SourceCursor>(key.clone())?;
-        let batch = match self.ports.intake.read(source, cursor.position, chunk) {
+        let batch = match self.ports.intake.read(source, cursor.position, *chunk) {
             Ok(batch) => batch,
             Err(reason) => {
                 let failure = IntakeFailure::new(self.now()?, reason);
                 let (_, seen) = self.fetch::<SourceCursor>(key)?;
-                return Ok(Plan::Done(Err((failure, seen))));
+                let answer = KernelError::SourceUnreadable;
+                return Ok(Plan::Done(Err((failure, seen, answer))));
             }
         };
         let checked_at = self.now()?;
@@ -98,24 +110,24 @@ impl Kernel {
         let mut seen = BTreeSet::new();
         let mut witnesses = Vec::new();
         let mut pending = Vec::new();
-        for arrival in batch.arrivals() {
+        for (nth, arrival) in batch.arrivals().iter().enumerate() {
             if !seen.insert(arrival.key()) {
                 continue;
             }
             match self.witness(source, arrival.key())? {
                 Some(witness) => witnesses.push(witness),
-                None => pending.push(arrival),
+                None => pending.push((nth, arrival)),
             }
         }
         let duplicates = batch.arrivals().len() - pending.len();
         let mut new = Vec::with_capacity(pending.len());
-        for arrival in pending {
+        for (nth, arrival) in pending {
             let payload = self
                 .ports
                 .blob_store
                 .put(cursor.compartment, arrival.payload())
                 .map_err(unavailable)?;
-            new.push((self.mint(EventId::mint)?, payload, arrival));
+            new.push((nth, self.mint(EventId::mint)?, payload, arrival));
         }
         let now = self.now()?;
         let mut transaction = Transaction::new();
@@ -123,7 +135,7 @@ impl Kernel {
             transaction = transaction.check(key, Expect::Version(version));
         }
         let mut stored = Vec::new();
-        for (id, payload, arrival) in new {
+        for (nth, id, payload, arrival) in new {
             let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
             let kind = arrival.kind().clone();
             let (scope, compartment) = (cursor.scope, cursor.compartment);
@@ -131,15 +143,25 @@ impl Kernel {
             event.subjects = arrival.subjects().to_vec();
             event.task = arrival.task();
             event.correlation_id = arrival.correlation_id();
-            if event.task.is_none() {
-                bindable(&event)?;
+            if !admissible(&event)? {
+                if nth > 0 {
+                    *chunk = nth;
+                    return Ok(Plan::Retry);
+                }
+                let reason = PortError::new(PortErrorKind::Refused, REFUSAL);
+                let (_, seen) = self.fetch::<SourceCursor>(key)?;
+                let refused = (IntakeFailure::new(now, reason), seen, KernelError::TooLarge);
+                return Ok(Plan::Done(Err(refused)));
             }
             transaction = transaction.put(Record::Event(event), Expect::Absent);
             stored.push(id);
         }
         cursor.position = batch.position();
         cursor.checked_at = Some(checked_at);
-        cursor.last_failure = None;
+        // A zero `chunk` preserves a stored refusal.
+        if *chunk > 0 || !cursor.last_failure.as_ref().is_some_and(refusal) {
+            cursor.last_failure = None;
+        }
         let transaction = transaction.put(Record::SourceCursor(cursor), Expect::Version(version));
         let taken = IntakeOutcome::new(stored, duplicates, batch.position());
         Ok(Plan::Commit(transaction, Ok(taken)))
@@ -239,15 +261,18 @@ impl Kernel {
     }
 }
 
-/// An unbound event leaves room for the task that `register_wait`, a step's new wait, `settle_wait` or `bind`
-/// sets on it: with a task bound, its body still fits `MAX_BODY_LEN`, so every binder's put of it is valid. An
-/// event without that room gives `TooLarge`, the answer of a chunk whose commit holds a body past the limit.
-fn bindable(event: &Event) -> Result<(), KernelError> {
+/// `true` where `event` fits `MAX_BODY_LEN` with a task bound in place of a `None` task, so the chunk's commit
+/// can store the event within the size limit, as can `register_wait`, a step's new wait, `settle_wait` and `bind`
+/// after binding a task.
+fn admissible(event: &Event) -> Result<bool, KernelError> {
     let mut bound = event.clone();
     // Every task id encodes in 16 bytes, so this one stands for the task any binder sets.
     let any = TaskId::mint(Timestamp::from_millis(0), 0).ok_or(KernelError::OutOfRange)?;
-    bound.task = Some(any);
-    encode(&Record::Event(bound))
-        .map(drop)
-        .map_err(|_| KernelError::TooLarge)
+    bound.task.get_or_insert(any);
+    Ok(encode(&Record::Event(bound)).is_ok())
+}
+
+fn refusal(failure: &IntakeFailure) -> bool {
+    let reason = failure.reason();
+    reason.kind() == PortErrorKind::Refused && reason.detail() == REFUSAL
 }

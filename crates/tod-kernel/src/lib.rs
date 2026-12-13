@@ -1,16 +1,16 @@
 //! Tod's kernel: the verbs over the core's called ports.
 //!
 //! A verb reads what it needs through the record store, plans a transaction from those reads, and commits it.
-//! `intake` commits each chunk and each failed read, `cancel_task` commits the task and then its waits in
-//! batches, and `dispatch` commits its mark before the destination call and the outcome after it; an error in
-//! one phase keeps the commits of the phases before it. `commit_step` and `register_wait` recheck each wait
+//! `intake` commits each chunk separately and records read failures and arrival refusals on the source cursor,
+//! `cancel_task` commits the task and then its waits in batches, and `dispatch` commits its mark before the
+//! destination call and the outcome after it; an error in one phase keeps the commits of the phases before it. `commit_step` and `register_wait` recheck each wait
 //! their first commit stored as `Open`. If the recheck read or settling commit fails, the call answers from
 //! what its first commit stored, and the host's poll settles the wait. On `Conflict`, or where the rows a verb
 //! read changed
 //! under it, the verb plans that transaction again from fresh reads; `ATTEMPTS` counts every plan of one
 //! transaction. A failure the verb cannot store as an outcome ends it with an error. `dispatch` stores a
-//! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
-//! and `intake` returns every chunk it knows was committed.
+//! destination's refusal or unknown outcome and returns the stored state, and `intake` returns every chunk it
+//! knows was committed.
 //!
 //! `cancel_task` visits the named task and its descendants in parent-first order through `IndexEntry::ChildOf`.
 
@@ -86,7 +86,7 @@ pub enum KernelError {
     /// The blob store holds no bytes for the payload hash an operation names.
     PayloadMissing,
     /// The call's commit holds more guards and puts than the transaction bound or a body past `MAX_BODY_LEN`,
-    /// or intake met an unbound arrival whose event would pass `MAX_BODY_LEN` once a task is bound to it.
+    /// or intake refused an arrival too large to store or to bind and stored that refusal on the source's cursor.
     TooLarge,
     /// Other handles changed the records the call read on each of its attempts.
     Contended,

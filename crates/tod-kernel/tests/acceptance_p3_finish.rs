@@ -15,13 +15,13 @@ use tod_core::ports::record_store::{
 };
 use tod_core::records::{
     Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
-    EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, Key, Link, LinkId, LinkKind,
-    MAX_BODY_LEN, OperationId, OperationState, Origin, RunId, ScopeId, Serves, SourceId, Statement,
-    Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, WaitState, WorkerId,
-    encode,
+    EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, IntakeFailure, Key, Link,
+    LinkId, LinkKind, MAX_BODY_LEN, OperationId, OperationState, Origin, RunId, ScopeId, Serves,
+    SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState,
+    Timestamp, WaitState, WorkerId, encode,
 };
 use tod_core::verbs::{
-    EffectRequest, HealthState, Lease, SettleOutcome, Settlement, Step, StepEnd,
+    EffectRequest, HealthState, IntakeOutcome, Lease, SettleOutcome, Settlement, Step, StepEnd,
 };
 use tod_kernel::{CheckStage, Kernel, KernelError};
 
@@ -1593,6 +1593,35 @@ mod acceptance {
             }
         }
 
+        fn refusal(fx: &Fx) -> IntakeFailure {
+            let detail = "the arrival is too large to store or to bind";
+            let reason = PortError::new(PortErrorKind::Refused, detail);
+            IntakeFailure::new(fx.observer().now().unwrap(), reason)
+        }
+
+        fn split(fx: &Fx, mut rows: Vec<Versioned>) -> (Vec<Versioned>, SourceCursor) {
+            let key = Key::SourceCursor(fx.rig.source.clone());
+            let at = rows.iter().position(|row| row.record().key() == key);
+            match rows.remove(at.expect("the rig's cursor")).into_record() {
+                Record::SourceCursor(cursor) => (rows, cursor),
+                other => panic!("{other:?} under a cursor key"),
+            }
+        }
+
+        fn health(fx: &Fx) -> (HealthState, Option<IntakeFailure>) {
+            let health = fx.kernel().intake_health(&fx.rig.source).unwrap();
+            (health.state, health.last_failure)
+        }
+
+        fn stored_under(fx: &Fx, key: &str) -> Option<Event> {
+            let delivery = DeliveryId::new(fx.rig.source.clone(), DeliveryKey::new(key).unwrap());
+            let row = fx.observer().event_by_delivery(&delivery).unwrap()?;
+            match row.into_record() {
+                Record::Event(event) => Some(event),
+                other => panic!("{other:?} under an event key"),
+            }
+        }
+
         /// How many bytes past `MAX_BODY_LEN` the bound event of the largest unbound arrival that intake admits
         /// reaches: the length before the first that intake refuses, probed on a fresh rig for each length from
         /// the limit up to 17 bytes past it.
@@ -1613,8 +1642,7 @@ mod acceptance {
 
         /// The largest unbound arrival that intake admits is stored, and `register_wait`, a step's new wait,
         /// `settle_wait` and `bind` each bind it, its bound body exactly `MAX_BODY_LEN` bytes long. An arrival one
-        /// byte longer, with a correlation id or with none, is refused at intake with `TooLarge`: it writes no
-        /// record, and the source's acknowledged position stays where it was.
+        /// byte over the limit leaves the source's acknowledged position unchanged regardless of correlation id.
         fn bound_at_the_limit(n: u64) {
             let past = largest_admitted(n);
             let fx = Fx::new(n);
@@ -1668,23 +1696,30 @@ mod acceptance {
             at_limit(id, task);
             let over = |fx: &Fx, correlation: Option<CorrelationId>| {
                 let intake = fx.rig.ports.intake();
-                let (before, acked) = (snapshot(fx.observer()), intake.acked(&fx.rig.source));
+                let (rows, mut cursor) = split(fx, snapshot(fx.observer()));
+                let acked = intake.acked(&fx.rig.source);
                 intake.push(
                     &fx.rig.source,
                     near_limit(fx, "over", correlation, past + 1),
                 );
                 let got = fx.kernel().intake(&fx.rig.source, 8);
                 assert_eq!(got, Err(KernelError::TooLarge), "{correlation:?}");
+                cursor.last_failure = Some(refusal(fx));
                 assert_eq!(
-                    snapshot(fx.observer()),
-                    before,
-                    "a refused arrival writes no record"
+                    split(fx, snapshot(fx.observer())),
+                    (rows, cursor.clone()),
+                    "the refusal alone is stored, on the cursor"
                 );
                 assert_eq!(
                     intake.acked(&fx.rig.source),
                     acked,
                     "the source is acknowledged no further"
                 );
+                let refused = (HealthState::Unreadable, cursor.last_failure);
+                assert_eq!(health(fx), refused, "the refusal reads Unreadable");
+                let none = IntakeOutcome::new(vec![], 0, cursor.position);
+                assert_eq!(fx.kernel().intake(&fx.rig.source, 0), Ok(none));
+                assert_eq!(health(fx), refused, "a call with max 0 keeps the refusal");
             };
             over(&fx, Some(fx.rig.correlation()));
             // The arrival the router binds carries no correlation id; its row runs on a rig and a source of its own.
@@ -1692,33 +1727,47 @@ mod acceptance {
             ahead_of_refused(&Fx::new(n), past);
         }
 
-        /// Binding the second of three arrivals would make its event body `past + 1` bytes larger than
-        /// `MAX_BODY_LEN`. Because `intake` reads all three arrivals in one chunk, the oversized second arrival
-        /// causes `intake` to reject the entire chunk. Two calls each return `KernelError::TooLarge` with the
-        /// records and the acknowledged position unchanged.
         fn ahead_of_refused(fx: &Fx, past: usize) {
             let (source, intake) = (&fx.rig.source, fx.rig.ports.intake());
-            let (before, acked) = (snapshot(fx.observer()), intake.acked(source));
+            let (rows, mut cursor) = split(fx, snapshot(fx.observer()));
             let keys = ["ahead", "behind"].map(|label| format!("{label}-{}", fx.n));
-            intake.push(source, arrival(&keys[0]));
-            intake.push(source, near_limit(fx, "refused", None, past + 1));
+            let ahead = intake.push(source, arrival(&keys[0]));
+            let task = TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+            let refused = near_limit(fx, "refused", None, past + 1).with_task(task);
+            intake.push(source, refused);
             let last = intake.push(source, arrival(&keys[1]));
             let delivered = intake.delivered_through(source, last);
             assert_eq!(delivered.len(), 3, "the source holds three deliveries");
-            for _ in 0..2 {
-                let got = fx.kernel().intake(source, 8);
-                assert_eq!(got, Err(KernelError::TooLarge), "the refused arrival");
-                assert_eq!(
-                    snapshot(fx.observer()),
-                    before,
-                    "the chunk with the refused arrival writes no record"
-                );
-                assert_eq!(
-                    intake.acked(source),
-                    acked,
-                    "the source is acknowledged no further"
-                );
-            }
+            let got = fx.kernel().intake(source, 8);
+            let Some(stored) = stored_under(fx, &keys[0]) else {
+                panic!("the arrival ahead is stored, got {got:?}");
+            };
+            let id = stored.id;
+            assert_eq!(got, Ok(IntakeOutcome::new(vec![id], 0, ahead)));
+            assert_eq!(
+                intake.acked(source),
+                ahead,
+                "acknowledged at the arrival ahead"
+            );
+            cursor.position = ahead;
+            cursor.checked_at = Some(fx.rig.at());
+            cursor.last_failure = Some(refusal(fx));
+            let (after, held) = split(fx, snapshot(fx.observer()));
+            assert_eq!(held, cursor, "the cursor holds the refusal");
+            let others = after
+                .iter()
+                .filter(|row| row.record().key() != Key::Event(id));
+            assert!(others.eq(&rows), "the arrival ahead is the one record more");
+            let got = fx.kernel().intake(source, 8);
+            assert_eq!(got, Err(KernelError::TooLarge), "the refused arrival");
+            let unchanged = split(fx, snapshot(fx.observer()));
+            assert_eq!(unchanged, (after, cursor), "no event more");
+            assert_eq!(intake.acked(source), ahead, "acknowledged no further");
+            assert_eq!(
+                stored_under(fx, &keys[1]),
+                None,
+                "the arrival behind is unstored"
+            );
         }
 
         /// A completion with no wait is refused in a `Continue` and in a `Finish` step, each beside an intent so

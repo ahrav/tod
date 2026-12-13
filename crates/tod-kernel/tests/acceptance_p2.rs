@@ -562,6 +562,21 @@ mod acceptance {
             )
         }
 
+        /// The 16-byte subject ids alone exceed `MAX_BODY_LEN`, so intake refuses the arrival as `TooLarge`.
+        fn oversized(key: &str, at: Timestamp) -> Arrival {
+            let count = MAX_BODY_LEN / 16 + 1;
+            let draws = 0..u128::try_from(count).unwrap();
+            let subjects = draws.map(|draw| SubjectId::mint(at, draw).unwrap());
+            let kind = EventKind::new("build").unwrap();
+            let key = DeliveryKey::new(key).unwrap();
+            Arrival::new(key, kind, subjects.collect(), b"oversized".to_vec())
+        }
+
+        fn refusal(at: Timestamp) -> IntakeFailure {
+            let detail = "the arrival is too large to store or to bind";
+            IntakeFailure::new(at, PortError::new(PortErrorKind::Refused, detail))
+        }
+
         /// A store start and a worker clock skew: the worker's clock reads later than the store's by more than
         /// any case moves the store's clock.
         fn clocks(stream: &mut Stream) -> (u64, u64) {
@@ -1636,6 +1651,7 @@ mod acceptance {
                 let (start, skew) = clocks(stream);
                 let keys = stream.keys("ahead", COMMIT, COMMIT);
                 let refused = stream.keys("refused", 1, 1).remove(0);
+                let gap = stream.between(1, 30_000);
                 let ci = source("ci");
 
                 let world = World::new(start, skew);
@@ -1661,14 +1677,102 @@ mod acceptance {
                 assert_eq!(world.acked(&ci), chunk_end);
                 let events = world.events();
                 assert_eq!(events.len(), COMMIT);
+                let cursor = world.cursor(&ci);
+                let at = world.now();
+                let stands = (
+                    cursor.position,
+                    cursor.checked_at,
+                    cursor.last_failure.clone(),
+                );
+                assert_eq!(stands, (chunk_end, Some(at), Some(refusal(at))));
 
+                world.advance(gap);
                 world.intake.forget_calls();
                 let again = world.kernel.intake(&ci, 2 * COMMIT);
                 assert_eq!(again, Err(KernelError::TooLarge));
                 assert_eq!(world.events(), events);
                 assert_eq!(world.acked(&ci), chunk_end);
                 assert_eq!(world.intake.calls(), [read_of(&ci, chunk_end)]);
+                let mut renewed = cursor;
+                renewed.last_failure = Some(refusal(world.now()));
+                assert_eq!(
+                    world.cursor(&ci),
+                    renewed,
+                    "the refusal at the later store time"
+                );
                 let named = named(&[&first, &again]);
+                assert_eq!(named, world.source_ids(&ci), "each id in one answer");
+            });
+        }
+
+        #[test]
+        fn a_prefix_ahead_of_a_refused_arrival() {
+            run("a_prefix_ahead_of_a_refused_arrival", |stream| {
+                let (start, skew) = clocks(stream);
+                let k = stream.count(1, COMMIT - 1);
+                let keys = stream.keys("ahead", k, k);
+                let dup = stream.count(0, k - 1);
+                let refused = stream.keys("refused", 1, 1).remove(0);
+                let behind = stream.keys("behind", 1, COMMIT);
+                let gap = stream.between(1, 30_000);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                let held = &keys[dup..=dup];
+                let start_end = *world.push_keys(&ci, held).last().unwrap();
+                let earlier = world.kernel.intake(&ci, 1);
+                let ids = world.ids(&ci, held);
+                assert_eq!(earlier, Ok(IntakeOutcome::new(ids, 0, start_end)));
+                let mut ends = Vec::new();
+                for (nth, key) in keys.iter().enumerate() {
+                    let ahead = if nth == dup {
+                        oversized(key, world.now())
+                    } else {
+                        arrival(key, key.as_bytes())
+                    };
+                    ends.push(world.push(&ci, ahead));
+                }
+                let kth = ends[k - 1];
+                world.push(&ci, oversized(&refused, world.now()));
+                world.push_keys(&ci, &behind);
+                world.intake.forget_calls();
+                let mut cursor = world.cursor(&ci);
+                let first = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
+                let mut new = keys.clone();
+                new.remove(dup);
+                let taken = IntakeOutcome::new(world.ids(&ci, &new), 1, kth);
+                assert_eq!(first, Ok(taken), "the new ids and the duplicate");
+                let narrowed = Call::Read {
+                    source: ci.clone(),
+                    after: start_end,
+                    max: k,
+                };
+                let wide = read_of(&ci, start_end);
+                let calls = [wide, narrowed, ack_of(&ci, kth), read_of(&ci, kth)];
+                assert_eq!(world.intake.calls(), calls, "the width of each read");
+                cursor.position = kth;
+                cursor.checked_at = Some(world.now());
+                cursor.last_failure = Some(refusal(world.now()));
+                assert_eq!(world.cursor(&ci), cursor, "the good check and the refusal");
+                assert_eq!(world.deliveries(&ci, &keys[dup]).len(), 1);
+                assert_eq!(world.acked(&ci), kth);
+                let events = world.events();
+
+                world.advance(gap);
+                world.intake.forget_calls();
+                let again = world.kernel.intake(&ci, 2 * COMMIT);
+                assert_eq!(again, Err(KernelError::TooLarge));
+                cursor.last_failure = Some(refusal(world.now()));
+                assert_eq!(
+                    world.cursor(&ci),
+                    cursor,
+                    "the refusal at the later store time"
+                );
+                assert_eq!(world.intake.calls(), [read_of(&ci, kth)]);
+                assert_eq!(world.events(), events, "no event more");
+                assert_eq!(world.acked(&ci), kth);
+                let named = named(&[&earlier, &first, &again]);
                 assert_eq!(named, world.source_ids(&ci), "each id in one answer");
             });
         }
