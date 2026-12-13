@@ -49,7 +49,13 @@ pub const CASES: [Case; 2] = [
 ];
 
 fn all_words(seed: u64, oracle: Oracle) -> Report {
-    let mut report = run_shape(&ALL_WORDS_SHAPE, ALL_WORDS, seed, oracle);
+    covered(&ALL_WORDS_SHAPE, seed, oracle)
+}
+
+/// `covered` checks coverage when `run_shape` passes with `Oracle::On`. A failed check sets the report's
+/// failure ID to `acceptance.coverage`.
+fn covered(shape: &Shape, seed: u64, oracle: Oracle) -> Report {
+    let mut report = run_shape(shape, ALL_WORDS, seed, oracle);
     if report.failure.is_none() && oracle == Oracle::On {
         check_coverage(&mut report);
     }
@@ -547,6 +553,36 @@ mod tests {
         let mut report = Report::new(EDITED, 19);
         check_edit(&mut report, "commit_step", "I1.f");
         check_failure(&report, "I1.f");
+    }
+
+    fn failure_id(report: &Report) -> Option<String> {
+        let failure = report.failure.as_ref();
+        failure.map(|failure| failure.id.to_string())
+    }
+
+    #[test]
+    fn an_entry_that_rejects_nothing_fails_the_case_at_its_first_edit() {
+        let report = judged(19, |_, _, _| false);
+        assert_eq!((report.case, report.seed), (EDITED, 19));
+        assert_eq!(failure_id(&report).as_deref(), Some("acceptance.edit"));
+        check_failure(&report, "failure: acceptance.edit: expected I1.a: got None");
+        assert!(!report.witnesses.contains_key("edits.rejected"));
+    }
+
+    #[test]
+    fn a_run_short_of_the_coverage_fails_through_the_case_body() {
+        let plain = run_shape(&I2_SHAPE, ALL_WORDS, 19, Oracle::On);
+        assert_eq!(plain.failure, None, "{}", plain.line());
+        let report = covered(&I2_SHAPE, 19, Oracle::On);
+        assert_eq!(failure_id(&report).as_deref(), Some("acceptance.coverage"));
+        check_failure(
+            &report,
+            "failure: acceptance.coverage: no premise: [\"i5_e\"];",
+        );
+        assert_eq!(report.digest(), plain.digest());
+        assert_eq!(covered(&I2_SHAPE, 19, Oracle::Off).failure, None);
+        let whole = covered(&ALL_WORDS_SHAPE, 19, Oracle::On);
+        assert_eq!(whole.failure, None, "{}", whole.line());
     }
 
     /// Whether `check_edit` passes a report of the case whose failure `id` lists `rows` as its violation rows.
