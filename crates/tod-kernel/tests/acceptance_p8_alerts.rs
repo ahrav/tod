@@ -1762,7 +1762,21 @@ mod acceptance {
                 assert_eq!(world.cursor(&source).pending_alert_at, stored);
             }
             assert_eq!(world.note_ids(), vec![first]);
-            world.handle(events[backlog - 1]);
+            let last = events[backlog - 1];
+            let cursor_key = Key::SourceCursor(source.clone());
+            let standing = world.rig.row(&cursor_key);
+            let bound = world.kernel().bind(last).unwrap();
+            let lease = world.kernel().claim(bound.expect("a task")).unwrap();
+            let finish = Step::new(vec![last], vec![], vec![], StepEnd::Finish);
+            assert_eq!(world.kernel().commit_step(&lease, finish), Ok(()));
+            assert_eq!(world.rig.event_status(last), EventStatus::Handled);
+            let summary = world.observer().pending_event_summary(&source).unwrap();
+            assert_eq!(summary.count(), 0, "the step drained the backlog");
+            assert_eq!(
+                world.rig.row(&cursor_key),
+                standing,
+                "the step that handles the last pending event leaves the cursor row and its version"
+            );
             let mut cleared = world.cursor(&source);
             assert!(cleared.last_failure.is_some(), "a failure stands");
             assert_eq!(
