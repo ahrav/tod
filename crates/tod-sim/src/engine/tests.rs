@@ -2277,5 +2277,194 @@ fn a_run_that_ends_with_an_arrival_held_fails_as_arrival_held_with_either_oracle
             "{}",
             failure.detail
         );
+        let ends = failure.detail.contains("\nend conditions: ");
+        assert_eq!(ends, oracle == Oracle::On, "{}", failure.detail);
+    }
+}
+
+/// One pump slot over `keys` pushed at once on source 0, with the batch `batch`, at seed 0, which enables no
+/// word, so no fault lands.
+fn one_pump(keys: &[String], batch: std::ops::RangeInclusive<usize>) -> Report {
+    let pushes = keys
+        .iter()
+        .map(|key| {
+            let key = key.clone();
+            Push {
+                source: 0,
+                ready: Box::new(|_| true),
+                content: Box::new(move |_| arrival(&key)),
+            }
+        })
+        .collect();
+    let pump: Box<dyn Role> = Box::new(Pump {
+        batch,
+        hold: Box::new(|_| false),
+    });
+    let report = run(scenario(vec![vec![pump]], pushes), CASE, 0, Oracle::On);
+    passed(&report);
+    report
+}
+
+fn counted(report: &Report, name: &str) -> u64 {
+    report.witnesses.get(name).copied().unwrap_or(0)
+}
+
+/// `workload.split_read` counts an intake whose second chunk moved the cursor after a first chunk of the
+/// commit bound, and nothing for a read of the bound alone.
+#[test]
+fn split_read_counts_a_second_chunk_behind_one_of_the_commit_bound() {
+    use crate::roles::intake::SPLIT_READ;
+    use tod_core::ports::intake::COMMIT_BOUND;
+
+    let keys: Vec<String> = (0..=COMMIT_BOUND).map(|at| format!("k{at}")).collect();
+    let wide = COMMIT_BOUND + 1;
+    let report = one_pump(&keys, wide..=wide);
+    assert_eq!(counted(&report, SPLIT_READ), 1, "{}", report.line());
+    let report = one_pump(&keys[..COMMIT_BOUND], wide..=wide);
+    assert_eq!(
+        counted(&report, SPLIT_READ),
+        0,
+        "a bound's read, then an empty one"
+    );
+    let report = one_pump(&keys, COMMIT_BOUND..=COMMIT_BOUND);
+    assert_eq!(
+        counted(&report, SPLIT_READ),
+        0,
+        "two intakes of one chunk each"
+    );
+}
+
+/// A read that meets a repeated delivery counts `workload.repeat_read` and lands `duplicate`, from the
+/// applied commit; distinct deliveries count and land neither.
+#[test]
+fn a_commit_that_consumed_a_repeat_counts_repeat_read_and_lands_duplicate() {
+    use crate::report::Word;
+    use crate::roles::intake::REPEAT_READ;
+
+    let keys = |list: [&str; 3]| list.map(str::to_owned);
+    let report = one_pump(&keys(["k0", "k0", "k1"]), 3..=3);
+    assert_eq!(counted(&report, REPEAT_READ), 1, "{}", report.line());
+    assert!(report.words.contains(&Word::Duplicate));
+    let report = one_pump(&keys(["k0", "k1", "k2"]), 3..=3);
+    assert_eq!(counted(&report, REPEAT_READ), 0);
+    assert!(!report.words.contains(&Word::Duplicate));
+}
+
+/// The pump and the probe share a scenario over seeds 0 to 63: every failed store read inside `intake` is a
+/// failed store read, and a failed store read of the probe's `intake_health` counts under the general counter
+/// alone.
+#[test]
+fn the_intake_store_read_counter_counts_reads_inside_intake_alone() {
+    use crate::roles::intake::Probe;
+
+    let (mut outside, mut inside) = (0, 0);
+    for seed in 0..64 {
+        let probe: Box<dyn Role> = Box::new(Probe::new(vec![0, 1]));
+        let report = run(
+            scenario(vec![vec![pump()], vec![probe]], arrivals(8)),
+            CASE,
+            seed,
+            Oracle::Off,
+        );
+        passed(&report);
+        let all = counted(&report, witness::FAILED_STORE_READ);
+        let intake = counted(&report, witness::FAILED_INTAKE_STORE_READ);
+        assert!(intake <= all, "seed {seed}: {intake} of {all}");
+        outside += all - intake;
+        inside += intake;
+        let pumps = run(pumps(1), CASE, seed, Oracle::Off);
+        passed(&pumps);
+        assert_eq!(
+            counted(&pumps, witness::FAILED_INTAKE_STORE_READ),
+            counted(&pumps, witness::FAILED_STORE_READ),
+            "seed {seed}: a pump's store reads all stand inside intake"
+        );
+    }
+    assert!(
+        inside > 0 && outside > 0,
+        "{inside} inside, {outside} outside"
+    );
+}
+
+mod acks {
+    use super::super::Acks;
+    use crate::ports::SlotId;
+    use crate::world::testing::source;
+
+    const A: SlotId = SlotId(0);
+    const B: SlotId = SlotId(1);
+    const C: SlotId = SlotId(2);
+
+    /// A lost acknowledgement, by a cut `ack` or by a commit reported unavailable, counts once where a later
+    /// intake that found the position stored acknowledges it; an acknowledgement past its start's position
+    /// earns nothing and retires the loss it covered.
+    #[test]
+    fn a_lost_acknowledgement_made_again_by_a_later_intake_counts_once() {
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 3, 0, true);
+        acks.cut(A, 0);
+        assert!(acks.answered(B, &source(0), Some(3), Some(3)), "a cut ack");
+        assert!(!acks.answered(C, &source(0), Some(3), Some(3)), "retired");
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 3, 0, false);
+        assert!(
+            acks.answered(B, &source(0), Some(3), Some(3)),
+            "unavailable"
+        );
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 3, 0, false);
+        assert!(
+            !acks.answered(B, &source(0), Some(5), Some(3)),
+            "new deliveries"
+        );
+        assert!(!acks.answered(C, &source(0), Some(5), Some(5)), "retired");
+    }
+
+    /// A commit at the acknowledged position, reported unavailable or cut at its ack, loses nothing; nor does a
+    /// cut ack whose position a peer already acknowledged.
+    #[test]
+    fn an_acknowledgement_already_made_is_never_lost() {
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 3, 3, false);
+        acks.committed(B, source(0), 3, 3, true);
+        acks.cut(B, 3);
+        assert!(!acks.answered(C, &source(0), Some(4), Some(4)));
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 3, 0, true);
+        assert!(
+            !acks.answered(B, &source(0), Some(3), Some(3)),
+            "a peer owes it"
+        );
+        acks.cut(A, 3);
+        assert!(!acks.answered(C, &source(0), Some(4), Some(4)));
+    }
+
+    /// An older loss at 2, then a commit through 5 whose ack is pending: an empty intake nested inside that
+    /// ack covers both and earns nothing, and the pending ack retires nothing more.
+    #[test]
+    fn an_intake_nested_ahead_of_a_peer_s_pending_ack_earns_nothing() {
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 2, 0, false);
+        acks.committed(C, source(0), 5, 0, true);
+        assert!(!acks.answered(B, &source(0), Some(5), Some(5)));
+        assert!(!acks.answered(C, &source(0), None, Some(0)));
+        assert!(!acks.answered(A, &source(0), Some(6), Some(6)), "retired");
+    }
+
+    /// Two pumps on one source: the outer ack of 2 waits while a nested pump loses its ack of 4. The outer ack
+    /// retires nothing past 2, and a later retry at 4 counts once.
+    #[test]
+    fn an_older_acknowledgement_leaves_a_later_loss_outstanding() {
+        let mut acks = Acks::default();
+        acks.committed(A, source(0), 2, 0, true);
+        acks.committed(B, source(0), 4, 0, true);
+        acks.cut(B, 0);
+        assert!(!acks.answered(A, &source(0), Some(2), Some(0)));
+        assert!(acks.answered(C, &source(0), Some(4), Some(4)));
+        assert!(!acks.answered(C, &source(0), Some(4), Some(4)));
+        assert!(
+            !acks.answered(A, &source(1), Some(4), Some(4)),
+            "another source"
+        );
     }
 }

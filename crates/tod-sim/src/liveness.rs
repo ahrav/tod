@@ -67,9 +67,11 @@ fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
 /// `Cancelled` stores a lease expiry, or an `Open` wait a deadline, that the store's time has not passed, the
 /// store clock moves one millisecond past the nearest, which also starts another round; else the phase ends.
 /// `fail_at_bound` checks the phase's spend against its bound at every port call that reaches the engine and
-/// after every step. A run that ends with a planned arrival unpushed fails as `arrival-held`, so an end
-/// condition never reads a workload that stood short of its plan. With the oracle on, the end conditions run
-/// once on the final snapshot.
+/// after every step. A phase that ends at quiescence with a planned arrival unpushed fails as `arrival-held`
+/// ahead of the verdict, so a workload that stood short of its plan never passes on the end conditions; with the
+/// oracle on, the failure's detail adds the end conditions' finding on the final snapshot. A phase that ends at
+/// its bound fails as `liveness-bound`, whose diagnostic end conditions may read a workload short of its plan.
+/// With the oracle on, the end conditions run once on the final snapshot.
 pub(crate) fn run(engine: &Run) {
     if engine.failed() {
         return;
@@ -113,10 +115,7 @@ pub(crate) fn run(engine: &Run) {
             "the run ended with {} planned arrival(s) unpushed, their conditions never holding: ordinals {held:?}",
             held.len()
         );
-        engine.fail(Failure {
-            id: FailureId::ArrivalHeld,
-            detail,
-        });
+        conclude(engine, FailureId::ArrivalHeld, detail);
         return;
     }
     if let Some((slot, attempt)) = engine.held_contended().into_iter().next() {

@@ -3,13 +3,12 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
-use tod_core::ports::intake::COMMIT_BOUND;
 use tod_core::ports::record_store::{Record, RecordStore};
 use tod_core::records::{Key, SourceCursor, SourceId, Timestamp, WorkerId};
 
 use crate::ports::Verb;
-use crate::report::{Failure, Word};
-use crate::roles::{Did, Role, attempt, classify};
+use crate::report::Failure;
+use crate::roles::{Class, Did, Role, attempt, classify};
 use crate::slot::{Attempt, SlotContext};
 use crate::world::World;
 
@@ -20,8 +19,8 @@ pub const BATCH: u16 = 0x0202;
 /// The decision kind of the probe's pick: the candidate count and the chosen source's fixture ordinal.
 pub const PROBE: u16 = 0x0400;
 
-/// An `intake` that consumed more deliveries than one intake commit holds, so the kernel cut its read.
 pub const SPLIT_READ: &str = "workload.split_read";
+pub const REPEAT_READ: &str = "workload.repeat_read";
 /// Row 8's witness: a judged probe with the store's time at the source's staleness bound and no failure stored.
 pub const ROW_8_AT_BOUND: &str = "row8.at_bound";
 /// Row 8's witness: a judged probe one millisecond past the source's staleness bound with no failure stored.
@@ -63,15 +62,7 @@ impl Role for Pump {
         attempt(ctx, key, |ctx| {
             let verb = Verb::Intake(source.clone());
             match ctx.call(verb, None, |kernel| kernel.intake(&source, max)) {
-                Ok(taken) => {
-                    if taken.duplicates > 0 {
-                        ctx.changed(Word::Duplicate);
-                    }
-                    if taken.stored.len() + taken.duplicates > COMMIT_BOUND {
-                        ctx.count(SPLIT_READ);
-                    }
-                    Ok(None)
-                }
+                Ok(_) => Ok(None),
                 Err(error) => classify(&error, false).map(Some),
             }
         })
@@ -92,7 +83,9 @@ pub struct Probe {
 
 impl Probe {
     #[must_use]
-    pub const fn new(sources: Vec<usize>) -> Self {
+    pub fn new(mut sources: Vec<usize>) -> Self {
+        sources.sort_unstable();
+        sources.dedup();
         Self {
             sources,
             worker: None,
@@ -110,25 +103,31 @@ impl Role for Probe {
         let now = (ctx.applied(), ctx.world().store_time());
         let mut candidates = Vec::new();
         for &ordinal in &self.sources {
-            if self.seen.get(&ordinal) != Some(&now) {
+            let key = Attempt("probe", ordinal, 0);
+            if self.seen.get(&ordinal) != Some(&now) && !ctx.tried(key) {
                 candidates.push((ordinal, ordinal));
             }
         }
         let Some(ordinal) = ctx.pick(PROBE, candidates) else {
             return Ok(Did::Idle);
         };
-        self.seen.insert(ordinal, now);
         let source = ctx.world().fixture().sources[ordinal].source.clone();
+        let seen = &mut self.seen;
         attempt(ctx, Attempt("probe", ordinal, 0), |ctx| {
-            match ctx.probe(&source) {
+            let class = match ctx.probe(&source) {
                 Ok((_, judged)) => {
                     if judged {
                         count_bound(ctx, &source);
                     }
-                    Ok(None)
+                    None
                 }
-                Err(error) => classify(&error, false).map(Some),
+                Err(error) => Some(classify(&error, false)?),
+            };
+            // After `Class::Contended`, `ctx.tried` blocks the probe while its attempt key stays marked.
+            if class != Some(Class::Contended) {
+                seen.insert(ordinal, now);
             }
+            Ok(class)
         })
     }
 }
@@ -632,18 +631,89 @@ mod tests {
         );
     }
 
+    /// Each plan of `intake_health` makes five port calls: the cursor's read, the store's time, the pending
+    /// summary, the store's time and the cursor's read again. A nested step ahead of each of the eight last reads
+    /// puts both sources' cursors again, so the probe answers `Contended`; the first also moves the store clock
+    /// where `moved` holds.
+    fn contend(rig: &crate::world::testing::Rig, moved: bool) {
+        let first = crate::roles::fixture::before_calls(rig, A);
+        for plan in 0..8 {
+            let world = Arc::clone(&rig.shared.world);
+            rig.engine.nest(A, first + 5 * plan + 4, move || {
+                for ordinal in [0, 1] {
+                    let key = Key::SourceCursor(source(ordinal));
+                    crate::world::testing::put_again(&world, &key);
+                }
+                if moved && plan == 0 {
+                    world.move_store(crate::roles::fixture::past(world.store_time()));
+                }
+            });
+        }
+    }
+
+    fn picks(rig: &crate::world::testing::Rig) -> Vec<u64> {
+        let decisions = rig.decisions();
+        let picks = decisions.iter().filter(|&&(_, kind, _)| kind == PROBE);
+        picks.map(|&(_, _, value)| value).collect()
+    }
+
+    /// A probe answered `Contended` in the fault phase is held, with no pick, until the stamp moves; the
+    /// liveness phase moves it, and a second `Contended` answer holds it on the liveness stamp, where the
+    /// run's not-live check reads it. A retry that succeeds leaves nothing held.
     #[test]
-    fn the_pump_reports_duplicate_where_its_intake_met_a_repeated_delivery() {
+    fn a_contended_probe_is_held_until_the_phase_moves_and_then_probes_again() {
+        for again in [true, false] {
+            let rig = rig();
+            let mut slot = rig.slot(A, 0);
+            let mut probe = Probe::new(vec![0]);
+            contend(&rig, false);
+            assert_eq!(probe.step(&mut slot), Ok(Did::Acted));
+            assert!(
+                rig.engine.unused().is_empty(),
+                "each plan met a moved cursor"
+            );
+            assert_eq!(slot.held_contended().len(), 1, "answered Contended");
+            assert_eq!(probe.step(&mut slot), Ok(Did::Idle), "held on its stamp");
+            assert_eq!(picks(&rig).len(), 1, "a held probe records no pick");
+            slot.set_phase(crate::slot::Phase::Liveness);
+            if again {
+                contend(&rig, false);
+            }
+            assert_eq!(probe.step(&mut slot), Ok(Did::Acted), "the phase moved");
+            assert_eq!(picks(&rig).len(), 2);
+            let held = slot.held_contended().len();
+            assert_eq!(held, usize::from(again), "again: {again}");
+            assert_eq!(probe.step(&mut slot), Ok(Did::Idle));
+        }
+    }
+
+    /// A `Contended` probe whose call moved the store clock leaves the other source the one candidate, and the
+    /// liveness phase probes the held source once on the state the call ended on. The list's repeat and order
+    /// leave two candidates in fixture order.
+    #[test]
+    fn a_contended_probe_over_a_moved_state_leaves_the_other_source_and_runs_in_liveness() {
         let rig = rig();
         let mut slot = rig.slot(A, 0);
-        let mut pump = always();
-        rig.shared.world.push(0, arrival("k1"));
-        assert_eq!(pump.step(&mut slot), Ok(Did::Acted));
-        assert!(slot.take_changed().is_empty(), "a first delivery");
-        rig.shared.world.push(0, arrival("k1"));
-        assert_eq!(pump.step(&mut slot), Ok(Did::Acted));
-        let changed: Vec<_> = slot.take_changed().into_iter().collect();
-        assert_eq!(changed, [crate::report::Word::Duplicate]);
-        assert_eq!(rig.shared.world.snapshot().events().count(), 1);
+        let mut probe = Probe::new(vec![1, 0, 1]);
+        contend(&rig, true);
+        assert_eq!(probe.step(&mut slot), Ok(Did::Acted));
+        assert!(rig.engine.unused().is_empty());
+        assert_eq!(slot.held_contended().len(), 1);
+        assert_eq!(picks(&rig)[0] >> 32, 2, "two candidates");
+        let held = picks(&rig)[0] & 0xffff_ffff;
+        let other = 1 - held;
+        assert_eq!(probe.step(&mut slot), Ok(Did::Acted), "the other source");
+        assert_eq!(picks(&rig)[1], (1 << 32) | other, "one candidate");
+        assert_eq!(probe.step(&mut slot), Ok(Did::Idle));
+        assert_eq!(picks(&rig).len(), 2, "the held probe records no pick");
+        slot.set_phase(crate::slot::Phase::Liveness);
+        assert_eq!(probe.step(&mut slot), Ok(Did::Acted));
+        assert_eq!(
+            picks(&rig)[2],
+            (1 << 32) | held,
+            "one candidate, the held one"
+        );
+        assert_eq!(probe.step(&mut slot), Ok(Did::Idle));
+        assert!(slot.held_contended().is_empty());
     }
 }

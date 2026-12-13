@@ -4,12 +4,11 @@
 //! or every case of the list, at each seed and writes one report line for each run. A failed run's failure text
 //! follows its line.
 
-use std::collections::BTreeSet;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::engine::text;
-use crate::report::{Case, replay, run_case};
+use crate::engine::{dispose, text};
+use crate::report::{Case, duplicate, replay, run_case};
 use crate::seed::parse_seed;
 
 /// Every run passed.
@@ -52,12 +51,15 @@ fn one(cases: &[Case], name: &str, seed: u64, out: &mut dyn Write) -> bool {
     let text = match ran {
         Ok(Ok(_)) => return true,
         Ok(Err(text)) => text,
-        Err(payload) => format!(
-            "tod-sim: case {name} failed at seed {seed}\nfailure: panic: {}\n\
-             words, digest and decisions: the panic ended the run ahead of its report\n{}",
-            text(payload.as_ref()),
-            replay(name, seed)
-        ),
+        Err(payload) => {
+            let said = text(payload.as_ref());
+            dispose(payload);
+            format!(
+                "tod-sim: case {name} failed at seed {seed}\nfailure: panic: {said}\n\
+                 words, digest and decisions: the panic ended the run ahead of its report\n{}",
+                replay(name, seed)
+            )
+        }
     };
     let _ = out.write_all(text.as_bytes());
     if !text.ends_with('\n') {
@@ -66,9 +68,10 @@ fn one(cases: &[Case], name: &str, seed: u64, out: &mut dyn Write) -> bool {
     false
 }
 
-/// The seeds and the case names that `args` select.
+/// The seeds and the case names that `args` select. The flags and the case list are checked before the seed
+/// file is read.
 fn plan(cases: &[Case], args: &[String]) -> Result<(Vec<u64>, Vec<&'static str>), String> {
-    let mut seeds: Option<Vec<u64>> = None;
+    let mut seeds: Option<Result<u64, &str>> = None;
     let mut case: Option<&str> = None;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
@@ -82,15 +85,9 @@ fn plan(cases: &[Case], args: &[String]) -> Result<(Vec<u64>, Vec<&'static str>)
                 let value = value?;
                 let seed =
                     parse_seed(Some(value)).map_err(|error| format!("--seed {value}: {error}"))?;
-                seeds = Some(vec![seed]);
+                seeds = Some(Ok(seed));
             }
-            "--seeds" => {
-                let path = value?;
-                let text = std::fs::read_to_string(path)
-                    .map_err(|error| format!("--seeds {path}: {error}"))?;
-                let listed = parse_seeds(&text).map_err(|error| format!("{path}: {error}"))?;
-                seeds = Some(listed);
-            }
+            "--seeds" => seeds = Some(Err(value?)),
             "--case" if case.is_some() => return Err("give --case once".to_owned()),
             "--case" => case = Some(value?),
             other => return Err(format!("unknown argument {other}")),
@@ -100,9 +97,8 @@ fn plan(cases: &[Case], args: &[String]) -> Result<(Vec<u64>, Vec<&'static str>)
     if cases.is_empty() {
         return Err("the case list is empty".to_owned());
     }
-    let mut names = BTreeSet::new();
-    if let Some(twice) = cases.iter().find(|case| !names.insert(case.name)) {
-        return Err(format!("the list holds two cases named {}", twice.name));
+    if let Some(twice) = duplicate(cases) {
+        return Err(format!("the list holds two cases named {twice}"));
     }
     let chosen = match case {
         None => cases.iter().map(|case| case.name).collect(),
@@ -115,24 +111,37 @@ fn plan(cases: &[Case], args: &[String]) -> Result<(Vec<u64>, Vec<&'static str>)
             ]
         }
     };
+    let seeds = match seeds {
+        Ok(seed) => vec![seed],
+        Err(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|error| format!("--seeds {path}: {error}"))?;
+            parse_seeds(&text).map_err(|error| format!("{path}: {error}"))?
+        }
+    };
     Ok((seeds, chosen))
 }
 
 /// Parses a seed list: one decimal seed a line, then `#` and what the seed found. Blank lines and lines that
-/// start with `#` are skipped.
+/// start with `#` are skipped. Lines end at `\n` or `\r\n`.
 ///
 /// # Errors
 ///
-/// The 1-based line number with the line and the reason, for a line with no comment, a negative value, a value
-/// past 64 bits or a value that is not decimal digits; and for a list that holds no seed.
+/// The 1-based line number with the line, its control characters escaped, and the reason, for a line that holds
+/// a control character other than a tab or a line or paragraph separator, a line with no comment, a negative
+/// value, a value past 64 bits or a value that is not decimal digits; and for a list that holds no seed.
 pub fn parse_seeds(text: &str) -> Result<Vec<u64>, String> {
     let mut seeds = Vec::new();
     for (at, line) in text.lines().enumerate() {
+        let refused = |reason: &str| format!("line {}: {reason}: {}", at + 1, escaped(line));
+        let stray = |c: char| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}');
+        if line.chars().any(stray) {
+            return Err(refused("a line holds no control character"));
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let refused = |reason: &str| format!("line {}: {reason}: {line}", at + 1);
         let Some((value, comment)) = trimmed.split_once('#') else {
             return Err(refused("a seed needs a comment after #"));
         };
@@ -143,7 +152,7 @@ pub fn parse_seeds(text: &str) -> Result<Vec<u64>, String> {
         if value.starts_with('-') {
             return Err(refused("a seed is not negative"));
         }
-        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(refused("a seed is decimal digits"));
         }
         let seed = value
@@ -155,6 +164,19 @@ pub fn parse_seeds(text: &str) -> Result<Vec<u64>, String> {
         return Err("the seed list holds no seed".to_owned());
     }
     Ok(seeds)
+}
+
+/// `line` with each control character and each line or paragraph separator in its escaped form.
+fn escaped(line: &str) -> String {
+    line.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -192,6 +214,35 @@ mod tests {
         for (line, reason) in refused {
             let text = format!("0 # first\n{line}\n9 # last\n");
             assert_eq!(parse_seeds(&text), Err(reason.to_owned()), "{line:?}");
+        }
+    }
+
+    /// A bare carriage return or another control character is refused with its line, before the line's comment
+    /// is read, so no seed hides behind it; a tab and a `\r\n` ending stay accepted.
+    #[test]
+    fn a_control_character_is_refused_with_its_line_and_its_escaped_text() {
+        let text = "# list\r\n1 # one\r\n2\t# two\n";
+        assert_eq!(parse_seeds(text), Ok(vec![1, 2]));
+        let refused = [
+            (
+                "0 # first\r9 # hidden\n",
+                "line 1: a line holds no control character: 0 # first\\r9 # hidden",
+            ),
+            (
+                "# comment\r9 # hidden\n0 # last\n",
+                "line 1: a line holds no control character: # comment\\r9 # hidden",
+            ),
+            (
+                "0 # one\n7 # a\u{1b}[2J\n",
+                "line 2: a line holds no control character: 7 # a\\u{1b}[2J",
+            ),
+            (
+                "0 # one\u{2028}7 # two\n",
+                "line 1: a line holds no control character: 0 # one\\u{2028}7 # two",
+            ),
+        ];
+        for (text, reason) in refused {
+            assert_eq!(parse_seeds(text), Err(reason.to_owned()), "{text:?}");
         }
     }
 

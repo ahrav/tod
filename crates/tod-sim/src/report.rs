@@ -101,7 +101,7 @@ pub enum FailureId {
     LivenessBound,
     /// At the run's end, a slot retains an attempt whose last answer was `Contended`.
     NotLive,
-    /// A planned arrival whose condition never held, so the run ended with it unpushed.
+    /// At the liveness phase's quiescent end, a planned arrival whose condition never held stands unpushed.
     ArrivalHeld,
     DeadSlotBound,
     UnclassifiedError,
@@ -312,7 +312,7 @@ pub fn run_case(
     }
 }
 
-fn duplicate(cases: &[Case]) -> Option<&'static str> {
+pub(crate) fn duplicate(cases: &[Case]) -> Option<&'static str> {
     let mut names = BTreeSet::new();
     cases
         .iter()

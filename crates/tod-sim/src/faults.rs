@@ -14,7 +14,7 @@ use tod_core::verbs::{LEASE_TERM_MS, Lease};
 
 use crate::ports::{Call, Grant, Keys, Method, Outcome, SlotId, Verb};
 use crate::report::Word;
-use crate::seed::{below, cohort, episode_digit};
+use crate::seed::{below, cohort, episode_digit, index};
 
 /// At most this many crashes land in a run, an episode's crash among them.
 pub const MAX_CRASHES: u32 = 3;
@@ -280,10 +280,6 @@ enum Life {
 
 const fn packed(status: u64, payload: u64) -> u64 {
     (status << 48) | (payload & 0xffff_ffff_ffff)
-}
-
-fn index(value: u64) -> usize {
-    usize::try_from(value).expect("a draw below a small bound fits in usize")
 }
 
 /// # Panics

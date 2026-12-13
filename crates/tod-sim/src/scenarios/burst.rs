@@ -14,7 +14,8 @@ use crate::roles::intake::{Probe, Pump, cursor};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Stream, stream};
 
-/// Case I1: 20 to 50 arrivals on both sources with the pumps running, repeats inside a read and across reads,
+/// Case I1: 20 to 50 arrivals with the pumps running, on both sources in half the plans and on the first source
+/// alone in the other half, repeats inside a read and across reads,
 /// batch sizes on both sides of the intake commit bound, crashes between a commit and its `ack`, and failed
 /// reads and acknowledgements.
 pub const I1: &str = "sim::i1::intake_never_runs_ahead_of_stored_events";
@@ -71,8 +72,7 @@ fn play(case: &'static str, shape: Shape, profile: Profile, seed: u64, oracle: O
 
 /// The scenario of `plan`: slots 0 and 1 pump every source and rest while fewer than `plan.rest` pushes stand,
 /// and slot 2 probes both sources.
-#[must_use]
-pub fn scenario(plan: BurstPlan, profile: Profile) -> Scenario {
+fn scenario(plan: BurstPlan, profile: Profile) -> Scenario {
     let BurstPlan {
         fixture,
         arrivals,
@@ -142,20 +142,85 @@ fn push(planned: Planned) -> Push {
 
 #[cfg(test)]
 mod tests {
-    use super::{DIGEST, I1, cases};
-    use crate::report::Oracle;
+    use super::{DIGEST, I1, I5, I5_PROFILE, cases};
+    use crate::engine::KIND_PUSH;
+    use crate::engine::witness::ROW_1_STORED;
+    use crate::plan::{Shape, burst};
+    use crate::report::{Decision, Oracle, Report, Word};
+    use crate::roles::intake::{PROBE, PUMP};
+    use crate::seed::{Stream, stream};
+
+    fn report(name: &str, seed: u64) -> Report {
+        let case = cases().into_iter().find(|case| case.name == name);
+        (case.expect("the case").run)(seed, Oracle::On)
+    }
 
     /// Seed 0 is cohort 0, which enables no word: the digest case's report lists words there, and case I1's
     /// lists none.
     #[test]
     fn the_digest_case_enables_the_five_words_at_seed_0() {
-        let report = |name| {
-            let case = cases().into_iter().find(|case| case.name == name);
-            (case.expect("the case").run)(0, Oracle::On)
-        };
-        let digest = report(DIGEST);
+        let digest = report(DIGEST, 0);
         assert!(digest.failure.is_none(), "{:?}", digest.failure_text());
         assert!(!digest.words.is_empty(), "{}", digest.line());
-        assert!(report(I1).words.is_empty());
+        assert!(report(I1, 0).words.is_empty());
+    }
+
+    fn first(records: &[Decision], kind: u16) -> usize {
+        let at = records.iter().position(|record| record.kind == kind);
+        at.unwrap_or_else(|| panic!("a record of kind {kind:#x}"))
+    }
+
+    /// Case I5 at seed 0, fault-free and with no repeat: the trace starts with the plan's decisions, the probe's
+    /// pick comes ahead of the first push, every planned push comes ahead of the first pump's pick, and the
+    /// pumps then store the burst.
+    #[test]
+    fn the_stopped_burst_is_pushed_under_the_first_probe_ahead_of_every_pump() {
+        let repeats = I5_PROFILE.words(0).contains(&Word::Duplicate);
+        let plan = burst(&stream(I5, 0, Stream::Params), Shape::Stopped, repeats);
+        assert!(!repeats && plan.rest > 0 && plan.rest == plan.arrivals.len());
+        let run = report(I5, 0);
+        assert!(run.failure.is_none(), "{:?}", run.failure_text());
+        let records = run.trace.records();
+        let head: Vec<(u16, u64)> = records[..plan.decisions.len()]
+            .iter()
+            .map(|record| (record.kind, record.value))
+            .collect();
+        assert_eq!(head, plan.decisions, "the plan leads the trace");
+        let pump = first(records, PUMP);
+        assert!(first(records, PROBE) < first(records, KIND_PUSH));
+        let pushed = records[..pump]
+            .iter()
+            .filter(|record| record.kind == KIND_PUSH);
+        assert_eq!(
+            pushed.count(),
+            plan.rest,
+            "the whole burst ahead of the pumps"
+        );
+        assert!(
+            run.witnesses
+                .get(ROW_1_STORED)
+                .is_some_and(|count| *count > 0)
+        );
+    }
+
+    /// Case I1 at seed 0: the trace starts with the plan's decisions, and a held push lands after the first
+    /// pump's pick, inside the running pumps.
+    #[test]
+    fn an_interleaved_plan_pushes_its_held_arrivals_after_the_pumps_start() {
+        let plan = burst(&stream(I1, 0, Stream::Params), Shape::Interleaved, false);
+        let run = report(I1, 0);
+        assert!(run.failure.is_none(), "{:?}", run.failure_text());
+        let records = run.trace.records();
+        let head: Vec<(u16, u64)> = records[..plan.decisions.len()]
+            .iter()
+            .map(|record| (record.kind, record.value))
+            .collect();
+        assert_eq!(head, plan.decisions);
+        let pump = first(records, PUMP);
+        assert!(
+            records[pump..]
+                .iter()
+                .any(|record| record.kind == KIND_PUSH)
+        );
     }
 }

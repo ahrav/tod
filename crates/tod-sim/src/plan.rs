@@ -8,7 +8,7 @@ use tod_core::ports::intake::COMMIT_BOUND;
 use tod_core::predicates::ExpectedWork;
 use tod_core::records::SourceId;
 
-use crate::seed::below;
+use crate::seed::{below, index};
 use crate::world::{Fixture, FixtureSource};
 
 /// The trace kind of the plan's count of pushes, repeats included.
@@ -30,6 +30,18 @@ pub const KIND_BATCH: u16 = 0x0415;
 pub const PUSHES: RangeInclusive<u64> = 20..=50;
 /// The most repeats of each of the two kinds, inside a read and across reads.
 pub const MAX_REPEATS: u64 = 3;
+/// The source draws of a plan, one for each key ordinal the most pushes can hold.
+const SOURCE_DRAWS: usize = 50;
+/// The original draws of a plan, one for each repeat of the two kinds.
+const ORIGINAL_DRAWS: usize = 6;
+const _: () = {
+    assert!(SOURCE_DRAWS as u64 == *PUSHES.end());
+    assert!(ORIGINAL_DRAWS as u64 == 2 * MAX_REPEATS);
+    assert!(
+        *PUSHES.start() > 2 * MAX_REPEATS,
+        "the fewest pushes leave a distinct key"
+    );
+};
 /// The staleness bound of the first source, which receives arrivals in every plan.
 pub const STALE_AFTER_MS: u64 = 60_000;
 /// The staleness bound of the second source. It lies below the first, so while the second source stays unread
@@ -40,8 +52,9 @@ pub const SECOND_STALE_AFTER_MS: u64 = 30_000;
 pub enum Shape {
     /// The pumps run from the start. A source's later arrivals wait until it has stored a share of its earlier
     /// ones, so pushes fall inside running verbs. In half the plans both sources receive arrivals, and a source's
-    /// first half goes at once; in the other half every arrival goes to the first source and its first three
-    /// quarters go at once, so a read of a large plan finds more deliveries than one intake commit holds.
+    /// first half of keys goes at once; in the other half every arrival goes to the first source and its first
+    /// three quarters of keys go at once, so a read of a large plan finds more deliveries than one intake commit
+    /// holds.
     Interleaved,
     /// The burst is pushed while the first probe is in flight and the pumps rest; the pumps start after the
     /// burst's last push. The second source receives arrivals in half the plans and stays unread in the other
@@ -84,14 +97,15 @@ pub struct BurstPlan {
     pub decisions: Vec<(u16, u64)>,
 }
 
+/// `high` in the high 32 bits and `low` in the low.
+///
+/// # Panics
+///
+/// Where either value does not fit in 32 bits.
 fn packed(high: usize, low: usize) -> u64 {
-    let high = u64::try_from(high).expect("a plan value fits in 32 bits");
-    let low = u64::try_from(low).expect("a plan value fits in 32 bits");
-    (high << 32) | low
-}
-
-fn index(draw: u64) -> usize {
-    usize::try_from(draw).expect("a draw below a small bound fits in usize")
+    let high = u32::try_from(high).expect("a plan value fits in 32 bits");
+    let low = u32::try_from(low).expect("a plan value fits in 32 bits");
+    (u64::from(high) << 32) | u64::from(low)
 }
 
 /// The two sources of every `burst` fixture, `alpha` and `beta`; the destination and subject lists are empty.
@@ -113,10 +127,14 @@ pub fn fixture() -> Fixture {
 
 /// Draws the plan of one `burst` run from `params`. The draws are the same whatever the shape and whether
 /// `repeats` holds, so the params stream takes one sequence: the count of pushes, the two counts of repeats, the
-/// second source's share, a source for each of the 50 key ordinals a plan can hold, an original for each of the
-/// six repeats a plan can hold, and the two ends of the batch range. Repeats enter where `repeats` holds, which
-/// the case sets where the run enables `duplicate`: a repeat inside a read stands right behind its original
-/// with the original's hold, so both go in one push, and a repeat across reads waits for its original's event.
+/// second source's share, a source for each of the `SOURCE_DRAWS` key ordinals a plan can hold, an original for
+/// each of the `ORIGINAL_DRAWS` repeats a plan can hold, and the two ends of the batch range. The trace records
+/// the values the plan uses. Where the share holds, the distinct keys draw their sources, and where every key
+/// drew one source, the last key takes the other, so both sources receive arrivals. Repeats enter where
+/// `repeats` holds, which the case sets where the run enables `duplicate`. A repeat inside a read stands right
+/// behind its original with the original's hold, and the first such repeat's original is key 0, the first push
+/// of its source, so a read from the source's start, at least two deliveries, takes both. A repeat across
+/// reads waits for its original's event.
 #[must_use]
 pub fn burst(params: &InMemoryEntropy, shape: Shape, repeats: bool) -> BurstPlan {
     let (low, high) = (*PUSHES.start(), *PUSHES.end());
@@ -129,26 +147,31 @@ pub fn burst(params: &InMemoryEntropy, shape: Shape, repeats: bool) -> BurstPlan
     } else {
         (0, 0)
     };
-    let split = shared;
     let lump = shape == Shape::Interleaved && !shared;
     let distinct = pushes - inside - across;
-    let source_draws: [u64; 50] = std::array::from_fn(|_| below(params, 2));
+    let source_draws: [u64; SOURCE_DRAWS] = std::array::from_fn(|_| below(params, 2));
     let width = u64::try_from(distinct).expect("a count fits in u64");
-    let original_draws: [u64; 6] = std::array::from_fn(|_| below(params, width));
+    let original_draws: [u64; ORIGINAL_DRAWS] = std::array::from_fn(|_| below(params, width));
     let start = 2 + index(below(params, 4));
     let end = COMMIT_BOUND + 1 + index(below(params, 30));
-    let sources: Vec<usize> = source_draws[..distinct]
+    let mut sources: Vec<usize> = source_draws[..distinct]
         .iter()
-        .map(|&drawn| if split { index(drawn) } else { 0 })
+        .map(|&drawn| if shared { index(drawn) } else { 0 })
         .collect();
-    let originals: Vec<usize> = original_draws[..inside + across]
+    if shared {
+        spread(&mut sources);
+    }
+    let mut originals: Vec<usize> = original_draws[..inside + across]
         .iter()
         .map(|&drawn| index(drawn))
         .collect();
+    if inside > 0 {
+        originals[0] = 0;
+    }
     let mut decisions = vec![
         (KIND_PUSHES, packed(0, pushes)),
         (KIND_REPEATS, packed(inside, across)),
-        (KIND_SPLIT, u64::from(split)),
+        (KIND_SPLIT, u64::from(shared)),
     ];
     decisions.extend(
         sources
@@ -175,6 +198,16 @@ pub fn burst(params: &InMemoryEntropy, shape: Shape, repeats: bool) -> BurstPlan
         rest,
         expected: ExpectedWork::new(Vec::new()),
         decisions,
+    }
+}
+
+/// Where every key of a shared plan drew one source, the last key takes the other, so both sources receive keys.
+fn spread(sources: &mut [usize]) {
+    if let Some((last, rest)) = sources.split_last_mut()
+        && !rest.is_empty()
+        && rest.iter().all(|source| source == last)
+    {
+        *last = 1 - *last;
     }
 }
 
@@ -209,8 +242,8 @@ fn arrivals(sources: &[usize], holds: &[Hold], originals: &[usize], inside: usiz
 
 /// The hold of each distinct key. A stopped burst waits for a probe. Interleaved, a source's first half of keys,
 /// by their order among the source's keys and rounded up, go at once, or its first three quarters where `lump`
-/// holds; its key at index `i` of the later part waits until the source has stored `i / 2` deliveries, which
-/// the part that goes at once reaches.
+/// holds; a later key at index `i` among all of its source's keys waits until the source has stored `i / 2`
+/// deliveries, which the part that goes at once reaches.
 fn holds(shape: Shape, sources: &[usize], lump: bool) -> Vec<Hold> {
     if shape == Shape::Stopped {
         return vec![Hold::Probe; sources.len()];
@@ -243,7 +276,12 @@ mod tests {
     use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
     use tod_core::ports::intake::COMMIT_BOUND;
 
-    use super::{BurstPlan, Hold, KIND_BATCH, KIND_PUSHES, KIND_REPEATS, PUSHES, Shape, burst};
+    use super::{
+        BurstPlan, Hold, KIND_BATCH, KIND_PUSHES, KIND_REPEATS, KIND_SPLIT, PUSHES, Shape, burst,
+        packed, spread,
+    };
+    use crate::scenarios::burst::{I1, I5};
+    use crate::seed::{Stream, stream};
 
     fn plans() -> impl Iterator<Item = (u64, Shape, bool, BurstPlan)> {
         let shapes = [Shape::Interleaved, Shape::Stopped];
@@ -333,8 +371,8 @@ mod tests {
         assert!(unread > 0 && shared > 0, "{unread} {shared}");
     }
 
-    /// An interleaved source's key at index `i` of its later half waits for `i / 2` stored deliveries, which
-    /// the source's first half, pushed at once, reaches.
+    /// An interleaved source's held key at index `i` among all of its source's keys waits for `i / 2` stored
+    /// deliveries, which the source's keys pushed at once reach.
     #[test]
     fn every_held_push_of_an_interleaved_plan_is_reached_by_its_source_s_first_half() {
         for (seed, _, _, plan) in plans().filter(|p| p.1 == Shape::Interleaved) {
@@ -373,6 +411,115 @@ mod tests {
                 })
                 .collect();
             assert_eq!(next[0], next[1], "seed {seed}");
+        }
+    }
+    #[test]
+    fn a_shared_plan_puts_keys_on_both_sources() {
+        for drawn in [0, 1] {
+            let mut sources = vec![drawn; 14];
+            spread(&mut sources);
+            assert_eq!(sources.iter().filter(|&&s| s == drawn).count(), 13);
+            assert_eq!(sources[13], 1 - drawn);
+        }
+        let mut mixed = vec![0, 1, 0];
+        spread(&mut mixed);
+        assert_eq!(mixed, [0, 1, 0], "a mixed draw stands");
+        for (seed, shape, _, plan) in plans() {
+            let shared = plan.decisions[2] == (KIND_SPLIT, 1);
+            let second = plan.arrivals.iter().any(|a| a.source == 1);
+            let first = plan.arrivals.iter().any(|a| a.source == 0);
+            assert!(first, "seed {seed} {shape:?}");
+            assert_eq!(second, shared, "seed {seed} {shape:?}");
+            let traced: Vec<usize> = plan
+                .decisions
+                .iter()
+                .filter(|d| d.0 == super::KIND_SOURCE)
+                .map(|d| usize::try_from(d.1 & 0xffff_ffff).expect("an ordinal"))
+                .collect();
+            let originals = plan.arrivals.iter().filter(|a| !a.repeat);
+            let pushed: Vec<usize> = originals.map(|a| a.source).collect();
+            assert_eq!(
+                traced, pushed,
+                "seed {seed}: the trace holds the sources pushed"
+            );
+        }
+    }
+
+    /// The first repeat inside a read is a twin of key 0, which with its twins stands first on its source, so a
+    /// read from the source's start takes at least the original and one twin.
+    #[test]
+    fn the_first_repeat_inside_a_read_twins_the_first_push_of_its_source() {
+        for (seed, shape, repeats, plan) in plans().filter(|p| p.2) {
+            let source = plan.arrivals[0].source;
+            let on_source: Vec<_> = plan
+                .arrivals
+                .iter()
+                .filter(|a| a.source == source)
+                .collect();
+            assert_eq!(on_source[0].key, 0, "seed {seed} {shape:?} {repeats}");
+            assert!(
+                on_source[1].repeat && on_source[1].key == 0,
+                "seed {seed} {shape:?}"
+            );
+            assert_eq!(on_source[1].hold, on_source[0].hold);
+            assert!(*plan.batch.start() >= 2, "the smallest read takes both");
+        }
+    }
+
+    /// The plan of a seed and the plan of the seed 64 past it, which shares its cohort and its episode digit,
+    /// differ, so the digest case's two digests differ by more than the cohort's record.
+    #[test]
+    fn two_seeds_of_one_cohort_and_episode_digit_draw_different_plans() {
+        for case in [I1, I5] {
+            let plan = |seed| {
+                burst(
+                    &stream(case, seed, Stream::Params),
+                    Shape::Interleaved,
+                    true,
+                )
+            };
+            let differ = (0..8).filter(|&seed| plan(seed).decisions != plan(seed + 64).decisions);
+            assert_eq!(differ.count(), 8, "{case}");
+        }
+    }
+
+    /// Over seeds 0 to 63 of case I1's params stream, some interleaved plan pushes more deliveries at once to one
+    /// source than one intake commit holds.
+    #[test]
+    fn some_plan_of_case_i1_stands_more_than_a_commit_bound_free_at_one_source() {
+        let wide = (0..64).filter(|&seed| {
+            let plan = burst(&stream(I1, seed, Stream::Params), Shape::Interleaved, false);
+            [0, 1].into_iter().any(|source| {
+                let free = plan
+                    .arrivals
+                    .iter()
+                    .filter(|a| a.source == source && a.hold == Hold::Free);
+                free.count() > COMMIT_BOUND
+            })
+        });
+        assert!(wide.count() > 0);
+    }
+
+    #[test]
+    fn a_packed_value_holds_two_32_bit_halves() {
+        let most = usize::try_from(u32::MAX).expect("fits");
+        assert_eq!(packed(most, 0), u64::from(u32::MAX) << 32);
+        assert_eq!(packed(0, most), u64::from(u32::MAX));
+        assert_eq!(packed(3, 4), (3 << 32) | 4);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_half_past_32_bits_is_refused() {
+        let past = usize::try_from(u64::from(u32::MAX) + 1).expect("fits in a 64-bit usize");
+        for (high, low) in [(past, 0), (0, past)] {
+            let refused = std::panic::catch_unwind(|| packed(high, low));
+            let payload = refused.expect_err("a half past 32 bits panics");
+            let text = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(text.contains("a plan value fits in 32 bits"), "{text}");
         }
     }
 }

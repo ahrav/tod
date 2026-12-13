@@ -99,6 +99,15 @@ mod acceptance {
             let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sim/seeds.txt");
             let text = std::fs::read_to_string(file).expect("the seed list reads");
             let seeds = tod_sim::cli::parse_seeds(&text).unwrap_or_else(|error| panic!("{error}"));
+            let starters = [0, 9, 18, 27, 36, 45, 54, 63];
+            let missing: Vec<u64> = starters
+                .into_iter()
+                .filter(|starter| !seeds.contains(starter))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "the seed list lacks the starter seeds {missing:?}"
+            );
             let seed = read_seed().unwrap_or_else(|error| panic!("TOD_SEED: {error}"));
             let len = u64::try_from(seeds.len()).expect("a length fits in u64");
             let at = usize::try_from(seed % len).expect("an index below the length fits");
@@ -120,17 +129,19 @@ mod acceptance {
 
 mod witness {
     use tod_sim::engine::witness::{
-        ACK_AGAIN, CRASH_AFTER_COMMIT, FAILED_ACK, FAILED_INTAKE_STORE_READ, FAILED_SOURCE_READ,
-        ROW_1_ACKED, ROW_1_STORED, ROW_7,
+        ACK_AGAIN, CRASH_AFTER_COMMIT, CRASH_BEFORE_ACK, FAILED_ACK, FAILED_INTAKE_STORE_READ,
+        FAILED_SOURCE_READ, ROW_1_ACKED, ROW_1_STORED, ROW_7,
     };
-    use tod_sim::roles::intake::{ROW_8_AT_BOUND, ROW_8_PAST_BOUND, SPLIT_READ};
+    use tod_sim::report::Oracle;
+    use tod_sim::roles::intake::{REPEAT_READ, ROW_8_AT_BOUND, ROW_8_PAST_BOUND, SPLIT_READ};
 
     /// A9's list for this file: rows 1 and 8 of decision 12 with two counters each, row 7, a failed store read
     /// inside `intake`, a failed source read, a failed acknowledgement, and an acknowledgement lost after its
-    /// commit that a later `intake` makes again; beside them, two profile items of the first case: a crash
-    /// between a commit and the port call after it, and a read the kernel cut at the commit bound. Each may
-    /// occur in any case of the file.
-    const WITNESSES: [(&str, Option<&str>); 11] = [
+    /// commit that a later `intake` makes again; beside them, four profile items of the first case: a crash
+    /// between a commit and the port call after it, a crash between an `intake` commit and its `ack`, a read the
+    /// kernel cut at the commit bound, and a read that met a repeated delivery. Each may occur in any case of
+    /// the file.
+    const WITNESSES: [(&str, Option<&str>); 13] = [
         (ROW_1_STORED, None),
         (ROW_1_ACKED, None),
         (ROW_7, None),
@@ -141,7 +152,9 @@ mod witness {
         (FAILED_ACK, None),
         (ACK_AGAIN, None),
         (CRASH_AFTER_COMMIT, None),
+        (CRASH_BEFORE_ACK, None),
         (SPLIT_READ, None),
+        (REPEAT_READ, None),
     ];
 
     /// The sweep over seeds 0 to 63 with the oracle off, and at seed 0 the oracle-on run beside the oracle-off
@@ -152,12 +165,30 @@ mod witness {
         let found = tod_sim::report::sweep(&cases, 0, &WITNESSES, &[("i5_e", "sim::i5::")]);
         assert!(found.is_empty(), "{}", found.join("\n"));
     }
+
+    /// Seed 63 stands in cohort 7, with all five words enabled. At it each case lands a fault, and its digest
+    /// and witness counters are equal with the oracle on and off, beside the sweep's comparison at seed 0.
+    #[test]
+    fn a_fault_seed_gives_one_digest_and_one_count_with_the_oracle_on_and_off() {
+        for case in tod_sim::scenarios::burst::cases() {
+            let on = (case.run)(63, Oracle::On);
+            let off = (case.run)(63, Oracle::Off);
+            assert!(on.failure.is_none(), "{:?}", on.failure_text());
+            assert!(
+                !off.words.is_empty(),
+                "{}: a fault lands at seed 63",
+                case.name
+            );
+            assert_eq!(on.digest(), off.digest(), "{}", case.name);
+            assert_eq!(on.witnesses, off.witnesses, "{}", case.name);
+        }
+    }
 }
 
 mod binary {
     use std::process::Command;
 
-    use tod_sim::cli::{FAILED, PASSED, REFUSED, run};
+    use tod_sim::cli::run;
     use tod_sim::report::{Case, Failure, FailureId, Oracle, Report};
     use tod_sim::scenarios::burst::I5;
 
@@ -234,14 +265,14 @@ mod binary {
     #[test]
     fn a_passing_case_writes_its_line_and_returns_0() {
         let (status, out) = driven(&list(), &["--seed", "3", "--case", "binary::passing"]);
-        assert_eq!(status, PASSED);
+        assert_eq!(status, 0);
         assert_eq!(out, format!("{}\n", passing(3, Oracle::On).line()));
     }
 
     #[test]
     fn a_failing_case_writes_its_line_and_failure_text_and_returns_1() {
         let (status, out) = driven(&list(), &["--seed", "3", "--case", "binary::failing"]);
-        assert_eq!(status, FAILED);
+        assert_eq!(status, 1);
         let report = failing(3, Oracle::On);
         let text = report.failure_text().expect("a failure text");
         assert_eq!(out, format!("{}\n{text}", report.line()));
@@ -254,7 +285,7 @@ mod binary {
     #[test]
     fn a_panic_outside_the_engine_returns_1_with_its_case_and_seed() {
         let (status, out) = driven(&list(), &["--seed", "4", "--case", "binary::panicking"]);
-        assert_eq!(status, FAILED);
+        assert_eq!(status, 1);
         assert!(out.starts_with("tod-sim: case binary::panicking failed at seed 4\n"));
         assert!(
             out.contains("failure: panic: the test's own panic\n"),
@@ -266,23 +297,9 @@ mod binary {
         );
     }
 
-    /// A scratch directory named by its test and this process, made new and removed by name; a leftover of an
-    /// interrupted earlier run under the same name is removed first.
-    fn scratch(test: &str, text: &str, run: impl FnOnce(&str) -> (u8, String)) -> (u8, String) {
-        let dir = format!(
-            "{}/tod-sim-intake-{test}-{}",
-            env!("CARGO_TARGET_TMPDIR"),
-            std::process::id()
-        );
-        let file = format!("{dir}/seeds.txt");
-        let _ = std::fs::remove_file(&file);
-        let _ = std::fs::remove_dir(&dir);
-        std::fs::create_dir(&dir).expect("a new scratch directory");
-        let ran = std::fs::write(&file, text).map(|()| run(&file));
-        let removed = std::fs::remove_file(&file).and_then(|()| std::fs::remove_dir(&dir));
-        let ran = ran.expect("the scratch seed file is written");
-        removed.expect("the scratch file and directory are removed");
-        ran
+    /// The path of the committed seed list `name` of this file's fixtures.
+    fn fixture(name: &str) -> String {
+        format!("{}/tests/seeds/{name}", env!("CARGO_MANIFEST_DIR"))
     }
 
     /// A failing case ahead of a passing one, at two seeds of a seed file: all four runs go, in the file's
@@ -290,10 +307,8 @@ mod binary {
     #[test]
     fn every_case_runs_at_every_seed_also_after_a_failure() {
         let cases = [list()[1], list()[0]];
-        let (status, out) = scratch("order", "5 # first\n6 # second\n", |file| {
-            driven(&cases, &["--seeds", file])
-        });
-        assert_eq!(status, FAILED);
+        let (status, out) = driven(&cases, &["--seeds", &fixture("order.txt")]);
+        assert_eq!(status, 1);
         let field = |line: &str, name: &str| {
             let found = line.split(' ').find(|field| field.starts_with(name));
             found.expect("a report field").to_owned()
@@ -323,7 +338,7 @@ mod binary {
             .args(["--seed", "x"])
             .output()
             .expect("the binary runs");
-        assert_eq!(output.status.code(), Some(i32::from(REFUSED)), "{output:?}");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
         let out = String::from_utf8(output.stdout).expect("the output is text");
         assert!(
             out.ends_with(&format!("{}\n", tod_sim::cli::USAGE)),
@@ -351,10 +366,12 @@ mod binary {
                 "binary::passing",
             ],
             &["--seeds", "an/absent/seed/file"],
+            &["--seeds", "an/absent/seed/file", "--case", "binary::absent"],
+            &["--seeds", "an/absent/seed/file", "--sed", "1"],
         ];
         for args in refused {
             let (status, out) = driven(&list(), args);
-            assert_eq!(status, REFUSED, "{args:?}");
+            assert_eq!(status, 2, "{args:?}");
             assert!(
                 out.ends_with(&format!("{}\n", tod_sim::cli::USAGE)),
                 "{out}"
@@ -362,26 +379,145 @@ mod binary {
             assert!(!out.contains("tod-sim case="), "nothing ran for {args:?}");
         }
         let (status, out) = driven(&[], &["--seed", "1"]);
-        assert_eq!(status, REFUSED, "an empty case list");
+        assert_eq!(status, 2, "an empty case list");
         assert!(
             out.starts_with("tod-sim: the case list is empty\n"),
             "{out}"
         );
         let twice = [list()[0], list()[0]];
         let (status, out) = driven(&twice, &["--seed", "1"]);
-        assert_eq!(status, REFUSED, "two cases of one name");
+        assert_eq!(status, 2, "two cases of one name");
         assert!(out.contains("two cases named binary::passing"), "{out}");
     }
 
     #[test]
     fn a_seed_file_that_does_not_parse_returns_2_and_names_its_line() {
-        let (status, out) = scratch("refused", "# a list\n7 # found: a seed\n8\n", |file| {
-            driven(&list(), &["--seeds", file, "--case", "binary::passing"])
-        });
-        assert_eq!(status, REFUSED);
+        let file = fixture("refused.txt");
+        let (status, out) = driven(&list(), &["--seeds", &file, "--case", "binary::passing"]);
+        assert_eq!(status, 2);
         assert!(
             out.contains("line 3: a seed needs a comment after #: 8"),
             "{out}"
         );
+    }
+
+    /// The seed file is read after the flags and the case list are checked: a bad case name or flag beside an
+    /// absent file is refused for itself.
+    #[test]
+    fn a_bad_case_or_flag_is_refused_ahead_of_the_seed_file() {
+        let absent = "an/absent/seed/file";
+        let (status, out) = driven(&list(), &["--seeds", absent, "--case", "binary::absent"]);
+        assert_eq!(status, 2);
+        assert!(
+            out.starts_with("tod-sim: no case of the list is named binary::absent\n"),
+            "{out}"
+        );
+        let (status, out) = driven(&list(), &["--seeds", absent, "--sed", "1"]);
+        assert_eq!(status, 2);
+        assert!(
+            out.starts_with("tod-sim: unknown argument --sed\n"),
+            "{out}"
+        );
+    }
+
+    /// A payload whose destructor panics.
+    struct Bomb;
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("the payload's own destructor");
+        }
+    }
+
+    fn bombing(_: u64, _: Oracle) -> Report {
+        std::panic::panic_any(Bomb)
+    }
+
+    /// A case that panics with a payload whose destructor panics fails with the fixed text of a payload that is
+    /// not text, and the passing case after it still runs.
+    #[test]
+    fn a_payload_whose_destructor_panics_fails_its_case_and_the_next_case_runs() {
+        let cases = [
+            Case {
+                name: "binary::bombing",
+                invariant: 1,
+                run: bombing,
+            },
+            list()[0],
+        ];
+        let (status, out) = driven(&cases, &["--seed", "2"]);
+        assert_eq!(status, 1);
+        assert!(
+            out.starts_with("tod-sim: case binary::bombing failed at seed 2\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("failure: panic: a panic payload that is not text\n"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with(&format!("{}\n", passing(2, Oracle::On).line())),
+            "{out}"
+        );
+    }
+
+    /// A writer that refuses every write.
+    struct Refusing;
+
+    impl std::io::Write for Refusing {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("the test's own refusal"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A passing case whose report line cannot be written fails with 1.
+    #[test]
+    fn a_line_that_cannot_be_written_returns_1() {
+        let args = ["--seed", "3", "--case", "binary::passing"].map(str::to_owned);
+        assert_eq!(run(&list(), &args, &mut Refusing), 1);
+    }
+
+    /// The built binary refuses a non-Unicode argument with 2, its reason and the usage line.
+    #[cfg(unix)]
+    #[test]
+    fn the_binary_refuses_a_non_unicode_argument_with_2() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let argument = std::ffi::OsStr::from_bytes(b"--seed\xff");
+        let output = Command::new(env!("CARGO_BIN_EXE_tod-sim"))
+            .arg(argument)
+            .output()
+            .expect("the binary runs");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let out = String::from_utf8(output.stdout).expect("the output is text");
+        assert!(out.contains("Unicode"), "{out}");
+        assert!(
+            out.ends_with(&format!("{}\n", tod_sim::cli::USAGE)),
+            "{out}"
+        );
+        assert!(!out.contains("tod-sim case="), "{out}");
+    }
+
+    /// The built binary passes a seed with its standard error on a device that refuses every write.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_binary_passes_with_a_standard_error_that_refuses_writes() {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("the full device opens");
+        let seed = SEED.to_string();
+        let output = Command::new(env!("CARGO_BIN_EXE_tod-sim"))
+            .args(["--seed", seed.as_str(), "--case", I5])
+            .stderr(full)
+            .output()
+            .expect("the binary runs");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let out = String::from_utf8(output.stdout).expect("the report line is text");
+        assert!(out.starts_with(&format!("tod-sim case={I5} ")), "{out}");
     }
 }

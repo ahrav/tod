@@ -10,13 +10,18 @@ standard output. Every seed and case runs, also after a failure. The statuses:
 - 0: every run passed.
 - 1: a run failed, or panicked outside the engine's own catch, or its line could not be written. A caught panic
   writes the case, the seed, `failure: panic:` with its payload, a line that says the panic ended the run ahead
-  of its report, and both replay commands of `report::replay`, the text a failed report prints too.
+  of its report, and both replay commands of `report::replay`, the text a failed report prints too. The command
+  line, like the engine's catch, reads the payload's text and then drops a text payload and leaks any other,
+  whose destructor could panic outside the catch. The line `tod-sim: case <case> seed <seed>` that each run
+  writes to standard error ahead of its first step is best effort: a standard error that refuses it leaves the
+  run as it is.
 - 2: the arguments do not parse (an unknown flag, a flag with no value, `--seed` and `--seeds` together or
   twice, `--case` twice, neither seed flag, a seed that is not a decimal `u64`, an argument that is not
   Unicode), the seed file cannot be read or does not parse, the case list is empty or holds two cases of one
   name, or no case of the list holds the name `--case` gives. An empty list counts, since it
   would otherwise pass the gate with nothing run. The writer holds the reason and the usage line, and no case
-  runs.
+  runs. The flags and the case list are checked before the seed file is read, so a bad flag or case name is
+  refused for itself.
 
 The binary reads no environment variable, and `main` alone ends the process, with `std::process::exit` after
 it flushes standard output. Its manifest entry sets `test = false`; the integration test `tests/intake.rs`
@@ -25,8 +30,10 @@ runs the built binary.
 **The seed list.** `sim/seeds.txt` holds one decimal seed a line, then `#` and what the seed found. Blank lines
 and lines that start with `#`, after leading white space, are skipped. For a failed seed the comment names its
 case, its failure id and the short commit it failed on; for a starter seed, its cohort (`seed % 8`) and its
-episode digit (`(seed / 8) % 8`). `cli::parse_seeds` refuses a line with no comment or an empty one, a negative
-value, a value past 64 bits and a value that is not decimal digits, each with the line's number and its text,
+episode digit (`(seed / 8) % 8`). A line ends at `\n` or `\r\n`. `cli::parse_seeds` refuses a line that holds a
+control character other than a tab, or a line or paragraph separator, such as a bare carriage return that would
+hide a seed inside a comment; a line with no comment or an empty one, a negative value, a value past 64 bits and
+a value that is not decimal digits, each with the line's number and its text, its control characters escaped;
 and a list that holds no seed. The list holds the seeds that failed on a case the binary lists, ahead of the
 eight starter seeds 0, 9, 18, 27, 36, 45, 54 and 63, which stand in the list always, so that the gate's seed run
 reaches every cohort and every episode digit on every commit. A seed that failed in another unit's own test
@@ -37,5 +44,6 @@ list holds the starter seeds alone.
 `mod witness` and `mod binary`. Each graded case calls `report::run_case` with the test's own libtest path and
 the seed of `seed::read_seed`, writes its report line to standard error, and fails by its own assertion with the
 text `run_case` returns. The seed-list case of package 10 replays every listed case at the list's entry at
-`seed % len`. The sweep runs the three cases of the scenario with seed 0 as its oracle seed, so `i5_e` counts a
-judged probe of cohort 0 under `sim::i5::`.
+`seed % len`, and fails where the list lacks one of the eight starter seeds. The sweep runs the three cases of the scenario with seed 0 as its oracle seed, so `i5_e` counts a
+judged probe of cohort 0 under `sim::i5::`. Beside it, a case of `mod witness` compares each case's digest
+and witness counters with the oracle on and off at seed 63, cohort 7, where each case lands a fault.
