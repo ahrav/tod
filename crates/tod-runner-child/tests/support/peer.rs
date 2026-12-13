@@ -478,6 +478,19 @@ pub fn live_children() -> BTreeSet<u32> {
         .collect()
 }
 
+/// Linux charges `cminflt` to the parent at wait. An exec'd peer contributes faults even when the parent reaps it
+/// before the call that started it returns.
+pub fn waited_child_minor_faults() -> u64 {
+    let stat = fs::read_to_string("/proc/self/stat").expect("the host's stat reads");
+    let (_, fields) = stat.rsplit_once(')').expect("stat encloses the command");
+    fields
+        .split_ascii_whitespace()
+        .nth(8) // Field 11 (cminflt); the suffix starts at field 3 (state).
+        .expect("stat holds cminflt")
+        .parse()
+        .expect("cminflt is a count")
+}
+
 pub fn pipe_max_size() -> usize {
     fs::read_to_string("/proc/sys/fs/pipe-max-size")
         .expect("the pipe bound reads")

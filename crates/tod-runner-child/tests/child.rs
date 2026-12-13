@@ -268,6 +268,7 @@ fn a_duplicate_starts_no_process(host: &Host) {
         matches!(asked, RunPoll::Asked { seq: 2, .. }),
         "request 2 is outstanding"
     );
+    let collected = peer::waited_child_minor_faults();
     assert_eq!(
         census(),
         vec![report.pid],
@@ -282,6 +283,11 @@ fn a_duplicate_starts_no_process(host: &Host) {
         census(),
         vec![report.pid],
         "the duplicate starts no process: the run's peer stays the host's one child, zombies counted"
+    );
+    assert_eq!(
+        peer::waited_child_minor_faults(),
+        collected,
+        "the duplicate starts no process that the host collects ahead of the census: the page faults of the host's collected children stand as before the repeated submit"
     );
     assert_eq!(
         host.poll(run),

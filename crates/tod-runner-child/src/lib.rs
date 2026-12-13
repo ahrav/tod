@@ -441,6 +441,30 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_submit_attempts_no_start() {
+        let runner = ChildRunner::new(roles::lingering(Duration::ZERO));
+        let id = run_id(1);
+        let before = starts();
+        assert_eq!(runner.submit(id, task()), Ok(Submitted::New));
+        assert_eq!(starts(), before + 1, "the first submit makes one start");
+        for _ in 0..2 {
+            assert_eq!(runner.submit(id, task()), Ok(Submitted::Duplicate));
+        }
+        assert_eq!(
+            starts(),
+            before + 1,
+            "a repeated submit of a live run attempts no start"
+        );
+        assert_eq!(runner.stop(id), Ok(()), "stop on the live run is Ok");
+        assert_eq!(runner.submit(id, task()), Ok(Submitted::Duplicate));
+        assert_eq!(
+            starts(),
+            before + 1,
+            "a repeated submit of an ended run attempts no start"
+        );
+    }
+
+    #[test]
     fn a_refused_kill_leaves_the_child_with_its_run_until_a_later_call_ends_it() {
         let runner = Arc::new(ChildRunner::new(roles::lingering(GRACE)));
         let id = run_id(1);

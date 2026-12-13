@@ -5,6 +5,7 @@ mod peer;
 
 mod conformance {
     mod runner {
+        use std::collections::BTreeSet;
         use std::sync::{Arc, Mutex};
         use std::thread;
 
@@ -80,6 +81,8 @@ mod conformance {
         struct Counting {
             inner: Arc<ChildRunner>,
             new: Mutex<u32>,
+            /// `submits` stores the active call count first and the total start count second.
+            submits: Mutex<(u32, u64)>,
         }
 
         impl Counting {
@@ -87,11 +90,25 @@ mod conformance {
                 Self {
                     inner: Arc::clone(inner),
                     new: Mutex::new(0),
+                    submits: Mutex::new((0, 0)),
                 }
             }
 
             fn count(&self) -> usize {
                 *self.new.lock().expect("the count's lock") as usize
+            }
+
+            fn begin_submit(&self) -> (bool, u64) {
+                let mut submits = self.submits.lock().expect("the submits' lock");
+                submits.0 += 1;
+                submits.1 += 1;
+                (submits.0 == 1, submits.1)
+            }
+
+            fn no_submit_began_since(&self, begun: u64) -> bool {
+                let mut submits = self.submits.lock().expect("the submits' lock");
+                submits.0 -= 1;
+                submits.1 == begun
             }
         }
 
@@ -101,31 +118,40 @@ mod conformance {
             }
         }
 
-        // Linux charges cminflt to the parent at wait. An exec'd peer contributes faults
-        // even when the parent reaps it before submit returns.
-        fn waited_child_minor_faults() -> u64 {
-            let stat = std::fs::read_to_string("/proc/self/stat").expect("the host's stat reads");
-            let (_, fields) = stat.rsplit_once(')').expect("stat encloses the command");
-            fields
-                .split_ascii_whitespace()
-                .nth(8) // Field 11 (cminflt); the suffix starts at field 3 (state).
-                .expect("stat holds cminflt")
-                .parse()
-                .expect("cminflt is a count")
+        fn census() -> BTreeSet<u32> {
+            peer::children().into_iter().map(|(pid, _)| pid).collect()
         }
 
         impl Runner for Counting {
             fn submit(&self, run: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
                 let inner = Arc::clone(&self.inner);
+                let (alone, begun) = self.begin_submit();
                 // This binary runs one case. During each duplicate call the other live peers
                 // wait for host input, so any reap belongs to this submission.
-                let before = waited_child_minor_faults();
+                let before = peer::waited_child_minor_faults();
+                let children = alone.then(census);
                 let submitted = peer::guarded("submit", move || inner.submit(run, task));
+                let behind = census();
+                let alone = self.no_submit_began_since(begun);
+                let children = children.filter(|_| alone);
                 if submitted == Ok(Submitted::New) {
                     *self.new.lock().expect("the count's lock") += 1;
+                    if let Some(children) = children {
+                        assert!(
+                            behind.is_superset(&children)
+                                && behind.difference(&children).count() == 1,
+                            "a new submission beside no other starts one process: the host's children are those before it and one more, zombies counted: {children:?} then {behind:?}"
+                        );
+                    }
                 } else if submitted == Ok(Submitted::Duplicate) {
+                    if let Some(children) = children {
+                        assert_eq!(
+                            behind, children,
+                            "a duplicate submission beside no other starts no process: the host's children stand as before it, zombies counted"
+                        );
+                    }
                     assert_eq!(
-                        waited_child_minor_faults(),
+                        peer::waited_child_minor_faults(),
                         before,
                         "a duplicate submission must not start and reap a peer"
                     );
@@ -161,11 +187,17 @@ mod conformance {
             let hang = || peer::launch(CASE, "hang", 0, GRACE);
             let first = Arc::new(ChildRunner::new(hang()));
             let counted = Counting::new(&first);
+            let collected = peer::waited_child_minor_faults();
             conformance(&counted, tasks, 1);
             assert_eq!(
                 peer::live_children().len(),
                 counted.count(),
                 "one live child for each id that answered New"
+            );
+            assert_eq!(
+                (census().len(), peer::waited_child_minor_faults()),
+                (counted.count(), collected),
+                "the submit suite ends no run, so each start it made stands in the census, zombies counted, or in the page faults of the host's collected children"
             );
             let second = Arc::new(ChildRunner::new(hang()));
             let recounted = Counting::new(&second);
@@ -174,6 +206,11 @@ mod conformance {
                 peer::live_children().len(),
                 counted.count() + recounted.count(),
                 "a second value's first submissions start their own children, one for each New"
+            );
+            assert_eq!(
+                (census().len(), peer::waited_child_minor_faults()),
+                (counted.count() + recounted.count(), collected),
+                "the second value's submit suite ends no run either: its starts are its counted ones"
             );
             let before = peer::live_children();
             conformance_polls(
