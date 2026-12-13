@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tod_blob_fs::{Durability, FsBlobStore};
+use tod_blob_fs::{Durability, FsBlobStore, OpenError::PathExists as BlobsExist};
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::COMMIT_BOUND;
@@ -19,7 +19,7 @@ use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId, EventKind,
     ScopeId, SourceCursor, SourceId, SubjectId, TaskId, TextError, Timestamp,
 };
-use tod_store_sqlite::SqliteStore;
+use tod_store_sqlite::{OpenError::PathExists as RecordsExist, SqliteStore};
 
 use crate::mix::{self, MixEvent, Stream};
 use crate::stores::{self, BLOBS, RECORDS, Scratch};
@@ -251,7 +251,7 @@ fn allocated_under(dir: &Path) -> Result<u64, Error> {
 }
 
 pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
-    match run(measure, scratch, mix::EVENTS as usize) {
+    match run(measure, scratch, |dir| footprint(dir, mix::EVENTS as usize)) {
         Ok(line) => {
             println!("{line}");
             ExitCode::SUCCESS
@@ -266,12 +266,21 @@ pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
 /// # Errors
 ///
 /// `run` returns the line that names the failed step.
-pub fn run(measure: &str, scratch: &Path, events: usize) -> Result<String, String> {
+pub fn run(
+    measure: &str,
+    scratch: &Path,
+    take: impl FnOnce(&Path) -> Result<Footprint, Error>,
+) -> Result<String, String> {
     let compartments = scopes().map_err(|error| failed("mint the scopes", &error))?;
     let dir = Scratch::new(scratch, &format!("{measure}-{SEED}"))
         .map_err(|error| failed("make the run's directory", &error.kind()))?;
-    let taken = footprint(dir.path(), events);
-    let removed = dir.remove_stores(dir.path(), &compartments.map(CompartmentId::of));
+    let taken = take(dir.path());
+    let removed = match &taken {
+        Err(Error::Dir(_) | Error::Records(RecordsExist) | Error::Blobs(BlobsExist)) => {
+            dir.remove(&[], &[dir.path().to_path_buf()])
+        }
+        _ => dir.remove_stores(dir.path(), &compartments.map(CompartmentId::of)),
+    };
     let taken = taken.map_err(|error| failed("take the mix in", &error))?;
     removed.map_err(|error| failed("remove the run's directory after the run", &error))?;
     measured_line(measure, &taken).ok_or_else(|| failed("read a line from the footprint", &taken))

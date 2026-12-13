@@ -385,6 +385,7 @@ mod mix {
         use std::sync::Arc;
 
         use rusqlite::{Connection, OpenFlags};
+        use tod::Footprint;
         pub(super) use tod::footprint::{self, Error as FootprintError};
         use tod::mix::{self, Stream, payload};
         pub(super) use tod::stores::{self, BLOBS, Error, RECORDS, Scratch, Unremoved};
@@ -456,6 +457,11 @@ mod mix {
                 .expect("the directory reads")
                 .next()
                 .is_none()
+        }
+
+        /// `short` is a take-in of the mix's first chunk, the step a short run of `footprint::run` takes.
+        fn short(dir: &Path) -> Result<Footprint, FootprintError> {
+            footprint::footprint(dir, 30)
         }
 
         fn store_bytes(root: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
@@ -814,10 +820,11 @@ mod mix {
                 held.0.is_some() && held.1.is_some(),
                 "the pair holds both files"
             );
-            let short = footprint::run("hot_bytes", case.path(), 30).expect_err("a short take-in");
+            let line =
+                footprint::run("hot_bytes", case.path(), short).expect_err("a short take-in");
             assert!(
-                short.starts_with("the bench failed to read a line from the footprint"),
-                "{short}"
+                line.starts_with("the bench failed to read a line from the footprint"),
+                "{line}"
             );
             assert!(
                 store_bytes(&fixed) == held,
@@ -833,7 +840,7 @@ mod mix {
             let absolute = fixed.to_str().expect("a text path").to_owned();
             for name in ["../hot_bytes", "hot_bytes/records", absolute.as_str()] {
                 assert_eq!(
-                    footprint::run(name, case.path(), 30).err(),
+                    footprint::run(name, case.path(), short).err(),
                     Some("the bench failed to make the run's directory: InvalidInput".to_owned()),
                     "{name}"
                 );
@@ -860,7 +867,7 @@ mod mix {
             private_dir(&open);
             fs::set_permissions(&open, Permissions::from_mode(0o770)).expect("the mode is set");
             let refused =
-                footprint::run("hot_bytes", &open, 30).expect_err("a group-writable root");
+                footprint::run("hot_bytes", &open, short).expect_err("a group-writable root");
             let left = names(&open);
             assert_eq!(left.len(), 1, "the run leaves its directory: {left:?}");
             let prefix = format!("hot_bytes-0-{}-", std::process::id());
@@ -883,6 +890,126 @@ mod mix {
                 .expect("the run's stores are removed by name");
             case.remove(&[], &[open])
                 .expect("the root of the run is removed");
+            close(case);
+        }
+
+        /// `pair_bytes` reads each file of the two store directories under `root`, by name.
+        fn pair_bytes(root: &Path) -> Vec<(String, Vec<u8>)> {
+            let mut held = Vec::new();
+            for store in [RECORDS, BLOBS] {
+                for name in names(&root.join(store)) {
+                    let bytes = fs::read(root.join(store).join(&name)).expect("a store file reads");
+                    held.push((format!("{store}/{name}"), bytes));
+                }
+            }
+            held
+        }
+
+        #[test]
+        fn a_run_keeps_every_byte_of_a_pair_its_take_in_refused() {
+            let case = scratch("bench-refused");
+            for refusal in [
+                FootprintError::Dir(ErrorKind::AlreadyExists),
+                FootprintError::Records(OpenError::PathExists),
+                FootprintError::Blobs(tod_blob_fs::OpenError::PathExists),
+            ] {
+                let (mut held, mut refused) = (Vec::new(), None);
+                let line = footprint::run("hot_bytes", case.path(), |dir| {
+                    drop(stores::create(dir).expect("a pair placed ahead of the take-in's check"));
+                    held = pair_bytes(dir);
+                    let taken = match refusal {
+                        FootprintError::Dir(_) => footprint::footprint(dir, 30),
+                        FootprintError::Records(_) => {
+                            SqliteStore::create(&dir.join(RECORDS), clock())
+                                .map(|_| Footprint::default())
+                                .map_err(FootprintError::Records)
+                        }
+                        _ => FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync)
+                            .map(|_| Footprint::default())
+                            .map_err(FootprintError::Blobs),
+                    };
+                    refused = taken.clone().err();
+                    taken
+                })
+                .expect_err("the take-in refuses the pair");
+                assert_eq!(
+                    refused.as_ref(),
+                    Some(&refusal),
+                    "the take-in's own refusal"
+                );
+                assert_eq!(
+                    line,
+                    format!("the bench failed to take the mix in: {refusal:?}")
+                );
+                let left = names(case.path());
+                assert_eq!(left.len(), 1, "the run's directory stands: {left:?}");
+                let run = case.path().join(&left[0]);
+                assert!(held.len() >= 2, "the pair holds its two files: {held:?}");
+                assert!(
+                    pair_bytes(&run) == held,
+                    "{refusal:?}: the pair keeps every byte"
+                );
+                case.remove_stores(&run, &[])
+                    .expect("the placed pair is removed by name");
+            }
+            close(case);
+        }
+
+        #[test]
+        fn a_run_removes_its_stores_behind_a_failed_take_in() {
+            let compartments = compartments();
+            let case = scratch("bench-failed");
+            let mut made = false;
+            let line = footprint::run("hot_bytes", case.path(), |dir| {
+                footprint::footprint(dir, 30).expect("the mix's first chunk goes in");
+                made = dir
+                    .join(RECORDS)
+                    .join(tod_store_sqlite::FILE_NAME)
+                    .is_file()
+                    && compartments.iter().all(|at| file_of(dir, *at).is_file());
+                Err(FootprintError::Mint)
+            })
+            .expect_err("the take-in fails");
+            assert!(
+                made,
+                "the take-in made the record store and each compartment's file"
+            );
+            assert_eq!(line, "the bench failed to take the mix in: Mint");
+            assert!(
+                names(case.path()).is_empty(),
+                "the run removed its directory"
+            );
+            close(case);
+        }
+
+        #[test]
+        fn a_run_reports_the_take_in_where_the_removal_fails_too() {
+            let case = scratch("bench-both");
+            let mut run = PathBuf::new();
+            let line = footprint::run("hot_bytes", case.path(), |dir| {
+                footprint::footprint(dir, 30).expect("the mix's first chunk goes in");
+                plant(&dir.join(RECORDS).join("planted"), b"kept");
+                run = dir.to_path_buf();
+                Err(FootprintError::Mint)
+            })
+            .expect_err("the take-in fails");
+            assert_eq!(line, "the bench failed to take the mix in: Mint");
+            let records = run.join(RECORDS);
+            assert!(
+                !records.join(tod_store_sqlite::FILE_NAME).exists(),
+                "the removal ran and unlinked the record store's file"
+            );
+            assert_eq!(
+                fs::read(records.join("planted")).ok(),
+                Some(b"kept".to_vec())
+            );
+            assert_eq!(
+                names(&run.join(BLOBS)),
+                Vec::<String>::new(),
+                "the blob store's files are gone"
+            );
+            case.remove(&[records.join("planted")], &[records, run.join(BLOBS), run])
+                .expect("the planted name and the run's directories are removed");
             close(case);
         }
 

@@ -25,8 +25,16 @@ files the two stores make: `records/store.db` with its `-wal`, `-shm` and `-jour
 each with `fs::remove_dir`, which removes an empty directory. `Scratch::remove(files, dirs)` removes the other
 names a case made, files first, then directories in order. An absent name counts as removed. The removal walks no
 tree, follows no link (`fs::remove_file` on a link removes the link), changes no mode and calls no recursive
-removal. `footprint::run` removes the run's directory whatever the take-in returned, and where both fail its line
-names the take-in.
+removal. `footprint::run(measure, scratch, take)` takes the footprint step as a value, which each bench passes as
+`footprint` over the whole mix, and chooses the removal by what the step returned. Where the take-in refused the
+run's directory because a store path already stood there (`footprint::Error::Dir`, or an adapter's `PathExists`
+for the records or the blobs), the run removes its own directory alone, with `fs::remove_dir`, which fails on a
+directory that holds entries, and unlinks no file of that pair: the pair keeps every byte, the directory stays
+with it, and the line names the take-in. After `Blobs(PathExists)` the record store that the take-in made stays
+there too. After every other outcome the run removes its stores by name, and where the take-in and the removal
+both fail, its line names the take-in. The cases `a_run_keeps_every_byte_of_a_pair_its_take_in_refused`,
+`a_run_removes_its_stores_behind_a_failed_take_in` and `a_run_reports_the_take_in_where_the_removal_fails_too`
+hold these three rules, each through a step that the case passes to `run`.
 
 The removal runs only beneath a chain of directories that the run's user alone can change. Before its first
 deletion, `remove` reads, for each path it is given, each directory from the path's parent up to the scratch root,
