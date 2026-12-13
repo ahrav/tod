@@ -133,6 +133,7 @@ struct Swept {
     inherited: Inherited,
     /// The state of each marked operation that a replaced holder asked for again after a takeover claim.
     stale: Vec<OperationState>,
+    beside: bool,
 }
 
 fn cuts(after: u64, mut body: impl FnMut(Cut) -> bool) {
@@ -164,12 +165,14 @@ fn sweep(judge: Judge, seed: u64) {
     );
     assert!(swept.second.is_none(), "{clean}: a successor ran");
     let (mut inherited, mut stale) = (Inherited::default(), Vec::new());
+    let mut beside = false;
     for after in 0..swept.first.commits {
         cuts(after, |first| {
             let (run, swept) = body([Some(first), None]);
             inherited.held |= swept.inherited.held;
             inherited.absent |= swept.inherited.absent;
             stale.extend(swept.stale);
+            beside |= swept.beside;
             assert!(swept.first.killed, "{run}: the kill refused no commit");
             let Some(second) = swept.second else {
                 panic!("{run}: no successor ran");
@@ -182,6 +185,7 @@ fn sweep(judge: Judge, seed: u64) {
                 cuts(after, |cut| {
                     let (run, swept) = body([Some(first), Some(cut)]);
                     stale.extend(swept.stale);
+                    beside |= swept.beside;
                     assert!(
                         swept.first.killed,
                         "{run}: the first kill refused no commit"
@@ -203,6 +207,10 @@ fn sweep(judge: Judge, seed: u64) {
     assert!(
         inherited.absent || !effects,
         "{clean}: no successor starts from a Dispatched operation whose write is absent"
+    );
+    assert!(
+        beside,
+        "{clean}: no successor's first next_work lists the expired Running task beside a due wait"
     );
     for marked in [OperationState::Dispatched, OperationState::Confirmed] {
         assert!(
@@ -569,6 +577,7 @@ struct Tally {
     reconciles: Vec<CorrelationId>,
     dispatched_at: Option<u64>,
     carried: Vec<OperationId>,
+    beside: bool,
 }
 
 /// `Crash` stops the worker before a destination call when `cut.sends` is `false`: when the commit count
@@ -817,6 +826,23 @@ impl Fx {
         let open = waits.filter(|wait| wait.state == WaitState::Open);
         open.map(|wait| (wait.correlation_id, wait.deadline.as_millis()))
             .collect()
+    }
+
+    /// The stored row and the store's clock determine the expected claimable list of `next_work`: a `Pending`
+    /// or `Running` task qualifies from `created_at` when `lease_expires_at` is `None`, otherwise from one
+    /// millisecond past `lease_expires_at`.
+    fn claimable(&self) -> Vec<TaskId> {
+        let task = self.task_row();
+        let from = match (task.state, task.lease_expires_at) {
+            (TaskState::Pending | TaskState::Running, None) => Some(task.created_at.as_millis()),
+            (TaskState::Pending | TaskState::Running, Some(expiry)) => {
+                expiry.as_millis().checked_add(1)
+            }
+            _ => None,
+        };
+        let now = store_now(&self.rig);
+        let listed = from.filter(|&from| from <= now).map(|_| task.id);
+        listed.into_iter().collect()
     }
 
     fn advance(&self) {
@@ -1093,7 +1119,16 @@ impl Worker<'_> {
     fn listed(&self) -> Option<Option<TaskId>> {
         let (run, label) = (self.fx.run, self.label);
         let must_list = self.replaces.get().is_some();
+        let (claimable, state) = (self.fx.claimable(), self.fx.task_row().state);
         let work = self.polled("next_work")?;
+        assert_eq!(
+            work.claimable, claimable,
+            "{run}: the {label} worker's first next_work lists the claimable {state:?} task beside {:?}",
+            work.due
+        );
+        if state == TaskState::Running && !claimable.is_empty() && !work.due.is_empty() {
+            self.fx.tally.borrow_mut().beside = true;
+        }
         for due in &work.due {
             self.settle(due)?;
         }
@@ -1590,6 +1625,7 @@ fn played(script: &[Planned], run: Run) -> Swept {
             second: None,
             inherited: Inherited::default(),
             stale: vec![],
+            beside: fx.tally.borrow().beside,
         };
     }
     let (second, inherited) = fx.take_over("second", run.kills[1]);
@@ -1597,12 +1633,16 @@ fn played(script: &[Planned], run: Run) -> Swept {
         fx.take_over("third", None);
     }
     fx.ended();
-    let stale = fx.tally.borrow().stale.clone();
+    let (stale, beside) = {
+        let tally = fx.tally.borrow();
+        (tally.stale.clone(), tally.beside)
+    };
     Swept {
         first,
         second: Some(second),
         inherited,
         stale,
+        beside,
     }
 }
 
