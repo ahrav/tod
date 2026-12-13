@@ -1,6 +1,7 @@
 //! `publisher::uncertain_write`: the kernel over the in-memory ports and the file destination, with a holder's
 //! store handle killed right after the file accepted its write, at two cuts, then a lost response and a dropped
-//! request. The file is the destination's own and ends with three lines of three distinct keys.
+//! request. Each successor's first lookup fails before its second finds the line. The file is the destination's
+//! own and ends with three lines of three distinct keys.
 //!
 //! The wrapper below implements the destination port under the package's `tests/`; the package's `src/`
 //! implements no port.
@@ -167,7 +168,7 @@ enum Verb {
 /// Every call of every wrapper of the case: the handle's label, the verb and the operation id.
 type Log = Arc<Mutex<Vec<(&'static str, Verb, OperationId)>>>;
 
-/// The fault a wrapper places on its next `deliver`.
+/// The fault a wrapper places: `FailLookup` on its next `lookup`, every other one on its next `deliver`.
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     /// After the file's `deliver` returned `Ok`, the handle's store refuses every commit past its count of
@@ -177,6 +178,8 @@ enum Fault {
     Lose,
     /// The call answers an unknown outcome before the file is called.
     Drop,
+    /// The `lookup` answers `Unavailable` before the file is called.
+    FailLookup,
 }
 
 /// The destination port over one handle of the file: it logs each call with its handle's label and places
@@ -199,7 +202,7 @@ fn unknown() -> PortError {
 impl Destination for Wrapped {
     fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
         locked(&self.log).push((self.label, Verb::Deliver, operation.id));
-        let fault = locked(&self.fault).take();
+        let fault = locked(&self.fault).take_if(|fault| !matches!(fault, Fault::FailLookup));
         if matches!(fault, Some(Fault::Drop)) {
             return Err(unknown());
         }
@@ -218,6 +221,11 @@ impl Destination for Wrapped {
 
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
         locked(&self.log).push((self.label, Verb::Lookup, operation.id));
+        let failed = locked(&self.fault).take_if(|fault| matches!(fault, Fault::FailLookup));
+        if failed.is_some() {
+            let detail = "the wrapper fails the lookup";
+            return Err(PortError::new(PortErrorKind::Unavailable, detail));
+        }
         self.file.lookup(operation)
     }
 }
@@ -454,7 +462,9 @@ impl Cut {
 }
 
 /// One kill cut: a holder whose store handle is killed once the file accepted its write, and a successor on
-/// fresh handles that confirms the write with no `deliver`. The store's clock ends past the successor's lease.
+/// fresh handles that confirms the write with no `deliver`. The successor's first lookup fails, which ends its
+/// call with `Unavailable` and leaves the operation `Dispatched` with nothing sent; its next call finds the line.
+/// The store's clock ends past the successor's lease.
 fn kill_cut(world: &World, cut: Cut) -> OperationId {
     let (holder_label, successor_label) = cut.labels();
     let holder = world.handle(holder_label);
@@ -493,6 +503,27 @@ fn kill_cut(world: &World, cut: Cut) -> OperationId {
     world.expire(&lease);
     let successor = world.handle(successor_label);
     let taken = world.claimed(&successor);
+    successor.arm(Fault::FailLookup);
+    let failed = match cut {
+        Cut::Dispatch => successor.kernel.dispatch(&taken, id).map(drop),
+        Cut::Reconcile => successor.kernel.reconcile_task(world.task),
+    };
+    let rule = "a failed lookup ends the successor's call";
+    assert_eq!(failed, Err(KernelError::Unavailable), "{cut:?}: {rule}");
+    successor.fired();
+    let stored = world.operation(id);
+    let rule = "a failed lookup leaves the operation Dispatched with no receipt";
+    assert_eq!(
+        (stored.state, stored.receipt),
+        (OperationState::Dispatched, None),
+        "{cut:?}: {rule}"
+    );
+    let rule = "a failed lookup sends nothing";
+    assert_eq!(
+        world.calls(successor_label),
+        [(Verb::Lookup, id)],
+        "{cut:?}: {rule}"
+    );
     match cut {
         Cut::Dispatch => {
             let confirmed = successor.kernel.dispatch(&taken, id);

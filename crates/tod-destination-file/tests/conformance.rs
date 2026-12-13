@@ -384,17 +384,7 @@ mod conformance {
                 waiting,
                 "a lookup waits for an exclusive holder"
             );
-            let line = format!(
-                concat!(
-                    r#"{{"key":"{}","destination":"{}","payload":"{}","#,
-                    r#""payload_hash":"{}","receipt":"line-2"}}"#,
-                    "\n",
-                ),
-                crate::hex(second.id.as_bytes()),
-                crate::hex(b"file"),
-                crate::hex(PAYLOADS[0]),
-                crate::hex(second.payload_hash.as_bytes()),
-            );
+            let line = line_by_hand(&crate::hex(second.id.as_bytes()), &second, 2) + "\n";
             (&other)
                 .write_all(line.as_bytes())
                 .expect("the line by hand");
@@ -422,6 +412,22 @@ mod conformance {
                 .open(&scratch.file)
                 .expect("an open for appending");
             file.write_all(bytes).expect("the bytes by hand");
+        }
+
+        /// The line of `operation` under the key digits `key` with the ordinal `n`, without its line end, as
+        /// another writer of the file would write it.
+        fn line_by_hand(key: &str, operation: &Operation, n: usize) -> String {
+            format!(
+                concat!(
+                    r#"{{"key":"{}","destination":"{}","payload":"{}","#,
+                    r#""payload_hash":"{}","receipt":"line-{}"}}"#,
+                ),
+                key,
+                crate::hex(b"file"),
+                crate::hex(PAYLOADS[0]),
+                crate::hex(operation.payload_hash.as_bytes()),
+                n,
+            )
         }
 
         /// The answer with an error reduced to its kind.
@@ -558,16 +564,7 @@ mod conformance {
                 operation("whole", PAYLOADS[0]),
                 operation("fresh", PAYLOADS[0]),
             );
-            let line = format!(
-                concat!(
-                    r#"{{"key":"{}","destination":"{}","payload":"{}","#,
-                    r#""payload_hash":"{}","receipt":"line-1"}}"#,
-                ),
-                crate::hex(whole.id.as_bytes()),
-                crate::hex(b"file"),
-                crate::hex(PAYLOADS[0]),
-                crate::hex(whole.payload_hash.as_bytes()),
-            );
+            let line = line_by_hand(&crate::hex(whole.id.as_bytes()), &whole, 1);
             append_by_hand(&scratch, line.as_bytes());
             let bytes = fs::read(&scratch.file).expect("read the file");
             let destination = open(&scratch);
@@ -588,6 +585,98 @@ mod conformance {
                 "the file keeps its bytes"
             );
             scratch.finish();
+        }
+
+        /// A line whose key differs from an operation's id in its last hex digit alone is another key's: the
+        /// operation's `lookup` answers `None`, and its `deliver` appends a line of its own, which both verbs
+        /// then find.
+        #[test]
+        fn a_key_that_differs_in_its_last_digit_is_another_key() {
+            let scratch = Scratch::new("near-key");
+            let operation = operation("near", PAYLOADS[0]);
+            let key = crate::hex(operation.id.as_bytes());
+            let last = if key.ends_with('0') { '1' } else { '0' };
+            let near = format!("{}{last}", &key[..63]);
+            let line = line_by_hand(&near, &operation, 1) + "\n";
+            append_by_hand(&scratch, line.as_bytes());
+            let destination = open(&scratch);
+            assert_eq!(
+                destination.lookup(&operation),
+                Ok(None),
+                "a key that differs in its last digit holds no write of this one"
+            );
+            let line_2 = Receipt::new("line-2").expect("a receipt");
+            assert_eq!(
+                destination.deliver(&operation, PAYLOADS[0]),
+                Ok(line_2.clone()),
+                "the key takes a line of its own"
+            );
+            assert_eq!(destination.lookup(&operation), Ok(Some(line_2.clone())));
+            assert_eq!(
+                destination.deliver(&operation, PAYLOADS[0]),
+                Ok(line_2),
+                "the key's own line is found"
+            );
+            let keys: Vec<String> = lines(&scratch.file)
+                .into_iter()
+                .map(|line| line.key)
+                .collect();
+            assert_eq!(keys, [near, key], "one line for each of the two keys");
+            scratch.finish();
+        }
+
+        /// A failed read of the file is `Unavailable` from both verbs and never an absent key. On Linux
+        /// `/proc/self/mem` is a regular file that opens for reading and appending and takes the file lock, and
+        /// a read at its start fails, since no memory is mapped at address 0. Neither call reaches a write.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_failed_read_is_unavailable_from_both_verbs() {
+            let unreadable = std::path::Path::new("/proc/self/mem");
+            let destination = FileDestination::open(unreadable).expect("open the unreadable file");
+            let operation = operation("unread", PAYLOADS[0]);
+            assert_eq!(
+                kind(destination.lookup(&operation)),
+                Err(PortErrorKind::Unavailable),
+                "a lookup whose read failed"
+            );
+            assert_eq!(
+                kind(destination.deliver(&operation, PAYLOADS[0])),
+                Err(PortErrorKind::Unavailable),
+                "a deliver whose read failed"
+            );
+        }
+
+        /// `deliver` syncs the line it appended before its receipt returns, and a failed sync is
+        /// `OutcomeUnknown`. On Linux `/proc/thread-self/comm`, the calling thread's name, is a regular file
+        /// that takes the file lock, reads as one short line of no key, accepts every byte of a write and has no
+        /// sync, so the sync is the one step of the `deliver` that fails. The case puts the thread's name back.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_failed_sync_of_an_appended_line_is_an_unknown_outcome() {
+            let unsynced = std::path::Path::new("/proc/thread-self/comm");
+            let name = fs::read(unsynced).expect("read the thread's name");
+            let destination = FileDestination::open(unsynced).expect("open the unsynced file");
+            let operation = operation("unsynced", PAYLOADS[0]);
+            assert_eq!(
+                destination.lookup(&operation),
+                Ok(None),
+                "the file holds no line of the key"
+            );
+            assert_eq!(
+                kind(destination.deliver(&operation, PAYLOADS[0])),
+                Err(PortErrorKind::OutcomeUnknown),
+                "a deliver whose line was accepted and whose sync failed"
+            );
+            assert_ne!(
+                fs::read(unsynced).expect("read the thread's name"),
+                name,
+                "the file accepted the line's bytes"
+            );
+            let mut comm = OpenOptions::new()
+                .write(true)
+                .open(unsynced)
+                .expect("open the thread's name");
+            comm.write_all(&name).expect("put the thread's name back");
         }
 
         /// `open` takes a regular file, also through a link, and refuses a directory and a device from their type
