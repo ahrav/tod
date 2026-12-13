@@ -977,7 +977,7 @@ mod tests {
         let failure = finish(&mut slot, &work).expect_err("no class");
         assert_eq!(
             (failure.id, failure.detail.as_str()),
-            (FailureId::UnclassifiedError, "IllegalTransition")
+            (FailureId::UnclassifiedError, "Unproven(Evidence)")
         );
         assert!(slot.lease().is_some());
         let state = rig

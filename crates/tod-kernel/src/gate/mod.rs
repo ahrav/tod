@@ -16,6 +16,13 @@ struct Pass {
     rows: Vec<(Key, Option<u64>)>,
 }
 
+/// The chain's effective read set is the intersection of its scopes' read sets.
+pub(crate) fn chain_reads(chain: &[(Scope, u64)], compartment: CompartmentId) -> bool {
+    chain
+        .iter()
+        .all(|(scope, _)| scope.authority.can_read(compartment))
+}
+
 /// The compartment field that every record carries among its four common fields.
 fn compartment(record: &Record) -> CompartmentId {
     match record {
@@ -62,11 +69,7 @@ impl Kernel {
         let chain = self
             .scope_chain(task.scope, &mut pass.rows)?
             .ok_or(DENIED)?;
-        let readable = |compartment: CompartmentId| {
-            chain
-                .iter()
-                .all(|(scope, _)| scope.authority.can_read(compartment))
-        };
+        let readable = |compartment: CompartmentId| chain_reads(&chain, compartment);
         let record = self.read_row(key, pass)?;
         if !readable(compartment(&record)) {
             return Err(DENIED);
