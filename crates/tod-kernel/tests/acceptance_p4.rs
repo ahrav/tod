@@ -138,27 +138,34 @@ fn check(view: &InMemoryPorts, scope: ScopeId, expected: &Expected) {
         let Record::Task(task) = row.record() else {
             continue;
         };
-        let bound_to_task = |event: EventId| {
-            rows.iter().any(|other| match other.record() {
-                Record::Event(stored) => stored.id == event && stored.task == Some(task.id),
-                _ => false,
-            })
-        };
-        let opened: Vec<_> = expected
-            .opened
-            .iter()
-            .filter(|(event, _)| bound_to_task(*event))
-            .collect();
+        let mut opened = false;
         let rule = "a task serves what its event serves (L-3)";
-        assert!(
-            !opened.is_empty(),
-            "every stored task has its event (L-3): {task:?}"
-        );
-        for &(event, serves) in opened {
+        for row in &rows {
+            let Record::Event(event) = row.record() else {
+                continue;
+            };
+            if event.task != Some(task.id) {
+                continue;
+            }
+            let Some(&(_, serves)) = expected.opened.iter().find(|(id, _)| *id == event.id) else {
+                continue;
+            };
+            opened = true;
             let fixture = (scope, compartment, serves);
             let stored = (task.scope, task.compartment, task.serves);
-            assert_eq!(stored, fixture, "{rule}: {task:?} under {event:?}");
+            assert_eq!(stored, fixture, "{rule}: {task:?} under {:?}", event.id);
+            let subject = event
+                .subjects
+                .first()
+                .copied()
+                .map_or(Serves::Goal, Serves::Finding);
+            assert_eq!(
+                subject, task.serves,
+                "a stored opener serves what its task serves: {:?}",
+                event.id
+            );
         }
+        assert!(opened, "every stored task has its event (L-3): {task:?}");
         let made = expected.tasks.iter().find(|(id, _)| *id == task.id);
         if let Some(&(_, serves)) = made {
             let fixture = (scope, compartment, serves);
@@ -1637,10 +1644,13 @@ mod acceptance {
             let task_reads = store.reads(&Key::Task(named));
             let before = tasks();
             let bind_from = store.gets().len();
+            store.before_read(|| {});
+            let indexed = store.ran().before_read;
             let bound = rig.kernel.bind(event);
             let bind_gets = store.gets().split_off(bind_from);
             let rule = "a reply binds to the task it names after one read, with no commit or new task (F1)";
             assert_eq!(bound, Ok(Some(named)), "{rule}: event {event:?}");
+            assert_eq!(store.ran().before_read, indexed, "{rule}: indexed reads");
             let one = vec![Key::Event(event)];
             assert_eq!(bind_gets, one, "{rule}: the keys read by the bind");
             let read_again = store.reads(&Key::Event(event));
@@ -2120,8 +2130,19 @@ mod oracle_controls {
         );
         let second = Transaction::new()
             .put(Record::Task(corrected), Expect::Version(task_version))
-            .put(Record::Event(restored), Expect::Version(event_version));
+            .put(
+                Record::Event(restored.clone()),
+                Expect::Version(event_version),
+            );
         assert_eq!(store.commit(second), Ok(()));
+        let mut changed = world.rig.event(event);
+        changed.subjects.clear();
+        let version = world.rig.row(&Key::Event(event)).version();
+        let changed = Transaction::new().put(Record::Event(changed), Expect::Version(version));
+        refused(changed, "a stored opener serves what its task serves");
+        let version = world.rig.row(&Key::Event(event)).version();
+        let repair = Transaction::new().put(Record::Event(restored), Expect::Version(version));
+        assert_eq!(store.commit(repair), Ok(()));
         let (key, kind) = (
             DeliveryKey::new("reply").unwrap(),
             EventKind::new("reply").unwrap(),

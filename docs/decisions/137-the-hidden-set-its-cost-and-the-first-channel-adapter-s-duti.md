@@ -8,7 +8,8 @@ tab, by the predicate `Purpose` uses ("`Scope` gains four fields in its level 1 
 `136-scope-gains-four-fields-in-its-level-1-shape.md`). The set is every control character (U+0000 to U+001F
 and U+007F to U+009F); U+2028 and U+2029; every code point of the Default_Ignorable_Code_Point property of
 Unicode 18.0.0; and U+FFF9 to U+FFFB. So no control character but line feed and tab stays, no bidirectional
-control, U+061C, U+200E and U+200F among them, and no zero-width character or variation selector. A terminal
+control, U+061C, U+200E and U+200F among them, and no joiner or variation selector. The strip uses code points,
+not display width: it keeps combining marks outside the set, such as U+0301 COMBINING ACUTE ACCENT. A terminal
 escape sequence without its introducer is plain text, so the strip disarms every such sequence with no parser.
 Stripping a stripped body changes nothing, and an empty body is legal.
 
