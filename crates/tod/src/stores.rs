@@ -140,20 +140,24 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
 
 pub(crate) fn make_private_root(root: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(0o700).create(root) {
-        Ok(()) => restore_private(root)?,
+        Ok(()) => restore_private(root).map(drop)?,
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
     check_private_root(root).map(drop)
 }
 
-fn restore_private(root: &Path) -> io::Result<()> {
-    let dir = File::open(root)?;
-    let (made, named) = (dir.metadata()?, fs::symlink_metadata(root)?);
-    if !made.is_dir() || (made.dev(), made.ino()) != (named.dev(), named.ino()) {
-        return Err(ErrorKind::NotADirectory.into());
+fn restore_private(dir: &Path) -> io::Result<Metadata> {
+    let made = fs::symlink_metadata(dir)?;
+    let same = |now: &Metadata| now.is_dir() && (now.dev(), now.ino()) == (made.dev(), made.ino());
+    if same(&made) {
+        fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+        let now = fs::symlink_metadata(dir)?;
+        if same(&now) {
+            return Ok(now);
+        }
     }
-    dir.set_permissions(Permissions::from_mode(0o700))
+    Err(ErrorKind::NotADirectory.into())
 }
 
 pub(crate) fn check_private_root(root: &Path) -> io::Result<Metadata> {
@@ -220,7 +224,7 @@ impl Scratch {
         }
         let dir = root.join(name);
         DirBuilder::new().mode(0o700).create(&dir)?;
-        let uid = fs::symlink_metadata(&dir)?.uid();
+        let uid = restore_private(&dir)?.uid();
         Ok(Self { root, dir, uid })
     }
 
@@ -328,10 +332,10 @@ mod tests {
             .and_then(|mut made| made.write_all(b"a file"))
             .expect("a regular file");
         fs::set_permissions(&file, Permissions::from_mode(0o640)).expect("the mode is set");
-        let refused = restore_private(&file).map_err(|error| error.kind());
+        let refused = restore_private(&file).err().map(|error| error.kind());
         assert_eq!(
             refused,
-            Err(ErrorKind::NotADirectory),
+            Some(ErrorKind::NotADirectory),
             "a regular file is refused"
         );
         assert_eq!(mode(&file), 0o640, "the file keeps its mode");
@@ -343,8 +347,8 @@ mod tests {
         fs::set_permissions(&target, Permissions::from_mode(0o750)).expect("the mode is set");
         let link = case.path().join("link");
         symlink(&target, &link).expect("a link to the directory");
-        let refused = restore_private(&link).map_err(|error| error.kind());
-        assert_eq!(refused, Err(ErrorKind::NotADirectory), "a link is refused");
+        let refused = restore_private(&link).err().map(|error| error.kind());
+        assert_eq!(refused, Some(ErrorKind::NotADirectory), "a link is refused");
         assert_eq!(mode(&target), 0o750, "the link's target keeps its mode");
         case.remove(&[file, link], &[target, case.path().to_path_buf()])
             .expect("the case's names are removed");

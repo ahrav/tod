@@ -459,7 +459,6 @@ mod mix {
                 .is_none()
         }
 
-        /// `short` is a take-in of the mix's first chunk, the step a short run of `footprint::run` takes.
         fn short(dir: &Path) -> Result<Footprint, FootprintError> {
             footprint::footprint(dir, 30)
         }
@@ -893,7 +892,6 @@ mod mix {
             close(case);
         }
 
-        /// `pair_bytes` reads each file of the two store directories under `root`, by name.
         fn pair_bytes(root: &Path) -> Vec<(String, Vec<u8>)> {
             let mut held = Vec::new();
             for store in [RECORDS, BLOBS] {
@@ -1011,6 +1009,49 @@ mod mix {
             case.remove(&[records.join("planted")], &[records, run.join(BLOBS), run])
                 .expect("the planted name and the run's directories are removed");
             close(case);
+        }
+
+        const MASKED: &str = "mix-umask-child";
+
+        #[test]
+        fn a_new_directory_is_owner_only_whatever_the_umask() {
+            const CASE: &str = "mix::on_disk::a_new_directory_is_owner_only_whatever_the_umask";
+            let mode = |path: &Path| fs::symlink_metadata(path).expect("a mode").mode() & 0o777;
+            if std::env::args().any(|arg| arg == MASKED) {
+                let case = scratch("umask");
+                let root = case.path().join("root");
+                drop(stores::create(&root).expect("both stores are made"));
+                drop(stores::open(&root).expect("both stores open"));
+                let probe = case.path().join("probe");
+                DirBuilder::new()
+                    .mode(0o700)
+                    .create(&probe)
+                    .expect("a probe");
+                let modes = [mode(case.path()), mode(&root), mode(&probe)];
+                println!("{MASKED} {:o} {:o} {:o}", modes[0], modes[1], modes[2]);
+                case.remove(&[], &[probe]).expect("the probe is removed");
+                case.remove_stores(&root, &[])
+                    .expect("the stores are removed by name");
+                close(case);
+                return;
+            }
+            for mask in [0o100, 0o400] {
+                let child = std::process::Command::new("sh")
+                    .args(["-c", "umask \"$1\" && shift && exec \"$0\" \"$@\""])
+                    .arg(std::env::current_exe().expect("the test binary"))
+                    .arg(format!("{mask:04o}"))
+                    .args(["--exact", CASE, "--nocapture", "--test-threads=1", MASKED])
+                    .output()
+                    .expect("the child runs");
+                let out = String::from_utf8_lossy(&child.stdout);
+                let err = String::from_utf8_lossy(&child.stderr);
+                assert!(child.status.success(), "{mask:o}: {out} {err}");
+                let probe = 0o700 & !mask;
+                assert!(
+                    out.contains(&format!("{MASKED} 700 700 {probe:o}\n")),
+                    "{mask:o}: {out}"
+                );
+            }
         }
 
         const CHILD: &str = "mix-bench-child=";

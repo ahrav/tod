@@ -7,7 +7,11 @@ The directory's name is the given name, which holds the measure and the seed (`h
 or the case (`mix-<case>`, and `prompt-rebuilt-exactly-on-disk-<seed>` for the acceptance case), followed by the
 process id, the time in nanoseconds since the epoch and a count that rises with each call in the process.
 `DirBuilder::create` makes it with mode 0700 and fails where the name exists, so a run never adopts a directory
-that an earlier run, a person or another process left. `new` refuses with `InvalidInput` a name that, with its
+that an earlier run, a person or another process left; `new` then sets mode 0700 on it through the step that
+`stores::create` takes for a new root (read with no link followed, a directory, mode 0700 by path, the same device
+and inode read again), so the directory is owner-only whatever the process's umask. The case
+`a_new_directory_is_owner_only_whatever_the_umask` runs the test binary as a child under the masks 0100 and 0400
+and reads 700 on both directories. `new` refuses with `InvalidInput` a name that, with its
 suffix, is more than one plain path component, so no name places the directory outside the scratch root.
 
 Nothing is removed before use. `footprint::run` takes no lock, removes nothing before the take-in and holds no
