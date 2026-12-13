@@ -2,16 +2,17 @@
 //! removes.
 
 use std::cell::RefCell;
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::Timestamp;
-use tod_store_sqlite::{FILE_NAME, HostClock, SqliteStore};
+use tod_store_sqlite::{FILE_NAME, HostClock, OpenError, SqliteStore};
 
 use super::{Drained, drain_after_stop};
 
@@ -21,28 +22,63 @@ const START: u64 = 1_800_000_000_000;
 const SEED: u64 = 0;
 const STORE: &str = "store";
 
-/// `on_disk` requires a fresh `run` path and requests mode 0700 when creating the directory; it fails where
-/// `run` exists. It runs the driver over a new SQLite store in `run/store`, removes the store's files,
-/// `run/store` and `run` by name, and returns the drain's `tod-measure` line. Where creating `run` fails,
-/// `on_disk` returns the creation error and leaves any existing `run` entry intact.
+/// `on_disk` runs the driver over a new SQLite store in a run directory under `scratch` and returns the
+/// drain's `tod-measure` line. The run name contains `MEASURE`, the process ID, and nanoseconds since
+/// `UNIX_EPOCH`; a clock reading before the epoch contributes `0`. The caller keeps `scratch` and every
+/// directory above it in place and writable by the owner alone from the call until it returns, since
+/// `create`, `open` and the removal resolve each path by name.
 ///
 /// # Errors
 ///
-/// `on_disk` propagates driver errors and identifies failures to create or inspect `run`, create or open the
-/// store, clean up, or extract the drain line. Where the driver and the removal both fail, the error holds
-/// both.
-pub fn on_disk(run: &Path) -> Result<String, String> {
-    let shown = run.display();
+/// `on_disk` propagates driver errors and identifies failures to create or inspect the run directory, create
+/// or open the store, clean up, or extract the drain line. Where the driver and the removal both fail, the
+/// error holds both.
+pub fn on_disk(scratch: &Path) -> Result<String, String> {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    let since = since.map_or(0, |since| since.as_nanos());
+    run_in(&scratch.join(run_name(std::process::id(), since)), store_in)
+}
+
+fn run_name(process: u32, nanos: u128) -> String {
+    format!("{}-{process}-{nanos}", super::MEASURE)
+}
+
+type Held = (File, (u64, u64));
+
+fn hold(dir: &Path) -> io::Result<Held> {
+    let handle = File::open(dir)?;
+    let found = handle.metadata()?;
+    Ok((handle, (found.dev(), found.ino())))
+}
+
+/// If `run` already exists, `run_in` returns a creation error and preserves the existing entry.
+fn run_in(
+    run: &Path,
+    drain: impl FnOnce(&Path) -> (Option<Held>, Result<Drained, String>),
+) -> Result<String, String> {
     DirBuilder::new()
         .mode(0o700)
         .create(run)
-        .map_err(|error| format!("make the run directory {shown}: {error}"))?;
-    let made = fs::symlink_metadata(run)
-        .map(|made| (made.dev(), made.ino()))
-        .map_err(|error| format!("read the run directory {shown} after making it: {error}"))?;
-    let drained = drain_at(&run.join(STORE));
-    let removed =
-        remove(run, made).map_err(|error| format!("remove the run directory {shown}: {error}"));
+        .map_err(|error| format!("make the run directory {run:?}: {error}"))?;
+    let held = match hold(run) {
+        Ok(held) => held,
+        Err(error) => {
+            let removal = fs::remove_dir(run)
+                .err()
+                .map(|removal| format!("; remove it: {removal}"));
+            let removal = removal.unwrap_or_default();
+            return Err(format!("open the run directory {run:?}: {error}{removal}"));
+        }
+    };
+    let (made, drained) = match held.0.set_permissions(Permissions::from_mode(0o700)) {
+        Ok(()) => drain(run),
+        Err(error) => (None, Err(format!("set the run directory's mode: {error}"))),
+    };
+    let made_id = made.as_ref().map(|made| made.1);
+    let removed = remove(run, held.1, made_id)
+        .map_err(|error| format!("remove the run directory {run:?}: {error}"));
+    drop(made);
+    drop(held);
     match (drained, removed) {
         (Ok(drained), Ok(())) => crate::drained_line(&drained)
             .ok_or_else(|| format!("read a line from the drain {drained:?}")),
@@ -51,15 +87,32 @@ pub fn on_disk(run: &Path) -> Result<String, String> {
     }
 }
 
-/// The first `worker` call takes the handle from `create`; the second takes the handle `open` returned before
-/// the driver started.
-fn drain_at(dir: &Path) -> Result<Drained, String> {
+fn store_in(run: &Path) -> (Option<Held>, Result<Drained, String>) {
+    let dir = run.join(STORE);
     let now = Arc::new(AtomicU64::new(START));
     let reading = Arc::clone(&now);
     let clock: HostClock =
         Arc::new(move || Timestamp::from_millis(reading.load(Ordering::Relaxed)));
-    let first = SqliteStore::create(dir, Arc::clone(&clock))
-        .map_err(|error| format!("create the store: {error:?}"))?;
+    let first = SqliteStore::create(&dir, Arc::clone(&clock));
+    if let Err(OpenError::PathExists) = first {
+        return (None, Err("create the store: PathExists".into()));
+    }
+    let made = hold(&dir).ok();
+    let first = match first {
+        Ok(first) => first,
+        Err(error) => return (made, Err(format!("create the store: {error:?}"))),
+    };
+    (made, drive(&dir, first, clock, &now))
+}
+
+/// The first `worker` call takes the handle from `create`; the second takes the handle `open` returned before
+/// the driver started.
+fn drive(
+    dir: &Path,
+    first: SqliteStore,
+    clock: HostClock,
+    now: &AtomicU64,
+) -> Result<Drained, String> {
     let successor =
         SqliteStore::open(dir, clock).map_err(|error| format!("open the store: {error:?}"))?;
     let handles = RefCell::new([first, successor].into_iter());
@@ -81,126 +134,273 @@ fn drain_at(dir: &Path) -> Result<Drained, String> {
     )
 }
 
-/// Removes the store's four files, `run/store` and `run`, each by name. `run` must hold the device and inode
-/// `made`, and `run/store`, where present, must be a directory. The checks establish entry identity and type
-/// only at inspection time; cleanup relies on the caller keeping the checked paths stable through removal.
-/// An entry of another name keeps its directory in place, and `remove_dir` returns its error.
-fn remove(run: &Path, made: (u64, u64)) -> io::Result<()> {
+/// When `made` is `Some`, its device and inode identify the store directory. The checks establish entry
+/// identity and type only at inspection time; cleanup relies on the caller keeping the checked paths stable
+/// through removal.
+fn remove(run: &Path, held: (u64, u64), made: Option<(u64, u64)>) -> io::Result<()> {
     let found = fs::symlink_metadata(run)?;
-    if !found.is_dir() || (found.dev(), found.ino()) != made {
+    if !found.is_dir() || (found.dev(), found.ino()) != held {
         return Err(io::Error::other(
             "the run directory's name holds another entry",
         ));
     }
-    let store = run.join(STORE);
-    match fs::symlink_metadata(&store) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return fs::remove_dir(run),
-        Err(error) => return Err(error),
-        Ok(found) if !found.is_dir() => {
-            return Err(io::Error::other("the store's name holds no directory"));
+    if let Some(made) = made {
+        let store = run.join(STORE);
+        let found = match fs::symlink_metadata(&store) {
+            Ok(found) => found,
+            Err(error) => {
+                let _ = fs::remove_dir(run);
+                return Err(error);
+            }
+        };
+        if !found.is_dir() || (found.dev(), found.ino()) != made {
+            return Err(io::Error::other("the store's name holds another entry"));
         }
-        Ok(_) => {}
-    }
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        match fs::remove_file(store.join(format!("{FILE_NAME}{suffix}"))) {
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-            _ => {}
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            match fs::remove_file(store.join(format!("{FILE_NAME}{suffix}"))) {
+                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
         }
+        fs::remove_dir(&store)?;
     }
-    fs::remove_dir(&store)?;
     fs::remove_dir(run)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::fs::{self, DirBuilder, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
     use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use tod_store_sqlite::FILE_NAME;
 
-    use super::{STORE, remove};
+    use super::{STORE, hold, remove, run_in, run_name};
+    use crate::recovery::Drained;
 
-    /// Each case removes the returned directory by name at its end.
+    const BASE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp");
+
     fn scratch(case: &str) -> PathBuf {
+        fs::create_dir_all(BASE).expect("make the scratch base");
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         let since = since.map_or(0, |since| since.as_nanos());
         let name = format!("tod-recovery-{case}-{}-{since}", std::process::id());
-        let dir = std::env::temp_dir().join(name);
-        fs::create_dir(&dir).expect("make the case's directory");
+        let dir = Path::new(BASE).join(name);
+        made(&dir);
         dir
     }
 
+    fn made(dir: &Path) {
+        DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .expect("make a new directory");
+    }
+
+    fn written(path: &Path, bytes: &[u8]) {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .expect("create a new file");
+        file.write_all(bytes).expect("write the file");
+    }
+
     fn identity(dir: &Path) -> (u64, u64) {
-        let found = fs::symlink_metadata(dir).expect("read the run directory");
-        (found.dev(), found.ino())
+        hold(dir).expect("open the directory").1
+    }
+
+    fn whole() -> Drained {
+        Drained {
+            polls: 6,
+            claims: 384,
+            contexts: 384,
+            steps: 384,
+            items: 384,
+            elapsed: Duration::from_secs(4),
+        }
     }
 
     #[test]
-    fn a_link_at_the_store_name_keeps_its_target() {
-        let case = scratch("link");
-        let (run, outside) = (case.join("run"), case.join("outside"));
-        fs::create_dir(&run).expect("make the run directory");
-        fs::create_dir(&outside).expect("make the outside directory");
-        fs::write(outside.join(FILE_NAME), b"sentinel").expect("write the sentinel");
-        symlink(&outside, run.join(STORE)).expect("plant the link");
+    fn run_names_differ_by_time_and_process() {
+        assert_ne!(run_name(7, 1), run_name(7, 2));
+        assert_ne!(run_name(7, 1), run_name(8, 1));
+        assert!(run_name(7, 1).starts_with("recovery_throughput-7-"));
+    }
 
-        assert!(
-            remove(&run, identity(&run)).is_err(),
-            "a link at the store's name"
+    #[test]
+    fn a_standing_name_is_left_as_it_stands() {
+        let case = scratch("standing");
+        let (run, store) = (case.join("run"), case.join("run").join(STORE));
+        made(&run);
+        made(&store);
+        written(&store.join(FILE_NAME), b"sentinel");
+
+        let error = run_in(&run, |_| panic!("the drain ran")).expect_err("a standing name");
+        assert!(error.contains("make the run directory"), "{error}");
+        assert_eq!(
+            fs::read(store.join(FILE_NAME)).expect("read the sentinel"),
+            b"sentinel"
         );
-        let kept = fs::read(outside.join(FILE_NAME)).expect("read the sentinel");
-        assert_eq!(kept, b"sentinel");
+
+        fs::remove_file(store.join(FILE_NAME)).expect("remove the sentinel");
+        fs::remove_dir(&store).expect("remove the store directory");
+        fs::remove_dir(&run).expect("remove the run directory");
+        fs::remove_dir(&case).expect("remove the case's directory");
+    }
+
+    #[test]
+    fn a_name_with_a_line_break_gives_one_line() {
+        let case = scratch("break");
+        let run = case.join("missing\nparent").join("run");
+        let error = run_in(&run, |_| panic!("the drain ran")).expect_err("a missing parent");
+        assert!(!error.contains('\n'), "{error}");
+        fs::remove_dir(&case).expect("remove the case's directory");
+    }
+
+    #[test]
+    fn a_failed_drain_removes_its_run() {
+        let case = scratch("failed");
+        let run = case.join("run");
+        let error = run_in(&run, |_| (None, Err("the driver failed".into())));
+        assert_eq!(error, Err("the driver failed".into()));
+        assert!(
+            fs::symlink_metadata(&run).is_err(),
+            "the run directory stands"
+        );
+
+        let error = run_in(&run, |_| (None, Ok(Drained::default()))).expect_err("a refused drain");
+        assert!(error.contains("read a line from the drain"), "{error}");
+        assert!(
+            fs::symlink_metadata(&run).is_err(),
+            "the run directory stands"
+        );
+        fs::remove_dir(&case).expect("remove the case's directory");
+    }
+
+    #[test]
+    fn a_standing_store_name_keeps_its_files() {
+        let case = scratch("foreign");
+        let run = case.join("run");
+        let error = run_in(&run, |run| {
+            made(&run.join(STORE));
+            written(&run.join(STORE).join(FILE_NAME), b"sentinel");
+            (None, Err("create the store: PathExists".into()))
+        });
+        let error = error.expect_err("a standing store name");
+        assert!(
+            error.contains("PathExists") && error.contains("remove the run directory"),
+            "{error}"
+        );
+        let store = run.join(STORE);
+        assert_eq!(
+            fs::read(store.join(FILE_NAME)).expect("read the sentinel"),
+            b"sentinel"
+        );
+
+        fs::remove_file(store.join(FILE_NAME)).expect("remove the sentinel");
+        fs::remove_dir(&store).expect("remove the store directory");
+        fs::remove_dir(&run).expect("remove the run directory");
+        fs::remove_dir(&case).expect("remove the case's directory");
+    }
+
+    #[test]
+    fn an_entry_of_another_name_fails_the_run_and_stays() {
+        let case = scratch("other");
+        let run = case.join("run");
+        for result in [Ok(whole()), Err("the driver failed".to_owned())] {
+            let error = run_in(&run, |run| {
+                let store = run.join(STORE);
+                made(&store);
+                written(&store.join(FILE_NAME), b"store");
+                written(&store.join("other"), b"other");
+                (
+                    Some(hold(&store).expect("open the store directory")),
+                    result.clone(),
+                )
+            });
+            let error = error.expect_err("an entry of another name");
+            assert!(error.contains("remove the run directory"), "{error}");
+            assert_eq!(
+                result.is_err(),
+                error.contains("the driver failed"),
+                "{error}"
+            );
+            let store = run.join(STORE);
+            assert_eq!(
+                fs::read(store.join("other")).expect("read the entry"),
+                b"other"
+            );
+            assert!(
+                !store.join(FILE_NAME).exists(),
+                "the store file was removed by name"
+            );
+            fs::remove_file(store.join("other")).expect("remove the other entry");
+            fs::remove_dir(&store).expect("remove the store directory");
+            fs::remove_dir(&run).expect("remove the run directory");
+        }
+        fs::remove_dir(&case).expect("remove the case's directory");
+    }
+
+    #[test]
+    fn a_replaced_store_directory_keeps_its_files() {
+        let case = scratch("replaced-store");
+        let (run, elsewhere) = (case.join("run"), case.join("elsewhere"));
+        made(&run);
+        made(&run.join(STORE));
+        let held = hold(&run.join(STORE)).expect("open the store directory");
+        fs::rename(run.join(STORE), &elsewhere).expect("move the store directory away");
+        made(&run.join(STORE));
+        for name in [FILE_NAME, "store.db-wal"] {
+            written(&run.join(STORE).join(name), b"sentinel");
+        }
+        assert!(
+            remove(&run, identity(&run), Some(held.1)).is_err(),
+            "another directory"
+        );
+        fs::remove_dir(&elsewhere).expect("remove the moved directory");
+        symlink(&elsewhere, case.join("link")).expect("plant a link");
+        fs::rename(run.join(STORE), &elsewhere).expect("move the other directory away");
+        fs::rename(case.join("link"), run.join(STORE)).expect("put the link at the store's name");
+        let linked = identity(&elsewhere);
+        assert!(
+            remove(&run, identity(&run), Some(linked)).is_err(),
+            "a link"
+        );
+        for name in [FILE_NAME, "store.db-wal"] {
+            assert_eq!(
+                fs::read(elsewhere.join(name)).expect("read a sentinel"),
+                b"sentinel"
+            );
+            fs::remove_file(elsewhere.join(name)).expect("remove a sentinel");
+        }
+        drop(held);
 
         fs::remove_file(run.join(STORE)).expect("remove the link");
+        fs::remove_dir(&elsewhere).expect("remove the other directory");
         fs::remove_dir(&run).expect("remove the run directory");
-        fs::remove_file(outside.join(FILE_NAME)).expect("remove the sentinel");
-        fs::remove_dir(&outside).expect("remove the outside directory");
         fs::remove_dir(&case).expect("remove the case's directory");
     }
 
     #[test]
     fn a_replaced_run_directory_keeps_its_store() {
-        let case = scratch("replaced");
-        let run = case.join("run");
-        fs::create_dir_all(run.join(STORE)).expect("make the store directory");
-        fs::write(run.join(STORE).join(FILE_NAME), b"sentinel").expect("write the sentinel");
+        let case = scratch("replaced-run");
+        let (run, store) = (case.join("run"), case.join("run").join(STORE));
+        made(&run);
+        made(&store);
+        written(&store.join(FILE_NAME), b"sentinel");
         let (device, inode) = identity(&run);
 
-        assert!(remove(&run, (device, inode + 1)).is_err(), "another inode");
-        let kept = fs::read(run.join(STORE).join(FILE_NAME)).expect("read the sentinel");
-        assert_eq!(kept, b"sentinel");
-
-        fs::remove_file(run.join(STORE).join(FILE_NAME)).expect("remove the sentinel");
-        fs::remove_dir(run.join(STORE)).expect("remove the store directory");
-        fs::remove_dir(&run).expect("remove the run directory");
-        fs::remove_dir(&case).expect("remove the case's directory");
-    }
-
-    #[test]
-    fn an_entry_of_another_name_keeps_the_store_directory() {
-        let case = scratch("other");
-        let run = case.join("run");
-        let store = run.join(STORE);
-        fs::create_dir_all(&store).expect("make the store directory");
-        fs::write(store.join(FILE_NAME), b"store").expect("write the store file");
-        fs::write(store.join("other"), b"other").expect("write the other entry");
-
-        assert!(
-            remove(&run, identity(&run)).is_err(),
-            "an entry of another name"
-        );
+        let error = remove(&run, (device, inode + 1), Some(identity(&store)));
+        assert!(error.is_err(), "another inode");
         assert_eq!(
-            fs::read(store.join("other")).expect("read the entry"),
-            b"other"
-        );
-        assert!(
-            !store.join(FILE_NAME).exists(),
-            "the store file was removed by name"
+            fs::read(store.join(FILE_NAME)).expect("read the sentinel"),
+            b"sentinel"
         );
 
-        fs::remove_file(store.join("other")).expect("remove the other entry");
+        fs::remove_file(store.join(FILE_NAME)).expect("remove the sentinel");
         fs::remove_dir(&store).expect("remove the store directory");
         fs::remove_dir(&run).expect("remove the run directory");
         fs::remove_dir(&case).expect("remove the case's directory");

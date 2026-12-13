@@ -14,24 +14,30 @@ The bench target `recovery_throughput` now runs the recovery driver, the public 
 
 1. On a fresh store, one scope that reads its own compartment and one source cursor in it are committed through
    the record store port.
-2. 512 arrivals with no correlation id are pushed; `intake` stores 512 pending events, and `bind` makes one task
-   for each.
-3. The first worker claims 256 of the tasks and makes a parking step for the first 128 of them: the task's event,
+2. 512 arrivals with no correlation id are pushed; `intake` stores 512 pending events, each of a delivery the
+   driver pushed, and `bind` makes one task for each. The driver requires the intake's `recovery` source to hold
+   no unread delivery before the call and to take arrivals from `push` alone during it.
+3. The first worker claims 256 of the tasks, each claim granting the task it asked for, and makes a parking step for the first 128 of them: the task's event,
    read `Pending` and bound to the task just before the step, handled; one new wait whose deadline lies one day of
    store time past the lease's expiry; and a park. Then it stops: the driver calls it no more.
 4. The driver checks that 128 tasks stand `Waiting` with their events handled and one open wait each, 128
    `Running` under the first worker's lease with their events pending and no wait, and 256 `Pending` with no
-   lease holder, no expiry and no wait. Each event stays bound to its task, and each `Running` task's stored
-   expiry and fencing token equal the grant its claim returned.
-5. The store's clock moves to one millisecond past the greatest stored expiry of the 128 `Running` tasks. A clock
-   that already stands past that point, or a deadline or a takeover point past the clock's range, is an error.
+   lease holder, no expiry, the initial fencing token and no wait. Each event stays bound to its task, each
+   claimed task's stored expiry and fencing token equal the grant its claim returned, and each wait matches the
+   correlation id and deadline its step asked for.
+5. The store's clock moves to one millisecond past the greatest stored expiry of the 128 `Running` tasks, each
+   still live at the stop. A clock that already stands past that point, a lease already expired at the stop, or
+   a deadline or a takeover point past the clock's range, is an error. The first worker's ports serve the clock
+   reads around the move and drop before the timed span.
 6. The timed drain: a successor with fresh ports and a new worker id loops over `next_work` with a page of 64,
-   and a page that lists more than 64 tasks is an error. For each listed task it calls `claim`, `wake_context`
+   and a page that lists more than 64 tasks, a task outside the backlog or one task twice is an error before any
+   claim from it. For each listed task it calls `claim`, `wake_context`
    (again on `Contended`, at most eight times, counting no item for a `Contended` answer, by the lead's ruling
    for this ticket) and one parking step that handles the context's one pending event and stores one wait. It
    ends at 384 items.
 7. The checks: 384 items drained, each claimed after a `next_work` page and given one answered context and one
-   step; each context held exactly its task's own pending event, handled by no earlier step; the successor's id
+   step; each context held exactly its task's own pending event, handled by no earlier step, and no operation
+   or wait; the successor's id
    differs from the first worker's; and every one of the 512 tasks stands `Waiting` with its event `Handled` and
    bound to it and one open wait of its own, the first 128 under the first worker's lease and the other 384 under
    the successor's. No `settle_wait`, reconcile or `dispatch` runs, and `next_work` offers no due wait.
@@ -46,23 +52,28 @@ one family of in-memory ports with the record store replaced by a handle of its 
 different ids. The row checks read the end state, so they show each wait stored and each event handled, and the
 commit that holds both is the kernel's parking step. The store's clock stands still through the timed drain, so
 the successor's first commit raises the store's clock mark and the later ones leave it as it stands; a store on a
-moving clock raises it in more of its commits.
+moving clock raises it in more of its commits. When the span starts, the first worker's handle has closed and the
+successor's handle is open over the store the first worker wrote; the page cache is left as the first worker's
+work left it.
 
-The bench target's main is one call of `recovery::on_disk`, which compiles with the feature `store-sqlite`. The
-main names a run directory under the target's temporary directory by the measure, the process id and the host
-time in nanoseconds, and `on_disk` makes it with mode 0700 by a call that fails where the name exists; on that
-failure it returns the error and leaves the name as it stands. The store is made inside the run directory, in
-`store`, through the adapter's own `create`, and the successor's handle comes from the adapter's `open` on that
-directory before the driver runs. The store's clock is a host-clock function over a counter that starts at a
-fixed time and moves only by the driver's `advance`. After the run, whatever its outcome, `on_disk` checks that
-the run directory's name still holds the device and inode it made and that `store`, where present, is a
-directory and no link, then removes the store file, the engine's three files beside it, `store` and the run
-directory, each by name, with no walk; an entry of another name keeps its directory and fails the run. The checks
-read each entry once, at the check, and the removal relies on the caller keeping the run directory in place
-through it. Nothing is removed before the run. The bench target reads no environment variable at run time. Where
-the driver returns an error, the removal fails or `drained_line` returns `None`, it prints no `tod-measure` line,
-one line on standard error that names the failed step (both errors where the run and the removal both fail), and
-exits with a failure. The target takes `required-features = ["store-sqlite"]`, since the blob store, the intake
+The bench target's main is one call of `recovery::on_disk` with the target's temporary directory, and
+`on_disk` compiles with the feature `store-sqlite`. It names a run directory there by the measure, the process
+id and the host time in nanoseconds, and makes it by a call that fails where the name exists; on that failure it
+returns the error and leaves the name as it stands. It opens the run directory, holds the handle to the end, sets
+mode 0700 on it, and makes the store inside it, in `store`, through the adapter's own `create`; where `create`
+answers `PathExists`, the standing entry stays out of the removal. The successor's handle comes from the
+adapter's `open` on that directory before the driver runs. The store's clock is a host-clock function over a
+counter that starts at a fixed time and moves only by the driver's `advance`. After the run, whatever its
+outcome, `on_disk` checks that the run directory's name still holds the device and inode it made and, where its
+own `create` made `store`, that `store` is a directory and no link with the device and inode it opened after
+`create`; it then removes the store file, the engine's three files beside it, `store` and the run directory,
+each by name, with no walk. An entry of another name keeps its directory and fails the run. The held handles keep
+each inode from reuse; the checks read each entry once, at the check, and the removal relies on the caller
+keeping `scratch` and every directory above it in place and writable by the owner alone through the call.
+Nothing is removed before the run. The bench target reads no environment variable at run time. Where the driver
+returns an error, the removal fails or `drained_line` returns `None`, it prints no `tod-measure` line, one line
+on standard error that names the failed step (both errors where the run and the removal both fail, with each path
+in its escaped form), and exits with a failure. The target takes `required-features = ["store-sqlite"]`, since the blob store, the intake
 and the destination stay in memory. Since each run has a name of its own, this target takes no scratch lock: the
 lock of "The footprint takes the mix in as intake will, and its counting rule" stays with the two footprint
 targets.
@@ -84,9 +95,13 @@ package tod wires the two stores behind two features".
 The driver's test `recovery::successor_drains_the_backlog` runs the same driver and checks over the in-memory
 ports, reads no seed and prints nothing. A `next_work` that lists no task whose lease expired turns it red at the
 count of 384 items. Cases of other names drive the driver's refusals through its closures: a clock move one
-millisecond short, a successor over another store, an event put back to `Pending` before the drain, and a store
-clock near the end of its range. Two cases run `on_disk` itself: a standing name keeps its files, and a run
-gives its line and leaves no directory.
+millisecond short and one millisecond long, a successor over another store, an event put back to `Pending`, an
+event left unbound, a parked task's lease cleared and a wait's deadline moved before the drain, and a store
+clock near the end of its range. Unit cases run the run directory's steps with a drain of their own: a standing
+name, a standing store name and an entry of another name each keep their files, a failed or refused drain
+removes its run, a path with a line break gives a one-line error, and a replaced run or store directory or a
+link at the store's name keeps the files behind it. One case runs `on_disk` itself and checks that the run gives
+its line and leaves its case's directory empty.
 
 | Measure | Budget it replaces | First five readings on the aarch64 build host (items/s) | Median | Least | Greatest |
 |---|---|---|---|---|---|

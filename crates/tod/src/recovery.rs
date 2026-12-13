@@ -17,9 +17,9 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Authority, Budget, CancelRule, CompartmentId, CorrelationId, Cost, DeliveryKey, EventId,
-    EventKind, EventStatus, Key, Scope, ScopeId, SourceCursor, SourceId, TaskId, TaskState,
-    Timestamp, Trigger, WaitState, WorkerId,
+    Authority, Budget, CancelRule, CompartmentId, CorrelationId, Cost, DeliveryId, DeliveryKey,
+    EventId, EventKind, EventStatus, FencingToken, Key, Scope, ScopeId, SourceCursor, SourceId,
+    TaskId, TaskState, Timestamp, Trigger, WaitState, WorkerId,
 };
 use tod_core::verbs::{Lease, Step, StepEnd, WaitRequest, WakeContext};
 use tod_kernel::{Kernel, KernelError};
@@ -99,16 +99,26 @@ pub fn drain_after_stop(
         if work.claimable.is_empty() {
             break;
         }
+        admit(&stop, &work.claimable)?;
         for task in work.claimable {
             let lease = successor
                 .claim(task)
                 .map_err(failed("the successor's claim"))?;
+            if lease.task != task {
+                return Err(format!(
+                    "the successor's claim of {task:?} granted {:?}",
+                    lease.task
+                ));
+            }
             drained.claims += 1;
             let context = wake_context(&successor, task)?;
             drained.contexts += 1;
             let [event] = context.pending_events[..] else {
                 return Err(format!("{task:?} woke with {:?}", context.pending_events));
             };
+            if !context.operations.is_empty() || !context.waits.is_empty() {
+                return Err(format!("{task:?} woke with operations or waits"));
+            }
             if stop.event_of.get(&task) != Some(&event) {
                 return Err(format!(
                     "{task:?} woke with {event:?}, an event of another task"
@@ -120,7 +130,9 @@ pub fn drain_after_stop(
                 ));
             }
             let ordinal = PARKED as u64 + drained.items;
-            park(&successor, &ports, &lease, event, ordinal)?;
+            let wait = park(&successor, &ports, &lease, event, ordinal)
+                .map_err(|error| format!("the successor's park of {task:?}: {error}"))?;
+            stop.waits.insert(task, wait);
             drained.steps += 1;
             drained.items += 1;
         }
@@ -148,7 +160,24 @@ struct Stopped {
     tasks: Vec<TaskId>,
     event_of: BTreeMap<TaskId, EventId>,
     handled: BTreeSet<EventId>,
+    waits: BTreeMap<TaskId, (CorrelationId, Timestamp)>,
     first: WorkerId,
+}
+
+fn admit(stop: &Stopped, page: &[TaskId]) -> Result<(), String> {
+    let mut listed = BTreeSet::new();
+    for task in page {
+        let open = stop
+            .event_of
+            .get(task)
+            .is_some_and(|event| !stop.handled.contains(event));
+        if !open || !listed.insert(task) {
+            return Err(format!(
+                "next_work listed {task:?}, a task outside the backlog or listed twice"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `stop_first` leaves the first worker's leases expired so the successor can claim those tasks.
@@ -178,13 +207,28 @@ fn stop_first(
             taken.stored.len()
         ));
     }
+    let mut pushed = BTreeSet::new();
+    for n in 0..TASKS {
+        let key = DeliveryKey::new(&format!("item-{n}")).map_err(failed("name a delivery"))?;
+        pushed.insert(DeliveryId::new(source.clone(), key));
+    }
     let mut stop = Stopped {
         tasks: Vec::with_capacity(TASKS),
         event_of: BTreeMap::new(),
         handled: BTreeSet::new(),
+        waits: BTreeMap::new(),
         first,
     };
     for &event in &taken.stored {
+        let Record::Event(stored) = load(&ports, Key::Event(event))? else {
+            return Err(format!("{event:?} holds another record after intake"));
+        };
+        if !pushed.remove(&stored.delivery_id) {
+            return Err(format!(
+                "intake stored {:?}, a delivery the driver did not push",
+                stored.delivery_id
+            ));
+        }
         let task = kernel.bind(event).map_err(failed("bind"))?;
         let task = task.ok_or_else(|| format!("bind made no task for {event:?}"))?;
         if stop.event_of.insert(task, event).is_some() {
@@ -192,18 +236,26 @@ fn stop_first(
         }
         stop.tasks.push(task);
     }
-    let mut running = Vec::with_capacity(CLAIMED - PARKED);
+    let mut grants = Vec::with_capacity(CLAIMED);
     for (n, &task) in (0..).zip(&stop.tasks[..CLAIMED]) {
         let lease = kernel
             .claim(task)
             .map_err(failed("the first worker's claim"))?;
+        if lease.task != task {
+            return Err(format!(
+                "the first worker's claim of task {n} granted {:?}",
+                lease.task
+            ));
+        }
+        grants.push(lease);
         if n >= PARKED as u64 {
-            running.push(lease);
             continue;
         }
         let event = stop.event_of[&task];
         let Record::Event(stored) = load(&ports, Key::Event(event))? else {
-            return Err(format!("the event of task {n} holds another record"));
+            return Err(format!(
+                "the event of task {n} holds another record before its park"
+            ));
         };
         if (stored.status, stored.task) != (EventStatus::Pending, Some(task)) {
             return Err(format!(
@@ -211,7 +263,9 @@ fn stop_first(
                 stored.status, stored.task
             ));
         }
-        park(&kernel, &ports, &lease, event, n)?;
+        let wait = park(&kernel, &ports, &grants[n as usize], event, n)
+            .map_err(|error| format!("the first worker's park of task {n}: {error}"))?;
+        stop.waits.insert(task, wait);
         if !stop.handled.insert(event) {
             return Err(format!("the first worker handled {event:?} twice"));
         }
@@ -221,39 +275,54 @@ fn stop_first(
         n if n < CLAIMED => (TaskState::Running, EventStatus::Pending, Some(first), 0),
         _ => (TaskState::Pending, EventStatus::Pending, None, 0),
     })?;
-    let target = stored_expiry(&ports, &running)?
+    take_over(&ports, &stop, &grants, advance)?;
+    Ok(stop)
+}
+
+fn take_over(
+    ports: &Ports,
+    stop: &Stopped,
+    grants: &[Lease],
+    advance: &dyn Fn(u64),
+) -> Result<(), String> {
+    let now = store_now(ports)?.as_millis();
+    let mut expiry = 0;
+    for (n, task) in stop.tasks.iter().enumerate() {
+        let Record::Task(stored) = load(ports, Key::Task(*task))? else {
+            return Err(format!("task {n} holds another record at the takeover"));
+        };
+        let granted = grants
+            .get(n)
+            .map(|grant| (Some(grant.expires_at), grant.token));
+        let found = (stored.lease_expires_at, stored.fencing_token);
+        if found != granted.unwrap_or((None, FencingToken::INITIAL)) {
+            return Err(format!(
+                "task {n} stores the lease {found:?}, apart from its grant"
+            ));
+        }
+        if (PARKED..CLAIMED).contains(&n) {
+            let at = grants[n].expires_at.as_millis();
+            if at < now {
+                return Err(format!(
+                    "the lease of task {n} expired at {at}, before the stop at {now}"
+                ));
+            }
+            expiry = expiry.max(at);
+        }
+    }
+    let target = expiry
         .checked_add(1)
         .ok_or("the takeover point lies past the clock's range")?;
-    let now = store_now(&ports)?.as_millis();
     let step = target.checked_sub(now).ok_or_else(|| {
         format!("the store's clock stands at {now}, past the takeover point {target}")
     })?;
     advance(step);
-    if store_now(&ports)?.as_millis() != target {
+    if store_now(ports)?.as_millis() != target {
         return Err(
             "the store's clock stands elsewhere than one millisecond past the leases".into(),
         );
     }
-    Ok(stop)
-}
-
-/// Returns the greatest stored lease expiry of the `Running` tasks, in milliseconds, and requires each task's
-/// stored expiry and fencing token to match `grant.expires_at` and `grant.token`.
-fn stored_expiry(ports: &Ports, grants: &[Lease]) -> Result<u64, String> {
-    let mut expiry = 0;
-    for grant in grants {
-        let Record::Task(task) = load(ports, Key::Task(grant.task))? else {
-            return Err(format!("{:?} holds another record", grant.task));
-        };
-        if (task.lease_expires_at, task.fencing_token) != (Some(grant.expires_at), grant.token) {
-            return Err(format!(
-                "{:?} stores a lease other than its grant",
-                grant.task
-            ));
-        }
-        expiry = expiry.max(grant.expires_at.as_millis());
-    }
-    Ok(expiry)
+    Ok(())
 }
 
 /// For bind-order index `n`, `expect(n)` specifies the task state, event status, lease holder and wait count.
@@ -267,10 +336,10 @@ fn rows(
 ) -> Result<(), String> {
     for (n, task) in stop.tasks.iter().enumerate() {
         let Record::Task(stored) = load(ports, Key::Task(*task))? else {
-            return Err(format!("task {n} holds another record"));
+            return Err(format!("task {n} holds another record {when}"));
         };
         let Record::Event(event) = load(ports, Key::Event(stop.event_of[task]))? else {
-            return Err(format!("the event of task {n} holds another record"));
+            return Err(format!("the event of task {n} holds another record {when}"));
         };
         if event.task != Some(*task) {
             return Err(format!(
@@ -278,7 +347,7 @@ fn rows(
                 event.task
             ));
         }
-        if stored.lease_expires_at.is_some() != stored.lease_holder.is_some() {
+        if !stored.is_well_formed() {
             return Err(format!(
                 "task {n} holds a lease holder or an expiry alone {when}"
             ));
@@ -287,9 +356,13 @@ fn rows(
             .record_store
             .records_with(&IndexEntry::WaitTask(*task), None, LIMIT)
             .map_err(failed("read a task's waits"))?;
+        let requested = stop.waits.get(task);
         for wait in &waits {
             match wait.record() {
-                Record::Wait(wait) if wait.task == *task && wait.state == WaitState::Open => {}
+                Record::Wait(wait)
+                    if wait.task == *task
+                        && wait.state == WaitState::Open
+                        && requested == Some(&(wait.correlation_id, wait.deadline)) => {}
                 other => return Err(format!("task {n} holds the wait {other:?} {when}")),
             }
         }
@@ -307,19 +380,20 @@ fn park(
     lease: &Lease,
     event: EventId,
     ordinal: u64,
-) -> Result<(), String> {
+) -> Result<(CorrelationId, Timestamp), String> {
     let at = ports.clock.now();
     let correlation =
         CorrelationId::mint(at, u128::from(ordinal)).ok_or("mint a correlation id")?;
-    let deadline = lease.expires_at.as_millis().checked_add(WAIT_MS);
-    let deadline = deadline.ok_or("a wait's deadline lies past the clock's range")?;
+    let deadline = (lease.expires_at.as_millis().checked_add(WAIT_MS))
+        .map(Timestamp::from_millis)
+        .ok_or("a wait's deadline lies past the clock's range")?;
     let rule = CancelRule::WithTask;
-    let deadline = Timestamp::from_millis(deadline);
     let wait = WaitRequest::new(correlation, Trigger::CompletionEvent, deadline, rule);
     let step = Step::new(vec![event], vec![wait], Vec::new(), StepEnd::Park);
     kernel
         .commit_step(lease, step)
-        .map_err(failed("the parking step"))
+        .map_err(failed("the parking step"))?;
+    Ok((correlation, deadline))
 }
 
 fn wake_context(kernel: &Kernel, task: TaskId) -> Result<WakeContext, String> {
