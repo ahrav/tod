@@ -150,6 +150,7 @@ mod tests;
 mod write;
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -183,6 +184,13 @@ pub struct FsBlobStore {
     root: PathBuf,
     durability: Durability,
     bound: file::Bound,
+    /// The root's handle, which `create` synced and `open` opened before it read the marker, or the fault of
+    /// its failed open.
+    #[allow(
+        dead_code,
+        reason = "the first put syncs the root by its path until it syncs this handle"
+    )]
+    root_handle: Result<File, Fault>,
     state: Mutex<State>,
 }
 
@@ -208,11 +216,12 @@ impl std::fmt::Debug for FsBlobStore {
 }
 
 impl FsBlobStore {
-    fn new(root: PathBuf, durability: Durability) -> Self {
+    fn new(root: PathBuf, durability: Durability, root_handle: Result<File, Fault>) -> Self {
         Self {
             root,
             durability,
             bound: file::BOUND,
+            root_handle,
             state: Mutex::new(State {
                 open: BTreeMap::new(),
                 fault: None,

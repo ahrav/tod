@@ -46,6 +46,11 @@ pub use error::{ErrorClass, Fault, OpenError, Phase};
 /// it takes the handle's lock.
 pub type HostClock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
+/// The function that opens a directory's handle.
+type OpenDir<'a> = &'a dyn Fn(&Path) -> std::io::Result<File>;
+/// The function that syncs a directory's handle.
+type SyncDir<'a> = &'a dyn Fn(&File) -> std::io::Result<()>;
+
 /// The store file's name inside the store directory.
 pub const FILE_NAME: &str = "store.db";
 
@@ -127,6 +132,17 @@ impl SqliteStore {
     /// its directory entries. Before removing `dir` and retrying `create`, verify that the failed call
     /// created the store and that the caller has had exclusive access since creation.
     pub fn create(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
+        Self::make(dir, clock, &|path: &Path| File::open(path), &File::sync_all)
+    }
+
+    /// `make` runs `create` with the functions that open a directory's handle and sync a handle as arguments,
+    /// so the unit tests reach each open and each sync.
+    fn make(
+        dir: &Path,
+        clock: HostClock,
+        open: OpenDir<'_>,
+        sync: SyncDir<'_>,
+    ) -> Result<Self, OpenError> {
         const WAL: &str = "switch to the write-ahead log";
         const LAYOUT: &str = "write the first layout";
         let dir = &absolute(dir)?;
@@ -167,9 +183,14 @@ impl SqliteStore {
             LAYOUT,
             |guard| layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT)),
         )?;
-        sync_dir(dir, "sync the store directory")?;
+        let synced = |path: &Path, step| {
+            open(path)
+                .and_then(|handle| sync(&handle))
+                .map_err(OpenError::io(step))
+        };
+        synced(dir, "sync the store directory")?;
         let parent = dir.parent().unwrap_or(dir);
-        sync_dir(parent, "sync the store directory's parent")?;
+        synced(parent, "sync the store directory's parent")?;
         let meta = Meta {
             layout: layout::number(layout::STEPS),
             level: layout::FORM_LEVEL,
@@ -226,6 +247,17 @@ impl SqliteStore {
     ///
     /// `open` returns the first error in the order listed, then the errors of `from_connection`.
     pub fn open(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
+        Self::enter(dir, clock, &|path: &Path| File::open(path), &File::sync_all)
+    }
+
+    /// `enter` runs `open` with the functions that open the store directory's handle and sync it as arguments,
+    /// so the unit tests reach the open and the sync.
+    fn enter(
+        dir: &Path,
+        clock: HostClock,
+        _open: OpenDir<'_>,
+        _sync: SyncDir<'_>,
+    ) -> Result<Self, OpenError> {
         let dir = &absolute(dir)?;
         // A trailing separator makes lstat follow the final symbolic link on Unix.
         let directory = match fs::symlink_metadata(dir.components().as_path()) {
@@ -339,6 +371,24 @@ impl SqliteStore {
         connection: Connection,
         clock: HostClock,
         steps: &[&str],
+    ) -> Result<Self, OpenError> {
+        Self::adopt(
+            connection,
+            clock,
+            steps,
+            &|path: &Path| File::open(path),
+            &File::sync_all,
+        )
+    }
+
+    /// `adopt` runs `with_steps` with the functions that open the store directory's handle and sync it as
+    /// arguments, so the unit tests reach the open and the sync.
+    fn adopt(
+        connection: Connection,
+        clock: HostClock,
+        steps: &[&str],
+        _open: OpenDir<'_>,
+        _sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
         let keep = hold(&connection)?;
         let mut full = false;
@@ -846,10 +896,4 @@ fn set_pragma(
     } else {
         Err(OpenError::setting(step))
     }
-}
-
-fn sync_dir(dir: &Path, step: &'static str) -> Result<(), OpenError> {
-    File::open(dir)
-        .and_then(|handle| handle.sync_all())
-        .map_err(OpenError::io(step))
 }

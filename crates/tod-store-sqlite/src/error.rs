@@ -224,6 +224,8 @@ pub enum Phase {
     /// indexed read selected it by, a summary whose count and time disagree, or a clock mark that is missing,
     /// negative or of another storage class.
     Read,
+    /// `open` or `from_connection` could not open the store directory's handle, or its sync failed.
+    DirectorySync,
 }
 
 impl fmt::Display for Phase {
@@ -237,6 +239,7 @@ impl fmt::Display for Phase {
             Self::Commit => "commit",
             Self::Rollback => "rollback",
             Self::Read => "read",
+            Self::DirectorySync => "directory sync",
         })
     }
 }

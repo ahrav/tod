@@ -3,6 +3,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use crate::error::Fault;
 use crate::{Durability, FsBlobStore, OpenError};
 
 pub(crate) const MARKER: &str = "LAYOUT";
@@ -11,6 +12,12 @@ const PRIVATE_MARKER: &str = ".new-LAYOUT";
 pub(crate) const OWNER_DIR: u32 = 0o700;
 pub(crate) const OWNER_FILE: u32 = 0o600;
 const MARKER_BOUND: u64 = 64;
+const ROOT_SYNC: &str = "sync the root";
+
+/// The function that opens a directory's handle.
+pub(crate) type OpenDir<'a> = &'a dyn Fn(&Path) -> std::io::Result<File>;
+/// The function that syncs a directory's handle.
+pub(crate) type SyncDir<'a> = &'a dyn Fn(&File) -> std::io::Result<()>;
 
 impl FsBlobStore {
     /// `create` accepts an absent path or an empty directory, and gives the root mode 0700. It syncs the
@@ -26,6 +33,22 @@ impl FsBlobStore {
     /// link, the private name, which `open` refuses with `NoMarker` and a retry with `PathExists`; after the
     /// link, a root that `open` accepts whose marker entry a power loss can still erase.
     pub fn create(root: &Path, durability: Durability) -> Result<Self, OpenError> {
+        Self::make(
+            root,
+            durability,
+            &|path: &Path| File::open(path),
+            &File::sync_all,
+        )
+    }
+
+    /// `make` runs `create` with the functions that open a directory's handle and sync a handle as arguments,
+    /// so the unit tests reach each open and each sync.
+    pub(crate) fn make(
+        root: &Path,
+        durability: Durability,
+        open: OpenDir<'_>,
+        sync: SyncDir<'_>,
+    ) -> Result<Self, OpenError> {
         let root = absolute(root)?;
         match DirBuilder::new().mode(OWNER_DIR).create(&root) {
             Ok(()) => {}
@@ -43,7 +66,8 @@ impl FsBlobStore {
         }
         fs::set_permissions(&root, Permissions::from_mode(OWNER_DIR))
             .map_err(OpenError::io("set the root's mode"))?;
-        sync_dir(root.parent().unwrap_or(&root))
+        open(root.parent().unwrap_or(&root))
+            .and_then(|handle| sync(&handle))
             .map_err(OpenError::io("sync the root's parent"))?;
         let private = root.join(PRIVATE_MARKER);
         let mut file = match OpenOptions::new()
@@ -72,8 +96,10 @@ impl FsBlobStore {
             linked => linked.map_err(OpenError::io("publish the marker"))?,
         }
         fs::remove_file(&private).map_err(OpenError::io("remove the marker's private name"))?;
-        sync_dir(&root).map_err(OpenError::io("sync the root"))?;
-        Ok(Self::new(root, durability))
+        let handle = open(&root)
+            .and_then(|handle| sync(&handle).map(|()| handle))
+            .map_err(OpenError::io(ROOT_SYNC))?;
+        Ok(Self::new(root, durability, Ok(handle)))
     }
 
     /// `open` reads the existing store's marker and runs no sync. A compartment's file opens at the first
@@ -89,6 +115,12 @@ impl FsBlobStore {
     ///
     /// `NotDirectory`, `ModeBits`, `NoMarker`, `Marker`, `MarkerLayout`, `HashName` or `Failed`.
     pub fn open(root: &Path) -> Result<Self, OpenError> {
+        Self::enter(root, &|path: &Path| File::open(path))
+    }
+
+    /// `enter` runs `open` with the function that opens the root's handle as an argument, so the unit tests
+    /// reach a failed open.
+    pub(crate) fn enter(root: &Path, open: OpenDir<'_>) -> Result<Self, OpenError> {
         let root = absolute(root)?;
         let directory = match fs::symlink_metadata(&root) {
             Ok(found) if found.is_dir() => found,
@@ -103,6 +135,7 @@ impl FsBlobStore {
         if directory.permissions().mode() & 0o077 != 0 {
             return Err(OpenError::ModeBits);
         }
+        let handle = open(&root).map_err(|error| Fault::io(ROOT_SYNC, &error));
         let path = root.join(MARKER);
         let found = match fs::symlink_metadata(&path) {
             Ok(found) if found.is_file() => found,
@@ -123,7 +156,7 @@ impl FsBlobStore {
             .read_to_end(&mut text)
             .map_err(OpenError::io("read the marker"))?;
         let durability = parse(&text)?;
-        Ok(Self::new(root, durability))
+        Ok(Self::new(root, durability, handle))
     }
 }
 
