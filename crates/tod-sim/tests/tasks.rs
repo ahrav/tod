@@ -224,16 +224,20 @@ mod plan {
     }
 
     /// The liveness phase once ended with the store clock on a stored lease expiry, and `end_operations`
-    /// failed I2.m at this seed; the phase now moves one millisecond past such an expiry.
+    /// failed I2.m at seed 45 of the first draft's schedule; the phase now moves one millisecond past such an
+    /// expiry. With each slot's role order drawn, seeds 10 and 15 reach that state, and each fails I2.m where
+    /// the phase skips an instant equal to the store's time.
     #[test]
     fn a_lease_expiry_at_the_store_s_time_is_passed() {
-        let report = run_shape(&I2_SHAPE, I2, 45, Oracle::On);
-        assert_eq!(
-            report.failure,
-            None,
-            "{}",
-            report.failure_text().unwrap_or_default()
-        );
+        for seed in [45, 10, 15] {
+            let report = run_shape(&I2_SHAPE, I2, seed, Oracle::On);
+            assert_eq!(
+                report.failure,
+                None,
+                "seed {seed}: {}",
+                report.failure_text().unwrap_or_default()
+            );
+        }
     }
 }
 

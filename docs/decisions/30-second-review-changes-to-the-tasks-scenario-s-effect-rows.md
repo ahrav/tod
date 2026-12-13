@@ -5,10 +5,11 @@ This entry amends `30-review-changes-to-the-tasks-scenario-s-effect-rows.md` and
 of ticket 30 that it names. Where a statement below names a rule of one of them, it replaces that rule; the
 rest stands. The review panel's second round on the effect rows found each point.
 
-**Starvation.** The engine's rotation of a slot's three roles gives the run step a turn after the pump or the
-host acts. Each host and run step draws the order of its own actions, which varies the order inside one role.
-This replaces the host-and-run entry's sentence that a fixed action order would let the pump or the host starve
-the run step.
+**Starvation.** Each step of a slot draws the order of its three roles, as the paragraph "The slot's role
+order" of the first review entry states; this paragraph's first sentence is corrected in place to that draw.
+Each host and run step draws the order of its own actions, which varies the order inside one role. This
+replaces the host-and-run entry's sentence that a fixed action order would let the pump or the host starve the
+run step.
 
 **The way into the scenario.** `scenarios::tasks::scenario` is private, so `TaskPlan::new` inside `run_shape`
 is the one way to build the `tasks` scenario, and every plan of it holds decision 11's sizes and expected work

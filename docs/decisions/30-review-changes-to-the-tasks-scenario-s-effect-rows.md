@@ -7,20 +7,26 @@ This entry amends three entries of ticket 30: `30-the-host-and-run-steps-of-the-
 one of them, it replaces that rule; the rest of each entry stands. The review panel's first round on the
 effect rows found each point, and each point names its reason.
 
-**The slot's role order.** The engine tries a slot's three roles in rotation from the one behind the role
-that acted last, and each host and run step draws the order of its own actions, as the host-and-run entry
-says. The ticket's sentence "each step draws, from the slot's workload stream, the order in which it tries
-them" is built as the order of a role's own actions, since the rotation gives the run step its turn after the
-pump or the host acts, which is the end the ticket names for the draw; a drawn order of the three roles would
-shift every schedule of the four cases and the entries of the builder's showing, and it stands on the lead's
-list for the rig's next cycle.
+**The slot's role order.** Each step of a slot draws, from the slot's workload stream, the order in which it
+tries the pump, the host step and the run step: one draw below six, read as a Lehmer code over the list pump,
+host, run and recorded under kind `0x0505`, a decision of its own kind, so a replay reads it. The step tries
+the three in that order, does the first that acts and tries no further role once the slot is dead. One role of
+the scenario, `roles::tasks::Slot`, holds the three and draws through the slot context, so the engine's loop
+and every other scenario's schedule stay as they are. Each host and run step draws the order of its own
+actions, as the host-and-run entry says. This is the ticket's sentence "each step draws, from the slot's
+workload stream, the order in which it tries them", and it replaces the host-and-run entry's sentence on the
+engine's list order. The draw samples the six orders at each step and promises no order to a single schedule;
+the liveness phase, which steps each slot until it idles, brings a run to its end whatever was drawn. A test
+of the scenario holds over the seeds 0 to 63 that each of the six orders is drawn, that every step tries its
+roles in the order it drew, and that some slot's pump acts in two steps running while its host step was
+enabled, which a rotation behind the role that acted last rules out.
 
 **The kinds.** `0x0500` and `0x0501` hold the Lehmer code of the host's and the run step's action order;
 `0x0502` (bind, task ordinal), `0x0503` (receipt, task ordinal times `MAX_ROWS` plus row), `0x0506` (cancel,
 task ordinal), `0x0508` (the step's form), `0x0509` (dispatch, row) and `0x050a` (the repeated request, row)
 are picks, whose value holds the candidate count in its high 32 bits and the chosen ordinal in its low 32
-bits; `0x0504` holds 1 for `reconcile` and 0 for `record_receipt`. `0x0505` and `0x0507` are unused in
-this part.
+bits; `0x0504` holds 1 for `reconcile` and 0 for `record_receipt`. `0x0505` holds the Lehmer code of the
+slot's role order. `0x0507` is unused in this part.
 
 **The step's form.** The form of a row's step is a pick under `0x0508` among the forms whose attempt the
 slot's memory does not hold on the current state: the intent carried inside the step (ordinal 0) and, where
@@ -68,17 +74,21 @@ above zero for each predicate, end condition and call rule whose premise the eff
 `i2_a`, `i6_c`, `commit_step`, `end_intake`, `end_operations` and `end_work`) on every seed, and that the
 wait functions (`i3_a`, `i3_c`, `i3_d` and `end_waits`) and `i6_h` were evaluated; `i6_h` judges an applied cancel,
 which a seed can lack, since the host's planned cancel runs only while the task is neither `Done` nor
-`Cancelled`. `i5_e` judges intake probes, which the
-`burst` scenario's probe slot makes and no slot of the `tasks` scenario makes, so the `burst` scenario's cases
-evaluate it; this differs from A4's words "every predicate and end condition evaluated", and a probing role
-in this case stands on the lead's list. The
-registration rule judges a `register_wait`, which the effect rows never make. The edited-value case binds the request event by its delivery, and asserts for each edit the failure header `failure: <clause>: `
+`Cancelled`. `i5_e` judges an intake probe. In the all-words case alone the scenario holds one slot behind the
+plan's slots that probes the source's intake health with the `Probe` role of `roles::intake`, as the `burst`
+scenario's probe slot does, and the case asserts a premise count above zero for `i5_e` on every seed; every
+other case keeps the scenario without that slot. A probe is judged where no commit applied and the store's
+time held inside the call. A probe that was not judged leaves its source a candidate, and the liveness phase
+injects no fault, so each passing run of the case holds a judged probe. The registration rule judges a `register_wait`;
+the wait rows of the ticket's second part make the call it judges.
+The edited-value case binds the request event by its delivery, and asserts for each edit the failure header `failure: <clause>: `
 and at least one violation line that names the clause, beside the rules it held. The file's `plan` module
 checks decision 11's sizes by their literal values, the liveness bound of at most 600 port calls and the
 agreement of the expected work with the plan's tasks over both shapes of the file, the refusal of a shape
 outside the sizes, the absence of the repeats' counters in cohorts without `duplicate` and of the other
 cohort's closing-verb counter, and the Lehmer decode; it replays seed 45 of `sim::i2::`, the seed whose
-liveness phase once ended on a stored lease expiry. The sweep's list holds the rows of decision 12 named in
+liveness phase once ended on a stored lease expiry, and seeds 10 and 15, which reach that state with the
+slot's role order drawn. The sweep's list holds the rows of decision 12 named in
 the effect-row entry and `step.named_stored`, a witness of this part beyond that table; rows 4 and 11 must
 occur under `sim::i2::` and the rest in any case of the file.
 

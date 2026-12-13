@@ -13,8 +13,9 @@ its held write. The engine's entry said that row 4 stands for episode 4 and that
 counter of their own; this paragraph replaces those two statements.
 
 **The reason.** A drawn lost answer reaches row 4's state with no episode. With episode 4 taken out of the
-`sim::i2::` shape's episodes, `row4.record_receipt` still counts at seed 39 and `row4.reconcile` at seed 20, and
-the sweep passed. The specification asks for a witness of each of the four episodes within the seeds 0 to 63,
+`sim::i2::` shape's episodes, `row4.record_receipt` still counts at seeds 3, 27 and 29 and `row4.reconcile` at
+seeds 12, 18, 46 and 54, measured with the slot's role order drawn (seeds 39 and 20 under the rotation that the
+draw replaced), and the sweep passed. The specification asks for a witness of each of the four episodes within the seeds 0 to 63,
 so the sweep needs a counter that episode 4 alone moves. The second review of the effect rows found the gap,
 and the decision panel upheld the finding, three seats of three.
 
