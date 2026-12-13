@@ -2459,6 +2459,16 @@ mod acceptance {
                 "the parked task is clean ahead of its completion's settlement"
             );
             assert_eq!(
+                kernel.bind(done),
+                Ok(Some(parker.task)),
+                "the home completion binds to the parked task"
+            );
+            assert_eq!(
+                world.facts(parker.task),
+                (false, false),
+                "the parked task's matching bind sets no fact"
+            );
+            assert_eq!(
                 kernel.settle_wait(correlation, Settlement::Completion(done)),
                 Ok(SettleOutcome::Settled)
             );
