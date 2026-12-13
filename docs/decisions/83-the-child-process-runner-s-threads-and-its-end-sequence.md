@@ -69,8 +69,10 @@ Each `ChildRunner` holds one reaper thread. The `submit` of a free id starts it 
 thread, `submit` answers `Unavailable`, starts no child and leaves the id free, and a later `submit` tries again.
 Each run holds a clone of that sender, so a hand-over starts no thread: the end attempt sends the killed child with
 its run through the channel. The reaper holds each child it was handed. For an entry that owes its kill it sends
-the kill ahead of the entry's first status read, and it reads no status of that entry while the system refuses
-the kill. It reads the status of every other held child at a pace of 1 ms until a read collects it, then marks
+the kill ahead of the entry's first status read. While the system refuses that kill, it sends the kill again at
+each pace and reads the entry's status only once the child's line in `/proc` shows its exit, so a child that
+exits by itself behind a refused kill is collected and its run marked reaped. It reads the status of every
+other held child at a pace of 1 ms until a read collects it, then marks
 the run reaped, and it keeps a child whose status read failed for the next read. An entry whose read reports a
 stop leaves the reaper with the run's final result. The reaper blocks on the channel while it holds no child,
 and it returns once every sender has dropped and it holds no child. Each held entry holds its run, each run holds

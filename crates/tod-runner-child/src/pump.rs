@@ -400,9 +400,10 @@ impl Run {
         self.changed.notify_all();
     }
 
-    /// The reaper thread read `Status::Stopped` of the run's killed child.
-    pub(crate) fn stuck(&self) {
-        self.lock().unended = Some(stuck());
+    /// If `killed` is true, the reaper thread read `Status::Stopped` after the kill. Otherwise it read the stop
+    /// before the kill.
+    pub(crate) fn stuck(&self, killed: bool) {
+        self.lock().unended = Some(if killed { stuck() } else { stopped_ahead() });
     }
 
     fn read(&self, mut output: ChildStdout) {

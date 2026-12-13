@@ -18,8 +18,11 @@ reports its exit and no stop; a zombie whose other threads run on reads as runni
 wait on a process of another parent reports that no such child stands, which counts as collected and sends no
 kill, so a process id that the system reaped and gave to another process receives no signal. At the grace's end
 the attempt sends the kill and only then waits for the status, at the pace of 1 ms until its deadline. The
-reaper thread sends the kill that a hand-over owes ahead of its first status read of that child, and reads no
-status of it while the system refuses the kill. A kill that finds no process under the child's id (`ESRCH`)
+reaper thread sends the kill that a hand-over owes ahead of its first status read of that child. While the
+system refuses that kill, the reaper sends it again at each pace and reads the child's status only once the
+same reading of `/proc` shows the child's exit: a child that exits by itself behind a refused kill is collected
+and its run marked reaped, and no live child with a kill owed reaches a status wait. A kill that finds no
+process under the child's id (`ESRCH`)
 counts as sent: the status wait behind it reports that no such child stands. Any other refused kill ends the
 attempt with no status wait, and the child stays with the run as before.
 
@@ -72,7 +75,8 @@ measurement.
 
 A stop status ahead of the kill. The measurement's third result shows this state under the old order: the stop
 read first, `Child::kill` answering `Ok` with the peer still stopped. With the order above and the check of
-`/proc/self`, no known path of the end sequence reads one. Where a status wait inside the grace reports a stop
+`/proc/self`, no known path of the end sequence reads one. Where a status wait inside the grace, or the
+reaper's read behind a refused kill, reports a stop
 all the same, std keeps it: `Child::kill` sends that child no signal from then on, and no wait of that
 `Child` returns its exit. The attempt ends there with no kill sent and none counted, and the run takes a final
 result of its own: `Unavailable` with the detail "a stop of the child was read ahead of the kill: the standard
@@ -96,10 +100,14 @@ given to the reaper's entry of a killed child takes the entry out and leaves the
 `poll` and `stop` read. No case drives a stop status out of a real wait behind a kill, since the kernel of the
 measurement gave none.
 
-The cases of the check on `/proc/self`. Two unit cases hold them. A `stat` line of a
+The cases of the check on `/proc/self` and of the refused kill. Four unit cases hold them. A `stat` line of a
 zombie or of another parent shows no exit where the target given for `/proc/self` names another id than the
 host's, is no number or is absent. A stop status given to an end attempt inside its grace, through a `cfg(test)`
 flag of the status read, ends the attempt with no kill sent and none counted and leaves the result of a stop
 ahead of the kill, which a later `poll` and `stop` read with no new attempt; in a run that counts a kill of an
 earlier attempt the same status leaves the result of a stop behind the kill.
+A stop status given to a reaper's entry that still owes its kill leaves the result of a stop ahead of the kill,
+and the case's own kill then ends the child. With a `cfg(test)` refusal of the reaper's kill of one child, that
+child runs on behind two refused kills, exits by itself once the run it watches is gone, and leaves `/proc`,
+zombies counted, with no port call; a poll then reads `Ended(Stopped)`.
 No case drives a stop status out of a real wait ahead of a kill.

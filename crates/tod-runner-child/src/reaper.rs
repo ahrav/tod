@@ -1,5 +1,7 @@
 use std::io;
 use std::process::Child;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -44,20 +46,30 @@ fn reap(handed: &mpsc::Receiver<Handed>) {
 impl Handed {
     fn collect(&mut self) -> bool {
         if self.kill {
-            if child::kill(&mut self.child).is_err() {
-                return false;
+            match self.signal() {
+                Ok(()) => self.kill = false,
+                Err(_) if child::exited(self.child.id()) => {}
+                Err(_) => return false,
             }
-            self.kill = false;
         }
         let status = child::status(&mut self.child);
         self.settle(status)
+    }
+
+    fn signal(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if UNKILLABLE.load(Ordering::SeqCst) == self.child.id() {
+            REFUSALS.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::from_raw_os_error(1));
+        }
+        child::kill(&mut self.child)
     }
 
     /// The entry leaves the reaper once its child is collected or its status reads `Status::Stopped`.
     fn settle(&self, status: io::Result<Status>) -> bool {
         match status {
             Ok(Status::Collected) => self.run.collected(),
-            Ok(Status::Stopped) => self.run.stuck(),
+            Ok(Status::Stopped) => self.run.stuck(!self.kill),
             Ok(Status::Running) | Err(_) => return false,
         }
         true
@@ -82,21 +94,128 @@ thread_local! {
     pub(crate) static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// For the child ID in `UNKILLABLE`, `signal` simulates a refused kill by returning OS error 1.
+#[cfg(test)]
+static UNKILLABLE: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(test)]
+static REFUSALS: AtomicU32 = AtomicU32::new(0);
+
 #[cfg(test)]
 mod tests {
     use std::io;
     use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, mpsc};
+    use std::thread;
     use std::time::Duration;
 
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::runner::{RunEnd, RunPoll};
 
-    use crate::child::Status;
+    use super::{PACE, REFUSALS, UNKILLABLE};
+    use crate::child::{self, Status};
     use crate::pump::Run;
     use crate::roles;
 
     const FINAL: &str = "the killed child reported a stop: it is dead or dying, and its process entry stays until the host exits";
+    const AHEAD: &str = "a stop of the child was read ahead of the kill: the standard library signals that child no more, so it stands unkilled and uncollected";
+
+    #[test]
+    fn a_child_that_exits_behind_a_refused_kill_is_collected_with_no_port_call() {
+        let reaper = super::start().expect("the reaper thread starts");
+        let watched = Run::start(&roles::lingering(Duration::ZERO), reaper.clone())
+            .expect("the watched shell starts");
+        let watched_pid = watched.pid().expect("the watched run holds its child");
+        let run = Run::start(&roles::watching(watched_pid, Duration::ZERO), reaper)
+            .expect("the watching shell starts");
+        let pid = run.pid().expect("the run holds its child");
+        UNKILLABLE.store(pid, Ordering::SeqCst);
+        run.close(RunEnd::Stopped);
+        run.abandon();
+        let mut paces = 0;
+        while REFUSALS.load(Ordering::SeqCst) < 2 {
+            paces += 1;
+            assert!(
+                paces < roles::BOUND,
+                "the reaper sends the kill that the hand-over owes"
+            );
+            thread::sleep(PACE);
+        }
+        assert!(
+            !roles::gone(pid) && !child::exited(pid),
+            "the child whose kill the system refuses runs on in the reaper's hands"
+        );
+        let stopped = roles::guarded("the stop of the watched run", move || {
+            watched.end(RunEnd::Stopped)
+        });
+        assert_eq!(stopped, Ok(()), "the watched child is killed and reaped");
+        roles::await_gone(
+            pid,
+            "the reaper collects the child that exited by itself behind its refused kill, with no port call",
+        );
+        let mut polls = 0;
+        let end = loop {
+            let polled = Arc::clone(&run);
+            match roles::guarded("a poll", move || polled.poll()) {
+                Ok(poll) => break poll,
+                Err(error) => assert_eq!(
+                    error.kind(),
+                    PortErrorKind::Unavailable,
+                    "a poll before the reaper marks the run reads the unfinished end"
+                ),
+            }
+            polls += 1;
+            assert!(polls < roles::BOUND, "the reaper marks the run reaped");
+            thread::sleep(PACE);
+        };
+        assert_eq!(
+            end,
+            RunPoll::Ended(RunEnd::Stopped),
+            "a poll behind the reaper's collection reads the run's end"
+        );
+        UNKILLABLE.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_stop_read_with_the_kill_owed_leaves_the_result_of_a_stop_ahead_of_the_kill() {
+        let (hand, handed) = mpsc::channel();
+        let run = Run::start(&roles::lingering(Duration::ZERO), hand).expect("the shell starts");
+        run.close(RunEnd::Stopped);
+        run.abandon();
+        let mut late = handed
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("the run hands its child over");
+        assert!(
+            late.kill,
+            "a run that sent no kill hands its child over with the kill owed"
+        );
+        assert!(
+            late.settle(Ok(Status::Stopped)),
+            "a stop status takes the entry out of the reaper"
+        );
+        for call in ["poll", "stop"] {
+            let run = Arc::clone(&run);
+            let read = roles::guarded("a later call", move || match call {
+                "poll" => run.poll().map(|_| ()),
+                _ => run.end(RunEnd::Stopped),
+            });
+            assert!(
+                matches!(&read, Err(error) if error.kind() == PortErrorKind::Unavailable
+                    && error.detail() == AHEAD),
+                "a later {call} reads that the stop came ahead of the kill: {read:?}"
+            );
+        }
+        let status = roles::guarded("the collection", move || {
+            late.child.kill().expect("the case kills the child");
+            late.child.wait().expect("the case collects the child")
+        });
+        assert_eq!(
+            status.signal(),
+            Some(9),
+            "the child ran on unkilled until the case's kill"
+        );
+    }
 
     #[test]
     fn a_stop_behind_the_kill_leaves_the_reaper_with_a_final_result_that_later_calls_read() {
