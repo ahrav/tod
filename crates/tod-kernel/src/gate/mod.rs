@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use tod_core::ports::record_store::{Record, Versioned};
-use tod_core::records::{CompartmentId, CorrelationId, Key, Note, Scope, ScopeId, Task, TaskId};
+use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
+use tod_core::records::{
+    ClaimState, CompartmentId, CorrelationId, DestinationId, Key, Note, Scope, ScopeId, Task,
+    TaskId, TaskState,
+};
 use tod_core::verbs::{ChangeRequest, Lease, NOTE_CHAIN_DEPTH};
 
 use crate::{DenialKind, Kernel, KernelError, Plan};
@@ -9,11 +12,49 @@ use crate::{DenialKind, Kernel, KernelError, Plan};
 const DENIED: KernelError = KernelError::Denied(DenialKind::Read);
 
 /// `admitted` records the greatest citation depth at which the pass admitted each source. `rows` records the
-/// key and store version of every row the pass read, `None` for a key it found absent.
+/// key and store version of every row the pass read, `None` for a key it found absent. `exposed` and `private`
+/// are the facts the closure owes the actor's task: an event or a flagged claim, and a row of a compartment
+/// other than the task's own.
 #[derive(Default)]
 struct Pass {
     admitted: BTreeMap<Key, usize>,
     rows: Vec<(Key, Option<u64>)>,
+    exposed: bool,
+    private: bool,
+}
+
+/// A judged read: the served record, and the actor's task row with its store version.
+struct Served {
+    record: Record,
+    task: Task,
+    version: u64,
+}
+
+/// The gate's answer to a send: `Allow` with the scope chain the mark guards, `Block` where a scope of the chain
+/// lacks the destination or the chain cannot be resolved, and `Defer` where the task row holds both facts.
+pub(crate) enum Admission {
+    Allow(Vec<(Scope, u64)>),
+    Block,
+    Defer,
+}
+
+/// The admission of a send to `to` by `task`, whose scope chain is `chain`, `None` for a chain that cannot be
+/// resolved. A block is judged first, so an answer that is both reads as a block.
+pub(crate) fn admission(
+    chain: Option<Vec<(Scope, u64)>>,
+    task: &Task,
+    to: &DestinationId,
+) -> Admission {
+    let granted = chain.filter(|chain| {
+        chain
+            .iter()
+            .all(|(scope, _)| scope.authority.can_publish(to))
+    });
+    match granted {
+        None => Admission::Block,
+        Some(_) if task.exposed && task.read_private => Admission::Defer,
+        Some(chain) => Admission::Allow(chain),
+    }
 }
 
 /// The chain's effective read set is the intersection of its scopes' read sets.
@@ -21,6 +62,22 @@ pub(crate) fn chain_reads(chain: &[(Scope, u64)], compartment: CompartmentId) ->
     chain
         .iter()
         .all(|(scope, _)| scope.authority.can_read(compartment))
+}
+
+/// `true` for a claim with `untrusted_origin` set that is not `Verified` and stands in a scope other than
+/// `reader`, the scope of the actor's task.
+fn flagged_elsewhere(record: &Record, reader: ScopeId) -> bool {
+    matches!(record, Record::Claim(claim)
+        if claim.untrusted_origin && claim.state != ClaimState::Verified && claim.scope != reader)
+}
+
+/// `true` for a record that makes its reader exposed: an event, or a claim with `untrusted_origin` set.
+fn untrusted(record: &Record) -> bool {
+    match record {
+        Record::Event(_) => true,
+        Record::Claim(claim) => claim.untrusted_origin,
+        _ => false,
+    }
 }
 
 /// The compartment field that every record carries among its four common fields.
@@ -40,44 +97,98 @@ fn compartment(record: &Record) -> CompartmentId {
     }
 }
 
+/// The actor of a read: its task's scope chain, its task's scope and its task's compartment.
+struct Reader<'a> {
+    chain: &'a [(Scope, u64)],
+    scope: ScopeId,
+    home: CompartmentId,
+}
+
+impl Reader<'_> {
+    /// Takes `record` into the read's closure: a row outside the effective read set and a flagged claim of
+    /// another scope deny the read, and every other row adds the facts it owes to `pass`.
+    fn admit(&self, record: &Record, pass: &mut Pass) -> Result<(), KernelError> {
+        let at = compartment(record);
+        if !chain_reads(self.chain, at) || flagged_elsewhere(record, self.scope) {
+            return Err(DENIED);
+        }
+        pass.exposed |= untrusted(record);
+        pass.private |= at != self.home;
+        Ok(())
+    }
+}
+
 impl Kernel {
     /// The effective read set is the intersection of the read sets of the scope chain from the task's scope
     /// to the root. Admission requires that set to include the requested record's compartment and, for a
     /// note, every cited record's compartment, with every citation path within `NOTE_CHAIN_DEPTH` citations.
-    /// A missing task, scope chain, requested row or cited row denies the read. After a pass that admits or
-    /// denies, `read` compares each recorded version with the store's current one, so the answer rests on
-    /// rows that held their values at one instant; a mismatch starts a fresh pass, and after `ATTEMPTS`
-    /// passes that meet one `read` returns `Contended`.
+    /// A claim with `untrusted_origin` set that is not `Verified` and stands in a scope other than the task's
+    /// denies the read, as the requested row and as a cited one. A missing task, scope chain, requested row or
+    /// cited row denies the read. After a pass that admits or denies, `read` compares each recorded version
+    /// with the store's current one, so the answer rests on rows that held their values at one instant; a
+    /// mismatch starts a fresh pass.
+    ///
+    /// The closure of a served record is the record and every row its citation walk loads. Where the closure
+    /// holds an event or a claim with `untrusted_origin` set, the task row owes `exposed`; where a closure row's
+    /// compartment differs from the task's, it owes `read_private`. A fact the row lacks is committed in one
+    /// unfenced put of the task row under the version the pass read, before the record is returned, so a lost
+    /// lease stops no fact commit. A conflict of that put starts a fresh pass, and after `ATTEMPTS` passes that
+    /// meet a moved row or a conflict `read` returns `Contended`; any other failure of the put returns
+    /// `Unavailable` and serves nothing.
     pub fn read(&self, actor: TaskId, key: &Key) -> Result<Record, KernelError> {
-        self.attempt(|| {
+        let served = self.attempt(|| {
             let mut pass = Pass::default();
             let judged = self.read_pass(actor, key, &mut pass);
             let decided = judged.is_ok() || judged.as_ref().err() == Some(&DENIED);
             if decided && !self.unchanged(&pass.rows)? {
                 return Ok(Plan::Retry);
             }
-            judged.map(Plan::Done)
-        })
+            let Served {
+                record,
+                mut task,
+                version,
+            } = judged?;
+            let owed = (pass.exposed && !task.exposed) || (pass.private && !task.read_private);
+            if !owed {
+                return Ok(Plan::Done(record));
+            }
+            task.exposed |= pass.exposed;
+            task.read_private |= pass.private;
+            let put = Transaction::new().put(Record::Task(task), Expect::Version(version));
+            Ok(Plan::Commit(put, record))
+        });
+        // The fact commit is the one commit of `read`, a single unfenced put, so a refusal of it other than a
+        // conflict is a failed store.
+        match served {
+            Err(KernelError::LeaseLost | KernelError::TooLarge) => Err(KernelError::Unavailable),
+            other => other,
+        }
     }
 
-    fn read_pass(&self, actor: TaskId, key: &Key, pass: &mut Pass) -> Result<Record, KernelError> {
+    fn read_pass(&self, actor: TaskId, key: &Key, pass: &mut Pass) -> Result<Served, KernelError> {
         let task_key = Key::Task(actor);
         let task = self.load::<Task>(&task_key)?;
         pass.rows
             .push((task_key, task.as_ref().map(|(_, version)| *version)));
-        let (task, _) = task.ok_or(DENIED)?;
+        let (task, version) = task.ok_or(DENIED)?;
         let chain = self
             .scope_chain(task.scope, &mut pass.rows)?
             .ok_or(DENIED)?;
-        let readable = |compartment: CompartmentId| chain_reads(&chain, compartment);
+        let reader = Reader {
+            chain: &chain,
+            scope: task.scope,
+            home: task.compartment,
+        };
         let record = self.read_row(key, pass)?;
-        if !readable(compartment(&record)) {
-            return Err(DENIED);
-        }
+        reader.admit(&record, pass)?;
         if let Record::Note(note) = &record {
-            self.check_cited(note, 1, &readable, pass)?;
+            self.check_cited(note, 1, &reader, pass)?;
         }
-        Ok(record)
+        Ok(Served {
+            record,
+            task,
+            version,
+        })
     }
 
     fn read_row(&self, key: &Key, pass: &mut Pass) -> Result<Record, KernelError> {
@@ -94,7 +205,7 @@ impl Kernel {
         &self,
         note: &Note,
         depth: usize,
-        readable: &impl Fn(CompartmentId) -> bool,
+        reader: &Reader<'_>,
         pass: &mut Pass,
     ) -> Result<(), KernelError> {
         for source in &note.sources {
@@ -109,11 +220,9 @@ impl Kernel {
                 continue;
             }
             let cited = self.read_row(source, pass)?;
-            if !readable(compartment(&cited)) {
-                return Err(DENIED);
-            }
+            reader.admit(&cited, pass)?;
             if let Record::Note(next) = &cited {
-                self.check_cited(next, depth + 1, readable, pass)?;
+                self.check_cited(next, depth + 1, reader, pass)?;
             }
             pass.admitted.insert(source.clone(), depth);
         }
@@ -147,17 +256,25 @@ impl Kernel {
     }
 }
 
-#[expect(
-    unused_variables,
-    reason = "propose_change stays NotBuilt through the reference kernel and reads no parameter"
-)]
 impl Kernel {
-    /// A run's one path to ask for a change to a scope or a judge record.
+    /// A run's one path to ask for a change to a scope or a judge record. It refuses an absent task with
+    /// `NotFound`, a cancelled task with `TaskCancelled`, a lease the fence refuses with `NotLeased` or
+    /// `LeaseLost`, a task that is not `Running` with `IllegalTransition`, and every other request with
+    /// `Denied(Oversight)`, whatever its target and payload. It reads neither and writes nothing.
     pub fn propose_change(
         &self,
         lease: &Lease,
         request: ChangeRequest,
     ) -> Result<CorrelationId, KernelError> {
-        Err(KernelError::NotBuilt)
+        drop(request);
+        let held = self.fetch::<Task>(Key::Task(lease.task))?;
+        if held.0.state == TaskState::Cancelled {
+            return Err(KernelError::TaskCancelled);
+        }
+        let (task, _) = self.fenced(lease, held)?;
+        if task.state != TaskState::Running {
+            return Err(KernelError::IllegalTransition);
+        }
+        Err(KernelError::Denied(DenialKind::Oversight))
     }
 }
