@@ -17,7 +17,10 @@ producer's retry does. The twins take their draws from a stream of their own, so
 seed is as it was.
 
 The case marks events handled at three points. After the first two calls it handles every stored event, so
-each later repeat and both later twins meet a handled event. At the end it handles every pending event but
-one of each source, so a probe reads `Busy` with a count of one on every seed, and then the rest, for
-`Quiet`. Each probe compares the answer's position and failure with the stored cursor, and each call's
-returned ids must name the events of its new deliveries in order.
+each later repeat and both later twins meet a handled event. After the calls on the second wave it handles
+every pending event but one of each source, so a probe reads `Busy` with a count of one on every seed. That
+point stands ahead of the last wave because every snapshot behind the largest arrival decodes its 65,280
+subjects: with the point at the end the binary took 3.73 s at seed 0 in a debug build, and 2.94 s to 2.96 s
+with it here. At the end the case handles the rest, for `Quiet`. Each probe compares the answer's position
+and failure with the stored cursor, and each call's returned ids must name the events of its new deliveries
+in order.

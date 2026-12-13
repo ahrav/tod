@@ -302,7 +302,7 @@ impl Burst {
         self.consumed[side] = from + taken;
         self.checked[side] = Some(self.clock);
         self.duplicates += outcome.duplicates;
-        self.check(&site);
+        self.check(&site, &snapshot);
         for side in 0..2 {
             self.probe(side);
         }
@@ -311,8 +311,7 @@ impl Burst {
 
     /// `check` requires a one-to-one correspondence between stored events and distinct deliveries through each
     /// source's stored cursor.
-    fn check(&mut self, site: &str) {
-        let snapshot = self.watch.view();
+    fn check(&mut self, site: &str, snapshot: &Snapshot) {
         let (mut count, mut repeats) = (0, 0);
         for source in &self.plan.sources {
             let (stored, _) = cursor(&self.watch.records, source);
@@ -324,7 +323,7 @@ impl Burst {
             count += firsts.len();
             for arrival in firsts {
                 let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
-                let found: Vec<&Event> = events(&snapshot)
+                let found: Vec<&Event> = events(snapshot)
                     .filter(|event| event.delivery_id == delivery)
                     .collect();
                 let [event] = found[..] else {
@@ -350,7 +349,7 @@ impl Burst {
                 assert_eq!(event.created_at, Timestamp::from_millis(made), "{site}");
             }
         }
-        let stored = events(&snapshot).count();
+        let stored = events(snapshot).count();
         assert_eq!(
             stored, count,
             "one event per distinct delivery after {site}"
@@ -362,13 +361,13 @@ impl Burst {
         let watch = &self.watch;
         watch.with(|books| {
             payloads(
-                &snapshot,
+                snapshot,
                 &books.ledger,
                 &watch.blobs,
                 &watch.compartments,
                 site,
             );
-            books.oracle.judge(&snapshot, site);
+            books.oracle.judge(snapshot, site);
         });
     }
 
@@ -544,6 +543,14 @@ pub fn run(test: &str) {
     assert_eq!(taken, third, "the call with max above 30 consumes {third}");
     burst.call(0, LARGE);
     burst.call(1, LARGE);
+    burst.handle(true);
+    for side in 0..2 {
+        let source = &burst.plan.sources[side];
+        let left = burst.created.keys().filter(|key| key.0 == *source);
+        let left = left.filter(|key| !burst.handled.contains(key)).count();
+        assert_eq!(left, 1, "one event of {source:?} stays pending");
+        burst.probe(side);
+    }
     burst.produce(test, 2);
     let stored = burst.created.len();
     let taken = burst.call(0, LARGE);
@@ -556,14 +563,6 @@ pub fn run(test: &str) {
         burst.duplicates, repeats,
         "every repeat was taken in as a duplicate"
     );
-    burst.handle(true);
-    for side in 0..2 {
-        let source = &burst.plan.sources[side];
-        let left = burst.created.keys().filter(|key| key.0 == *source);
-        let left = left.filter(|key| !burst.handled.contains(key)).count();
-        assert_eq!(left, 1, "one event of {source:?} stays pending");
-        burst.probe(side);
-    }
     burst.handle(false);
     for side in 0..2 {
         burst.probe(side);
