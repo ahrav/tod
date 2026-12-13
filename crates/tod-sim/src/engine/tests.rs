@@ -3097,6 +3097,25 @@ mod acks {
         assert!(acks.answered(B, &source(0), Some(4), Some(4)));
     }
 
+    /// A pending position ends with its slot's verb. A loss at 4 and a peer whose intake committed through 4:
+    /// while the peer's verb runs, its pending ack covers the loss and the retry counts nothing; once the verb
+    /// ended with no ack, the retry at 4 counts.
+    #[test]
+    fn a_pending_position_ends_with_its_verb() {
+        let lost_beside_a_peer = || {
+            let mut acks = Acks::default();
+            acks.committed(A, source(0), 4, 0);
+            assert!(acks.cut(A, 0));
+            acks.committed(C, source(0), 4, 0);
+            acks
+        };
+        let mut running = lost_beside_a_peer();
+        assert!(!running.answered(B, &source(0), Some(4), Some(4)));
+        let mut ended = lost_beside_a_peer();
+        ended.ended(C);
+        assert!(ended.answered(B, &source(0), Some(4), Some(4)));
+    }
+
     /// Two pumps on one source: the outer ack of 2 waits while a nested pump loses its ack of 4. The outer ack
     /// retires nothing past 2; an ack of another source, at the same position, neither counts nor retires the
     /// loss; and a retry at 4 counts once, beside a pending position on the other source.

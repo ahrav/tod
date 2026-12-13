@@ -279,8 +279,8 @@ mod tests {
     use tod_core::ports::intake::COMMIT_BOUND;
 
     use super::{
-        BurstPlan, Hold, KIND_BATCH, KIND_PUSHES, KIND_REPEATS, KIND_SPLIT, PUSHES, Shape, assign,
-        burst, packed,
+        BurstPlan, Hold, KIND_BATCH, KIND_ORIGINAL, KIND_PUSHES, KIND_REPEATS, KIND_SOURCE,
+        KIND_SPLIT, PUSHES, Shape, assign, burst, packed,
     };
     use crate::scenarios::burst::{I1, I5};
     use crate::seed::{Stream, stream};
@@ -387,6 +387,33 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The decisions name every push: one `KIND_SOURCE` for each distinct key with the source it goes to, and
+    /// one `KIND_ORIGINAL` for each repeat with its key, so the trace covers the whole plan.
+    #[test]
+    fn the_decisions_name_the_source_of_every_key_and_the_original_of_every_repeat() {
+        let low = |value: u64| usize::try_from(value & u64::from(u32::MAX)).expect("32 bits fit");
+        let high = |value: u64| usize::try_from(value >> 32).expect("32 bits fit");
+        for (seed, shape, _, plan) in plans() {
+            let of = |kind: u16| {
+                let decisions = plan.decisions.iter();
+                decisions.filter(move |d| d.0 == kind).map(|d| d.1)
+            };
+            let pushes = plan.arrivals.iter();
+            let sources: Vec<(usize, usize)> = pushes
+                .filter(|a| !a.repeat)
+                .map(|a| (a.key, a.source))
+                .collect();
+            let named: Vec<(usize, usize)> = of(KIND_SOURCE).map(|v| (high(v), low(v))).collect();
+            assert_eq!(named, sources, "seed {seed} {shape:?}");
+            let pushes = plan.arrivals.iter();
+            let mut repeats: Vec<usize> = pushes.filter(|a| a.repeat).map(|a| a.key).collect();
+            repeats.sort_unstable();
+            let mut originals: Vec<usize> = of(KIND_ORIGINAL).map(low).collect();
+            originals.sort_unstable();
+            assert_eq!(originals, repeats, "seed {seed} {shape:?}");
         }
     }
 
