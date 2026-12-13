@@ -306,6 +306,33 @@ impl World {
             || self.host.intake().acked(source) < position
     }
 
+    /// Reports repeats within the slice and against its prefix only when every delivery in the slice has a stored event.
+    pub(crate) fn repeats(&self, source: &SourceId, from: u64, to: u64) -> (bool, bool) {
+        let pushes = hold(&self.pushes, "the world's pushes");
+        let log = pushes.get(source).map_or(&[][..], Vec::as_slice);
+        let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+            return (false, false);
+        };
+        let Some(chunk) = log.get(from..to) else {
+            return (false, false);
+        };
+        let store = self.host.record_store();
+        let mut seen = BTreeSet::new();
+        let mut inside = false;
+        for key in chunk {
+            if !seen.insert(key) {
+                inside = true;
+                continue;
+            }
+            let id = DeliveryId::new(source.clone(), key.clone());
+            if stored(store.event_by_delivery(&id)).is_none() {
+                return (false, false);
+            }
+        }
+        let across = log[..from].iter().any(|key| seen.contains(key));
+        (inside, across)
+    }
+
     /// Fills `slot` with a fresh worker whose clock stands `offset` milliseconds from the store clock, and whose
     /// wrappers ask `engine` for their grants.
     ///

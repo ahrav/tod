@@ -13,7 +13,7 @@ use tod_core::verbs::{LEASE_TERM_MS, Lease};
 
 use crate::ports::{Call, Grant, Keys, Method, Outcome, SlotId, Verb};
 use crate::report::Word;
-use crate::seed::{below, cohort, episode_digit};
+use crate::seed::{below, cohort, episode_digit, index};
 
 /// At most this many crashes land in a run, an episode's crash among them.
 pub const MAX_CRASHES: u32 = 3;
@@ -171,6 +171,18 @@ pub struct Profile {
     pub all_words: bool,
 }
 
+impl Profile {
+    /// The words a run at `seed` enables: all five under `all_words`, else the cohort's.
+    #[must_use]
+    pub fn words(&self, seed: u64) -> &'static [Word] {
+        if self.all_words {
+            &ALL_WORDS
+        } else {
+            COHORTS[usize::from(cohort(seed))]
+        }
+    }
+}
+
 /// The lease of the verb in flight, with the stored values of its task as the engine read them before the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Holder<'a> {
@@ -269,10 +281,6 @@ const fn packed(status: u64, payload: u64) -> u64 {
     (status << 48) | (payload & 0xffff_ffff_ffff)
 }
 
-fn index(value: u64) -> usize {
-    usize::try_from(value).expect("a draw below a small bound fits in usize")
-}
-
 /// # Panics
 ///
 /// Where `index` does not fit in `u16`.
@@ -330,11 +338,7 @@ impl FaultPlan {
         let listed = profile.episodes.iter().all(|n| (1..=4).contains(n));
         assert!(listed, "a profile lists episodes 1 to 4 alone");
         let cohort = cohort(seed);
-        let words = if profile.all_words {
-            &ALL_WORDS[..]
-        } else {
-            COHORTS[usize::from(cohort)]
-        };
+        let words = profile.words(seed);
         let episode = Episode::of_digit(episode_digit(seed))
             .filter(|episode| cohort != 0 && profile.episodes.contains(&episode.number()));
         let rate = RATE_DENOMINATORS[index(below(&fault, width(RATE_DENOMINATORS.len())))];
@@ -387,8 +391,8 @@ impl FaultPlan {
     }
 
     /// Records a word whose fault, or whose role action, changed an event: the engine passes each word a role
-    /// step reports, and `Word::Reorder` for an ordered nested step, `Order::Step` or `Order::Claim`, that
-    /// changed one.
+    /// step reports, `Word::Reorder` for an ordered nested step, `Order::Step` or `Order::Claim`, that changed
+    /// one, and `Word::Duplicate` for an applied `intake` commit whose consumed deliveries repeat a key.
     pub fn land(&mut self, word: Word) {
         self.landed.insert(word);
     }

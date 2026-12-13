@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use tod_core::ports::entropy::InMemoryEntropy;
+use tod_core::ports::intake::COMMIT_BOUND;
 use tod_core::ports::record_store::{CommitError, Record, RecordKind, RecordStore, Versioned};
 use tod_core::predicates::{
     Concern, ExpectedWork, RecordDiff, Snapshot, Tally, check_end, check_state, check_step, i5_e,
@@ -61,13 +62,26 @@ pub mod witness {
     pub const ROW_13_DISPATCH: &str = "row13.dispatch";
     pub const ROW_14: &str = "row14";
     pub const EPISODE_3: &str = "episode3";
+    /// Episode 4's lost answer, counted at the port call where the fault plan fires it.
+    pub const EPISODE_4: &str = "episode4";
     pub const NESTED_COMMIT: &str = "fault.nested_commit";
     pub const APPLIED_UNAVAILABLE: &str = "fault.applied_unavailable";
     pub const CRASH_AFTER_COMMIT: &str = "fault.crash_after_commit";
+    /// The slot crashes after its `intake` commit applies and before it acknowledges the source.
+    pub const CRASH_BEFORE_ACK: &str = "fault.crash_before_ack";
     pub const FAILED_STORE_READ: &str = "fault.failed_store_read";
+    pub const FAILED_INTAKE_STORE_READ: &str = "fault.failed_store_read.intake";
     pub const FAILED_SOURCE_READ: &str = "fault.failed_source_read";
     pub const FAILED_ACK: &str = "fault.failed_ack";
     pub const ACK_AGAIN: &str = "fault.ack_again";
+    /// An `intake` commit that moved its cursor after an earlier commit of the same verb took exactly
+    /// `COMMIT_BOUND` deliveries out of a backlog of more than `COMMIT_BOUND` at its read; counted once a verb.
+    pub const SPLIT_READ: &str = "workload.split_read";
+    /// An applied `intake` commit whose consumed deliveries repeat a key among themselves, one count a commit.
+    pub const REPEAT_INSIDE: &str = "workload.repeat_read.inside";
+    /// An applied `intake` commit that consumed a delivery whose key a push ahead of its read holds, one count a
+    /// commit.
+    pub const REPEAT_ACROSS: &str = "workload.repeat_read.across";
 }
 
 /// The verb in flight of a slot, recorded at its start mark and cleared at its end mark.
@@ -80,6 +94,85 @@ struct Flight {
     commit_attempts: u32,
     /// The lease's token differed from its task's stored token at the start mark.
     stale: bool,
+    /// For an `intake`, its source's stored position at the start mark.
+    stored: Option<u64>,
+    /// `true` once an applied commit of this `intake` moved its cursor by exactly `COMMIT_BOUND` deliveries.
+    full: bool,
+    /// `true` once this `intake` counted `SPLIT_READ`.
+    split: bool,
+    /// For an `intake`, the deliveries its source held past the stored cursor at its last source read.
+    backlog: u64,
+}
+
+/// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
+/// position whose acknowledgement a fault lost and that no later acknowledgement has covered; `pending` holds,
+/// per slot, the source and the position that its `intake` committed past the adapter's acknowledged position
+/// and has yet to acknowledge; `refused` holds each slot whose `ack` in flight was granted `FailBefore` or
+/// `Crash`, from that grant until the engine applies it.
+#[derive(Default)]
+struct Acks {
+    lost: BTreeMap<SourceId, BTreeSet<u64>>,
+    pending: BTreeMap<SlotId, (SourceId, u64)>,
+    refused: BTreeSet<SlotId>,
+}
+
+impl Acks {
+    /// `slot`'s `intake` commit moved `source`'s cursor to `position` while the adapter acknowledged through
+    /// `acked`: the position is pending for the slot where it lies past `acked`.
+    fn committed(&mut self, slot: SlotId, source: SourceId, position: u64, acked: u64) {
+        self.pending.remove(&slot);
+        if position > acked {
+            self.pending.insert(slot, (source, position));
+        }
+    }
+
+    /// A fault cut or refused `slot`'s acknowledgement, or applied its commit and reported it unavailable:
+    /// `cut` records the slot's pending position as lost where it lies past `acked`, and returns whether it did.
+    fn cut(&mut self, slot: SlotId, acked: u64) -> bool {
+        let Some((source, position)) = self.pending.remove(&slot) else {
+            return false;
+        };
+        let lost = position > acked;
+        if lost {
+            self.lost.entry(source).or_default().insert(position);
+        }
+        lost
+    }
+
+    /// `slot`'s acknowledgement of `source` returned; `moved` holds the adapter's new position if it advanced.
+    /// `answered` retires the lost positions of `source` through the new position, and returns `true` where it
+    /// retired at least one, the new position is at or below the position stored at the `intake`'s start mark
+    /// (`held`), and no other slot's `intake` of the source holds a pending position at or past the highest
+    /// retired one. A `FailBefore` or `Crash` grant disqualifies a peer's pending position from the coverage
+    /// check.
+    fn answered(
+        &mut self,
+        slot: SlotId,
+        source: &SourceId,
+        moved: Option<u64>,
+        held: Option<u64>,
+    ) -> bool {
+        self.pending.remove(&slot);
+        let (Some(now), Some(lost)) = (moved, self.lost.get_mut(source)) else {
+            return false;
+        };
+        let retired = lost.iter().copied().filter(|at| *at <= now).max();
+        lost.retain(|at| *at > now);
+        let Some(highest) = retired else {
+            return false;
+        };
+        let peer = self.pending.iter().any(|(peer, (pending, at))| {
+            !self.refused.contains(peer) && pending == source && *at >= highest
+        });
+        held.is_some_and(|held| now <= held) && !peer
+    }
+
+    /// `ended` runs at the end mark of `slot`'s verb: the slot's next verb starts with an empty pending position
+    /// and outside `refused`.
+    fn ended(&mut self, slot: SlotId) {
+        self.pending.remove(&slot);
+        self.refused.remove(&slot);
+    }
 }
 
 /// Episode 2's watch over the stale holder's verb, from the other slot's claim to the verb's end.
@@ -118,7 +211,7 @@ struct Core {
     committed: Vec<bool>,
     /// Per slot, the source positions its pending call may move: stored for a commit, acknowledged for an `ack`.
     positions: Vec<Vec<(SourceId, u64)>>,
-    lost_acks: BTreeSet<SourceId>,
+    acks: Acks,
     /// `predecessors` records the prior task holder for each slot's pending claim.
     predecessors: Vec<Option<WorkerId>>,
     /// `live_cancels[slot]` flags a pending commit that puts the marked `CancelTask` target while the store holds
@@ -141,6 +234,8 @@ struct Core {
     changes: u64,
     /// Whether this round and the last completed round changed a record version.
     round: (bool, Option<bool>),
+    /// `probed_failures` counts `IntakeHealth` completions whose source cursor still holds a `last_failure` at completion.
+    probed_failures: u64,
 }
 
 impl Core {
@@ -193,6 +288,10 @@ pub(crate) type TestCheck = Box<dyn Fn(Option<&Snapshot>, &Snapshot, u64) -> Tal
 #[cfg(test)]
 pub(crate) type TestWatch = Box<dyn Fn(SlotId, &Call, &Outcome, &[SlotId]) + Send + Sync>;
 
+/// A unit test's grant in place of the fault plan's at a port call, where it returns one.
+#[cfg(test)]
+pub(crate) type TestForce = Box<dyn Fn(SlotId, &Call) -> Option<Grant> + Send + Sync>;
+
 /// A unit test's view of each grant that `before` returns to a call of the fault plan's answer.
 #[cfg(test)]
 pub(crate) type TestGrant = Box<dyn Fn(SlotId, &Call, Grant) + Send + Sync>;
@@ -219,6 +318,8 @@ pub(crate) struct Hooks {
     /// The answer of episode 2's claim, in place of the kernel's.
     #[cfg(test)]
     pub(crate) ordered_claim: Option<tod_kernel::KernelError>,
+    #[cfg(test)]
+    pub(crate) forced: Option<TestForce>,
     /// Counts every snapshot that the world builds, for the oracle or for a role.
     #[cfg(test)]
     pub(crate) built: Option<Arc<AtomicU64>>,
@@ -287,16 +388,20 @@ fn banner(case: &str, seed: u64) {
     eprintln!("tod-sim: case {case} seed {seed}");
 }
 
-fn text(payload: &(dyn Any + Send)) -> String {
-    payload.downcast_ref::<&str>().map_or_else(
-        || {
-            payload
-                .downcast_ref::<String>()
-                .cloned()
-                .unwrap_or_else(|| "a panic payload that is not text".to_owned())
-        },
-        |text| (*text).to_owned(),
-    )
+/// The text of a caught panic's payload, which `panic_text` takes: a `&str` or `String` payload as it is, else a
+/// fixed sentence. A text payload is dropped, and every other is leaked, since another type's destructor can
+/// panic outside the catch.
+pub(crate) fn panic_text(payload: Box<dyn Any + Send>) -> String {
+    let text = if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        std::mem::forget(payload);
+        return "a panic payload that is not text".to_owned();
+    };
+    drop(payload);
+    text
 }
 
 /// Runs `scenario` as case `case` at `seed` and returns its report. The first failure ends the run, and a panic
@@ -325,6 +430,7 @@ pub(crate) fn execute(
 ) -> (Report, Weak<Run>) {
     let Scenario {
         slots,
+        decisions,
         fixture,
         arrivals,
         expected,
@@ -345,7 +451,7 @@ pub(crate) fn execute(
     let planned_bound = crate::liveness::bound(&expected, arrivals.len(), sources.len());
     let words = plan.enabled().clone();
     let n = slots.len();
-    let core = Core {
+    let mut core = Core {
         plan,
         report: Report::new(case, seed),
         evidence: Vec::with_capacity(n),
@@ -360,7 +466,7 @@ pub(crate) fn execute(
         grants: vec![Grant::Proceed; n],
         committed: vec![false; n],
         positions: vec![Vec::new(); n],
-        lost_acks: BTreeSet::new(),
+        acks: Acks::default(),
         predecessors: vec![None; n],
         live_cancels: vec![false; n],
         new_intents: vec![Vec::new(); n],
@@ -374,7 +480,11 @@ pub(crate) fn execute(
         effects: 0,
         changes: 0,
         round: (false, None),
+        probed_failures: 0,
     };
+    for (kind, value) in decisions {
+        core.record(None, kind, value);
+    }
     let run = Arc::new(Run {
         local: AtomicU32::new(0),
         core: Mutex::new(core),
@@ -408,19 +518,13 @@ pub(crate) fn execute(
         run.drive(slots, streams.workloads, words);
     });
     if let Err(payload) = driven {
-        let detail = text(payload.as_ref());
+        let detail = panic_text(payload);
         let id = if detail == DEAD_SLOT_PANIC {
             FailureId::DeadSlotBound
         } else {
             FailureId::Panic
         };
         run.fail(Failure { id, detail });
-        // The handler leaks non-text payloads because their destructors could panic outside the catch.
-        if payload.is::<&str>() || payload.is::<String>() {
-            drop(payload);
-        } else {
-            std::mem::forget(payload);
-        }
     }
     let report = run.finish();
     let weak = Arc::downgrade(&run);
@@ -469,6 +573,10 @@ impl Run {
 
     pub(crate) fn applied(&self) -> u64 {
         self.applied.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn probed_failures(&self) -> u64 {
+        self.core().probed_failures
     }
 
     pub(crate) fn fail(&self, failure: Failure) {
@@ -645,6 +753,19 @@ impl Run {
         drop(core);
         self.put(slot, seat);
         did
+    }
+
+    /// The ordinals of the scenario's arrivals that the engine has not pushed, in the scenario's order.
+    pub(crate) fn held_arrivals(&self) -> Vec<usize> {
+        let arrivals = hold(&self.arrivals, ARRIVALS);
+        (0..arrivals.len())
+            .filter(|&at| arrivals[at].is_some())
+            .collect()
+    }
+
+    /// The stored position of `source`'s cursor, 0 where the store holds no cursor of it.
+    fn stored_position(&self, source: &SourceId) -> u64 {
+        crate::roles::intake::cursor(&self.world, source).map_or(0, |cursor| cursor.position.get())
     }
 
     /// Pushes each held arrival whose condition holds, in the scenario's order, and returns how many it
@@ -934,39 +1055,75 @@ impl Run {
         });
     }
 
-    fn granted(core: &mut Core, slot: SlotId, call: &Call, grant: Grant) {
+    /// One applied `intake` commit of `slot` moved its cursor by `consumed` deliveries; `repeats` tells whether
+    /// those deliveries repeat a key among themselves and whether one repeats a key pushed ahead of the read.
+    /// Either repeat lands `duplicate` and counts `REPEAT_INSIDE` or `REPEAT_ACROSS`. A commit that moved the
+    /// cursor after an earlier commit of the verb took exactly `COMMIT_BOUND` out of a larger backlog counts
+    /// `SPLIT_READ`, once for the verb.
+    fn consumed(core: &mut Core, slot: SlotId, consumed: u64, repeats: (bool, bool)) {
+        let (inside, across) = repeats;
+        if inside {
+            core.count(witness::REPEAT_INSIDE);
+        }
+        if across {
+            core.count(witness::REPEAT_ACROSS);
+        }
+        if inside || across {
+            core.plan.land(Word::Duplicate);
+        }
+        let bound = u64::try_from(COMMIT_BOUND).unwrap_or(u64::MAX);
+        let Some(flight) = core.flights.get_mut(&slot) else {
+            return;
+        };
+        let split = consumed > 0 && flight.full && !flight.split;
+        flight.split |= split;
+        flight.full |= consumed == bound && flight.backlog > bound;
+        if split {
+            core.count(witness::SPLIT_READ);
+        }
+    }
+
+    fn granted(
+        core: &mut Core,
+        slot: SlotId,
+        call: &Call,
+        grant: Grant,
+        positions: &[(SourceId, u64)],
+    ) {
         let at = slot_index(slot);
         let after_commit = std::mem::replace(&mut core.committed[at], false);
         core.grants[at] = grant;
+        core.acks.refused.remove(&slot);
         core.plan.use_grant(slot, call.method, grant);
         if call.method == Method::Commit
             && let Some(flight) = core.flights.get_mut(&slot)
         {
             flight.commit_attempts = flight.commit_attempts.saturating_add(1);
         }
-        let source = match &call.keys {
-            Keys::Source(source) => Some(source.clone()),
-            _ => None,
-        };
+        let acked = positions.first().map_or(0, |(_, acked)| *acked);
         match (grant, call.method) {
             (Grant::Crash, method) => {
                 core.crashed.extend(core.workers[at]);
                 if after_commit {
                     core.count(witness::CRASH_AFTER_COMMIT);
                 }
-                if method == Method::Ack {
-                    core.lost_acks.extend(source);
+                if method == Method::Ack && core.acks.cut(slot, acked) && after_commit {
+                    core.count(witness::CRASH_BEFORE_ACK);
                 }
             }
             (Grant::FailBefore, Method::Read) => core.count(witness::FAILED_SOURCE_READ),
             (Grant::FailBefore, Method::Ack) => {
                 core.count(witness::FAILED_ACK);
-                core.lost_acks.extend(source);
+                let _ = core.acks.cut(slot, acked);
             }
             (Grant::FailBefore, method)
                 if method.port() == Port::RecordStore && method != Method::Commit =>
             {
                 core.count(witness::FAILED_STORE_READ);
+                let flight = core.flights.get(&slot);
+                if flight.is_some_and(|flight| matches!(flight.mark.verb, Verb::Intake(_))) {
+                    core.count(witness::FAILED_INTAKE_STORE_READ);
+                }
             }
             _ => {}
         }
@@ -1082,6 +1239,7 @@ impl Run {
             }
         }
         report.words = core.plan.landed().clone();
+        report.enabled_words = core.plan.enabled().clone();
         report.fault_calls = core.spent[0];
         report.liveness_calls = core.spent[1];
         drop(core);
@@ -1329,9 +1487,27 @@ impl Engine for Run {
                 {
                     core.lost_send = Some((*operation, core.workers[at]));
                 }
+                let episode_4 = core.plan.episode() == Some(Episode::LostAnswer);
+                if !fired && core.plan.fired() && episode_4 {
+                    core.count(witness::EPISODE_4);
+                }
                 answer
             }
         };
+        #[cfg(test)]
+        let answer = match self
+            .hooks
+            .forced
+            .as_ref()
+            .and_then(|forced| forced(slot, call))
+        {
+            Some(grant) => Answer { grant, ..answer },
+            None => answer,
+        };
+        // A nested step's `ack` reads `refused`, so the mark stands before `answer.order` runs.
+        if call.method == Method::Ack && matches!(answer.grant, Grant::FailBefore | Grant::Crash) {
+            self.core().acks.refused.insert(slot);
+        }
         if let Some(at) = answer.clock {
             self.move_store(at);
         }
@@ -1346,6 +1522,14 @@ impl Engine for Run {
             return Grant::Crash;
         }
         let positions = self.positions(call);
+        let backlog = match (verb, &call.keys) {
+            (Some(Verb::Intake(_)), Keys::Source(source)) if call.method == Method::Read => {
+                let stored = self.stored_position(source);
+                let pushed = u64::try_from(self.world.pushed_on(source)).unwrap_or(u64::MAX);
+                Some(pushed.saturating_sub(stored))
+            }
+            _ => None,
+        };
         let predecessor = match verb {
             Some(Verb::Claim(task))
                 if call.method == Method::Commit && puts.contains(&Key::Task(*task)) =>
@@ -1380,7 +1564,10 @@ impl Engine for Run {
             seen(slot, call, answer.grant);
         }
         let mut core = self.core();
-        Self::granted(&mut core, slot, call, answer.grant);
+        Self::granted(&mut core, slot, call, answer.grant, &positions);
+        if let (Some(backlog), Some(flight)) = (backlog, core.flights.get_mut(&slot)) {
+            flight.backlog = backlog;
+        }
         core.positions[slot_index(slot)] = positions;
         core.predecessors[slot_index(slot)] = predecessor;
         core.live_cancels[slot_index(slot)] = live_cancel;
@@ -1449,6 +1636,21 @@ impl Engine for Run {
         let lone = intake
             && puts.iter().any(|key| matches!(key, Key::Event(_)))
             && self.scan(RecordKind::Task).is_empty();
+        let intake_host = self.world.host().intake();
+        let facts: Vec<_> = positions
+            .iter()
+            .map(|(source, then)| {
+                let now = self.position(source, call.method);
+                let advance = now.saturating_sub(*then);
+                let repeats = if intake && usize::try_from(advance).is_ok_and(|n| n >= puts.len()) {
+                    self.world.repeats(source, now - advance, now)
+                } else {
+                    (false, false)
+                };
+                let adapter_acked = intake_host.acked(source).get();
+                (source.clone(), now, adapter_acked, advance, repeats)
+            })
+            .collect();
         positions.retain(|(source, then)| {
             if !applied && !acked {
                 return false;
@@ -1483,14 +1685,32 @@ impl Engine for Run {
                 core.count(witness::APPLIED_UNAVAILABLE);
             }
             core.committed[at] = applied;
-            for (source, _) in positions {
+            for _ in positions {
                 if acked {
                     core.count(witness::ROW_1_ACKED);
-                    if core.lost_acks.remove(&source) {
-                        core.count(witness::ACK_AGAIN);
-                    }
                 } else {
                     core.count(witness::ROW_1_STORED);
+                }
+            }
+            for (source, now, adapter_acked, advance, repeats) in facts {
+                let moved = *outcome == Outcome::Done && advance > 0;
+                if call.method == Method::Ack {
+                    let held = core.flights.get(&slot).and_then(|flight| flight.stored);
+                    let again = core
+                        .acks
+                        .answered(slot, &source, moved.then_some(now), held);
+                    if again {
+                        core.count(witness::ACK_AGAIN);
+                    }
+                    continue;
+                }
+                if intake && moved {
+                    core.acks
+                        .committed(slot, source.clone(), now, adapter_acked);
+                    if core.grants[at] == Grant::ApplyAndFail {
+                        let _ = core.acks.cut(slot, adapter_acked);
+                    }
+                    Self::consumed(&mut core, slot, advance, repeats);
                 }
             }
             if lone {
@@ -1570,6 +1790,10 @@ impl Engine for Run {
                 .task(lease.task)
                 .is_none_or(|task| task.fencing_token != lease.token)
         });
+        let position = match verb {
+            Verb::Intake(source) => Some(self.stored_position(source)),
+            _ => None,
+        };
         let mut core = self.core();
         let flight = Flight {
             mark: Mark {
@@ -1582,6 +1806,10 @@ impl Engine for Run {
             opened: Vec::new(),
             commit_attempts: 0,
             stale,
+            stored: position,
+            full: false,
+            split: false,
+            backlog: 0,
         };
         core.flights.insert(slot, flight);
     }
@@ -1603,9 +1831,19 @@ impl Engine for Run {
     }
 
     fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>) {
+        let cursor = |source| crate::roles::intake::cursor(&self.world, source);
+        let failed = |source| cursor(source).is_some_and(|held| held.last_failure.is_some());
+        // A role's hold may wait for the probe of a failed source, so that probe's end counts as a change: the
+        // fault phase asks the slots that idled once more.
+        let probed_failure = matches!(verb, Verb::IntakeHealth(source) if failed(source));
         let last = {
             let mut core = self.core();
+            if probed_failure {
+                core.changed();
+                core.probed_failures = core.probed_failures.wrapping_add(1);
+            }
             core.flights.remove(&slot);
+            core.acks.ended(slot);
             if core
                 .stale
                 .as_ref()

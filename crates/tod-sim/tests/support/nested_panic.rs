@@ -60,6 +60,7 @@ pub(crate) fn nested_panic() -> Scenario {
             vec![Box::new(PanicRole::Poll(source.clone(), inside.clone()))],
             vec![Box::new(PanicRole::Observe(inside))],
         ],
+        decisions: Vec::new(),
         fixture: Fixture {
             sources: vec![FixtureSource {
                 source,
