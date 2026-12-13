@@ -32,8 +32,10 @@ const CASE: &str = "step_commits_with_resume_state";
 pub const TEST: &str = "acceptance::p1::step_commits_with_resume_state::kills_at_three_sites";
 /// The time every fixture record carries and every id is minted at.
 const AT: u64 = 1_700_000_000_000;
-const FIRST_WRITER_CLOCK: u64 = AT + 1_000_000;
-const RESTART_GAP: u64 = 10_000;
+/// A child that plans step `p` starts its host clock at the greater of `WRITER_CLOCK + 10_000 * p` and its floor.
+const WRITER_CLOCK: u64 = AT + 1_000_000;
+/// A restarted child's floor stands this far above the reading the parent confirmed as the stored mark.
+const RESTART_FLOOR: u64 = 2;
 /// The reading parent's host clock, below every reading of a writer.
 const READER_CLOCK: u64 = 1;
 const SITES: [u8; 3] = [1, 2, 3];
@@ -535,20 +537,21 @@ fn open_pass(dir: &Path, clock: &HostClock) -> Connection {
 /// A child: it commits the steps the store lacks up to `planned` without arming, arms the hook of `site` for
 /// the planned commit alone and is killed there. The hook counts every firing of the commit hook, armed or not,
 /// and the child sends the count with each acknowledgement.
+/// A fourth word in `role` specifies the lower bound for the child's host clock.
 fn child(role: &str, seed: u64) -> ! {
     let words: Vec<&str> = role.split(' ').collect();
-    let (site, planned, start) = match words[..] {
-        ["step", site, "1"] => (site, "1", FIRST_WRITER_CLOCK),
-        ["step", site, planned, start] => {
-            (site, planned, start.parse().expect("a writer clock start"))
-        }
+    let (site, planned, floor) = match words[..] {
+        ["step", site, planned] => (site, planned, "0"),
+        ["step", site, planned, floor] => (site, planned, floor),
         _ => panic!("invalid step child role: {role}"),
     };
     let site: u8 = site.parse().expect("a site number");
     let planned: usize = planned.parse().expect("a step number");
+    let floor: u64 = floor.parse().expect("a clock floor");
     let plan = Plan::draw(seed);
     let dir = pass_dir(&harness::child_dir(), site);
-    let next = Arc::new(AtomicU64::new(start));
+    let start = WRITER_CLOCK + 10_000 * u64::try_from(planned).expect("a small step");
+    let next = Arc::new(AtomicU64::new(start.max(floor)));
     let ticks = Arc::clone(&next);
     let clock: HostClock =
         Arc::new(move || Timestamp::from_millis(ticks.fetch_add(1, Ordering::SeqCst)));
@@ -723,10 +726,10 @@ pub fn case() {
             let role = match heard.acked {
                 None => format!("step {site} {planned}"),
                 Some(applied) => {
-                    let start = heard.readings[&applied]
-                        .checked_add(RESTART_GAP)
+                    let floor = heard.readings[&applied]
+                        .checked_add(RESTART_FLOOR)
                         .expect("a later writer time");
-                    format!("step {site} {planned} {start}")
+                    format!("step {site} {planned} {floor}")
                 }
             };
             let child = Child::spawn(TEST, &role, seed, &case);
