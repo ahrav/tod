@@ -60,6 +60,9 @@ a wait row and an effect row at least, the second the cancel set, and every cont
 ahead of its step. In the second run a `register_wait` puts its wait in every run, and the case requires the
 registration rule there and the `commit_step` call rule in the first. By the lead's ruling the case asserts, by
 name, a premise count above zero across the two runs for each predicate and end condition it reaches, save
-`i3_a` and `i3_d`: their premises (a correlated event handled, a wait timed out) some seeds' schedules reach in
-neither run, so for them the case asserts that the first run evaluated them. `i5_e` judges intake probes, which
+`i3_a`, `i3_c`, `i3_d` and `i6_h`: their premises (a correlated event handled, a settled wait in a step, a wait
+timed out, a task entering `Cancelled`) some seeds' schedules reach in neither run, so for them the case asserts
+that the first run evaluated them. `i3_c` and `i6_h` joined that list at the merge of the effect rows' review
+fixes, whose schedules reach neither premise at seeds 111 (`i3_c`) and 108, 142 and 338 (`i6_h`), where the
+run's one cancel lands after its task is `Done`. `i5_e` judges intake probes, which
 the cases of the intake scenario evaluate and no slot of the `tasks` scenario makes, and stays outside the list.

@@ -679,9 +679,10 @@ mod acceptance {
         }
 
         /// Two runs of the seed pass: the drawn shape and `REGISTERING_SHAPE`. Between them each predicate and
-        /// end condition that the `tasks` scenario reaches counts a premise above zero by name, save `i3_a` and
-        /// `i3_d`, whose premises (a correlated event handled, a wait timed out) some seeds' schedules reach in
-        /// neither run and which are evaluated in the first; the `commit_step` call rule is evaluated in the
+        /// end condition that the `tasks` scenario reaches counts a premise above zero by name, save `i3_a`,
+        /// `i3_c`, `i3_d` and `i6_h`, whose premises (a correlated event handled, a settled wait in a step, a
+        /// wait timed out, a task entering `Cancelled`) some seeds' schedules reach in neither run and which are
+        /// evaluated in the first; the `commit_step` call rule is evaluated in the
         /// first run and the registration rule in the second. `i5_e` judges intake
         /// probes, which the cases of the intake scenario evaluate and no slot of this scenario makes. The case
         /// asserts no word, since some seed's schedule reaches none of a word's faults.
@@ -707,9 +708,7 @@ mod acceptance {
                 "i1_a",
                 "i1_b",
                 "i2_a",
-                "i3_c",
                 "i6_c",
-                "i6_h",
                 "end_intake",
                 "end_operations",
                 "end_waits",
@@ -720,7 +719,7 @@ mod acceptance {
                 of(&report) + of(&registering)
             };
             let mut missing: Vec<_> = judged.into_iter().filter(|name| count(name) == 0).collect();
-            let evaluated = ["commit_step", "i3_a", "i3_d"].into_iter();
+            let evaluated = ["commit_step", "i3_a", "i3_c", "i3_d", "i6_h"].into_iter();
             missing.extend(evaluated.filter(|name| !report.premises.contains_key(name)));
             let registration = registering.premises.contains_key("registration");
             missing.extend(["registration"].into_iter().filter(|_| !registration));
