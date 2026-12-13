@@ -20,11 +20,9 @@ mod mix {
         assert_eq!(sum * 300, mix::DISTINCT_BYTES);
     }
 
-    #[test]
-    fn events_and_first_payloads_hash_to_the_pinned_digest() {
-        let events = events(0);
+    fn event_lines(events: &[mix::MixEvent]) -> Vec<u8> {
         let mut input = Vec::new();
-        for event in &events {
+        for event in events {
             let line = format!(
                 "{} {} {} {} {} {} {} {} {}\n",
                 event.compartment,
@@ -39,6 +37,13 @@ mod mix {
             );
             input.extend_from_slice(line.as_bytes());
         }
+        input
+    }
+
+    #[test]
+    fn events_and_first_payloads_hash_to_the_pinned_digest() {
+        let events = events(0);
+        let mut input = event_lines(&events);
         let first = input
             .iter()
             .position(|&byte| byte == b'\n')
@@ -231,6 +236,62 @@ mod mix {
         }
     }
 
+    /// A second event generator supplies the expected byte lengths, FNV-1a folds, and final lines.
+    #[test]
+    fn events_of_five_more_seeds_fold_to_the_second_generators_values() {
+        for (seed, len, fold, last, last_made) in [
+            (
+                1,
+                6_364_529,
+                0x2521_956b_e21c_b219_u64,
+                "0 1 328 916 7 0 28a85d4c-d75b-9f6e-4a1f-69a8076dc7c2 66994 1110",
+                99_998,
+            ),
+            (
+                2,
+                6_364_648,
+                0x02cd_74da_04e0_1456,
+                "1 2 361 1814 6 0 848ad4b7-c10b-85ee-6439-c05bb5bbe755 74999 1281",
+                99_999,
+            ),
+            (
+                3,
+                6_364_856,
+                0xebe7_54c5_ebb0_9a9e,
+                "0 1 496 1136 7 0 17d3d87b-5eb9-e400-4560-2ab19b6a8cf9 74999 518",
+                99_999,
+            ),
+            (
+                4_294_967_296,
+                6_365_825,
+                0x7a8c_a884_23b7_bf17,
+                "3 7 95 492 4 0 c49e0178-309a-7251-06a6-0130f98c33fd 39714 413",
+                99_998,
+            ),
+            (
+                u64::MAX,
+                6_365_386,
+                0xfa00_ca00_828d_ec17,
+                "0 1 132 264 0 1 f5281fae-93ab-0106-363f-2539f9075101 74999 3971",
+                99_999,
+            ),
+        ] {
+            let events = events(seed);
+            let made = events
+                .iter()
+                .position(|event| event.payload == mix::DISTINCT - 1);
+            assert_eq!(made, Some(last_made), "seed {seed}");
+            let input = event_lines(&events);
+            assert_eq!(input.len(), len, "seed {seed}");
+            let text = std::str::from_utf8(&input).expect("the lines are text");
+            assert_eq!(text.lines().last(), Some(last), "seed {seed}");
+            let folded = input.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+            assert_eq!(folded, fold, "seed {seed}");
+        }
+    }
+
     #[test]
     fn the_line_function_takes_only_a_whole_footprint() {
         let full = Footprint {
@@ -393,13 +454,22 @@ mod mix {
                 Some(Error::Root(ErrorKind::NotFound))
             );
             assert!(!root.exists(), "open on an absent root creates nothing");
+            let before = tod_store_sqlite::system_clock();
             let made = stores::create(&root).expect("both stores are made");
+            assert!(
+                made.records.now().expect("the clock reads") >= before,
+                "create passes the system clock"
+            );
             assert_eq!(made.blobs.durability(), Durability::Full);
             assert_eq!(fs::metadata(&root).expect("the root").mode() & 0o777, 0o700);
             drop(made);
             assert!(root.join("records").join("store.db").is_file());
             assert!(root.join("blobs").join("LAYOUT").is_file());
             let opened = stores::open(&root).expect("both stores open again");
+            assert!(
+                opened.records.now().expect("the clock reads") >= before,
+                "open passes the system clock"
+            );
             assert_eq!(opened.blobs.durability(), Durability::Full);
             drop(opened);
             assert_eq!(
