@@ -3140,6 +3140,88 @@ fn a_park_that_lists_the_completion_of_a_witness_wait_it_also_puts_plans_again()
 }
 
 #[test]
+fn a_park_that_lists_the_completion_of_a_witness_it_also_puts_conflicts_on_the_wait() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let correlation = rig.correlation();
+    let early = rig.take_in(arrival("early").with_correlation_id(correlation));
+    let store = Hooked::over(rig.worker_store());
+    let kernel = kernel_on(&rig, store.clone());
+    // After the step finds no wait under the id, a peer commits an open one for the same task.
+    let open = Wait::new(
+        correlation,
+        lease.task,
+        Trigger::CompletionEvent,
+        Timestamp::from_millis(START + 50),
+        CancelRule::WithTask,
+        rig.scope,
+        CompartmentId::of(rig.scope),
+        rig.at(),
+    );
+    store.after_get(Key::Wait(correlation), peer_put(&rig, Record::Wait(open)));
+    let park = Step::new(
+        vec![early],
+        vec![wait_on(correlation, START + 50)],
+        vec![],
+        StepEnd::Park,
+    );
+    let task = rig.task(lease.task);
+    let attempts = store.commit_attempts().len();
+    assert_eq!(
+        kernel.commit_step(&lease, park),
+        Err(KernelError::WrongTask),
+        "the second plan reads the peer's open wait and the listed completion unbound"
+    );
+    assert_eq!(store.ran().after_get, 1, "the peer's put ran");
+    assert_eq!(
+        store.commit_attempts()[attempts..],
+        [Err(CommitError::Conflict(Key::Wait(correlation)))],
+        "the first plan puts the wait it read as absent, and its one commit conflicts there"
+    );
+    assert_eq!(rig.task(lease.task), task, "the task's row stands equal");
+    assert_eq!(rig.wait(correlation).state, WaitState::Open);
+    assert_eq!(rig.event_status(early), EventStatus::Pending);
+}
+
+#[test]
+fn a_finish_that_fills_the_transaction_bound_commits_after_one_read_of_its_scope() {
+    for handled in [TRANSACTION_BOUND - 4, TRANSACTION_BOUND - 3] {
+        let rig = Rig::new();
+        let compartment = CompartmentId::of(rig.scope);
+        let finding = SubjectId::mint(rig.at(), rig.draw()).unwrap();
+        let kind = SubjectKind::new("finding").unwrap();
+        let subject = Subject::new(finding, kind, rig.scope, compartment, rig.at());
+        rig.put(Record::Subject(subject));
+        let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+        let serves = Serves::Finding(finding);
+        let task = Task::new(id, serves, rig.scope, compartment, rig.at());
+        rig.put(Record::Task(task));
+        let lease = rig.kernel.claim(id).unwrap();
+        let events: Vec<EventId> = (0..handled)
+            .map(|n| rig.take_in(arrival(&format!("held-{n}")).with_task(id)))
+            .collect();
+        let store = Hooked::over(rig.worker_store());
+        let kernel = kernel_on(&rig, store.clone());
+        let sizes = Arc::new(Mutex::new(vec![]));
+        let seen = sizes.clone();
+        store.record_commits(move |transaction| locked(&seen).push(transaction.len()));
+        let finish = Step::new(events, vec![], vec![], StepEnd::Finish);
+        assert_eq!(kernel.commit_step(&lease, finish), Ok(()), "{handled}");
+        assert_eq!(
+            *locked(&sizes),
+            [handled + 3],
+            "one commit of the fence, the scope's check, each listed event and the task"
+        );
+        assert_eq!(
+            store.reads(&Key::Scope(rig.scope)),
+            1,
+            "a finish within the bound reads its scope's row once: {handled}"
+        );
+        assert_eq!(rig.task(id).0.state, TaskState::Done);
+    }
+}
+
+#[test]
 fn an_ill_formed_scope_or_lease_grants_nothing() {
     let rig = Rig::new();
     let lease = rig.leased_task("start");
