@@ -2,6 +2,7 @@
 mod peer;
 
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::Record;
@@ -44,6 +45,12 @@ fn roles(role: &str, _seed: u64) -> Part {
             peer.stall();
         }),
         "tidy" => own(tidy),
+        "linger" => own(|peer| {
+            peer.report();
+            peer.checked();
+            peer.drain();
+            peer.stall();
+        }),
         other => panic!("no role is named {other}"),
     }
 }
@@ -150,6 +157,8 @@ fn a_failed_start_leaves_the_id_free() {
     );
     ends_reap_their_child(&host);
     assert_eq!(peer::children(), Vec::new(), "every end reaps its child");
+    stop_holds_the_whole_grace(&host);
+    assert_eq!(peer::children(), Vec::new(), "the kill reaps the child");
     stop_lets_a_peer_exit_at_its_inputs_end(&host);
     assert_eq!(peer::children(), Vec::new(), "the stop reaps the child");
 }
@@ -256,6 +265,35 @@ fn ends_reap_their_child(host: &Host) {
     assert!(
         peer::gone(report.pid),
         "the poll that observes the failed write reaps the child"
+    );
+}
+
+/// When a peer outlives its input, `stop` takes at least `GRACE` to return and the peer has exited by then.
+fn stop_holds_the_whole_grace(host: &Host) {
+    host.0.set_launch(peer::launch(CASE, "linger", 0, GRACE));
+    let run = run_id(8);
+    let report = host.started(run);
+    host.checked(run, 2);
+    let start = Instant::now();
+    let stopped = host.stop(run);
+    let waited = start.elapsed();
+    assert_eq!(
+        stopped,
+        Ok(()),
+        "stop on a peer that outlives its input's end is Ok"
+    );
+    assert!(
+        waited >= GRACE,
+        "stop returns no sooner than the grace of {GRACE:?}: it returned after {waited:?}"
+    );
+    assert!(
+        peer::gone(report.pid),
+        "the kill at the grace's end leaves no process under the peer's id"
+    );
+    assert_eq!(
+        host.poll(run),
+        Ok(RunPoll::Ended(RunEnd::Stopped)),
+        "the run ends as Stopped"
     );
 }
 
