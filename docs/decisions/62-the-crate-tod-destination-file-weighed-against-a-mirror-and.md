@@ -6,8 +6,10 @@ This entry replaces "`tod-blob-fs`; six crates", whose crate count is six: the w
 `publish = false`, and the role "the file destination for tests". It also replaces one statement of "A model
 request is a trace entry whose payload is a manifest blob", that no build of the `tod` binary outside its tests
 compiles `tod-core` and `tod-kernel`: the default feature `destination-file` brings `tod-destination-file`, and
-through it `tod-core`, into the package's normal build, while `tod-kernel` stays a dev-dependency. Every other
-line of the replaced entries stands.
+through it `tod-core`, into the package's normal build, while `tod-kernel` stays a dev-dependency. It replaces
+that entry's statement that the two dev-dependencies `tod-core` and `tod-kernel` serve
+`crates/tod/tests/acceptance.rs` alone: `crates/tod/tests/publisher.rs` uses both as well. Every other line of the
+replaced entries stands.
 
 The workspace gains one crate, `crates/tod-destination-file`: layer `adapter`, `publish = false`,
 `#![forbid(unsafe_code)]`, with `tod-core` as its one dependency. It was weighed against a mirror of the
@@ -22,6 +24,6 @@ crate. Only that test names the dependency. `cargo machete` reads the package's 
 the dependency stands under no ignored list. Cargo's own `unused_dependencies` lint warns on an optional
 dependency that no target of `src/` names, so the package's manifest sets that lint to `allow` under
 `[lints.cargo]`, with a comment that names the test. The lint has no allow for one dependency, so the allow
-covers every dependency of the package; the first adapter that `src/` wires names its crate there, and the allow
-goes with it. The lock file gains the crate's own block and no package
+covers every dependency of the package. The allow goes when a target of `src/` names `tod-destination-file` or
+when that crate leaves the package's normal dependencies. The lock file gains the crate's own block and no package
 from outside the workspace.

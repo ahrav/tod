@@ -69,16 +69,17 @@ struct Target {
 
 impl Target {
     fn new(seed: u64) -> Self {
-        let target = match std::env::var_os("TOD_TEST_DESTINATION") {
+        match std::env::var_os("TOD_TEST_DESTINATION") {
             Some(named) => {
                 let file = PathBuf::from(named);
-                let found = fs::metadata(&file).map(|found| found.is_file());
-                let rule = "TOD_TEST_DESTINATION names a file";
-                let at = std::env::current_dir().expect("the case's working directory");
-                assert!(
-                    matches!(found, Ok(true)),
-                    "{rule}: {file:?} is no file, read from {at:?}"
-                );
+                let found = fs::metadata(&file).ok().filter(fs::Metadata::is_file);
+                let Some(found) = found else {
+                    let at = std::env::current_dir();
+                    let rule = "TOD_TEST_DESTINATION names a file";
+                    panic!("{rule}: {file:?} is no file, read from {at:?}");
+                };
+                let rule = "the destination file holds no byte at the start";
+                assert_eq!(found.len(), 0, "{rule}: {file:?}");
                 Self { file, made: None }
             }
             None => {
@@ -98,11 +99,7 @@ impl Target {
                     made: Some(dir),
                 }
             }
-        };
-        let rule = "the destination file holds no line at the start";
-        let size = fs::metadata(&target.file).map(|found| found.len());
-        assert_eq!(size.ok(), Some(0), "{rule}: {:?}", target.file);
-        target
+        }
     }
 
     fn finish(self) {
@@ -112,26 +109,38 @@ impl Target {
         }
     }
 
-    /// Each non-blank line of the file, parsed with `serde_json` as an object with its five text fields.
+    /// Each line of the file, in a file that is empty or ends with a line end. Each line is parsed with
+    /// `serde_json` as an object with its five text fields, and the line the test builds from them in their order
+    /// equals the line's bytes, so a blank line, a carriage return or a repeated or extra field fails.
     fn lines(&self) -> Vec<Line> {
         let text = fs::read_to_string(&self.file).expect("read the destination file");
-        let lines = text.lines().filter(|line| !line.trim().is_empty());
-        let parsed = lines.map(|line| {
+        let rule = "the destination file ends with a line end";
+        assert!(text.is_empty() || text.ends_with('\n'), "{rule}: {text:?}");
+        let parsed = text.split_terminator('\n').map(|line| {
             let value: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
             let object = value.as_object().expect("a JSON object");
             let text = |name: &str| {
-                object
-                    .get(name)
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
+                let field = object.get(name).and_then(serde_json::Value::as_str);
+                field
+                    .unwrap_or_else(|| panic!("a line with a text {name}: {line}"))
+                    .to_owned()
             };
-            Line {
-                key: text("key").expect("a line with a text key"),
-                destination: text("destination").expect("a line with a text destination"),
-                payload: text("payload").expect("a line with a text payload"),
-                payload_hash: text("payload_hash").expect("a line with a text payload hash"),
-                receipt: text("receipt").expect("a line with a text receipt"),
-            }
+            let parsed = Line {
+                key: text("key"),
+                destination: text("destination"),
+                payload: text("payload"),
+                payload_hash: text("payload_hash"),
+                receipt: text("receipt"),
+            };
+            let built = format!(
+                concat!(
+                    r#"{{"key":"{}","destination":"{}","payload":"{}","#,
+                    r#""payload_hash":"{}","receipt":"{}"}}"#,
+                ),
+                parsed.key, parsed.destination, parsed.payload, parsed.payload_hash, parsed.receipt,
+            );
+            assert_eq!(line, built, "the five fields, each once, in their order");
+            parsed
         });
         parsed.collect()
     }
@@ -321,7 +330,7 @@ impl World {
             fault: Mutex::new(None),
         });
         let mut ports = self.ports.worker().ports();
-        ports.record_store = store.clone();
+        ports.record_store = store;
         ports.destination = destination.clone();
         let draw = self.draws.get() + 1;
         self.draws.set(draw);
@@ -601,9 +610,6 @@ fn unknown_outcomes(world: &World) -> OperationId {
 
 mod publisher {
     use tod_core::ports::entropy::Entropy;
-
-    use std::fs;
-
     use tod_core::records::ContentHash;
 
     use super::{Cut, LOST, World, hex, kill_cut, stream, tod_seed, unknown_outcomes};
@@ -616,9 +622,12 @@ mod publisher {
         } else {
             [Cut::Dispatch, Cut::Reconcile]
         };
+        eprintln!("publisher::uncertain_write: TOD_SEED={seed}, cuts {order:?}");
         let world = World::new(seed);
-        let file = &world.target.file;
-        eprintln!("publisher::uncertain_write: TOD_SEED={seed}, cuts {order:?}, file {file:?}");
+        eprintln!(
+            "publisher::uncertain_write: the file {:?}",
+            world.target.file
+        );
         let first = kill_cut(&world, order[0]);
         let second = kill_cut(&world, order[1]);
         let lost = unknown_outcomes(&world);
@@ -626,10 +635,6 @@ mod publisher {
             world.assert_confirmed(id);
         }
 
-        let text = fs::read_to_string(file).expect("read the destination file");
-        let whole =
-            text.ends_with('\n') && text.split_terminator('\n').all(|line| !line.is_empty());
-        assert!(whole, "complete lines alone: {text:?}");
         let lines = world.target.lines();
         let keys: Vec<&str> = lines.iter().map(|line| line.key.as_str()).collect();
         let want = [first, second, lost].map(|id| hex(id.as_bytes()));

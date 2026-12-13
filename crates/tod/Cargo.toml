@@ -52,5 +52,6 @@ tod-kernel = { path = "../tod-kernel" }
 
 [lints.cargo]
 # The optional `tod-destination-file` is named only by the wired test under `tests/`, which the feature
-# `destination-file` builds; no target of `src/` names it.
+# `destination-file` builds; no target of `src/` names it. The allow goes when a target of `src/` names it or
+# when it leaves the normal dependencies.
 unused_dependencies = "allow"

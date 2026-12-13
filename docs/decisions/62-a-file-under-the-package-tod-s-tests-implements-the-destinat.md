@@ -8,7 +8,9 @@ label and places the case's faults. That file is test code of its own target and
 `crates/tod/src` holds no `impl` of a port trait.
 
 `publisher::uncertain_write` wires the in-memory ports with the destination replaced by the wrapper, one wrapper
-and one `open` of the file for each worker, so every holder and successor reaches one file. It reads `TOD_SEED`
+and one `open` of the file for each holder, each successor and the last worker, so all of them reach one file.
+The binder that runs intake and bind to make the task stands on the in-memory ports, since neither verb calls
+the destination. It reads `TOD_SEED`
 in the form of the sealed files (decimal, 0 when unset, any other text fails the case) and draws from it, through
 SplitMix64 over the seed and its label, the order of two kill cuts. It reads `TOD_TEST_DESTINATION`: a set value
 names the file the grader made, which the case leaves in place; unset, the case makes a new directory under the
