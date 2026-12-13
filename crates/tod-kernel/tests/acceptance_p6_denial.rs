@@ -498,6 +498,9 @@ fn moved_row(row: &Row, stream: &mut Stream) {
         allowed: allowed.clone(),
     };
     row.assert_read("the stored task", task, &asked, Some(want));
+    let lease = row.claim(task);
+    let operation = row.intend(&lease, &asked);
+    row.assert_denied(&lease, operation);
 
     let swap = row.peer(vec![scope_with(low, false), scope_with(high, true)]);
     let moves = vec![(Key::Scope(row.chain[low]), swap)];
@@ -505,6 +508,11 @@ fn moved_row(row: &Row, stream: &mut Stream) {
     let want = Denial::Publish { scope, allowed };
     let rule = "a grant that moves toward the root inside a pass";
     row.assert_read_across(rule, moves, task, &asked, Ok(Some(want)));
+
+    row.grant(&[low], &asked);
+    row.assert_read("the moved grant is restored", task, &asked, None);
+    row.assert_sent("the moved grant is restored", &lease, operation, &asked);
+    row.rig.put(scope_with(low, false));
 
     let mut held = row.rig.task(task).0;
     (held.exposed, held.read_private) = (true, true);

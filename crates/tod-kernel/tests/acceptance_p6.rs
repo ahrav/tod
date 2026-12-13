@@ -1231,6 +1231,8 @@ mod acceptance {
             );
             assert_eq!(world.facts(held.task), (true, true));
             assert_eq!(kernel.reconcile_task(held.task), Ok(()));
+            settled(reconciled, reconciled_receipt);
+            settled(receipted, receipt);
             settled(swept, swept_receipt);
             assert_eq!(delivers(), sent, "no recovery verb delivers again");
             assert_eq!(
