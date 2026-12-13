@@ -50,12 +50,13 @@ points that the tasks, ledger and gate specification (#52) and its unit U4 leave
   whose script holds an effect reaches a `Dispatched` and a `Confirmed` operation this way, and the rows of
   unsettled work reach a `Failed` and an `Unknown` one.
 - The cases also assert what the host loop rests on at each wake: `next_work` commits nothing through the
-  worker's handle; a timeout offered one millisecond before the deadline is refused `NotDue`; after a
-  reconcile that returned, no operation with a held write stays `Dispatched` or `Unknown`; a wake context
-  holds the goal version of the task's scope and gives its operations and waits in the order of decision 3;
-  `register_wait` answers the stored state of a wait it finds; and each held write carries the requested
-  payload and the receipt its operation stores. The reason: with a kernel planted wrong in any one of these
-  points, all three cases passed before the assertion stood.
+  worker's handle, each offer it lists answers `Settled`, and once the task is `Done` it lists nothing one
+  millisecond past the last expiry; a timeout offered one millisecond before the deadline is refused `NotDue`;
+  after a reconcile that returned, no operation with a held write stays `Dispatched` or `Unknown`; a wake
+  context holds the goal version of the task's scope and gives its operations and waits in the order of
+  decision 3; `register_wait` answers the stored state of a wait it finds; and each held write carries the
+  requested payload and the receipt its operation stores. The reason: with a kernel planted wrong in any one
+  of these points, all three cases passed before the assertion stood.
 - No case of this file changes a task's goal. The base admits no change request: `propose_change` answers
   `NotBuilt`. A case that changes the goal in the middle of a step needs a path that admits such a change,
   which no unit of this increment builds.

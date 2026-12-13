@@ -998,10 +998,20 @@ impl Worker<'_> {
             got = self.kernel.settle_wait(correlation, Settlement::Timeout);
         }
         watch.settling.store(false, Ordering::SeqCst);
-        if self.answered("settle_wait", got)? == SettleOutcome::Settled {
-            let mut tally = self.fx.tally.borrow_mut();
-            *tally.settled.entry(correlation).or_default() += 1;
-        }
+        let outcome = self.answered("settle_wait", got)?;
+        assert_eq!(
+            outcome,
+            SettleOutcome::Settled,
+            "{}: next_work lists {due:?}, whose wait is Open",
+            self.fx.run
+        );
+        *self
+            .fx
+            .tally
+            .borrow_mut()
+            .settled
+            .entry(correlation)
+            .or_default() += 1;
         Some(())
     }
 
@@ -1319,6 +1329,17 @@ impl Fx {
         drop(tally);
         assert_eq!(refused, 0, "{run}: no worker meets a refused offer");
         assert_eq!(contended, 0, "{run}: no wake context answers Contended");
+        let past = self
+            .task_row()
+            .lease_expires_at
+            .map_or(0, |expiry| expiry.as_millis() + 1);
+        set_clock(&self.rig, past.max(store_now(&self.rig)));
+        let idle = kernel_with(&self.rig, self.rig.destination.clone());
+        assert_eq!(
+            idle.next_work(PAGE),
+            Ok(Work::new(vec![], vec![])),
+            "{run}: next_work lists nothing for the finished task past its last expiry"
+        );
         match self.run.judge {
             Judge::Settles => self.settled_once(),
             Judge::Parks if self.run.kills[0].is_none() => {
