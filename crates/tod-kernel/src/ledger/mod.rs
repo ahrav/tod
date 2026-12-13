@@ -218,7 +218,8 @@ impl Kernel {
         ];
         let store = self.load_store_scope()?;
         let judged = self.judged_chain(store.as_ref(), task.scope, &mut rows)?;
-        let allowed = match admission(judged, &task, &operation.destination) {
+        let unpaused = judged.chain.filter(|_| !judged.paused);
+        let allowed = match admission(unpaused, &task, &operation.destination) {
             Admission::Allow(chain) => Some(chain),
             Admission::Block | Admission::Defer => None,
         };
