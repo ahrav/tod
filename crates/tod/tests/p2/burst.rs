@@ -179,7 +179,7 @@ struct Books {
     ledger: Ledger,
     oracle: Oracle,
     active: Option<SourceId>,
-    cuts: Vec<(Cut, Position, Position)>,
+    cuts: Vec<(Cut, Position, Position, Option<Position>)>,
     puts: usize,
 }
 
@@ -201,7 +201,7 @@ impl Watch {
         self.with(|books| view(&self.records, &self.spool, &books.ledger))
     }
 
-    fn cut(&self, cut: Cut, ordinal: usize, ok: bool) {
+    fn cut(&self, cut: Cut, ordinal: usize, ok: bool, through: Option<Position>) {
         let site = format!("{} {ordinal}", cut.name());
         assert!(ok, "the kernel's {site} returned an error");
         self.with(|books| {
@@ -212,7 +212,7 @@ impl Watch {
             let source = books.active.as_ref().expect("a cut during intake");
             let (stored, _) = cursor(&self.records, source);
             let acked = self.spool.acked(source).expect("the spool's acked");
-            books.cuts.push((cut, stored.position, acked));
+            books.cuts.push((cut, stored.position, acked, through));
             let snapshot = view(&self.records, &self.spool, &books.ledger);
             books.oracle.judge(&snapshot, &site);
             payloads(
@@ -295,8 +295,8 @@ impl Burst {
                 if let Some((at, _)) = chunk.last() {
                     end = position(*at);
                 }
-                expected.push((Cut::Commit, end, acked));
-                expected.push((Cut::Ack, end, end));
+                expected.push((Cut::Commit, end, acked, None));
+                expected.push((Cut::Ack, end, end, Some(end)));
                 acked = end;
             }
             (expected, new, end)
@@ -555,9 +555,9 @@ pub fn run(test: &str) {
         }),
     });
     let seen = Arc::clone(&watch);
-    let seam = Seam::new(Box::new(move |cut, ordinal, ok| {
+    let seam = Seam::new(Box::new(move |cut, ordinal, ok, through| {
         if matches!(cut, Cut::Put | Cut::Commit | Cut::Ack) {
-            seen.cut(cut, ordinal, ok);
+            seen.cut(cut, ordinal, ok, through);
         }
     }));
     let ports = seam::ports(&seam, records, blobs, spool, entropy(seed, 0));

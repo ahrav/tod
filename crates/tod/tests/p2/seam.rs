@@ -47,8 +47,9 @@ impl Cut {
 }
 
 /// The action takes the kind of the call that returned, its ordinal among the seam's calls of that kind, counted
-/// from 1, and whether the call returned `Ok`.
-pub type Action = Box<dyn Fn(Cut, usize, bool) + Send + Sync>;
+/// from 1, whether the call returned `Ok`, and the `through` of an acknowledgement, which is `None` for the other
+/// kinds.
+pub type Action = Box<dyn Fn(Cut, usize, bool, Option<Position>) + Send + Sync>;
 
 pub struct Seam {
     counts: Mutex<[usize; 4]>,
@@ -71,7 +72,7 @@ impl Seam {
 
     /// For the armed cut and ordinal, the seam reports and blocks on `Ok` or panics before reporting on `Err`.
     pub fn child(armed: Option<(Cut, usize)>) -> Arc<Self> {
-        let action: Action = Box::new(move |cut, ordinal, ok| {
+        let action: Action = Box::new(move |cut, ordinal, ok, _| {
             if armed == Some((cut, ordinal)) {
                 assert!(
                     ok,
@@ -88,6 +89,7 @@ impl Seam {
     fn after<T, E>(
         &self,
         cut: Cut,
+        through: Option<Position>,
         answer: Result<T, E>,
         line: impl FnOnce(&T) -> String,
     ) -> Result<T, E> {
@@ -102,7 +104,7 @@ impl Seam {
                 .unwrap_or_else(|_| panic!("{} {ordinal} failed", cut.name()));
             crate::kill::report(&line(value));
         }
-        (self.action)(cut, ordinal, answer.is_ok());
+        (self.action)(cut, ordinal, answer.is_ok(), through);
         answer
     }
 }
@@ -118,7 +120,7 @@ impl Intake for SeamIntake {
             "a read asks for {max}, above COMMIT_BOUND"
         );
         let answer = self.inner.read(source, after, max);
-        self.seam.after(Cut::Read, answer, |batch| {
+        self.seam.after(Cut::Read, None, answer, |batch| {
             format!(
                 "read {} {} {max} {} {:?}",
                 source.as_str(),
@@ -131,7 +133,7 @@ impl Intake for SeamIntake {
 
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
         let answer = self.inner.ack(source, through);
-        self.seam.after(Cut::Ack, answer, |()| {
+        self.seam.after(Cut::Ack, Some(through), answer, |()| {
             format!("ack {} {}", source.as_str(), through.get())
         })
     }
@@ -145,7 +147,7 @@ pub struct SeamBlobs {
 impl BlobStore for SeamBlobs {
     fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
         let answer = self.inner.put(compartment, bytes);
-        self.seam.after(Cut::Put, answer, |hash| {
+        self.seam.after(Cut::Put, None, answer, |hash| {
             format!("put {compartment:?} {hash:?}")
         })
     }
@@ -226,7 +228,7 @@ impl RecordStore for SeamRecords {
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         let answer = self.inner.commit(transaction);
         self.seam
-            .after(Cut::Commit, answer, |()| String::from("commit"))
+            .after(Cut::Commit, None, answer, |()| String::from("commit"))
     }
 }
 
