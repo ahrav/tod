@@ -348,10 +348,11 @@ mod tests {
         use crate::ports::{Verb, hold};
         use crate::scenarios::Push;
 
+        type Pushes = Arc<Mutex<Vec<(usize, Vec<Verb>)>>>;
         let plan = burst(&stream(I1, 0, Stream::Params), Shape::Interleaved, false);
         let holds: Vec<Hold> = plan.arrivals.iter().map(|planned| planned.hold).collect();
         let mut scenario = super::scenario(plan, I1_PROFILE);
-        let seen: Arc<Mutex<Vec<(usize, Vec<Verb>)>>> = Arc::default();
+        let seen = Pushes::default();
         let arrivals = std::mem::take(&mut scenario.arrivals);
         let noted = |(ordinal, push): (usize, Push)| {
             let (sink, content) = (Arc::clone(&seen), push.content);
