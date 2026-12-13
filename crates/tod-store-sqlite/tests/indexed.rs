@@ -18,8 +18,8 @@ use tod_core::records::{
     CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, DeliveryId,
     DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, Key, Link,
     LinkId, LinkKind, NoteId, Operation, OperationId, OperationState, Origin, RunId, ScopeId,
-    Serves, SourceId, Statement, SubjectId, Task, TaskId, TaskState, Timestamp, Trigger, Wait,
-    WaitState,
+    Serves, SourceCursor, SourceId, Statement, SubjectId, Task, TaskId, TaskState, Timestamp,
+    Trigger, Wait, WaitState,
 };
 use tod_store_sqlite::{FILE_NAME, HostClock, SqliteStore};
 
@@ -681,12 +681,19 @@ fn current(mint: &mut Mint, source: &SourceId) -> (Named, Vec<Record>) {
         at(AT + 10),
         WaitState::Completed,
     )));
+    records.push(Record::SourceCursor(source_cursor(mint, source.clone())));
     let named = Named {
         task: task.id,
         parent: parent.id,
         subject,
     };
     (named, records)
+}
+
+/// A cursor of `source` in the mint's compartment, created at `AT`.
+fn source_cursor(mint: &Mint, source: SourceId) -> SourceCursor {
+    let scope = ScopeId::mint(at(AT), 1).expect("an id");
+    SourceCursor::new(source, 60_000, scope, mint.compartment(), at(AT))
 }
 
 /// One history commit, under a task and a subject of its own, whose times stand past `THROUGH`.
@@ -729,6 +736,7 @@ fn reads(
         IndexEntry::WaitTask(named.task),
         IndexEntry::ClaimableFrom(at(AT)),
         IndexEntry::OpenWaitDeadline(at(AT + 10)),
+        IndexEntry::Source,
     ];
     let mut answers = Vec::new();
     for entry in &entries {
@@ -816,7 +824,7 @@ fn both_reads_cost_alike_after_ten_times_the_history() {
     );
     assert_eq!(short.0, expected, "store A answers the current state");
     assert_eq!(long.0, expected, "store B answers the current state");
-    assert_eq!(expected.len(), 13, "nine indexed pages and four due pages");
+    assert_eq!(expected.len(), 14, "ten indexed pages and four due pages");
     assert_eq!(short.1.len(), expected.len(), "store A costs each read");
     assert_eq!(long.1.len(), expected.len(), "store B costs each read");
     for (read, (a, b)) in short.1.iter().zip(&long.1).enumerate() {
@@ -844,8 +852,8 @@ const MATCHES: usize = 70;
 /// The rows of each measured page of a crowded entry.
 const TAIL: usize = 5;
 
-/// `matches` operations of `owner`, `matches` open waits of `owner` with the deadline `AT + 10` and `matches`
-/// tasks claimable at `AT`.
+/// `matches` operations of `owner`, `matches` open waits of `owner` with the deadline `AT + 10`, `matches`
+/// tasks claimable at `AT` and `matches` source cursors.
 fn crowd(mint: &mut Mint, owner: TaskId, matches: usize) -> Vec<Record> {
     let mut records = Vec::new();
     for _ in 0..matches {
@@ -854,6 +862,10 @@ fn crowd(mint: &mut Mint, owner: TaskId, matches: usize) -> Vec<Record> {
         ));
         records.push(Record::Wait(mint.wait(owner, at(AT + 10), WaitState::Open)));
         records.push(Record::Task(mint.task(None, TaskState::Pending, at(AT))));
+    }
+    for n in 0..matches {
+        let source = SourceId::new(&format!("crowd-{n:04}")).expect("a source");
+        records.push(Record::SourceCursor(source_cursor(mint, source)));
     }
     records
 }
@@ -879,6 +891,7 @@ fn deep_cursors(store: &dyn RecordStore, owner: TaskId, matches: usize) -> Vec<(
         IndexEntry::WaitTask(owner),
         IndexEntry::ClaimableFrom(at(AT)),
         IndexEntry::OpenWaitDeadline(at(AT + 10)),
+        IndexEntry::Source,
     ];
     let cursor = |entry: IndexEntry| {
         let keys = keys_under(store, &entry);
@@ -927,7 +940,8 @@ fn crowded_reads(
 /// A store with `MATCHES` records under each crowded entry and a store with ten times as many answer a first
 /// page of `TAIL` rows and the last `TAIL` rows behind a deep cursor as the in-memory store holding the same
 /// records does, with engine operations that differ by at most `SLACK`, for `records_with` over a task's
-/// operations, a task's waits and both time entries, and for `records_due` over both indexes.
+/// operations, a task's waits, both time entries and every source cursor, and for `records_due` over both
+/// indexes.
 #[test]
 fn a_page_costs_alike_after_ten_times_the_matching_rows() {
     let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "indexed-crowd");
@@ -952,7 +966,7 @@ fn a_page_costs_alike_after_ten_times_the_matching_rows() {
         drop(store);
         let entries = deep_cursors(&memory, owner, matches);
         let expected = crowded_reads(&memory, &entries, || {});
-        assert_eq!(expected.len(), 12, "two pages of six reads");
+        assert_eq!(expected.len(), 14, "two pages of seven reads");
         assert!(
             expected.iter().all(|answer| answer.len() == TAIL),
             "each page of store {name} holds {TAIL} records"
