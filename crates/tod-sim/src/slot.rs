@@ -21,10 +21,14 @@ pub enum Phase {
     Liveness,
 }
 
+/// A held attempt waits for this state to change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
+    /// The run's applied commits in the fault phase, and its applied commits with a put in the liveness phase.
     commits: u64,
+    /// The store's time.
     at: Timestamp,
+    /// The world's count of pushes.
     pushes: usize,
     phase: Phase,
 }
@@ -38,6 +42,9 @@ pub struct Shared {
     pub world: Arc<World>,
     pub engine: Arc<dyn Engine>,
     pub applied: Arc<AtomicU64>,
+    /// The run's count of applied commits that put at least one record, which the stamp reads in the liveness
+    /// phase. Guard-only commits preserve record versions.
+    pub written: Arc<AtomicU64>,
     pub words: BTreeSet<Word>,
     /// The sink of a slot's decision records, called with the slot, the decision's kind and the kind's value
     /// ahead of the verb the decision chose. The engine's sink adds the slot's count of port calls and pushes
@@ -243,10 +250,13 @@ impl SlotContext {
         self.shared.applied.load(Ordering::Relaxed)
     }
 
-    /// The state an attempt sees: the run's applied commits, the store's time, the pushes and the phase.
     pub fn stamp(&self) -> Stamp {
+        let commits = match self.phase {
+            Phase::Fault => self.applied(),
+            Phase::Liveness => self.shared.written.load(Ordering::Relaxed),
+        };
         Stamp {
-            commits: self.applied(),
+            commits,
             at: self.shared.world.store_time(),
             pushes: self.shared.world.pushed(),
             phase: self.phase,
@@ -1024,11 +1034,12 @@ mod tests {
             let mut event = event(4, "k1");
             event.status = EventStatus::Handled;
             let other = TaskId::mint(START, 7).unwrap();
-            for (end, owner, valid) in [
-                (StepEnd::Finish, None, true),
-                (StepEnd::Continue, None, false),
-                (StepEnd::Continue, Some(other), false),
-                (StepEnd::Continue, Some(task()), true),
+            for (end, owner, sends, valid) in [
+                (StepEnd::Finish, None, false, true),
+                (StepEnd::Continue, None, false, false),
+                (StepEnd::Continue, Some(other), false, false),
+                (StepEnd::Continue, Some(task()), false, true),
+                (StepEnd::Continue, None, true, true),
             ] {
                 let mut stored = wait(WaitState::Open);
                 stored.task = owner.unwrap_or(task());
@@ -1043,7 +1054,12 @@ mod tests {
                     })
                     .into_iter()
                     .collect();
-                let step = Step::new(vec![event.id], waits, vec![], end);
+                let effects = if sends {
+                    vec![crate::roles::fixture::send_request()]
+                } else {
+                    vec![]
+                };
+                let step = Step::new(vec![event.id], waits, effects, end);
                 let mark = Mark {
                     verb: crate::roles::step_verb(&step),
                     ..step_mark(&[])

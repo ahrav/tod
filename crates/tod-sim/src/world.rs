@@ -306,6 +306,33 @@ impl World {
             || self.host.intake().acked(source) < position
     }
 
+    /// Reports repeats within the slice and against its prefix only when every delivery in the slice has a stored event.
+    pub(crate) fn repeats(&self, source: &SourceId, from: u64, to: u64) -> (bool, bool) {
+        let pushes = hold(&self.pushes, "the world's pushes");
+        let log = pushes.get(source).map_or(&[][..], Vec::as_slice);
+        let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+            return (false, false);
+        };
+        let Some(chunk) = log.get(from..to) else {
+            return (false, false);
+        };
+        let store = self.host.record_store();
+        let mut seen = BTreeSet::new();
+        let mut inside = false;
+        for key in chunk {
+            if !seen.insert(key) {
+                inside = true;
+                continue;
+            }
+            let id = DeliveryId::new(source.clone(), key.clone());
+            if stored(store.event_by_delivery(&id)).is_none() {
+                return (false, false);
+            }
+        }
+        let across = log[..from].iter().any(|key| seen.contains(key));
+        (inside, across)
+    }
+
     /// Fills `slot` with a fresh worker whose clock stands `offset` milliseconds from the store clock, and whose
     /// wrappers ask `engine` for their grants.
     ///
@@ -436,7 +463,7 @@ pub(crate) mod testing {
 
     use super::{Fixture, FixtureSource, World};
     use crate::ports::scripted::Scripted;
-    use crate::ports::{Method, Outcome, SlotId, hold};
+    use crate::ports::{Keys, Method, Outcome, SlotId, hold};
     use crate::slot::{Shared, SlotContext};
 
     pub(crate) const START: Timestamp = Timestamp::from_millis(1_000_000);
@@ -488,10 +515,14 @@ pub(crate) mod testing {
     pub(crate) fn rig() -> Rig {
         let engine = Arc::new(Scripted::default());
         let applied = Arc::new(AtomicU64::new(0));
-        let raised = Arc::clone(&applied);
+        let written = Arc::new(AtomicU64::new(0));
+        let (raised, wrote) = (Arc::clone(&applied), Arc::clone(&written));
         engine.watch(move |_, call, outcome| {
             if call.method == Method::Commit && *outcome == Outcome::Done {
                 raised.fetch_add(1, Ordering::Relaxed);
+                if matches!(&call.keys, Keys::Puts(puts) if !puts.is_empty()) {
+                    wrote.fetch_add(1, Ordering::Relaxed);
+                }
             }
         });
         let decisions = Arc::new(Mutex::new(Vec::new()));
@@ -500,6 +531,7 @@ pub(crate) mod testing {
             world: Arc::new(World::new(5, START, fixture())),
             engine: engine.clone(),
             applied,
+            written,
             words: BTreeSet::new(),
             decide: Arc::new(move |slot, kind, value| {
                 hold(&sink, "decisions").push((slot, kind, value));

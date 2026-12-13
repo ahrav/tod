@@ -1,76 +1,293 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+//! The command line of the `tod-sim` binary: a seed list, a seed or a case, and the exit status of a run.
+//!
+//! `tod-sim --seeds <file>` or `tod-sim --seed <n>`, each with an optional `--case <name>`, runs the named case,
+//! or every case of the list, at each seed and writes one report line for each run. A failed run's failure text
+//! follows its line.
 
-use tod_core::predicates::ExpectedWork;
-use tod_core::records::SourceId;
+use std::io::{Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::faults::Profile;
-use crate::ports::Verb;
-use crate::report::{Case, Failure};
-use crate::roles::{Did, Role};
-use crate::scenarios::Scenario;
-use crate::slot::{Phase, SlotContext};
-use crate::world::{Fixture, FixtureSource};
+use crate::engine::panic_text;
+use crate::report::{Case, duplicate, replay, run_case};
+use crate::seed::parse_seed;
 
-pub const NESTED_PANIC: Case = Case {
-    name: "engine::tests::nested_panic_fixture",
-    invariant: 0,
-    run: |seed, oracle| crate::engine::run(nested_panic(), NESTED_PANIC.name, seed, oracle),
-};
+/// Every run passed.
+pub const PASSED: u8 = 0;
+/// A run failed, its case panicked, or a line could not be written.
+pub const FAILED: u8 = 1;
+/// The arguments or the seed file do not parse, the case list is empty or holds two cases of one name, or the
+/// named case is absent from it.
+pub const REFUSED: u8 = 2;
 
-enum PanicRole {
-    Poll(SourceId, Arc<AtomicBool>),
-    Observe(Arc<AtomicBool>),
-}
+pub const USAGE: &str = "usage: tod-sim (--seeds <file> | --seed <n>) [--case <name>]";
 
-impl Role for PanicRole {
-    fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
-        match self {
-            Self::Poll(..) if ctx.phase() == Phase::Liveness => Ok(Did::Idle),
-            Self::Poll(source, inside) => {
-                inside.store(true, Ordering::Relaxed);
-                let result = ctx.call(Verb::Intake(source.clone()), None, |kernel| {
-                    kernel.intake(source, 1)
-                });
-                inside.store(false, Ordering::Relaxed);
-                Ok(if result.is_ok() {
-                    Did::Acted
-                } else {
-                    Did::Idle
-                })
-            }
-            Self::Observe(inside) => {
-                if inside.load(Ordering::Relaxed) {
-                    std::panic::panic_any(String::from("the nested step's own panic"));
-                }
-                Ok(Did::Idle)
+/// `SEED_FILE_BOUND` limits the entire `--seeds` input, including comments.
+pub const SEED_FILE_BOUND: usize = 64 * 1024;
+
+/// Runs the command line `args`, the arguments after the program's name, over `cases`, writes each run's
+/// report line to `out`, and returns the exit status: `PASSED`, `FAILED` or `REFUSED`. Where the arguments are
+/// refused, `out` holds the reason, its control characters escaped, and `USAGE`, and no case runs. Every seed and case runs, also after a
+/// failure.
+pub fn run(cases: &[Case], args: &[String], out: &mut dyn Write) -> u8 {
+    let (seeds, chosen) = match plan(cases, args) {
+        Ok(plan) => plan,
+        Err(reason) => {
+            let _ = writeln!(out, "tod-sim: {}\n{USAGE}", escaped(&reason));
+            return REFUSED;
+        }
+    };
+    let mut status = PASSED;
+    for seed in seeds {
+        for case in &chosen {
+            if !one(cases, case, seed, out) {
+                status = FAILED;
             }
         }
     }
+    status
 }
 
-pub(crate) fn nested_panic() -> Scenario {
-    let source = SourceId::new("alpha").expect("a valid source");
-    let inside = Arc::new(AtomicBool::new(false));
-    Scenario {
-        slots: vec![
-            vec![Box::new(PanicRole::Poll(source.clone(), inside.clone()))],
-            vec![Box::new(PanicRole::Observe(inside))],
-        ],
-        fixture: Fixture {
-            sources: vec![FixtureSource {
-                source,
-                stale_after_ms: 60_000,
-            }],
-            destinations: vec![],
-            subjects: 1,
-        },
-        arrivals: vec![],
-        expected: ExpectedWork::new(vec![]),
-        profile: Profile {
-            episodes: &[],
-            drawn_crashes: true,
-            all_words: false,
-        },
+/// Runs one case at one seed; `true` where it passed and its line was written. A panic outside the engine's
+/// own catch leaves no report, so its text names the case, the seed, the payload and the replay commands.
+fn one(cases: &[Case], name: &str, seed: u64, out: &mut dyn Write) -> bool {
+    let ran = catch_unwind(AssertUnwindSafe(|| run_case(cases, name, Ok(seed), out)));
+    let text = match ran {
+        Ok(Ok(_)) => return true,
+        Ok(Err(text)) => text,
+        Err(payload) => {
+            let said = panic_text(payload);
+            format!(
+                "tod-sim: case {name} failed at seed {seed}\nfailure: panic: {said}\n\
+                 words, digest and decisions: the panic ended the run ahead of its report\n{}",
+                replay(name, seed)
+            )
+        }
+    };
+    let _ = out.write_all(text.as_bytes());
+    if !text.ends_with('\n') {
+        let _ = out.write_all(b"\n");
+    }
+    false
+}
+
+/// The seed of `--seed`, or the path of `--seeds`, which `plan` reads once the flags and the case list pass.
+enum Seeds<'a> {
+    One(u64),
+    File(&'a str),
+}
+
+/// The seeds and the case names that `args` select. The flags and the case list are checked before the seed
+/// file is read.
+fn plan(cases: &[Case], args: &[String]) -> Result<(Vec<u64>, Vec<&'static str>), String> {
+    let mut seeds: Option<Seeds<'_>> = None;
+    let mut case: Option<&str> = None;
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        // Each flag takes the next argument as its value; an unknown flag is refused before its value is read.
+        let value = args.next().ok_or_else(|| format!("{flag} takes a value"));
+        match flag.as_str() {
+            "--seed" | "--seeds" if seeds.is_some() => {
+                return Err("give one of --seed and --seeds, once".to_owned());
+            }
+            "--seed" => {
+                let value = value?;
+                let seed =
+                    parse_seed(Some(value)).map_err(|error| format!("--seed {value}: {error}"))?;
+                seeds = Some(Seeds::One(seed));
+            }
+            "--seeds" => seeds = Some(Seeds::File(value?)),
+            "--case" if case.is_some() => return Err("give --case once".to_owned()),
+            "--case" => case = Some(value?),
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let seeds = seeds.ok_or_else(|| "give --seed or --seeds".to_owned())?;
+    if cases.is_empty() {
+        return Err("the case list is empty".to_owned());
+    }
+    if let Some(twice) = duplicate(cases) {
+        return Err(format!("the list holds two cases named {twice}"));
+    }
+    let chosen = match case {
+        None => cases.iter().map(|case| case.name).collect(),
+        Some(name) => {
+            let found = cases.iter().find(|case| case.name == name);
+            vec![
+                found
+                    .ok_or_else(|| format!("no case of the list is named {name}"))?
+                    .name,
+            ]
+        }
+    };
+    let seeds = match seeds {
+        Seeds::One(seed) => vec![seed],
+        Seeds::File(path) => read_seeds(path)?,
+    };
+    Ok((seeds, chosen))
+}
+
+/// `read_seeds` reads one extra byte to distinguish a file at `SEED_FILE_BOUND` from an oversized file, and its
+/// buffer holds at most `SEED_FILE_BOUND + 1` input bytes. Opening a FIFO with no writer blocks.
+///
+/// # Errors
+///
+/// Each error includes `path` and the cause: an I/O failure, input exceeding `SEED_FILE_BOUND`, invalid UTF-8,
+/// or a `parse_seeds` error.
+pub fn read_seeds(path: &str) -> Result<Vec<u64>, String> {
+    let file = std::fs::File::open(path).map_err(|error| format!("--seeds {path}: {error}"))?;
+    read_seeds_from(path, file)
+}
+
+/// `read_seeds_from` reads at most `SEED_FILE_BOUND + 1` bytes from `input`. `path` labels `input` in `--seeds`
+/// diagnostics.
+pub fn read_seeds_from(path: &str, input: impl Read) -> Result<Vec<u64>, String> {
+    let refused = |reason: &dyn std::fmt::Display| format!("--seeds {path}: {reason}");
+    let mut bytes = Vec::with_capacity(SEED_FILE_BOUND + 1);
+    let limit = SEED_FILE_BOUND as u64 + 1;
+    let read = input.take(limit).read_to_end(&mut bytes);
+    read.map_err(|error| refused(&error))?;
+    if bytes.len() > SEED_FILE_BOUND {
+        let reason = format!("the file holds more than {SEED_FILE_BOUND} bytes, its bound");
+        return Err(refused(&reason));
+    }
+    let text = String::from_utf8(bytes).map_err(|error| refused(&error))?;
+    parse_seeds(&text).map_err(|error| format!("{path}: {error}"))
+}
+
+/// Parses a seed list: one decimal seed a line, then `#` and what the seed found. Blank lines and lines that
+/// start with `#` are skipped. Lines end at `\n` or `\r\n`.
+///
+/// # Errors
+///
+/// The 1-based line number with the line, its hidden characters escaped, and the reason, for a line that holds a
+/// hidden character (a line or paragraph separator, or a control character other than a tab), a line with no
+/// comment, a negative value, a value past 64 bits or a value that is not decimal digits; and for a list that
+/// holds no seed.
+pub fn parse_seeds(text: &str) -> Result<Vec<u64>, String> {
+    let mut seeds = Vec::new();
+    for (at, line) in text.lines().enumerate() {
+        let refused = |reason: &str| format!("line {}: {reason}: {}", at + 1, escaped(line));
+        if line.chars().any(|c| hidden(c) && c != '\t') {
+            return Err(refused("a line holds no control character"));
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((value, comment)) = trimmed.split_once('#') else {
+            return Err(refused("a seed needs a comment after #"));
+        };
+        if comment.trim().is_empty() {
+            return Err(refused("a seed needs a comment after #"));
+        }
+        let value = value.trim();
+        if value.starts_with('-') {
+            return Err(refused("a seed is not negative"));
+        }
+        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(refused("a seed is decimal digits"));
+        }
+        let seed = value
+            .parse::<u64>()
+            .map_err(|_| refused("a seed fits in 64 bits"))?;
+        seeds.push(seed);
+    }
+    if seeds.is_empty() {
+        return Err("the seed list holds no seed".to_owned());
+    }
+    Ok(seeds)
+}
+
+/// A control character, or a line or paragraph separator: a character that a refusal shows escaped.
+fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// `text` with each hidden character in its escaped form.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hidden(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_seeds;
+
+    #[test]
+    fn a_seed_with_its_comment_parses_and_skipped_lines_stand_beside_it() {
+        let text = "# the list\n\n7 # found: sim::i1::case I1.a at 0123abc\n  42#starter\n";
+        assert_eq!(parse_seeds(text), Ok(vec![7, 42]));
+        let largest = "18446744073709551615 # the largest seed";
+        assert_eq!(parse_seeds(largest), Ok(vec![u64::MAX]));
+    }
+
+    #[test]
+    fn a_refused_line_is_named_with_its_number_and_its_text() {
+        let refused = [
+            ("7", "line 2: a seed needs a comment after #: 7"),
+            ("7 #  ", "line 2: a seed needs a comment after #: 7 #  "),
+            (
+                "-1 # a value",
+                "line 2: a seed is not negative: -1 # a value",
+            ),
+            (
+                "18446744073709551616 # past",
+                "line 2: a seed fits in 64 bits: 18446744073709551616 # past",
+            ),
+            (
+                "+7 # signed",
+                "line 2: a seed is decimal digits: +7 # signed",
+            ),
+            ("0x7 # hex", "line 2: a seed is decimal digits: 0x7 # hex"),
+            ("7a # word", "line 2: a seed is decimal digits: 7a # word"),
+        ];
+        for (line, reason) in refused {
+            let text = format!("0 # first\n{line}\n9 # last\n");
+            assert_eq!(parse_seeds(&text), Err(reason.to_owned()), "{line:?}");
+        }
+    }
+
+    /// A bare carriage return or another control character is refused with its line, before the line's comment
+    /// is read, so no seed hides behind it; a tab and a `\r\n` ending stay accepted.
+    #[test]
+    fn a_control_character_is_refused_with_its_line_and_its_escaped_text() {
+        let text = "# list\r\n1 # one\r\n2\t# two\n";
+        assert_eq!(parse_seeds(text), Ok(vec![1, 2]));
+        let refused = [
+            (
+                "0 # first\r9 # hidden\n",
+                "line 1: a line holds no control character: 0 # first\\r9 # hidden",
+            ),
+            (
+                "# comment\r9 # hidden\n0 # last\n",
+                "line 1: a line holds no control character: # comment\\r9 # hidden",
+            ),
+            (
+                "0 # one\n7 # a\u{1b}[2J\n",
+                "line 2: a line holds no control character: 7 # a\\u{1b}[2J",
+            ),
+            (
+                "0 # one\u{2028}7 # two\n",
+                "line 1: a line holds no control character: 0 # one\\u{2028}7 # two",
+            ),
+        ];
+        for (text, reason) in refused {
+            assert_eq!(parse_seeds(text), Err(reason.to_owned()), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_holds_no_seed_is_refused() {
+        assert_eq!(
+            parse_seeds("# comments alone\n\n"),
+            Err("the seed list holds no seed".to_owned())
+        );
     }
 }

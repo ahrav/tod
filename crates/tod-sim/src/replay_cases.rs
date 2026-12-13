@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::engine::{Point, STORE_START, capture_panic, evaluate, text};
+use crate::engine::{Point, STORE_START, capture_panic, evaluate, panic_text};
 use crate::faults::Profile;
 use crate::plan_tasks::{Shape, delivery, destination, request, source};
 use crate::ports::{SlotId, Verb};
@@ -215,13 +215,7 @@ fn judged(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> bool) ->
         Ok(report) => return report,
         Err(payload) => payload,
     };
-    let detail = text(payload.as_ref());
-    // A payload other than text is leaked, as the engine leaks it: its destructor could panic here.
-    if payload.is::<&str>() || payload.is::<String>() {
-        drop(payload);
-    } else {
-        std::mem::forget(payload);
-    }
+    let detail = panic_text(payload);
     let mut report = Report::new(EDITED, seed);
     report.failure = Some(Failure {
         id: FailureId::Panic,

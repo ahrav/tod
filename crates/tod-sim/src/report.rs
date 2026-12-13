@@ -99,8 +99,11 @@ pub enum FailureId {
         clauses: Vec<String>,
     },
     LivenessBound,
-    /// At the run's end, a slot retains an attempt whose last answer was `Contended`.
+    /// At the run's end a slot retains an attempt whose last answer was `Contended`, or the liveness phase ends
+    /// with an `Open` wait whose deadline lies at or after the store's time.
     NotLive,
+    /// At the liveness phase's quiescent end, a planned arrival whose condition never held stands unpushed.
+    ArrivalHeld,
     DeadSlotBound,
     UnclassifiedError,
     Panic,
@@ -113,6 +116,7 @@ impl fmt::Display for FailureId {
             Self::End { name, clauses } => write!(f, "{name}({})", clauses.join(",")),
             Self::LivenessBound => f.write_str("liveness-bound"),
             Self::NotLive => f.write_str("not-live"),
+            Self::ArrivalHeld => f.write_str("arrival-held"),
             Self::DeadSlotBound => f.write_str("dead-slot-bound"),
             Self::UnclassifiedError => f.write_str("unclassified-error"),
             Self::Panic => f.write_str("panic"),
@@ -229,11 +233,7 @@ impl Report {
             let _ = writeln!(text, "  #{index} {decision}");
         }
         if oracle == Oracle::On {
-            let _ = write!(
-                text,
-                "replay: TOD_SEED={seed} cargo test -p tod-sim -- {case} --exact\n\
-             replay: cargo run --release --locked --bin tod-sim -- --seed {seed} --case {case}\n"
-            );
+            text.push_str(&replay(case, seed));
         }
         text
     }
@@ -241,6 +241,15 @@ impl Report {
     fn word_list(&self) -> String {
         joined(self.words.iter().map(|word| word.name().to_owned()))
     }
+}
+
+/// The two replay commands of a failed run of `case` at `seed`, each on a line of its own.
+#[must_use]
+pub fn replay(case: &str, seed: u64) -> String {
+    format!(
+        "replay: TOD_SEED={seed} cargo test -p tod-sim -- {case} --exact\n\
+         replay: cargo run --release --locked --bin tod-sim -- --seed {seed} --case {case}\n"
+    )
 }
 
 fn joined(items: impl Iterator<Item = String>) -> String {
@@ -306,7 +315,7 @@ pub fn run_case(
     }
 }
 
-fn duplicate(cases: &[Case]) -> Option<&'static str> {
+pub(crate) fn duplicate(cases: &[Case]) -> Option<&'static str> {
     let mut names = BTreeSet::new();
     cases
         .iter()
@@ -621,6 +630,7 @@ mod tests {
             FailureId::UnclassifiedError => 4,
             FailureId::Panic => 5,
             FailureId::NotLive => 6,
+            FailureId::ArrivalHeld => 7,
         }
     }
 
@@ -638,9 +648,10 @@ mod tests {
             (FailureId::UnclassifiedError, "unclassified-error"),
             (FailureId::Panic, "panic"),
             (FailureId::NotLive, "not-live"),
+            (FailureId::ArrivalHeld, "arrival-held"),
         ];
         let variants: Vec<u8> = ids.iter().map(|(id, _)| variant(id)).collect();
-        assert_eq!(variants, [0, 1, 2, 3, 4, 5, 6], "one id of each variant");
+        assert_eq!(variants, [0, 1, 2, 3, 4, 5, 6, 7], "one id of each variant");
         for (id, text) in ids {
             assert_eq!(id.to_string(), text);
         }

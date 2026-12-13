@@ -33,8 +33,10 @@ pub const DEAD_SLOT_PANIC: &str = "a dead slot made a port call past the bound o
 
 pub const ILLEGAL_GRANT: &str = "the engine granted a fault that Method::allows rules out";
 
-/// A `Clock::now` or `Entropy::next_u128` call that `Engine::local` refuses panics with this payload.
-pub const LOCAL_BOUND_PANIC: &str = "a clock or entropy call passed the run's bound";
+/// A `Clock::now` or `Entropy::next_u128` call that `Engine::local` refuses, past the run's bound or after the
+/// run's first failure, panics with this payload.
+pub const LOCAL_BOUND_PANIC: &str =
+    "a clock or entropy call came past the run's bound or after the run's first failure";
 
 /// `slot_ports` panics when the slot number equals `Decision::NO_SLOT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -771,8 +773,8 @@ mod tests {
     use super::on_drop::OnDrop;
     use super::scripted::{Scripted, Seen};
     use super::{
-        Call, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Gate, Grant, ILLEGAL_GRANT, Keys, Method, Outcome,
-        Port, Probe, SlotId, Verb, hold, slot_ports,
+        Call, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Gate, Grant, ILLEGAL_GRANT, Keys,
+        LOCAL_BOUND_PANIC, Method, Outcome, Port, Probe, SlotId, Verb, hold, slot_ports,
     };
 
     const A: SlotId = SlotId(0);
@@ -1173,6 +1175,42 @@ mod tests {
         fn local(&self, _: SlotId) -> bool {
             true
         }
+    }
+
+    /// An engine whose `local` refuses every clock and entropy call, as the run's engine does past its bound or
+    /// after its first failure.
+    struct Refusing;
+
+    impl super::Engine for Refusing {
+        fn before(&self, _: SlotId, _: &Call) -> Grant {
+            Grant::Proceed
+        }
+
+        fn after(&self, _: SlotId, _: &Call, _: &Outcome) {}
+
+        fn start(&self, _: SlotId, _: &Verb, _: Option<&Lease>) {}
+
+        fn end(&self, _: SlotId, _: &Verb, _: Option<&Probe>) {}
+
+        fn local(&self, _: SlotId) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_refused_clock_or_entropy_call_panics_with_a_text_that_names_both_causes() {
+        let (ports, _) = slot_ports(A, Arc::new(InMemoryPorts::new(5)), Arc::new(Refusing));
+        let clock = catch_unwind(AssertUnwindSafe(|| ports.clock.now()));
+        let entropy = catch_unwind(AssertUnwindSafe(|| ports.entropy.next_u128()));
+        for payload in [clock.map(|_| ()), entropy.map(|_| ())] {
+            let payload = payload.expect_err("the refused call panics ahead of its adapter");
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&LOCAL_BOUND_PANIC));
+        }
+        assert_ne!(LOCAL_BOUND_PANIC, DEAD_SLOT_PANIC);
+        assert!(
+            LOCAL_BOUND_PANIC.contains("bound") && LOCAL_BOUND_PANIC.contains("first failure"),
+            "the text names both causes: {LOCAL_BOUND_PANIC}"
+        );
     }
 
     /// The shared destination suite races two threads on each handle, which the scripted engine's locks

@@ -47,6 +47,7 @@ fn scenario(plan: &TaskPlan, profile: Profile) -> Scenario {
     };
     Scenario {
         slots: (0..plan.slots).map(slot).collect(),
+        decisions: Vec::new(),
         fixture: Fixture {
             sources: vec![source],
             destinations: (0..DESTINATIONS.len()).map(destination).collect(),

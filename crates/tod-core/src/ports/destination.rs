@@ -14,7 +14,8 @@ use crate::records::{
 /// A store releases no write: the caller reads a `None` from `lookup` as a write that never landed and can deliver
 /// again, so a released write would let one id take a second write. A store with a retention period is outside
 /// this contract until the port states a retention window. The caller must supply an `operation.id` derived with
-/// [`OperationId::derive`] for `operation.destination`.
+/// [`OperationId::derive`] for `operation.destination`. The key rule holds within one destination store, so it
+/// binds the workers of one destination id only where the host's wiring gives every one of them that one store.
 pub trait Destination: Send + Sync {
     /// On success, `deliver` writes `payload` under the operation id and returns the write's receipt. When the id
     /// already holds a write, a successful `deliver` keeps that write and returns its receipt, whatever task the
