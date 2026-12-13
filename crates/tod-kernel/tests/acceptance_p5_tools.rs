@@ -159,7 +159,8 @@ impl BlobStore for FailingBlobs {
 
 /// `WatchedSandbox` forwards every call to `inner` and records each submit's instance, id and command bytes
 /// and the count of `log` calls. An armed job's probe answers `Unknown`, and an armed log fault answers the
-/// next `log` call with its kind.
+/// next `log` call with its kind. When a repeat is armed, the next `submit` goes to `inner` twice with the same
+/// arguments. The first call must return `Ok(Submitted::New)`; the caller receives the second result.
 struct WatchedSandbox {
     inner: Arc<dyn Sandbox>,
     commands: Mutex<Vec<(Instance, CorrelationId, Vec<u8>)>>,
@@ -167,6 +168,7 @@ struct WatchedSandbox {
     unknown: Mutex<Option<CorrelationId>>,
     log_fault: Mutex<Option<PortErrorKind>>,
     log_fired: Mutex<Vec<PortErrorKind>>,
+    repeat: Mutex<bool>,
 }
 
 impl WatchedSandbox {
@@ -178,7 +180,12 @@ impl WatchedSandbox {
             unknown: Mutex::new(None),
             log_fault: Mutex::new(None),
             log_fired: Mutex::new(Vec::new()),
+            repeat: Mutex::new(false),
         })
+    }
+
+    fn repeat_next_submit(&self) {
+        *locked(&self.repeat) = true;
     }
 
     fn commands_of(&self, job: CorrelationId) -> Vec<(Instance, Vec<u8>)> {
@@ -213,6 +220,10 @@ impl Sandbox for WatchedSandbox {
         command: &[u8],
     ) -> Result<Submitted, PortError> {
         locked(&self.commands).push((sandbox, correlation, command.to_vec()));
+        if std::mem::take(&mut *locked(&self.repeat)) {
+            let first = self.inner.submit(sandbox, correlation, command);
+            assert_eq!(first, Ok(Submitted::New), "the first of two submits");
+        }
         self.inner.submit(sandbox, correlation, command)
     }
 
@@ -267,16 +278,23 @@ impl Pool {
 }
 
 /// `FailingGet` answers the first `get` of its armed key with the armed error, records it, and forwards every
-/// call to the hooked store.
+/// call to the hooked store. When `lose_commit` is armed, `FailingGet` counts the next commit the hooked store
+/// applies in `lost` and returns `CommitError::Unavailable` for it.
 struct FailingGet {
     inner: Arc<Hooked>,
     armed: Mutex<Option<(Key, PortErrorKind)>>,
     fired: Mutex<Vec<PortErrorKind>>,
+    lose_commit: Mutex<bool>,
+    lost: Mutex<usize>,
 }
 
 impl FailingGet {
     fn fail_next_get(&self, key: Key, kind: PortErrorKind) {
         *locked(&self.armed) = Some((key, kind));
+    }
+
+    fn lose_next_commit(&self) {
+        *locked(&self.lose_commit) = true;
     }
 }
 
@@ -349,7 +367,12 @@ impl RecordStore for FailingGet {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-        self.inner.commit(transaction)
+        let answer = self.inner.commit(transaction);
+        if answer.is_ok() && std::mem::take(&mut *locked(&self.lose_commit)) {
+            *locked(&self.lost) += 1;
+            return Err(CommitError::Unavailable);
+        }
+        answer
     }
 }
 
@@ -377,6 +400,8 @@ impl World {
             inner: store.clone(),
             armed: Mutex::new(None),
             fired: Mutex::new(Vec::new()),
+            lose_commit: Mutex::new(false),
+            lost: Mutex::new(0),
         });
         ports.record_store = gets.clone();
         ports.compute = compute.clone();
@@ -876,6 +901,39 @@ fn commit_legs(label: &str) {
     let lease = world.leased();
     let request = world.input(8);
     finished_before_commit(&world, &lease, || world.kernel.run_tool(&lease, request));
+
+    let world = World::new(label);
+    let lease = world.leased();
+    world.gets.lose_next_commit();
+    let request = world.input(8);
+    let answer = world.kernel.run_tool(&lease, request.clone());
+    assert_eq!(
+        answer,
+        Err(KernelError::Unavailable),
+        "an applied commit of unknown outcome"
+    );
+    assert_eq!(
+        *locked(&world.gets.lost),
+        1,
+        "the applied commit's loss fired"
+    );
+    let (wait, _) = open_call(world.observer(), lease.task);
+    let note = world.note(CallKind::Tool, wait.correlation_id);
+    let body = note.map(|note| note.body);
+    assert_eq!(
+        body,
+        Some(ContentHash::of(&request.input)),
+        "the note stands"
+    );
+    assert!(
+        world.rig.task(lease.task).0.exposed,
+        "the exposed task stands"
+    );
+    assert!(
+        world.submitted().is_empty(),
+        "an unknown commit that applied submits nothing"
+    );
+    tool_contention_legs(label);
 }
 
 /// A peer's write moves the leased task to another compartment before the call's first commit, keeping its
@@ -1068,6 +1126,29 @@ fn submit_legs(label: &str) {
         assert_eq!(note.body, ContentHash::of(&request.input), "equal bodies");
         assert_eq!(world.answers_of(job), [Ok(Submitted::New)]);
     }
+
+    let world = World::new(label);
+    let lease = world.leased();
+    world.sandbox.repeat_next_submit();
+    let request = world.input(8);
+    let job = world.call(&lease, &request);
+    assert_eq!(
+        world.answers_of(job),
+        [Ok(Submitted::New), Ok(Submitted::Duplicate)],
+        "the sandbox answered the kernel's submit Duplicate"
+    );
+    assert_eq!(
+        world.sandbox.commands_of(job).len(),
+        1,
+        "the kernel submitted once"
+    );
+    assert_eq!(world.rig.wait(job).state, WaitState::Open);
+    let report = JobReport::new(job, ContentHash::of(&request.input), Presence::Live);
+    assert_eq!(
+        world.kernel.jobs(lease.task),
+        Ok(vec![report]),
+        "a Duplicate submit returns the id of a live job"
+    );
 }
 
 /// Row 9 of `run_tool`: a refused or unavailable submit cancels the wait in one commit of the wait alone, and
@@ -1178,6 +1259,7 @@ fn cancel_legs(label: &str) {
     };
     assert_eq!(world.rig.wait(call.correlation).state, WaitState::Open);
     cancel_race_legs(label);
+    cancel_contention_legs(label);
 }
 
 /// The wait of `task`'s one open call, read through `store`.
@@ -1954,6 +2036,16 @@ fn question_case(label: &str) {
     late.refused(KernelError::OutOfRange, || {
         late.kernel.ask_person(&lease, ask(&text))
     });
+
+    let equal = World::new(label);
+    let lease = equal.leased();
+    let ids = [(); 2].map(|()| equal.kernel.ask_person(&lease, ask(&text)).unwrap());
+    assert_ne!(ids[0], ids[1], "equal text gives two ids");
+    for id in ids {
+        assert_eq!(equal.rig.wait(id).state, WaitState::Open);
+        let note = equal.note(CallKind::Question, id).expect("a question note");
+        assert_eq!(note.body, ContentHash::of(text.as_bytes()), "equal bodies");
+    }
 }
 
 /// `ask_person`'s failed reads and puts, its conflict that plans again, and a cancel before its commit.
@@ -2025,42 +2117,96 @@ fn question_commit_legs(label: &str) {
     let world = World::new(label);
     let lease = world.leased();
     finished_before_commit(&world, &lease, || world.kernel.ask_person(&lease, ask()));
+
+    let world = World::new(label);
+    let lease = world.leased();
+    world.gets.lose_next_commit();
+    let answer = world.kernel.ask_person(&lease, ask());
+    assert_eq!(
+        answer,
+        Err(KernelError::Unavailable),
+        "an applied commit of unknown outcome returns no id"
+    );
+    assert_eq!(
+        *locked(&world.gets.lost),
+        1,
+        "the applied commit's loss fired"
+    );
+    let (wait, _) = open_call(world.observer(), lease.task);
+    let note = world.note(CallKind::Question, wait.correlation_id);
+    let body = note.map(|note| note.body);
+    assert_eq!(
+        body,
+        Some(ContentHash::of(b"which build?")),
+        "the question's wait and note stand"
+    );
     question_contention_legs(label);
 }
 
-/// Seven plans of `ask_person` conflict under the same token, and a cancel or a takeover lands before the
-/// eighth commit: the call answers that refusal and commits no wait and no note. Eight conflicts alone answer
-/// `Contended`.
+/// A peer's write that lands before the last commit of a contended call.
+#[derive(Clone, Copy, Debug)]
+enum Writer {
+    Cancel,
+    Takeover,
+    Unlease,
+    Conflict,
+}
+
+/// The peer reads `task`'s version when the hook runs and uses that version as the precondition for its write.
+fn rewrite(rig: &Rig, task: TaskId, change: fn(&mut Task)) -> impl FnOnce() + Send + 'static {
+    let store = rig.worker_store();
+    move || {
+        let row = store.get(&Key::Task(task)).unwrap().expect("a task row");
+        let version = row.version();
+        let Record::Task(mut stored) = row.into_record() else {
+            panic!("a task under a task key")
+        };
+        change(&mut stored);
+        let put = Transaction::new().put(Record::Task(stored), Expect::Version(version));
+        assert_eq!(store.commit(put), Ok(()), "the peer's write commits");
+    }
+}
+
+/// Queues a peer's write before each of the next `conflicts + 1` commits of the world's kernel: a rewrite of
+/// `task`'s unchanged row under its stored version before each of the first `conflicts` commit attempts, then
+/// `last`.
+fn contend(world: &World, task: TaskId, conflicts: usize, last: Writer) {
+    let rig = &world.rig;
+    let (peer, observer) = (rig.other_worker(), rig.worker_store());
+    match last {
+        Writer::Cancel => world.store.before_commit(move || {
+            assert_eq!(peer.cancel_task(task), Ok(()), "the host cancels the task");
+        }),
+        Writer::Takeover => world.store.before_commit(move || {
+            observer.advance(LEASE_TERM_MS + 1);
+            assert!(peer.claim(task).is_ok(), "the peer claims past the lease");
+        }),
+        Writer::Unlease => world.store.before_commit(rewrite(rig, task, |row| {
+            (row.lease_holder, row.lease_expires_at) = (None, None);
+        })),
+        Writer::Conflict => world.store.before_commit(rewrite(rig, task, |_| {})),
+    }
+    for _ in 0..conflicts {
+        world.store.before_commit(rewrite(rig, task, |_| {}));
+    }
+}
+
+/// After seven version conflicts under the same token, a cancel, a takeover or a rewrite of the row with no
+/// lease holder lands before `ask_person`'s eighth commit attempt. `ask_person` returns `TaskCancelled`,
+/// `LeaseLost` or `NotLeased`, respectively, and leaves the wait and note counts unchanged. Eight conflicts
+/// alone return `Contended`.
 fn question_contention_legs(label: &str) {
     let ask = || Question::new(Statement::new("which build?").unwrap());
     let wants = [
-        KernelError::TaskCancelled,
-        KernelError::LeaseLost,
-        KernelError::Contended,
+        (Writer::Cancel, KernelError::TaskCancelled),
+        (Writer::Takeover, KernelError::LeaseLost),
+        (Writer::Unlease, KernelError::NotLeased),
+        (Writer::Conflict, KernelError::Contended),
     ];
-    for want in wants {
+    for (last, want) in wants {
         let world = World::new(label);
         let lease = world.leased();
-        let (rig, task) = (&world.rig, lease.task);
-        let (peer, observer) = (rig.other_worker(), rig.worker_store());
-        if want == KernelError::TaskCancelled {
-            world.store.before_commit(move || {
-                assert_eq!(peer.cancel_task(task), Ok(()), "the host cancels the task");
-            });
-        } else if want == KernelError::LeaseLost {
-            world.store.before_commit(move || {
-                observer.advance(LEASE_TERM_MS + 1);
-                assert!(peer.claim(task).is_ok(), "the peer claims past the lease");
-            });
-        } else {
-            world
-                .store
-                .before_commit(peer_put(rig, Record::Task(rig.task(task).0)));
-        }
-        for _ in 0..7 {
-            let put = peer_put(rig, Record::Task(rig.task(task).0));
-            world.store.before_commit(put);
-        }
+        contend(&world, lease.task, 7, last);
         let kinds = |kind| world.observer().scan(kind).unwrap().len();
         let (waits, notes) = (kinds(RecordKind::Wait), kinds(RecordKind::Note));
         assert_eq!(world.kernel.ask_person(&lease, ask()), Err(want.clone()));
@@ -2068,6 +2214,68 @@ fn question_contention_legs(label: &str) {
         assert_eq!(ran, 8, "{want:?}: eight plans conflicted");
         let stored = (kinds(RecordKind::Wait), kinds(RecordKind::Note));
         assert_eq!(stored, (waits, notes), "{want:?}: no wait and no note");
+    }
+}
+
+/// A peer writes before each `run_tool` commit attempt. The fence returns `LeaseLost` when a peer cancels the
+/// task before attempt 1 or 8, or takes over before attempt 8. After eight conflicts `run_tool` returns
+/// `NotLeased` where the last write removed the lease holder, and `Contended` where the lease still holds. Each
+/// leg leaves the wait and note counts unchanged and submits nothing.
+fn tool_contention_legs(label: &str) {
+    let legs = [
+        (0, Writer::Cancel, KernelError::LeaseLost),
+        (7, Writer::Cancel, KernelError::LeaseLost),
+        (7, Writer::Takeover, KernelError::LeaseLost),
+        (7, Writer::Unlease, KernelError::NotLeased),
+        (7, Writer::Conflict, KernelError::Contended),
+    ];
+    for (conflicts, last, want) in legs {
+        let world = World::new(label);
+        let lease = world.leased();
+        contend(&world, lease.task, conflicts, last);
+        let kinds = |kind| world.observer().scan(kind).unwrap().len();
+        let (waits, notes) = (kinds(RecordKind::Wait), kinds(RecordKind::Note));
+        let answer = world.kernel.run_tool(&lease, world.input(8));
+        assert_eq!(answer, Err(want), "{last:?} after {conflicts} conflicts");
+        let ran = world.store.ran().before_commit;
+        assert_eq!(ran, conflicts + 1, "{last:?}: each queued write fired");
+        let stored = (kinds(RecordKind::Wait), kinds(RecordKind::Note));
+        assert_eq!(stored, (waits, notes), "{last:?}: no wait and no note");
+        assert!(world.submitted().is_empty(), "{last:?}: nothing submits");
+    }
+}
+
+/// A peer writes before each of the eight commit attempts of the cancel that follows a refused submit.
+/// `run_tool` returns the lease check's refusal in place of the submit's error, and `Contended` where the lease
+/// still holds. The wait becomes `Cancelled` when the peer cancels the task and stays `Open` in the other legs.
+fn cancel_contention_legs(label: &str) {
+    let legs = [
+        (
+            Writer::Cancel,
+            KernelError::TaskCancelled,
+            WaitState::Cancelled,
+        ),
+        (Writer::Takeover, KernelError::LeaseLost, WaitState::Open),
+        (Writer::Unlease, KernelError::NotLeased, WaitState::Open),
+        (Writer::Conflict, KernelError::Contended, WaitState::Open),
+    ];
+    for (last, want, state) in legs {
+        let world = World::new(label);
+        let lease = world.leased();
+        contend(&world, lease.task, 7, last);
+        world.store.before_commit(|| {});
+        let refused = PortErrorKind::Refused;
+        world.rig.ports.sandbox().fail_next_submit(refused);
+        let answer = world.kernel.run_tool(&lease, world.input(8));
+        assert_eq!(answer, Err(want), "{last:?}: the cancel's own error");
+        let ran = world.store.ran().before_commit;
+        assert_eq!(ran, 9, "{last:?}: each queued write fired");
+        let [call] = world.submitted()[..] else {
+            panic!("one submit")
+        };
+        assert_eq!(call.answer, Err(refused), "the submit fault fired");
+        let wait = world.rig.wait(call.correlation);
+        assert_eq!(wait.state, state, "{last:?}: the wait");
     }
 }
 
@@ -2210,6 +2418,33 @@ fn limit_case(label: &str) {
     );
 }
 
+fn choice_leg(label: &str) {
+    let world = World::new(label);
+    let compute = world.rig.ports.ports().compute;
+    let lease = world.leased();
+    let now = world.now();
+    let at = |millis: u64| Timestamp::from_millis(now.as_millis() + millis);
+    let limits = [at(10), at(20), at(20), at(15), now];
+    let provision = |until: &Timestamp| compute.provision(lease.task, *until).unwrap();
+    let held: Vec<Instance> = limits.iter().map(provision).collect();
+    assert!(
+        held.windows(2).all(|pair| pair[0] < pair[1]),
+        "the handles rise in the order of provisioning"
+    );
+    let job = world.call(&lease, &world.input(8));
+    assert_eq!(
+        world.submits_of(job)[0].instance,
+        held[2],
+        "the greatest limit, then the greatest handle"
+    );
+    assert_eq!(
+        world.rig.wait(job).deadline,
+        at(20),
+        "the chosen instance's limit is the wait's deadline"
+    );
+    assert_eq!(world.live().len(), limits.len(), "the call provisions none");
+}
+
 fn session_case(label: &str) {
     let world = World::new(label);
     let rig = &world.rig;
@@ -2299,6 +2534,7 @@ mod acceptance {
         #[test]
         fn sandbox_has_owner_limit_and_release() {
             limit_case("sandbox_has_owner_limit_and_release");
+            choice_leg("sandbox_has_owner_limit_and_release");
         }
 
         #[test]
