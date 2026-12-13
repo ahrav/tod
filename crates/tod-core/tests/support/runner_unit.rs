@@ -985,13 +985,10 @@ fn the_overlap_rule_ends_when_one_of_its_threads_fails_to_start() {
             released_together(
                 8,
                 &|index| {
-                    let builder = std::thread::Builder::new();
                     if index == 7 {
-                        // The test requests an oversized stack to trigger a start failure for the eighth
-                        // thread.
-                        builder.stack_size(1 << (usize::BITS - 2))
+                        Err(std::io::Error::other("injected eighth start failure"))
                     } else {
-                        builder
+                        Ok(std::thread::Builder::new())
                     }
                 },
                 &|| {
@@ -1005,8 +1002,9 @@ fn the_overlap_rule_ends_when_one_of_its_threads_fails_to_start() {
         .recv_timeout(Duration::from_secs(30))
         .expect("the rule ends once a thread fails to start");
     assert!(
-        message.starts_with("each thread of the overlap rule starts"),
-        "the rule panics with the start failure: {message}"
+        message.starts_with("each thread of the overlap rule starts")
+            && message.contains("injected eighth start failure"),
+        "the rule panics with the eighth start's injected failure: {message}"
     );
     assert_eq!(
         calls.load(Ordering::SeqCst),

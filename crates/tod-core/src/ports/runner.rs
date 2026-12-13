@@ -849,7 +849,7 @@ fn submits_overlapping<R: Copy + Send + Sync>(
     correlation: CorrelationId,
     request: R,
 ) {
-    let answers = released_together(8, &|_| std::thread::Builder::new(), &|| {
+    let answers = released_together(8, &|_| Ok(std::thread::Builder::new()), &|| {
         submit(correlation, request)
     });
     let count = |answer| answers.iter().filter(|given| **given == Ok(answer)).count();
@@ -864,7 +864,7 @@ fn submits_overlapping<R: Copy + Send + Sync>(
 /// started workers return without calling `work`, and the function panics.
 fn released_together<T: Send>(
     threads: usize,
-    builder: &dyn Fn(usize) -> std::thread::Builder,
+    builder: &dyn Fn(usize) -> std::io::Result<std::thread::Builder>,
     work: &(dyn Fn() -> T + Sync),
 ) -> Vec<T> {
     let barrier = Barrier::new(threads);
@@ -874,7 +874,7 @@ fn released_together<T: Send>(
         let mut started = all_started.lock().unwrap_or_else(PoisonError::into_inner);
         let spawned: std::io::Result<Vec<_>> = (0..threads)
             .map(|index| {
-                builder(index).spawn_scoped(scope, || {
+                builder(index)?.spawn_scoped(scope, || {
                     let go = *all_started.lock().unwrap_or_else(PoisonError::into_inner);
                     go.then(|| {
                         barrier.wait();
