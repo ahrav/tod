@@ -172,9 +172,9 @@ fn end_by(run: &Arc<Run>, grace_end: Instant) {
 #[cfg(test)]
 mod tests {
     use std::io::{PipeReader, Read};
-    use std::sync::Arc;
+    use std::sync::{Arc, mpsc};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::runner::{RunEnd, RunPoll, Runner, Submitted};
@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn the_drop_kills_each_run_at_its_own_grace_end() {
-        let runner = ChildRunner::new(roles::lingering(Duration::from_millis(200)));
+        let runner = ChildRunner::new(roles::lingering(GRACE));
         let (second, first) = (run_id(1), run_id(2));
         assert_eq!(runner.submit(second, task()), Ok(Submitted::New));
         let second_run = runner.run(second).expect("the accepted run");
@@ -392,7 +392,22 @@ mod tests {
         let first_run = runner.run(first).expect("the accepted run");
         let watcher = first_run.pid().expect("the run holds its child");
         first_run.preset(0, 1);
-        roles::guarded("the drop", move || drop(runner));
+        let entry = Instant::now();
+        child::set_clock(watched, Some(entry));
+        let (done, dropped) = mpsc::channel();
+        thread::spawn(move || {
+            drop(runner);
+            let _ = done.send(());
+        });
+        begun(&second_run, "the drop ends the second run");
+        begun(
+            &first_run,
+            "the first run's attempt begins while the second run's attempt, whose clock stands at the drop's entry, waits out its grace",
+        );
+        child::set_clock(watched, None);
+        dropped
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("the drop returns inside the hang guard");
         let first_attempt = *first_run
             .trace()
             .last()
@@ -405,8 +420,16 @@ mod tests {
             .killed
             .expect("the drop kills the second run's child");
         assert!(
+            second_attempt.grace_end >= entry + GRACE,
+            "the second run's grace ends no sooner than its launch's {GRACE:?} behind the drop's entry: {second_attempt:?}"
+        );
+        assert!(
             killed >= second_attempt.grace_end,
             "the second run's kill waits out its own grace: {second_attempt:?}"
+        );
+        assert!(
+            first_attempt.begun < killed,
+            "the first run's attempt begins ahead of the second run's kill, so the drop ends its runs side by side: {first_attempt:?} against {second_attempt:?}"
         );
         let first_end = first_attempt.ended.expect("the first run's attempt ends");
         assert!(
