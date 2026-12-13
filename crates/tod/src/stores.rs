@@ -139,17 +139,14 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
 pub(crate) fn make_private_root(root: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(0o700).create(root) {
         Ok(()) => {
-            let dir = File::open(root)?;
-            let (made, named) = (dir.metadata()?, fs::symlink_metadata(root)?);
-            if (made.dev(), made.ino()) != (named.dev(), named.ino()) {
-                return Err(ErrorKind::NotADirectory.into());
-            }
-            dir.set_permissions(Permissions::from_mode(0o700))?;
+            // The caller must keep `root` bound to the checked directory until chmod completes.
+            // The umask can remove owner read permission, so opening it first can fail.
+            check_private_root(root)?;
+            fs::set_permissions(root, Permissions::from_mode(0o700))
         }
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => check_private_root(root),
+        Err(error) => Err(error),
     }
-    check_private_root(root)
 }
 
 pub(crate) fn check_private_root(root: &Path) -> io::Result<()> {
