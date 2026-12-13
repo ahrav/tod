@@ -1434,6 +1434,17 @@ impl Fx {
             (want.len(), want.len()),
             "{run}: total sends and writes across both destinations"
         );
+        let mut logged: BTreeMap<OperationId, usize> = BTreeMap::new();
+        for call in self.rig.destination.log() {
+            if call.verb == "deliver" {
+                *logged.entry(call.operation).or_default() += 1;
+            }
+        }
+        let once: BTreeMap<OperationId, usize> = want.keys().map(|&id| (id, 1)).collect();
+        assert_eq!(
+            logged, once,
+            "{run}: the call log of every handle holds one send of each operation, at any destination"
+        );
         for operation in &operations {
             let (id, request) = (operation.id, want[&operation.id]);
             let destination = &request.destination;
