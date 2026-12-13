@@ -1198,6 +1198,43 @@ mod recovery {
     }
 
     #[test]
+    fn a_parked_event_put_again_before_the_stop_is_refused_at_the_stop() {
+        let stood = Arc::new(Mutex::new(None));
+        let noted = Arc::clone(&stood);
+        let error = refused_at_the_stop(Box::new(move |call, store, _| {
+            let Call::Committed(transaction) = call else {
+                return false;
+            };
+            let mut noted = noted.lock().expect("lock the note");
+            let handled = transaction.puts().iter().find(|put| {
+                matches!(put.record(), Record::Event(event) if event.status == EventStatus::Handled)
+            });
+            let (Some(handled), None) = (handled, *noted) else {
+                return false;
+            };
+            let row = store.get(&handled.key()).expect("read the parked event");
+            let row = row.expect("the parked event is stored");
+            assert_eq!(row.record(), handled.record(), "the park's event");
+            let again =
+                Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+            store.commit(again).expect("put the parked event again");
+            *noted = Some(row.version());
+            true
+        }));
+        let parked = stood.lock().expect("lock the note");
+        let parked = parked.expect("the fault put a parked event again");
+        assert_eq!(
+            error,
+            format!(
+                "task 0 moved its event version from {} to {} across its park",
+                parked - 1,
+                parked + 1
+            ),
+            "the first park's event stood at version {parked} behind its park"
+        );
+    }
+
+    #[test]
     fn a_stop_at_the_leases_last_millisecond_still_drains() {
         let fault = after_the_last_claim(|store, _| store.advance(LEASE_TERM_MS));
         let (drained, ran, moves) = faulty(1, fault);

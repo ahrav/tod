@@ -28,7 +28,9 @@ The bench target `recovery_throughput` now runs the recovery driver, the public 
    `Running` under the first worker's lease with their events pending and no wait, and 256 `Pending` with no
    lease holder, no expiry, the initial fencing token and no wait. Each event stays bound to its task, each
    claimed task's stored expiry and fencing token equal the grant its claim returned, and each wait matches the
-   correlation id and deadline its step asked for.
+   correlation id and deadline its step asked for. Each of the 128 handled events stands exactly one version
+   above the driver's read just before its parking step, so a parked event that the first worker put a second
+   time ends the run at the stop.
 5. The driver drops the first worker and its ports, then moves the store clock to one millisecond past the
    greatest stored expiry of the 128 `Running` tasks. A lease already expired at the stop or a deadline or
    takeover point past the clock's range is an error. On entry to the timed drain, the successor reads its
@@ -130,8 +132,9 @@ case turned red for. A record store wrapper under the crate's `tests/` hands a w
 to a case's fault. Over it the driver refuses a listed parked task, a listed task this run did not bind and a
 task listed twice, each behind a valid prefix, and a page of 65 distinct eligible tasks, each with no successor
 claim committed behind the refused page, a due wait, a context with two events, with another task's event, with a wait and with an operation, an event unbound
-before its park, a `bind` that answers an earlier task, a stored expiry apart from its grant and a lease expired
-before the stop, each with no call of `advance`, and a takeover that keeps the token. A `wake_context` that
+before its park, a `bind` that answers an earlier task, a stored expiry apart from its grant, a lease expired
+before the stop and a parked event put again unchanged before the stop, each of these three with no call of
+`advance`, and a takeover that keeps the token. A `wake_context` that
 answers `Contended` seven times for one item still drains 384 items and counts 384 contexts, and eight such answers end the run. One case brackets
 the driver's elapsed time between readings of its own: it is no shorter than the time from the successor's call
 for its ports to its last commit, and no longer than the time from the clock move to the first read after the

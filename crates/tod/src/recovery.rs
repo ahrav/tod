@@ -281,6 +281,7 @@ fn stop_first(
         stop.tasks.push(task);
     }
     let mut grants = Vec::with_capacity(CLAIMED);
+    let mut read = Vec::with_capacity(PARKED);
     for (n, &task) in (0..).zip(&stop.tasks[..CLAIMED]) {
         let lease = kernel
             .claim(task)
@@ -297,7 +298,9 @@ fn stop_first(
             continue;
         }
         let event = stop.event_of[&task];
-        let Record::Event(stored) = load(&ports, Key::Event(event))?.into_record() else {
+        let row = load(&ports, Key::Event(event))?;
+        read.push(row.version());
+        let Record::Event(stored) = row.into_record() else {
             return Err(format!(
                 "the event of task {n} holds another record before its park"
             ));
@@ -320,6 +323,15 @@ fn stop_first(
         n if n < CLAIMED => (TaskState::Running, EventStatus::Pending, Some(first), 0),
         _ => (TaskState::Pending, EventStatus::Pending, None, 0),
     })?;
+    // `read` holds each parked event's version just before its park, in bind order. The parking step puts
+    // its event once.
+    for (n, (before, after)) in read.iter().zip(&stop.event_versions).enumerate() {
+        if before.checked_add(1) != Some(*after) {
+            return Err(format!(
+                "task {n} moved its event version from {before} to {after} across its park"
+            ));
+        }
+    }
     let (step, target) = takeover_point(&ports, &stop, &grants)?;
     drop((kernel, ports));
     advance(step);
