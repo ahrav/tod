@@ -94,11 +94,11 @@ fn relayed(pass: PassKind, request: RequestKind) -> Turn {
 
 fn answers(runner: &InMemoryRunner, run: CorrelationId) -> Vec<RunReply> {
     let log = runner.log(run).into_iter();
-    let answered = log.filter_map(|event| match event {
+    log.filter_map(|event| match event {
         RunEvent::Answered(_, reply) => Some(reply),
         _ => None,
-    });
-    answered.collect()
+    })
+    .collect()
 }
 
 mod acceptance {

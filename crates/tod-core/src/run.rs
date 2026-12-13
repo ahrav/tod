@@ -550,6 +550,16 @@ mod tests {
         };
         let bytes = postcard::to_allocvec(&reply).expect("the reply encodes");
         assert!(fits_a_frame(&bytes), "{} bytes pass the frame", bytes.len());
+        let over = vec![b'<'; MAX_RESULT_STORED_LEN + 1];
+        let reply = RunReply::JobLog {
+            bytes: render_tool_result(correlation(7), &over),
+            next: u64::MAX,
+        };
+        let bytes = postcard::to_allocvec(&reply).expect("the reply encodes");
+        assert!(
+            !fits_a_frame(&bytes),
+            "one stored byte more passes the frame"
+        );
     }
 
     fn varint_len(number: usize) -> usize {

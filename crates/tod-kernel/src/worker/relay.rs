@@ -54,8 +54,8 @@ pub(super) fn relay(
                 .map(RunReply::Correlation),
         ),
         RunRequest::JobRead { job, from, max } => {
-            let max = usize::try_from(max)
-                .map_or(MAX_RESULT_STORED_LEN, |max| max.min(MAX_RESULT_STORED_LEN));
+            let max = usize::try_from(max).unwrap_or(usize::MAX);
+            let max = max.min(MAX_RESULT_STORED_LEN);
             verb(kernel.job_log(lease, job, from, max)).map(|output| RunReply::JobLog {
                 bytes: render_tool_result(output.job, &output.bytes),
                 next: output.next,
