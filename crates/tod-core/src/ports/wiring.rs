@@ -371,6 +371,34 @@ mod tests {
     }
 
     #[test]
+    fn the_call_after_ordinal_u32_max_panics() {
+        let first = InMemoryPorts::new(7);
+        first
+            .workers
+            .store(u64::from(u32::MAX) - 1, Ordering::Relaxed);
+        let _last = first.worker();
+        let past = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| first.worker()))
+            .expect_err("the call after ordinal u32::MAX panics");
+        let text = past
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| past.downcast_ref::<String>().map(String::as_str))
+            .expect("a panic message");
+        assert!(
+            text.starts_with(
+                "a family of in-memory ports makes at most 2^32 - 1 calls of worker()"
+            ),
+            "the panic names the family's bound: {text}"
+        );
+    }
+
+    #[test]
+    fn the_debug_output_of_ports_names_the_type_alone() {
+        let ports = InMemoryPorts::new(3).ports();
+        assert_eq!(format!("{ports:?}"), "Ports { .. }");
+    }
+
+    #[test]
     fn workers_share_records_intake_blobs_and_destination() {
         let first = InMemoryPorts::new(3);
         let worker = first.worker();

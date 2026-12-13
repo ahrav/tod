@@ -1419,6 +1419,26 @@ mod conformance {
                 .collect();
             let shapes = [vec![], vec![1, 16], vec![15, 0], vec![16, 0]];
             assert_eq!(logged, shapes, "the suite sent each shape");
+
+            // A second run over the same adapter is answered, since its ids differ from the first run's.
+            conformance_offsets(&adapter, &request, 2);
+            let ids: Vec<CorrelationId> = adapter
+                .calls()
+                .into_iter()
+                .map(|sent| sent.correlation)
+                .collect();
+            let suite_id = |run: u128, draw: u128| {
+                CorrelationId::mint(Timestamp::from_millis(0), (run << 16) | draw).unwrap()
+            };
+            let draws = [0x8100, 0x8101, 0x8102, 0x8103];
+            let minted: Vec<CorrelationId> = [1, 2]
+                .into_iter()
+                .flat_map(|run| draws.map(|draw| suite_id(run, draw)))
+                .collect();
+            assert_eq!(
+                ids, minted,
+                "each run's ids hold the run above 16 bits of draw"
+            );
         }
 
         #[test]

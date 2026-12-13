@@ -317,6 +317,7 @@ mod tests {
         TraceLabel, TracePayload,
     };
 
+    use super::Written;
     use crate::{Kernel, KernelError};
 
     fn at(millis: u64) -> Timestamp {
@@ -443,10 +444,11 @@ mod tests {
     }
 
     /// A record port over an in-memory store that, when armed, applies a commit and then answers `Unavailable`,
-    /// fails `get` for one key, or fails `now`.
+    /// answers one commit with a given refusal and applies nothing, fails `get` for one key, or fails `now`.
     struct Flaky {
         inner: Arc<dyn RecordStore>,
         lose_reply: Mutex<bool>,
+        refuse_commit: Mutex<Option<CommitError>>,
         fail_get: Mutex<Option<Key>>,
         fail_now: Mutex<bool>,
         attempts: Mutex<usize>,
@@ -459,6 +461,7 @@ mod tests {
             Arc::new(Self {
                 inner,
                 lose_reply: Mutex::new(false),
+                refuse_commit: Mutex::new(None),
                 fail_get: Mutex::new(None),
                 fail_now: Mutex::new(false),
                 attempts: Mutex::new(0),
@@ -539,6 +542,9 @@ mod tests {
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
             *locked(&self.attempts) += 1;
+            if let Some(refusal) = locked(&self.refuse_commit).take() {
+                return Err(refusal);
+            }
             self.inner.commit(transaction)?;
             if *locked(&self.lose_reply) {
                 return Err(CommitError::Unavailable);
@@ -749,6 +755,44 @@ mod tests {
             memory.ports().blob_store.get(home.compartment, &hash),
             Ok(Some(b"landed".to_vec()))
         );
+    }
+
+    /// A write at a given id answers by the key its commit met: `Taken` for the entry's own key, `Guarded` for
+    /// an id of `absent`, and the refusal of `record_trace` for every other key.
+    #[test]
+    fn a_write_at_an_id_names_the_key_its_commit_met() {
+        let memory = InMemoryPorts::new(3);
+        let flaky = Flaky::over(memory.ports().record_store);
+        let ports = Ports {
+            record_store: flaky.clone(),
+            ..memory.ports()
+        };
+        let kernel = kernel(ports);
+        let home = context(1);
+        let id = |draw| TraceId::mint(at(1), draw).expect("time 1 has ids");
+        let (own, guard, free, other) = (id(1), id(2), id(3), id(4));
+        let write = |id, absent: &[TraceId]| {
+            kernel.write_entry_at(id, &home, TraceLabel::Input.kind(), b"x", absent)
+        };
+        assert_eq!(write(guard, &[]), Ok(Written::New));
+        assert_eq!(write(own, &[free, guard]), Ok(Written::Guarded));
+        assert_eq!(write(own, &[free]), Ok(Written::New));
+        assert_eq!(write(own, &[free]), Ok(Written::Taken));
+        assert_eq!(entries(memory.record_store()).len(), 2);
+
+        // A store that names a key the commit holds neither as its entry nor as a guard.
+        for key in [Key::TraceEntry(other), Key::Task(home.task)] {
+            let conflict = CommitError::Conflict(key);
+            let detail = conflict.to_string();
+            *locked(&flaky.refuse_commit) = Some(conflict);
+            assert_eq!(
+                write(free, &[own]),
+                Err(TraceError::Port(PortError::new(
+                    PortErrorKind::Refused,
+                    &detail
+                )))
+            );
+        }
     }
 
     #[test]

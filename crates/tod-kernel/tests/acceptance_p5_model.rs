@@ -381,24 +381,14 @@ fn next_prompt(prefix: &[u8], append: &[u8]) -> Vec<u8> {
     [prefix, append].concat()
 }
 
-fn replace_request(
+/// A peer's write that puts the request row at `id` again with `change` applied.
+fn rewrite_request(
     case: &Case,
     id: TraceId,
-    parts: Vec<EvidenceRef>,
-    breakpoints: Vec<u64>,
-    bytes: &[u8],
+    change: impl FnOnce(&mut TraceEntry) + Send + 'static,
 ) -> impl FnOnce() + Send + 'static {
-    let (store, blobs) = (case.rig.worker_store(), case.rig.ports.ports().blob_store);
-    let (compartment, len, hash) = (
-        case.compartment(),
-        bytes.len() as u64,
-        ContentHash::of(bytes),
-    );
+    let store = case.rig.worker_store();
     move || {
-        let manifest = Manifest::new(parts, breakpoints, len, hash).unwrap();
-        let stored = blobs
-            .put(compartment, &manifest.to_bytes().unwrap())
-            .unwrap();
         let row = store
             .get(&Key::TraceEntry(id))
             .unwrap()
@@ -407,10 +397,32 @@ fn replace_request(
         let Record::TraceEntry(mut entry) = row.into_record() else {
             unreachable!("a trace entry under a trace key")
         };
-        entry.payload_ref = PayloadRef::Stored(stored);
+        change(&mut entry);
         let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Version(version));
         assert_eq!(store.commit(put), Ok(()), "the replacement commits");
     }
+}
+
+fn replace_request(
+    case: &Case,
+    id: TraceId,
+    parts: Vec<EvidenceRef>,
+    breakpoints: Vec<u64>,
+    bytes: &[u8],
+) -> impl FnOnce() + Send + 'static {
+    let blobs = case.rig.ports.ports().blob_store;
+    let (compartment, len, hash) = (
+        case.compartment(),
+        bytes.len() as u64,
+        ContentHash::of(bytes),
+    );
+    rewrite_request(case, id, move |entry| {
+        let manifest = Manifest::new(parts, breakpoints, len, hash).unwrap();
+        let stored = blobs
+            .put(compartment, &manifest.to_bytes().unwrap())
+            .unwrap();
+        entry.payload_ref = PayloadRef::Stored(stored);
+    })
 }
 
 fn plant_output(case: &Case, position: u64) -> impl FnOnce() + Send + 'static {
@@ -2137,7 +2149,13 @@ mod acceptance {
             assert_eq!(handle.blobs.refused(), [ContentHash::of(b"")]);
             assert_eq!(case.entry(TraceLabel::Checkpoint, 0), None);
 
-            for leg in ["a longer request", "a shifted cut", "other bytes"] {
+            let same_bytes = "the same bytes in other parts";
+            for leg in [
+                "a longer request",
+                "a shifted cut",
+                "other bytes",
+                same_bytes,
+            ] {
                 let case = Case::new(policy.clone(), ROOMY);
                 let handle = case.handle();
                 let lease = handle.worker.lease(&case.rig, case.scope);
@@ -2153,6 +2171,13 @@ mod acceptance {
                     "a longer request" => {
                         parts.push(input);
                         (vec![1, 3], [prompt.clone(), get_append.clone()].concat())
+                    }
+                    "the same bytes in other parts" => {
+                        let cut = case.policy.instruction_text.len();
+                        let blobs = case.rig.ports.ports().blob_store;
+                        let rest = blobs.put(case.compartment(), &prompt[cut..]).unwrap();
+                        parts = vec![EvidenceRef::Blob(instructions), EvidenceRef::Blob(rest)];
+                        (vec![1, 2], prompt.clone())
                     }
                     _ => {
                         let mut forged = case.policy.instruction_text.clone();
@@ -2180,9 +2205,77 @@ mod acceptance {
                 let cut = case.policy.instruction_text.len() as u64;
                 let quoted = (prompt.len(), [cut, prompt.len() as u64]);
                 let same = (rebuilt.len(), &offsets[..]) == (quoted.0, &quoted.1[..]);
-                let rule = "alone keeps the quoted length and cuts";
-                assert_eq!(same, leg == "other bytes", "the leg of other bytes {rule}");
+                let keeps = leg == "other bytes" || leg == same_bytes;
+                let rule = "whether the replacement keeps the quoted length and cuts";
+                assert_eq!(same, keeps, "{leg}: {rule}");
+                let rule = "whether the replacement rebuilds to the quoted bytes";
+                let quoted = leg == "a shifted cut" || leg == same_bytes;
+                assert_eq!(rebuilt == prompt, quoted, "{leg}: {rule}");
             }
+
+            // The request row put again with one field changed and the turn's own manifest kept.
+            for leg in ["another task", "another run", "another compartment"] {
+                let case = Case::new(policy.clone(), ROOMY);
+                let handle = case.handle();
+                let lease = handle.worker.lease(&case.rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let rig = &case.rig;
+                let task = TaskId::mint(rig.at(), rig.draw()).unwrap();
+                let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+                let elsewhere = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
+                let request = run_entry_id(case.run, TraceLabel::Request, 0);
+                let replace = rewrite_request(&case, request, move |entry| match leg {
+                    "another task" => entry.task = task,
+                    "another run" => entry.run = run,
+                    _ => entry.compartment = elsewhere,
+                });
+                let store = handle.worker.store.clone();
+                before_commit(&handle.worker.store, REQUEST_COMMIT, move || {
+                    store.inner().before_get(Key::TraceEntry(request), replace);
+                });
+                let answer = handle.call(&case, &lease, &get_append);
+                assert_eq!(answer, Err(KernelError::Contended), "{leg}");
+                assert!(case.stand_in().calls().is_empty(), "{leg} sends nothing");
+                let spend = case.spend();
+                assert_eq!((spend.holds.len(), spend.settled), (0, NOTHING), "{leg}");
+                let row = case.entry(TraceLabel::Request, 0).unwrap();
+                let placed = (row.task, row.run, row.compartment);
+                let own = (lease.task, case.run, case.compartment());
+                assert_ne!(placed, own, "{leg}: the replacement stands");
+                if leg != "another compartment" {
+                    let prompt = next_prompt(&case.policy.instruction_text, &get_append);
+                    let cuts = vec![
+                        case.policy.instruction_text.len() as u64,
+                        prompt.len() as u64,
+                    ];
+                    let rule = "the replaced row rebuilds to the quoted request";
+                    assert_eq!(case.rebuilt(0), (prompt, cuts), "{leg}: {rule}");
+                }
+            }
+
+            // A blob port that answers two puts with the hashes of other bytes: the instruction text's put stores
+            // the text short of its last byte, and the append's put stores that byte and then the append. The
+            // request rebuilds to the quoted bytes, with its first cut one byte early.
+            let case = Case::new(policy.clone(), ROOMY);
+            let handle = case.handle();
+            let lease = handle.worker.lease(&case.rig, case.scope);
+            handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+            let text = &case.policy.instruction_text;
+            assert_eq!(&case.first_prefix(), text, "the checkpoint is empty");
+            let (head, last) = text.split_at(text.len() - 1);
+            handle.blobs.answer_put_of(text, head);
+            handle
+                .blobs
+                .answer_put_of(&get_append, &[last, &get_append].concat());
+            let answer = handle.call(&case, &lease, &get_append);
+            assert_eq!(answer, Err(KernelError::Contended), "a cut one byte early");
+            assert!(case.stand_in().calls().is_empty(), "a cut one byte early");
+            let spend = case.spend();
+            assert_eq!((spend.holds.len(), spend.settled), (0, NOTHING));
+            let prompt = next_prompt(text, &get_append);
+            let cuts = vec![text.len() as u64 - 1, prompt.len() as u64];
+            let rule = "the request rebuilds to the quoted bytes, cut one byte early";
+            assert_eq!(case.rebuilt(0), (prompt, cuts), "{rule}");
         }
 
         #[test]

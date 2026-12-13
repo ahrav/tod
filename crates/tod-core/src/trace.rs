@@ -569,6 +569,7 @@ mod tests {
     use super::{
         MANIFEST_FORMAT, MAX_MANIFEST_LEN, Manifest, ManifestError, TraceError, TraceLabel,
     };
+    use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{ContentHash, EventId, EvidenceRef, TraceId};
 
     const EVENT: [u8; 16] = [
@@ -859,6 +860,88 @@ mod tests {
             Manifest::from_bytes(&breakpoints),
             Err(ManifestError::TooLong)
         );
+    }
+
+    #[test]
+    fn a_manifest_gives_back_the_fields_it_was_built_from() {
+        let manifest = golden();
+        assert_eq!(manifest.parts().len(), 4);
+        assert_eq!(manifest.breakpoints(), [1, 3, 4]);
+        assert_eq!(manifest.total_len(), 300);
+        assert_eq!(hex(manifest.prompt_hash().as_bytes()), PROMPT);
+    }
+
+    #[test]
+    fn each_refusal_has_its_text() {
+        let newer = ManifestError::NewerFormat {
+            stored: 2,
+            reader: 1,
+        };
+        for (error, text) in [
+            (
+                ManifestError::BreakpointsNotRising,
+                "the breakpoints do not rise strictly from at least 1",
+            ),
+            (
+                ManifestError::BreakpointPastParts,
+                "a breakpoint passes the count of parts",
+            ),
+            (newer, "the manifest is at format 2, above the reader's 1"),
+            (ManifestError::Malformed, "the bytes are no manifest"),
+            (
+                ManifestError::NotItsHash,
+                "the manifest's bytes do not match their hash",
+            ),
+            (
+                ManifestError::TooLong,
+                "the manifest is longer than 1048576 bytes",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text);
+        }
+        let port = PortError::new(PortErrorKind::Refused, "busy");
+        let length = TraceError::LengthMismatch {
+            stated: 3,
+            actual: 1 << 64,
+        };
+        for (error, text) in [
+            (TraceError::UnknownTrace, "no trace entry has that id"),
+            (
+                TraceError::NotARequest,
+                "the trace entry is no model request",
+            ),
+            (
+                TraceError::MalformedManifest(ManifestError::Malformed),
+                "the manifest is malformed: the bytes are no manifest",
+            ),
+            (TraceError::MissingManifest, "the manifest blob is missing"),
+            (TraceError::MissingPart(2), "part 2 is missing"),
+            (
+                TraceError::ForeignPart(3),
+                "part 3 lies in another compartment",
+            ),
+            (
+                TraceError::PartMismatch(4),
+                "part 4's bytes do not match its hash",
+            ),
+            (TraceError::PointerPart(5), "part 5 names a pointer payload"),
+            (
+                length,
+                "the prompt is 18446744073709551616 bytes, and the manifest states 3",
+            ),
+            (
+                TraceError::PromptHashMismatch,
+                "the prompt's hash differs from the manifest's",
+            ),
+            (TraceError::IdUnavailable, "no trace id could be minted"),
+            (TraceError::Port(port), "a port failed: refused: busy"),
+            (
+                TraceError::PromptTooLarge,
+                "room for the prompt's bytes or its breakpoint offsets could not be reserved",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text);
+        }
     }
 
     #[test]

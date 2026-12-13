@@ -22,11 +22,13 @@ use super::support::locked;
 
 /// Forwards every call to `inner`. It keeps the bytes of each put in call order, refuses the first put of the
 /// armed bytes, refuses the first get after `fail_next_get`, and answers the first get after `lose_next_get`
-/// as an absent blob. Each refusal and each lost get is counted and names its hash.
+/// as an absent blob. Each refusal and each lost get is counted and names its hash. After `answer_put_of`, the
+/// first put of the chosen bytes stores other bytes and answers with their hash.
 pub struct Blobs {
     inner: Arc<dyn BlobStore>,
     puts: Mutex<Vec<Vec<u8>>>,
     put_fault: Mutex<Option<(Vec<u8>, PortError)>>,
+    put_swaps: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
     get_fault: Mutex<Option<Option<PortError>>>,
     refused: Mutex<Vec<ContentHash>>,
 }
@@ -37,6 +39,7 @@ impl Blobs {
             inner,
             puts: Mutex::new(Vec::new()),
             put_fault: Mutex::new(None),
+            put_swaps: Mutex::new(Vec::new()),
             get_fault: Mutex::new(None),
             refused: Mutex::new(Vec::new()),
         })
@@ -49,6 +52,11 @@ impl Blobs {
 
     pub fn fail_put_of(&self, bytes: &[u8], error: PortError) {
         *locked(&self.put_fault) = Some((bytes.to_vec(), error));
+    }
+
+    /// The first put of `bytes` stores `stored` in their place and answers with the hash of `stored`.
+    pub fn answer_put_of(&self, bytes: &[u8], stored: &[u8]) {
+        locked(&self.put_swaps).push((bytes.to_vec(), stored.to_vec()));
     }
 
     pub fn fail_next_get(&self, error: PortError) {
@@ -75,7 +83,12 @@ impl BlobStore for Blobs {
             return Err(error);
         }
         drop(armed);
-        self.inner.put(compartment, bytes)
+        let mut swaps = locked(&self.put_swaps);
+        let chosen = swaps.iter().position(|(chosen, _)| chosen == bytes);
+        let stored = chosen.map(|at| swaps.remove(at).1);
+        drop(swaps);
+        self.inner
+            .put(compartment, stored.as_deref().unwrap_or(bytes))
     }
 
     fn get(
