@@ -16,7 +16,7 @@ use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, EffectKind, EventId, EventStatus,
     IntakeFailure, Key, Note, NoteId, OperationState, Scope, ScopeId, SourceCursor, SourceId,
-    TaskId, TaskState, Timestamp, WaitState,
+    TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{
@@ -2038,6 +2038,42 @@ mod acceptance {
                 (second.state, second.lease_holder.is_some()),
                 (TaskState::Running, true),
                 "the worker claims the second listed task past the Contended first"
+            );
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let cursor =
+                SourceCursor::new(side.clone(), STALE_AFTER_MS, fx.rig.scope, compartment, at);
+            fx.rig.put(Record::SourceCursor(cursor));
+            for key in ["first", "second"] {
+                fx.rig.ports.intake().push(&side, arrival(key));
+                let event = fx.rig.kernel.intake(&side, 8).unwrap().stored[0];
+                fx.rig.kernel.bind(event).unwrap().expect("a new task");
+            }
+            let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+            let [head, tail] = listed[..] else {
+                panic!("two claimable tasks: {listed:?}");
+            };
+            let mut half = fx.rig.task(head).0;
+            half.lease_holder = Some(WorkerId::mint(at, fx.rig.draw()).unwrap());
+            fx.rig.put(Record::Task(half));
+            let relisted = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+            assert_eq!(
+                relisted,
+                [head, tail],
+                "a holder with no expiry stays listed"
+            );
+            let malformed = fx.rig.task(head);
+            assert_eq!(fx.did(), PassKind::Claimed);
+            assert_eq!(
+                fx.rig.task(head),
+                malformed,
+                "the task with half a lease stands as stored"
+            );
+            let second = fx.rig.task(tail).0;
+            assert_eq!(
+                (second.state, second.lease_holder.is_some()),
+                (TaskState::Running, true),
+                "the worker claims the second listed task past the half lease"
             );
         }
 

@@ -3250,6 +3250,47 @@ fn an_ill_formed_scope_or_lease_grants_nothing() {
 }
 
 #[test]
+fn a_claim_over_half_a_lease_is_refused_and_writes_nothing() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let lease = rig.leased_task("start");
+    let rival_store = Hooked::over(rig.worker_store());
+    let rival = kernel_on(&rig, rival_store.clone());
+    let whole = rig.task(lease.task).0;
+    let (mut holder_alone, mut expiry_alone) = (whole.clone(), whole.clone());
+    holder_alone.lease_expires_at = None;
+    expiry_alone.lease_holder = None;
+    for half in [holder_alone, expiry_alone] {
+        let form = (half.lease_holder, half.lease_expires_at);
+        rig.put(Record::Task(half));
+        let claims = [
+            (&rig.kernel, store.records()),
+            (&rival, rival_store.records()),
+        ];
+        for (kernel, caller) in claims {
+            assert_refused(
+                rig.observer(),
+                caller,
+                &rig.destination,
+                KernelError::NotLeased,
+                || kernel.claim(lease.task),
+            );
+        }
+        assert_eq!(
+            rig.task(lease.task).0.fencing_token,
+            lease.token,
+            "{form:?}"
+        );
+    }
+    rig.put(Record::Task(whole));
+    let again = rig.kernel.claim(lease.task).unwrap();
+    assert_eq!(
+        Some(again.token),
+        lease.token.successor(),
+        "the holder claims the row again once both lease fields stand"
+    );
+}
+
+#[test]
 fn a_read_by_an_actor_whose_lease_fields_are_half_set_is_denied_and_writes_nothing() {
     let (rig, store) = Rig::over(Hooked::over);
     let at = rig.at();
