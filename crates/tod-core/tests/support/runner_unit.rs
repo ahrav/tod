@@ -349,6 +349,10 @@ impl ScriptedPeer for StopsThenPanics {
             return PeerMove::Ask(RunRequest::ModelCall(Vec::new()));
         }
         let runner = self.runner.upgrade().expect("the test holds the runner");
+        assert!(
+            runner.state.try_lock().is_ok(),
+            "the callback runs with the lock released"
+        );
         assert_eq!(runner.stop(self.run), Ok(()), "stop during a move is Ok");
         panic!("the peer panics after its stop");
     }
@@ -394,6 +398,10 @@ fn a_factory_that_stops_its_run_and_panics_leaves_it_stopped() {
     let weak = Arc::downgrade(&runner);
     runner.on_submit(Box::new(move |_| {
         let runner = weak.upgrade().expect("the test holds the runner");
+        assert!(
+            runner.state.try_lock().is_ok(),
+            "the callback runs with the lock released"
+        );
         assert_eq!(runner.stop(run), Ok(()), "stop inside the factory is Ok");
         panic!("the factory panics after its stop");
     }));
@@ -603,9 +611,33 @@ enum Fault {
     /// A poll of an idle run directly after an `Idle` poll of the same id returns the outstanding request of
     /// another run, if another run has one.
     SecondIdlePollReadsAnAsker,
+    /// As `SecondIdlePollReadsAnAsker`, where the other run was submitted before the polled one.
+    SecondIdlePollReadsAnOlderAsker,
     /// A poll of a run with an outstanding request returns `Idle` when the latest call was an `Idle` poll of
     /// another id.
     IdlePollOfAnotherIdHidesARequest,
+    /// As `IdlePollOfAnotherIdHidesARequest`, where the id of that `Idle` poll was submitted after the polled id.
+    IdlePollOfANewerIdHidesARequest,
+    /// A repeated `submit` of a run in the state `Repeated`, while another accepted run's log ends with an
+    /// accepted answer, harms the run that `Harms` names.
+    RepeatBesideAnIdleRun(Repeated, Harms),
+}
+
+/// The state of the repeated run under `Fault::RepeatBesideAnIdleRun`: its log ends with `Asked`, or holds
+/// `Ended(Exited)` or `Ended(Stopped)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Repeated {
+    Asking,
+    Exited,
+    Stopped,
+}
+
+/// The run that `Fault::RepeatBesideAnIdleRun` harms: it stops each idle run, or it stops an asking repeated
+/// run and restarts an ended one under a fresh inner id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Harms {
+    TheIdleRun,
+    TheRepeatedRun,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -700,22 +732,75 @@ impl Wrong {
         inner_ids.into_iter().filter(|inner| asks(*inner)).collect()
     }
 
-    fn another_asker(&self, own: CorrelationId) -> Option<CorrelationId> {
+    /// The first run in `Seen::runs`, or the first one submitted before `own` where `older` holds, whose log
+    /// ends with `Asked`.
+    fn another_asker(&self, own: CorrelationId, older: bool) -> Option<CorrelationId> {
         let asks =
             |inner: CorrelationId| matches!(self.inner.log(inner).last(), Some(RunEvent::Asked(_)));
         let inner_ids: Vec<_> = self.seen().runs.iter().map(|(_, inner)| *inner).collect();
+        let place = |id: CorrelationId| inner_ids.iter().position(|inner| *inner == id);
+        inner_ids
+            .iter()
+            .copied()
+            .find(|inner| *inner != own && asks(*inner) && (!older || place(*inner) < place(own)))
+    }
+
+    /// Whether `later` was submitted after `earlier`, both outer ids.
+    fn submitted_after(&self, later: CorrelationId, earlier: CorrelationId) -> bool {
+        let seen = self.seen();
+        let place = |id: CorrelationId| seen.runs.iter().position(|(outer, _)| *outer == id);
+        matches!((place(later), place(earlier)), (Some(later), Some(earlier)) if later > earlier)
+    }
+
+    /// The inner runs whose logs end with an accepted answer: the idle live runs.
+    fn idle_runs(&self) -> Vec<CorrelationId> {
+        let inner_ids: Vec<_> = self.seen().runs.iter().map(|(_, inner)| *inner).collect();
         inner_ids
             .into_iter()
-            .find(|inner| *inner != own && asks(*inner))
+            .filter(|inner| matches!(self.inner.log(*inner).last(), Some(RunEvent::Answered(..))))
+            .collect()
+    }
+
+    /// Under `RepeatBesideAnIdleRun`, for a repeated `submit` of `run`, the harm of the fault where the repeated
+    /// run is in the fault's state and another run is idle.
+    fn repeat_harms(&self, run: CorrelationId) -> Option<Harms> {
+        let Some(Fault::RepeatBesideAnIdleRun(state, harms)) = self.fault else {
+            return None;
+        };
+        if !self.named(run) {
+            return None;
+        }
+        let inner = self.target(run, false);
+        let log = self.inner.log(inner);
+        let in_state = match state {
+            Repeated::Asking => matches!(log.last(), Some(RunEvent::Asked(_))),
+            Repeated::Exited => log.contains(&RunEvent::Ended(RunEnd::Exited)),
+            Repeated::Stopped => log.contains(&RunEvent::Ended(RunEnd::Stopped)),
+        };
+        let beside = self.idle_runs().into_iter().any(|idle| idle != inner);
+        (in_state && beside).then_some(harms)
     }
 }
 
 impl Runner for Wrong {
     fn submit(&self, correlation: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
+        let harms = self.repeat_harms(correlation);
+        if harms == Some(Harms::TheIdleRun) {
+            for idle in self.idle_runs() {
+                let _ = self.inner.stop(idle);
+            }
+        }
+        let repeated = self.target(correlation, false);
+        let asking = matches!(self.inner.log(repeated).last(), Some(RunEvent::Asked(_)));
+        if harms == Some(Harms::TheRepeatedRun) && asking {
+            let _ = self.inner.stop(repeated);
+        }
         let mut seen = self.seen();
         seen.idle_poll = None;
         let known = seen.runs.iter().any(|(outer, _)| *outer == correlation);
-        let restarts = known && self.fault == Some(Fault::DuplicateRestarts);
+        let restarts = known
+            && (self.fault == Some(Fault::DuplicateRestarts)
+                || (harms == Some(Harms::TheRepeatedRun) && !asking));
         let inner = if restarts {
             seen.restarts += 1;
             id(7, seen.restarts)
@@ -758,12 +843,26 @@ impl Runner for Wrong {
             (Some(Fault::IdlePollStopsItsRun), RunPoll::Idle) => {
                 let _ = self.inner.stop(target);
             }
-            (Some(Fault::SecondIdlePollReadsAnAsker), RunPoll::Idle) if repeats => {
-                if let Some(asker) = self.another_asker(target) {
+            (
+                Some(
+                    fault @ (Fault::SecondIdlePollReadsAnAsker
+                    | Fault::SecondIdlePollReadsAnOlderAsker),
+                ),
+                RunPoll::Idle,
+            ) if repeats => {
+                let older = fault == Fault::SecondIdlePollReadsAnOlderAsker;
+                if let Some(asker) = self.another_asker(target, older) {
                     return self.inner.poll(asker);
                 }
             }
             (Some(Fault::IdlePollOfAnotherIdHidesARequest), RunPoll::Asked { .. }) if switched => {
+                self.seen().idle_poll = Some(run);
+                return Ok(RunPoll::Idle);
+            }
+            (Some(Fault::IdlePollOfANewerIdHidesARequest), RunPoll::Asked { .. })
+                if idle_before.is_some_and(|idle| self.submitted_after(idle, run)) =>
+            {
+                self.seen().idle_poll = Some(run);
                 return Ok(RunPoll::Idle);
             }
             _ => {}
@@ -1069,6 +1168,56 @@ fn the_poll_suite_fails_an_idle_poll_of_another_id_that_hides_a_request() {
         Fault::IdlePollOfAnotherIdHidesARequest,
         "an Idle poll of another run leaves this run's request outstanding",
     );
+}
+
+#[test]
+fn the_poll_suite_fails_a_second_idle_poll_that_reads_an_older_asking_run() {
+    the_poll_suite_fails(
+        Fault::SecondIdlePollReadsAnOlderAsker,
+        "a second poll of an idle run beside an older asking run stays Idle",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_an_idle_poll_of_a_newer_id_that_hides_a_request() {
+    the_poll_suite_fails(
+        Fault::IdlePollOfANewerIdHidesARequest,
+        "an Idle poll of a newer run leaves this run's request outstanding",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_a_repeated_submit_that_harms_a_run_beside_an_idle_run() {
+    let cases = [
+        (
+            Repeated::Asking,
+            Harms::TheIdleRun,
+            "a repeated submit of an asking run leaves an idle live run Idle",
+        ),
+        (
+            Repeated::Asking,
+            Harms::TheRepeatedRun,
+            "a repeated submit of an asking run beside an idle run keeps the repeated run as it was",
+        ),
+        (
+            Repeated::Exited,
+            Harms::TheIdleRun,
+            "a repeated submit of an exited run leaves an idle live run Idle",
+        ),
+        (
+            Repeated::Exited,
+            Harms::TheRepeatedRun,
+            "a repeated submit of an exited run beside an idle run keeps the repeated run as it was",
+        ),
+        (
+            Repeated::Stopped,
+            Harms::TheIdleRun,
+            "a stop of an asking run and the repeated submits behind it leave an idle live run Idle",
+        ),
+    ];
+    for (state, harms, rule) in cases {
+        the_poll_suite_fails(Fault::RepeatBesideAnIdleRun(state, harms), rule);
+    }
 }
 
 #[test]
