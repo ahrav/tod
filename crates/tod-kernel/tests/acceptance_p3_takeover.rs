@@ -1459,11 +1459,7 @@ impl Fx {
         }
         self.settled_as_planned();
         self.sends_follow_dispatch();
-        let tally = self.tally.borrow();
-        let (refused, contended) = (tally.refused_offers, tally.contended);
-        drop(tally);
-        assert_eq!(refused, 0, "{run}: no worker meets a refused offer");
-        assert_eq!(contended, 0, "{run}: no wake context answers Contended");
+        self.retried_none();
         let past = self
             .task_row()
             .lease_expires_at
@@ -1492,6 +1488,15 @@ impl Fx {
             }
             Judge::Parks | Judge::Takes => {}
         }
+    }
+
+    fn retried_none(&self) {
+        let run = self.run;
+        let tally = self.tally.borrow();
+        let (refused, contended) = (tally.refused_offers, tally.contended);
+        drop(tally);
+        assert_eq!(refused, 0, "{run}: no worker meets a refused offer");
+        assert_eq!(contended, 0, "{run}: no wake context answers Contended");
     }
 
     fn sends_follow_dispatch(&self) {
@@ -2050,6 +2055,7 @@ fn unsettled_work(seed: u64, fault: PortErrorKind, want: OperationState, cut: Op
         "{run}: the replaced holder asks again for the {want:?} operation"
     );
     fx.sends_follow_dispatch();
+    fx.retried_none();
     dispatched_at
 }
 
