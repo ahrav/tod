@@ -1907,6 +1907,42 @@ mod acceptance {
             assert_eq!(world.store.ran().after_get, 1, "the hook fired");
             assert!(world.notes().is_empty());
             assert_eq!(world.puts(), puts, "no text is put");
+
+            // The source is stale under both bounds, but the peer's update changes which onset determines the
+            // note ID.
+            let world = World::new();
+            world.set_cursor(|cursor| cursor.stale_after_ms = 1 << 48);
+            world
+                .observer()
+                .set(Timestamp::from_millis(START + (1 << 49) + step));
+            let key = Key::SourceCursor(source.clone());
+            let mut lowered = world.cursor(&source);
+            lowered.stale_after_ms = threshold;
+            let peer = peer_put(&world.rig, Record::SourceCursor(lowered));
+            world.store.after_get(key.clone(), peer);
+            let (reads, commits) = (world.store.reads(&key), world.caller().commits());
+            let attempts = world.store.commit_attempts().len();
+            let due = world.stale_id(START + threshold);
+            let raised = world.kernel().raise_alerts(&source);
+            assert_eq!(
+                raised,
+                Ok(vec![due]),
+                "the source is stale at the lowered bound"
+            );
+            assert_eq!(world.store.ran().after_get, 1, "the hook fired");
+            assert_eq!(
+                world.store.reads(&key) - reads,
+                3,
+                "the first plan reads the cursor and its version again, and the second plan reads it"
+            );
+            assert_eq!(
+                world.store.commit_attempts()[attempts..],
+                [Ok(())],
+                "the second plan commits"
+            );
+            assert_eq!(world.caller().commits() - commits, 1);
+            assert_eq!(world.note_ids(), vec![due]);
+            assert_eq!(world.cursor(&source).stale_after_ms, threshold);
         }
 
         #[test]
