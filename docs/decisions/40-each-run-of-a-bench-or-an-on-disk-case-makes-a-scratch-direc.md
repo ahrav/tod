@@ -44,18 +44,35 @@ each with `fs::remove_dir`, which removes an empty directory. `Scratch::remove(f
 names a case made, files first, then directories in order. An absent name counts as removed. The removal walks no
 tree, follows no link (`fs::remove_file` on a link removes the link), changes no mode and calls no recursive
 removal. `footprint::run(measure, scratch, take)` takes the footprint step as a value, which each bench passes as
-`footprint` over the whole mix, and chooses the removal by what the step returned. Where the take-in refused the
-run's directory because a store path already stood there (`footprint::Error::Dir`, or an adapter's `PathExists`
-for the records or the blobs), the run removes its own directory alone, with `fs::remove_dir`, which fails on a
-directory that holds entries, and unlinks no file of that pair: the pair keeps every byte, the directory stays
-with it, and the line names the take-in. After `Blobs(PathExists)` the record store that the take-in made stays
-there too. After every other outcome the run removes its stores by name, and where the take-in and the removal
-both fail, its line names the take-in. The cases `a_run_keeps_every_byte_of_a_pair_its_take_in_refused`,
+`footprint` over the whole mix, and chooses the removal by what the step returned. A failed create of either
+adapter keeps every byte beneath the run's directory, and the run fails and leaves the path: where the step
+returned `footprint::Error::Dir`, `Records` or `Blobs`, whatever the error inside, the run removes its own
+directory alone, with `fs::remove_dir`, which fails on a directory that holds entries, and unlinks no file beneath
+it, and the line names the take-in. `footprint` returns each of the three from the part ahead of the take-in
+alone, `Dir` ahead of both creates and `Records` and `Blobs` from an adapter's `create`, where a store's create
+did not finish, so the run cannot name the files beneath that store as its own. A store path that already stood
+there (`Dir(AlreadyExists)`, or an adapter's `PathExists` for the records or the blobs) holds a pair of another's
+making, and the pair keeps every byte. A blob directory that stands at the adapter's create and that its owner
+cannot list (mode 0300) fails `FsBlobStore::create` at its read of the root, `Blobs(Failed)`, ahead of any file of
+the create's own, and a `LAYOUT` file and a compartment's file in it stand as they were. After a `Blobs` error the
+record store that the step made stays there too, and so does each file that a create made before it failed.
+After every other outcome the run removes its stores by name, and where the take-in and the removal both fail, its
+line names the take-in. The cases `a_run_keeps_every_byte_of_a_pair_its_take_in_refused`,
 `a_run_removes_its_stores_behind_a_failed_take_in` and `a_run_reports_the_take_in_where_the_removal_fails_too`
 hold these three rules, each through a step that the case passes to `run`; the second takes `Mint`, and
-`a_run_removes_its_stores_behind_another_adapter_error` takes `Records(NotRegularFile)` and
-`Blobs(NotDirectory)`, each returned after the step made the run's stores, and requires the take-in's line and an
-empty scratch root. `a_run_returns_the_line_of_a_whole_footprint` passes a step that returns a whole footprint and
+`a_run_removes_its_stores_behind_each_error_past_the_creates` takes `Text`, `Put`, `Clock`, `Commit`, `LogRemains`,
+`Unexpected` and `Walk`, the other errors of the take-in and of the count, each returned after the step made the
+run's stores, and requires the take-in's line and an empty scratch root.
+`a_run_keeps_every_byte_beneath_a_blob_root_its_create_cannot_list` passes a step that makes the run's record
+store, plants a directory `blobs` of mode 0300 with a `LAYOUT` file and a compartment's file in it, and returns the
+error of the real `FsBlobStore::create` on it. It requires that error to be the failed read of the root, with the
+error number that a listing of the same directory gives, the take-in's line, both planted files and the record
+store's files with their bytes, the directory's mode 0300, and the run's directory with those two stores alone. A
+process that lists a directory of mode 0300, as a privileged user does, takes `PathExists` from that create: the
+case then prints that it holds nothing there and returns. `a_run_keeps_the_stores_behind_another_error_of_a_create`
+takes `Records(NotRegularFile)` and `Blobs(NotDirectory)`, each returned after the step made the run's stores, and
+requires the take-in's line and every file of the stores with its bytes.
+`a_run_returns_the_line_of_a_whole_footprint` passes a step that returns a whole footprint and
 requires, for each name of `MEASURED`, the line `measured_line` gives and an empty scratch root.
 
 The removal runs only beneath a chain of directories that the run's user alone can change. Before its first
@@ -90,8 +107,9 @@ nothing to remove.
 
 What is left: a process of the same user can change a path between this read and an unlink, and such a process
 can unlink the files itself. The read covers each directory as it stands at the read, and each unlink resolves its
-path again. No case reaches the owner comparison, since making a directory that another user owns takes a
-privilege the tests do not hold.
+path again. A failed create of either adapter stands outside what is left: the run then unlinks no file, keeps
+every byte beneath its directory, fails and leaves the path. No case reaches the owner comparison, since making a
+directory that another user owns takes a privilege the tests do not hold.
 
 A removal that cannot finish fails the run with the label of the place it could not remove, and leaves it. A failed or killed
 run leaves its directory under the build's scratch root, where the build's own clean (`cargo clean`) removes it,
@@ -109,4 +127,9 @@ removal after the take-in, which `run(measure, scratch, take)` above replaces), 
 `40-the-wiring-refuses-a-quarantined-record-store-handle.md` (its case now removes its directory through
 `Scratch::remove_stores`). The step `40-scratch-new` had the removal's error and the bench's line carry the
 refused path; by the lead's ruling in the step `40-refused-pair`, constraint C7 of issue 19 holds for the wiring
-too, and both carry the label.
+too, and both carry the label. The step `40-failed-create-keeps` widened the keeping removal from `Dir` and the two
+`PathExists` to every `Dir`, `Records` and `Blobs`, behind the decision panel's two holds on finding C3 of the
+second delta round of this ticket's pull request: until then, after a `Blobs(Failed)` on a blob directory of mode
+0300, the run removed by name a `LAYOUT` file and a compartment's file that it never made. The case
+`a_run_removes_its_stores_behind_another_adapter_error`, which required an empty scratch root behind
+`Records(NotRegularFile)` and `Blobs(NotDirectory)`, left with that rule.

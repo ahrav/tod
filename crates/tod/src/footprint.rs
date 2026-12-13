@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tod_blob_fs::{Durability, FsBlobStore, OpenError::PathExists as BlobsExist};
+use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::COMMIT_BOUND;
@@ -19,7 +19,7 @@ use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId, EventKind,
     ScopeId, SourceCursor, SourceId, SubjectId, TaskId, TextError, Timestamp,
 };
-use tod_store_sqlite::{OpenError::PathExists as RecordsExist, SqliteStore};
+use tod_store_sqlite::SqliteStore;
 
 use crate::mix::{self, MixEvent, Stream};
 use crate::stores::{self, BLOBS, RECORDS, Scratch};
@@ -254,7 +254,9 @@ pub fn bench(measure: &str, scratch: impl AsRef<Path>) -> ExitCode {
 
 /// # Errors
 ///
-/// `run` returns the line that names the failed step.
+/// `run` returns the line that names the failed step. Where `take` returns `Error::Dir`, `Error::Records` or
+/// `Error::Blobs`, a store's create failed: `run` keeps every byte beneath the run's directory, removes that
+/// directory only if it is empty, and returns the line of the take-in.
 pub fn run(
     measure: &str,
     scratch: &Path,
@@ -265,7 +267,7 @@ pub fn run(
         .map_err(|error| failed("make the run's directory", &error.kind()))?;
     let taken = take(dir.path());
     let removed = match &taken {
-        Err(Error::Dir(_) | Error::Records(RecordsExist) | Error::Blobs(BlobsExist)) => {
+        Err(Error::Dir(_) | Error::Records(_) | Error::Blobs(_)) => {
             dir.remove(&[], &[dir.path().to_path_buf()])
         }
         _ => dir.remove_stores(dir.path(), &compartments.map(CompartmentId::of)),

@@ -398,7 +398,8 @@ mod mix {
         };
         use tod_core::records::{
             CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
-            EventKind, Key, ScopeId, SourceCursor, SourceId, SubjectId, TaskId, Timestamp,
+            EventKind, Key, ScopeId, SourceCursor, SourceId, SubjectId, TaskId, TextError,
+            Timestamp,
         };
         use tod_store_sqlite::{OpenError, Phase, SqliteStore};
 
@@ -1061,6 +1062,105 @@ mod mix {
         }
 
         #[test]
+        fn a_run_keeps_every_byte_beneath_a_blob_root_its_create_cannot_list() {
+            let compartment = compartments()[0];
+            let case = scratch("bench-unlisted");
+            let (mut run, mut records, mut planted) = (PathBuf::new(), Vec::new(), Vec::new());
+            let (mut listed, mut refused) = (Ok(()), None);
+            let line = footprint::run("hot_bytes", case.path(), |dir| {
+                run = dir.to_path_buf();
+                drop(
+                    SqliteStore::create(&dir.join(RECORDS), clock())
+                        .expect("the run's record store"),
+                );
+                records = file_bytes(&dir.join(RECORDS));
+                let blobs = dir.join(BLOBS);
+                private_dir(&blobs);
+                plant(&blobs.join("LAYOUT"), b"a marker this run never wrote");
+                plant(
+                    &file_of(dir, compartment),
+                    b"a compartment's file this run never made",
+                );
+                planted = file_bytes(&blobs);
+                fs::set_permissions(&blobs, Permissions::from_mode(0o300))
+                    .expect("the mode is set");
+                listed = fs::read_dir(&blobs).map(drop);
+                let taken = FsBlobStore::create(&blobs, Durability::NoSync)
+                    .map(|_| Footprint::default())
+                    .map_err(FootprintError::Blobs);
+                refused = taken.clone().err();
+                taken
+            })
+            .expect_err("the create refuses the planted directory");
+            let blobs = run.join(BLOBS);
+            let mode = fs::symlink_metadata(&blobs).map(|found| found.mode() & 0o7777);
+            let restored = fs::set_permissions(&blobs, Permissions::from_mode(0o700));
+            let Err(unlisted) = listed else {
+                println!(
+                    "this process lists a directory of mode 0300, so the create answers \
+                     PathExists and the case holds nothing here"
+                );
+                restored.expect("the planted directory takes mode 0700");
+                case.remove_stores(&run, &[compartment])
+                    .expect("the planted names and the record store are removed by name");
+                close(case);
+                return;
+            };
+            let refusal = FootprintError::Blobs(tod_blob_fs::OpenError::Failed {
+                step: "read the root",
+                class: tod_blob_fs::ErrorClass::Io,
+                code: unlisted.raw_os_error().unwrap_or(0),
+            });
+            assert_eq!(
+                refused.as_ref(),
+                Some(&refusal),
+                "the create stops at its read of the root"
+            );
+            assert_eq!(
+                line,
+                format!("the bench failed to take the mix in: {refusal:?}")
+            );
+            assert_eq!(planted.len(), 2, "the step planted two files: {planted:?}");
+            for (name, bytes) in &planted {
+                assert_eq!(
+                    fs::read(blobs.join(name)).ok().as_ref(),
+                    Some(bytes),
+                    "{name}: a planted file stands with its bytes"
+                );
+            }
+            let left = names(case.path());
+            assert_eq!(left.len(), 1, "the run's directory stands: {left:?}");
+            assert_eq!(case.path().join(&left[0]), run, "at the name the run made");
+            assert_eq!(
+                mode.ok(),
+                Some(0o300),
+                "the planted directory keeps its mode"
+            );
+            restored.expect("the planted directory takes mode 0700");
+            assert_eq!(names(&run), [BLOBS, RECORDS], "the run's directory");
+            assert!(
+                file_bytes(&blobs) == planted,
+                "the planted directory holds its two files alone: {:?}",
+                names(&blobs)
+            );
+            assert!(
+                records
+                    .iter()
+                    .any(|(name, _)| name == tod_store_sqlite::FILE_NAME),
+                "the step made the record store's file: {:?}",
+                names(&run.join(RECORDS))
+            );
+            assert!(
+                file_bytes(&run.join(RECORDS)) == records,
+                "the record store keeps its files and bytes: {:?}",
+                names(&run.join(RECORDS))
+            );
+            case.remove_stores(&run, &[compartment])
+                .expect("the planted names and the record store are removed by name");
+            close(case);
+        }
+
+        #[test]
         fn a_run_removes_its_stores_behind_a_failed_take_in() {
             let compartments = compartments();
             let case = scratch("bench-failed");
@@ -1088,12 +1188,58 @@ mod mix {
         }
 
         #[test]
-        fn a_run_removes_its_stores_behind_another_adapter_error() {
+        fn a_run_keeps_the_stores_behind_another_error_of_a_create() {
             let compartments = compartments();
             let case = scratch("bench-adapter");
             for refusal in [
                 FootprintError::Records(OpenError::NotRegularFile),
                 FootprintError::Blobs(tod_blob_fs::OpenError::NotDirectory),
+            ] {
+                let mut held = Vec::new();
+                let line = footprint::run("hot_bytes", case.path(), |dir| {
+                    footprint::footprint(dir, 30).expect("the mix's first chunk goes in");
+                    held = pair_bytes(dir);
+                    Err(refusal.clone())
+                })
+                .expect_err("the take-in fails");
+                let made = |name: &str| held.iter().any(|(held, _)| held == name);
+                assert!(
+                    made("records/store.db") && made("blobs/LAYOUT") && held.len() >= 6,
+                    "{refusal:?}: the step made both stores and the compartments' files"
+                );
+                assert_eq!(
+                    line,
+                    format!("the bench failed to take the mix in: {refusal:?}")
+                );
+                let left = names(case.path());
+                assert_eq!(
+                    left.len(),
+                    1,
+                    "{refusal:?}: the run's directory stands: {left:?}"
+                );
+                let run = case.path().join(&left[0]);
+                assert!(
+                    pair_bytes(&run) == held,
+                    "{refusal:?}: the stores keep every file and every byte"
+                );
+                case.remove_stores(&run, &compartments)
+                    .expect("the kept stores are removed by name");
+            }
+            close(case);
+        }
+
+        #[test]
+        fn a_run_removes_its_stores_behind_each_error_past_the_creates() {
+            let compartments = compartments();
+            let case = scratch("bench-past");
+            for refusal in [
+                FootprintError::Text(TextError::Empty),
+                FootprintError::Put(planted()),
+                FootprintError::Clock(planted()),
+                FootprintError::Commit(CommitError::Invalid),
+                FootprintError::LogRemains,
+                FootprintError::Unexpected,
+                FootprintError::Walk(ErrorKind::PermissionDenied),
             ] {
                 let mut made = false;
                 let line = footprint::run("hot_bytes", case.path(), |dir| {
