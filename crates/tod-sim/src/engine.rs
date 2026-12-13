@@ -394,6 +394,12 @@ impl Run {
         self.core().record(None, kind, value);
     }
 
+    /// The port calls of the whole run that reached `before`.
+    pub(crate) fn calls(&self) -> u32 {
+        let core = self.core();
+        core.spent[0].saturating_add(core.spent[1])
+    }
+
     /// The port calls of the phase, with each role step of the phase that acted with no port call.
     pub(crate) fn spent(&self) -> u32 {
         let core = self.core();

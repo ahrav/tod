@@ -26,6 +26,14 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   call at the bound is answered with a crash, so it reaches no adapter and its slot is dead. The end conditions
   still run once with the oracle on; their premise and accepted counts join the report, and the failure's detail
   holds their violations.
+- **The run's cap.** Decision 14's time budget, `liveness::RUN_BOUND`, 1,200 port calls across both phases,
+  holds every run, by the lead's ruling on the engine's and the liveness draft's review rounds: a verb that
+  keeps calling a port inside one step reaches no phase bound between steps. The engine checks the cap at every
+  gated call, before the call reaches its adapter; a run that reaches it fails with `liveness-bound`, whose
+  detail names the cap, and the call at the cap is answered with a crash. The list of failure ids stays closed.
+  The workload plans of the `burst` and `tasks` scenarios keep the liveness bound at or under 600, so a run that
+  keeps to both phase bounds never reaches the cap. The case `a_verb_that_keeps_calling_a_port_ends_the_run_at_its_cap`
+  runs it with the oracle on and off.
 - **What the bound's detail says.** A round changed a record version where a commit applied in it. The detail
   names the round in progress, cut by the bound, and the last completed round, `none` where no round completed.
   `yes` for the round in progress shows a run still writing at the bound: a constant is too small, and a later

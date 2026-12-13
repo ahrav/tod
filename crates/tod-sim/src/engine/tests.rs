@@ -1068,7 +1068,7 @@ fn calls_past_the_fault_bound_inside_one_step_draw_nothing_from_the_plan() {
             return Ok(Did::Idle);
         }
         let bound = usize::try_from(super::FAULT_BOUND).expect("a bound fits");
-        for _ in 0..bound + 100 {
+        for _ in 0..bound / 4 {
             let _ = ctx.call(Verb::Intake(source(0)), None, |kernel| {
                 kernel.intake(&source(0), 1)
             });
@@ -1402,7 +1402,7 @@ fn a_panicking_destructor_of_a_role_or_an_arrival_fails_the_run_inside_the_catch
 
 #[test]
 fn the_fault_bound_ends_its_phase_and_a_held_arrival_is_pushed_in_the_liveness_phase() {
-    const COUNT: usize = 300;
+    const COUNT: usize = 110;
     let mut pushes: Vec<Push> = (0..COUNT)
         .map(|at| Push {
             source: 0,
@@ -1942,7 +1942,7 @@ fn refilled_at_the_stop(report: &Report) -> Option<u16> {
 #[test]
 fn a_slot_crashed_at_the_fault_bound_is_refilled_at_the_stop_and_works_in_the_liveness_phase() {
     let busy = || {
-        (0..300).map(|at| Push {
+        (0..110).map(|at| Push {
             source: 0,
             ready: Box::new(|_| true),
             content: Box::new(move |_| arrival(&format!("k{at}"))),
@@ -1959,8 +1959,8 @@ fn a_slot_crashed_at_the_fault_bound_is_refilled_at_the_stop_and_works_in_the_li
         );
         (report, seen.map(|seen| hold(&seen, "seen").clone()))
     };
-    // Seed 77 is the first of seeds 0 to 3999 whose fault phase ends at its bound with a slot crashed.
-    let seed = 77;
+    // Seed 93 is the first of seeds 0 to 3999 whose fault phase ends at its bound with a slot crashed.
+    let seed = 93;
     let (report, seen) = case(seed);
     passed(&report);
     assert!(
@@ -1969,7 +1969,7 @@ fn a_slot_crashed_at_the_fault_bound_is_refilled_at_the_stop_and_works_in_the_li
         report.line()
     );
     let slot =
-        refilled_at_the_stop(&report).expect("seed 77 leaves a slot crashed at the fault bound");
+        refilled_at_the_stop(&report).expect("seed 93 leaves a slot crashed at the fault bound");
     let steps = &seen[usize::from(slot)];
     let crashed = steps
         .iter()
@@ -2194,4 +2194,35 @@ fn the_liveness_clock_skips_a_cancelled_task_s_expiry() {
         "the cancelled task stores a later lease expiry"
     );
     assert_eq!(clock_moves(&report), Vec::<u64>::new(), "{}", report.line());
+}
+
+/// A verb that keeps calling a port inside the fault phase reaches the run's cap of port calls: the run fails
+/// with `liveness-bound`, the cap's call reaches no adapter, and the report counts exactly the cap's calls.
+#[test]
+fn a_verb_that_keeps_calling_a_port_ends_the_run_at_its_cap() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let calling = script(|ctx| {
+            let polled = ctx.call(Verb::Intake(source(1)), None, |kernel| {
+                for _ in 0..10_000 {
+                    let _ = kernel.intake(&source(1), 1);
+                }
+                Ok(())
+            });
+            taken(polled).map(|_| Did::Acted)
+        });
+        let report = run(scenario(vec![vec![calling]], arrivals(2)), CASE, 0, oracle);
+        let failure = report.failure.as_ref().expect("the cap fails the run");
+        assert_eq!(failure.id, FailureId::LivenessBound, "{}", failure.detail);
+        assert!(
+            failure.detail.contains("cap of 1200 port calls"),
+            "{}",
+            failure.detail
+        );
+        let calls = report.fault_calls + report.liveness_calls;
+        assert_eq!(calls, crate::liveness::RUN_BOUND, "{}", report.line());
+        assert_eq!(
+            report.liveness_calls, 0,
+            "the cap ends the fault phase's verb"
+        );
+    }
 }

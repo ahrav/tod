@@ -21,6 +21,8 @@ pub const PER_ARRIVAL: u32 = 6;
 /// For a taskless scenario, each source that receives an arrival contributes `MIN_ARRIVALS` to the aggregate
 /// arrival floor.
 pub const MIN_ARRIVALS: usize = 2;
+/// Decision 14's time budget: one case and seed makes at most this many port calls, across both phases.
+pub const RUN_BOUND: u32 = 1_200;
 
 fn times(count: usize, each: u32) -> u32 {
     u32::try_from(count)
@@ -121,9 +123,19 @@ fn yes(changed: bool) -> &'static str {
     if changed { "yes" } else { "no" }
 }
 
-/// In the liveness phase, each port call costs one unit.
+/// A run whose port calls reach `RUN_BOUND`, in either phase, fails with `liveness-bound` ahead of the next
+/// call's adapter; in the liveness phase, each port call and each role step that acts with no port call costs
+/// one unit of the phase's bound.
 pub(crate) fn fail_at_bound(engine: &Run) -> bool {
     if engine.failed() {
+        return true;
+    }
+    if engine.calls() >= RUN_BOUND {
+        let detail = format!(
+            "the run reached its cap of {RUN_BOUND} port calls across both phases (decision 14), where a verb \
+             kept calling a port"
+        );
+        conclude(engine, FailureId::LivenessBound, detail);
         return true;
     }
     if !engine.in_liveness() {
