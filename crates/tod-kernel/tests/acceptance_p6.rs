@@ -987,11 +987,33 @@ mod acceptance {
                 raced("cancel_task", cancelled, key, &|| {
                     assert_eq!(kernel.cancel_task(cancelled), Ok(()));
                 });
+                let finishing = kernel.claim(world.clean_task()).unwrap();
+                let attempts = world.store.commit_attempts().len();
+                raced("a finish", finishing.task, key, &|| {
+                    let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+                    assert_eq!(kernel.commit_step(&finishing, finish), Ok(()));
+                });
+                retried("a finish", finishing.task, attempts);
+                let waking = kernel.claim(world.clean_task()).unwrap();
+                let wake = rig.correlation();
+                let deadline = world.observer().now().unwrap().as_millis() + 50_000;
+                let park = Step::new(vec![], vec![wait_on(wake, deadline)], vec![], StepEnd::Park);
+                assert_eq!(kernel.commit_step(&waking, park), Ok(()));
+                let done = arrival(&format!("wake-{}", world.draw())).with_correlation_id(wake);
+                let done = rig.take_in(done);
+                let attempts = world.store.commit_attempts().len();
+                raced("a completion's wake", waking.task, key, &|| {
+                    let settled = kernel.settle_wait(wake, Settlement::Completion(done));
+                    assert_eq!(settled, Ok(SettleOutcome::Settled));
+                });
+                retried("a completion's wake", waking.task, attempts);
                 let rows = [
                     ("renew", renewed.task, TaskState::Running),
                     ("request_effect", intending.task, TaskState::Running),
                     ("commit_step", parking.task, TaskState::Waiting),
                     ("cancel_task", cancelled, TaskState::Cancelled),
+                    ("a finish", finishing.task, TaskState::Done),
+                    ("a completion's wake", waking.task, TaskState::Pending),
                 ];
                 (rows, parking.task, correlation)
             };
@@ -1052,6 +1074,29 @@ mod acceptance {
                 world.facts(reading),
                 (true, true),
                 "the read's retry keeps the peer's fact beside its own"
+            );
+            let exposed = world.clean_task();
+            let fired = Arc::new(AtomicBool::new(false));
+            let private_read = read_in_hook(rig.other_worker(), exposed, private.clone(), &fired);
+            world.store.before_commit(private_read);
+            let (want, attempts) = (
+                rig.row(&seen).into_record(),
+                world.store.commit_attempts().len(),
+            );
+            assert_eq!(kernel.read(exposed, &seen), Ok(want));
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "the peer's private commit landed inside the exposing read"
+            );
+            assert_eq!(
+                world.store.commit_attempts()[attempts..],
+                [Err(CommitError::Conflict(Key::Task(exposed))), Ok(())],
+                "the exposing read's first fact commit conflicts and its retry commits"
+            );
+            assert_eq!(
+                world.facts(exposed),
+                (true, true),
+                "the exposing read's retry keeps the peer's private fact beside its own"
             );
 
             let reader = world.clean_task();
