@@ -13,8 +13,9 @@ and number of assumptions, and require each row's assertion message and fixed st
 in that function's text. The launcher test checks that each row selects the same lane as the table.
 
 A harness's attribute run is the unbroken run of lines that start with `#[` above its `fn` line. One empty
-line between the run and the `fn` line is passed over, and two end the run. The body ends at the first line
-that is exactly `}`. The test reads `crates/tod-core/src/proofs.rs` as text and compiles nothing. It holds
+line between the run and the `fn` line is passed over, and two end the run. The body ends at the first
+newline-terminated line that is exactly `}` at least two lines below the `fn` line (the text `\n}\n`).
+The test reads `crates/tod-core/src/proofs.rs` as text and compiles nothing. It holds
 that the attribute run of each enrolled function is exactly one proof attribute and lines that start with
 `#[kani::unwind(`, reads the unwind setting from the first line of the run that is exactly
 `#[kani::unwind(<n>)]`, and holds that the harness's name stands exactly once in the file. A row's message is

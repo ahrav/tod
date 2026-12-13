@@ -486,10 +486,11 @@ mod tests {
     /// Reads `proofs` as text and returns the attribute run and body of the function `harness`, or its
     /// refusals. The attribute run consists of consecutive lines above the `fn` line that start with `#[`;
     /// the helper skips one empty line between the run and the `fn` line. The helper requires one header, a
-    /// body that ends at the first line that is exactly `}`, exactly one proof attribute in the run with only
-    /// `#[kani::unwind(` lines beside it, and the name once in `proofs`. It matches source text: it accepts an
-    /// item inside a block comment, or behind a disabled configuration above a blank or comment line over the
-    /// run, and refuses a configuration inside the run.
+    /// body that ends at the first newline-terminated line that is exactly `}` at least two lines below the
+    /// `fn` line, exactly one proof attribute in the run with only `#[kani::unwind(` lines beside it, and the
+    /// name once in `proofs`. It matches source text: it accepts an item inside a block comment, or behind a
+    /// disabled configuration above a blank or comment line over the run, and refuses a configuration inside
+    /// the run.
     fn enrolled_harness<'a>(
         proofs: &'a str,
         harness: &str,
@@ -537,7 +538,7 @@ mod tests {
     /// fixed statement block once. The test matches text: a fixed block inside a block comment in a live body
     /// passes it.
     #[test]
-    fn each_lanes_harness_holds_its_rows_assertions_and_the_bounds_its_line_names() {
+    fn each_lanes_harness_text_holds_its_covers_unwind_assumptions_messages_and_fixed_blocks() {
         let proofs = include_str!("../../tod-core/src/proofs.rs");
         let ledger = include_str!("../../../verification/ledger.json");
         for lane in LANES {
@@ -591,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shadow_harness_or_a_commented_proof_attribute_is_refused() {
+    fn the_helper_refuses_three_texts_of_a_moved_or_commented_proof_attribute() {
         let proofs = include_str!("../../tod-core/src/proofs.rs");
         let proof = concat!("#[kani", "::proof]");
         for lane in LANES {
