@@ -1576,7 +1576,7 @@ mod acceptance {
             let limit = tod_core::ports::record_store::PageLimit::new(8).unwrap();
             let work = kernel.next_work(limit).expect("the poll answers");
             let offered = work.due.iter().find(|due| due.correlation_id == late);
-            let offer = offered.map(|due| due.offer.clone());
+            let offer = offered.map(|due| due.offer);
             assert_eq!(
                 offer,
                 Some(Settlement::Timeout),
