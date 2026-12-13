@@ -3,17 +3,19 @@
 //!
 //! The case seeds its choice stream with `TOD_SEED` and its label. Each row uses a fresh rig backed by
 //! `NoScan`, so a `scan` call fails the case. Each row prints its name, the seed and its chain's scope ids
-//! before the refusal helper runs.
+//! before the refusal helper runs. Row 5 places a peer's commit inside a pass of the read through a kernel over
+//! a hooked store, whose `scan` panics as well.
 
 use std::sync::Arc;
 
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, DestinationId, EffectKind, Key, OperationId,
     OperationState, Scope, ScopeId, Serves, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{Denial, EffectRequest, Lease};
-use tod_kernel::{DenialKind, KernelError};
+use tod_kernel::{DenialKind, Kernel, KernelError};
 
 mod support;
 
@@ -21,6 +23,9 @@ use support::*;
 
 const PUBLISH: KernelError = KernelError::Denied(DenialKind::Publish);
 const LABEL: &str = "denial_names_the_rule_and_what_is_allowed";
+/// The peer commits row 5 queues on one task row: more than the reads of that row in the passes the kernel's
+/// attempt bound allows.
+const MOVES: usize = 64;
 
 fn destination(name: &str) -> DestinationId {
     DestinationId::new(name).unwrap()
@@ -59,7 +64,8 @@ impl Row {
         format!("row {name}, seed {seed}, chain {chain:?}")
     }
 
-    fn put_scope(&self, index: usize, grants: &[DestinationId]) {
+    /// The scope at chain `index` under its parent, reading its own compartment and publishing to `grants`.
+    fn scope(&self, index: usize, grants: &[DestinationId]) -> Scope {
         let id = self.chain[index];
         let compartment = CompartmentId::of(id);
         let authority = grants.iter().fold(
@@ -69,7 +75,29 @@ impl Row {
         let budget = Budget::capped_at(Cost::from_billionths(1));
         let mut scope = Scope::new(id, authority, budget, compartment, self.rig.at());
         scope.parent = self.chain.get(index + 1).copied();
-        self.rig.put(Record::Scope(scope));
+        scope
+    }
+
+    fn put_scope(&self, index: usize, grants: &[DestinationId]) {
+        self.rig.put(Record::Scope(self.scope(index, grants)));
+    }
+
+    /// A peer's one transaction that puts each of `records` under its stored version, through a handle of its
+    /// own.
+    fn peer(&self, records: Vec<Record>) -> Hook {
+        let (store, at) = (self.rig.worker_store(), self.at());
+        Box::new(move || {
+            let mut put = Transaction::new();
+            for record in records {
+                let expect = match store.get(&record.key()).unwrap() {
+                    Some(row) => Expect::Version(row.version()),
+                    None => Expect::Absent,
+                };
+                put = put.put(record, expect);
+            }
+            let committed = store.commit(put);
+            assert_eq!(committed, Ok(()), "{at}: the peer's commit lands");
+        })
     }
 
     /// The observer atomically restores publish authority for `to` at the chain indices `lacking`, counted from
@@ -90,13 +118,22 @@ impl Row {
         assert_eq!(committed, Ok(()), "{}: {rule}: {lacking:?}", self.at());
     }
 
-    /// `plant` leaves the task unclaimed.
-    fn plant(&self, facts: (bool, bool)) -> TaskId {
+    fn mint_task(&self) -> TaskId {
+        TaskId::mint(self.rig.at(), self.rig.draw()).unwrap()
+    }
+
+    /// Stores an unclaimed task `id` of the chain's first scope with `facts`.
+    fn store_task(&self, id: TaskId, facts: (bool, bool)) {
         let (own, at) = (self.chain[0], self.rig.at());
-        let id = TaskId::mint(at, self.rig.draw()).unwrap();
         let mut task = Task::new(id, Serves::Goal, own, CompartmentId::of(own), at);
         (task.exposed, task.read_private) = facts;
         self.rig.put(Record::Task(task));
+    }
+
+    /// `plant` leaves the task unclaimed.
+    fn plant(&self, facts: (bool, bool)) -> TaskId {
+        let id = self.mint_task();
+        self.store_task(id, facts);
         id
     }
 
@@ -140,6 +177,11 @@ impl Row {
     }
 
     fn assert_read(&self, rule: &str, task: TaskId, to: &DestinationId, want: Option<Denial>) {
+        self.assert_answer(rule, task, to, Ok(want));
+    }
+
+    /// The read answers `want`, an error among the answers, and writes and sends nothing.
+    fn assert_answer(&self, rule: &str, task: TaskId, to: &DestinationId, want: Answer) {
         let (observer, caller, at) = (self.rig.observer(), self.store.records(), self.at());
         let state = || {
             let log = self.rig.destination.log();
@@ -148,11 +190,46 @@ impl Row {
         let before = state();
         let got = self.rig.kernel.publish_denial(task, to);
         assert_eq!(
-            got,
-            Ok(want),
+            got, want,
             "{at}: {rule}: the read for {to:?} answered {got:?}"
         );
         let rule = format!("{at}: {rule}: the read for {to:?} writes and sends nothing");
+        assert_eq!(state(), before, "{rule}");
+    }
+
+    /// One read by a kernel over a hooked store of its own, whose destination is the rig's. Each hook of
+    /// `moves` runs once, after a read of its key returns, so a peer's commit lands inside a pass. The read
+    /// answers `want`, commits nothing through its handle, reaches no destination and makes no indexed read:
+    /// the store fails the first one.
+    fn assert_read_across(
+        &self,
+        rule: &str,
+        moves: Vec<(Key, Hook)>,
+        task: TaskId,
+        to: &DestinationId,
+        want: Answer,
+    ) {
+        let store = Hooked::over(self.rig.worker_store());
+        let kernel: Kernel = kernel_of(&self.rig, store.clone(), self.rig.destination.clone());
+        for (key, hook) in moves {
+            store.after_get(key, hook);
+        }
+        store.fail_next_read(PortErrorKind::Unavailable);
+        let state = || (store.records().commits(), self.rig.destination.log());
+        let before = state();
+        let got = kernel.publish_denial(task, to);
+        let (at, ran) = (self.at(), store.ran().after_get);
+        assert_eq!(
+            got, want,
+            "{at}: {rule}: the read for {to:?} answered {got:?} across {ran} peer commits"
+        );
+        assert!(ran > 0, "{at}: {rule}: no peer commit ran inside the read");
+        let indexed = store.ran().read_faults;
+        assert_eq!(
+            indexed, 0,
+            "{at}: {rule}: the read for {to:?} made an indexed read"
+        );
+        let rule = format!("{at}: {rule}: the read for {to:?} commits and sends nothing");
         assert_eq!(state(), before, "{rule}");
     }
 
@@ -192,6 +269,8 @@ impl Row {
     }
 }
 
+type Answer = Result<Option<Denial>, KernelError>;
+
 /// `never` represents a destination outside every scope's grant set.
 struct Names {
     asked: DestinationId,
@@ -218,15 +297,22 @@ impl Names {
 /// Rows 1 and 2: every scope except `index` grants `extra(index)`, so the chain's set is the two listed
 /// destinations. Intersecting grants over a subchain retains `extra(index)` for each omitted scope. The listed
 /// names sort one before and one after every `extra` name. The scopes at `lacking` withhold `asked`, and the
-/// read names the scope at `named`.
+/// read names the scope at `named`. Each scope at `lacking` grants two names near `asked`, a prefix of it and
+/// an extension of it, so a grant is the asked id byte for byte.
 fn publish_row(row: &Row, stream: &mut Stream, lacking: &[usize], named: usize) {
     let Names { asked, listed, .. } = Names::draw(stream);
     let extra = |index: usize| destination(&format!("extra-{index}"));
+    let near = [
+        destination("asked"),
+        destination(&format!("{}0", asked.as_str())),
+    ];
     let len = row.chain.len();
     for index in 0..len {
         let mut grants = listed.to_vec();
         grants.extend((0..len).filter(|&other| other != index).map(extra));
-        if !lacking.contains(&index) {
+        if lacking.contains(&index) {
+            grants.extend(near.iter().cloned());
+        } else {
             grants.push(asked.clone());
         }
         row.put_scope(index, &grants);
@@ -250,7 +336,8 @@ fn publish_row(row: &Row, stream: &mut Stream, lacking: &[usize], named: usize) 
 }
 
 /// Row 3: a missing ancestor yields `Denial::Chain` for both `asked` and `never`, whatever the stored scopes
-/// grant.
+/// grant, and `Denial::Hold` for a task that holds both facts. On the repaired chain an ill-formed scope and a
+/// parent that names a scope at or below its child each yield `Denial::Chain`.
 fn chain_row(row: &Row, stream: &mut Stream) {
     let Names { asked, never, .. } = Names::draw(stream);
     let absent = row.ancestor(stream);
@@ -263,6 +350,9 @@ fn chain_row(row: &Row, stream: &mut Stream) {
     let rule = "an absent scope breaks the chain";
     row.assert_read(rule, lease.task, &asked, Some(Denial::Chain));
     row.assert_read(rule, lease.task, &never, Some(Denial::Chain));
+    let held = row.plant((true, true));
+    let rule = "both facts hold every send, ahead of a broken chain";
+    row.assert_read(rule, held, &asked, Some(Denial::Hold));
     row.put_scope(absent, std::slice::from_ref(&asked));
     row.assert_read("the repaired chain", lease.task, &asked, None);
     row.assert_sent("the repaired chain", &lease, id, &asked);
@@ -273,6 +363,17 @@ fn chain_row(row: &Row, stream: &mut Stream) {
     };
     let rule = "disjoint publish sets leave an empty list";
     row.assert_read(rule, lease.task, &asked, Some(want));
+    let at = row.ancestor(stream);
+    let mut ill = row.scope(at, std::slice::from_ref(&asked));
+    ill.scope = row.chain[0];
+    row.rig.put(Record::Scope(ill));
+    let rule = "an ill-formed scope breaks the chain";
+    row.assert_read(rule, lease.task, &asked, Some(Denial::Chain));
+    let mut ring = row.scope(at, std::slice::from_ref(&asked));
+    ring.parent = Some(row.chain[stream.index(at + 1)]);
+    row.rig.put(Record::Scope(ring));
+    let rule = "a scope met twice breaks the chain";
+    row.assert_read(rule, lease.task, &never, Some(Denial::Chain));
 }
 
 /// Row 4: with `exposed` and `read_private` both set, `Denial::Hold` takes precedence over a chain that grants.
@@ -317,6 +418,60 @@ fn hold_row(row: &Row, stream: &mut Stream) {
     row.assert_read(rule, exposed.task, &never, Some(want));
 }
 
+/// Row 5: a task with no row is not found, and a peer's commit lands inside a pass of the read. Each answer
+/// the rows of one such pass give is false at every instant of the store, so the read reaches the expected
+/// answer by confirming the versions it read and running the pass again. Scope `low` grants `asked` and scope
+/// `high`, nearer the root, lacks it, until the peer moves the grant from `low` to `high`.
+fn moved_row(row: &Row, stream: &mut Stream) {
+    let Names { asked, listed, .. } = Names::draw(stream);
+    let len = row.chain.len();
+    let low = 1 + stream.index(len - 2);
+    let high = low + 1 + stream.index(len - low - 1);
+    let scope_with = |index: usize, granted: bool| {
+        let mut grants = listed.to_vec();
+        grants.extend(granted.then(|| asked.clone()));
+        Record::Scope(row.scope(index, &grants))
+    };
+    for index in 0..len {
+        row.rig.put(scope_with(index, index != high));
+    }
+    let mut allowed = listed.to_vec();
+    allowed.sort();
+    let task = row.mint_task();
+    let key = Key::Task(task);
+    let rule = "a task with no row is not found by its key";
+    row.assert_answer(rule, task, &asked, Err(KernelError::NotFound(key.clone())));
+    row.store_task(task, (false, false));
+    let want = Denial::Publish {
+        scope: row.chain[high],
+        allowed: allowed.clone(),
+    };
+    row.assert_read("the stored task", task, &asked, Some(want));
+
+    let swap = row.peer(vec![scope_with(low, false), scope_with(high, true)]);
+    let moves = vec![(Key::Scope(row.chain[low]), swap)];
+    let scope = row.chain[low];
+    let want = Denial::Publish { scope, allowed };
+    let rule = "a grant that moves toward the root inside a pass";
+    row.assert_read_across(rule, moves, task, &asked, Ok(Some(want)));
+
+    let mut held = row.rig.task(task).0;
+    (held.exposed, held.read_private) = (true, true);
+    let both = row.peer(vec![Record::Task(held), scope_with(low, true)]);
+    let rule = "both facts stored inside a pass, beside the missing grant";
+    let moves = vec![(key, both)];
+    row.assert_read_across(rule, moves, task, &asked, Ok(Some(Denial::Hold)));
+
+    let starved = row.plant((false, false));
+    let stored = Record::Task(row.rig.task(starved).0);
+    let touch = || -> Hook { Box::new(peer_put(&row.rig, stored.clone())) };
+    let moves = (0..MOVES).map(|_| (Key::Task(starved), touch()));
+    let rule = "a task row that moves inside every pass";
+    let contended = Err(KernelError::Contended);
+    row.assert_read_across(rule, moves.collect(), starved, &asked, contended);
+    row.assert_read("the moves ended", starved, &asked, None);
+}
+
 mod acceptance {
     mod p6 {
         use super::super::*;
@@ -335,6 +490,8 @@ mod acceptance {
             chain_row(&row, &mut stream);
             let row = Row::new("4, the hold", seed, &mut stream);
             hold_row(&row, &mut stream);
+            let row = Row::new("5, a moved row", seed, &mut stream);
+            moved_row(&row, &mut stream);
         }
     }
 }
