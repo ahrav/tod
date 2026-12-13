@@ -53,6 +53,7 @@ pub(crate) enum Admission {
 
 /// The admission of a send to `to` by `task`, whose scope chain is `chain`, `None` for a chain that cannot be
 /// resolved. A block is judged first, so an answer that is both reads as a block.
+/// The caller must pass `None` for a paused scope chain.
 pub(crate) fn admission(
     chain: Option<Vec<(Scope, u64)>>,
     task: &Task,

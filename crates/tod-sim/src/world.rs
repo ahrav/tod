@@ -675,7 +675,7 @@ mod tests {
         // With the other 4,063 destinations at 256 bytes, 210 bytes fills the root body exactly.
         fixture.destinations[0] = DestinationId::new(&"x".repeat(210)).unwrap();
         assert!(World::try_new(5, at, fixture.clone()).is_ok());
-        for len in [211, 247] {
+        for len in [211, 246] {
             fixture.destinations[0] = DestinationId::new(&"x".repeat(len)).unwrap();
             assert!(
                 matches!(
