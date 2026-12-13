@@ -4765,8 +4765,13 @@ fn an_owner_send_mark_with_two_store_versions_left_answers_for_its_payload_first
         }
         let (store, destination, kernel) = near_the_top(&rig, operation, u64::MAX - 2);
         let held = rig.row(&Key::Operation(operation));
+        let (before, commits) = (snapshot(rig.observer()), store.inner.commits());
         assert_eq!(kernel.dispatch(&lease, operation), Err(want), "{row}");
         assert_eq!(rig.row(&Key::Operation(operation)), held, "no mark: {row}");
+        let rule = "the answer at the version bound writes nothing";
+        assert_eq!(snapshot(rig.observer()), before, "{rule}: the store, {row}");
+        let caller = store.inner.commits();
+        assert_eq!(caller, commits, "{rule}: the caller's commits, {row}");
         assert_eq!(store.version(), u64::MAX - 2, "{row}");
         assert_eq!(calls_of(&destination), Vec::<&str>::new(), "no send: {row}");
         assert_eq!(rig.ports.destination().sends(to), vec![], "no send: {row}");
