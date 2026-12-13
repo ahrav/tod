@@ -21,8 +21,8 @@ use tod_core::records::{
     TaskId, TaskState, Timestamp, TraceId, WaitState, WorkerId,
 };
 use tod_core::verbs::{
-    ChangeRequest, EffectRequest, LEASE_TERM_MS, Lease, Question, SettleOutcome, Settlement, Step,
-    StepEnd, ToolRequest,
+    ChangeRequest, DueWait, EffectRequest, HealthState, IntakeHealth, IntakeOutcome, LEASE_TERM_MS,
+    Lease, Question, SettleOutcome, Settlement, Step, StepEnd, ToolRequest, WakeContext, Work,
 };
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
@@ -216,8 +216,15 @@ impl World {
         want
     }
 
-    fn state(&self) -> (Vec<tod_core::ports::record_store::Versioned>, u64) {
-        (snapshot(self.observer()), self.caller().commits())
+    fn state(
+        &self,
+    ) -> (
+        Vec<tod_core::ports::record_store::Versioned>,
+        u64,
+        Vec<Call>,
+    ) {
+        let log = self.rig.destination.log();
+        (snapshot(self.observer()), self.caller().commits(), log)
     }
 
     fn trace_of(&self, task: TaskId) -> Key {
@@ -241,13 +248,167 @@ impl World {
         self.rig.put(Record::TraceEntry(entry));
         Key::TraceEntry(id)
     }
+
+    fn records(&self) -> Vec<Record> {
+        let rows = snapshot(self.observer()).into_iter();
+        rows.map(tod_core::ports::record_store::Versioned::into_record)
+            .collect()
+    }
+
+    /// Only the rig's source's pending-event count determines whether `health` reports `Quiet` or `Busy`.
+    fn health(&self) -> IntakeHealth {
+        let source = &self.rig.source;
+        let key = Key::SourceCursor(source.clone());
+        let Record::SourceCursor(cursor) = self.rig.row(&key).into_record() else {
+            unreachable!("a cursor key")
+        };
+        let mut pending = Vec::new();
+        for record in self.records() {
+            if let Record::Event(event) = record
+                && event.delivery_id.source() == source
+                && event.status == EventStatus::Pending
+            {
+                pending.push(event.created_at);
+            }
+        }
+        let state = if pending.is_empty() {
+            HealthState::Quiet
+        } else {
+            HealthState::Busy
+        };
+        let mut health = IntakeHealth::new(state, cursor.position, pending.len());
+        health.checked_at = cursor.checked_at;
+        health.oldest_pending_at = pending.into_iter().min();
+        health
+    }
+
+    fn work(&self, limit: usize) -> Work {
+        let now = self.observer().now().unwrap();
+        let records = self.records();
+        let (mut claimable, mut due) = (Vec::new(), Vec::new());
+        for record in &records {
+            match record {
+                Record::Task(task)
+                    if matches!(task.state, TaskState::Pending | TaskState::Running) =>
+                {
+                    let from = match task.lease_expires_at {
+                        None => Some(task.created_at.as_millis()),
+                        Some(expiry) => expiry.as_millis().checked_add(1),
+                    };
+                    let from = from.map(Timestamp::from_millis).filter(|from| *from <= now);
+                    claimable.extend(from.map(|from| (from, task.id)));
+                }
+                Record::Wait(wait) if wait.state == WaitState::Open && wait.deadline <= now => {
+                    let completes = |record: &&Record| {
+                        matches!(record, Record::Event(event)
+                            if event.correlation_id == Some(wait.correlation_id)
+                                && event.status == EventStatus::Pending
+                                && event.compartment == wait.compartment
+                                && event.task.is_none_or(|bound| bound == wait.task))
+                    };
+                    let offer = match records.iter().find(completes) {
+                        Some(Record::Event(event)) => Settlement::Completion(event.id),
+                        _ => Settlement::Timeout,
+                    };
+                    due.push((wait.deadline, DueWait::new(wait.correlation_id, offer)));
+                }
+                _ => {}
+            }
+        }
+        claimable.sort();
+        due.sort_by_key(|(deadline, wait)| (*deadline, wait.correlation_id));
+        let claimable = claimable.into_iter().take(limit).map(|(_, id)| id);
+        let due = due.into_iter().take(limit).map(|(_, wait)| wait);
+        Work::new(claimable.collect(), due.collect())
+    }
+
+    fn context(&self, task: TaskId) -> WakeContext {
+        let (row, _) = self.rig.task(task);
+        let (mut operations, mut waits, mut pending) = (Vec::new(), Vec::new(), Vec::new());
+        for record in self.records() {
+            match record {
+                Record::Operation(operation) if operation.task == task => {
+                    operations.push(operation);
+                }
+                Record::Wait(wait) if wait.task == task => waits.push(wait),
+                Record::Event(event)
+                    if event.task == Some(task) && event.status == EventStatus::Pending =>
+                {
+                    pending.push(event.id);
+                }
+                _ => {}
+            }
+        }
+        let rank = |state| match state {
+            OperationState::Unknown => 0,
+            OperationState::Dispatched => 1,
+            OperationState::Intended => 2,
+            OperationState::Failed => 3,
+            OperationState::Confirmed => 4,
+        };
+        operations.sort_by_key(|operation| (rank(operation.state), operation.id));
+        waits.sort_by_key(|wait| (wait.state != WaitState::Open, wait.correlation_id));
+        let (mut goals, mut next) = (Vec::new(), Some(row.scope));
+        while let Some(id) = next {
+            let Record::Scope(scope) = self.rig.row(&Key::Scope(id)).into_record() else {
+                unreachable!("a scope key")
+            };
+            goals.push(scope.goal_version);
+            next = scope.parent;
+        }
+        WakeContext::new(row, goals, operations, waits, pending)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Typed {
+    Lease(Lease),
+    Wait(WaitState),
+    Taken(IntakeOutcome),
+    Health(IntakeHealth),
+    Bound(Option<TaskId>),
+    Settled(SettleOutcome),
+    Served(Box<Record>),
+    Done,
+    Intent(OperationId),
+    Sent(OperationState),
+    Work(Work),
+    Context(Box<WakeContext>),
+    Asked(CorrelationId),
+}
+
+macro_rules! typed {
+    ($($from:ty => $into:expr),+ $(,)?) => {$(
+        impl From<$from> for Typed {
+            fn from(value: $from) -> Self {
+                $into(value)
+            }
+        }
+    )+};
+}
+
+typed! {
+    Lease => Typed::Lease,
+    WaitState => Typed::Wait,
+    IntakeOutcome => Typed::Taken,
+    IntakeHealth => Typed::Health,
+    Option<TaskId> => Typed::Bound,
+    SettleOutcome => Typed::Settled,
+    Record => |record| Typed::Served(Box::new(record)),
+    () => |()| Typed::Done,
+    OperationId => Typed::Intent,
+    OperationState => Typed::Sent,
+    Work => Typed::Work,
+    WakeContext => |context| Typed::Context(Box::new(context)),
+    CorrelationId => Typed::Asked,
 }
 
 /// One verb's answer in `every_verb`, with the commits its call made through the rig kernel's handle.
 struct Answer {
     verb: &'static str,
-    answer: Result<(), KernelError>,
+    answer: Result<Typed, KernelError>,
     commits: u64,
+    quiet: bool,
 }
 
 const READ_ONLY: [&str; 3] = ["intake_health", "next_work", "wake_context"];
@@ -263,19 +424,24 @@ struct Sweep<'w> {
 }
 
 impl Sweep<'_> {
-    fn run<T>(
+    fn run<T: Clone + Into<Typed>>(
         &mut self,
         verb: &'static str,
         call: impl FnOnce() -> Result<T, KernelError>,
     ) -> Result<T, KernelError> {
-        let before = self.world.caller().commits();
+        let before = self.world.state();
         let answer = call();
-        let commits = self.world.caller().commits() - before;
-        let kept = answer.as_ref().map(drop).map_err(Clone::clone);
+        let after = self.world.state();
+        let (commits, quiet) = (after.1 - before.1, after == before);
+        assert!(
+            answer.is_ok() || quiet,
+            "{verb}: a refusal writes nothing, commits nothing and reaches no destination"
+        );
         self.answers.push(Answer {
             verb,
-            answer: kept,
+            answer: answer.clone().map(Into::into),
             commits,
+            quiet,
         });
         answer
     }
@@ -286,17 +452,35 @@ impl Sweep<'_> {
 /// one, so a held task's sends are refused.
 fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
     let (rig, kernel) = (&world.rig, world.kernel());
-    let held = world.facts(task) == (true, true);
+    let facts = world.facts(task);
+    let held = facts == (true, true);
     let mut sweep = Sweep {
         world,
         answers: Vec::new(),
     };
+    let token = rig.task(task).0.fencing_token.successor().unwrap();
+    let expiry = world.observer().now().unwrap().as_millis() + LEASE_TERM_MS;
     let lease = sweep.run("claim", || kernel.claim(task));
+    assert_eq!(
+        lease,
+        Ok(Lease::new(task, token, Timestamp::from_millis(expiry))),
+        "claim answers the next token and the expiry of the store time"
+    );
     let lease = lease.expect("the sweep's task is claimable");
-    let lease = sweep.run("renew", || kernel.renew(&lease)).unwrap_or(lease);
+    let renewed = sweep.run("renew", || kernel.renew(&lease));
+    assert_eq!(
+        renewed,
+        Ok(lease.clone()),
+        "renew answers the claim's token and the expiry of the unmoved store time"
+    );
     let correlation = rig.correlation();
     let wait = wait_on(correlation, rig.at().as_millis() + 50_000);
-    let _ = sweep.run("register_wait", || kernel.register_wait(&lease, wait));
+    let registered = sweep.run("register_wait", || kernel.register_wait(&lease, wait));
+    assert_eq!(
+        registered,
+        Ok(WaitState::Open),
+        "the wait registers ahead of its completion"
+    );
     let key = |tag: &str| DeliveryKey::new(&format!("{tag}-{}", world.draw())).unwrap();
     let kind = EventKind::new("build").unwrap();
     let Key::Subject(named) = world.subject_in(rig.scope, world.home()) else {
@@ -308,22 +492,92 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
     rig.ports.intake().push(&rig.source, goal);
     rig.ports.intake().push(&rig.source, completion);
     let taken = sweep.run("intake", || kernel.intake(&rig.source, 8));
-    let [goal, completion] = taken.expect("intake stores both arrivals").stored[..] else {
+    let taken = taken.expect("intake stores both arrivals");
+    let [goal, completion] = taken.stored[..] else {
         panic!("intake stores two events")
     };
-    let _ = sweep.run("intake_health", || kernel.intake_health(&rig.source));
-    let _ = sweep.run("bind", || kernel.bind(completion));
+    let cursor = rig.row(&Key::SourceCursor(rig.source.clone()));
+    let Record::SourceCursor(cursor) = cursor.into_record() else {
+        unreachable!("a cursor key")
+    };
+    assert_eq!(
+        (taken.duplicates, taken.position),
+        (0, cursor.position),
+        "intake answers no duplicate and the stored position"
+    );
+    assert_eq!(
+        [goal, completion].map(|id| rig.event(id).correlation_id),
+        [None, Some(correlation)],
+        "intake answers its events in arrival order"
+    );
+    let health = sweep.run("intake_health", || kernel.intake_health(&rig.source));
+    assert_eq!(
+        health,
+        Ok(world.health()),
+        "intake_health answers the stored cursor and its source's pending events"
+    );
+    let bound = sweep.run("bind", || kernel.bind(completion));
+    assert_eq!(
+        bound,
+        Ok(Some(task)),
+        "the completion binds to its wait's task"
+    );
+    assert_eq!(world.facts(task), facts, "the matching bind sets no fact");
     let settlement = Settlement::Completion(completion);
-    let _ = sweep.run("settle_wait", || {
+    let settled = sweep.run("settle_wait", || {
         kernel.settle_wait(correlation, settlement)
     });
+    assert_eq!(settled, Ok(SettleOutcome::Settled));
+    assert_eq!(
+        world.facts(task),
+        facts,
+        "the completion's settlement sets no fact"
+    );
     let made = sweep.run("bind", || kernel.bind(goal));
-    let _ = sweep.run("read", || kernel.read(task, &Key::Event(goal)));
+    let made = made
+        .ok()
+        .flatten()
+        .expect("bind makes a task of the goal event");
+    let (new, _) = rig.task(made);
+    assert_eq!(
+        (new.serves, new.state, new.scope, new.compartment),
+        (
+            Serves::Finding(named),
+            TaskState::Pending,
+            rig.scope,
+            world.home()
+        ),
+        "bind answers the task it made of the goal event"
+    );
+    assert_eq!(
+        world.facts(task),
+        facts,
+        "no verb ahead of the read sets a fact"
+    );
+    let served = sweep.run("read", || kernel.read(task, &Key::Event(goal)));
+    assert_eq!(
+        served,
+        Ok(rig.row(&Key::Event(goal)).into_record()),
+        "read answers the stored event"
+    );
+    let facts = (true, facts.1);
+    assert_eq!(
+        world.facts(task),
+        facts,
+        "the read of an event sets exposure alone"
+    );
     let first = world.effect("first", &tracker());
     let id = OperationId::derive(world.home(), task, Serves::Goal, &first.kind, &tracker());
     let step = Step::new(vec![], vec![], vec![first], StepEnd::Continue);
-    let _ = sweep.run("commit_step", || kernel.commit_step(&lease, step));
-    let _ = sweep.run("dispatch", || kernel.dispatch(&lease, id));
+    let stepped = sweep.run("commit_step", || kernel.commit_step(&lease, step));
+    assert_eq!(stepped, Ok(()), "the step stores its intent");
+    let sent = |clean: OperationState| if held { Err(PUBLISH) } else { Ok(clean) };
+    let dispatched = sweep.run("dispatch", || kernel.dispatch(&lease, id));
+    assert_eq!(
+        dispatched,
+        sent(OperationState::Confirmed),
+        "a clean task's send is confirmed and a held task's deferred"
+    );
     let mut unknown = Vec::new();
     for tag in ["second", "third", "fourth"] {
         let effect = world.effect(tag, &tracker());
@@ -333,10 +587,25 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
         if !held {
             rig.ports.destination().lose_next_response();
         }
-        let _ = sweep.run("dispatch", || kernel.dispatch(&lease, want));
+        let lost = sweep.run("dispatch", || kernel.dispatch(&lease, want));
+        assert_eq!(
+            lost,
+            sent(OperationState::Unknown),
+            "{tag}: a clean task's lost response stores Unknown and a held task's send is deferred"
+        );
         unknown.push(want);
     }
-    let _ = sweep.run("reconcile", || kernel.reconcile(unknown[0]));
+    let found = sweep.run("reconcile", || kernel.reconcile(unknown[0]));
+    let stored = if held {
+        OperationState::Intended
+    } else {
+        OperationState::Confirmed
+    };
+    assert_eq!(
+        found,
+        Ok(stored),
+        "reconcile confirms a held write and answers an unsent intent as stored"
+    );
     let held_writes = rig.ports.destination().writes(&tracker());
     let receipt = held_writes
         .iter()
@@ -347,25 +616,52 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
         "only a clean task's send reaches the destination"
     );
     let receipt = receipt.map_or_else(|| Receipt::new("absent").unwrap(), |w| w.receipt().clone());
-    let _ = sweep.run("record_receipt", || {
+    let receipted = sweep.run("record_receipt", || {
         kernel.record_receipt(unknown[1], receipt)
     });
-    let _ = sweep.run("reconcile_task", || kernel.reconcile_task(task));
+    let receipted_as = if held {
+        Err(KernelError::IllegalTransition)
+    } else {
+        Ok(OperationState::Confirmed)
+    };
+    assert_eq!(
+        receipted, receipted_as,
+        "a receipt confirms a sent operation and is refused for an unsent intent"
+    );
+    let swept = sweep.run("reconcile_task", || kernel.reconcile_task(task));
+    assert_eq!(swept, Ok(()));
+    for id in &unknown {
+        assert_eq!(
+            rig.operation(*id).state,
+            stored,
+            "{id:?} after the recovery verbs"
+        );
+    }
     let limit = tod_core::ports::record_store::PageLimit::new(8).unwrap();
-    let _ = sweep.run("next_work", || kernel.next_work(limit));
-    let _ = sweep.run("wake_context", || kernel.wake_context(task));
+    let work = sweep.run("next_work", || kernel.next_work(limit));
+    assert_eq!(
+        work,
+        Ok(world.work(limit.get())),
+        "next_work answers the claimable tasks and due waits of the stored rows"
+    );
+    let context = sweep.run("wake_context", || kernel.wake_context(task));
+    assert_eq!(
+        context,
+        Ok(world.context(task)),
+        "wake_context answers the task's row, goal versions, operations, waits and pending events"
+    );
     let change = ChangeRequest::new(Key::Scope(rig.scope), b"widen".to_vec());
-    let _ = sweep.run("propose_change", || kernel.propose_change(&lease, change));
+    let proposed = sweep.run("propose_change", || kernel.propose_change(&lease, change));
+    assert_eq!(proposed, Err(OVERSIGHT));
     let tool = ToolRequest::new(b"tool input".to_vec());
-    let _ = sweep.run("run_tool", || kernel.run_tool(&lease, tool));
+    let ran = sweep.run("run_tool", || kernel.run_tool(&lease, tool));
+    assert_eq!(ran, Err(KernelError::NotBuilt));
     let question = Question::new(Statement::new("which build?").unwrap());
-    let _ = sweep.run("ask_person", || kernel.ask_person(&lease, question));
-    let made = made
-        .ok()
-        .flatten()
-        .expect("bind makes a task of the goal event");
-    let facts = world.facts(made);
-    let _ = sweep.run("cancel_task", || kernel.cancel_task(made));
+    let asked = sweep.run("ask_person", || kernel.ask_person(&lease, question));
+    assert_eq!(asked, Err(KernelError::NotBuilt));
+    let made_facts = world.facts(made);
+    let cancelled = sweep.run("cancel_task", || kernel.cancel_task(made));
+    assert_eq!(cancelled, Ok(()));
     assert_eq!(
         rig.task(made).0.state,
         TaskState::Cancelled,
@@ -373,8 +669,13 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
     );
     assert_eq!(
         world.facts(made),
-        facts,
+        made_facts,
         "the cancel keeps both facts of the task it cancels"
+    );
+    assert_eq!(
+        world.facts(task),
+        facts,
+        "no verb behind the read sets a fact"
     );
     sweep.answers
 }
@@ -465,7 +766,7 @@ mod acceptance {
             assert_eq!(
                 world.state(),
                 before,
-                "a bind that returns a stored task moves nothing"
+                "a bind that returns a stored task moves nothing and asks no destination"
             );
 
             let held = world.task_in(rig.scope, world.home(), (true, true));
@@ -508,9 +809,9 @@ mod acceptance {
                 Vec::<TaskId>::new(),
                 "no put of the held sweep lowers a fact an earlier put of its task set"
             );
-            let kinds = kinds.lock().unwrap().clone();
-            assert!(!kinds.is_empty(), "the held sweep puts rows");
-            for kind in &kinds {
+            let swept = kinds.lock().unwrap().clone();
+            assert!(!swept.is_empty(), "the held sweep puts rows");
+            for kind in &swept {
                 assert!(
                     PUT_KINDS.contains(kind),
                     "a verb of the held sweep puts a {kind:?}"
@@ -523,9 +824,13 @@ mod acceptance {
                     "dispatch" => {
                         assert_eq!(answer.answer, Err(PUBLISH), "a held send is deferred");
                         assert_eq!(answer.commits, 0, "a held send commits nothing");
+                        assert!(
+                            answer.quiet,
+                            "a held send writes nothing and reaches no destination"
+                        );
                     }
                     "claim" | "renew" | "register_wait" | "commit_step" | "request_effect" => {
-                        assert_eq!(answer.answer, Ok(()), "{} succeeds when held", answer.verb);
+                        assert!(answer.answer.is_ok(), "{} succeeds when held", answer.verb);
                         assert!(answer.commits >= 1, "{} commits when held", answer.verb);
                     }
                     _ => {}
@@ -570,6 +875,17 @@ mod acceptance {
             );
             assert_eq!(world.kernel().cancel_task(held), Ok(()));
             assert_eq!(world.facts(held), (true, true), "a cancel keeps both facts");
+            let parked = kinds.lock().unwrap().clone();
+            assert!(
+                parked.len() > swept.len(),
+                "the held task's park, wake and cancel put rows"
+            );
+            for kind in &parked {
+                assert!(
+                    PUT_KINDS.contains(kind),
+                    "the held task's park, wake or cancel puts a {kind:?}"
+                );
+            }
 
             let seen = world.event_in(&rig.source, EventStatus::Pending, None);
             for (key, facts) in [(&private, (false, true)), (&seen, (true, false))] {
@@ -2041,7 +2357,13 @@ mod acceptance {
                 let kinds = transaction.puts().iter().map(|put| put.record().kind());
                 kept.lock().unwrap().extend(kinds);
             });
-            let answers = every_verb(&world, world.clean_task());
+            let swept = world.clean_task();
+            let answers = every_verb(&world, swept);
+            assert_eq!(
+                world.facts(swept),
+                (true, false),
+                "the clean sweep's task holds the exposure of its one read and no private fact"
+            );
             let (rig, kernel) = (&world.rig, world.kernel());
             let parker = kernel.claim(world.clean_task()).unwrap();
             let correlation = rig.correlation();
@@ -2053,6 +2375,11 @@ mod acceptance {
             let done = Arrival::new(key, kind, vec![], b"wake".to_vec());
             let done = rig.take_in(done.with_correlation_id(correlation));
             assert_eq!(
+                world.facts(parker.task),
+                (false, false),
+                "the parked task is clean ahead of its completion's settlement"
+            );
+            assert_eq!(
                 kernel.settle_wait(correlation, Settlement::Completion(done)),
                 Ok(SettleOutcome::Settled)
             );
@@ -2061,10 +2388,20 @@ mod acceptance {
                 TaskState::Pending,
                 "the settling commit woke the parked task"
             );
+            assert_eq!(
+                world.facts(parker.task),
+                (false, false),
+                "the home completion's settlement sets no fact"
+            );
             let again = kernel.claim(parker.task).unwrap();
             let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
             assert_eq!(kernel.commit_step(&again, finish), Ok(()));
             assert_eq!(rig.task(parker.task).0.state, TaskState::Done);
+            assert_eq!(
+                world.facts(parker.task),
+                (false, false),
+                "the claim and the finish behind the wake set no fact"
+            );
             let verbs = [
                 "intake",
                 "intake_health",
@@ -2098,6 +2435,10 @@ mod acceptance {
                 if let Some((_, want)) = refusal {
                     for call in &calls {
                         assert_eq!(call.answer, Err(want.clone()), "{verb} refuses");
+                        assert!(
+                            call.quiet,
+                            "{verb} writes nothing and reaches no destination"
+                        );
                     }
                     assert_eq!(commits, 0, "{verb} commits nothing");
                     continue;
@@ -2107,6 +2448,12 @@ mod acceptance {
                 }
                 if READ_ONLY.contains(&verb) {
                     assert_eq!(commits, 0, "{verb} commits nothing");
+                    for call in &calls {
+                        assert!(
+                            call.quiet,
+                            "{verb} writes nothing and reaches no destination"
+                        );
+                    }
                 } else {
                     assert!(commits >= 1, "{verb} commits once at least");
                 }
@@ -2281,7 +2628,11 @@ mod acceptance {
                     Ok(None),
                     "the foreign event binds to no task"
                 );
-                assert_eq!(world.state(), before, "the bind commits nothing");
+                assert_eq!(
+                    world.state(),
+                    before,
+                    "the bind commits nothing and asks no destination"
+                );
                 let call = || kernel.settle_wait(correlation, Settlement::Completion(foreign));
                 assert_refused(
                     observer,
@@ -2311,7 +2662,11 @@ mod acceptance {
                 Ok(bound.task),
                 "bind reports the stored task"
             );
-            assert_eq!(world.state(), before, "reporting the binding moves nothing");
+            assert_eq!(
+                world.state(),
+                before,
+                "reporting the binding moves nothing and asks no destination"
+            );
             let copy = |correlation: CorrelationId| {
                 let mut own = rig.event(foreign);
                 own.id = EventId::mint(at, rig.draw()).unwrap();
