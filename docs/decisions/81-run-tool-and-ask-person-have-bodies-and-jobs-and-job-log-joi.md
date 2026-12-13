@@ -48,7 +48,10 @@ store's. A timed-out wait therefore shows that the store's clock reached the ins
 whether the backend has ended the instance: the job of the timed-out call may still run in it. So while
 `Compute::held` lists an instance of the task and none is usable, `run_tool` provisions nothing and answers
 `Unavailable`, with no blob, no wait, no note and no submit. Once the backend has ended the instance and `held`
-lists none, the next call provisions anew. The kernel still releases no sandbox. This amends the issue's limit
+lists none, the next call provisions anew. The kernel still releases no sandbox. The in-memory compute reads no
+clock and ends an instance by `release` or by its control `reap` alone, so over that adapter a task's calls stay
+refused past the limit until one of the two runs; the binary wires that adapter and calls neither verb in this
+increment. This amends the issue's limit
 case, by the lead's ruling behind the decision panel's answers on the review's findings: in
 `sandbox_has_owner_limit_and_release`, at the limit with no reap, `held` still lists the instance and `run_tool`
 is refused with no second instance and no new job; behind the reap it provisions a second.
