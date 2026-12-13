@@ -2213,6 +2213,27 @@ mod acceptance {
             for event in left {
                 assert!(fx.rig.event(event).task.is_some());
             }
+
+            let mut fx = Fixture::new(limits(200, LONG, 1), 0, &[]);
+            let mut store = Scope::store(fx.rig.at());
+            store.paused_at = Some(fx.rig.at());
+            fx.rig.put(Record::Scope(store.clone()));
+            let left = store_three(&fx);
+            let bound: Vec<usize> = (0..3).map(|_| fx.worker.take_in().bound).collect();
+            assert_eq!(bound, [0, 0, 0], "a paused store binds nothing");
+            store.paused_at = None;
+            fx.rig.put(Record::Scope(store));
+            fx.own.clock().set(Timestamp::from_millis(START + 3));
+            let later = arrival(&format!("{key}-later"));
+            fx.rig.ports.intake().push(&fx.rig.source, later);
+            let took = fx.worker.take_in();
+            assert_eq!((took.stored, took.bound), (1, 1));
+            assert!(
+                fx.rig.event(left[0]).task.is_some(),
+                "a scan that read its three counted pages, each full, starts at the first page"
+            );
+            assert_eq!(fx.rig.event(left[1]).task, None);
+            assert_eq!(fx.rig.event(left[2]).task, None);
         }
 
         #[test]
@@ -3035,6 +3056,20 @@ mod acceptance {
                 made.err(),
                 Some(KernelError::OutOfRange),
                 "a clock outside the id range mints no worker"
+            );
+        }
+
+        #[test]
+        fn worker_debug_shows_its_limits_and_its_sources() {
+            let run_limits = limits(7, LONG, 3);
+            let fx = Fixture::new(run_limits, 0, &["second"]);
+            let second = SourceId::new("second").unwrap();
+            let scans: Vec<(SourceId, Option<(Key, usize)>)> =
+                vec![(fx.rig.source.clone(), None), (second, None)];
+            assert_eq!(
+                format!("{:?}", fx.worker),
+                format!("Worker {{ limits: {run_limits:?}, sources: {scans:?}, .. }}"),
+                "the text holds the limits and each source with its scan"
             );
         }
 
