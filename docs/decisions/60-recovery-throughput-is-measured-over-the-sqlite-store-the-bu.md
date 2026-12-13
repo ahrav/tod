@@ -13,10 +13,12 @@ The bench target `recovery_throughput` now runs the recovery driver, the public 
 `tod`'s library, which implements no port. The workload, in order:
 
 1. On a fresh store, one scope that reads its own compartment and one source cursor in it are committed through
-   the record store port.
+   the record store port, each expected absent, so a store that holds either refuses the run; the backlog checks
+   of step 6 refuse a listed task that this run did not bind.
 2. 512 arrivals with no correlation id are pushed; `intake` stores 512 pending events, each of a delivery the
    driver pushed, and `bind` makes one task for each. The driver requires the intake's `recovery` source to hold
-   no unread delivery before the call and to take arrivals from `push` alone during it.
+   no unread delivery before the call and to take arrivals from `push` alone during it; it reads the source once,
+   before the commit of step 1, and refuses a source that holds an unread delivery, acknowledging nothing.
 3. The first worker claims 256 of the tasks, each claim granting the task it asked for with the successor of the
    initial fencing token, and makes a parking step for the first 128 of them: the task's event,
    read `Pending` and bound to the task just before the step, handled; one new wait whose deadline lies one day of
@@ -72,7 +74,9 @@ scratch root, the root included, by the same rule and for the user that owns the
 reaches from the scratch root down and the directories above it stay the caller's. It reads the new directory's device and inode, restores mode
 0700 before opening it so a restrictive umask cannot prevent access, and checks the opened handle against that
 identity. It holds the handle through cleanup and makes `store` inside the directory with the adapter's `create`; where `create`
-answers `PathExists`, the standing entry stays out of the removal. The successor's handle comes from the
+answers `PathExists`, the standing entry stays out of the removal. Where the open of the `store` that `create` made
+fails, `on_disk` returns an error that names the failed open before the driver runs, and `store` stays out of the
+removal. The successor's handle comes from the
 adapter's `open` on that directory before the driver runs. The store's clock is a host-clock function over a
 counter that starts at a fixed time and moves only by the driver's `advance`. After the run, whatever its
 outcome, `on_disk` checks that the run directory's name still holds the device and inode it made and, where its
@@ -85,9 +89,9 @@ Nothing is removed before the run. The bench target reads no environment variabl
 returns an error, the removal fails or `drained_line` returns `None`, it prints no `tod-measure` line, one line
 on standard error that names the failed step (both errors where the run and the removal both fail, with each path
 in its escaped form), and exits with a failure. The target takes `required-features = ["store-sqlite", "blob-fs"]`: the blob store, the intake
-and the destination stay in memory, and `on_disk` reaches its scratch check through the module `stores`, which the library compiles only with both features, by the lead's ruling for the step that brought the check. Since each run has a name of its own, this target takes no scratch lock: the
-lock of "The footprint takes the mix in as intake will, and its counting rule" stays with the two footprint
-targets.
+and the destination stay in memory, and `on_disk` reaches its scratch check through the module `stores`, which the library compiles only with both features, by the lead's ruling for the step that brought the check. Since each run has a name of its own, this target takes no scratch lock,
+and no bench target takes one since "Each run of a bench or an on-disk case makes a scratch directory that is
+new".
 
 The budget table `BUDGETS` goes from four rows to three; its length stands in its type, and that change is the
 one changed public item. `drained_line` stands in the library beside `measured_line`: it returns the line only for
@@ -105,19 +109,22 @@ package tod wires the two stores behind two features".
 
 The driver's test `recovery::successor_drains_the_backlog` runs the same driver and checks over the in-memory
 ports, reads no seed and prints nothing. A `next_work` that lists no task whose lease expired turns it red at the
-count of 384 items. Cases of other names drive the driver's refusals through its closures: a clock move one
-millisecond short and one millisecond long, a successor over another store, an event put back to `Pending`, an
-event left unbound, a parked task's lease cleared and a wait's deadline moved before the drain, and a store
-clock near the end of its range. Unit cases run the run directory's steps with a drain of their own: a standing
-name, a standing store name and an entry of another name each keep their files, a failed or refused drain
-removes its run, a path with a line break gives a one-line error, and a replaced run or store directory or a
-link at the store's name keeps the files behind it. One case runs `on_disk` itself and checks that the run gives
-its line and leaves its case's directory empty.
+count of 384 items. Cases of other names drive the driver's refusals through its closures: an unread delivery of
+the source `recovery` keyed like an item before the call, a clock move one millisecond short and one millisecond
+long, a successor over another store, an event put back to `Pending`, an event left unbound, a parked task's lease
+cleared and a wait's deadline moved before the drain, and a store clock near the end of its range. Unit cases run
+the run directory's steps with a drain of their own: a standing name, a standing store name met by the adapter's
+`create` and an entry of another name each keep their files, a failed or refused drain removes its run, a failed
+open of the new `store` ends the run before the drain and keeps `store`, a path with a line break gives a one-line
+error, and a replaced run or store directory or a link at the store's name keeps the files behind it. Three cases
+run `on_disk` itself: one checks that the run gives its line and leaves its case's directory empty, and two that a
+scratch root a group can write and a scratch root that is a link get no run and no entry under them.
 
 The probe stage planted defects in the kernel, the stores and the driver and added a case for each check that no
 case turned red for. A record store wrapper under the crate's `tests/` hands a worker's reads and applied commits
-to a case's fault. Over it the driver refuses a listed parked task, a task listed twice, a page of 65, a due
-wait, a context with two events, with another task's event, with a wait and with an operation, an event unbound
+to a case's fault. Over it the driver refuses a listed parked task and a task listed twice, each behind a valid
+prefix, and a page of 65 distinct eligible tasks, each with no successor claim committed behind the refused page, a
+due wait, a context with two events, with another task's event, with a wait and with an operation, an event unbound
 before its park, a `bind` that answers an earlier task, a stored expiry apart from its grant, a lease expired
 before the stop and a takeover that keeps the token. A `wake_context` that answers `Contended` seven times for
 one item still drains 384 items and counts 384 contexts, and eight such answers end the run. One case brackets
