@@ -12,7 +12,7 @@ use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, Key, Position, Scope,
-    SourceCursor, SourceId, TaskId, Timestamp, WaitState,
+    SourceCursor, SourceId, TaskId, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::Settlement;
 use tod_kernel::{RunLimits, TakeIn, Worker};
@@ -294,6 +294,38 @@ fn full_pages_after_one_failed_count_revisit_the_paused_event() {
         worker.take_in();
     }
     assert!(rig.event(first).task.is_some());
+}
+
+#[test]
+fn a_cancelled_task_row_with_half_a_lease_retires_no_event() {
+    let at = Timestamp::from_millis(START);
+    let holder = WorkerId::mint(at, 9).unwrap();
+    for half in [(Some(holder), None), (None, Some(at))] {
+        let rig = Rig::new();
+        let event = rig.take_in(arrival("goal"));
+        let id = rig.kernel.bind(event).unwrap().expect("a new task");
+        rig.kernel.cancel_task(id).unwrap();
+        let mut task = rig.task(id).0;
+        (task.lease_holder, task.lease_expires_at) = half;
+        assert!(!task.is_well_formed(), "{half:?}");
+        rig.put(Record::Task(task.clone()));
+        let mut worker = worker(rig.worker_ports().0, vec![rig.source.clone()]);
+        let pending = rig.row(&Key::Event(event));
+        assert_eq!(worker.take_in().retired, 0, "{half:?}");
+        assert_eq!(
+            rig.row(&Key::Event(event)),
+            pending,
+            "{half:?}: the event stays pending at its version"
+        );
+        (task.lease_holder, task.lease_expires_at) = (Some(holder), Some(at));
+        rig.put(Record::Task(task));
+        assert_eq!(
+            worker.take_in().retired,
+            1,
+            "{half:?}: a cancelled row with both lease fields is evidence"
+        );
+        assert_eq!(rig.event(event).status, EventStatus::Handled, "{half:?}");
+    }
 }
 
 fn hidden_completion(rig: &Rig) -> (SourceId, CorrelationId, EventId, TaskId) {

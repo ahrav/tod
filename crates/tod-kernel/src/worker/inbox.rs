@@ -168,7 +168,7 @@ fn retire(kernel: &Kernel, event: EventId) -> Result<bool, KernelError> {
         let Some((owner, task_version)) = kernel.load::<Task>(&key)? else {
             return Ok(Plan::Done(false));
         };
-        if owner.state != TaskState::Cancelled {
+        if owner.state != TaskState::Cancelled || !owner.is_well_formed() {
             return Ok(Plan::Done(false));
         }
         held.status = EventStatus::Handled;
