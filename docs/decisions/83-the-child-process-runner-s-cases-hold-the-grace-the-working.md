@@ -56,3 +56,17 @@ A peer left behind. A scratch run of an earlier step left a stalled peer that ha
 host: its host process died before the peer read its parent's id, so the peer recorded the process that
 adopted it, and its stall, which waits for a change of parent, had no end. The stall now also ends behind ten
 hang guards of paced sleeps, a span that no passing case reaches.
+
+The reaper, the drop and a later attempt. The crate's unit cases read the adapter's own state: a cfg(test) flag of
+the calling thread makes the reaper thread's start ask for a stack the system cannot map, a cfg(test) record holds
+each end attempt's grace end, kill and end instants, and a cfg(test) counter counts the callers that entered the
+wait behind an attempt. With the flag set behind `submit`, a hand-over still reaches the reaper and the child is
+reaped with no further port call; with the flag set at `submit`, the submit answers `Unavailable` with the
+reaper's reason ahead of the start of a program that names no file, and the id stays free. A later attempt is
+held to a grace end equal to its start and to a kill only where the run counts none, and `end` with its flag unset
+leaves the child running at its deadline. A caller that a test holds behind an attempt returns that attempt's own
+detail and error number though a second attempt began before it woke. The drop case is the drop file's. The
+refusing `answer` is held to its grace by the tidy peer under request 3, whose helper must be gone behind the
+refusal, and the quiet host role drops its adapter under the hang guard with a live run before it exits, so a
+line that the drop prints fails the comparison with the silent role. The test peer reads a reply it cannot decode
+as none, so the tidy peer kills and collects its helper before its own check fails.
