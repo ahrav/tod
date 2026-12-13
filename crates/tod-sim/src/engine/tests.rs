@@ -374,13 +374,15 @@ fn a_test_check_sees_an_acknowledgement_that_moved_no_record() {
     );
 }
 
-/// Asserts that the failure text names the seed and both replay commands.
-fn replays(report: &Report, seed: u64) {
+/// Asserts that the failure text holds the seed and both A6 command lines for `case`. The check reads the text's
+/// form alone: a fixture built from a test-only hook or a direct `evaluate` call has no test or binary case that
+/// these lines select.
+fn holds_replay_lines(report: &Report, case: &str, seed: u64) {
     let text = report.failure_text().expect("a failure text");
     assert!(text.contains(&format!("at seed {seed}")), "{text}");
-    let test = format!("replay: TOD_SEED={seed} cargo test -p tod-sim -- {CASE} --exact");
+    let test = format!("replay: TOD_SEED={seed} cargo test -p tod-sim -- {case} --exact");
     let binary = format!(
-        "replay: cargo run --release --locked --bin tod-sim -- --seed {seed} --case {CASE}"
+        "replay: cargo run --release --locked --bin tod-sim -- --seed {seed} --case {case}"
     );
     assert!(text.contains(&test) && text.contains(&binary), "{text}");
 }
@@ -420,7 +422,7 @@ fn a_check_that_fails_at_step_5_ends_the_run_with_its_clause_the_seed_and_the_re
     assert_eq!(first.digest(), again.digest());
     let failure = first.failure.as_ref().expect("a failed run");
     assert_eq!(failure.id, FailureId::Clause("T.5".to_owned()));
-    replays(&first, 9);
+    holds_replay_lines(&first, CASE, 9);
     stops_at_the_failure(&first, 9);
     let text = first.failure_text().expect("a failure text");
     assert!(
@@ -456,7 +458,7 @@ fn a_check_that_fails_inside_a_nested_step_ends_the_run() {
     let seed = found.expect("some seed's check fails at a snapshot inside a nested step");
     let (first, again) = (nested_failure(seed), nested_failure(seed));
     assert_eq!(first.digest(), again.digest(), "seed {seed}");
-    replays(&first, seed);
+    holds_replay_lines(&first, CASE, seed);
     stops_at_the_failure(&first, seed);
 }
 
@@ -796,6 +798,7 @@ fn a_step_whose_first_applied_commit_leaves_its_wait_unstored_fails_the_call_rul
 }
 
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.
+/// Slot 1 can run `inner` during slot 0's `intake` call only in the fault phase.
 fn nesting(
     inner: impl FnMut(bool) -> Stepped + Send + 'static,
     after: impl Fn() + Send + 'static,
@@ -803,6 +806,9 @@ fn nesting(
     let inside = Arc::new(AtomicBool::new(false));
     let (flag, mark) = (Arc::clone(&inside), inside);
     let outer = script(move |ctx| {
+        if ctx.phase() == Phase::Liveness {
+            return Ok(Did::Idle);
+        }
         mark.store(true, Ordering::Relaxed);
         let polled = ctx.call(Verb::Intake(source(0)), None, |kernel| {
             kernel.intake(&source(0), 1)
@@ -1054,7 +1060,7 @@ fn a_violation_through_the_evaluation_entry_names_its_clause_the_seed_and_the_st
     assert!(evaluate(&mut report, 7, &point));
     let failure = report.failure.as_ref().expect("the edited value fails");
     assert_eq!(failure.id, FailureId::Clause("I1.b".to_owned()));
-    replays(&report, 41);
+    holds_replay_lines(&report, CASE, 41);
     let text = report.failure_text().expect("a failure text");
     assert!(text.contains("at snapshot 7"), "{text}");
     assert!(text.contains("acked: 1"), "the state at failure: {text}");
@@ -1213,20 +1219,62 @@ fn opaque_panic() -> Scenario {
     )
 }
 
+/// The opaque-payload panic under the full libtest path of `opaque_panic_fixture`, whose name feeds the run's
+/// streams.
+const OPAQUE_PANIC: crate::report::Case = crate::report::Case {
+    name: "engine::tests::opaque_panic_fixture",
+    invariant: 0,
+    run: |seed, oracle| run(opaque_panic(), OPAQUE_PANIC.name, seed, oracle),
+};
+
+/// Runs `OPAQUE_PANIC` once at the seed `TOD_SEED` names, so the libtest line of its failure text reruns it.
+#[test]
+fn opaque_panic_fixture() {
+    if let Err(text) = crate::report::run_case(
+        &[OPAQUE_PANIC],
+        OPAQUE_PANIC.name,
+        crate::seed::read_seed(),
+        &mut std::io::stdout(),
+    ) {
+        panic!("{text}");
+    }
+}
+
 #[test]
 fn a_panic_payload_whose_drop_panics_gives_a_report_and_frees_the_run() {
     let panicked = |seed| {
-        let report = run(opaque_panic(), CASE, seed, Oracle::On);
+        let report = (OPAQUE_PANIC.run)(seed, Oracle::On);
         report.failure.is_some_and(|f| f.id == FailureId::Panic)
     };
+    assert!(!panicked(0), "the fixture passes at the default seed");
     let seed = (0..64)
         .find(|&seed| panicked(seed))
         .expect("some seed nests the panicking step");
-    let (report, weak) = execute(opaque_panic(), CASE, seed, Oracle::On, Hooks::default());
+    let (report, weak) = execute(
+        opaque_panic(),
+        OPAQUE_PANIC.name,
+        seed,
+        Oracle::On,
+        Hooks::default(),
+    );
     assert!(weak.upgrade().is_none(), "the run frees its adapters");
     let text = report.failure_text().expect("a failure text");
     assert!(text.contains("a panic payload that is not text"), "{text}");
-    replays(&report, seed);
+    holds_replay_lines(&report, OPAQUE_PANIC.name, seed);
+    let replay = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([OPAQUE_PANIC.name, "--exact", "--nocapture"])
+        .env("TOD_SEED", seed.to_string())
+        .output()
+        .unwrap();
+    let output = String::from_utf8(replay.stdout).unwrap();
+    assert!(!replay.status.success(), "seed {seed}: {output}");
+    assert!(
+        output.contains("1 failed"),
+        "the filter selects the fixture: {output}"
+    );
+    assert!(output.contains(&report.line()), "{output}");
+    let error = String::from_utf8(replay.stderr).unwrap();
+    assert!(error.contains(&text), "{error}");
 }
 
 /// A first role that runs the pump and reports `Idle` where its slot died or `failed` is set, and a second role
@@ -1650,6 +1698,45 @@ fn a_panicking_destructor_of_a_role_or_an_arrival_fails_the_run_inside_the_catch
             .detail
             .contains("a held arrival's capture fails to drop")
     );
+}
+
+#[test]
+fn a_pushed_arrival_whose_capture_fails_to_drop_keeps_its_push_record() {
+    let capture = on_drop::OnDrop::new(|| panic!("a pushed arrival's capture fails to drop"));
+    let push = Push {
+        source: 0,
+        ready: Box::new(move |_| {
+            let _held = &capture;
+            true
+        }),
+        content: Box::new(|_| arrival("k0")),
+    };
+    let report = run(
+        scenario(vec![vec![pump()]], vec![push]),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("the drop's panic fails the run");
+    assert_eq!(failure.id, FailureId::Panic);
+    assert!(
+        failure
+            .detail
+            .contains("a pushed arrival's capture fails to drop"),
+        "{}",
+        failure.detail
+    );
+    let pushes: Vec<u64> = report
+        .trace
+        .records()
+        .iter()
+        .filter(|decision| decision.kind == super::KIND_PUSH)
+        .map(|decision| decision.value)
+        .collect();
+    assert_eq!(pushes, [0], "the delivered arrival's push record");
 }
 
 #[test]
@@ -2816,6 +2903,79 @@ fn witness_plan(seed: u64) -> crate::faults::FaultPlan {
     )
 }
 
+/// When `foreign_task` is true, the mark names a different task from the one that owns the stored wait.
+fn continuing(foreign_task: bool) -> Scenario {
+    let mut done = false;
+    let role = holder(move |ctx, event, lease| {
+        if std::mem::replace(&mut done, true) {
+            let key = tod_core::records::Key::Wait(correlation());
+            let Some(tod_core::ports::record_store::Record::Wait(wait)) = ctx.world().read(&key)
+            else {
+                return None;
+            };
+            if wait.state != tod_core::records::WaitState::Open
+                || ctx.world().store_time() < wait.deadline
+            {
+                return None;
+            }
+            let settle = tod_core::verbs::Settlement::Timeout;
+            let verb = Verb::SettleWait(correlation(), settle);
+            let result = ctx.call(verb, None, |kernel| {
+                kernel.settle_wait(correlation(), settle)
+            });
+            return Some(taken(result.map(|_| ())));
+        }
+        let step = Step::new(
+            vec![event],
+            vec![wait_request(ctx)],
+            Vec::new(),
+            StepEnd::Continue,
+        );
+        let verb = Verb::CommitStep {
+            then: StepEnd::Continue,
+            handled: vec![event],
+            waits: vec![correlation()],
+            destinations: Vec::new(),
+        };
+        let mut marked = lease.clone();
+        if foreign_task {
+            marked.task = tod_core::records::TaskId::mint(super::STORE_START, 741).unwrap();
+            assert_ne!(marked.task, lease.task);
+        }
+        let result = ctx.call(verb, Some(&marked), |kernel| {
+            kernel.commit_step(&lease, step)
+        });
+        Some(taken(result))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    scenario
+}
+
+#[test]
+fn witness_wait_must_be_stored_under_the_lease_task() {
+    for (foreign_task, oracle, count) in [
+        (false, Oracle::On, Some(&1)),
+        (false, Oracle::Off, Some(&1)),
+        (true, Oracle::Off, None),
+    ] {
+        let report = run(continuing(foreign_task), CASE, 0, oracle);
+        passed(&report);
+        let stored = report.premises.get("commit_step").copied().unwrap_or(0);
+        assert_eq!(
+            stored,
+            u64::from(oracle == Oracle::On),
+            "{foreign_task} {oracle:?}"
+        );
+        assert_eq!(
+            report.witnesses.get(witness::ROW_2),
+            count,
+            "{foreign_task} {oracle:?}: {}",
+            report.line()
+        );
+    }
+}
+
 #[test]
 fn witness_operation_must_match_the_marked_destination_and_task() {
     for (destination, foreign_task, count) in
@@ -2907,8 +3067,10 @@ fn witness_grant_words_exclude_a_grant_cut_short_by_nested_failure() {
     for (seed, grant, word) in [
         (404, Grant::ApplyAndFail, Word::Duplicate),
         (328, Grant::FailBefore, Word::Delay),
+        (177, Grant::Crash, Word::Crash),
     ] {
-        for cut in [false, true] {
+        // No nested failure, a nested step that fails, and a nested step that panics.
+        for cut in [None, Some(false), Some(true)] {
             let (hooks, cell) = run_handle();
             let entering = Arc::new(AtomicBool::new(false));
             let inside = Arc::clone(&entering);
@@ -2921,29 +3083,39 @@ fn witness_grant_words_exclude_a_grant_cut_short_by_nested_failure() {
                 entering.store(true, Ordering::Relaxed);
                 let used = run.before(SlotId(0), &Call::plain(Method::Deliver));
                 entering.store(false, Ordering::Relaxed);
-                assert_eq!(used, if cut { Grant::Crash } else { grant });
+                assert_eq!(used, if cut.is_some() { Grant::Crash } else { grant });
                 Ok(Did::Idle)
             });
-            let inner = script(move |_| {
-                if cut && inside.load(Ordering::Relaxed) {
+            let inner = script(move |_| match cut {
+                Some(panics) if inside.load(Ordering::Relaxed) => {
+                    if panics {
+                        std::panic::panic_any(String::from("the nested step's panic"));
+                    }
                     Err(Failure {
                         id: FailureId::Clause("inner".into()),
                         detail: String::new(),
                     })
-                } else {
-                    Ok(Did::Idle)
                 }
+                _ => Ok(Did::Idle),
             });
             let mut scenario = scenario(vec![vec![outer], vec![inner]], vec![]);
             scenario.profile.all_words = true;
             scenario.fixture.sources.clear();
             let (report, _) = execute(scenario, CASE, seed, Oracle::Off, hooks);
             assert_eq!(report.fault_calls, 1, "outer call reached the plan");
+            let failed = cut.map(|panics| {
+                if panics {
+                    FailureId::Panic
+                } else {
+                    FailureId::Clause("inner".into())
+                }
+            });
+            assert_eq!(report.failure.map(|f| f.id), failed, "{seed} {cut:?}");
             assert_eq!(
-                report.failure.map(|f| f.id),
-                cut.then(|| FailureId::Clause("inner".into()))
+                report.words.contains(&word),
+                cut.is_none(),
+                "{seed} {word:?} {cut:?}"
             );
-            assert_eq!(report.words.contains(&word), !cut, "{seed} {word:?}");
         }
     }
 }

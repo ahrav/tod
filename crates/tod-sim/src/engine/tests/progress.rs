@@ -187,3 +187,171 @@ fn successful_guard_only_commits_do_not_report_version_progress_at_bound() {
         failure.detail
     );
 }
+
+/// In the liveness phase, one guard-only commit of slot `committer` through its wrapped record store, then idle.
+fn guard_once(
+    cell: Arc<Mutex<std::sync::Weak<crate::engine::Run>>>,
+    committer: SlotId,
+) -> Box<dyn Role> {
+    let mut done = false;
+    script(move |ctx| {
+        if ctx.phase() == Phase::Fault || std::mem::replace(&mut done, true) {
+            return Ok(Did::Idle);
+        }
+        let key = Key::SourceCursor(source(0));
+        let row = ctx
+            .world()
+            .host()
+            .record_store()
+            .get(&key)
+            .unwrap()
+            .unwrap();
+        let txn = Transaction::new().check(key, Expect::Version(row.version()));
+        let ports = wrappers(&cell, ctx, committer);
+        ports.record_store.commit(txn).unwrap();
+        Ok(Did::Acted)
+    })
+}
+
+/// A held `Contended` attempt stays held across another slot's guard-only commit in the liveness phase, so the
+/// run ends `not-live` and names the attempt whichever slot comes first, with the oracle on and off.
+#[test]
+fn a_guard_only_commit_of_another_slot_releases_no_contended_attempt_in_either_slot_order() {
+    for contender_first in [true, false] {
+        for oracle in [Oracle::On, Oracle::Off] {
+            let (hooks, cell) = run_handle();
+            let (contending, committing) = if contender_first { (0, 1) } else { (1, 0) };
+            let mut slots: Vec<Vec<Box<dyn Role>>> = vec![Vec::new(), Vec::new()];
+            slots[contending].push(contender(|| true));
+            slots[committing].push(guard_once(cell, crate::faults::slot_id(committing)));
+            let (report, _) = execute(scenario(slots, Vec::new()), CASE, 0, oracle, hooks);
+            let at = format!("contender first {contender_first}, {oracle:?}");
+            let failure = report.failure.as_ref().expect(&at);
+            assert_eq!(failure.id, FailureId::NotLive, "{at}: {}", failure.detail);
+            let named = format!("slot {contending}: the attempt contend 0 0");
+            assert!(failure.detail.contains(&named), "{at}: {}", failure.detail);
+            assert!(
+                report.liveness_calls >= 1,
+                "{at}: the guard-only commit is a liveness call"
+            );
+        }
+    }
+}
+
+/// An attempt whose own commit in the liveness phase is guard-only changes no record version, so the slot's
+/// memory holds it and the slot idles: the run passes with that one commit.
+#[test]
+fn an_attempt_whose_own_commit_is_guard_only_is_held_in_the_liveness_phase() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let (hooks, cell) = run_handle();
+        let role = script(move |ctx| {
+            if ctx.phase() == Phase::Fault {
+                return Ok(Did::Idle);
+            }
+            let ports = wrappers(&cell, ctx, SlotId(0));
+            attempt(ctx, Attempt("guard", 0, 0), |ctx| {
+                let key = Key::SourceCursor(source(0));
+                let row = ctx
+                    .world()
+                    .host()
+                    .record_store()
+                    .get(&key)
+                    .unwrap()
+                    .unwrap();
+                let txn = Transaction::new().check(key, Expect::Version(row.version()));
+                ports.record_store.commit(txn).unwrap();
+                Ok(None)
+            })
+        });
+        let (report, _) = execute(
+            scenario(vec![vec![role]], Vec::new()),
+            CASE,
+            0,
+            oracle,
+            hooks,
+        );
+        passed(&report);
+        assert_eq!(report.liveness_calls, 1, "{oracle:?}: {}", report.line());
+    }
+}
+
+/// The two slots' clock offsets at `seed`, as the engine fills them before the first port call, under a profile
+/// with no drawn crash, so no slot is refilled.
+fn fill_offsets(seed: u64) -> [i64; 2] {
+    let streams = crate::seed::Streams::new(CASE, seed, 2);
+    let quiet = Profile {
+        drawn_crashes: false,
+        ..profile(&[])
+    };
+    let mut plan = crate::faults::FaultPlan::new(seed, 2, &quiet, streams.fault, streams.clock);
+    [plan.fill_offset(SlotId(0)), plan.fill_offset(SlotId(1))]
+}
+
+/// Slot 0 keeps a wait `Open` at `deadline`; slot 1 records both slots' clock offsets from the store's time at
+/// its first step of the liveness phase.
+fn skewed_keeper(deadline: u64, seen: Arc<Mutex<Option<[i64; 2]>>>) -> Scenario {
+    let observe = script(move |ctx| {
+        let mut held = hold(&seen, "offsets");
+        if ctx.phase() == Phase::Liveness && held.is_none() {
+            let now = i128::from(ctx.world().store_time().as_millis());
+            let offset = |at| {
+                let clock = ctx.world().slot_time(crate::faults::slot_id(at));
+                i64::try_from(i128::from(clock.as_millis()) - now).expect("an offset fits")
+            };
+            *held = Some([offset(0), offset(1)]);
+        }
+        Ok(Did::Idle)
+    });
+    let keeper = keeper(deadline - STORE_START.as_millis());
+    Scenario {
+        profile: Profile {
+            drawn_crashes: false,
+            ..profile(&[])
+        },
+        ..scenario(vec![vec![pump(), keeper], vec![observe]], one_arrival())
+    }
+}
+
+/// After the final refill the liveness clock moves as far as the furthest-ahead slot's clock allows: for a
+/// slot ahead of the store by `A` beside one less far ahead, and for two slots behind the store by at least
+/// `B`, a wait one millisecond inside the reach is passed and one at the reach ends the phase `not-live` with
+/// its deadline, with the oracle off.
+#[test]
+fn the_liveness_clock_reaches_as_far_as_the_furthest_ahead_slot_clock_allows() {
+    let last = (1_u64 << 48) - 1;
+    let skewed: Vec<u64> = (0..512).filter(|seed| seed % 8 == 4).collect();
+    let ahead = skewed.iter().copied().find(|&seed| {
+        let [a, b] = fill_offsets(seed);
+        a.max(b) > 0 && a != b
+    });
+    let behind = skewed.iter().copied().find(|&seed| {
+        let [a, b] = fill_offsets(seed);
+        a.max(b) < 0
+    });
+    for seed in [ahead, behind].map(|seed| seed.expect("a seed of the skew cohort")) {
+        let offsets = fill_offsets(seed);
+        let furthest = i128::from(offsets[0].max(offsets[1]));
+        let reach = u64::try_from(i128::from(last) - furthest - 1).expect("a deadline in range");
+        for (deadline, refused) in [(reach, false), (reach + 1, true)] {
+            let seen = Arc::new(Mutex::new(None));
+            let case = skewed_keeper(deadline, Arc::clone(&seen));
+            let report = run(case, CASE, seed, Oracle::Off);
+            let at = format!("seed {seed}, offsets {offsets:?}, deadline {deadline}");
+            assert_eq!(*hold(&seen, "offsets"), Some(offsets), "{at}");
+            let moves = clock_moves(&report);
+            if refused {
+                let failure = report.failure.as_ref().expect(&at);
+                assert_eq!(failure.id, FailureId::NotLive, "{at}: {}", failure.detail);
+                assert!(
+                    failure.detail.contains(&format!("{deadline} ms")),
+                    "{at}: {}",
+                    failure.detail
+                );
+                assert!(!moves.contains(&(deadline + 1)), "{at}: {moves:?}");
+            } else {
+                passed(&report);
+                assert_eq!(moves.last(), Some(&(deadline + 1)), "{at}: {moves:?}");
+            }
+        }
+    }
+}

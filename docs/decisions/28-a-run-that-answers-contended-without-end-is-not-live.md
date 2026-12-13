@@ -14,6 +14,17 @@ failure id `not-live` and names the slot and the attempt. The check runs with th
 bounds do; with the oracle on the end conditions still run once, and their counts and violation join the report
 as they do at the bound.
 
+The state an entry is held on is the slot's stamp: a count of commits, the store's time, the pushes and the
+phase. In the liveness phase the count is the run's applied commits that put at least one record, the round's
+notion of progress in `28-what-counts-as-liveness-progress.md`, so a guard-only commit of any slot spends its
+call, counts as applied for the probes, moves no stamp and releases no held attempt, and an attempt whose own
+commit is guard-only is held unmarked. In the fault phase the count is every applied commit, as ticket 27 laid
+it down. The verdict then holds in either slot order (round three's `C4`): the case
+`a_guard_only_commit_of_another_slot_releases_no_contended_attempt_in_either_slot_order` runs an attempt
+answered `Contended` always beside another slot's guard-only commit in both orders with the oracle on and off,
+and `an_attempt_whose_own_commit_is_guard_only_is_held_in_the_liveness_phase` one whose own commit is
+guard-only.
+
 `not-live` joins the closed list of failure ids of
 `25-a-run-is-named-by-commit-case-and-seed-and-its-digest-covers.md` as `report::FailureId::NotLive`: the list's
 `liveness-bound` names a bound reached, and this failure reaches no bound. The case

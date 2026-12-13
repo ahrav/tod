@@ -22,9 +22,12 @@ keeps its version, as a case of edited values may pass, reaches the step functio
 versions alone. A difference made inside an unfenced verb is not given to `i6_c`, although a fenced verb waits
 further up the stack: episode 2's claim, made inside the holder's commit, is judged by the state and step
 functions alone. Then the change runs the call rules it carries: `commit_step` at the first commit that the
-calling slot's own port call applies inside a `commit_step`, and the registration rule at the commit of the
-calling slot's own `register_wait` whose puts hold the wait's key, with the run's last snapshot at the verb's
-start mark and the snapshot behind that commit (decision 7, ticket 27's `C18`). A step whose commits the store
+calling slot's own port call applies inside a `commit_step`, and the registration rule at the applied commit of
+the calling slot's own `register_wait` that puts the marked wait where the snapshot before it holds no wait under
+that correlation id, with the run's last snapshot at the verb's start mark and the snapshot behind that commit
+(decision 7, ticket 27's `C18`). A commit of the verb ahead of that one, a guard-only commit among them, leaves
+the rule on the creating commit, so the I3.b premise counts once for each `register_wait` that creates its wait
+(round three's `C15`). A step whose commits the store
 refused reaches no rule. A `Point::Probe` runs `i5_e` over the run's last snapshot stamped with the store's time
 at the probe, where the probe's end mark says it is judged. A `Point::End` runs the four end conditions
 (`check_end`) once, on a final snapshot with the expected work. The functions run in the order of decision 7's

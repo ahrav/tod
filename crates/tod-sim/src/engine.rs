@@ -233,6 +233,8 @@ pub struct Run {
     arrivals: Mutex<Vec<Option<ManuallyDrop<Push>>>>,
     world: Arc<World>,
     applied: Arc<AtomicU64>,
+    /// Counts applied commits that put at least one record, each a change of a record version.
+    written: Arc<AtomicU64>,
     expected: ExpectedWork,
     oracle: Oracle,
     schedule: InMemoryEntropy,
@@ -264,6 +266,19 @@ fn reachable_past(at: Timestamp, offset: i128) -> bool {
         .and_then(|target| u64::try_from(i128::from(target) + offset).ok())
         .and_then(|ahead| WorkerId::mint(Timestamp::from_millis(ahead), 0))
         .is_some()
+}
+
+/// Writes the run's case and seed to standard error ahead of its first step. Outside unit tests the write drops
+/// its error, so a refused standard error leaves the run's verdict as it is. Under `cfg(test)` the banner goes
+/// through `eprintln!`, which libtest captures, and a refused write panics inside the run's catch.
+fn banner(case: &str, seed: u64) {
+    #[cfg(not(test))]
+    {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), "tod-sim: case {case} seed {seed}");
+    }
+    #[cfg(test)]
+    eprintln!("tod-sim: case {case} seed {seed}");
 }
 
 fn text(payload: &(dyn Any + Send)) -> String {
@@ -364,6 +379,7 @@ pub(crate) fn execute(
         ),
         world,
         applied: Arc::new(AtomicU64::new(0)),
+        written: Arc::new(AtomicU64::new(0)),
         expected,
         oracle,
         schedule: streams.schedule,
@@ -380,8 +396,7 @@ pub(crate) fn execute(
         .map(|roles| roles.into_iter().map(ManuallyDrop::new).collect())
         .collect();
     let driven = capture_panic(|| {
-        // If `eprintln!` fails to write the banner to stderr, the report records `FailureId::Panic`.
-        eprintln!("tod-sim: case {case} seed {seed}");
+        banner(case, seed);
         run.drive(slots, streams.workloads, words);
     });
     if let Err(payload) = driven {
@@ -506,6 +521,7 @@ impl Run {
             world: Arc::clone(&self.world),
             engine,
             applied: Arc::clone(&self.applied),
+            written: Arc::clone(&self.written),
             words,
             decide: Arc::new(move |slot, kind, value| {
                 if let Some(run) = weak.upgrade() {
@@ -653,18 +669,22 @@ impl Run {
                 self.unacked(source) == 0
             });
             self.world.push(push.source, arrival);
-            Self::drop_arrival(held.take().expect("the arrival just pushed"));
+            let done = held.take().expect("the arrival just pushed");
             pushed += 1;
-            let mut core = self.core();
-            if let Some(starts_wave) = starts_wave {
-                core.intake_cost.add(1, starts_wave);
+            {
+                let mut core = self.core();
+                if let Some(starts_wave) = starts_wave {
+                    core.intake_cost.add(1, starts_wave);
+                }
+                core.changed();
+                core.record(
+                    None,
+                    KIND_PUSH,
+                    u64::try_from(ordinal).expect("an ordinal fits in u64"),
+                );
             }
-            core.changed();
-            core.record(
-                None,
-                KIND_PUSH,
-                u64::try_from(ordinal).expect("an ordinal fits in u64"),
-            );
+            // If a callback capture panics on drop, the engine retains the delivered arrival's KIND_PUSH record.
+            Self::drop_arrival(done);
         }
         *hold(&self.arrivals, ARRIVALS) = arrivals;
         pushed
@@ -722,6 +742,9 @@ impl Run {
             let slot = live[usize::try_from(drawn).expect("a draw below the count fits")];
             self.record(KIND_PICK, (count << 32) | u64::from(slot.0));
             let did = self.step(slot);
+            if self.fail_at_bound() {
+                return;
+            }
             idle[slot_index(slot)] = (did == Did::Idle).then_some(changes);
         }
     }
@@ -949,7 +972,14 @@ impl Run {
             core.snapshots = core.snapshots.wrapping_add(1);
             (core.last.replace(Arc::clone(&after)), core.snapshots)
         };
-        let registration = rules.registration.as_ref();
+        // The registration rule judges the applied commit that creates the marked wait.
+        let registration = rules
+            .registration
+            .as_ref()
+            .filter(|(mark, _)| match &mark.verb {
+                Verb::RegisterWait(id) => before.as_deref().is_none_or(|b| b.wait(*id).is_none()),
+                _ => false,
+            });
         let creation = rules
             .step
             .as_ref()
@@ -1068,6 +1098,9 @@ impl Run {
                 let arrivals = self.unacked(&plan.source);
                 if arrivals > 0 {
                     self.core().intake_cost.add(arrivals, true);
+                } else if self.world.needs_pump(&plan.source) {
+                    // A caught-up source with a stored read failure takes one empty chunk.
+                    self.core().intake_cost.add(0, true);
                 }
             }
         }
@@ -1125,7 +1158,8 @@ impl Run {
 }
 
 /// The call rules a change carries: the `commit_step` mark whose first applied commit it is, and the
-/// `register_wait` mark whose own commit it is, with the run's last snapshot at that mark.
+/// `register_wait` mark whose applied commit puts the marked wait, with the run's last snapshot at that mark.
+/// The registration rule applies to the commit that creates the marked wait.
 #[derive(Default)]
 struct Rules {
     step: Option<Mark>,
@@ -1322,8 +1356,16 @@ impl Engine for Run {
         let applied = call.method == Method::Commit && *outcome == Outcome::Done;
         let acked = call.method == Method::Ack && *outcome == Outcome::Done;
         let changed = applied || acked || call.method == Method::Deliver;
+        let puts: &[Key] = match &call.keys {
+            Keys::Puts(puts) => puts,
+            _ => &[],
+        };
+        let wrote = applied && !puts.is_empty();
         if applied {
             self.applied.fetch_add(1, Ordering::Relaxed);
+        }
+        if wrote {
+            self.written.fetch_add(1, Ordering::Relaxed);
         }
         let (mark, first, mut positions) = {
             let mut core = self.core();
@@ -1339,10 +1381,6 @@ impl Engine for Run {
             .as_ref()
             .and_then(|mark| mark.lease.as_ref())
             .map(|lease| lease.task);
-        let puts: &[Key] = match &call.keys {
-            Keys::Puts(puts) => puts,
-            _ => &[],
-        };
         let claimed = match verb {
             Some(Verb::Claim(task)) if applied => self.world.task(*task),
             _ => None,
@@ -1365,7 +1403,7 @@ impl Engine for Run {
         });
         let carries_step_work = match verb {
             Some(Verb::CommitStep { waits, destinations, .. }) if first => puts.iter().any(|key| match key {
-                Key::Wait(id) => waits.contains(id),
+                Key::Wait(id) if waits.contains(id) => matches!(self.world.read(key), Some(Record::Wait(wait)) if Some(wait.task) == lease_task),
                 Key::Operation(_) if !destinations.is_empty() => matches!(self.world.read(key), Some(Record::Operation(op)) if Some(op.task) == lease_task && destinations.contains(&op.destination)),
                 _ => false,
             }),
@@ -1374,7 +1412,7 @@ impl Engine for Run {
         let (fence, rules) = {
             let mut core = self.core();
             core.plan.outcome(slot, outcome);
-            core.round.0 |= applied && !puts.is_empty();
+            core.round.0 |= wrote;
             if changed {
                 core.effects = core.effects.wrapping_add(1);
                 core.changed();
@@ -1450,7 +1488,7 @@ impl Engine for Run {
                     rules.step = Some(mark.clone());
                 }
                 Verb::RegisterWait(correlation)
-                    if first && puts.contains(&Key::Wait(*correlation)) =>
+                    if applied && puts.contains(&Key::Wait(*correlation)) =>
                 {
                     rules.registration = start.map(|start| (mark.clone(), start));
                 }
@@ -1584,7 +1622,8 @@ pub enum Point<'a> {
         fence: Option<(TaskId, FencingToken)>,
         /// The `commit_step` mark whose first applied commit made the change.
         step: Option<&'a Mark>,
-        /// The `register_wait` mark whose own commit made the change, with the run's last snapshot at the mark.
+        /// The `register_wait` mark whose applied commit created the marked wait in this change, with the run's
+        /// last snapshot at the mark.
         registration: Option<(&'a Mark, &'a Snapshot)>,
     },
     Probe {

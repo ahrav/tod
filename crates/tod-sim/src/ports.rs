@@ -33,8 +33,10 @@ pub const DEAD_SLOT_PANIC: &str = "a dead slot made a port call past the bound o
 
 pub const ILLEGAL_GRANT: &str = "the engine granted a fault that Method::allows rules out";
 
-/// A `Clock::now` or `Entropy::next_u128` call that `Engine::local` refuses panics with this payload.
-pub const LOCAL_BOUND_PANIC: &str = "a clock or entropy call passed the run's bound";
+/// A `Clock::now` or `Entropy::next_u128` call that `Engine::local` refuses, past the run's bound or after the
+/// run's first failure, panics with this payload.
+pub const LOCAL_BOUND_PANIC: &str =
+    "a clock or entropy call came past the run's bound or after the run's first failure";
 
 /// `slot_ports` panics when the slot number equals `Decision::NO_SLOT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

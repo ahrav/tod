@@ -436,7 +436,7 @@ pub(crate) mod testing {
 
     use super::{Fixture, FixtureSource, World};
     use crate::ports::scripted::Scripted;
-    use crate::ports::{Method, Outcome, SlotId, hold};
+    use crate::ports::{Keys, Method, Outcome, SlotId, hold};
     use crate::slot::{Shared, SlotContext};
 
     pub(crate) const START: Timestamp = Timestamp::from_millis(1_000_000);
@@ -488,10 +488,14 @@ pub(crate) mod testing {
     pub(crate) fn rig() -> Rig {
         let engine = Arc::new(Scripted::default());
         let applied = Arc::new(AtomicU64::new(0));
-        let raised = Arc::clone(&applied);
+        let written = Arc::new(AtomicU64::new(0));
+        let (raised, wrote) = (Arc::clone(&applied), Arc::clone(&written));
         engine.watch(move |_, call, outcome| {
             if call.method == Method::Commit && *outcome == Outcome::Done {
                 raised.fetch_add(1, Ordering::Relaxed);
+                if matches!(&call.keys, Keys::Puts(puts) if !puts.is_empty()) {
+                    wrote.fetch_add(1, Ordering::Relaxed);
+                }
             }
         });
         let decisions = Arc::new(Mutex::new(Vec::new()));
@@ -500,6 +504,7 @@ pub(crate) mod testing {
             world: Arc::new(World::new(5, START, fixture())),
             engine: engine.clone(),
             applied,
+            written,
             words: BTreeSet::new(),
             decide: Arc::new(move |slot, kind, value| {
                 hold(&sink, "decisions").push((slot, kind, value));
