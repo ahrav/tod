@@ -462,7 +462,7 @@ impl Run {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::io::{self, Read, pipe};
     use std::os::unix::process::ExitStatusExt;
     use std::sync::{Arc, OnceLock, mpsc};
     use std::thread;
@@ -470,10 +470,12 @@ mod tests {
 
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::runner::{RunEnd, RunPoll};
+    use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply};
 
     use super::{Attempt, Run, Traced};
     use crate::child::{self, END_BOUND, Launch, MAX_GRACE, REAP_BOUND};
     use crate::roles;
+    use crate::wire;
 
     const PACE: Duration = Duration::from_millis(1);
     /// `BOUND` paced waits span 20 seconds, the cases' hang guard.
@@ -512,6 +514,32 @@ mod tests {
             thread::sleep(PACE);
         }
         panic!("no end attempt begins in {BOUND} paces");
+    }
+
+    #[track_caller]
+    fn asked(run: &Arc<Run>) {
+        for _ in 0..BOUND {
+            match run.poll() {
+                Ok(RunPoll::Idle) => thread::sleep(PACE),
+                polled => {
+                    let first = RunPoll::Asked {
+                        seq: 1,
+                        request: roles::request(),
+                    };
+                    assert_eq!(polled, Ok(first), "the child's request is handed over");
+                    return;
+                }
+            }
+        }
+        panic!("the child's request arrives in {BOUND} paces");
+    }
+
+    fn read_to_end(mut witness: io::PipeReader) -> Vec<u8> {
+        roles::guarded("the witness read", move || {
+            let mut seen = Vec::new();
+            witness.read_to_end(&mut seen).map(|_| seen)
+        })
+        .expect("the witness pipe reads to its end")
     }
 
     #[test]
@@ -900,6 +928,109 @@ mod tests {
         });
         assert_eq!(status.signal(), Some(9), "the case's kill ends the child");
         child::set_clock(pid, None);
+    }
+
+    #[test]
+    fn a_reply_the_writer_has_yet_to_take_reaches_the_child_behind_a_stop_alone() {
+        let reply = wire::reply_frame(&RunReply::Model(vec![7; 64])).expect("the reply encodes");
+        for (cause, due) in [
+            (RunEnd::Stopped, reply.clone()),
+            (RunEnd::Broken, Vec::new()),
+            (RunEnd::Exited, Vec::new()),
+        ] {
+            let (witness, writer) = pipe().expect("a witness pipe");
+            let run = Run::start(&roles::relaying(None, &writer, GRACE), reaper())
+                .expect("the shell starts");
+            let pid = run.pid().expect("the run holds its child");
+            asked(&run);
+            drop(writer);
+            {
+                let mut state = run.lock();
+                state.outstanding = None;
+                state.reply = Some(reply.clone());
+                run.record(&mut state, cause);
+            }
+            let ended = {
+                let run = Arc::clone(&run);
+                roles::guarded("the attempt", move || run.finish(run.grace(), REAP_BOUND))
+            };
+            assert_eq!(
+                ended,
+                Ok(()),
+                "the child exits at its input's end and the attempt reaps it"
+            );
+            let seen = read_to_end(witness);
+            assert!(
+                seen == due,
+                "behind {cause:?} the child reads {} bytes of the accepted reply that the writer had yet to take, and {} are due",
+                seen.len(),
+                due.len()
+            );
+            assert!(roles::gone(pid), "the attempt reaps the child");
+        }
+    }
+
+    #[test]
+    fn a_reply_inside_the_writers_write_at_a_stop_reaches_a_child_that_reads_inside_the_grace() {
+        let (gate_reader, gate) = pipe().expect("a gate pipe");
+        let (witness, writer) = pipe().expect("a witness pipe");
+        let launch = roles::relaying(Some(&gate_reader), &writer, GRACE);
+        let run = Run::start(&launch, reaper()).expect("the shell starts");
+        let pid = run.pid().expect("the run holds its child");
+        asked(&run);
+        drop((writer, gate_reader));
+        let reply = RunReply::Model(vec![7; MAX_FRAME_BODY_LEN - 8]);
+        let frame = wire::reply_frame(&reply).expect("the reply encodes");
+        assert_eq!(run.answer(1, &reply), Ok(()), "answer 1 is accepted");
+        let mut paces = 0;
+        loop {
+            let state = run.lock();
+            if state.reply.is_none() && state.input.is_none() {
+                break;
+            }
+            drop(state);
+            paces += 1;
+            assert!(
+                paces < BOUND,
+                "the writer takes the reply into a write that the child's unread pipe blocks"
+            );
+            thread::sleep(PACE);
+        }
+        let (done, stopped) = mpsc::channel();
+        let stopping = Arc::clone(&run);
+        thread::spawn(move || {
+            let _ = done.send(stopping.end(RunEnd::Stopped));
+        });
+        attempt(&run);
+        {
+            let state = run.lock();
+            assert!(
+                state.end == Some(RunEnd::Stopped) && state.input.is_none() && state.written == 0,
+                "the stop is recorded and its attempt at work while the writer is inside its write"
+            );
+        }
+        drop(gate);
+        let seen = read_to_end(witness);
+        assert!(
+            seen == frame,
+            "the child reads {} bytes of the reply that the stop found inside the writer's write, and {} are due",
+            seen.len(),
+            frame.len()
+        );
+        let stopped = stopped
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("the stop returns inside the hang guard");
+        assert_eq!(
+            stopped,
+            Ok(()),
+            "the child exits at its input's end, which the writer closes behind the whole frame"
+        );
+        assert!(roles::gone(pid), "the stop reaps the child");
+        assert_eq!(
+            run.lock().written,
+            1,
+            "the writer counts the frame written whole"
+        );
     }
 
     #[test]

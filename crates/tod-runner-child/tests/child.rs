@@ -326,8 +326,9 @@ fn ends_reap_their_child(host: &Host) {
         "the peer's own exit behind its checks ends the run as Exited"
     );
 
+    let rest = peer::Rest::new();
     host.0
-        .set_launch(peer::launch(CASE, "report-then-ask", 0, GRACE));
+        .set_launch(rest.named(peer::launch(CASE, "report-then-ask", 0, GRACE)));
     let run = run_id(4);
     let report = host.started(run);
     assert!(
@@ -349,7 +350,15 @@ fn ends_reap_their_child(host: &Host) {
         "the answer that refuses the reply reaps the child"
     );
     assert_eq!(host.poll(run), Ok(RunPoll::Ended(RunEnd::Broken)));
+    assert_eq!(
+        rest.read(),
+        Vec::<u8>::new(),
+        "a reply past the frame bound reaches the peer in no form: the peer reads no byte between reply 1 and its input's end"
+    );
 
+    let rest = peer::Rest::new();
+    host.0
+        .set_launch(rest.named(peer::launch(CASE, "report-then-ask", 0, GRACE)));
     let run = run_id(7);
     let report = host.started(run);
     assert!(
@@ -379,6 +388,11 @@ fn ends_reap_their_child(host: &Host) {
         host.poll(run),
         Ok(RunPoll::Ended(RunEnd::Broken)),
         "a reply that fails to encode ends the run as Broken"
+    );
+    assert_eq!(
+        rest.read(),
+        Vec::<u8>::new(),
+        "a reply that fails to encode reaches the peer in no form: the peer reads no byte between reply 1 and its input's end"
     );
 
     host.0.set_launch(peer::launch_line(
@@ -502,7 +516,9 @@ fn helper_of(poll: RunPoll) -> u32 {
 /// The `answer` that refuses a reply closes the peer's input and waits out the grace before any kill, so the
 /// tidy peer ends its helper before it exits.
 fn a_refusing_answer_waits_the_grace(host: &Host) {
-    host.0.set_launch(peer::launch(CASE, "tidy", 0, GRACE));
+    let rest = peer::Rest::new();
+    host.0
+        .set_launch(rest.named(peer::launch(CASE, "tidy", 0, GRACE)));
     let run = run_id(10);
     let report = host.started(run);
     let helper = helper_of(host.awaited(run));
@@ -534,5 +550,10 @@ fn a_refusing_answer_waits_the_grace(host: &Host) {
         host.poll(run),
         Ok(RunPoll::Ended(RunEnd::Broken)),
         "the refused reply ends the run as Broken"
+    );
+    assert_eq!(
+        rest.read(),
+        Vec::<u8>::new(),
+        "the refused reply 3 reaches the peer in no form: the peer reads no byte between reply 2 and its input's end"
     );
 }

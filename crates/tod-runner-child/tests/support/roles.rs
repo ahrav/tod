@@ -1,7 +1,7 @@
 //! Unit tests start each child role by rerunning `roles::play` in the test binary.
 
 use std::fs::File;
-use std::io::{self, PipeWriter, Write};
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::thread;
@@ -14,6 +14,7 @@ use crate::wire;
 
 const ROLE: &str = "TOD_RUNNER_CHILD_ROLE";
 const WATCHED: &str = "TOD_RUNNER_CHILD_WATCHED";
+const GATE: &str = "TOD_RUNNER_CHILD_GATE";
 const WITNESS: &str = "TOD_RUNNER_CHILD_WITNESS";
 /// The iteration limit lets a child exit even if its test fails to clean it up.
 const LIFE: u32 = 30_000;
@@ -51,6 +52,16 @@ pub(crate) fn request() -> RunRequest {
     RunRequest::ModelCall(vec![7])
 }
 
+/// The child sends `request()`. If `gate` is supplied, the child proceeds when a one-byte read returns. It then
+/// copies stdin to `witness` and exits at EOF.
+pub(crate) fn relaying(gate: Option<&PipeReader>, witness: &PipeWriter, grace: Duration) -> Launch {
+    let launch = launch("relay", grace).env(WITNESS, path(witness));
+    match gate {
+        Some(gate) => launch.env(GATE, path(gate)),
+        None => launch,
+    }
+}
+
 /// The child sends `request()` before draining stdin, then attempts a second send when `io::copy` returns.
 pub(crate) fn asking(witness: &PipeWriter, grace: Duration) -> Launch {
     launch("ask", grace).env(WITNESS, path(witness))
@@ -74,6 +85,17 @@ fn witness() -> File {
         .expect("the witness pipe opens")
 }
 
+fn relay() {
+    let mut witness = witness();
+    let gate = std::env::var_os(GATE).map(|gate| File::open(gate).expect("the gate opens"));
+    send_request().expect("the request reaches the run's output pipe");
+    if let Some(mut gate) = gate {
+        let _ = gate.read(&mut [0]);
+    }
+    io::copy(&mut io::stdin(), &mut witness).expect("the input reaches the witness pipe");
+    std::process::exit(0);
+}
+
 fn ask() {
     let mut witness = witness();
     send_request().expect("the request reaches the run's output pipe");
@@ -89,8 +111,10 @@ fn play() {
     let Some(role) = std::env::var_os(ROLE) else {
         return;
     };
-    if role.to_str() == Some("ask") {
-        ask();
+    match role.to_str() {
+        Some("relay") => relay(),
+        Some("ask") => ask(),
+        _ => {}
     }
     let watched = std::env::var(WATCHED).ok();
     for _ in 0..LIFE {

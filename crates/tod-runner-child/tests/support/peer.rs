@@ -8,7 +8,8 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsString, c_int, c_long};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, PipeReader, PipeWriter, Read, Write, pipe};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::CommandExt;
@@ -26,6 +27,7 @@ use tod_runner_child::{ChildRunner, Launch, wire};
 
 pub const ROLE: &str = "TOD_RUNNER_CHILD_ROLE";
 pub const SEED: &str = "TOD_SEED";
+const REST: &str = "TOD_RUNNER_CHILD_REST";
 pub const HANG_GUARD: Duration = Duration::from_secs(20);
 pub const PACE: Duration = Duration::from_millis(1);
 pub const GRACE: Duration = Duration::from_millis(200);
@@ -75,6 +77,7 @@ pub fn play(roles: fn(&str, u64) -> Part) {
 pub struct Peer {
     out: File,
     input: io::Stdin,
+    rest: Option<File>,
     fds: Vec<(u32, Vec<u8>)>,
     parent: u32,
 }
@@ -91,9 +94,16 @@ impl Peer {
         if !piped {
             std::process::exit(0);
         }
+        let rest = std::env::var_os(REST).map(|path| {
+            File::options()
+                .write(true)
+                .open(path)
+                .expect("the pipe that the launch names for the rest of the input opens")
+        });
         Self {
             out,
             input: io::stdin(),
+            rest,
             fds,
             parent: std::os::unix::process::parent_id(),
         }
@@ -179,8 +189,12 @@ impl Peer {
         RunRequest::ModelCall(Report::now(self.fds.clone()).encode())
     }
 
+    /// Where the launch names a `Rest` pipe, the peer copies each byte it reads here into that pipe.
     pub fn drain(&mut self) {
-        let _ = io::copy(&mut self.input, &mut io::sink());
+        let _ = match &mut self.rest {
+            Some(rest) => io::copy(&mut self.input, rest),
+            None => io::copy(&mut self.input, &mut io::sink()),
+        };
     }
 
     /// Reparenting releases the stalled peer on its next parent-id check. A peer whose host died ahead of the
@@ -466,6 +480,39 @@ pub fn pipe_max_size() -> usize {
         .trim()
         .parse()
         .expect("the pipe bound is a number")
+}
+
+/// A peer whose launch went through `Rest::named` copies the input it drains into this pipe of the test process.
+pub struct Rest {
+    reader: PipeReader,
+    writer: PipeWriter,
+}
+
+impl Rest {
+    pub fn new() -> Self {
+        let (reader, writer) = pipe().expect("a pipe for the rest of a peer's input");
+        Self { reader, writer }
+    }
+
+    pub fn named(&self, launch: Launch) -> Launch {
+        let path = format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            self.writer.as_raw_fd()
+        );
+        launch.env(REST, path)
+    }
+
+    /// `Rest::read` returns the bytes copied by `Peer::drain` when all pipe writers have closed.
+    pub fn read(self) -> Vec<u8> {
+        let Self { mut reader, writer } = self;
+        drop(writer);
+        guarded("the read of the rest of a peer's input", move || {
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).map(|_| rest)
+        })
+        .expect("the pipe for the rest of a peer's input reads to its end")
+    }
 }
 
 /// Runs `call` on a helper thread and fails the case where it outlasts `HANG_GUARD`.
