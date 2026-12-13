@@ -1739,10 +1739,6 @@ mod acceptance {
                 world.intake.forget_calls();
                 let mut cursor = world.cursor(&ci);
                 let first = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
-                let mut new = keys.clone();
-                new.remove(dup);
-                let taken = IntakeOutcome::new(world.ids(&ci, &new), 1, kth);
-                assert_eq!(first, Ok(taken), "the new ids and the duplicate");
                 let narrowed = Call::Read {
                     source: ci.clone(),
                     after: start_end,
@@ -1751,6 +1747,10 @@ mod acceptance {
                 let wide = read_of(&ci, start_end);
                 let calls = [wide, narrowed, ack_of(&ci, kth), read_of(&ci, kth)];
                 assert_eq!(world.intake.calls(), calls, "the width of each read");
+                let mut new = keys.clone();
+                new.remove(dup);
+                let taken = IntakeOutcome::new(world.ids(&ci, &new), 1, kth);
+                assert_eq!(first, Ok(taken), "the new ids and the duplicate");
                 cursor.position = kth;
                 cursor.checked_at = Some(world.now());
                 cursor.last_failure = Some(refusal(world.now()));
