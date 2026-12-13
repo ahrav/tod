@@ -2179,6 +2179,8 @@ mod acceptance {
             let payloads = [0, 1, 2].map(|n| format!("deep {n} {}", stream.draw()));
             let short = format!("short {}", stream.draw());
             let held = stream.index(62);
+            // The mark's leaf occupies `chain[60]`, so `stream.index(60)` selects an ancestor.
+            let ancestor = stream.index(60);
             // `chain(n)` gives `n + 1` scopes with the root: bind takes 61 and refuses 62.
             for (depth, binds) in [(60, true), (61, false)] {
                 let world = World::new();
@@ -2196,12 +2198,12 @@ mod acceptance {
                     assert_eq!(world.draws(), draws, "the refused bind draws nothing");
                     world.pause(ScopeId::STORE);
                     let draws = world.draws();
-                    assert_eq!(world.kernel().bind(event), Ok(None), "the pause wins");
-                    assert_eq!(world.draws(), draws, "a paused deep chain draws nothing");
+                    world.held_unbound(event, "the store's pause wins over the size");
                     world.resume(ScopeId::STORE);
-                    world.pause(chain[held]);
                     let bound = world.kernel().bind(event);
-                    assert_eq!(bound, Ok(None), "a chain scope's pause wins");
+                    assert_eq!(bound, Err(KernelError::TooLarge), "the store resumed");
+                    world.pause(chain[held]);
+                    world.held_unbound(event, "a chain scope's pause wins over the size");
                     assert_eq!(world.draws(), draws);
                     world.resume(chain[held]);
                     let bound = world.kernel().bind(event);
@@ -2241,6 +2243,25 @@ mod acceptance {
                     assert_eq!(sent, Err(KernelError::TooLarge), "61 scopes");
                     assert_eq!(world.operation(operation), before);
                     assert_eq!(world.rig.destination.log(), log, "no destination call");
+                    let pauses = [
+                        (ScopeId::STORE, "the store's pause"),
+                        (chain[ancestor], "an ancestor's pause"),
+                    ];
+                    for (paused, label) in pauses {
+                        world.pause(paused);
+                        let attempts = world.store.commit_attempts().len();
+                        let send = || world.kernel().dispatch(&lease, operation);
+                        let sent = world.unwritten(label, send);
+                        assert_eq!(sent, Err(PUBLISH), "{label} wins over the size");
+                        let tried = world.store.commit_attempts().len();
+                        assert_eq!(tried, attempts, "{label}: no commit is tried");
+                        world.resume(paused);
+                        let sent = world.kernel().dispatch(&lease, operation);
+                        assert_eq!(sent, Err(KernelError::TooLarge), "{label} resumed");
+                        assert_eq!(world.operation(operation), before, "{label}");
+                        let calls = world.rig.destination.log();
+                        assert_eq!(calls, log, "{label}: no destination call");
+                    }
                 }
             }
 
