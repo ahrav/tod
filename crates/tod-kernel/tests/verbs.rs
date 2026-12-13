@@ -4594,11 +4594,21 @@ fn near_the_top(
     operation: OperationId,
     version: u64,
 ) -> (Arc<Shifted>, Arc<Scripted>, Kernel) {
+    near_the_top_with(rig, operation, version, |_| {})
+}
+
+fn near_the_top_with(
+    rig: &Rig,
+    operation: OperationId,
+    version: u64,
+    wire: impl FnOnce(&mut Ports),
+) -> (Arc<Shifted>, Arc<Scripted>, Kernel) {
     let store = Shifted::at(rig, Key::Operation(operation), version);
     let destination = Scripted::over(rig, vec![]);
     let mut ports: Ports = rig.ports.worker().ports();
     ports.record_store = store.clone();
     ports.destination = destination.clone();
+    wire(&mut ports);
     let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
     (store, destination, kernel)
 }
@@ -4790,11 +4800,20 @@ fn reworded(bytes: &[u8]) -> EffectRequest {
 /// Replaces the payload of `intended_comment`'s operation with `bytes`, through `request_effect` or through a
 /// continuing `commit_step`, on `kernel`.
 fn replace(kernel: &Kernel, lease: &Lease, by_step: bool, bytes: &[u8]) -> Result<(), KernelError> {
+    plan(kernel, lease, by_step, reworded(bytes))
+}
+
+fn plan(
+    kernel: &Kernel,
+    lease: &Lease,
+    by_step: bool,
+    request: EffectRequest,
+) -> Result<(), KernelError> {
     if by_step {
-        let step = Step::new(vec![], vec![], vec![reworded(bytes)], StepEnd::Continue);
+        let step = Step::new(vec![], vec![], vec![request], StepEnd::Continue);
         kernel.commit_step(lease, step)
     } else {
-        kernel.request_effect(lease, reworded(bytes)).map(|_| ())
+        kernel.request_effect(lease, request).map(|_| ())
     }
 }
 
@@ -4840,6 +4859,98 @@ fn a_payload_replacement_that_leaves_a_send_too_few_versions_is_refused() {
         assert_eq!(writes.len(), 1, "by step: {by_step}");
         assert_eq!(writes[0].payload(), b"x", "by step: {by_step}");
     }
+}
+
+/// Each row isolates one condition of `plan_effect`'s owner guard on a stored `Intended` operation. `SlowBlobs`
+/// advances the store clock by one millisecond per put, so an unchanged clock rules out a blob put at the
+/// version bound.
+#[test]
+fn a_replacement_at_its_version_bound_answers_out_of_range_ahead_of_the_owner_guard() {
+    let owner = tod_core::records::DestinationId::new(tod_core::message::OWNER).unwrap();
+    let timed_puts = |rig: &Rig, operation: OperationId, version: u64| {
+        near_the_top_with(rig, operation, version, |ports| {
+            ports.blob_store = Arc::new(SlowBlobs {
+                inner: ports.blob_store.clone(),
+                store: rig.worker_store(),
+                skew: 1,
+            });
+        })
+    };
+    let rows = [
+        (
+            "a request to owner over a row to tracker",
+            owner.clone(),
+            tracker(),
+            false,
+        ),
+        (
+            "a request to tracker over a row to owner",
+            tracker(),
+            owner.clone(),
+            false,
+        ),
+        (
+            "a request to owner over an owner row of another compartment",
+            owner.clone(),
+            owner.clone(),
+            true,
+        ),
+    ];
+    for (row, requested, stored, moved) in rows {
+        for by_step in [false, true] {
+            let rig = Rig::new();
+            let lease = rig.leased_task("start");
+            let kind = EffectKind::new("notice").unwrap();
+            let request =
+                |bytes: &[u8]| EffectRequest::new(kind.clone(), requested.clone(), bytes.to_vec());
+            let operation = rig.kernel.request_effect(&lease, request(b"x")).unwrap();
+            let mut planted = rig.operation(operation);
+            planted.destination = stored.clone();
+            if moved {
+                let elsewhere = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+                planted.compartment = CompartmentId::of(elsewhere);
+            }
+            rig.put(Record::Operation(planted));
+            let case = format!("{row}, by step: {by_step}");
+            let rule = "with room for a replacement the owner guard refuses the row";
+            let guarded = plan(&rig.kernel, &lease, by_step, request(b"y"));
+            assert_eq!(guarded, Err(KernelError::Unavailable), "{rule}: {case}");
+            let (store, destination, kernel) = timed_puts(&rig, operation, u64::MAX - 3);
+            assert_eq!(store.version(), u64::MAX - 3, "{case}");
+            let before = snapshot(rig.observer());
+            let (commits, at) = (store.inner.commits(), rig.observer().now());
+            let rule = "the version bound answers ahead of the owner guard";
+            let bound = plan(&kernel, &lease, by_step, request(b"y"));
+            assert_eq!(bound, Err(KernelError::OutOfRange), "{rule}: {case}");
+            let rule = "the answer at the version bound writes nothing";
+            assert_eq!(
+                snapshot(rig.observer()),
+                before,
+                "{rule}: the store, {case}"
+            );
+            let caller = store.inner.commits();
+            assert_eq!(caller, commits, "{rule}: the caller's commits, {case}");
+            let now = rig.observer().now();
+            assert_eq!(now, at, "{rule}: the store clock, so no blob put, {case}");
+            assert_eq!(store.version(), u64::MAX - 3, "{case}");
+            assert_eq!(calls_of(&destination), Vec::<&str>::new(), "{case}");
+        }
+    }
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let kind = EffectKind::new("notice").unwrap();
+    let request = |bytes: &[u8]| EffectRequest::new(kind.clone(), owner.clone(), bytes.to_vec());
+    let operation = rig.kernel.request_effect(&lease, request(b"x")).unwrap();
+    let (store, _, kernel) = timed_puts(&rig, operation, u64::MAX - 4);
+    let at = rig.observer().now().unwrap().as_millis();
+    let rule = "a replacement one version below the bound puts its payload once, and the put moves the clock";
+    assert_eq!(
+        plan(&kernel, &lease, false, request(b"y")),
+        Ok(()),
+        "{rule}"
+    );
+    let now = rig.observer().now().unwrap().as_millis();
+    assert_eq!((now, store.version()), (at + 1, u64::MAX - 3), "{rule}");
 }
 
 #[test]
