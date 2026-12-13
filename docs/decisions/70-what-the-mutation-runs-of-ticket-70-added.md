@@ -1,52 +1,40 @@
 # What the mutation runs of ticket 70 added
 Area: Invariant tests
 
-cargo-mutants 27.1.0 ran with `.cargo/mutants.toml` over `tod-kernel` whole and over the six files of
-`tod-core` that the ticket changes (`src/ports/record_store.rs` and, under `src/records/`, `alert.rs`,
-`auxiliary.rs`, `day_one.rs`, `ids.rs` and `mod.rs`), on an aarch64 host, once before and once after the tests
-below. Each mutant is judged by the tests of its own package under nextest. Of the 1,116 mutants, 67 stand on
-lines the ticket adds or changes.
+The mutation stage of this ticket ran cargo-mutants with `.cargo/mutants.toml` over `tod-kernel` and over the
+files of `tod-core` that the ticket changes, each mutant judged by the tests of its own package. The run
+figures stand in the pull request's text. This entry records the tests the runs added, the mutants this
+ticket reads as equivalent, and how a timeout counts.
 
-**`tod-kernel`, 435 mutants.** Before: 290 caught, 1 missed, 8 timed out, 136 unviable. After: 292 caught, 0
-missed, 7 timed out, 136 unviable. The other 433 mutants end alike in both runs.
+**Tests the runs added.**
 
-- `mark`, `>` read as `>=` where the mark's commit is measured against `TRANSACTION_BOUND`. The mutant rereads
-  the rows of a mark whose commit holds exactly the bound and then commits as the code does, so only the reads
-  differ. `chain_depth_limits_hold` now sends over 59 and over 60 scopes, pins the mark's commit at 63 and at 64
-  entries, and requires one read of each scope row in both; the mutant reads each row twice at 64.
-- `scope_chain`, `||` read as `&&` where the walk stops at the store's id or at a scope it holds. The mutant
-  loads the store's row as a scope of the chain and never leaves a cyclic chain. Before, every case that reached
-  it held a cycle first, so the run ended by its 20 second limit with no failed assertion.
-  `paused_chain_binds_no_new_task` now runs its rows on the store's id ahead of its cycle and fails there: a
-  pause on a scope below the store's id then pauses the bind. In the run after, nextest stopped at that failure
-  before the case of `verbs.rs` that walks a cycle had started, and the mutant counts as caught; a run that
-  starts that case first ends by the limit and counts it as timed out, with the failed assertion in its log.
+- `chain_depth_limits_hold` sends over 59 and over 60 scopes, pins the mark's commit at 63 and at 64 entries,
+  and requires one read of each scope row in both. A mark whose commit holds exactly `TRANSACTION_BOUND`
+  entries commits on the rows it read; only a mark past the bound rereads its rows before it answers
+  `TooLarge`.
+- `paused_chain_binds_no_new_task` runs its rows on the store's id ahead of its cycle. A walk that loads the
+  store's row as a scope of the chain then fails an assertion there (a pause on a scope below the store's id
+  pauses the bind), so that defect ends in a failed assertion as well as in a walk that runs to the run's time
+  limit on a cycle.
+- The full `Scope` and `SourceCursor` of the record store's conformance fixture set bit 63 in `paused_at`,
+  `pending_after_ms`, `pending_alert_at` and the failure time. Four wrong stores,
+  `Fault::KeepsTheLow63BitsOf` over `Wide::PausedAt`, `Wide::PendingAfterMs`, `Wide::PendingAlertAt` and
+  `Wide::FailedAt`, each drop bit 63 of one field on a put, and the first suite refuses each with the cut field
+  named in its text. A store that keeps a field's number signed fails the suite even where every other field of
+  the row reads back whole.
 
-**The seven timeouts** are those of "What the mutation runs of ticket 63 added": the loop ends of `visit_rows`,
-`completion_of` and `intake`, on lines this ticket leaves as they were.
+**Equivalent mutants.** `|` read as `^` in `mint_bits` of `ids.rs` gives the same id: the expression joins a
+time shifted left by 80 bits with a draw masked to its low 80 bits, and the operands share no bit. The ten
+equivalent mutants of "What the mutation runs of ticket 63 added" stand as that entry gives them.
 
-**`tod-core`, the six files, 681 mutants.** Before: 428 caught, 100 missed, 6 timed out, 147 unviable. After: 432
-caught, 96 missed, 6 timed out, 147 unviable. The other 677 mutants end alike in both runs.
+**Timeouts.** A mutant that only times out stands as a timeout, outside the missed count, as the lead ruled for
+ticket 63, and the nextest profile stays as it was. The timeouts on lines this ticket leaves as they were are
+those of ticket 63's entry: the loop ends of `visit_rows`, `completion_of` and `intake`, and
+`Transaction::is_empty`, `longest_note` and `exact_time_reads`.
 
-- Three stood on the ticket's lines of `Mint::record`: `-` read as `/` in `u64::MAX - 2`, `u64::MAX - 3` and
-  `u64::MAX - 4`, the values the full fixtures give `paused_at`, `pending_after_ms` and `pending_alert_at`. A
-  fourth stood beside them in `u64::MAX - 1`, the failure time of the full cursor. Each quotient fits 63 bits, so
-  the changed fixture no longer shows a store that holds the number signed. Four wrong stores,
-  `Fault::KeepsTheLow63BitsOf` over `Wide::PausedAt`, `Wide::FailedAt`, `Wide::PendingAfterMs` and
-  `Wide::PendingAlertAt`, drop bit 63 of one field on a put. The first suite refuses each where it reads the
-  full record back, and each test expects the cut field in that refusal's text.
-- Eleven are equivalent. Ten are the ten of ticket 63's entry: five arms of `IndexEntry::rows`, and `|` read as
-  `^` in `Mint::draw` and in four fixtures. The eleventh is `|` read as `^` in `mint_bits` of `ids.rs`, which
-  joins a time shifted left by 80 bits with a draw masked to its low 80 bits; the operands share no bit, so both
-  operators give one id.
-- Eighty-five stand in the code of the two record store suites, between `conformance` and the file's test
-  module, on lines the ticket leaves as they were: the eighty-six that ticket 63's entry left with the lead,
-  less the failure time above. They change what a suite puts or how it bounds a fixture, and each needs a wrong
-  store that only the unchanged suite refuses. This ticket diagnosed none of the eighty-five one by one.
-- The six timeouts are those of ticket 63's entry, in `Transaction::is_empty`, `longest_note` and
-  `exact_time_reads`.
-
-**On the ticket's lines**, 67 mutants: 38 caught, 4 missed, 1 timed out and 24 unviable before; 43 caught, none
-missed, none timed out and 24 unviable after.
+**Missed mutants left with the lead.** The missed mutants in the code of the two record store suites, between
+`conformance` and the file's test module, stand on lines this ticket leaves as they were. Each changes what a
+suite puts or how it bounds a fixture and needs a wrong store that only the unchanged suite refuses; they stay
+with the lead, where ticket 63's entry left them.
 
 The file `.cargo/mutants.toml` keeps the test tool alone, and no skip attribute is written.
