@@ -157,8 +157,9 @@ every directory above it in place and writable by the owner alone until `burst::
 The bench's own failures (an unknown measure, a failed creation of its directory, a reading with no figure, a
 failed write) stand in a private type of its runner; `Error::Run` names a refused run directory and
 `Error::Cleanup` a failed removal. No error text holds a path, a key, a payload byte or an engine text: the text of
-`Error::Cleanup` names the error's kind alone, and its value holds the place's label. The bench's failure line
-names no measure.
+`Error::Cleanup` prints the place's label in the `Debug` form of `stores::Place` beside the error's kind, as in
+`removing the run's files at Named(5): not a directory`, and a label names a role or an index of a list. The
+bench's failure line names no measure.
 
 ## The same-commit check (OQ1)
 

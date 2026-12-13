@@ -200,8 +200,8 @@ impl fmt::Display for Error {
             #[cfg(feature = "intake-spool")]
             Self::Run(kind) => write!(f, "the run's directory: {kind}"),
             #[cfg(feature = "intake-spool")]
-            Self::Cleanup(crate::stores::Unremoved(_, kind)) => {
-                write!(f, "removing the run's files: {kind}")
+            Self::Cleanup(crate::stores::Unremoved(place, kind)) => {
+                write!(f, "removing the run's files at {place:?}: {kind}")
             }
         }
     }
@@ -810,12 +810,14 @@ mod disk {
         fn making_and_removing_print_apart() {
             let kind = ErrorKind::NotADirectory;
             let made = Failure::Dir(kind).to_string();
-            let removed = Failure::Burst(refused(kind)).to_string();
-            assert!(made.starts_with("making") && removed.starts_with("removing"));
-            assert!(
-                !removed.contains("scratch") && !removed.contains("run-0"),
-                "the text holds no path: {removed}"
-            );
+            assert_eq!(made, format!("making the run's directory: {kind}"));
+            for (place, label) in [(Place::Run, "Run"), (Place::Named(5), "Named(5)")] {
+                let removed = Error::Cleanup(Unremoved(place, kind));
+                assert_eq!(
+                    Failure::Burst(removed).to_string(),
+                    format!("removing the run's files at {label}: {kind}")
+                );
+            }
         }
     }
 }
