@@ -517,6 +517,31 @@ mod acceptance {
             }
             let rule = "the store's scope is read once for all sources";
             assert_eq!(hooked.reads(&Key::Scope(ScopeId::STORE)), 1, "{rule}");
+
+            let (rig, hooked) = Rig::over(Hooked::over);
+            let at = rig.observer().now().unwrap();
+            let mut store = Scope::store(at);
+            store.paused_at = Some(at);
+            let under = SourceId::new("under-the-store").unwrap();
+            let compartment = CompartmentId::of(ScopeId::STORE);
+            let mut cursor = SourceCursor::new(
+                under.clone(),
+                STALE_AFTER_MS,
+                ScopeId::STORE,
+                compartment,
+                at,
+            );
+            cursor.checked_at = Some(at);
+            rig.put(Record::SourceCursor(cursor));
+            let put = peer_put(&rig, Record::Scope(store));
+            hooked.after_get(Key::Scope(ScopeId::STORE), put);
+            let status = rig.kernel.status().unwrap();
+            let rule = "a cursor under the store's scope is judged from the one read of that scope";
+            assert_eq!(hooked.ran().after_get, 1, "{rule}");
+            assert_eq!(hooked.reads(&Key::Scope(ScopeId::STORE)), 1, "{rule}");
+            assert_eq!(status.paused_at, None, "{rule}");
+            assert_eq!(status.alerts, Vec::new(), "{rule}");
+            assert_eq!(find(&status, &under).state, SourceState::Quiet, "{rule}");
         }
 
         #[test]

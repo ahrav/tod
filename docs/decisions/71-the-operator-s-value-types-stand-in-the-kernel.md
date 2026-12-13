@@ -16,7 +16,9 @@ The read, in order: the store's clock once, which is `at` and judges every age a
 once, through the gate's `load_store_scope`, for `paused_at` and the pause's alert, built with `expected` set to the
 stored record's version less one, where a row out of `Scope::store`'s shape answers `Unavailable`; every
 page of `IndexEntry::Source`; then for each cursor in name order `intake_health` as it stands, the chain's pause
-through `judged_chain`, the helper `bind` uses, with the store's scope as read once, and the two cursor conditions
+through `judged_chain`, the helper `bind` uses, with the store's scope as read once (the chain walk stops at the
+store's id before it loads that row, so a cursor whose scope is the store's own, or a chain that reaches it, takes its
+pause from that one read), and the two cursor conditions
 through `conditions`, the function `raise_alerts` uses, from the health answer's last good check and oldest pending
 time and the page's row for the cursor's creation, its two bounds and its stored old-work onset, so the alert and the
 printed check age rest on one check; then, for each condition that holds, a read of the note at its id, where an id out of range reads as not
