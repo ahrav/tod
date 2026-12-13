@@ -105,7 +105,7 @@ pub enum Error {
     #[cfg(feature = "intake-spool")]
     Run(std::io::ErrorKind),
     #[cfg(feature = "intake-spool")]
-    Cleanup(std::io::ErrorKind),
+    Cleanup(crate::stores::Unremoved),
 }
 
 impl fmt::Display for Error {
@@ -193,7 +193,9 @@ impl fmt::Display for Error {
             #[cfg(feature = "intake-spool")]
             Self::Run(kind) => write!(f, "the run's directory: {kind}"),
             #[cfg(feature = "intake-spool")]
-            Self::Cleanup(kind) => write!(f, "removing the run's files: {kind}"),
+            Self::Cleanup(crate::stores::Unremoved(_, kind)) => {
+                write!(f, "removing the run's files: {kind}")
+            }
         }
     }
 }
@@ -530,9 +532,7 @@ pub use disk::{bench, bench_into, on_disk, remove};
 #[cfg(feature = "intake-spool")]
 mod disk {
     use std::fmt;
-    use std::fs::{self, DirBuilder, Permissions};
     use std::io::{self, ErrorKind, Write};
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::path::Path;
     use std::process::ExitCode;
     use std::sync::Arc;
@@ -547,7 +547,7 @@ mod disk {
     use tod_store_sqlite::system_clock;
 
     use super::{Error, MEASURES, Reading, SEED, Workload, drive, line};
-    use crate::stores::{self, absent_is_removed};
+    use crate::stores::{self, ENGINE_SUFFIXES, RECORDS, Scratch};
 
     const SPOOL: &str = "spool";
     const STORES: &str = "stores";
@@ -573,33 +573,19 @@ mod disk {
         drive(&ports, workload, &push, &|| origin.elapsed())
     }
 
-    pub fn remove(dir: &Path, workload: &Workload) -> Result<(), Error> {
-        let removed = || -> io::Result<()> {
-            let dir = stores::resolve(dir)?;
-            let spool = dir.join(SPOOL);
-            directories(&[&dir, &spool])?;
-            let compartments = workload.scopes.map(CompartmentId::of);
-            stores::remove(&dir.join(STORES), &compartments)?;
-            for file in stores::engine_files(&spool, tod_intake_spool::FILE_NAME) {
-                absent_is_removed(fs::remove_file(file))?;
-            }
-            absent_is_removed(fs::remove_dir(&spool))?;
-            absent_is_removed(fs::remove_dir(&dir))
-        };
-        removed().map_err(|error| Error::Cleanup(error.kind()))
-    }
-
-    /// `directories` returns `NotADirectory` for the first path in `paths` whose entry is a symlink or another
-    /// non-directory. An absent path passes.
-    fn directories(paths: &[&Path]) -> io::Result<()> {
-        for path in paths {
-            match fs::symlink_metadata(path) {
-                Ok(metadata) if !metadata.is_dir() => return Err(ErrorKind::NotADirectory.into()),
-                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
-        }
-        Ok(())
+    pub fn remove(scratch: &Scratch, workload: &Workload) -> Result<(), Error> {
+        let run = scratch.path();
+        let (spool, stores) = (run.join(SPOOL), run.join(STORES));
+        let base = tod_intake_spool::FILE_NAME;
+        let mut first = vec![spool.join(base)];
+        first.extend(ENGINE_SUFFIXES.map(|suffix| spool.join(format!("{base}{suffix}"))));
+        first.push(stores.join(RECORDS).join(tod_store_sqlite::FILE_NAME));
+        let compartments = workload.scopes.map(CompartmentId::of);
+        scratch
+            .remove(&first, &[spool])
+            .and_then(|()| scratch.remove_stores(&stores, &compartments))
+            .and_then(|()| scratch.remove(&[], &[run.to_path_buf()]))
+            .map_err(Error::Cleanup)
     }
 
     enum Failure {
@@ -629,14 +615,11 @@ mod disk {
     }
 
     pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
-        let millis = system_clock().as_millis();
-        bench_into(measure, scratch, millis, &mut io::stdout().lock())
+        bench_into(measure, scratch, &mut io::stdout().lock())
     }
 
-    /// `bench_into` uses `scratch/<measure>-<pid>-<millis>` as the run directory and writes the measure's line to
-    /// `out`.
-    pub fn bench_into(measure: &str, scratch: &Path, millis: u64, out: &mut dyn Write) -> ExitCode {
-        match run(measure, scratch, millis, out) {
+    pub fn bench_into(measure: &str, scratch: &Path, out: &mut dyn Write) -> ExitCode {
+        match run(measure, scratch, out) {
             Ok(()) => ExitCode::SUCCESS,
             Err(failure) => {
                 let _ = writeln!(io::stderr(), "the burst bench failed: {failure}");
@@ -645,16 +628,14 @@ mod disk {
         }
     }
 
-    fn run(measure: &str, scratch: &Path, millis: u64, out: &mut dyn Write) -> Result<(), Failure> {
+    fn run(measure: &str, scratch: &Path, out: &mut dyn Write) -> Result<(), Failure> {
         if !MEASURES.contains(&measure) {
             return Err(Failure::Measure);
         }
         let workload = Workload::new(SEED)?;
-        let dir = scratch.join(format!("{measure}-{}-{millis}", std::process::id()));
-        let made = DirBuilder::new().mode(0o700).create(&dir);
-        made.and_then(|()| fs::set_permissions(&dir, Permissions::from_mode(0o700)))
+        let dir = Scratch::new(scratch, &format!("{measure}-{SEED}"))
             .map_err(|error| Failure::Dir(error.kind()))?;
-        let reading = on_disk(&dir, &workload)?;
+        let reading = on_disk(dir.path(), &workload)?;
         finish(measure, &reading, out, || remove(&dir, &workload))
     }
 
@@ -676,8 +657,14 @@ mod disk {
     mod tests {
         use std::cell::{Cell, RefCell};
         use std::io::{self, ErrorKind, Write};
+        use std::path::PathBuf;
 
         use super::{Error, Failure, Reading, finish};
+        use crate::stores::Unremoved;
+
+        fn refused(kind: ErrorKind) -> Error {
+            Error::Cleanup(Unremoved(PathBuf::from("/scratch/run-0"), kind))
+        }
 
         struct Seen<'a> {
             bytes: &'a RefCell<Vec<u8>>,
@@ -727,9 +714,9 @@ mod disk {
             let failed = finish("burst_intake", &WHOLE, &mut out, || {
                 at_removal.set((bytes.borrow().len(), flushes.get()));
                 calls.set(calls.get() + 1);
-                Err(Error::Cleanup(ErrorKind::PermissionDenied))
+                Err(refused(ErrorKind::PermissionDenied))
             });
-            let refused = Error::Cleanup(ErrorKind::PermissionDenied);
+            let refused = refused(ErrorKind::PermissionDenied);
             assert!(matches!(failed, Err(Failure::Burst(error)) if error == refused));
             assert_eq!(calls.get(), 1);
             let text = String::from_utf8(bytes.into_inner()).expect("the line is text");
@@ -778,8 +765,12 @@ mod disk {
         fn making_and_removing_print_apart() {
             let kind = ErrorKind::NotADirectory;
             let made = Failure::Dir(kind).to_string();
-            let removed = Failure::Burst(Error::Cleanup(kind)).to_string();
+            let removed = Failure::Burst(refused(kind)).to_string();
             assert!(made.starts_with("making") && removed.starts_with("removing"));
+            assert!(
+                !removed.contains("scratch") && !removed.contains("run-0"),
+                "the text holds no path: {removed}"
+            );
         }
     }
 }

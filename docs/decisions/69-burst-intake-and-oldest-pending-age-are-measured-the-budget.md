@@ -11,13 +11,11 @@ unit test `each_measure_has_a_bench_target` compares the manifest's bench target
 `intake-spool` on the burst targets and no required feature on the two others, and checks that the default
 features hold all three. Every other line of the replaced entries stands, and a budget still only tightens.
 
-It also replaces in part "The package tod wires the two stores behind two features": the burst's bench targets
-and its on-disk cases hold no lock file beside their directory, since each makes its directory new under a name
-that holds the process id and the host's time and fails where the name exists; the footprint's benches and cases
-keep their lock. And it replaces in part the dependency line of "A model request is a trace entry whose payload
-is a manifest blob": `tod-kernel` becomes a normal dependency of the package `tod` for the driver, and
-`tod-intake-spool` an optional normal dependency behind `intake-spool`; `tod-core` was already a normal
-dependency.
+It also replaces in part the dependency line of "A model request is a trace entry whose payload is a manifest
+blob": `tod-kernel` becomes a normal dependency of the package `tod` for the driver, and `tod-intake-spool` an
+optional normal dependency behind `intake-spool`; `tod-core` was already a normal dependency. The burst's bench
+targets and its on-disk cases make and remove their directories through `stores::Scratch`, by the rule of
+`40-each-run-of-a-bench-or-an-on-disk-case-makes-a-scratch-direc.md`, and hold no lock.
 
 | Measure | Budget it replaces, never measured | Median of five runs | Least | Greatest |
 |---|---|---|---|---|
@@ -117,35 +115,47 @@ appends and the stores' creation leave them.
 The workload, the driver, the reading and `line` need no adapter and stand ungated. `burst::on_disk`,
 `burst::remove`, `burst::bench`, `burst::bench_into`, the two bench targets and the tests over the real adapters
 stand behind the feature `intake-spool`, which is on by default, makes `tod-intake-spool` a dependency and turns
-on `store-sqlite` and `blob-fs`. `burst::bench` passes the host's time in milliseconds and the process's standard
-output to `burst::bench_into`, which takes both as parameters: a test names a run directory that exists and
-sees the bench refuse it, and it reads the line and, at the write of the line, the run directory's name, its
-mode and the blob store's compartment files. A test of the package's library pins the text of both bench mains,
-one call of `burst::bench` each.
-The kernel crate becomes a dependency of the package. A bench makes a new directory under
-`CARGO_TARGET_TMPDIR` named from the measure, the process id and the host's time in milliseconds, with a call that
-fails where the name exists; in it the spool at `spool`, created with the host's time, and the two stores through
-`stores::create` at `stores`, at their production sync levels; the core's in-memory clock, entropy and
+on `store-sqlite` and `blob-fs`. `burst::bench` passes the process's standard output to
+`burst::bench_into(measure, scratch, out)`, which takes it as a parameter: a test reads the line and, at the write
+of the line, the run directory's name, its mode and the blob store's compartment files. A test of the package's
+library pins the text of both bench mains, one call of `burst::bench` each.
+The kernel crate becomes a dependency of the package. A bench makes its run directory with
+`stores::Scratch::new(scratch, "<measure>-0")` under `CARGO_TARGET_TMPDIR`: the directory named `<measure>-0`
+followed by the process id, the time in nanoseconds since the epoch and a count, made with mode 0700 by a call
+that fails where the name exists, so a run never adopts a directory that an earlier run, a person or another
+process left. Nothing is removed before use: a directory that stands at the name `<measure>-0` stays as it is
+through a run. In the run directory stand the spool at `spool`, created with the host's time, and the two stores
+through `stores::create` at `stores`, at their production sync levels; the core's in-memory clock, entropy and
 destination. `burst::on_disk` resolves the run directory once, refuses (`Error::Run`) one that is a link, another
 file or a directory a group or other user can write, read at inspection time, and makes the spool and the stores
 under that resolved path. Once the driver's checks pass and `line` gives the line, the bench writes the line and
-flushes standard output, then removes by name the stores' files as `stores::remove` lists them, the spool's file
-with its three engine suffixes, and each directory, with no walk; a listed name that is absent is no error, a
-failed check leaves the directory in place, a failed write still removes the run's files and then exits non-zero,
-and a failed removal prints its error on standard error after the line and exits non-zero. Before the first
-deletion
-`burst::remove` resolves the directory once and refuses (`Error::Cleanup` with `NotADirectory`) a run directory,
-a `spool` directory or a store directory that is a link or another non-directory; each check reads the path at
-inspection time, so a replacement between the check and an unlink stays outside it, as for `stores::remove`. The
-caller of `burst::on_disk` keeps the run directory and every directory above it in place and writable by the
-owner alone until `burst::remove` returns, and passes `burst::remove` the same directory and workload.
-`burst::on_disk` takes a new directory of the caller's own, and `burst::remove` deletes the listed names under the
-directory it is given whoever made them: removal by name and the link check show nothing on whose files they are,
-so a caller leaves a directory in place after a failed `burst::on_disk`, as the bench does. The bench sets the
-new directory's mode to 0700 after it makes it, whatever the umask. The bench's own failures (an unknown measure,
-a failed creation of its directory, a reading with no figure, a failed write) stand in a private type of its
-runner; `Error::Run` names a refused run directory and `Error::Cleanup` a failed removal. No error text holds a
-path, a key, a payload byte or an engine text, and the bench's failure line names no measure.
+flushes standard output, then calls `burst::remove`; a failed check leaves the directory in place, a failed write
+still removes the run's files and then exits non-zero, and a failed removal prints its error on standard error
+after the line and exits non-zero.
+
+`burst::remove(scratch, workload)` takes the `Scratch` whose path its caller gave `burst::on_disk`, and the same
+workload, and removes by name through that `Scratch` in three calls: `Scratch::remove` with the spool's file and
+its three engine names, the record store's file `stores/records/store.db` and the directory `spool`; then
+`Scratch::remove_stores` on `stores` with the workload's four compartments; then `Scratch::remove` with the run
+directory. Before its first unlink, each call reads each directory from a listed path's parent up to the scratch
+root (a directory and no link, writable by no group and no other, owned by the run's user); where one fails, the
+call removes nothing and `burst::remove` returns `Error::Cleanup` with the `stores::Unremoved` value, that
+directory's path and the error's kind. The record store's file stands in the first call so that its read covers
+`stores` and `stores/records` beside `spool`: a link at the run directory, at `spool`, at `stores` or at
+`stores/records` stops the removal before any unlink. A link at `stores/blobs` stops it in the second call, after
+the spool's names and the record store's file are gone. A listed name that is absent is no error. The removal
+walks no tree, follows no link, changes no mode and calls no recursive removal; what is left is the limit that
+ticket 40's entry states: a process of the same user can change a path between the read and an unlink.
+`burst::remove` deletes the listed names under the `Scratch`'s directory whoever made them, so a caller leaves a
+directory in place after a failed `burst::on_disk`, as the bench does. The caller of `burst::on_disk` keeps the
+run directory and every directory above it in place and writable by the owner alone until `burst::remove`
+returns.
+
+The bench's own failures (an unknown measure, a failed creation of its directory, a reading with no figure, a
+failed write) stand in a private type of its runner; `Error::Run` names a refused run directory and
+`Error::Cleanup` a failed removal. No error text holds a path, a key, a payload byte or an engine text: the text
+of `Error::Cleanup` names the error's kind alone, and the path stands in the value. The bench's failure line names
+no measure.
 
 ## The same-commit check (OQ1)
 

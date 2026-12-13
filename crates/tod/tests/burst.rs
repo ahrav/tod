@@ -804,6 +804,7 @@ mod burst {
         use std::process::ExitCode;
 
         use tod::burst::{self, Error};
+        use tod::stores::{Scratch, Unremoved};
         use tod_core::ports::blob_store::BlobStore;
         use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
         use tod_core::records::{CompartmentId, ContentHash};
@@ -813,7 +814,6 @@ mod burst {
 
         const PREFIX_STORED: usize = 54;
         const PREFIX_REPEATED: usize = 10;
-        const MILLIS: u64 = 1_800_000_000_123;
 
         fn private(dir: &Path) {
             DirBuilder::new()
@@ -823,12 +823,17 @@ mod burst {
             fs::set_permissions(dir, Permissions::from_mode(0o700)).expect("the mode is 0700");
         }
 
-        fn new_dir(label: &str) -> PathBuf {
-            let millis = tod_store_sqlite::system_clock().as_millis();
-            let name = format!("{label}-{}-{millis}", std::process::id());
-            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-            private(&dir);
-            dir
+        fn scratch(label: &str) -> Scratch {
+            Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), label)
+                .expect("a new scratch directory")
+        }
+
+        /// `close` removes the case's own directory after the case has removed its contents by name.
+        fn close(case: &Scratch) {
+            let dir = case.path().to_path_buf();
+            case.remove(&[], std::slice::from_ref(&dir))
+                .expect("the case's directory is removed");
+            assert!(!dir.exists(), "the case's directory is gone");
         }
 
         fn plant(file: &Path) {
@@ -847,7 +852,7 @@ mod burst {
                 .collect()
         }
 
-        /// Each write lists `scratch`, where the bench holds its run's directory until the line is out.
+        /// `Looking` observes the run directory before cleanup, while the benchmark writes the measurement line.
         struct Looking<'a> {
             scratch: &'a Path,
             runs: Vec<(String, u32, Vec<OsString>)>,
@@ -875,35 +880,47 @@ mod burst {
             }
         }
 
+        fn one_line(bytes: Vec<u8>, measure: &str) -> f64 {
+            let text = String::from_utf8(bytes).expect("the line is text");
+            let head = format!(r#"tod-measure {{"measure": "{measure}", "value": "#);
+            let value = text
+                .strip_prefix(&head)
+                .and_then(|rest| rest.strip_suffix("}\n"))
+                .unwrap_or_else(|| panic!("one line of the measure: {text:?}"));
+            let value: f64 = value.parse().expect("the value is a number");
+            assert!(value.is_finite() && value > 0.0, "{value}");
+            value
+        }
+
         #[test]
         fn a_whole_burst_writes_one_line_and_removes_its_run() {
-            let case = new_dir("burst-whole");
-            let scratch = case.join("scratch");
-            private(&scratch);
+            let case = scratch("burst-whole");
             let mut out = Looking {
-                scratch: &scratch,
+                scratch: case.path(),
                 runs: Vec::new(),
                 bytes: Vec::new(),
             };
-            let exit = burst::bench_into("oldest_pending_age", &scratch, MILLIS, &mut out);
+            let exit = burst::bench_into("oldest_pending_age", case.path(), &mut out);
             assert_eq!(exit, ExitCode::SUCCESS);
-            let text = String::from_utf8(out.bytes).expect("the line is text");
-            let value = text
-                .strip_prefix(r#"tod-measure {"measure": "oldest_pending_age", "value": "#)
-                .and_then(|rest| rest.strip_suffix("}\n"))
-                .unwrap_or_else(|| panic!("one line of the measure: {text:?}"));
-            let age: f64 = value.parse().expect("the value is a number");
-            assert!(age.is_finite() && age > 0.0, "{age}");
+            one_line(out.bytes, "oldest_pending_age");
             let [(name, mode, blobs)] = &out.runs[..] else {
                 panic!(
                     "the line is written beside one run directory: {:?}",
                     out.runs
                 );
             };
-            let named = format!("oldest_pending_age-{}-{MILLIS}", std::process::id());
-            assert_eq!(
-                *name, named,
-                "the measure, the process id and the time name the run"
+            let head = format!("oldest_pending_age-0-{}-", std::process::id());
+            let tail = name.strip_prefix(&head).unwrap_or_else(|| {
+                panic!("the measure, the seed and the process id name the run: {name}")
+            });
+            let parts: Vec<&str> = tail.split('-').collect();
+            assert!(
+                parts.len() == 2
+                    && parts
+                        .iter()
+                        .all(|part| !part.is_empty()
+                            && part.bytes().all(|byte| byte.is_ascii_digit())),
+                "the time in nanoseconds and a count end the name: {name}"
             );
             assert_eq!(*mode, 0o700, "the run's directory is its owner's alone");
             for scope in workload().scopes {
@@ -914,67 +931,93 @@ mod burst {
                 );
             }
             assert!(
-                names(&scratch).is_empty(),
+                names(case.path()).is_empty(),
                 "the bench removed the run it made"
             );
-            fs::remove_dir(&scratch).expect("the scratch directory is removed");
-            fs::remove_dir(&case).expect("the case's directory is removed");
+            close(&case);
         }
 
         #[test]
-        fn a_bench_refuses_a_run_directory_that_exists() {
-            let case = new_dir("burst-exists");
-            let scratch = case.join("scratch");
-            private(&scratch);
-            let name = format!("burst_intake-{}-{MILLIS}", std::process::id());
-            let run = scratch.join(&name);
-            private(&run);
-            let sentinel = run.join("sentinel");
-            plant(&sentinel);
+        fn a_bench_refuses_a_run_directory_it_cannot_make_new() {
+            let case = scratch("burst-unmade");
+            let root = case.path().join("scratch");
+            plant(&root);
             let mut out = Vec::new();
-            let exit = burst::bench_into("burst_intake", &scratch, MILLIS, &mut out);
+            let exit = burst::bench_into("burst_intake", &root, &mut out);
             assert_eq!(exit, ExitCode::FAILURE);
             assert!(out.is_empty(), "a refused bench writes no line");
-            assert_eq!(names(&scratch), [OsString::from(&name)]);
             assert_eq!(
-                names(&run),
+                names(case.path()),
+                ["scratch"],
+                "the bench made nothing beside the file"
+            );
+            assert!(
+                planted(&root),
+                "the file at the scratch root keeps its bytes"
+            );
+            case.remove(&[root], &[]).expect("the file is removed");
+            close(&case);
+        }
+
+        #[test]
+        fn a_bench_leaves_a_directory_at_its_name_and_makes_a_new_one() {
+            let case = scratch("burst-exists");
+            let held = case.path().join("burst_intake-0");
+            private(&held);
+            let sentinel = held.join("sentinel");
+            plant(&sentinel);
+            let mut out = Vec::new();
+            let exit = burst::bench_into("burst_intake", case.path(), &mut out);
+            assert_eq!(exit, ExitCode::SUCCESS);
+            one_line(out, "burst_intake");
+            assert_eq!(
+                names(case.path()),
+                ["burst_intake-0"],
+                "the bench removed its own run and left the directory it met"
+            );
+            assert_eq!(
+                names(&held),
                 ["sentinel"],
                 "the bench made nothing in the directory"
             );
-            assert!(planted(&sentinel));
-            fs::remove_file(&sentinel).expect("the sentinel is removed");
-            for dir in [run, scratch, case] {
-                fs::remove_dir(&dir).expect("a directory is removed");
-            }
+            assert!(planted(&sentinel), "the file keeps its bytes");
+            case.remove(&[sentinel], &[held])
+                .expect("the directory at the name is removed");
+            close(&case);
         }
 
         #[test]
         fn remove_takes_the_listed_names_and_leaves_any_other() {
             let workload = workload();
-            let run = new_dir("burst-by-name");
-            let spool = run.join("spool");
+            let run = scratch("burst-by-name");
+            let spool = run.path().join("spool");
             private(&spool);
             let main = spool.join(tod_intake_spool::FILE_NAME);
             let log = spool.join(format!("{}-wal", tod_intake_spool::FILE_NAME));
             let inner = spool.join("unlisted");
-            let outer = run.join("unlisted");
+            let outer = run.path().join("unlisted");
             for file in [&main, &log, &inner, &outer] {
                 plant(file);
             }
-            let refused = Err(Error::Cleanup(ErrorKind::DirectoryNotEmpty));
-            assert_eq!(burst::remove(&run, &workload), refused);
+            let refused = |dir: &Path| {
+                let unremoved = Unremoved(dir.to_path_buf(), ErrorKind::DirectoryNotEmpty);
+                Err(Error::Cleanup(unremoved))
+            };
+            assert_eq!(burst::remove(&run, &workload), refused(&spool));
             assert!(
                 !main.exists() && !log.exists(),
                 "the spool's file and its log are gone"
             );
             assert!(planted(&inner) && planted(&outer));
-            fs::remove_file(&inner).expect("the spool's unlisted file is removed");
-            assert_eq!(burst::remove(&run, &workload), refused);
+            run.remove(&[inner], &[])
+                .expect("the spool's unlisted file is removed");
+            assert_eq!(burst::remove(&run, &workload), refused(run.path()));
             assert!(!spool.exists(), "the empty spool directory is gone");
             assert!(planted(&outer));
-            fs::remove_file(&outer).expect("the run's unlisted file is removed");
+            run.remove(&[outer], &[])
+                .expect("the run's unlisted file is removed");
             assert_eq!(burst::remove(&run, &workload), Ok(()));
-            assert!(!run.exists(), "the run's directory is gone");
+            assert!(!run.path().exists(), "the run's directory is gone");
         }
 
         #[test]
@@ -987,9 +1030,10 @@ mod burst {
                     .iter()
                     .all(|delivery| delivery.source == 0)
             );
-            let dir = new_dir("burst-prefix");
+            let run = scratch("burst-prefix");
+            let dir = run.path();
             let reading =
-                burst::on_disk(&dir, &prefix).expect("the prefix's take-in passes the checks");
+                burst::on_disk(dir, &prefix).expect("the prefix's take-in passes the checks");
             assert_eq!(
                 (reading.stored, reading.duplicates),
                 (PREFIX_STORED, PREFIX_REPEATED)
@@ -1043,7 +1087,7 @@ mod burst {
                     "the take-in acknowledged all 64"
                 );
             }
-            burst::remove(&dir, &prefix).expect("the case's files are removed by name");
+            burst::remove(&run, &prefix).expect("the case's files are removed by name");
             assert!(!dir.exists(), "the case's directory is gone");
         }
 
@@ -1051,10 +1095,10 @@ mod burst {
         fn on_disk_refuses_a_linked_run_directory() {
             let mut prefix = workload();
             prefix.deliveries.truncate(64);
-            let case = new_dir("burst-linked-run");
-            let target = case.join("target");
+            let case = scratch("burst-linked-run");
+            let target = case.path().join("target");
             private(&target);
-            let linked = case.join("linked");
+            let linked = case.path().join("linked");
             symlink(&target, &linked).expect("the run link is made");
             let trailing = PathBuf::from(format!("{}/", linked.display()));
             for dir in [&linked, &trailing] {
@@ -1067,44 +1111,65 @@ mod burst {
                 0,
                 "the target holds no spool and no stores"
             );
-            fs::remove_file(&linked).expect("the run link is removed");
-            fs::remove_dir(&target).expect("the target is removed");
-            fs::remove_dir(&case).expect("the case's directory is removed");
+            case.remove(&[linked], &[target])
+                .expect("the run link and the target are removed");
+            close(&case);
         }
 
         #[test]
         fn a_bench_refuses_a_name_outside_the_burst() {
-            let case = new_dir("burst-refusal");
-            let scratch = case.join("scratch");
-            private(&scratch);
+            let case = scratch("burst-refusal");
+            let root = case.path().join("scratch");
+            private(&root);
             for name in ["", "burst", "burst_intakes", "hot_bytes", "../burst_intake"] {
                 let mut out = Vec::new();
-                let exit = burst::bench_into(name, &scratch, MILLIS, &mut out);
+                let exit = burst::bench_into(name, &root, &mut out);
                 assert_eq!(exit, ExitCode::FAILURE, "{name:?}");
                 assert!(out.is_empty(), "a refused bench writes no line: {name:?}");
             }
-            assert_eq!(burst::bench("burst", &scratch), ExitCode::FAILURE);
-            assert!(
-                names(&scratch).is_empty(),
-                "a refused bench made no directory"
-            );
+            assert_eq!(burst::bench("burst", &root), ExitCode::FAILURE);
+            assert!(names(&root).is_empty(), "a refused bench made no directory");
             assert_eq!(
-                names(&case),
+                names(case.path()),
                 ["scratch"],
                 "a refused bench made nothing beside"
             );
-            fs::remove_dir(&scratch).expect("the scratch directory is removed");
-            fs::remove_dir(&case).expect("the case's directory is removed");
+            case.remove(&[], &[root])
+                .expect("the scratch directory is removed");
+            close(&case);
+        }
+
+        #[test]
+        fn remove_beneath_a_group_writable_directory_removes_nothing() {
+            let workload = workload();
+            let case = scratch("burst-exposed");
+            let open = case.path().join("open");
+            private(&open);
+            fs::set_permissions(&open, Permissions::from_mode(0o770)).expect("the mode is set");
+            let run = Scratch::new(&open, "run").expect("a new run directory");
+            let spool = run.path().join("spool");
+            private(&spool);
+            let main = spool.join(tod_intake_spool::FILE_NAME);
+            plant(&main);
+            let refused = Error::Cleanup(Unremoved(open.clone(), ErrorKind::PermissionDenied));
+            assert_eq!(burst::remove(&run, &workload), Err(refused));
+            assert!(planted(&main), "the spool's file keeps its bytes");
+            fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
+            burst::remove(&run, &workload).expect("the run is removed by name");
+            assert!(!run.path().exists(), "the run's directory is gone");
+            case.remove(&[], &[open])
+                .expect("the root of the run is removed");
+            close(&case);
         }
 
         #[test]
         fn remove_refuses_a_linked_run_or_spool_directory() {
             let workload = workload();
-            let case = new_dir("burst-links");
+            let case = scratch("burst-links");
             let store = |run: &Path| run.join("stores").join("records");
             let spooled = |run: &Path| run.join("spool").join(tod_intake_spool::FILE_NAME);
             let recorded = |run: &Path| store(run).join(tod_store_sqlite::FILE_NAME);
-            let target = case.join("target");
+            let target = case.path().join("target");
             for dir in [
                 target.clone(),
                 target.join("spool"),
@@ -1115,57 +1180,64 @@ mod burst {
             }
             plant(&spooled(&target));
             plant(&recorded(&target));
-            let run = case.join("run");
-            for dir in [run.clone(), run.join("stores"), store(&run)] {
+            let made = |name: &str| Scratch::new(case.path(), name).expect("a new run directory");
+            let run = made("run");
+            for dir in [run.path().join("stores"), store(run.path())] {
                 private(&dir);
             }
-            plant(&recorded(&run));
-            symlink(target.join("spool"), run.join("spool")).expect("the spool link is made");
-            let other = case.join("other");
-            for dir in [other.clone(), other.join("spool")] {
-                private(&dir);
-            }
-            plant(&spooled(&other));
-            symlink(target.join("stores"), other.join("stores")).expect("the store link is made");
-            let linked = case.join("linked");
-            symlink(&target, &linked).expect("the run link is made");
-            let trailing = PathBuf::from(format!("{}/", linked.display()));
+            plant(&recorded(run.path()));
+            symlink(target.join("spool"), run.path().join("spool"))
+                .expect("the spool link is made");
+            let other = made("other");
+            private(&other.path().join("spool"));
+            plant(&spooled(other.path()));
+            symlink(target.join("stores"), other.path().join("stores"))
+                .expect("the store link is made");
+            let linked = made("linked");
+            fs::remove_dir(linked.path()).expect("the new run directory is removed");
+            symlink(&target, linked.path()).expect("the run link is made at its name");
             let sentinels = [
                 spooled(&target),
                 recorded(&target),
-                recorded(&run),
-                spooled(&other),
+                recorded(run.path()),
+                spooled(other.path()),
             ];
-            for dir in [&run, &other, &linked, &trailing] {
-                let refused = Error::Cleanup(ErrorKind::NotADirectory);
-                assert_eq!(burst::remove(dir, &workload), Err(refused), "{dir:?}");
+            let refusals = [
+                (&run, run.path().join("spool")),
+                (&other, other.path().join("stores")),
+                (&linked, linked.path().to_path_buf()),
+            ];
+            for (dir, at) in refusals {
+                let refused = Error::Cleanup(Unremoved(at, ErrorKind::NotADirectory));
+                assert_eq!(burst::remove(dir, &workload), Err(refused));
                 for sentinel in &sentinels {
                     assert!(
                         planted(sentinel),
-                        "{sentinel:?} keeps its bytes after {dir:?}"
+                        "{sentinel:?} keeps its bytes after {:?}",
+                        dir.path()
                     );
                 }
             }
-            for link in [run.join("spool"), other.join("stores"), linked] {
-                fs::remove_file(link).expect("a link is removed");
-            }
-            for sentinel in &sentinels {
-                fs::remove_file(sentinel).expect("a sentinel is removed");
-            }
-            for dir in [
-                store(&run),
-                run.join("stores"),
-                run,
-                other.join("spool"),
-                other,
+            let links = [
+                run.path().join("spool"),
+                other.path().join("stores"),
+                linked.path().to_path_buf(),
+            ];
+            case.remove(&links, &[]).expect("the links are removed");
+            let dirs = [
+                store(run.path()),
+                run.path().join("stores"),
+                run.path().to_path_buf(),
+                other.path().join("spool"),
+                other.path().to_path_buf(),
                 store(&target),
                 target.join("stores"),
                 target.join("spool"),
                 target,
-                case,
-            ] {
-                fs::remove_dir(&dir).expect("a directory is removed");
-            }
+            ];
+            case.remove(&sentinels, &dirs)
+                .expect("the sentinels and the directories are removed");
+            close(&case);
         }
     }
 }
