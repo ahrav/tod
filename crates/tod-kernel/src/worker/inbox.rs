@@ -14,7 +14,7 @@ use crate::{Kernel, KernelError, Plan, unpack};
 use KernelError::{Contended, NotCorrelated, NotFound, Unavailable, WrongTask};
 
 impl Worker {
-    /// If `records_due` fails, `due_after` retains its position for the next call.
+    /// If the due walk fails, `take_in` preserves the observed completion.
     pub fn take_in(&mut self) -> TakeIn {
         let mut done = TakeIn::default();
         let page = self.limits.page;
@@ -49,13 +49,17 @@ impl Worker {
                 }
             }
         }
-        let _ = self.settle_due_page(&deferred, &mut done);
+        let stale = self
+            .completion_after
+            .take_if(|(id, _)| deferred.contains(id));
+        let _ = self.settle_due_page(&deferred, stale.map(|(id, _)| id), &mut done);
         done
     }
 
     fn settle_due_page(
         &mut self,
         deferred: &BTreeSet<CorrelationId>,
+        stale: Option<CorrelationId>,
         done: &mut TakeIn,
     ) -> Result<(), KernelError> {
         let page = self.limits.page;
@@ -73,7 +77,7 @@ impl Worker {
                 _ => None,
             };
             let skip = deferred.contains(&id);
-            if !(skip && after.is_some()) {
+            if stale != Some(id) {
                 match self.kernel.completion_of(&wait, Reach::Resume(&mut after)) {
                     Ok(None) if let Some(next) = after => {
                         self.completion_after = Some((id, next));

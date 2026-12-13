@@ -198,6 +198,64 @@ impl RecordStore for BentPages {
     }
 }
 
+/// `BentDue` applies `DueBend` once: `Clock` to the next clock reading, each other bend to the next
+/// `OpenWaitDeadline` read.
+#[derive(Clone, Copy, Debug)]
+enum DueBend {
+    Clock,
+    Fails,
+}
+
+/// `cursors` holds the `after` of each `OpenWaitDeadline` read, in call order.
+struct BentDue {
+    store: Arc<dyn RecordStore>,
+    bend: Mutex<Option<DueBend>>,
+    cursors: Mutex<Vec<Option<(Timestamp, Key)>>>,
+}
+
+impl RecordStore for BentDue {
+    fn now(&self) -> Result<Timestamp, PortError> {
+        let fails = |bend: &mut DueBend| matches!(bend, DueBend::Clock);
+        if locked(&self.bend).take_if(fails).is_some() {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "clock unavailable",
+            ));
+        }
+        self.store.now()
+    }
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        if index != DueIndex::OpenWaitDeadline {
+            return self.store.records_due(index, through, after, limit);
+        }
+        locked(&self.cursors).push(after.cloned());
+        let bent = |bend: &mut DueBend| !matches!(bend, DueBend::Clock);
+        match locked(&self.bend).take_if(bent) {
+            Some(_) => Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "due page unavailable",
+            )),
+            None => self.store.records_due(index, through, after, limit),
+        }
+    }
+    forward! {
+        fn get(key: &Key) -> Result<Option<Versioned>, PortError>;
+        fn scan(kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
+        fn event_by_delivery(delivery: &DeliveryId) -> Result<Option<Versioned>, PortError>;
+        fn pending_event_summary(source: &SourceId) -> Result<PendingSummary, PortError>;
+        fn pending_events_by_correlation(id: CorrelationId, after: Option<EventId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn open_waits_of_task(task: TaskId, after: Option<CorrelationId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn records_with(index: &IndexEntry, after: Option<&Key>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn commit(tx: Transaction) -> Result<(), CommitError>;
+    }
+}
+
 #[test]
 fn a_page_outside_the_ports_contract_binds_nothing_and_keeps_the_cursor() {
     let bends = [
@@ -600,4 +658,120 @@ fn observed_completion_behind_the_correlation_cursor_invalidates_the_walk() {
     }
     assert_eq!(rig.wait(id).state, WaitState::Completed);
     assert_eq!(rig.event(earlier).status, EventStatus::Handled);
+}
+
+#[test]
+fn a_failed_due_walk_keeps_the_observed_completion() {
+    for fault in [DueBend::Clock, DueBend::Fails] {
+        let rig = Rig::new();
+        let (side, id, high, wrong_task) = hidden_completion(&rig);
+        let mut high = rig.event(high);
+        let owner = high.task.unwrap();
+        high.task = Some(wrong_task);
+        rig.put(Record::Event(high));
+        let first = rig
+            .worker_store()
+            .pending_events_by_correlation(id, None, PageLimit::MAX)
+            .unwrap();
+        let Record::Event(mut low) = first[0].record().clone() else {
+            panic!("pending event")
+        };
+        let earlier = low.id;
+        let hooked = Hooked::over(rig.worker_store());
+        let store = Arc::new(BentDue {
+            store: hooked.clone(),
+            bend: Mutex::default(),
+            cursors: Mutex::default(),
+        });
+        let mut ports = rig.ports.worker().ports();
+        ports.record_store = store.clone();
+        let mut worker = worker(ports, vec![side.clone()]);
+        hooked.fail_read_of(
+            IndexEntry::PendingSource(side.clone()),
+            PortErrorKind::Unavailable,
+        );
+        assert_eq!(
+            worker.take_in().settled,
+            0,
+            "{fault:?}: the first walk ends behind a full correlation page with no match"
+        );
+        low.task = Some(owner);
+        low.delivery_id = DeliveryId::new(side.clone(), low.delivery_id.key().clone());
+        rig.put(Record::Event(low));
+        let wait = Record::Wait(rig.wait(id));
+        let conflicts: Vec<_> = (0..8).map(|_| peer_put(&rig, wait.clone())).collect();
+        let (hooks, armed) = (hooked.clone(), store.clone());
+        hooked.before_get(Key::Wait(id), move || {
+            for conflict in conflicts {
+                hooks.before_commit(conflict);
+            }
+            *locked(&armed.bend) = Some(fault);
+        });
+        let failed = worker.take_in();
+        assert_eq!(
+            (failed.offered, failed.settled),
+            (1, 0),
+            "{fault:?}: the source page offers the completion and its settlement is contended"
+        );
+        assert_eq!(hooked.ran().before_commit, 8, "{fault:?}");
+        assert!(
+            locked(&store.bend).is_none(),
+            "{fault:?}: the due walk of the same take-in failed"
+        );
+        let reads = usize::from(matches!(fault, DueBend::Fails));
+        assert_eq!(
+            locked(&store.cursors).len(),
+            1 + reads,
+            "{fault:?}: the failed walk settles no page"
+        );
+        assert_eq!(rig.wait(id).state, WaitState::Open, "{fault:?}");
+        let next = worker.take_in();
+        assert_eq!(
+            rig.wait(id).state,
+            WaitState::Completed,
+            "{fault:?}: the search starts again at the first correlation page"
+        );
+        assert_eq!(
+            (next.offered, next.settled),
+            (2, 1),
+            "{fault:?}: the source page moved on to the other task's event, and the due walk offers the completion"
+        );
+        assert_eq!(rig.event(earlier).status, EventStatus::Handled, "{fault:?}");
+    }
+}
+
+#[test]
+fn a_deferred_wait_releases_the_due_slot_while_its_offer_keeps_failing() {
+    let rig = Rig::new();
+    let (side, id, _, _) = hidden_completion(&rig);
+    let independent = rig.leased_task("independent");
+    let due = rig.correlation();
+    rig.kernel
+        .register_wait(&independent, wait_on(due, START + 1))
+        .unwrap();
+    rig.ports
+        .record_store()
+        .set(Timestamp::from_millis(START + 1));
+    let mut ports = rig.worker_ports().0;
+    let store = Arc::new(KeyFault {
+        store: ports.record_store.clone(),
+        blocked: Mutex::new(vec![Key::Wait(id)]),
+        faults: Mutex::default(),
+    });
+    ports.record_store = store.clone();
+    let mut worker = worker(ports, vec![side]);
+    for pass in 1..=3 {
+        let took = worker.take_in();
+        assert_eq!(
+            (took.offered, rig.wait(id).state),
+            (1, WaitState::Open),
+            "pass {pass}: the source page offers its one completion again, and the wait's row is unreadable"
+        );
+    }
+    assert!(*locked(&store.faults) >= 3);
+    assert_eq!(
+        rig.wait(due).state,
+        WaitState::TimedOut,
+        "the third walk reads past the deferred wait and times out the wait behind it"
+    );
 }

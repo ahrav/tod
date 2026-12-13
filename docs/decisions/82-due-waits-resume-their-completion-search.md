@@ -22,3 +22,17 @@ These reads do not share a snapshot. A concurrent arrival inserted behind the sa
 missed by that walk. A correlation index that keeps adding later unmatched rows can delay that wait and
 later due waits; a due index that keeps adding later rows need not wrap. With a finite index, a worker that
 continues to receive passes reaches its end. A failed correlation read or settlement releases the due slot.
+
+A saved correlation position stands only while no take-in observes a completion for its wait (finding C4 of the
+third review round on pull request 151). The set of deferred ids lives for one call and the saved position lives
+across calls, so a due walk that failed ahead of the deferred wait's row left a position past the observed
+completion, and the next walk timed the wait out. A take-in that defers the wait whose position it holds now drops
+that position before the due walk reads the clock or the due page. That walk passes the wait with no search and no
+settlement, and the next search for the wait starts at the first correlation page. A deferred wait with no saved
+position is searched as before and gets no settlement on that pass.
+
+The case `a_failed_due_walk_keeps_the_observed_completion` of `crates/tod-kernel/tests/worker_inbox.rs` saves a
+position behind a full page, makes an earlier event the completion, fails its offer by contention and fails the
+same take-in's due walk, once at the clock reading and once at the due read: the next take-in completes the wait
+from the first page. `a_deferred_wait_releases_the_due_slot_while_its_offer_keeps_failing` keeps the offer failing
+on every pass and requires the third walk to time out the due wait behind the deferred one.
