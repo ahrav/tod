@@ -723,7 +723,7 @@ pub(crate) mod scripted {
 
 #[cfg(test)]
 #[path = "../tests/support/on_drop.rs"]
-mod on_drop;
+pub(crate) mod on_drop;
 
 #[cfg(test)]
 mod tests {

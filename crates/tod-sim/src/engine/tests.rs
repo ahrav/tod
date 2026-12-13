@@ -1,23 +1,24 @@
 //! The engine's unit tests, over scenarios of their own.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::record_store::{CommitError, RecordKind, RecordStore};
 use tod_core::predicates::{Concern, ExpectedWork, Tally, Violation};
 use tod_core::records::{CancelRule, CorrelationId, EventId, Trigger};
-use tod_core::verbs::{EffectRequest, Lease, Step, StepEnd, WaitRequest};
+use tod_core::verbs::{Lease, Step, StepEnd, WaitRequest};
 use tod_kernel::KernelError;
 
 use super::{Hooks, KIND_LIVENESS_CLOCK, KIND_PUSH, Point, evaluate, execute, run, witness};
-use crate::faults::{KIND_REFILL, KIND_STOP, Profile};
-use crate::ports::{Call, Method, Outcome, SlotId, Verb, hold};
+use crate::faults::{KIND_GRANT, KIND_REFILL, KIND_STOP, Profile};
+use crate::ports::{Call, Keys, Method, Outcome, SlotId, Verb, hold};
 use crate::report::{FailureId, Oracle, Report};
+use crate::roles::fixture::send_request;
 use crate::roles::intake::Pump;
 use crate::roles::{Did, Role, attempt, classify};
 use crate::scenarios::{Push, Scenario};
-use crate::slot::{Attempt, SlotContext};
+use crate::slot::{Attempt, Phase, SlotContext};
 use crate::world::testing::{arrival, fixture, source, to};
 
 const CASE: &str = "engine::tests::case";
@@ -28,14 +29,12 @@ type Stepped = Result<Did, crate::report::Failure>;
 struct Script(Box<dyn FnMut(&mut SlotContext) -> Stepped + Send>);
 
 impl Role for Script {
-    fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, crate::report::Failure> {
+    fn step(&mut self, ctx: &mut SlotContext) -> Stepped {
         (self.0)(ctx)
     }
 }
 
-fn script(
-    step: impl FnMut(&mut SlotContext) -> Result<Did, crate::report::Failure> + Send + 'static,
-) -> Box<dyn Role> {
+fn script(step: impl FnMut(&mut SlotContext) -> Stepped + Send + 'static) -> Box<dyn Role> {
     Box::new(Script(Box::new(step)))
 }
 
@@ -87,7 +86,7 @@ fn pumps(slots: usize) -> Scenario {
 }
 
 /// One `after` as the test's watch saw it: the slot, the method, the outcome and the stack.
-type Entry = (SlotId, Method, Outcome, Vec<SlotId>);
+type Entry = (SlotId, Method, Outcome, Vec<SlotId>, Keys);
 type Seen = Arc<Mutex<Vec<Entry>>>;
 
 fn watched(scenario: Scenario, seed: u64) -> (Report, Vec<Entry>) {
@@ -96,7 +95,13 @@ fn watched(scenario: Scenario, seed: u64) -> (Report, Vec<Entry>) {
     let hooks = Hooks {
         watch: Some(Box::new(
             move |slot, call: &Call, outcome: &Outcome, stack: &[SlotId]| {
-                let entry = (slot, call.method, outcome.clone(), stack.to_vec());
+                let entry = (
+                    slot,
+                    call.method,
+                    outcome.clone(),
+                    stack.to_vec(),
+                    call.keys.clone(),
+                );
                 hold(&sink, "seen").push(entry);
             },
         )),
@@ -126,7 +131,29 @@ fn one_seed_gives_one_digest_and_the_oracle_switch_changes_neither_digest_nor_wi
             run(pumps(2), CASE, seed, Oracle::On).digest(),
             "seed {seed}"
         );
-        let off = run(pumps(2), CASE, seed, Oracle::Off);
+        let built = Arc::new(AtomicU64::new(0));
+        let hooks = Hooks {
+            built: Some(Arc::clone(&built)),
+            ..Hooks::default()
+        };
+        let (off, _) = execute(pumps(2), CASE, seed, Oracle::Off, hooks);
+        passed(&off);
+        assert_eq!(
+            built.load(Ordering::Relaxed),
+            0,
+            "seed {seed}: the oracle off builds no oracle snapshot"
+        );
+        let counted = Arc::new(AtomicU64::new(0));
+        let hooks = Hooks {
+            built: Some(Arc::clone(&counted)),
+            ..Hooks::default()
+        };
+        let (again, _) = execute(pumps(2), CASE, seed, Oracle::On, hooks);
+        assert_eq!(again.digest(), on.digest(), "seed {seed}");
+        assert!(
+            counted.load(Ordering::Relaxed) > 1,
+            "seed {seed}: the oracle on builds the fixture's snapshot and one for each change"
+        );
         assert_eq!(off.digest(), on.digest(), "seed {seed}: the oracle switch");
         assert_eq!(
             off.witnesses, on.witnesses,
@@ -150,7 +177,7 @@ fn one_seed_gives_one_digest_and_the_oracle_switch_changes_neither_digest_nor_wi
         assert_eq!(
             *hold(&calls, "calls"),
             0,
-            "the oracle off builds no snapshot"
+            "the oracle off judges no oracle snapshot"
         );
         assert!(on.premises.get("i1_a").is_some_and(|count| *count > 0));
     }
@@ -161,13 +188,21 @@ fn one_seed_gives_one_digest_and_the_oracle_switch_changes_neither_digest_nor_wi
 #[test]
 fn every_seed_of_the_pump_scenario_passes_refills_a_crashed_slot_and_ends_with_end_intake_holding()
 {
-    let mut refilled = 0;
+    let (mut refilled, mut live) = (0, 0);
     for seed in 0..64 {
         let report = run(pumps(2), CASE, seed, Oracle::On);
         passed(&report);
-        assert!(report.premises["end_intake"] > 0, "seed {seed}");
+        assert_eq!(
+            report.premises["end_intake"], 8,
+            "seed {seed}: one premise for each of the eight distinct keys that pumps pushes"
+        );
         let records = report.trace.records();
-        for (at, refill) in records
+        let stop = records
+            .iter()
+            .position(|d| d.kind == KIND_STOP)
+            .unwrap_or(records.len());
+        // A refill at the stop runs in the liveness phase.
+        for (at, refill) in records[..stop]
             .iter()
             .enumerate()
             .filter(|(_, d)| d.kind == KIND_REFILL)
@@ -177,9 +212,17 @@ fn every_seed_of_the_pump_scenario_passes_refills_a_crashed_slot_and_ends_with_e
                 d.kind == super::KIND_PICK && d.value & 0xffff_ffff == u64::from(refill.slot)
             });
             assert!(picked, "seed {seed}: the refilled slot runs again");
+            let called = records[at..]
+                .iter()
+                .any(|d| d.kind == KIND_GRANT && d.slot == refill.slot);
+            live += usize::from(called);
         }
     }
     assert!(refilled > 0, "some seed crashes a slot and refills it");
+    assert!(
+        live > 0,
+        "some refilled slot's port call reaches the engine through the new worker"
+    );
 }
 
 #[test]
@@ -190,7 +233,7 @@ fn in_cohort_0_no_step_nests() {
         passed(&report);
         assert!(!seen.is_empty(), "seed {seed}: the slots made port calls");
         assert!(
-            seen.iter().all(|(.., stack)| stack.len() == 1),
+            seen.iter().all(|(.., stack, _)| stack.len() == 1),
             "seed {seed}"
         );
         assert_eq!(report.witnesses.get(witness::NESTED_COMMIT), None);
@@ -202,7 +245,7 @@ fn in_cohort_0_no_step_nests() {
 fn nested_conflict(seen: &[Entry]) -> bool {
     seen.iter()
         .enumerate()
-        .any(|(at, (inner, method, outcome, stack))| {
+        .any(|(at, (inner, method, outcome, stack, _))| {
             let [outer, .., top] = stack.as_slice() else {
                 return false;
             };
@@ -214,7 +257,7 @@ fn nested_conflict(seen: &[Entry]) -> bool {
                 .find(|(slot, method, ..)| slot == outer && *method == Method::Commit);
             matches!(
                 outer_next,
-                Some((.., Outcome::Refused(CommitError::Conflict(_)), _))
+                Some((.., Outcome::Refused(CommitError::Conflict(_)), _, _))
             )
         })
 }
@@ -237,7 +280,7 @@ fn three_slots_reach_two_nested_steps_and_never_three() {
     for seed in 0..64 {
         let (report, seen) = watched(pumps(3), seed);
         passed(&report);
-        for (slot, .., stack) in &seen {
+        for (slot, .., stack, _) in &seen {
             assert!(stack.len() <= 3, "seed {seed}: {stack:?}");
             assert_eq!(
                 stack.last(),
@@ -254,7 +297,7 @@ fn three_slots_reach_two_nested_steps_and_never_three() {
             );
             deepest = deepest.max(stack.len());
         }
-        if seen.iter().any(|(.., stack)| stack.len() == 3) {
+        if seen.iter().any(|(.., stack, _)| stack.len() == 3) {
             let again = run(pumps(3), CASE, seed, Oracle::On);
             assert_eq!(again.digest(), report.digest(), "seed {seed}");
         }
@@ -266,6 +309,7 @@ fn checked(seed: u64, check: super::TestCheck, watch: Option<super::TestWatch>) 
     let hooks = Hooks {
         check: Some(check),
         watch,
+        ..Hooks::default()
     };
     execute(pumps(2), CASE, seed, Oracle::On, hooks).0
 }
@@ -322,6 +366,12 @@ fn stops_at_the_failure(failed: &Report, seed: u64) {
         "seed {seed}"
     );
     assert!(failed.fault_calls < full.fault_calls, "seed {seed}");
+    let grants = cut.iter().filter(|d| d.kind == KIND_GRANT).count();
+    assert_eq!(
+        u64::try_from(grants).expect("a count"),
+        u64::from(failed.fault_calls),
+        "seed {seed}: no port call reaches the plan after the failure"
+    );
 }
 
 #[test]
@@ -385,10 +435,8 @@ fn correlation() -> CorrelationId {
 }
 
 fn taken(
-    ctx: &mut SlotContext,
     result: Result<(), KernelError>,
 ) -> Result<Option<crate::roles::Class>, crate::report::Failure> {
-    let _ = ctx;
     result
         .err()
         .map(|error| classify(&error, false))
@@ -420,7 +468,7 @@ fn holder(
         let Some(task) = task else {
             return attempt(ctx, Attempt("bind", 0, 0), |ctx| {
                 let bound = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
-                taken(ctx, bound.map(|_| ()))
+                taken(bound.map(|_| ()))
             });
         };
         let Some(lease) = ctx.lease().cloned() else {
@@ -463,12 +511,13 @@ fn wait_request(ctx: &SlotContext) -> WaitRequest {
 /// Registers the wait under the lease once, then settles it by its timeout once the store time reaches the
 /// deadline, so no wait stays `Open`.
 fn registrar() -> Box<dyn Role> {
-    let mut registered = false;
+    let key = Attempt("register", 0, 0);
     holder(move |ctx, _, lease| {
         let snapshot = ctx.world().snapshot();
         match snapshot.wait(correlation()) {
-            None if !registered => {
-                registered = true;
+            None if !ctx.tried(key) => {
+                let stamp = ctx.stamp();
+                ctx.remember(key, stamp);
                 let request = wait_request(ctx);
                 let verb = Verb::RegisterWait(correlation());
                 let result = ctx.call(verb, Some(&lease), |kernel| {
@@ -477,7 +526,7 @@ fn registrar() -> Box<dyn Role> {
                 if result.is_err() {
                     ctx.drop_lease();
                 }
-                Some(taken(ctx, result.map(|_| ())))
+                Some(taken(result.map(|_| ())))
             }
             Some(wait)
                 if wait.state == tod_core::records::WaitState::Open
@@ -487,7 +536,7 @@ fn registrar() -> Box<dyn Role> {
                 let result = ctx.call(verb, None, |kernel| {
                     kernel.settle_wait(correlation(), tod_core::verbs::Settlement::Timeout)
                 });
-                Some(taken(ctx, result.map(|_| ())))
+                Some(taken(result.map(|_| ())))
             }
             _ => None,
         }
@@ -520,10 +569,12 @@ fn episode_2_fences_the_register_wait_and_keeps_the_claim_from_i6_c() {
         fired.line()
     );
     let judged = fired.premises.get("i6_c").copied().unwrap_or(0);
+    // The holder's registration under its later lease, in the liveness phase, is the one change judged by
+    // `i6_c`; the claim that applied inside the holder's commit, an unfenced verb, adds none.
     assert_eq!(
         judged,
-        0,
-        "the claim's difference, inside an unfenced verb: {}",
+        1,
+        "the claim's difference, inside an unfenced verb, is not judged: {}",
         fired.line()
     );
     let plain = run(registering(&[]), CASE, seed, Oracle::On);
@@ -533,11 +584,6 @@ fn episode_2_fences_the_register_wait_and_keeps_the_claim_from_i6_c() {
         plain.premises["i6_c"] >= 1,
         "the registration's commit is judged under its lease"
     );
-}
-
-fn effect() -> EffectRequest {
-    let kind = tod_core::records::EffectKind::new("send").expect("a label");
-    EffectRequest::new(kind, to(0), b"x".to_vec())
 }
 
 /// Runs one `commit_step` under the lease that handles the first event with one intent and no wait, marked as
@@ -558,7 +604,12 @@ fn mismarked(stale: bool) -> Scenario {
         } else {
             lease
         };
-        let step = Step::new(vec![event], Vec::new(), vec![effect()], StepEnd::Continue);
+        let step = Step::new(
+            vec![event],
+            Vec::new(),
+            vec![send_request()],
+            StepEnd::Continue,
+        );
         let verb = Verb::CommitStep {
             handled: vec![event],
             waits: vec![correlation()],
@@ -567,7 +618,7 @@ fn mismarked(stale: bool) -> Scenario {
         let result = ctx.call(verb, Some(&lease), |kernel| {
             kernel.commit_step(&lease, step)
         });
-        Some(taken(ctx, result))
+        Some(taken(result))
     });
     let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
     scenario.profile.drawn_crashes = false;
@@ -591,14 +642,7 @@ fn a_step_whose_first_applied_commit_leaves_its_wait_unstored_fails_the_call_rul
     assert_eq!(
         report.witnesses[witness::ROW_2],
         1,
-        "the mark carries a wait and an intent"
-    );
-    let refused = run(mismarked(true), CASE, 0, Oracle::On);
-    passed(&refused);
-    assert_eq!(
-        refused.premises.get("commit_step"),
-        None,
-        "a refused step is not judged"
+        "the first applied commit puts the step's intent"
     );
 }
 
@@ -630,139 +674,13 @@ fn nesting(
 fn panicking() -> Scenario {
     nesting(
         |inside| {
-            assert!(!inside, "the nested step's own panic");
+            if inside {
+                std::panic::panic_any(String::from("the nested step's own panic"));
+            }
             Ok(Did::Idle)
         },
         || {},
     )
-}
-
-#[test]
-fn the_fault_bound_ends_its_phase_and_a_held_arrival_is_pushed_in_the_liveness_phase() {
-    const COUNT: usize = 300;
-    let mut pushes: Vec<Push> = (0..COUNT)
-        .map(|at| Push {
-            source: 0,
-            ready: Box::new(|_| true),
-            content: Box::new(move |_| arrival(&format!("k{at}"))),
-        })
-        .collect();
-    pushes.push(Push {
-        source: 0,
-        ready: Box::new(|view| events(view) >= COUNT),
-        content: Box::new(|_| arrival("last")),
-    });
-    let slots = vec![vec![Box::new(Pump {
-        batch: 1..=1,
-        hold: Box::new(|_| false),
-    }) as Box<dyn Role>]];
-    let report = run(scenario(slots, pushes), CASE, 0, Oracle::On);
-    passed(&report);
-    assert!(
-        report.fault_calls >= super::FAULT_BOUND,
-        "{}",
-        report.line()
-    );
-    let records = report.trace.records();
-    let stop = records
-        .iter()
-        .position(|d| d.kind == KIND_STOP)
-        .expect("the fault phase stops");
-    let last = u64::try_from(COUNT).expect("a small count");
-    let held = records
-        .iter()
-        .position(|d| d.kind == KIND_PUSH && d.value == last);
-    assert!(
-        held.is_some_and(|at| at > stop),
-        "the held arrival is pushed after the stop"
-    );
-}
-
-#[test]
-fn a_role_step_that_never_idles_fails_with_liveness_bound_and_the_end_conditions() {
-    let restless = script(|ctx| {
-        let polled = ctx.call(Verb::Intake(source(1)), None, |kernel| {
-            kernel.intake(&source(1), 1)
-        });
-        let _ = polled;
-        Ok(Did::Acted)
-    });
-    let report = run(
-        scenario(vec![vec![restless]], arrivals(2)),
-        CASE,
-        0,
-        Oracle::On,
-    );
-    let failure = report.failure.as_ref().expect("the bound fails the run");
-    assert_eq!(failure.id, FailureId::LivenessBound);
-    assert!(
-        failure.detail.contains("end conditions: end_intake(I1.e)"),
-        "{}",
-        failure.detail
-    );
-    assert!(
-        failure.detail.contains("changed a record version"),
-        "{}",
-        failure.detail
-    );
-}
-
-/// Claims the first event's task, keeps its lease and registers one wait that stays `Open`, so the store holds
-/// a lease expiry and a later wait deadline.
-fn keeper() -> Box<dyn Role> {
-    let mut registered = false;
-    holder(move |ctx, _, lease| {
-        if registered {
-            return None;
-        }
-        registered = true;
-        let request = wait_request(ctx);
-        let verb = Verb::RegisterWait(correlation());
-        let result = ctx.call(verb, Some(&lease), |kernel| {
-            kernel.register_wait(&lease, request)
-        });
-        Some(taken(ctx, result.map(|_| ())))
-    })
-}
-
-#[test]
-fn an_idle_liveness_round_moves_the_store_clock_past_each_nearest_instant_until_none_is_left() {
-    let pushes = vec![
-        Push {
-            source: 0,
-            ready: Box::new(|_| true),
-            content: Box::new(|_| arrival("k0")),
-        },
-        Push {
-            source: 1,
-            ready: Box::new(|_| true),
-            content: Box::new(|_| arrival("k1")),
-        },
-    ];
-    let scenario = Scenario {
-        profile: Profile {
-            drawn_crashes: false,
-            ..profile(&[])
-        },
-        ..scenario(vec![vec![pump(), keeper()]], pushes)
-    };
-    let report = run(scenario, CASE, 0, Oracle::Off);
-    passed(&report);
-    let moves: Vec<u64> = report
-        .trace
-        .records()
-        .iter()
-        .filter(|d| d.kind == KIND_LIVENESS_CLOCK)
-        .map(|d| d.value)
-        .collect();
-    let start = super::STORE_START.as_millis();
-    let (expiry, deadline) = (start + tod_core::verbs::LEASE_TERM_MS, start + 60_000);
-    assert_eq!(
-        moves,
-        [expiry + 1, deadline + 1],
-        "one move past each instant: {}",
-        report.line()
-    );
 }
 
 #[test]
@@ -862,27 +780,6 @@ fn after_run_returns_the_slot_table_is_empty_and_the_run_is_freed() {
 }
 
 #[test]
-fn an_attempt_answered_contended_at_every_opportunity_fails_as_not_live() {
-    let contender = script(|ctx| {
-        attempt(ctx, Attempt("contend", 0, 0), |ctx| {
-            let answered: Result<(), KernelError> = ctx.call(Verb::Intake(source(0)), None, |_| {
-                Err(KernelError::Contended)
-            });
-            taken(ctx, answered)
-        })
-    });
-    let report = run(
-        scenario(vec![vec![pump(), contender]], arrivals(2)),
-        CASE,
-        0,
-        Oracle::On,
-    );
-    let failure = report.failure.as_ref().expect("the run is not live");
-    assert_eq!(failure.id, FailureId::NotLive);
-    assert!(failure.detail.contains("contend 0 0"), "{}", failure.detail);
-}
-
-#[test]
 fn a_violation_through_the_evaluation_entry_names_its_clause_the_seed_and_the_state() {
     let world = crate::world::World::new(1, super::STORE_START, fixture());
     world.push(0, arrival("k0"));
@@ -914,58 +811,71 @@ fn a_violation_through_the_evaluation_entry_names_its_clause_the_seed_and_the_st
     assert!(evaluate(&mut report, 7, &point));
     let failure = report.failure.as_ref().expect("the edited value fails");
     assert_eq!(failure.id, FailureId::Clause("I1.b".to_owned()));
+    replays(&report, 41);
     let text = report.failure_text().expect("a failure text");
-    assert!(text.contains("at seed 41"), "{text}");
     assert!(text.contains("at snapshot 7"), "{text}");
     assert!(text.contains("acked: 1"), "the state at failure: {text}");
-    assert!(
-        text.contains(&format!(
-            "TOD_SEED=41 cargo test -p tod-sim -- {CASE} --exact"
-        )),
-        "{text}"
-    );
 }
 
 #[test]
 fn episode_2_nests_the_claim_inside_the_holders_commit_and_refuses_that_commit() {
     let (report, seen) = watched(registering(&[2]), 17);
     passed(&report);
-    let claim = seen.iter().position(|(slot, method, outcome, stack)| {
-        *slot == SlotId(1)
-            && *method == Method::Commit
-            && *outcome == Outcome::Done
-            && stack.as_slice() == [SlotId(0), SlotId(1)]
-    });
-    let claim = claim.expect("the other slot's claim applies inside the holder's call");
-    let outer = seen[claim..]
+    let claimed = |(slot, method, outcome, stack, keys): &Entry| {
+        let puts = match keys {
+            Keys::Puts(puts) => puts.as_slice(),
+            _ => &[],
+        };
+        let task = puts.iter().find_map(|key| match key {
+            tod_core::records::Key::Task(task) => Some(*task),
+            _ => None,
+        });
+        let nested = *slot == SlotId(1) && stack.as_slice() == [SlotId(0), SlotId(1)];
+        task.filter(|_| nested && *method == Method::Commit && *outcome == Outcome::Done)
+    };
+    let (claim, task) = seen
         .iter()
-        .find(|(slot, method, ..)| *slot == SlotId(0) && *method == Method::Commit);
+        .enumerate()
+        .find_map(|(at, entry)| claimed(entry).map(|task| (at, task)))
+        .expect("the other slot's claim applies inside the holder's call");
+    let holder = seen[claim..]
+        .iter()
+        .filter(|(slot, method, ..)| *slot == SlotId(0) && *method == Method::Commit);
+    let mut refusals = holder.map(|(_, _, outcome, ..)| outcome.clone());
+    let task_key = tod_core::records::Key::Task(task);
+    let outer = refusals.next();
+    let fenced = Outcome::Refused(CommitError::Fenced(task));
+    let conflict = Outcome::Refused(CommitError::Conflict(task_key));
     assert!(
-        matches!(
-            outer,
-            Some((
-                ..,
-                Outcome::Refused(CommitError::Fenced(_) | CommitError::Conflict(_)),
-                _
-            ))
-        ),
-        "the holder's outer commit is refused: {outer:?}"
+        outer == Some(fenced.clone()) || outer == Some(conflict.clone()),
+        "the holder's outer commit is refused on the claimed task: {outer:?}"
     );
-    let fenced = seen[claim..].iter().any(|(slot, _, outcome, _)| {
-        *slot == SlotId(0) && matches!(outcome, Outcome::Refused(CommitError::Fenced(_)))
-    });
-    assert!(fenced, "the holder's verb ends at a commit answered Fenced");
+    if outer == Some(conflict.clone()) {
+        let rest: Vec<Outcome> = refusals.collect();
+        let end = rest.iter().position(|outcome| *outcome == fenced);
+        let end =
+            end.expect("the holder's verb ends at a commit answered Fenced on the claimed task");
+        assert!(
+            rest[..end].iter().all(|outcome| *outcome == conflict),
+            "only conflicts on the claimed task stand ahead of the fence: {rest:?}"
+        );
+    }
 }
 
 #[test]
 fn a_refused_step_meets_the_fence_and_is_not_judged() {
     let (report, seen) = watched(mismarked(true), 0);
     passed(&report);
-    let fenced = seen.iter().any(|(_, method, outcome, _)| {
+    let fenced = seen.iter().any(|(_, method, outcome, ..)| {
         *method == Method::Commit && matches!(outcome, Outcome::Refused(CommitError::Fenced(_)))
     });
     assert!(fenced, "the stale step's commit is answered Fenced");
     assert_eq!(report.premises.get("commit_step"), None);
+    assert_eq!(
+        report.witnesses.get(witness::ROW_10),
+        Some(&1),
+        "a stale lease's commit meets the fence"
+    );
 }
 
 #[test]
@@ -1043,4 +953,1276 @@ fn one_seeds_digest_is_the_same_in_every_profile() {
         "{}",
         report.line()
     );
+}
+
+use crate::ports::on_drop;
+
+/// A nested step of slot 1 that panics with a payload whose own `Drop` panics.
+fn opaque_panic() -> Scenario {
+    nesting(
+        |inside| {
+            if inside {
+                std::panic::panic_any(on_drop::OnDrop::new(|| panic!("the payload's own drop")));
+            }
+            Ok(Did::Idle)
+        },
+        || {},
+    )
+}
+
+#[test]
+fn a_panic_payload_whose_drop_panics_gives_a_report_and_frees_the_run() {
+    let panicked = |seed| {
+        let report = run(opaque_panic(), CASE, seed, Oracle::On);
+        report.failure.is_some_and(|f| f.id == FailureId::Panic)
+    };
+    let seed = (0..64)
+        .find(|&seed| panicked(seed))
+        .expect("some seed nests the panicking step");
+    let (report, weak) = execute(opaque_panic(), CASE, seed, Oracle::On, Hooks::default());
+    assert!(weak.upgrade().is_none(), "the run frees its adapters");
+    let text = report.failure_text().expect("a failure text");
+    assert!(text.contains("a panic payload that is not text"), "{text}");
+    replays(&report, seed);
+}
+
+/// A first role that runs the pump and reports `Idle` where its slot died or `failed` is set, and a second role
+/// that sets `entered` where it is entered on a dead slot or after `failed` was set.
+fn guarded(
+    failed: &Arc<AtomicBool>,
+    died: &Arc<AtomicBool>,
+    entered: &Arc<AtomicBool>,
+) -> Vec<Box<dyn Role>> {
+    let (stop, dead, seen) = (Arc::clone(failed), Arc::clone(died), Arc::clone(entered));
+    let mut inner = pump();
+    let first = script(move |ctx| {
+        let stepped = inner.step(ctx);
+        if ctx.is_dead() {
+            dead.store(true, Ordering::Relaxed);
+        }
+        if ctx.is_dead() || stop.load(Ordering::Relaxed) {
+            return Ok(Did::Idle);
+        }
+        stepped
+    });
+    let stop = Arc::clone(failed);
+    let second = script(move |ctx| {
+        if ctx.is_dead() || stop.load(Ordering::Relaxed) {
+            seen.store(true, Ordering::Relaxed);
+        }
+        Ok(Did::Idle)
+    });
+    vec![first, second]
+}
+
+#[test]
+fn a_role_after_a_crash_in_the_same_step_is_not_entered() {
+    let flags = || Arc::new(AtomicBool::new(false));
+    let (failed, died, entered) = (flags(), flags(), flags());
+    for seed in 0..64 {
+        let slots = vec![guarded(&failed, &died, &entered), vec![pump()]];
+        let report = run(scenario(slots, arrivals(8)), CASE, seed, Oracle::On);
+        passed(&report);
+        assert!(
+            !entered.load(Ordering::Relaxed),
+            "seed {seed}: a dead slot's next role ran"
+        );
+    }
+    assert!(
+        died.load(Ordering::Relaxed),
+        "some seed crashes the guarded slot inside its first role"
+    );
+}
+
+#[test]
+fn a_role_after_a_failure_in_the_same_step_is_not_entered() {
+    let flags = || Arc::new(AtomicBool::new(false));
+    let (failed, died, entered) = (flags(), flags(), flags());
+    let mark = Arc::clone(&failed);
+    let check: super::TestCheck = Box::new(move |_, _, ordinal| {
+        if ordinal == 2 {
+            mark.store(true, Ordering::Relaxed);
+            violation("T.first-change")
+        } else {
+            Tally::default()
+        }
+    });
+    let hooks = Hooks {
+        check: Some(check),
+        ..Hooks::default()
+    };
+    let slots = vec![guarded(&failed, &died, &entered)];
+    let (report, _) = execute(scenario(slots, arrivals(4)), CASE, 0, Oracle::On, hooks);
+    let failure = report.failure.as_ref().expect("the check fails the run");
+    assert_eq!(failure.id, FailureId::Clause("T.first-change".to_owned()));
+    assert!(
+        !entered.load(Ordering::Relaxed),
+        "a role ran after the run failed"
+    );
+}
+
+#[test]
+fn calls_past_the_fault_bound_inside_one_step_draw_nothing_from_the_plan() {
+    let looping = script(|ctx| {
+        if ctx.phase() == Phase::Liveness {
+            return Ok(Did::Idle);
+        }
+        let bound = usize::try_from(super::FAULT_BOUND).expect("a bound fits");
+        for _ in 0..bound / 4 {
+            let _ = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+                kernel.intake(&source(0), 1)
+            });
+        }
+        Ok(Did::Acted)
+    });
+    let report = run(
+        scenario(vec![vec![looping]], Vec::new()),
+        CASE,
+        5,
+        Oracle::On,
+    );
+    passed(&report);
+    assert!(report.fault_calls > super::FAULT_BOUND, "{}", report.line());
+    let drawn = [
+        crate::faults::KIND_CLOCK,
+        crate::faults::KIND_ORDER,
+        KIND_GRANT,
+    ];
+    let draws: Vec<u32> = report
+        .trace
+        .records()
+        .iter()
+        .filter(|d| d.slot == 0 && drawn.contains(&d.kind))
+        .map(|d| d.call)
+        .collect();
+    assert_eq!(
+        draws.iter().max(),
+        Some(&super::FAULT_BOUND),
+        "the last drawn call is the bound's"
+    );
+}
+
+#[test]
+fn silent_steps_rotate_their_roles_and_spend_the_fault_bound() {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let bound = usize::try_from(super::FAULT_BOUND).expect("a bound fits");
+    let role = |name: char| {
+        let order = Arc::clone(&order);
+        script(move |ctx| {
+            if ctx.phase() == Phase::Liveness {
+                return Ok(Did::Idle);
+            }
+            let mut seen = hold(&order, "order");
+            if seen.len() > bound {
+                return Err(crate::report::Failure {
+                    id: FailureId::UnclassifiedError,
+                    detail: "a silent step past the bound".to_owned(),
+                });
+            }
+            seen.push(name);
+            Ok(Did::Acted)
+        })
+    };
+    let roles = vec![role('a'), role('b')];
+    let report = run(scenario(vec![roles], Vec::new()), CASE, 0, Oracle::On);
+    passed(&report);
+    let seen = hold(&order, "order").clone();
+    assert_eq!(
+        seen.len(),
+        bound,
+        "each silent step counts toward the bound"
+    );
+    let alternates = seen
+        .iter()
+        .enumerate()
+        .all(|(at, name)| *name == if at % 2 == 0 { 'a' } else { 'b' });
+    assert!(alternates, "a step starts behind the role that acted last");
+    assert_eq!(report.fault_calls, 0, "silent steps make no port call");
+}
+
+#[test]
+fn in_cohort_0_the_fault_phase_runs_until_every_arrival_is_stored_and_acknowledged() {
+    let last = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&last);
+    let check: super::TestCheck = Box::new(move |_, after, _| {
+        *hold(&sink, "last") = after.sources().get(&source(0)).cloned();
+        Tally::default()
+    });
+    assert_eq!(crate::seed::cohort(0), 0);
+    passed(&checked(0, check, None));
+    let log = hold(&last, "last").clone().expect("a snapshot of source 0");
+    assert_eq!(
+        (log.pushed.len(), log.stored, log.acked),
+        (8, 8, 8),
+        "the fault phase ends on idle slots with the work done"
+    );
+}
+
+#[test]
+fn i1_b_runs_on_every_snapshot_that_holds_an_acknowledgement() {
+    let expected = Arc::new(AtomicU64::new(0));
+    let sum = Arc::clone(&expected);
+    let check: super::TestCheck = Box::new(move |_, after, _| {
+        let acked = after.sources().values().filter(|log| log.acked > 0).count();
+        sum.fetch_add(u64::try_from(acked).expect("a count"), Ordering::Relaxed);
+        Tally::default()
+    });
+    let report = checked(3, check, None);
+    passed(&report);
+    let expected = expected.load(Ordering::Relaxed);
+    assert!(expected > 0, "some snapshot holds an acknowledgement");
+    assert_eq!(report.premises.get("i1_b").copied(), Some(expected));
+}
+
+#[test]
+fn a_settled_wait_edited_at_the_same_version_fails_i3_c() {
+    let held = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&held);
+    let check: super::TestCheck = Box::new(move |_, after, _| {
+        if after.wait(correlation()).is_some() {
+            *hold(&sink, "held") = Some(after.clone());
+        }
+        Tally::default()
+    });
+    let hooks = Hooks {
+        check: Some(check),
+        ..Hooks::default()
+    };
+    let (report, _) = execute(registering(&[]), CASE, 17, Oracle::On, hooks);
+    passed(&report);
+    let base = hold(&held, "held")
+        .clone()
+        .expect("a snapshot holds the wait");
+    let key = tod_core::records::Key::Wait(correlation());
+    let with = |state| {
+        let records = base.records().values().cloned().map(|row| {
+            let version = row.version();
+            match row.into_record() {
+                tod_core::ports::record_store::Record::Wait(mut wait)
+                    if wait.correlation_id == correlation() =>
+                {
+                    wait.state = state;
+                    let record = tod_core::ports::record_store::Record::Wait(wait);
+                    tod_core::ports::record_store::Versioned::new(record, version)
+                }
+                record => tod_core::ports::record_store::Versioned::new(record, version),
+            }
+        });
+        let logs = base.sources().values().cloned();
+        let destinations = base.destinations().values().cloned();
+        tod_core::predicates::Snapshot::new(base.at(), records, logs, destinations)
+    };
+    let before = with(tod_core::records::WaitState::Completed);
+    let after = with(tod_core::records::WaitState::Cancelled);
+    assert_eq!(
+        before.records()[&key].version(),
+        after.records()[&key].version(),
+        "the edit keeps the wait's version"
+    );
+    let mut judged = Report::new(CASE, 17);
+    let point = Point::Change {
+        before: Some(&before),
+        after: &after,
+        fence: None,
+        step: None,
+        registration: None,
+    };
+    assert!(evaluate(&mut judged, 2, &point));
+    let failure = judged.failure.as_ref().expect("the edit fails");
+    assert_eq!(
+        failure.id,
+        FailureId::Clause("I3.c".to_owned()),
+        "{}",
+        failure.detail
+    );
+}
+
+/// Commits one step that handles the first event under the lease, marked with a lease whose token is one past
+/// the stored one, so the store applies the commit while the mark names a stale fence.
+fn misfenced() -> Scenario {
+    let mut done = false;
+    let role = holder(move |ctx, event, lease| {
+        if done {
+            return None;
+        }
+        done = true;
+        let token = lease.token.successor().expect("a later token");
+        let marked = Lease::new(lease.task, token, lease.expires_at);
+        let step = Step::new(
+            vec![event],
+            Vec::new(),
+            vec![send_request()],
+            StepEnd::Continue,
+        );
+        let verb = Verb::CommitStep {
+            handled: vec![event],
+            waits: Vec::new(),
+            destinations: vec![to(0)],
+        };
+        let result = ctx.call(verb, Some(&marked), |kernel| {
+            kernel.commit_step(&lease, step)
+        });
+        Some(taken(result))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    scenario
+}
+
+#[test]
+fn a_commit_applied_under_a_stale_fenced_mark_fails_i6_c() {
+    let report = run(misfenced(), CASE, 0, Oracle::On);
+    let failure = report.failure.as_ref().expect("i6_c fails the run");
+    assert_eq!(
+        failure.id,
+        FailureId::Clause("I6.c, I6.d".to_owned()),
+        "{}",
+        failure.detail
+    );
+    assert!(report.premises["i6_c"] >= 1);
+}
+
+/// The fixture with source 0's staleness bound just inside an id's time range, past the reach of a slot clock
+/// ahead of the store by the fault plan's largest offset.
+fn far_bound() -> crate::world::Fixture {
+    let mut far = fixture();
+    let limit = (1_u64 << 48) - 1;
+    far.sources[0].stale_after_ms = limit - super::STORE_START.as_millis() - 4;
+    far
+}
+
+#[test]
+fn a_staleness_bound_past_the_reach_of_a_slot_clock_draws_no_clock_move() {
+    let mut delayed = 0;
+    for seed in 0..64 {
+        let mut scenario = pumps(2);
+        scenario.fixture = far_bound();
+        let report = run(scenario, CASE, seed, Oracle::On);
+        passed(&report);
+        delayed += usize::from(report.trace.records().iter().any(|d| {
+            d.kind == crate::faults::KIND_CLOCK && d.slot != crate::report::Decision::NO_SLOT
+        }));
+    }
+    assert!(delayed > 0, "some seed draws a clock move");
+}
+
+/// Slot 0 runs `intake`; slot 1, the first time it runs inside that verb, runs the pump and then panics.
+fn commit_then_panic() -> Scenario {
+    let inside = Arc::new(AtomicBool::new(false));
+    let (flag, mark) = (Arc::clone(&inside), inside);
+    let outer = script(move |ctx| {
+        mark.store(true, Ordering::Relaxed);
+        let polled = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        mark.store(false, Ordering::Relaxed);
+        Ok(if polled.is_ok() {
+            Did::Acted
+        } else {
+            Did::Idle
+        })
+    });
+    let nested = script(move |ctx| {
+        if flag.load(Ordering::Relaxed) {
+            let _ = pump().step(ctx);
+            std::panic::panic_any(String::from("the nested step's panic after its commit"));
+        }
+        Ok(Did::Idle)
+    });
+    scenario(vec![vec![outer], vec![nested]], arrivals(4))
+}
+
+#[test]
+fn a_nested_commit_lands_reorder_although_its_step_panics() {
+    let landed = (0..64).find_map(|seed| {
+        let report = run(commit_then_panic(), CASE, seed, Oracle::On);
+        let panicked = report
+            .failure
+            .as_ref()
+            .is_some_and(|f| f.id == FailureId::Panic);
+        let committed = report.witnesses.contains_key(witness::NESTED_COMMIT);
+        (panicked && committed).then_some(report)
+    });
+    let report = landed.expect("some seed applies a nested commit and then panics");
+    assert!(
+        report.words.contains(&crate::report::Word::Reorder),
+        "{}",
+        report.line()
+    );
+}
+
+#[test]
+fn a_panicking_destructor_of_a_role_or_an_arrival_fails_the_run_inside_the_catch() {
+    let role = || {
+        let capture = on_drop::OnDrop::new(|| panic!("a role's capture fails to drop"));
+        script(move |_| {
+            let _held = &capture;
+            Ok(Did::Idle)
+        })
+    };
+    let (report, weak) = execute(
+        scenario(vec![vec![role()], vec![pump()]], arrivals(2)),
+        CASE,
+        0,
+        Oracle::On,
+        Hooks::default(),
+    );
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("the drop's panic fails the run");
+    assert_eq!(failure.id, FailureId::Panic);
+    assert!(failure.detail.contains("a role's capture fails to drop"));
+    assert!(weak.upgrade().is_none(), "the run frees its adapters");
+    let capture = on_drop::OnDrop::new(|| panic!("a held arrival's capture fails to drop"));
+    let never = Push {
+        source: 0,
+        ready: Box::new(move |_| {
+            let _held = &capture;
+            false
+        }),
+        content: Box::new(|_| arrival("never")),
+    };
+    let report = run(
+        scenario(vec![vec![pump()]], vec![never]),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("the drop's panic fails the run");
+    assert!(
+        failure
+            .detail
+            .contains("a held arrival's capture fails to drop")
+    );
+}
+
+#[test]
+fn the_fault_bound_ends_its_phase_and_a_held_arrival_is_pushed_in_the_liveness_phase() {
+    const COUNT: usize = 110;
+    let mut pushes: Vec<Push> = (0..COUNT)
+        .map(|at| Push {
+            source: 0,
+            ready: Box::new(|_| true),
+            content: Box::new(move |_| arrival(&format!("k{at}"))),
+        })
+        .collect();
+    pushes.push(Push {
+        source: 0,
+        ready: Box::new(|view| view.in_flight.is_empty() && events(view) >= COUNT),
+        content: Box::new(|_| arrival("last")),
+    });
+    let slots = vec![vec![Box::new(Pump {
+        batch: 1..=1,
+        hold: Box::new(|_| false),
+    }) as Box<dyn Role>]];
+    let report = run(scenario(slots, pushes), CASE, 0, Oracle::On);
+    passed(&report);
+    assert!(
+        report.fault_calls >= super::FAULT_BOUND,
+        "{}",
+        report.line()
+    );
+    let records = report.trace.records();
+    let stop = records
+        .iter()
+        .position(|d| d.kind == KIND_STOP)
+        .expect("the fault phase stops");
+    let last = u64::try_from(COUNT).expect("a small count");
+    let held = records
+        .iter()
+        .position(|d| d.kind == KIND_PUSH && d.value == last);
+    assert!(
+        held.is_some_and(|at| at > stop),
+        "the held arrival is pushed after the stop"
+    );
+}
+
+/// A role step that never idles: with `writes` an intake of the empty source 1, whose commit applies, else no
+/// port call.
+fn restless(writes: bool) -> Box<dyn Role> {
+    script(move |ctx| {
+        if writes {
+            let polled = ctx.call(Verb::Intake(source(1)), None, |kernel| {
+                kernel.intake(&source(1), 1)
+            });
+            let _ = polled;
+        }
+        Ok(Did::Acted)
+    })
+}
+
+/// Runs `scenario`'s fresh copies with the oracle on and off, asserts that the bound fails each run with the
+/// round words `rounds`, and that the end conditions' line follows the oracle switch, and returns the two
+/// reports, oracle on first.
+fn bound_failures(scenario: impl Fn() -> Scenario, rounds: [&str; 2]) -> [Report; 2] {
+    let [current, completed] = rounds;
+    let words = format!(
+        "the round in progress changed a record version: {current}; the last completed round changed a \
+         record version: {completed}"
+    );
+    [Oracle::On, Oracle::Off].map(|oracle| {
+        let report = run(scenario(), CASE, 0, oracle);
+        let failure = report.failure.as_ref().expect("the bound fails the run");
+        assert_eq!(failure.id, FailureId::LivenessBound, "{oracle:?}");
+        let ends = failure.detail.contains("end conditions: ");
+        assert_eq!(ends, oracle == Oracle::On, "{oracle:?}: {}", failure.detail);
+        assert!(
+            failure.detail.contains(&words),
+            "{oracle:?}: {}",
+            failure.detail
+        );
+        report
+    })
+}
+
+fn two_arrivals(slots: Vec<Vec<Box<dyn Role>>>) -> Scenario {
+    scenario(slots, arrivals(2))
+}
+
+#[test]
+fn a_role_step_that_never_idles_fails_with_liveness_bound_and_the_end_conditions() {
+    let [on, off] = bound_failures(|| two_arrivals(vec![vec![restless(true)]]), ["yes", "none"]);
+    let detail = &on.failure.as_ref().expect("a failure").detail;
+    assert!(
+        detail.contains("end conditions: end_intake(I1.e)"),
+        "{detail}"
+    );
+    assert_eq!(
+        on.premises.get("end_intake"),
+        Some(&2),
+        "the end conditions' counts join the report"
+    );
+    assert!(off.premises.is_empty());
+    for report in [&on, &off] {
+        assert_eq!(
+            report.liveness_calls, 24,
+            "the bound of two arrivals, and no call past it"
+        );
+    }
+}
+
+#[test]
+fn a_role_step_that_acts_with_no_port_call_fails_with_liveness_bound_and_no_record_change() {
+    let [on, off] = bound_failures(|| two_arrivals(vec![vec![restless(false)]]), ["no", "none"]);
+    for report in [&on, &off] {
+        assert_eq!(
+            report.liveness_calls, 0,
+            "the bound counts acting steps with no port call"
+        );
+    }
+}
+
+/// A role step that idles through the fault phase and its first `idle` liveness steps, then acts with no port
+/// call without end.
+fn late(idle: u32) -> Box<dyn Role> {
+    let mut liveness_steps = 0_u32;
+    script(move |ctx| {
+        if ctx.phase() == Phase::Fault {
+            return Ok(Did::Idle);
+        }
+        liveness_steps += 1;
+        Ok(if liveness_steps <= idle {
+            Did::Idle
+        } else {
+            Did::Acted
+        })
+    })
+}
+
+#[test]
+fn the_bound_names_a_completed_round_that_wrote_apart_from_the_round_in_progress() {
+    let slots = || vec![vec![held_pump(1..=1)], vec![late(1)]];
+    let _ = bound_failures(|| two_arrivals(slots()), ["no", "yes"]);
+}
+
+#[test]
+fn the_bound_names_the_last_completed_round_and_not_an_earlier_one_that_wrote() {
+    let row = tod_core::predicates::Row::new(
+        tod_core::records::DeliveryId::new(
+            source(0),
+            tod_core::records::DeliveryKey::new("k0").expect("a key"),
+        ),
+        tod_core::predicates::RowKind::Wait(correlation()),
+    );
+    let planned = tod_core::predicates::PlannedTask::new(vec![row], false);
+    let build = || Scenario {
+        expected: ExpectedWork::new(vec![planned.clone()]),
+        profile: Profile {
+            drawn_crashes: false,
+            ..profile(&[])
+        },
+        ..scenario(
+            vec![vec![held_pump(1..=1), keeper(45_000)], vec![late(2)]],
+            one_arrival(),
+        )
+    };
+    let [on, _] = bound_failures(build, ["no", "no"]);
+    assert!(
+        !clock_moves(&on).is_empty(),
+        "a clock move starts the cut round"
+    );
+}
+
+/// Claims the first event's task, keeps its lease and registers one wait that stays `Open`, `deadline_ms`
+/// past the store time of the registration, so the store holds a lease expiry and a wait deadline.
+fn keeper(deadline_ms: u64) -> Box<dyn Role> {
+    let mut registered = false;
+    holder(move |ctx, _, lease| {
+        if registered {
+            return None;
+        }
+        registered = true;
+        let mut request = wait_request(ctx);
+        request.deadline = tod_core::records::Timestamp::from_millis(
+            ctx.world().store_time().as_millis() + deadline_ms,
+        );
+        let verb = Verb::RegisterWait(correlation());
+        let result = ctx.call(verb, Some(&lease), |kernel| {
+            kernel.register_wait(&lease, request)
+        });
+        Some(taken(result.map(|_| ())))
+    })
+}
+
+#[test]
+fn an_idle_liveness_round_moves_the_store_clock_past_each_nearest_instant_until_none_is_left() {
+    let pushes = vec![
+        Push {
+            source: 0,
+            ready: Box::new(|_| true),
+            content: Box::new(|_| arrival("k0")),
+        },
+        Push {
+            source: 1,
+            ready: Box::new(|_| true),
+            content: Box::new(|_| arrival("k1")),
+        },
+    ];
+    let scenario = Scenario {
+        profile: Profile {
+            drawn_crashes: false,
+            ..profile(&[])
+        },
+        ..scenario(vec![vec![pump(), keeper(45_000)]], pushes)
+    };
+    let report = run(scenario, CASE, 0, Oracle::Off);
+    passed(&report);
+    let moves = clock_moves(&report);
+    let start = super::STORE_START.as_millis();
+    let (expiry, deadline) = (start + tod_core::verbs::LEASE_TERM_MS, start + 45_000);
+    assert_eq!(
+        moves,
+        [expiry + 1, deadline + 1],
+        "one move past each instant: {}",
+        report.line()
+    );
+}
+
+/// A role step whose attempt is answered `Contended` while `contended` holds, and else returns `Ok`. Each
+/// attempt counts `test.contend` through the slot context.
+fn contender(mut contended: impl FnMut() -> bool + Send + 'static) -> Box<dyn Role> {
+    script(move |ctx| {
+        attempt(ctx, Attempt("contend", 0, 0), |ctx| {
+            ctx.count("test.contend");
+            let answer = if contended() {
+                Err(KernelError::Contended)
+            } else {
+                Ok(())
+            };
+            let answered = ctx.call(Verb::Intake(source(0)), None, |_| answer);
+            taken(answered)
+        })
+    })
+}
+
+#[test]
+fn an_attempt_answered_contended_at_every_opportunity_fails_as_not_live() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let slots = vec![vec![pump()], vec![contender(|| true)]];
+        let report = run(scenario(slots, arrivals(2)), CASE, 0, oracle);
+        let failure = report.failure.as_ref().expect("the run is not live");
+        assert_eq!(failure.id, FailureId::NotLive, "{oracle:?}");
+        assert!(
+            failure.detail.contains("slot 1: the attempt contend 0 0"),
+            "{}",
+            failure.detail
+        );
+        assert!(
+            report.witnesses.get("test.contend").is_some_and(|n| *n > 0),
+            "the seats return to the slot table after the contention check"
+        );
+        let ends = failure.detail.contains("end conditions: none");
+        assert_eq!(ends, oracle == Oracle::On, "{}", failure.detail);
+        let counted = report.premises.get("end_intake").copied();
+        assert_eq!(counted, (oracle == Oracle::On).then_some(2), "{oracle:?}");
+    }
+}
+
+#[test]
+fn an_attempt_answered_contended_once_and_then_done_passes() {
+    let mut first = true;
+    let once = move || std::mem::replace(&mut first, false);
+    let slots = vec![vec![pump()], vec![contender(once)]];
+    let report = run(scenario(slots, arrivals(2)), CASE, 0, Oracle::On);
+    passed(&report);
+    assert!(report.witnesses.get("test.contend").is_some_and(|n| *n > 1));
+}
+
+/// A pump of `batch` that rests through the fault phase.
+fn held_pump(batch: std::ops::RangeInclusive<usize>) -> Box<dyn Role> {
+    Box::new(Pump {
+        batch,
+        hold: Box::new(|ctx| ctx.phase() == Phase::Fault),
+    })
+}
+
+fn clock_moves(report: &Report) -> Vec<u64> {
+    let records = report.trace.records();
+    let moves = records.iter().filter(|d| d.kind == KIND_LIVENESS_CLOCK);
+    moves.map(|d| d.value).collect()
+}
+
+#[test]
+fn one_arrival_held_until_the_liveness_phase_passes_below_the_bound() {
+    let slots = vec![vec![held_pump(2..=2)]];
+    let report = run(scenario(slots, one_arrival()), CASE, 0, Oracle::On);
+    passed(&report);
+    assert_eq!(
+        report.fault_calls, 0,
+        "the pump rests through the fault phase"
+    );
+    assert_eq!(
+        report.liveness_calls, 14,
+        "one delivery, its chunk and the closing empty chunk"
+    );
+    assert_eq!(report.premises.get("end_intake"), Some(&1));
+}
+
+#[test]
+fn a_scenario_with_no_task_and_no_arrival_passes() {
+    let idle = script(|_| Ok(Did::Idle));
+    passed(&run(
+        scenario(vec![vec![idle]], Vec::new()),
+        CASE,
+        0,
+        Oracle::On,
+    ));
+}
+
+#[test]
+fn a_verb_that_keeps_calling_stops_at_the_liveness_bound() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let version = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&version);
+        let calling = script(move |ctx| {
+            if ctx.phase() == Phase::Fault {
+                return Ok(Did::Idle);
+            }
+            let polled = ctx.call(Verb::Intake(source(1)), None, |kernel| {
+                for _ in 0..1_000 {
+                    kernel.intake(&source(1), 1)?;
+                }
+                Ok(())
+            });
+            // The version comes from source 1's stored cursor after the adapter executes the verb.
+            let store = ctx.world().host().record_store();
+            let cursor = store.get(&tod_core::records::Key::SourceCursor(source(1)));
+            *hold(&seen, "version") = cursor.ok().flatten().map(|row| row.version());
+            taken(polled).map(|_| Did::Acted)
+        });
+        let report = run(scenario(vec![vec![calling]], arrivals(2)), CASE, 0, oracle);
+        let failure = report.failure.as_ref().expect("the bound fails the run");
+        assert_eq!(failure.id, FailureId::LivenessBound, "{}", failure.detail);
+        assert_eq!(
+            report.liveness_calls, 24,
+            "the verb's call at the bound reaches no adapter: {}",
+            failure.detail
+        );
+        let ends = failure.detail.contains("end conditions: end_intake(I1.e)");
+        assert_eq!(ends, oracle == Oracle::On, "{}", failure.detail);
+        let counted = report.premises.get("end_intake").copied();
+        assert_eq!(counted, (oracle == Oracle::On).then_some(2), "{oracle:?}");
+        let stored = hold(&version, "version").expect("the cursor of source 1 is stored");
+        // The cursor starts at version 1. Each six-call empty intake commits it once, so 24 calls bring it to
+        // version 5.
+        assert_eq!(
+            stored, 5,
+            "the store applied the commits of 24 port calls and none past them"
+        );
+    }
+}
+
+#[test]
+fn a_push_inside_a_read_only_verb_starts_another_round() {
+    let mut probed = false;
+    let probe = script(move |ctx| {
+        if ctx.phase() == Phase::Fault || probed {
+            return Ok(Did::Idle);
+        }
+        probed = true;
+        let answered = ctx.probe(&source(1));
+        taken(answered.map(|_| ())).map(|_| Did::Acted)
+    });
+    let pushes = vec![Push {
+        source: 0,
+        ready: Box::new(|view| view.in_flight.iter().any(|mark| mark.slot == SlotId(1))),
+        content: Box::new(|_| arrival("inside")),
+    }];
+    let report = run(
+        scenario(vec![vec![pump()], vec![probe]], pushes),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    passed(&report);
+    assert_eq!(report.premises.get("end_intake"), Some(&1));
+    let records = report.trace.records();
+    let stop = records.iter().position(|d| d.kind == KIND_STOP);
+    let push = records.iter().position(|d| d.kind == KIND_PUSH);
+    assert!(
+        push > stop && stop.is_some(),
+        "the push falls in the liveness phase"
+    );
+}
+
+#[test]
+fn a_lease_expiry_at_the_store_time_moves_the_clock_past_it() {
+    let lease = tod_core::verbs::LEASE_TERM_MS;
+    let scenario = Scenario {
+        profile: Profile {
+            drawn_crashes: false,
+            ..profile(&[])
+        },
+        // The wait deadline and lease expiry are one millisecond apart.
+        ..scenario(vec![vec![pump(), keeper(lease - 1)]], one_arrival())
+    };
+    let report = run(scenario, CASE, 0, Oracle::Off);
+    passed(&report);
+    let expiry = super::STORE_START.as_millis() + lease;
+    assert_eq!(
+        clock_moves(&report),
+        [expiry, expiry + 1],
+        "{}",
+        report.line()
+    );
+}
+
+#[test]
+fn the_liveness_clock_skips_a_finished_task_s_expiry_and_the_staleness_bounds() {
+    let stored = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&stored);
+    let mut finished = false;
+    let finisher = holder(move |ctx, event, lease| {
+        if finished {
+            return None;
+        }
+        finished = true;
+        let step = Step::new(vec![event], Vec::new(), Vec::new(), StepEnd::Finish);
+        let verb = Verb::CommitStep {
+            handled: vec![event],
+            waits: Vec::new(),
+            destinations: Vec::new(),
+        };
+        let result = ctx.call(verb, Some(&lease), |kernel| {
+            kernel.commit_step(&lease, step)
+        });
+        let store = ctx.world().host().record_store();
+        let held = store.get(&tod_core::records::Key::Task(lease.task));
+        if let Ok(Some(row)) = held
+            && let tod_core::ports::record_store::Record::Task(task) = row.record()
+        {
+            *hold(&seen, "stored") = Some((task.state, task.lease_expires_at));
+        }
+        Some(taken(result))
+    });
+    let scenario = Scenario {
+        profile: Profile {
+            drawn_crashes: false,
+            ..profile(&[])
+        },
+        ..scenario(vec![vec![pump(), finisher]], one_arrival())
+    };
+    let report = run(scenario, CASE, 0, Oracle::Off);
+    passed(&report);
+    let (state, expiry) = hold(&stored, "stored").expect("the task was finished");
+    assert_eq!(state, tod_core::records::TaskState::Done);
+    assert!(
+        expiry.is_some_and(|at| at > super::STORE_START),
+        "the finished task stores a later lease expiry"
+    );
+    assert_eq!(clock_moves(&report), Vec::<u64>::new(), "{}", report.line());
+}
+
+#[test]
+fn a_role_step_that_fails_in_the_liveness_phase_ends_it_with_no_verdict() {
+    let failing = script(|ctx| {
+        if ctx.phase() == Phase::Fault {
+            return Ok(Did::Idle);
+        }
+        Err(crate::report::Failure {
+            id: FailureId::UnclassifiedError,
+            detail: "the last slot's failure".to_owned(),
+        })
+    });
+    let slots = vec![vec![pump()], vec![failing]];
+    let report = run(scenario(slots, one_arrival()), CASE, 0, Oracle::On);
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("the role step fails the run");
+    assert_eq!(failure.id, FailureId::UnclassifiedError);
+    assert!(
+        report.premises.keys().all(|name| !name.starts_with("end_")),
+        "no end condition runs after the failure: {:?}",
+        report.premises
+    );
+}
+
+#[test]
+fn an_end_condition_fails_a_run_that_ends_below_its_bound() {
+    let reports = [Oracle::On, Oracle::Off].map(|oracle| {
+        let idle = script(|_| Ok(Did::Idle));
+        run(scenario(vec![vec![idle]], one_arrival()), CASE, 0, oracle)
+    });
+    let failure = reports[0]
+        .failure
+        .as_ref()
+        .expect("the end condition fails");
+    assert_eq!(
+        failure.id,
+        FailureId::End {
+            name: "end_intake".to_owned(),
+            clauses: vec!["I1.e".to_owned()],
+        },
+        "{}",
+        failure.detail
+    );
+    passed(&reports[1]);
+}
+
+/// One step of a slot as `witnessing` saw it: its worker, its phase, and in the liveness phase whether its
+/// intake returned `Ok`.
+type Witnessed = Arc<Mutex<Vec<(tod_core::records::WorkerId, Phase, bool)>>>;
+
+/// Pumps, and records each fault-phase step's worker. In the liveness phase each worker first makes one intake
+/// of source 1 and records it in `seen`.
+fn witnessing(seen: Witnessed) -> Box<dyn Role> {
+    let mut pump = pump();
+    let mut done = Vec::new();
+    script(move |ctx| {
+        let worker = ctx.worker();
+        if ctx.phase() == Phase::Fault {
+            hold(&seen, "seen").push((worker, Phase::Fault, true));
+            return pump.step(ctx);
+        }
+        if done.contains(&worker) {
+            return pump.step(ctx);
+        }
+        done.push(worker);
+        let polled = ctx.call(Verb::Intake(source(1)), None, |kernel| {
+            kernel.intake(&source(1), 1)
+        });
+        hold(&seen, "seen").push((worker, Phase::Liveness, polled.is_ok()));
+        taken(polled.map(|_| ())).map(|_| Did::Acted)
+    })
+}
+
+/// The slot of the first refill at or after the fault plan's stop in `report`'s trace.
+fn refilled_at_the_stop(report: &Report) -> Option<u16> {
+    let records = report.trace.records();
+    let stop = records.iter().position(|d| d.kind == KIND_STOP)?;
+    let refill = records[stop..].iter().find(|d| d.kind == KIND_REFILL)?;
+    Some(refill.slot)
+}
+
+#[test]
+fn a_slot_crashed_at_the_fault_bound_is_refilled_at_the_stop_and_works_in_the_liveness_phase() {
+    let busy = || {
+        (0..110).map(|at| Push {
+            source: 0,
+            ready: Box::new(|_| true),
+            content: Box::new(move |_| arrival(&format!("k{at}"))),
+        })
+    };
+    let case = |seed| {
+        let seen: [Witnessed; 2] = [Arc::default(), Arc::default()];
+        let slots = seen.iter().map(|seen| vec![witnessing(Arc::clone(seen))]);
+        let report = run(
+            scenario(slots.collect(), busy().collect()),
+            CASE,
+            seed,
+            Oracle::On,
+        );
+        (report, seen.map(|seen| hold(&seen, "seen").clone()))
+    };
+    // Seed 93 is the first of seeds 0 to 3999 whose fault phase ends at its bound with a slot crashed.
+    let seed = 93;
+    let (report, seen) = case(seed);
+    passed(&report);
+    assert!(
+        report.fault_calls >= super::FAULT_BOUND,
+        "{}",
+        report.line()
+    );
+    let slot =
+        refilled_at_the_stop(&report).expect("seed 93 leaves a slot crashed at the fault bound");
+    let steps = &seen[usize::from(slot)];
+    let crashed = steps
+        .iter()
+        .rev()
+        .find(|(_, phase, _)| *phase == Phase::Fault)
+        .map(|(worker, ..)| *worker)
+        .expect("the slot stepped in the fault phase");
+    assert!(
+        steps
+            .iter()
+            .any(|(worker, phase, ok)| *phase == Phase::Liveness && *ok && *worker != crashed),
+        "seed {seed}: slot {slot}'s new worker completes a call in the liveness phase: {steps:?}"
+    );
+}
+
+#[test]
+fn one_arrival_on_each_of_two_sources_held_until_the_liveness_phase_passes_below_the_bound() {
+    let pushes = (0..2)
+        .map(|source| Push {
+            source,
+            ready: Box::new(|_| true),
+            content: Box::new(move |_| arrival(&format!("k{source}"))),
+        })
+        .collect();
+    let report = run(
+        scenario(vec![vec![held_pump(2..=2)]], pushes),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    passed(&report);
+    assert_eq!(
+        report.liveness_calls, 28,
+        "one lone intake of 14 port calls on each source"
+    );
+    assert_eq!(report.premises.get("end_intake"), Some(&2));
+}
+
+#[test]
+fn a_role_after_one_that_idles_at_the_bound_is_not_entered() {
+    let entered = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&entered);
+    let calling = script(|ctx| {
+        if ctx.phase() == Phase::Fault {
+            return Ok(Did::Idle);
+        }
+        let polled = ctx.call(Verb::Intake(source(1)), None, |kernel| {
+            for _ in 0..1_000 {
+                kernel.intake(&source(1), 1)?;
+            }
+            Ok(())
+        });
+        let _ = polled;
+        Ok(Did::Idle)
+    });
+    let sibling = script(move |ctx| {
+        if ctx.phase() == Phase::Liveness {
+            seen.store(true, Ordering::Relaxed);
+        }
+        Ok(Did::Idle)
+    });
+    let report = run(
+        scenario(vec![vec![calling, sibling]], arrivals(2)),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    let failure = report.failure.as_ref().expect("the bound fails the run");
+    assert_eq!(failure.id, FailureId::LivenessBound, "{}", failure.detail);
+    assert!(
+        !entered.load(Ordering::Relaxed),
+        "the sibling role is not entered"
+    );
+}
+
+#[test]
+fn a_push_by_a_later_slot_with_no_commit_starts_another_round() {
+    let mut pushed = false;
+    let direct = script(move |ctx| {
+        if ctx.phase() == Phase::Fault || pushed {
+            return Ok(Did::Idle);
+        }
+        pushed = true;
+        ctx.world().push(0, arrival("direct"));
+        Ok(Did::Acted)
+    });
+    let report = run(
+        scenario(vec![vec![pump()], vec![direct]], Vec::new()),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    passed(&report);
+    assert_eq!(
+        report.premises.get("end_intake"),
+        Some(&1),
+        "the earlier slot stores the push"
+    );
+}
+
+#[test]
+fn an_arrival_that_the_last_idle_step_readies_is_pushed_by_the_closing_sweep() {
+    let ready = Arc::new(AtomicBool::new(false));
+    let opened = Arc::clone(&ready);
+    let opener = script(move |ctx| {
+        if ctx.phase() == Phase::Liveness {
+            opened.store(true, Ordering::Relaxed);
+        }
+        Ok(Did::Idle)
+    });
+    let pushes = vec![Push {
+        source: 0,
+        ready: Box::new(move |view| view.in_flight.is_empty() && ready.load(Ordering::Relaxed)),
+        content: Box::new(|_| arrival("closing")),
+    }];
+    let report = run(
+        scenario(vec![vec![pump()], vec![opener]], pushes),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    passed(&report);
+    assert_eq!(report.premises.get("end_intake"), Some(&1));
+    let records = report.trace.records();
+    let stop = records.iter().position(|d| d.kind == KIND_STOP);
+    let push = records
+        .iter()
+        .position(|d| d.kind == KIND_PUSH && d.value == 0);
+    assert!(
+        stop.is_some() && push > stop,
+        "the push falls in the liveness phase"
+    );
+}
+
+/// Acts with no port call for `silent` liveness steps, then probes source 1 once and idles; in the fault phase
+/// it idles. `probed` records whether the probe answered.
+fn silent_then_probe(silent: u32, probed: Arc<AtomicBool>) -> Box<dyn Role> {
+    let mut steps = 0_u32;
+    script(move |ctx| {
+        if ctx.phase() == Phase::Fault || steps > silent {
+            return Ok(Did::Idle);
+        }
+        steps += 1;
+        if steps <= silent {
+            return Ok(Did::Acted);
+        }
+        let answered = ctx.probe(&source(1));
+        probed.store(answered.is_ok(), Ordering::Relaxed);
+        Ok(Did::Idle)
+    })
+}
+
+#[test]
+fn a_step_that_reaches_the_bound_and_idles_fails_with_liveness_bound() {
+    let probed = Arc::new(AtomicBool::new(false));
+    let control = run(
+        scenario(
+            vec![vec![silent_then_probe(0, Arc::clone(&probed))]],
+            Vec::new(),
+        ),
+        CASE,
+        0,
+        Oracle::Off,
+    );
+    passed(&control);
+    assert!(probed.load(Ordering::Relaxed));
+    let probe = control.liveness_calls;
+    assert!(probe > 0 && probe < 24, "a probe's port calls: {probe}");
+    for oracle in [Oracle::On, Oracle::Off] {
+        let probed = Arc::new(AtomicBool::new(false));
+        let role = silent_then_probe(24 - probe, Arc::clone(&probed));
+        let report = run(scenario(vec![vec![role]], Vec::new()), CASE, 0, oracle);
+        let failure = report.failure.as_ref().expect("the bound fails the run");
+        assert_eq!(
+            failure.id,
+            FailureId::LivenessBound,
+            "{oracle:?}: {}",
+            failure.detail
+        );
+        assert!(
+            probed.load(Ordering::Relaxed),
+            "the last call within the bound answered"
+        );
+        assert_eq!(report.liveness_calls, probe, "no call past the bound");
+    }
+}
+
+#[test]
+fn the_liveness_clock_skips_a_cancelled_task_s_expiry() {
+    let stored = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&stored);
+    let mut cancelled = false;
+    let canceller = holder(move |ctx, _, lease| {
+        if cancelled {
+            return None;
+        }
+        cancelled = true;
+        let verb = Verb::CancelTask(lease.task);
+        let result = ctx.call(verb, None, |kernel| kernel.cancel_task(lease.task));
+        let store = ctx.world().host().record_store();
+        let held = store.get(&tod_core::records::Key::Task(lease.task));
+        if let Ok(Some(row)) = held
+            && let tod_core::ports::record_store::Record::Task(task) = row.record()
+        {
+            *hold(&seen, "stored") = Some((task.state, task.lease_expires_at));
+        }
+        Some(taken(result))
+    });
+    let scenario = Scenario {
+        profile: Profile {
+            drawn_crashes: false,
+            ..profile(&[])
+        },
+        ..scenario(vec![vec![pump(), canceller]], one_arrival())
+    };
+    let report = run(scenario, CASE, 0, Oracle::Off);
+    passed(&report);
+    let (state, expiry) = hold(&stored, "stored").expect("the task was cancelled");
+    assert_eq!(state, tod_core::records::TaskState::Cancelled);
+    assert!(
+        expiry.is_some_and(|at| at > super::STORE_START),
+        "the cancelled task stores a later lease expiry"
+    );
+    assert_eq!(clock_moves(&report), Vec::<u64>::new(), "{}", report.line());
+}
+
+/// A verb that keeps calling a port inside the fault phase reaches the run's cap of port calls: the run fails
+/// with `liveness-bound`, the cap's call reaches no adapter, and the report counts exactly the cap's calls.
+#[test]
+fn a_verb_that_keeps_calling_a_port_ends_the_run_at_its_cap() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let calling = script(|ctx| {
+            let polled = ctx.call(Verb::Intake(source(1)), None, |kernel| {
+                for _ in 0..10_000 {
+                    let _ = kernel.intake(&source(1), 1);
+                }
+                Ok(())
+            });
+            taken(polled).map(|_| Did::Acted)
+        });
+        let report = run(scenario(vec![vec![calling]], arrivals(2)), CASE, 0, oracle);
+        let failure = report.failure.as_ref().expect("the cap fails the run");
+        assert_eq!(failure.id, FailureId::LivenessBound, "{}", failure.detail);
+        assert!(
+            failure.detail.contains("cap of 1200 port calls"),
+            "{}",
+            failure.detail
+        );
+        let calls = report.fault_calls + report.liveness_calls;
+        assert_eq!(calls, crate::liveness::RUN_BOUND, "{}", report.line());
+        assert_eq!(
+            report.liveness_calls, 0,
+            "the cap ends the fault phase's verb"
+        );
+    }
 }

@@ -61,7 +61,6 @@ pub fn scenario(plan: &TaskPlan, profile: Profile) -> Scenario {
 }
 
 /// Runs case `case` at `seed` over the plan that `shape` draws.
-#[must_use]
 pub fn run_shape(shape: &Shape, case: &'static str, seed: u64, oracle: Oracle) -> Report {
     let plan = TaskPlan::new(shape, case, seed);
     run(scenario(&plan, shape.profile), case, seed, oracle)
