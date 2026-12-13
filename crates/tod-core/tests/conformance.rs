@@ -2440,11 +2440,27 @@ mod conformance {
                         "the id stayed free"
                     );
                     assert_eq!(made.load(Ordering::SeqCst), 1, "the retry made one peer");
+                    assert_eq!(runner.poll(run), Ok(first_request()), "the peer asks");
                     runner.fail_next(FailedCall::SubmitDropped, kind);
                     assert_eq!(
                         runner.submit(run, task(1)).map_err(|error| error.kind()),
                         Err(kind),
                         "a submission under an accepted id uses up the armed drop"
+                    );
+                    assert_eq!(
+                        runner.poll(run),
+                        Ok(first_request()),
+                        "the drop left the accepted run's request outstanding, equal"
+                    );
+                    assert_eq!(
+                        runner.answer(run, 1, RunReply::Correlation(run)),
+                        Ok(()),
+                        "the answer to the request is accepted behind the drop"
+                    );
+                    assert_eq!(
+                        runner.poll(run),
+                        Ok(RunPoll::Idle),
+                        "the run lives behind its answer"
                     );
                     assert_eq!(
                         runner.submit(run, task(1)),
