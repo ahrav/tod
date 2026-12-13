@@ -165,6 +165,8 @@ struct WatchedSandbox {
     inner: Arc<dyn Sandbox>,
     commands: Mutex<Vec<(Instance, CorrelationId, Vec<u8>)>>,
     logs: Mutex<usize>,
+    served: Mutex<Vec<Vec<u8>>>,
+    during_log: Mutex<Option<Hook>>,
     unknown: Mutex<Option<CorrelationId>>,
     log_fault: Mutex<Option<PortErrorKind>>,
     log_fired: Mutex<Vec<PortErrorKind>>,
@@ -177,6 +179,8 @@ impl WatchedSandbox {
             inner,
             commands: Mutex::new(Vec::new()),
             logs: Mutex::new(0),
+            served: Mutex::new(Vec::new()),
+            during_log: Mutex::new(None),
             unknown: Mutex::new(None),
             log_fault: Mutex::new(None),
             log_fired: Mutex::new(Vec::new()),
@@ -197,6 +201,16 @@ impl WatchedSandbox {
 
     fn logs(&self) -> usize {
         *locked(&self.logs)
+    }
+
+    /// `served` returns bytes from successful `inner.log` results in recording order.
+    fn served(&self) -> Vec<Vec<u8>> {
+        locked(&self.served).clone()
+    }
+
+    /// The queued hook runs once after a call reaches `inner.log` and returns, whether it succeeds or fails.
+    fn during_log(&self, hook: impl FnOnce() + Send + 'static) {
+        *locked(&self.during_log) = Some(Box::new(hook));
     }
 
     fn read_unknown(&self, job: CorrelationId) {
@@ -233,7 +247,15 @@ impl Sandbox for WatchedSandbox {
             locked(&self.log_fired).push(kind);
             return Err(PortError::new(kind, "the log read failed as armed"));
         }
-        self.inner.log(job, from, max)
+        let answer = self.inner.log(job, from, max);
+        if let Ok(log) = &answer {
+            locked(&self.served).push(log.bytes.clone());
+        }
+        let hook = locked(&self.during_log).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        answer
     }
 
     fn recovery(&self, kind: ResourceKind) -> Recovery {
@@ -2698,21 +2720,81 @@ fn grant_legs(label: &str) {
     }
 }
 
-#[test]
-fn job_log_fails_closed_if_the_task_cannot_be_revalidated() {
-    let world = World::new("job_log_fails_closed_if_the_task_cannot_be_revalidated");
-    let lease = world.leased();
-    let job = world.call(&lease, &world.input(8));
-    let gets = world.gets.clone();
-    let key = Key::Task(lease.task);
+/// `job_log` rereads the task after the sandbox serves the bytes and returns `Unavailable` if that read reports
+/// `Unavailable`. A peer's rewrite of the task row during the log read starts a second attempt.
+fn revalidation_legs(label: &str) {
+    let (world, lease, job, bytes) = logged(label);
+    let (gets, key) = (world.gets.clone(), Key::Task(lease.task));
     world.store.after_get(key.clone(), move || {
         gets.fail_next_get(key, PortErrorKind::Unavailable)
     });
+    world.refused(KernelError::Unavailable, || {
+        world.kernel.job_log(&lease, job, 0, 8)
+    });
     assert_eq!(
-        world.kernel.job_log(&lease, job, 0, 0),
-        Err(KernelError::Unavailable)
+        locked(&world.gets.fired).len(),
+        1,
+        "the task's second read failed"
     );
-    assert_eq!(locked(&world.gets.fired).len(), 1);
+    assert_eq!(
+        world.sandbox.served(),
+        [bytes[..8].to_vec()],
+        "the sandbox served the bytes ahead of the failed read"
+    );
+
+    let (world, lease, job, bytes) = logged(label);
+    let (moved, observer) = (Arc::new(Mutex::new(None)), world.rig.worker_store());
+    let (kept, write) = (moved.clone(), rewrite(&world.rig, lease.task, |_| {}));
+    world.sandbox.during_log(move || {
+        write();
+        *locked(&kept) = Some(snapshot(&observer));
+    });
+    let commits = world.caller().commits();
+    let read = world.kernel.job_log(&lease, job, 0, 8);
+    assert_eq!(
+        read.map(|log| log.bytes),
+        Ok(bytes[..8].to_vec()),
+        "the second attempt serves the bytes"
+    );
+    assert_eq!(
+        world.sandbox.served().len(),
+        2,
+        "a moved task row discards the first read"
+    );
+    let handed = locked(&moved).take();
+    assert_eq!(
+        Some(snapshot(world.observer())),
+        handed,
+        "the read writes no row behind the peer's write"
+    );
+    assert_eq!(
+        world.caller().commits(),
+        commits,
+        "the read commits nothing"
+    );
+
+    let (world, lease, job, bytes) = logged(label);
+    let (peer, observer) = (world.rig.other_worker(), world.rig.worker_store());
+    let (handoff, task) = (Handoff::new(), lease.task);
+    let handed = handoff.clone();
+    world.sandbox.during_log(move || {
+        assert_eq!(peer.cancel_task(task), Ok(()), "the host cancels the task");
+        handed.hand(&observer);
+    });
+    let destination = &world.rig.destination;
+    assert_refused_after_hook(
+        world.observer(),
+        world.caller(),
+        destination,
+        &handoff,
+        KernelError::TaskCancelled,
+        || world.kernel.job_log(&lease, job, 0, 8),
+    );
+    assert_eq!(
+        world.sandbox.served(),
+        [bytes[..8].to_vec()],
+        "the one read's bytes are discarded"
+    );
 }
 
 #[test]
@@ -2833,6 +2915,11 @@ mod acceptance {
         #[test]
         fn job_log_requires_an_effective_read_grant() {
             grant_legs("job_log_requires_an_effective_read_grant");
+        }
+
+        #[test]
+        fn job_log_fails_closed_if_the_task_cannot_be_revalidated() {
+            revalidation_legs("job_log_fails_closed_if_the_task_cannot_be_revalidated");
         }
     }
 }
