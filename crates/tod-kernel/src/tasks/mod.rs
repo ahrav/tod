@@ -261,8 +261,11 @@ impl Kernel {
                 transaction = transaction.check(key, Expect::Version(expect));
             }
         } else {
+            let mut stored = Vec::new();
             for (id, request) in requests {
-                let current = self.stored_operation(id)?;
+                stored.push((request, self.stored_operation(&task, id)?));
+            }
+            for (request, current) in stored {
                 if let Some((operation, expect)) = self.plan_effect(&task, request, current)? {
                     transaction = transaction.put(Record::Operation(operation), expect);
                 }

@@ -10,10 +10,11 @@ use tod_core::ports::record_store::{
     CommitError, InMemoryRecordStore, PageLimit, Record, RecordKind, RecordStore, TRANSACTION_BOUND,
 };
 use tod_core::records::{
-    Alert, Authority, Budget, CompartmentId, ContentHash, Cost, DeliveryId, DeliveryKey,
-    EffectKind, Event, EventId, EventKind, EventStatus, FencingToken, GoalVersion, Key, Note,
-    NoteId, OperationId, OperationState, PENDING_AFTER_MS, RunId, Scope, ScopeId, Serves,
-    SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    Alert, Alias, AliasSet, Authority, Budget, CompartmentId, ContentHash, Cost, DeliveryId,
+    DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus, FencingToken, GoalVersion,
+    Key, Note, NoteId, OperationId, OperationState, PENDING_AFTER_MS, Purpose, RunId, Scope,
+    ScopeId, ScopeName, ScopeState, Serves, SourceCursor, SourceId, Task, TaskId, TaskState,
+    Timestamp, WaitState, WorkerId,
 };
 use tod_core::trace::{TraceContext, TraceLabel, TracePayload};
 use tod_core::verbs::{EffectRequest, HealthState, Lease, Settlement, Step, StepEnd};
@@ -42,7 +43,7 @@ struct CountedBlobs {
     inner: Arc<dyn BlobStore>,
     puts: AtomicUsize,
     fail_at: AtomicUsize,
-    after_get: Mutex<Option<Hook>>,
+    before_get: Mutex<Option<Hook>>,
 }
 
 impl BlobStore for CountedBlobs {
@@ -62,11 +63,11 @@ impl BlobStore for CountedBlobs {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
-        let bytes = self.inner.get(compartment, hash)?;
-        if let Some(hook) = locked(&self.after_get).take() {
+        let hook = locked(&self.before_get).take();
+        if let Some(hook) = hook {
             hook();
         }
-        Ok(bytes)
+        self.inner.get(compartment, hash)
     }
 }
 
@@ -91,7 +92,7 @@ impl World {
             inner: ports.blob_store.clone(),
             puts: AtomicUsize::new(0),
             fail_at: AtomicUsize::new(0),
-            after_get: Mutex::default(),
+            before_get: Mutex::new(None),
         });
         ports.entropy = entropy.clone();
         ports.blob_store = blobs.clone();
@@ -123,6 +124,10 @@ impl World {
 
     fn puts(&self) -> usize {
         self.blobs.puts.load(Ordering::SeqCst)
+    }
+
+    fn before_blob_get(&self, hook: impl FnOnce() + Send + 'static) {
+        *locked(&self.blobs.before_get) = Some(Box::new(hook));
     }
 
     fn now(&self) -> Timestamp {
@@ -326,6 +331,36 @@ impl World {
         });
     }
 
+    #[track_caller]
+    fn held_unbound(&self, event: EventId, label: &str) {
+        let (row, rows) = (self.event_row(event), support::snapshot(self.observer()));
+        let (draws, commits) = (self.draws(), self.caller().commits());
+        assert_eq!(self.kernel().bind(event), Ok(None), "{label}");
+        assert_eq!(self.event_row(event), row, "{label}: the event stays");
+        assert_eq!(
+            support::snapshot(self.observer()),
+            rows,
+            "{label}: no row moves"
+        );
+        assert_eq!(self.draws(), draws, "{label}: a paused bind draws nothing");
+        assert_eq!(self.caller().commits(), commits, "{label}: no commit");
+    }
+
+    #[track_caller]
+    fn unwritten<T>(&self, label: &str, call: impl FnOnce() -> T) -> T {
+        let before = (support::snapshot(self.observer()), self.caller().commits());
+        let log = self.rig.destination.log();
+        let answer = call();
+        let after = (support::snapshot(self.observer()), self.caller().commits());
+        assert_eq!(after, before, "{label}: no row moves and no commit");
+        assert_eq!(
+            self.rig.destination.log(),
+            log,
+            "{label}: no destination call"
+        );
+        answer
+    }
+
     fn raise(&self) -> Vec<NoteId> {
         self.kernel().raise_alerts(&self.rig.source).unwrap()
     }
@@ -413,14 +448,22 @@ struct Script {
     payloads: [String; 4],
 }
 
+/// Each `reads` entry pairs a verb with its scope-row read counts in `[ScopeId::STORE, world.rig.scope]` order,
+/// counted since the preceding answer, or since the initial `pause_reads()` sample for the first. `pinned` holds
+/// the paused scope's row and version as the pause wrote them.
+struct Told {
+    answers: Vec<String>,
+    reads: Vec<(String, [usize; 2])>,
+    pinned: Option<(Scope, u64)>,
+}
+
 /// Runs `script` on tasks that the fixture commits and returns each call's answer in `Debug` form, in call
 /// order. One operation is marked by a handle killed after the mark's commit; then `pause` is committed, and
 /// every later call runs under it. The later calls hold no creating `bind` and no `dispatch`.
-fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Vec<String> {
+fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
     let kernel = world.kernel();
     let (scope, source) = (world.rig.scope, world.rig.source.clone());
-    let mut answers = Vec::new();
-    let mut say = |verb: &str, answer: String| answers.push(format!("{verb}: {answer}"));
+    let (mut answers, mut reads) = (Vec::new(), Vec::new());
     let task = world.task_in(scope);
     let first = kernel.claim(task).expect("a lease before the pause");
     let effect = world.effect("held", &script.payloads[0]);
@@ -435,9 +478,18 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Vec<St
     assert_eq!(killer.dispatch(&first, held), Err(KernelError::Unavailable));
     assert_eq!(world.rig.operation(held).state, OperationState::Dispatched);
     assert_eq!(kernel.cancel_task(task), Ok(()));
-    if let Some(held) = pause {
+    let pinned = pause.and_then(|held| {
         world.pause(held);
-    }
+        world.scope(held)
+    });
+    let pause_reads = || [ScopeId::STORE, scope].map(|id| world.store.reads(&Key::Scope(id)));
+    let mut last = pause_reads();
+    let mut say = |verb: &str, answer: String| {
+        let now = pause_reads();
+        reads.push((verb.to_owned(), [0, 1].map(|n| now[n] - last[n])));
+        last = now;
+        answers.push(format!("{verb}: {answer}"));
+    };
 
     let task = world.task_in(scope);
     let work = kernel.next_work(PageLimit::MAX);
@@ -524,7 +576,11 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Vec<St
     let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
     let finished = kernel.commit_step(&other.expect("a third lease"), finish);
     say("a finishing step", format!("{finished:?}"));
-    answers
+    Told {
+        answers,
+        reads,
+        pinned,
+    }
 }
 
 mod acceptance {
@@ -634,7 +690,7 @@ mod acceptance {
             world.pause(ScopeId::STORE);
             for (scope, key) in [(under, "below again"), (ScopeId::STORE, "in again")] {
                 let event = world.event_in(scope, key);
-                assert_eq!(world.kernel().bind(event), Ok(None), "{key}");
+                world.held_unbound(event, key);
             }
 
             for shape in ["an absent parent", "a cycle", "an ill-formed scope"] {
@@ -660,11 +716,11 @@ mod acceptance {
                 );
                 world.pause(ScopeId::STORE);
                 let event = world.event_in(leaf, "under the store's pause");
-                assert_eq!(world.kernel().bind(event), Ok(None), "{shape}");
+                world.held_unbound(event, shape);
             }
 
             type Edit = fn(&mut Scope, ScopeId);
-            let foreign: [(&str, Edit); 7] = [
+            let foreign: [(&str, Edit); 11] = [
                 ("parent", |row, root| row.parent = Some(root)),
                 ("goal version", |row, _| {
                     row.goal_version = GoalVersion::INITIAL.successor().unwrap();
@@ -682,6 +738,14 @@ mod acceptance {
                 ("compartment", |row, root| {
                     row.compartment = CompartmentId::of(root);
                 }),
+                ("name", |row, _| row.name = ScopeName::new("store").unwrap()),
+                ("alias", |row, _| {
+                    row.aliases = AliasSet::new([Alias::new("store").unwrap()]).unwrap();
+                }),
+                ("purpose", |row, _| {
+                    row.purpose = Some(Purpose::new("Hold the store's pause.").unwrap());
+                }),
+                ("state", |row, _| row.state = ScopeState::Archived),
             ];
             for (field, edit) in foreign {
                 for paused in [false, true] {
@@ -954,11 +1018,10 @@ mod acceptance {
             world.store.before_commit(world.pause_hook(ScopeId::STORE));
             let log = world.rig.destination.log().len();
             let attempts = world.store.commit_attempts().len();
-            let rule = "a send again whose mark conflicts after its lookup answers Contended";
             assert_eq!(
                 world.kernel().dispatch(&lease, operation),
                 Err(KernelError::Contended),
-                "{rule}"
+                "a send again whose mark a pause fails behind its lookup answers Contended"
             );
             assert_eq!(world.store.ran().before_commit, 1, "the hook fired");
             assert_eq!(
@@ -973,16 +1036,13 @@ mod acceptance {
                 .collect();
             assert_eq!(verbs, ["lookup"], "one lookup and no delivery");
             let attempts = world.store.commit_attempts().len();
-            let rule = "the next dispatch reads the pause and answers the denial before any destination call";
+            world.refused(&lease, operation);
             assert_eq!(
-                world.kernel().dispatch(&lease, operation),
-                Err(PUBLISH),
-                "{rule}"
+                world.store.commit_attempts().len(),
+                attempts,
+                "the next call answers the denial and tries no commit"
             );
-            assert_eq!(world.store.commit_attempts().len(), attempts, "{rule}");
-            assert_eq!(world.operation(operation), before, "{rule}");
-            let verbs = world.rig.destination.log()[log..].len();
-            assert_eq!(verbs, 1, "{rule}");
+            assert_eq!(world.operation(operation), before, "no mark is stored");
 
             for (resumes, payload) in [false, true].into_iter().zip(rechecked) {
                 let world = World::new();
@@ -1004,19 +1064,36 @@ mod acceptance {
                 }
                 let peer = world.paused_scope(ScopeId::STORE, (!resumes).then(|| world.now()));
                 let put = peer_put(&world.rig, Record::Scope(peer));
-                let handed = Arc::new(Mutex::new(None));
-                let (into, reader) = (handed.clone(), world.rig.worker_store());
+                let handoff = Handoff::new();
+                let (hand, watch) = (handoff.clone(), world.rig.worker_store());
                 world.store.after_get(Key::Scope(ScopeId::STORE), move || {
                     put();
-                    *locked(&into) = Some(snapshot(&reader));
+                    hand.hand(&watch);
                 });
                 let before = world.operation(operation);
                 let log = world.rig.destination.log().len();
-                let tried = (
-                    world.caller().commits(),
-                    world.store.commit_attempts().len(),
-                );
-                let sent = world.kernel().dispatch(&lease, operation);
+                let tried = world.store.commit_attempts().len();
+                let sent = if resumes {
+                    world.kernel().dispatch(&lease, operation)
+                } else {
+                    let mut answer = None;
+                    let (observer, caller) = (world.observer(), world.caller());
+                    let call = || {
+                        let sent = world.kernel().dispatch(&lease, operation);
+                        answer = Some(sent.clone());
+                        sent
+                    };
+                    let destination = &world.rig.destination;
+                    assert_refused_after_hook(
+                        observer,
+                        caller,
+                        destination,
+                        &handoff,
+                        PUBLISH,
+                        call,
+                    );
+                    answer.expect("the dispatch ran")
+                };
                 assert_eq!(world.store.ran().after_get, 1, "{resumes}: the hook fired");
                 let calls = world.rig.destination.log()[log..].to_vec();
                 if resumes {
@@ -1031,14 +1108,8 @@ mod acceptance {
                     assert_eq!(sent, Err(PUBLISH), "a pause before the recheck");
                     assert_eq!(world.operation(operation), before);
                     assert!(calls.is_empty(), "no lookup: {calls:?}");
-                    let rule = "a denial behind the recheck writes no row and attempts no commit";
-                    let rows = Some(snapshot(world.observer()));
-                    assert_eq!(rows, locked(&handed).take(), "{rule}");
-                    let now = (
-                        world.caller().commits(),
-                        world.store.commit_attempts().len(),
-                    );
-                    assert_eq!(now, tried, "{rule}");
+                    let rule = "a denial behind the recheck attempts no commit";
+                    assert_eq!(world.store.commit_attempts().len(), tried, "{rule}");
                 }
             }
 
@@ -1190,18 +1261,24 @@ mod acceptance {
             assert_eq!(world.kernel().reconcile(looked), confirmed);
             assert_eq!(world.kernel().cancel_task(c.task), Ok(()));
             assert_eq!(world.rig.task(c.task).0.state, TaskState::Cancelled);
-            let answer = world.kernel().dispatch(&c, cancelled);
+            let answer = world.unwritten("a cancelled task", || {
+                world.kernel().dispatch(&c, cancelled)
+            });
             assert_eq!(answer, Err(KernelError::TaskCancelled));
-            let answer = world.kernel().dispatch(&stale, stale_op);
+            let answer = world.unwritten("a stale lease", || {
+                world.kernel().dispatch(&stale, stale_op)
+            });
             assert_eq!(answer, Err(KernelError::LeaseLost));
-            assert_eq!(
-                world.kernel().dispatch(&a, looked),
-                confirmed,
-                "a settled operation"
-            );
-            let answer = world.kernel().dispatch(&u, unknown);
+            let answer = world.unwritten("a settled operation", || {
+                world.kernel().dispatch(&a, looked)
+            });
+            assert_eq!(answer, confirmed, "a settled operation");
+            let answer = world.unwritten("an unknown outcome", || {
+                world.kernel().dispatch(&u, unknown)
+            });
             assert_eq!(answer, Err(KernelError::OutcomeUnknown));
-            let answer = world.kernel().dispatch(&u, failed);
+            let answer =
+                world.unwritten("a failed operation", || world.kernel().dispatch(&u, failed));
             assert_eq!(answer, Ok(OperationState::Failed));
 
             world.resume(ScopeId::STORE);
@@ -1286,6 +1363,12 @@ mod acceptance {
             assert_eq!(compared(&open), compared(&paused));
             let source = &open.rig.source;
             assert_eq!(open.cursor(source).position, paused.cursor(source).position);
+            let cursor = Key::SourceCursor(source.clone());
+            assert_eq!(
+                paused.rig.row(&cursor),
+                open.rig.row(&cursor),
+                "the paused store's cursor row is the open store's, each field and the version"
+            );
             let acked = |world: &World| world.rig.ports.intake().acked(source);
             assert_eq!(acked(&open), acked(&paused));
         }
@@ -1309,18 +1392,41 @@ mod acceptance {
             };
             let open = World::new();
             let told = other_verbs(&open, &script, None);
-            let refusal = told.iter().find(|answer| answer.contains("Err("));
+            let refusal = told.answers.iter().find(|answer| answer.contains("Err("));
             assert_eq!(refusal, None, "the open store answers every call");
             let confirmed = "the held write: Confirmed".to_owned();
-            assert!(told.contains(&confirmed), "{told:?}");
+            assert!(told.answers.contains(&confirmed), "{:?}", told.answers);
+            assert_eq!(told.reads.len(), told.answers.len());
+            // Only a creating bind and the dispatch mark consult the pause state.
+            for (verb, [store, _]) in &told.reads {
+                assert_eq!(*store, 0, "{verb} reads the store's scope row");
+            }
             for held in [ScopeId::STORE, open.rig.scope] {
                 let paused = World::new();
+                let under = other_verbs(&paused, &script, Some(held));
                 assert_eq!(
-                    other_verbs(&paused, &script, Some(held)),
-                    told,
+                    under.answers, told.answers,
                     "{held:?}: each answer under the pause"
                 );
+                assert_eq!(
+                    under.reads, told.reads,
+                    "{held:?}: each verb reads the store's scope row and the root's row as on the open store"
+                );
                 assert!(paused.scope(held).unwrap().0.paused_at.is_some());
+                let (mut fields, version) = paused.scope(held).unwrap();
+                assert_eq!(
+                    under.pinned,
+                    Some((fields.clone(), version)),
+                    "{held:?}: the paused row stands, each field and the version, as the pause wrote it"
+                );
+                fields.paused_at = None;
+                match open.scope(held) {
+                    Some((row, open_version)) => {
+                        assert_eq!(fields, row, "{held:?}: the fields beside paused_at");
+                        assert_eq!(version, open_version + 1, "{held:?}: the pause's one put");
+                    }
+                    None => assert_eq!(fields, Scope::store(fields.created_at), "{held:?}"),
+                }
                 assert_eq!(
                     state(&paused, held),
                     state(&open, held),
@@ -1830,11 +1936,86 @@ mod acceptance {
                 peer.intake(&hooked, 8).unwrap();
             });
             let puts = world.puts();
+            let attempts = world.store.commit_attempts().len();
             let raised = world.kernel().raise_alerts(&source);
             assert_eq!(raised, Ok(vec![]), "the checked cursor is not stale");
             assert_eq!(world.store.ran().after_get, 1, "the hook fired");
             assert!(world.notes().is_empty());
             assert_eq!(world.puts(), puts, "no text is put");
+            assert_eq!(
+                world.store.commit_attempts().len(),
+                attempts,
+                "the caller tries no commit"
+            );
+
+            // The source is stale under both bounds, but the peer's update changes which onset determines the
+            // note ID.
+            let world = World::new();
+            world.set_cursor(|cursor| cursor.stale_after_ms = 1 << 48);
+            world
+                .observer()
+                .set(Timestamp::from_millis(START + (1 << 49) + step));
+            let key = Key::SourceCursor(source.clone());
+            let mut lowered = world.cursor(&source);
+            lowered.stale_after_ms = threshold;
+            let peer = peer_put(&world.rig, Record::SourceCursor(lowered));
+            world.store.after_get(key.clone(), peer);
+            let (reads, commits) = (world.store.reads(&key), world.caller().commits());
+            let attempts = world.store.commit_attempts().len();
+            let due = world.stale_id(START + threshold);
+            let raised = world.kernel().raise_alerts(&source);
+            assert_eq!(
+                raised,
+                Ok(vec![due]),
+                "the source is stale at the lowered bound"
+            );
+            assert_eq!(world.store.ran().after_get, 1, "the hook fired");
+            assert_eq!(
+                world.store.reads(&key) - reads,
+                3,
+                "the first plan reads the cursor and its version again, and the second plan reads it"
+            );
+            assert_eq!(
+                world.store.commit_attempts()[attempts..],
+                [Ok(())],
+                "the second plan commits"
+            );
+            assert_eq!(world.caller().commits() - commits, 1);
+            assert_eq!(world.note_ids(), vec![due]);
+            assert_eq!(world.cursor(&source).stale_after_ms, threshold);
+
+            // When a peer sets `pending_after_ms` to `u64::MAX` after `raise_alerts` reads the cursor,
+            // `raise_alerts` preserves the peer's bound and raises only the stale note.
+            let world = World::new();
+            world.set_cursor(|cursor| cursor.pending_after_ms = 1 << 48);
+            world.take_in("late");
+            world.good_check();
+            let checked = world.now().as_millis();
+            world.advance((1 << 48) + 1);
+            let at = world.now();
+            let mut relaxed = world.cursor(&source);
+            relaxed.pending_after_ms = u64::MAX;
+            let key = Key::SourceCursor(source.clone());
+            let peer = peer_put(&world.rig, Record::SourceCursor(relaxed));
+            world.store.after_get(key, peer);
+            let (puts, commits) = (world.puts(), world.caller().commits());
+            let attempts = world.store.commit_attempts().len();
+            let stale = world.stale_id(checked + STALE_AFTER_MS);
+            let raised = world.kernel().raise_alerts(&source);
+            assert_eq!(raised, Ok(vec![stale]), "the stale note alone");
+            assert_eq!(world.store.ran().after_get, 1, "the hook fired");
+            assert_eq!(world.now(), at, "the clock stands across the call");
+            assert_eq!(world.puts() - puts, 1, "one text is put");
+            assert_eq!(
+                world.store.commit_attempts()[attempts..],
+                [Ok(())],
+                "the second plan commits once"
+            );
+            assert_eq!(world.caller().commits() - commits, 1, "one commit");
+            assert_eq!(world.note_ids(), vec![stale]);
+            let cursor = world.cursor(&source);
+            assert_eq!(cursor.pending_alert_at, None, "no old-work onset is stored");
+            assert_eq!(cursor.pending_after_ms, u64::MAX, "the peer's bound stands");
         }
 
         #[test]
@@ -2026,6 +2207,9 @@ mod acceptance {
             let payloads = [0, 1, 2].map(|n| format!("deep {n} {}", stream.draw()));
             let short = format!("short {}", stream.draw());
             let held = stream.index(62);
+            // The mark's leaf occupies `chain[60]`, so `stream.index(60)` selects an ancestor.
+            let ancestor = stream.index(60);
+            let grown = format!("grown {}", stream.draw());
             // `chain(n)` gives `n + 1` scopes with the root: bind takes 61 and refuses 62.
             for (depth, binds) in [(60, true), (61, false)] {
                 let world = World::new();
@@ -2043,12 +2227,12 @@ mod acceptance {
                     assert_eq!(world.draws(), draws, "the refused bind draws nothing");
                     world.pause(ScopeId::STORE);
                     let draws = world.draws();
-                    assert_eq!(world.kernel().bind(event), Ok(None), "the pause wins");
-                    assert_eq!(world.draws(), draws, "a paused deep chain draws nothing");
+                    world.held_unbound(event, "the store's pause wins over the size");
                     world.resume(ScopeId::STORE);
-                    world.pause(chain[held]);
                     let bound = world.kernel().bind(event);
-                    assert_eq!(bound, Ok(None), "a chain scope's pause wins");
+                    assert_eq!(bound, Err(KernelError::TooLarge), "the store resumed");
+                    world.pause(chain[held]);
+                    world.held_unbound(event, "a chain scope's pause wins over the size");
                     assert_eq!(world.draws(), draws);
                     world.resume(chain[held]);
                     let bound = world.kernel().bind(event);
@@ -2088,30 +2272,25 @@ mod acceptance {
                     assert_eq!(sent, Err(KernelError::TooLarge), "61 scopes");
                     assert_eq!(world.operation(operation), before);
                     assert_eq!(world.rig.destination.log(), log, "no destination call");
-                    let mut dispatched = world.rig.operation(operation);
-                    dispatched.state = OperationState::Dispatched;
-                    world.rig.put(Record::Operation(dispatched));
-                    let key = Key::Operation(operation);
-                    let before = world.rig.row(&key);
-                    let lookup = ("lookup", operation, vec![]);
-                    assert_eq!(
-                        world.kernel().dispatch(&lease, operation),
-                        Err(KernelError::TooLarge)
-                    );
-                    let calls = world.rig.destination.calls();
-                    assert_eq!(calls, std::slice::from_ref(&lookup));
-                    assert_eq!(world.rig.row(&key), before);
-                    let attempts = world.store.commit_attempts().len();
-                    *locked(&world.blobs.after_get) =
-                        Some(Box::new(world.pause_hook(ScopeId::STORE)));
-                    let resend = world.kernel().dispatch(&lease, operation);
-                    assert_eq!(resend, Err(KernelError::Contended));
-                    let raced = world.rig.destination.calls();
-                    assert_eq!(&raced[calls.len()..], [lookup]);
-                    assert_eq!(world.store.commit_attempts().len(), attempts);
-                    assert_eq!(world.rig.row(&key), before);
-                    assert_eq!(world.kernel().dispatch(&lease, operation), Err(PUBLISH));
-                    assert_eq!(world.rig.destination.calls(), raced);
+                    let pauses = [
+                        (ScopeId::STORE, "the store's pause"),
+                        (chain[ancestor], "an ancestor's pause"),
+                    ];
+                    for (paused, label) in pauses {
+                        world.pause(paused);
+                        let attempts = world.store.commit_attempts().len();
+                        let send = || world.kernel().dispatch(&lease, operation);
+                        let sent = world.unwritten(label, send);
+                        assert_eq!(sent, Err(PUBLISH), "{label} wins over the size");
+                        let tried = world.store.commit_attempts().len();
+                        assert_eq!(tried, attempts, "{label}: no commit is tried");
+                        world.resume(paused);
+                        let sent = world.kernel().dispatch(&lease, operation);
+                        assert_eq!(sent, Err(KernelError::TooLarge), "{label} resumed");
+                        assert_eq!(world.operation(operation), before, "{label}");
+                        let calls = world.rig.destination.log();
+                        assert_eq!(calls, log, "{label}: no destination call");
+                    }
                 }
             }
 
@@ -2168,6 +2347,86 @@ mod acceptance {
             );
             let sends = world.rig.ports.destination().sends(&tracker());
             assert_eq!(sends, vec![operation]);
+
+            // The first mark commits over two scopes and its delivery fails. A fixture commit then re-parents
+            // the leaf under 59 further scopes, so the send again's mark holds 61 scope checks.
+            let world = World::new();
+            let chain = world.chain(59);
+            let leaf = world.scope_id();
+            world.put_scope(leaf, Some(chain[0]));
+            let lease = world.kernel().claim(world.task_in(leaf)).unwrap();
+            let request = world.effect("deep", &grown);
+            let operation = world.kernel().request_effect(&lease, request).unwrap();
+            world.rig.destination.fail_next(PortErrorKind::Unavailable);
+            let sent = world.kernel().dispatch(&lease, operation);
+            assert_eq!(sent, Err(KernelError::Unavailable), "the first mark fit");
+            assert_eq!(world.rig.destination.faults_ran(), 1, "the delivery failed");
+            assert!(world.rig.ports.destination().writes(&tracker()).is_empty());
+            let (mut deep, _) = world.scope(leaf).unwrap();
+            deep.parent = chain.last().copied();
+            world.rig.put(Record::Scope(deep));
+            let before = world.operation(operation);
+            assert_eq!(before.0, OperationState::Dispatched);
+            let verbs_from = |log: usize| -> Vec<&'static str> {
+                let calls = world.rig.destination.log();
+                calls[log..].iter().map(|call| call.verb).collect()
+            };
+
+            let (rows, log) = (
+                support::snapshot(world.observer()),
+                world.rig.destination.log().len(),
+            );
+            let sent = world.kernel().dispatch(&lease, operation);
+            assert_eq!(sent, Err(KernelError::TooLarge), "61 scopes that stand");
+            assert_eq!(verbs_from(log), ["lookup"], "one lookup and no delivery");
+            assert_eq!(support::snapshot(world.observer()), rows, "no row moves");
+
+            // A peer pauses the store inside the payload read, which follows the lookup and precedes the
+            // recheck of the oversized mark.
+            let pause = world.pause_hook(ScopeId::STORE);
+            let seen = Arc::new(Mutex::new(None));
+            let (into, watch) = (seen.clone(), world.rig.worker_store());
+            let destination = world.rig.destination.clone();
+            let logged = world.rig.destination.log().len();
+            world.before_blob_get(move || {
+                pause();
+                let calls = destination.log();
+                let verbs: Vec<&'static str> =
+                    calls[logged..].iter().map(|call| call.verb).collect();
+                *locked(&into) = Some((verbs, support::snapshot(&watch)));
+            });
+            let attempts = world.store.commit_attempts().len();
+            let sent = world.kernel().dispatch(&lease, operation);
+            let (at_the_pause, paused) = locked(&seen).take().expect("the hook fired");
+            assert_eq!(
+                at_the_pause,
+                ["lookup"],
+                "the pause lands behind the lookup"
+            );
+            assert_eq!(
+                sent,
+                Err(KernelError::Contended),
+                "a send again whose oversized mark meets a pause behind its lookup answers Contended"
+            );
+            assert_eq!(verbs_from(logged), ["lookup"], "one lookup and no delivery");
+            assert_eq!(
+                support::snapshot(world.observer()),
+                paused,
+                "the call stores nothing behind the peer's pause"
+            );
+            assert_eq!(world.operation(operation), before, "no mark is stored");
+            assert_eq!(
+                world.store.commit_attempts().len(),
+                attempts,
+                "the raced call tries no commit"
+            );
+            world.refused(&lease, operation);
+            assert_eq!(
+                world.store.commit_attempts().len(),
+                attempts,
+                "the next call answers the denial and tries no commit"
+            );
+            assert_eq!(world.operation(operation), before, "no mark is stored");
         }
 
         #[test]
