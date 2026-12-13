@@ -4452,3 +4452,41 @@ fn openers_of_a_refused_file_leave_its_file_and_log_bytes() {
     );
     case.remove();
 }
+
+/// A failed sync of the directory handle refuses `open`, first handle or joiner, at its first call: a sync
+/// function that fails once and passes after is called once, and its error is the answer.
+#[test]
+fn a_failed_directory_sync_at_open_is_answered_without_a_second_sync() {
+    let mut case = case("held-sync-once");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    fn once(calls: &AtomicU64) -> impl Fn(&File) -> std::io::Result<()> + '_ {
+        move |handle: &File| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            handle.sync_all()
+        }
+    }
+    let sync_error = Err(OpenError::Failed {
+        step: "sync the spool directory",
+        code: 5,
+    });
+    let first = AtomicU64::new(0);
+    let refused = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &once(&first));
+    assert_eq!(
+        (refused.map(drop), first.load(Ordering::Relaxed)),
+        (sync_error.clone(), 1),
+        "a first open answers the failed sync and syncs once"
+    );
+    let live = IntakeSpool::open(&dir).expect("open");
+    let joiner = AtomicU64::new(0);
+    let joined = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &once(&joiner));
+    assert_eq!(
+        (joined.map(drop), joiner.load(Ordering::Relaxed)),
+        (sync_error, 1),
+        "a joining open answers the failed sync and syncs once"
+    );
+    drop(live);
+    case.remove();
+}
