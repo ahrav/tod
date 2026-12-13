@@ -11,9 +11,9 @@ subjects that have no record.
 |---|---|---|
 | Events | 100,000, one payload each | `hot_bytes`'s budget of 409,600,000 is 100,000 events of the build plan's 4,096 bytes |
 | Distinct payloads | 75,000; exactly 25,000 events repeat an earlier payload of their own compartment | an estimate of the repeat share (the specification's OQ3), large enough that the store-once rule moves the reading |
-| Lengths | each of the 250 entries of `SIZE_TABLE` is the length of 300 distinct payloads; the table sums to 1,024,000, so the distinct payloads sum to 307,200,000 bytes, a mean of 4,096 | the build plan's budget per event as the mean, an estimate (OQ3); the entries rise geometrically from 28 to 88,383, so short and long payloads both occur |
+| Lengths | each of the 250 entries of `SIZE_TABLE` is the length of 300 distinct payloads; the table sums to 1,024,000, so the distinct payloads sum to 307,200,000 bytes, a mean of 4,096 | the build plan's budget per event as the mean, an estimate (OQ3); the entries run from 28 to 88,383 with a median of 1,572, in steps that grow from 22 bytes near the middle to factors of about 1.7 at both ends, and 188 of the 250 lie at or below 4,096, so short and long payloads both occur |
 | Compartments, sources | 4 compartments, 2 sources each | each compartment is one file of the blob store, and each source a cursor and a pending-source index key of the record store |
-| Tasks, subjects, kinds | 500 tasks (task `t` in compartment `t % 4`), 2,000 subjects, 8 kind labels | small counts, so every key of an index holds many entries |
+| Tasks, subjects, kinds | 500 tasks (task `t` in compartment `t % 4`), 2,000 subjects, 8 kind labels | the task count groups the pending-event index entries by task, 200 events to a task on average, and the 8 sources group them by source, 12,500 to a source; delivery and correlation keys stay one per event; subjects and kind labels vary the stored event bodies |
 | Correlation | one event in eight, by draw | fills the record store's correlation index |
 | Payload text | an index line, then lines of one of 255 topics, each line one of the topic's 511 shapes of 3 to 12 tokens over 4,095 seeded words, with skewed draws | text with repeated words, as real deliveries carry; nothing is compressed in this increment, so no reading depends on the content |
 

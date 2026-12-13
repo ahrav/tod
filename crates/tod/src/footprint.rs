@@ -1,7 +1,10 @@
+//! The footprint measures the filesystem bytes allocated to both stores after the fixed event mix passes
+//! through both adapters.
+
 use std::collections::BTreeSet;
-use std::fs::{self, DirBuilder};
+use std::fs::{self, File};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -10,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::intake::COMMIT_BOUND;
 use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId, EventKind,
@@ -19,30 +23,39 @@ use tod_store_sqlite::SqliteStore;
 
 use crate::mix::{self, MixEvent, Stream};
 use crate::stores::{self, BLOBS, RECORDS};
-use crate::{Footprint, measured_line};
+use crate::{Footprint, MEASURED, measured_line};
 
 pub const SEED: u64 = 0;
 /// Scope, task, and subject IDs use `START`; event `i` and its IDs use `START + i` milliseconds.
 const START: u64 = 1_800_000_000_000;
 pub const CHUNK: usize = 30;
+const _: () = assert!(
+    CHUNK == COMMIT_BOUND,
+    "mix version 1 commits 30 events at a time"
+);
 const STALE_AFTER_MS: u64 = 60_000;
+const COMPARTMENTS: usize = mix::COMPARTMENTS as usize;
 const TASK_MINTS: u64 = mix::COMPARTMENTS;
 const SUBJECT_MINTS: u64 = TASK_MINTS + mix::TASKS;
 const EVENT_MINTS: u64 = SUBJECT_MINTS + mix::SUBJECTS;
 const ID_TAG: u64 = 0x6964;
-const SOURCES: usize = 2 * mix::COMPARTMENTS as usize;
+const SOURCES: usize = 2 * COMPARTMENTS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// `Dir(AlreadyExists)` means a store path already exists in the target directory when intake begins.
     Dir(ErrorKind),
     Records(tod_store_sqlite::OpenError),
     Blobs(tod_blob_fs::OpenError),
     Mint,
     Text(TextError),
     Put(PortError),
+    Clock(PortError),
     Commit(CommitError),
-    /// A file whose name ends in `-wal` or `-shm` remains in a store directory.
+    /// A file whose name ends in `-wal`, `-shm` or `-journal` remains in a store directory.
     LogRemains,
+    /// A store path is a link, or a store directory holds a link, a device, a pipe or a socket.
+    Unexpected,
     Walk(ErrorKind),
 }
 
@@ -57,7 +70,7 @@ fn mint<T>(mint: fn(Timestamp, u128) -> Option<T>, at: u64, n: u64) -> Result<T,
 /// # Errors
 ///
 /// `scopes` returns `Error::Mint` if any `ScopeId::mint` call returns `None`.
-pub fn scopes() -> Result<[ScopeId; 4], Error> {
+pub fn scopes() -> Result<[ScopeId; COMPARTMENTS], Error> {
     Ok([
         mint(ScopeId::mint, START, 0)?,
         mint(ScopeId::mint, START, 1)?,
@@ -67,7 +80,7 @@ pub fn scopes() -> Result<[ScopeId; 4], Error> {
 }
 
 struct Ids {
-    scopes: [ScopeId; 4],
+    scopes: [ScopeId; COMPARTMENTS],
     tasks: Vec<TaskId>,
     subjects: Vec<SubjectId>,
 }
@@ -113,22 +126,27 @@ fn source(source: u64) -> Result<SourceId, Error> {
 
 /// `footprint` processes up to `events` events from the mix at `SEED`. Event records go to `dir/records`.
 /// `footprint` puts payloads in `dir/blobs` with `Durability::NoSync` and commits at most `CHUNK` events per
-/// transaction, after their payloads' puts.
+/// transaction, after their payloads' puts. `dir/records` and `dir/blobs` must be absent; `footprint` makes
+/// `dir` if it is missing.
 ///
 /// # Errors
 ///
-/// `footprint` returns `Error::Dir` if creating `dir` fails with an error other than `AlreadyExists`. It
-/// propagates the first error from ID minting, record or source ID construction, store creation, blob puts,
-/// transaction commits, or `allocated`.
+/// `footprint` returns `Error::Dir` if `dir` cannot be resolved, made or checked, or if a store path already
+/// exists under `dir`. `footprint` propagates errors from ID minting, store creation, payload writes, and event
+/// construction.
 pub fn footprint(dir: &Path, events: usize) -> Result<Footprint, Error> {
+    let dir_error = |error: std::io::Error| Error::Dir(error.kind());
+    let dir = &stores::resolve(dir).map_err(dir_error)?;
     let ids = Ids::mint()?;
     let mix = mix::events(SEED);
     let mix = &mix[..events.min(mix.len())];
-    match DirBuilder::new().mode(0o700).create(dir) {
-        Err(error) if error.kind() != ErrorKind::AlreadyExists => {
-            return Err(Error::Dir(error.kind()));
+    stores::private_root(dir, true).map_err(dir_error)?;
+    for name in [RECORDS, BLOBS] {
+        match fs::symlink_metadata(dir.join(name)) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Ok(_) => return Err(Error::Dir(ErrorKind::AlreadyExists)),
+            Err(error) => return Err(dir_error(error)),
         }
-        _ => {}
     }
     let now = Arc::new(AtomicU64::new(START));
     let clock = Arc::clone(&now);
@@ -169,6 +187,7 @@ pub fn footprint(dir: &Path, events: usize) -> Result<Footprint, Error> {
             }
         };
         transaction = transaction.put(Record::SourceCursor(cursor.clone()), expect);
+        records.now().map_err(Error::Clock)?;
         records.commit(transaction).map_err(Error::Commit)?;
         cursors[lead.source as usize] = expect.next().map(|version| (cursor, version));
         tally.events += chunk.len() as u64;
@@ -179,24 +198,24 @@ pub fn footprint(dir: &Path, events: usize) -> Result<Footprint, Error> {
     Ok(tally)
 }
 
-/// `allocated` counts 512 bytes per allocated block of each regular file under `dir/records` and `dir/blobs`.
-///
-/// # Errors
-///
-/// `allocated` returns `LogRemains` when an entry name ends in `-wal` or `-shm`, and `Walk` when a directory or
-/// entry read fails.
 pub fn allocated(dir: &Path) -> Result<u64, Error> {
     Ok(allocated_under(&dir.join(RECORDS))? + allocated_under(&dir.join(BLOBS))?)
 }
 
 fn allocated_under(dir: &Path) -> Result<u64, Error> {
     let walk = |error: std::io::Error| Error::Walk(error.kind());
+    if !fs::symlink_metadata(dir).map_err(walk)?.is_dir() {
+        return Err(Error::Unexpected);
+    }
     let mut bytes = 0;
     for entry in fs::read_dir(dir).map_err(walk)? {
         let entry = entry.map_err(walk)?;
         let name = entry.file_name();
         let name = name.as_encoded_bytes();
-        if name.ends_with(b"-wal") || name.ends_with(b"-shm") {
+        if [&b"-wal"[..], b"-shm", b"-journal"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+        {
             return Err(Error::LogRemains);
         }
         let metadata = entry.metadata().map_err(walk)?;
@@ -204,12 +223,28 @@ fn allocated_under(dir: &Path) -> Result<u64, Error> {
             bytes += allocated_under(&entry.path())?;
         } else if metadata.is_file() {
             bytes += metadata.blocks() * 512;
+        } else {
+            return Err(Error::Unexpected);
         }
     }
     Ok(bytes)
 }
 
 pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
+    if !MEASURED.contains(&measure) {
+        return failed("name a measured measure", &"the name is outside MEASURED");
+    }
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(scratch.join(format!("{measure}.lock")));
+    let _lock = match lock.map(|lock| lock.try_lock().map(|()| lock)) {
+        Ok(Ok(lock)) => lock,
+        Ok(Err(error)) => return failed("lock the scratch directory", &error),
+        Err(error) => return failed("open the scratch lock", &error),
+    };
     let dir = scratch.join(measure);
     let compartments = match scopes() {
         Ok(scopes) => scopes.map(CompartmentId::of),
@@ -218,22 +253,21 @@ pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
     if let Err(error) = stores::remove(&dir, &compartments) {
         return failed("remove the scratch directory before the run", &error);
     }
-    let footprint = footprint(&dir, mix::EVENTS as usize);
-    if let Err(error) = &footprint {
-        return failed("take the mix in", error);
-    }
-    if let Err(error) = stores::remove(&dir, &compartments) {
+    let taken = footprint(&dir, mix::EVENTS as usize);
+    let removed = stores::remove(&dir, &compartments);
+    let taken = match taken {
+        Ok(taken) => taken,
+        Err(error) => return failed("take the mix in", &error),
+    };
+    if let Err(error) = removed {
         return failed("remove the scratch directory after the run", &error);
     }
-    match footprint
-        .ok()
-        .and_then(|footprint| measured_line(measure, &footprint))
-    {
+    match measured_line(measure, &taken) {
         Some(line) => {
             println!("{line}");
             ExitCode::SUCCESS
         }
-        None => failed("read a line", &"the footprint misses part of the mix"),
+        None => failed("read a line from the footprint", &taken),
     }
 }
 

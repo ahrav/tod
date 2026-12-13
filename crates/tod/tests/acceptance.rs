@@ -1237,46 +1237,68 @@ mod acceptance {
             #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
             #[test]
             fn on_disk() {
+                use std::fs::{DirBuilder, File};
                 use std::io::ErrorKind;
+                use std::os::unix::fs::DirBuilderExt;
                 use std::path::Path;
 
                 use tod::stores;
                 use tod_blob_fs::{Durability, FsBlobStore};
                 use tod_store_sqlite::SqliteStore;
 
+                type Pair = (Arc<SqliteStore>, Arc<FsBlobStore>);
+
+                fn last_references((records, blobs): Pair) -> Pair {
+                    assert_eq!(
+                        Arc::strong_count(&records),
+                        1,
+                        "a record store reference is alive"
+                    );
+                    assert_eq!(
+                        Arc::strong_count(&blobs),
+                        1,
+                        "a blob store reference is alive"
+                    );
+                    (records, blobs)
+                }
+
                 let seed = seed();
                 let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
-                let root = scratch.join(format!("prompt-rebuilt-exactly-on-disk-{seed}"));
-                let fresh = root.join("fresh-blobs");
+                let case = format!("prompt-rebuilt-exactly-on-disk-{seed}");
+                let lock = File::options()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(scratch.join(format!("{case}.lock")))
+                    .expect("the case's lock file opens");
+                lock.try_lock()
+                    .expect("no other run holds the case and seed");
+                let root = scratch.join(case);
+                let fresh = root.join("fresh");
                 let compartments = [context(1).compartment, context(2).compartment];
-                let absent_is_removed = |result: std::io::Result<()>| match result {
-                    Err(error) if error.kind() == ErrorKind::NotFound => {}
-                    other => other.expect("a name of the case is removed"),
-                };
                 let remove = || {
-                    absent_is_removed(std::fs::remove_file(fresh.join("LAYOUT")));
-                    absent_is_removed(std::fs::remove_dir(&fresh));
+                    match std::fs::symlink_metadata(&root) {
+                        Ok(metadata) => {
+                            assert!(metadata.is_dir(), "the case's root is a directory")
+                        }
+                        Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound),
+                    }
+                    stores::remove(&fresh, &compartments)
+                        .expect("the new blob store is removed by name");
                     stores::remove(&root, &compartments).expect("the stores are removed by name");
                 };
                 remove();
 
                 let memory = InMemoryPorts::new(seed);
-                let mut held: Option<(Arc<SqliteStore>, Arc<FsBlobStore>)> = None;
+                let mut held: Option<Pair> = None;
+                let mut reopened = 0;
                 scenario(seed, &mut || {
                     let opened = match held.take() {
                         None => stores::create(&root).expect("both stores are made"),
-                        Some((records, blobs)) => {
-                            assert_eq!(
-                                Arc::strong_count(&records),
-                                1,
-                                "a record store reference is alive"
-                            );
-                            assert_eq!(
-                                Arc::strong_count(&blobs),
-                                1,
-                                "a blob store reference is alive"
-                            );
-                            drop((records, blobs));
+                        Some(pair) => {
+                            drop(last_references(pair));
+                            reopened += 1;
                             stores::open(&root).expect("both stores open again")
                         }
                     };
@@ -1289,28 +1311,22 @@ mod acceptance {
                         ..memory.ports()
                     }
                 });
-                let (records, blobs) = held.take().expect("the scenario opened the stores twice");
                 assert_eq!(
-                    Arc::strong_count(&records),
-                    1,
-                    "a record store reference is alive"
+                    reopened, 1,
+                    "the scenario dropped and reopened the stores once"
                 );
-                assert_eq!(
-                    Arc::strong_count(&blobs),
-                    1,
-                    "a blob store reference is alive"
-                );
-                drop((records, blobs));
+                let (records, blobs) =
+                    last_references(held.take().expect("the scenario opened the stores"));
+                drop(blobs);
 
-                let records = SqliteStore::open(
-                    &root.join(stores::RECORDS),
-                    Arc::new(tod_store_sqlite::system_clock),
-                )
-                .expect("the record store opens again");
-                let blobs =
-                    FsBlobStore::create(&fresh, Durability::Full).expect("a new blob store");
+                DirBuilder::new()
+                    .mode(0o700)
+                    .create(&fresh)
+                    .expect("a directory for the new blob store");
+                let blobs = FsBlobStore::create(&fresh.join(stores::BLOBS), Durability::Full)
+                    .expect("a new blob store");
                 let ports = Ports {
-                    record_store: Arc::new(records),
+                    record_store: records,
                     blob_store: Arc::new(blobs),
                     ..memory.ports()
                 };

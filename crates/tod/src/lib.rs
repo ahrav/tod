@@ -79,6 +79,8 @@ pub fn measured_line(measure: &str, footprint: &Footprint) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::{BUDGETS, MEASURED, budget_line};
 
     #[test]
@@ -142,12 +144,40 @@ mod tests {
                 .expect("each bench target has a name")
                 .trim_matches('"');
             let measured = MEASURED.contains(&name);
+            let required: BTreeSet<&str> = table
+                .iter()
+                .find_map(|line| {
+                    let (key, value) = line.split_once('=')?;
+                    (key.trim() == "required-features").then_some(value)
+                })
+                .map(|value| {
+                    value
+                        .trim()
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .split(',')
+                        .map(|feature| feature.trim().trim_matches('"'))
+                        .filter(|feature| !feature.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let both: BTreeSet<&str> = ["store-sqlite", "blob-fs"].into();
+            let expected = if measured { both } else { BTreeSet::new() };
             assert_eq!(
-                table.contains(&r#"required-features = ["store-sqlite", "blob-fs"]"#),
-                measured,
-                "a measured bench target, and only such a target, needs both store features: {name}"
+                required, expected,
+                "a measured bench target needs both store features, and a budget target needs none: {name}"
             );
             benches.push(name);
+        }
+        let defaults = lines
+            .iter()
+            .find_map(|line| line.strip_prefix("default = "))
+            .expect("the manifest names its default features");
+        for feature in ["store-sqlite", "blob-fs"] {
+            assert!(
+                defaults.contains(&format!("\"{feature}\"")),
+                "the default features hold {feature}"
+            );
         }
         let mut expected: Vec<&str> = BUDGETS.map(|(name, _)| name).to_vec();
         expected.extend(MEASURED);
