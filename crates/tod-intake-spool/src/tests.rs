@@ -4458,12 +4458,15 @@ struct Statements {
     noop: AtomicU64,
     full: AtomicU64,
     truncate: AtomicU64,
+    other: AtomicU64,
     begins: AtomicU64,
     denied: std::sync::Mutex<Option<&'static str>>,
 }
 
 impl Statements {
     fn counts(&self) -> [u64; 3] {
+        let other = self.other.load(Ordering::Relaxed);
+        assert_eq!(other, 0, "no checkpoint statement runs in another mode");
         [&self.noop, &self.full, &self.truncate].map(|count| count.load(Ordering::Relaxed))
     }
 
@@ -4491,7 +4494,7 @@ fn counted(dir: &Path, wait: Duration) -> (IntakeSpool, Arc<Statements>) {
                         "NOOP" => &seen.noop,
                         "FULL" => &seen.full,
                         "TRUNCATE" => &seen.truncate,
-                        other => panic!("a checkpoint in the mode {other}"),
+                        _ => &seen.other,
                     };
                     count.fetch_add(1, Ordering::Relaxed);
                     if *seen.denied.lock().expect("the denial's lock") == Some(mode) {
@@ -4790,6 +4793,11 @@ fn the_busy_timeout_stands_after_a_checkpoint() {
         handle.ack(&name, at(BASE + 2)),
         Err(full),
         "a second held-back truncation"
+    );
+    assert_eq!(
+        statements.counts(),
+        [2, 2, 2],
+        "the second truncating checkpoint ran"
     );
     assert_eq!(frames(&dir).1, 0, "the held-back truncations copy nothing");
     let interrupted = handle
