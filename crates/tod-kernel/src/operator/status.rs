@@ -105,17 +105,20 @@ impl Kernel {
     /// at `at`, and leaves stored state unchanged. `paused_at` is the store's own scope's pause; a pause on a
     /// scope of a cursor's chain shows in that source's `state` alone. `sources` holds every cursor in the byte
     /// order of its name, each page as that page's read found it. Each `health` is `intake_health`'s answer from
-    /// its own later reads, and `state` is `SourceState::of` that answer and the chain's pause. The stale
-    /// condition takes the last good check from `health` and the cursor's creation, bound and stored old-work
-    /// onset from the page's row; the old-work onset is `pending_alert_at` where set. The parts come from
-    /// separate reads, so a state word and an alert condition can disagree when a writer commits between them.
+    /// its own later reads and clock readings, and `state` is `SourceState::of` that answer and the chain's pause.
+    /// The stale condition takes the last good check from `health` and the cursor's creation and stale bound
+    /// from the page's row. The old-work condition takes the oldest pending time from `health` and the pending
+    /// bound from the row, and where it holds its onset is the row's `pending_alert_at` where set. A state word
+    /// and an alert can disagree: the health answer judges staleness from the newest attempt, good or failed, at
+    /// its own later clock reading, and a writer can commit between the reads. `paused_at` comes from the scope
+    /// read after `at`, so it can be later than `at`.
     /// `alerts` holds the store's pause first, then for each source stale intake before old work. `recorded`
     /// says that the later lookup found a note at the alert's id; an id out of range reads as not recorded.
     ///
     /// # Errors
     ///
     /// The first error of any source ends the read. `Unavailable` for a failed port read, a stored record that
-    /// does not decode, a page whose keys do not rise, or a health state that `SourceState::of` does not know;
+    /// does not decode or is of another kind than its key names, a page whose keys do not rise, or a health state that `SourceState::of` does not know;
     /// `Contended` where `intake_health` exhausts its retries; `NotFound` where a listed cursor reads absent
     /// at `intake_health`'s read. A stored intake failure is part of `health`, never an error.
     pub fn status(&self) -> Result<FleetStatus, KernelError> {
@@ -140,14 +143,13 @@ impl Kernel {
                 cursor
             })?;
         let mut sources = Vec::with_capacity(cursors.len());
-        for cursor in cursors {
+        for mut cursor in cursors {
             let health = self.intake_health(&cursor.source)?;
             let chain = self.judged_chain(store.as_ref(), cursor.scope, &mut Vec::new())?;
             let state = SourceState::of(health.state, chain.paused);
             let state = state.ok_or(KernelError::Unavailable)?;
-            let mut judged = cursor.clone();
-            judged.checked_at = health.checked_at;
-            let held = conditions(&judged, health.oldest_pending_at, at);
+            cursor.checked_at = health.checked_at;
+            let held = conditions(&cursor, health.oldest_pending_at, at);
             let source = cursor.source;
             if let Some(onset) = held.stale {
                 let source = source.clone();

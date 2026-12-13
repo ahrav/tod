@@ -302,7 +302,11 @@ impl std::io::Write for Broken {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other("the flush is refused"))
+        if self.flush {
+            Err(std::io::Error::other("the flush is refused"))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -978,7 +982,7 @@ mod acceptance {
                 );
                 scope.paused_at = Some(at);
                 put(&odd.records, vec![Record::Scope(scope.clone())]);
-                let rule = "a resume lifts every pause the kernel honours";
+                let rule = "a resume lifts every pause the kernel honours at the store's scope";
                 assert_eq!(operator::resume(&handle), Ok(resumed), "{rule}");
                 let (held, _) = record(&odd.records, Key::Scope(ScopeId::STORE), as_scope);
                 scope.paused_at = None;
