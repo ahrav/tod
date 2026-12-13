@@ -257,7 +257,7 @@ impl Kernel {
         from: u64,
         max: usize,
     ) -> Result<JobOutput, KernelError> {
-        self.attempt(|| {
+        let read = self.attempt(|| {
             let (task, task_version) = self.lease_held(lease)?;
             let key = Key::Wait(job);
             let (wait, wait_version) = self.fetch::<Wait>(key.clone())?;
@@ -288,6 +288,7 @@ impl Kernel {
                 return Ok(Plan::Retry);
             }
             Ok(Plan::Done(JobOutput::new(job, log.bytes, log.next)))
-        })
+        });
+        self.after_contention(lease, read)
     }
 }

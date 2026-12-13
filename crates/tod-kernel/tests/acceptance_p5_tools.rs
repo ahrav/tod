@@ -166,7 +166,7 @@ struct WatchedSandbox {
     commands: Mutex<Vec<(Instance, CorrelationId, Vec<u8>)>>,
     logs: Mutex<usize>,
     served: Mutex<Vec<Vec<u8>>>,
-    during_log: Mutex<Option<Hook>>,
+    during_log: Mutex<VecDeque<Hook>>,
     unknown: Mutex<Option<CorrelationId>>,
     log_fault: Mutex<Option<PortErrorKind>>,
     log_fired: Mutex<Vec<PortErrorKind>>,
@@ -180,7 +180,7 @@ impl WatchedSandbox {
             commands: Mutex::new(Vec::new()),
             logs: Mutex::new(0),
             served: Mutex::new(Vec::new()),
-            during_log: Mutex::new(None),
+            during_log: Mutex::new(VecDeque::new()),
             unknown: Mutex::new(None),
             log_fault: Mutex::new(None),
             log_fired: Mutex::new(Vec::new()),
@@ -208,9 +208,9 @@ impl WatchedSandbox {
         locked(&self.served).clone()
     }
 
-    /// The queued hook runs once after a call reaches `inner.log` and returns, whether it succeeds or fails.
+    /// Before returning `answer`, `log` runs the oldest queued hook, if any.
     fn during_log(&self, hook: impl FnOnce() + Send + 'static) {
-        *locked(&self.during_log) = Some(Box::new(hook));
+        locked(&self.during_log).push_back(Box::new(hook));
     }
 
     fn read_unknown(&self, job: CorrelationId) {
@@ -251,7 +251,7 @@ impl Sandbox for WatchedSandbox {
         if let Ok(log) = &answer {
             locked(&self.served).push(log.bytes.clone());
         }
-        let hook = locked(&self.during_log).take();
+        let hook = locked(&self.during_log).pop_front();
         if let Some(hook) = hook {
             hook();
         }
@@ -2915,6 +2915,39 @@ fn revalidation_legs(label: &str) {
         [bytes[..8].to_vec()],
         "the one read's bytes are discarded"
     );
+    log_contention_legs(label);
+}
+
+fn log_contention_legs(label: &str) {
+    let legs = [
+        (Writer::Cancel, KernelError::TaskCancelled),
+        (Writer::Takeover, KernelError::LeaseLost),
+        (Writer::Unlease, KernelError::NotLeased),
+        (Writer::Conflict, KernelError::Contended),
+    ];
+    for (last, want) in legs {
+        let (world, lease, job, bytes) = logged(label);
+        for _ in 0..7 {
+            let write = rewrite(&world.rig, lease.task, |_| {});
+            world.sandbox.during_log(write);
+        }
+        let handoff = Handoff::new();
+        let write = last_write(&world, lease.task, last, &handoff);
+        world.sandbox.during_log(write);
+        assert_refused_after_hook(
+            world.observer(),
+            world.caller(),
+            &world.rig.destination,
+            &handoff,
+            want,
+            || world.kernel.job_log(&lease, job, 0, 8),
+        );
+        assert_eq!(
+            world.sandbox.served(),
+            vec![bytes[..8].to_vec(); 8],
+            "{last:?}: eight log reads, each discarded"
+        );
+    }
 }
 
 #[test]
