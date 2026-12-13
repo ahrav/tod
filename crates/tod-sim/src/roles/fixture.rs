@@ -106,14 +106,14 @@ pub(crate) fn step_and_dispatch_to(
         panic!("the stored operation")
     };
     let state = stored.state;
+    assert_eq!(
+        stored.destination,
+        to(ordinal),
+        "dispatch keeps the operation's destination"
+    );
     match state {
         OperationState::Confirmed => {
             assert_eq!(sent, Some(Ok(OperationState::Confirmed)));
-            assert_eq!(
-                stored.destination,
-                to(ordinal),
-                "dispatch keeps the operation's destination"
-            );
             assert!(
                 rig.shared.world.holds_write(&stored),
                 "a confirmed send holds its write"
