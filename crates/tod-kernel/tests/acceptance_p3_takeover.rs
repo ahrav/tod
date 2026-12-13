@@ -373,6 +373,7 @@ struct Awaited {
     n: usize,
     correlation: CorrelationId,
     arrives: Arrives,
+    offset: u64,
 }
 
 #[derive(Default)]
@@ -385,6 +386,8 @@ struct Seen {
     last: Option<Task>,
     park_boundary: Option<u64>,
     wake_boundary: Option<u64>,
+    claim: Option<u64>,
+    asked: BTreeMap<CorrelationId, u64>,
 }
 
 /// `Watch` checks the run's invariants through its observer handle whenever `boundary` is called.
@@ -435,6 +438,29 @@ impl Watch {
         self.observer.get(key).unwrap()
     }
 
+    /// A scripted wait's deadline equals `seen.claim + awaited.offset` as of the first check that finds the
+    /// wait stored.
+    fn deadline_asked(&self, seen: &mut Seen, wait: &Wait, at: &str) {
+        let correlation = wait.correlation_id;
+        let mut awaited = self.awaited.iter();
+        let Some(awaited) = awaited.find(|awaited| awaited.correlation == correlation) else {
+            return;
+        };
+        let (run, n) = (self.run, awaited.n);
+        let Some(claim) = seen.claim else {
+            panic!("{run}: {at}, the wait of event {n} is stored before any claim");
+        };
+        let asked = *seen
+            .asked
+            .entry(correlation)
+            .or_insert(claim + awaited.offset);
+        assert_eq!(
+            wait.deadline.as_millis(),
+            asked,
+            "{run}: {at}, the wait of event {n} stands at the deadline its step asked for"
+        );
+    }
+
     fn rows(&self, kind: RecordKind) -> Vec<Versioned> {
         self.observer.scan(kind).unwrap()
     }
@@ -463,6 +489,7 @@ impl Watch {
             };
             open |= wait.task == self.task && wait.state == WaitState::Open;
             let correlation = wait.correlation_id;
+            self.deadline_asked(seen, wait, at);
             if wait.state != WaitState::Open && !seen.settled.contains_key(&correlation) {
                 if !settling {
                     *seen.looked.entry(correlation).or_default() += 1;
@@ -699,11 +726,12 @@ impl Fx {
             .collect();
         let awaited = (steps.iter().enumerate())
             .filter_map(|(n, step)| {
-                let arrives = step.planned.arrives;
+                let (arrives, offset) = (step.planned.arrives, step.planned.offset);
                 step.wait.map(|correlation| Awaited {
                     n,
                     correlation,
                     arrives,
+                    offset,
                 })
             })
             .collect();
@@ -1154,6 +1182,7 @@ impl Worker<'_> {
             "{run}: the {label} worker's claim at {now} holds the lease one term"
         );
         self.claimed.set(now);
+        locked(&self.fx.watch.seen).claim = Some(now);
         self.fx.tally.borrow_mut().claims.push(now);
         self.fx.tally.borrow_mut().leases.push(lease.clone());
         if let Some((holder, token)) = self.replaces.take() {
