@@ -428,6 +428,73 @@ fn publish_is_judged_by_the_current_scopes_before_any_send() {
     assert_eq!(rig.ports.destination().sends(&tracker()), vec![operation]);
 }
 
+struct ReadLog {
+    inner: Arc<dyn BlobStore>,
+    gets: Mutex<Vec<(CompartmentId, ContentHash)>>,
+}
+
+impl BlobStore for ReadLog {
+    fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        self.inner.put(compartment, bytes)
+    }
+
+    fn get(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        locked(&self.gets).push((compartment, *hash));
+        self.inner.get(compartment, hash)
+    }
+}
+
+#[test]
+fn a_dispatch_refuses_an_operation_of_another_compartment_before_a_lookup_or_a_payload_read() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let blobs = Arc::new(ReadLog {
+        inner: rig.ports.ports().blob_store,
+        gets: Mutex::default(),
+    });
+    let (mut ports, store) = rig.worker_ports();
+    ports.blob_store = blobs.clone();
+    ports.destination = rig.destination.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    let elsewhere = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
+    let hash = blobs
+        .put(elsewhere, b"bytes of another compartment")
+        .unwrap();
+    let kind = EffectKind::new("comment").unwrap();
+    let id = OperationId::derive(elsewhere, lease.task, Serves::Goal, &kind, &tracker());
+    let (scope, at) = (rig.scope, rig.at());
+    let mut operation = Operation::new(id, lease.task, hash, tracker(), scope, elsewhere, at);
+    for state in [OperationState::Intended, OperationState::Dispatched] {
+        operation.state = state;
+        rig.put(Record::Operation(operation.clone()));
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            KernelError::WrongTask,
+            || kernel.dispatch(&lease, id),
+        );
+        assert_eq!(
+            rig.destination.log(),
+            vec![],
+            "{state:?}: no lookup or send"
+        );
+        assert_eq!(*locked(&blobs.gets), vec![], "{state:?}: no payload read");
+    }
+    let effect = EffectRequest::new(kind, tracker(), b"body".to_vec());
+    let own = kernel.request_effect(&lease, effect).unwrap();
+    let stored = rig.operation(own);
+    assert_eq!(kernel.dispatch(&lease, own), Ok(OperationState::Confirmed));
+    let home = CompartmentId::of(rig.scope);
+    assert_eq!(*locked(&blobs.gets), vec![(home, stored.payload_hash)]);
+    let sent = vec![("deliver", own, b"body".to_vec())];
+    assert_eq!(rig.destination.calls(), sent);
+}
+
 #[test]
 fn an_unreached_destination_keeps_the_mark_and_a_refusal_stores_failed() {
     let rig = Rig::new();
