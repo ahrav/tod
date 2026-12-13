@@ -1347,7 +1347,13 @@ mod burst {
 
         #[test]
         fn a_prefix_over_the_three_real_adapters() {
-            let prefix = prefix();
+            let mut prefix = prefix();
+            let other = Workload::new(burst::SEED + 1).expect("another seed's workload builds");
+            prefix.scopes = other.scopes;
+            assert!(
+                !workload().scopes.contains(&prefix.scopes[0]),
+                "the prefix's compartment is none of seed 0's"
+            );
             assert!(
                 prefix
                     .deliveries
