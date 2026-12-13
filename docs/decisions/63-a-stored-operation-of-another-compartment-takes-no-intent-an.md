@@ -5,16 +5,20 @@ This entry adds to two entries of this ticket, and each keeps its bytes: "Two ro
 on a task record what it took in and read, and `read` commits them"
 (`63-two-facts-on-a-task-record-what-it-took-in-and-read-and-read.md`), and "Wait oracles match the compartment"
 (`63-wait-oracles-match-the-compartment.md`). It records two rules that landed without an entry, and the rule for a
-finish that stands with them. It also adds one cause to the `WrongTask` list of "The reference kernel's verb
-bodies" (`11-the-reference-kernel-s-verb-bodies.md`), which names an operation of another task, and one condition
-to the `Evidence` stage of "The staged finish, a completion beside its settled wait, and a handled mark that names
-its continuation" (`58-the-staged-finish-a-completion-beside-its-settled-wait-and-a.md`); both keep their bytes.
+finish that stands with them; the finish rule landed ahead of this entry too. It also adds one cause to the
+`WrongTask` list of "The reference kernel's verb bodies" (`11-the-reference-kernel-s-verb-bodies.md`), which names
+an operation of another task, and one condition to the `Evidence` stage of "The staged finish, a completion beside
+its settled wait, and a handled mark that names its continuation"
+(`58-the-staged-finish-a-completion-beside-its-settled-wait-and-a.md`); both keep their bytes.
 
 **The row.** An operation's id derives from its task's compartment, and `plan_effect`, the one place that builds
 an operation, builds it in its task's compartment. A row whose `compartment` differs from the compartment of the
-task whose derived id it stands under, or whose `task` field names, is therefore written by no kernel verb, and
-it is not the action that the task requested. "Two rows the gate refuses" records the dispatch mark's `WrongTask`
-for it. The kernel now treats the row the same way at three places: the mark, the intent and the finish.
+task whose derived id it stands under, or whose `task` field names, is therefore created by no kernel verb from
+consistent records, and it is not the action that the task requested. An outcome may still be stored on such a
+row: `store_outcome`, which `record_receipt`, `reconcile` and `reconcile_task` reach, puts a new version of the row
+and keeps its compartment, so a `Confirmed` state stored that way proves no finish. "Two rows the gate refuses"
+records the dispatch mark's `WrongTask` for it. The kernel now treats the row the same way at three places: the
+mark, the intent and the finish.
 
 **The intent.** `request_effect` and a continuing or parking `commit_step` answer `WrongTask` where the stored
 operation under an effect's derived id stands in a compartment other than the task's, in every state of that row.
