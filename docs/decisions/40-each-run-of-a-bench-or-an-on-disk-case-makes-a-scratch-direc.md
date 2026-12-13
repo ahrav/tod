@@ -52,7 +52,11 @@ with it, and the line names the take-in. After `Blobs(PathExists)` the record st
 there too. After every other outcome the run removes its stores by name, and where the take-in and the removal
 both fail, its line names the take-in. The cases `a_run_keeps_every_byte_of_a_pair_its_take_in_refused`,
 `a_run_removes_its_stores_behind_a_failed_take_in` and `a_run_reports_the_take_in_where_the_removal_fails_too`
-hold these three rules, each through a step that the case passes to `run`.
+hold these three rules, each through a step that the case passes to `run`; the second takes `Mint`, and
+`a_run_removes_its_stores_behind_another_adapter_error` takes `Records(NotRegularFile)` and
+`Blobs(NotDirectory)`, each returned after the step made the run's stores, and requires the take-in's line and an
+empty scratch root. `a_run_returns_the_line_of_a_whole_footprint` passes a step that returns a whole footprint and
+requires, for each name of `MEASURED`, the line `measured_line` gives and an empty scratch root.
 
 The removal runs only beneath a chain of directories that the run's user alone can change. Before its first
 deletion, `remove` reads, for each path it is given, each directory from the path's parent up to the scratch root,

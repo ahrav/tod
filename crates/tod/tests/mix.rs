@@ -1067,6 +1067,62 @@ mod mix {
         }
 
         #[test]
+        fn a_run_removes_its_stores_behind_another_adapter_error() {
+            let compartments = compartments();
+            let case = scratch("bench-adapter");
+            for refusal in [
+                FootprintError::Records(OpenError::NotRegularFile),
+                FootprintError::Blobs(tod_blob_fs::OpenError::NotDirectory),
+            ] {
+                let mut made = false;
+                let line = footprint::run("hot_bytes", case.path(), |dir| {
+                    footprint::footprint(dir, 30).expect("the mix's first chunk goes in");
+                    made = dir
+                        .join(RECORDS)
+                        .join(tod_store_sqlite::FILE_NAME)
+                        .is_file()
+                        && compartments.iter().all(|at| file_of(dir, *at).is_file());
+                    Err(refusal.clone())
+                })
+                .expect_err("the take-in fails");
+                assert!(made, "{refusal:?}: the take-in made the run's stores");
+                assert_eq!(
+                    line,
+                    format!("the bench failed to take the mix in: {refusal:?}")
+                );
+                assert!(
+                    names(case.path()).is_empty(),
+                    "{refusal:?}: the run removed its stores and its directory"
+                );
+            }
+            close(case);
+        }
+
+        #[test]
+        fn a_run_returns_the_line_of_a_whole_footprint() {
+            let whole = Footprint {
+                events: mix::EVENTS,
+                writes: u64::from(mix::DISTINCT),
+                distinct_bytes: mix::DISTINCT_BYTES,
+                bytes: mix::DISTINCT_BYTES + 4096,
+            };
+            let case = scratch("bench-whole");
+            for measure in tod::MEASURED {
+                let line = tod::measured_line(measure, &whole).expect("a whole footprint's line");
+                assert_eq!(
+                    footprint::run(measure, case.path(), |_| Ok(whole)),
+                    Ok(line),
+                    "{measure}"
+                );
+                assert!(
+                    names(case.path()).is_empty(),
+                    "{measure}: the run removed its directory"
+                );
+            }
+            close(case);
+        }
+
+        #[test]
         fn a_run_reports_the_take_in_where_the_removal_fails_too() {
             let case = scratch("bench-both");
             let mut run = PathBuf::new();
