@@ -15,11 +15,12 @@ use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary,
     Record, RecordKind, RecordStore, Transaction, Versioned,
 };
-use tod_core::ports::wiring::InMemoryPorts;
+use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId, EffectKind,
     Event, EventId, EventKind, Key, Operation, OperationId, OperationState, Receipt, Scope,
     ScopeId, ScopeName, Serves, SourceId, SubjectId, Task, TaskId, TaskState, Timestamp, WaitState,
+    WorkerId,
 };
 use tod_core::verbs::{EffectRequest, Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, Kernel, KernelError};
@@ -659,6 +660,30 @@ fn held_writes(rig: &Rig, to: &DestinationId, id: OperationId) -> Vec<Vec<u8>> {
     let writes = rig.ports.destination().writes(to);
     let held = writes.iter().filter(|write| write.operation_id() == id);
     held.map(|write| write.payload().to_vec()).collect()
+}
+
+fn counted_kernel(rig: &Rig) -> (Kernel, Arc<NoScan>, Arc<Counted>) {
+    let (ports, store) = rig.worker_ports();
+    let (kernel, blobs) = counted_over(rig, ports);
+    (kernel, store, blobs)
+}
+
+fn counted_over(rig: &Rig, mut ports: Ports) -> (Kernel, Arc<Counted>) {
+    let blobs = Counted::under(&mut ports);
+    ports.destination = rig.destination.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    (kernel, blobs)
+}
+
+fn counted_rig<S: RecordStore + 'static>(
+    over: impl FnOnce(InMemoryRecordStore) -> Arc<S>,
+) -> (Rig, Arc<S>, Arc<Counted>) {
+    let (mut rig, store) = Rig::over(over);
+    let mut ports = rig.ports.worker().ports();
+    ports.record_store = store.clone();
+    let (kernel, counted) = counted_over(&rig, ports);
+    rig.kernel = kernel;
+    (rig, store, counted)
 }
 
 const CONFIRMED: Result<OperationState, KernelError> = Ok(OperationState::Confirmed);
@@ -2251,11 +2276,7 @@ mod oracle_controls {
 }
 
 mod owner_controls {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use tod_core::ports::blob_store::BlobStore;
-    use tod_core::ports::wiring::Ports;
-    use tod_core::records::WorkerId;
+    use std::sync::atomic::Ordering;
 
     use super::*;
 
@@ -2407,11 +2428,7 @@ mod owner_controls {
     #[test]
     fn an_owner_row_of_another_compartment_is_refused() {
         let mut stream = Stream::new(tod_seed(), "an_owner_row_of_another_compartment_is_refused");
-        let (mut rig, store) = Rig::over(Hooked::over);
-        let mut ports = rig.ports.worker().ports();
-        ports.record_store = store.clone();
-        let (kernel, counted) = counted_over(&rig, ports);
-        rig.kernel = kernel;
+        let (rig, store, counted) = counted_rig(Hooked::over);
         let gets = || counted.gets.load(Ordering::SeqCst);
         let scope_reads = || store.reads(&Key::Scope(rig.scope));
         let name = name_of(&mut stream, "ops");
@@ -2979,74 +2996,6 @@ mod owner_controls {
         let calls = rig.destination.calls().split_off(logged);
         assert_eq!(calls, lookups(&[id]), "{rule}: the destination's calls");
         assert_eq!(rig.operation(id).receipt, Some(receipt), "{rule}: {id:?}");
-    }
-
-    /// A blob store that counts its `get` calls and keeps the compartment of each `put` in order. Each queued
-    /// fault makes one `get` return early, leaving hooks pending. After `inner.get` returns `Ok` or `Err`,
-    /// `get` runs the most recently queued hook, if any.
-    struct Counted {
-        inner: Arc<dyn BlobStore>,
-        gets: AtomicUsize,
-        puts: Mutex<Vec<CompartmentId>>,
-        faults: Mutex<Vec<PortErrorKind>>,
-        hooks: Mutex<Vec<Hook>>,
-        hooks_ran: AtomicUsize,
-    }
-
-    impl Counted {
-        fn puts_since(&self, from: usize) -> Vec<CompartmentId> {
-            locked(&self.puts)[from..].to_vec()
-        }
-
-        fn on_get(&self, hook: impl FnOnce() + Send + 'static) {
-            locked(&self.hooks).push(Box::new(hook));
-        }
-    }
-
-    impl BlobStore for Counted {
-        fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
-            locked(&self.puts).push(compartment);
-            self.inner.put(compartment, bytes)
-        }
-
-        fn get(
-            &self,
-            compartment: CompartmentId,
-            hash: &ContentHash,
-        ) -> Result<Option<Vec<u8>>, PortError> {
-            self.gets.fetch_add(1, Ordering::SeqCst);
-            if let Some(kind) = locked(&self.faults).pop() {
-                return Err(PortError::new(kind, "a queued read failure"));
-            }
-            let bytes = self.inner.get(compartment, hash);
-            let hook = locked(&self.hooks).pop();
-            if let Some(hook) = hook {
-                hook();
-                self.hooks_ran.fetch_add(1, Ordering::SeqCst);
-            }
-            bytes
-        }
-    }
-
-    fn counted_kernel(rig: &Rig) -> (Kernel, Arc<NoScan>, Arc<Counted>) {
-        let (ports, store) = rig.worker_ports();
-        let (kernel, blobs) = counted_over(rig, ports);
-        (kernel, store, blobs)
-    }
-
-    fn counted_over(rig: &Rig, mut ports: Ports) -> (Kernel, Arc<Counted>) {
-        let blobs = Arc::new(Counted {
-            inner: ports.blob_store.clone(),
-            gets: AtomicUsize::new(0),
-            puts: Mutex::default(),
-            faults: Mutex::default(),
-            hooks: Mutex::default(),
-            hooks_ran: AtomicUsize::new(0),
-        });
-        ports.blob_store = blobs.clone();
-        ports.destination = rig.destination.clone();
-        let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
-        (kernel, blobs)
     }
 
     #[test]
