@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use OperationState::{Confirmed, Dispatched, Intended};
 use TaskState::Running;
+use tod_core::ports::record_store::Record;
 use tod_core::predicates::Snapshot;
 use tod_core::records::{
     DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId, OperationState, Receipt,
@@ -164,6 +165,11 @@ pub(crate) fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
     move |snapshot| matches!(snapshot.task(task), Some(held) if held.state != Running)
 }
 
+fn stored_with(ctx: &SlotContext, key: &Key, receipt: &Receipt) -> bool {
+    let held = ctx.world().read(key);
+    matches!(held, Some(Record::Operation(op)) if op.state == Confirmed && op.receipt.as_ref() == Some(receipt))
+}
+
 /// The host step: `bind`; `reconcile` or `record_receipt` for a held write, and `record_receipt` once more after
 /// `Confirmed`; the planned `cancel_task`, and the plan's closing verb for each operation of the cancelled task
 /// with a held write.
@@ -226,7 +232,8 @@ impl Host {
     /// more for a `Confirmed` operation, once for each operation.
     ///
     /// A closing verb that returns `Confirmed` counts its `row4` witness where the store holds the operation's
-    /// task `Cancelled` after the call.
+    /// task `Cancelled` after the call, and a keyed read of the store holds the operation `Confirmed` with the
+    /// receipt of its held write.
     fn receipt(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
         let snapshot = ctx.world().snapshot();
         let tasks = self.tasks(&snapshot);
@@ -269,7 +276,7 @@ impl Host {
             let before = version(ctx, &target);
             let answered = match verb {
                 Closing::RecordReceipt => ctx.call(Verb::RecordReceipt(id), None, |kernel| {
-                    kernel.record_receipt(id, receipt)
+                    kernel.record_receipt(id, receipt.clone())
                 }),
                 Closing::Reconcile => {
                     ctx.call(Verb::Reconcile(id), None, |kernel| kernel.reconcile(id))
@@ -293,7 +300,10 @@ impl Host {
                 (Form::Late, Closing::RecordReceipt) => Some(witness::LATE_RECORD_RECEIPT),
                 (Form::Late, Closing::Reconcile) => Some(witness::LATE_RECONCILE),
             };
-            if let Some(counter) = counter.filter(|_| state == Confirmed) {
+            let counter = counter.filter(|_| state == Confirmed);
+            let counter =
+                counter.filter(|_| form != Form::Close || stored_with(ctx, &target, &receipt));
+            if let Some(counter) = counter {
                 ctx.count(counter);
             }
             Ok(None)
@@ -620,5 +630,78 @@ impl Role for Run {
             Self::again,
         ];
         first_enabled(self, ctx, KIND_RUN_ORDER, &actions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan_tasks::PlanTask;
+    use crate::ports::{Grant, Method, Outcome};
+    use crate::roles::faults::grant_delivery;
+    use crate::roles::fixture::{planned, step_and_dispatch};
+    use crate::world::testing::{A, rig};
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+
+    #[test]
+    fn row4_counts_only_confirmed_with_the_held_receipt() {
+        for (closing, counter) in [
+            (Closing::RecordReceipt, witness::ROW_4_RECORD_RECEIPT),
+            (Closing::Reconcile, witness::ROW_4_RECONCILE),
+        ] {
+            for (state, exact) in [(Confirmed, true), (Confirmed, false), (Dispatched, true)] {
+                let rig = rig();
+                let mut slot = rig.slot(A, 0);
+                let (expected, task) = planned(&rig, &mut slot);
+                assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+                grant_delivery(&rig, Grant::ApplyAndFail);
+                assert_eq!(
+                    step_and_dispatch(&rig, &mut slot, task, &expected.tasks[0].rows[0]),
+                    OperationState::Unknown
+                );
+                slot.call(Verb::CancelTask(task), None, |kernel| {
+                    kernel.cancel_task(task)
+                })
+                .expect("cancel the task with a held write");
+                let world = Arc::clone(&rig.shared.world);
+                let id = world.task_operations(task)[0].id;
+                rig.engine.release();
+                rig.engine.watch(move |_, call, outcome| {
+                    if call.method == Method::Commit && *outcome == Outcome::Done {
+                        let store = world.host().record_store();
+                        let row = store.get(&Key::Operation(id)).unwrap().unwrap();
+                        let Record::Operation(mut op) = row.record().clone() else {
+                            panic!("expected the closing operation");
+                        };
+                        assert_eq!(op.state, Confirmed);
+                        op.state = state;
+                        if !exact {
+                            op.receipt = Some(Receipt::new("other receipt").unwrap());
+                        }
+                        let put = Transaction::new()
+                            .put(Record::Operation(op), Expect::Version(row.version()));
+                        store.commit(put).unwrap();
+                    }
+                });
+                let mut host = Host::new(Arc::new(TaskPlan {
+                    tasks: vec![PlanTask {
+                        finding: None,
+                        rows: vec![RowPlan::Effect(0)],
+                        cancelled: true,
+                    }],
+                    closing,
+                    ahead: false,
+                    expected,
+                    slots: 2,
+                    findings: 0,
+                }));
+                assert_eq!(host.receipt(&mut slot), Ok(Did::Acted));
+                assert_eq!(
+                    slot.counters().get(counter).copied().unwrap_or(0),
+                    u64::from(state == Confirmed && exact),
+                    "{closing:?}, {state:?}, exact={exact}"
+                );
+            }
+        }
     }
 }

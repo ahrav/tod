@@ -29,6 +29,7 @@ pub mod plan_tasks;
 pub mod plan_waits;
 pub mod pm_week;
 pub mod ports;
+pub mod replay_cases;
 pub mod report;
 pub mod roles;
 pub mod scenarios;
