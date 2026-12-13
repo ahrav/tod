@@ -47,9 +47,14 @@ destination receives, and the run's own bytes are stored nowhere. The read judge
 row returns `NotFound` with the scope's key, with no payload put by that call and no commit. `request_effect`
 and a step's effects both call the function, so both paths wrap, and a request that replaces the task, the scope
 or the payload of an `Intended` operation builds the envelope again from the requesting task. An operation's id
-derives from its destination, so a stored `Intended` row under the id with another destination is one that no verb
-writes; where either destination is `owner`, the replacement returns `Unavailable` before any payload is put, since
-the wrap would follow one destination and the row would send to the other. For every other destination the
+derives from its destination and its compartment, so a stored `Intended` row under the id with another destination
+or another compartment is one that no verb writes. Where the stored row and the request stand on two sides of
+`owner`, or an owner row's compartment differs from the task's, the replacement returns `Unavailable` before this
+call puts its payload, since the wrap or the put would follow one side and the send the other; the answer repeats
+while the row stands. `61-the-publisher-s-rules-one-write-across-holders-unknown-as-a.md` left out a refusal
+inside `plan_effect` because both callers load the row by the id they derive; this check judges the row's
+destination and compartment fields under that id, which since this rule decide the payload's form and its place.
+A replacement where neither side is `owner` keeps the stored row's destination, as before. For every other destination the
 function reads no scope row and stores the run's bytes.
 
 **At the mark.** `dispatch` keeps its answers in their order through the publish check: the absent task, the
@@ -66,10 +71,12 @@ bytes handed to the destination are the bytes the check loaded.
 is absent or unreadable answers `PayloadMissing` or `Unavailable` where the held write confirmed it before; a
 reconcile still confirms it. An operation with too few store versions left and such a payload answers those
 errors where `OutOfRange` answered before. `reconcile`, `reconcile_task`, `record_receipt` and the outcome's
-commit read no payload and stay as they were. These two orders change, for `owner` alone, the order of `dispatch`'s answers that
-`11-a-send-mark-takes-three-store-versions-of-its-operation.md` and
-`61-the-publisher-s-rules-one-write-across-holders-unknown-as-a.md` record; every other destination keeps that
-order. The header check adds a cause behind the `Denied(Publish)` of `7-six-asserted-refusals-and-notbuilt.md`.
+commit read no payload and stay as they were. These two orders change, for `owner` alone, the precedence of `dispatch`'s answers that
+`11-a-send-mark-takes-three-store-versions-of-its-operation.md` records, including where `OutOfRange` stands, and
+the lookup of a send again ahead of its mark and the confirmation of a held write that
+`61-the-publisher-s-rules-one-write-across-holders-unknown-as-a.md` records; every other destination keeps the
+order of the 11 entry, which the code holds. At the mark, an owner operation whose compartment differs from its
+task's answers `Unavailable` after the publish check and before any payload is read. The header check adds a cause behind the `Denied(Publish)` of `7-six-asserted-refusals-and-notbuilt.md`.
 
 **The reply.** A reply binds to a task when its stored event names that task: `bind` returns the task an event
 names after one read of the event's row, with no commit and no read of a task row, and the kernel's ports hold

@@ -18,8 +18,8 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId, EffectKind,
-    EventId, EventKind, Key, Operation, OperationId, OperationState, Receipt, Scope, ScopeId,
-    ScopeName, Serves, SourceId, SubjectId, Task, TaskId, TaskState, Timestamp, WaitState,
+    Event, EventId, EventKind, Key, Operation, OperationId, OperationState, Receipt, Scope,
+    ScopeId, ScopeName, Serves, SourceId, SubjectId, Task, TaskId, TaskState, Timestamp, WaitState,
 };
 use tod_core::verbs::{EffectRequest, Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, Kernel, KernelError};
@@ -63,8 +63,8 @@ fn mail() -> DestinationId {
 /// L-3: each stored operation keeps the derived id of the action matching its task, destination and payload
 /// hash. From the commit that first stores it, before the fixture learns its id, each stored task is bound by
 /// an opening event the fixture took in, and keeps the fixture's scope and compartment and serves what that
-/// event served at intake; a task whose id the fixture knows also serves what the fixture asked for. Events
-/// outside the fixture's opening events, such as a reply, judge no task. L-5: an operation holds a receipt
+/// event served at intake, which is what the fixture asked for. Events outside the fixture's opening events,
+/// such as a reply, judge no task. L-5: an operation holds a receipt
 /// exactly when it is `Confirmed`. Exactly one held write matches each confirmed operation's id, their
 /// receipts match, and each held write carries its operation's payload. The fixture also requires each held
 /// write to name a stored operation. The fixture rejects writes naming an `Intended` or `Failed` operation.
@@ -158,11 +158,6 @@ fn check(view: &InMemoryPorts, scope: ScopeId, expected: &Expected) {
             let fixture = (scope, compartment, serves);
             let stored = (task.scope, task.compartment, task.serves);
             assert_eq!(stored, fixture, "{rule}: {task:?} under {event:?}");
-        }
-        let made = expected.tasks.iter().find(|(id, _)| *id == task.id);
-        if let Some(&(_, serves)) = made {
-            let rule = "a task serves what its fixture asked for (L-3)";
-            assert_eq!(task.serves, serves, "{rule}: {task:?}");
         }
     }
 }
@@ -562,7 +557,35 @@ fn intent_of(
     let got = rig.kernel.request_effect(lease, request);
     let rule = "a request stores its intent under the id derived from its task, kind and destination (L-3)";
     assert_eq!(got, Ok(want), "{rule}: task {:?}, to {to:?}", task.id);
+    let state = rig.operation(want).state;
+    assert_eq!(state, OperationState::Intended, "{rule}: {want:?}");
     want
+}
+
+/// Runs `send`, a `dispatch` of `id` that reaches `deliver`, and requires the row read at the entry to that
+/// `deliver` to be `Dispatched` one version above the row before the call.
+#[track_caller]
+fn marked_send<T>(rig: &Rig, id: OperationId, send: impl FnOnce() -> T) -> T {
+    let prior = rig.row(&Key::Operation(id)).version();
+    let view = rig.ports.worker();
+    rig.destination.on_deliver(move || {
+        let row = world_row(&view, id);
+        let rule = "the send follows a mark of its own";
+        assert_eq!(row.version(), prior + 1, "{rule}: {id:?}");
+        let Record::Operation(operation) = row.into_record() else {
+            panic!("a record other than an operation under {id:?}");
+        };
+        assert_eq!(
+            operation.state,
+            OperationState::Dispatched,
+            "{rule}: {id:?}"
+        );
+    });
+    let hooks = rig.destination.hooks_ran();
+    let sent = send();
+    let rule = "the send's entry was checked";
+    assert_eq!(rig.destination.hooks_ran(), hooks + 1, "{rule}: {id:?}");
+    sent
 }
 
 fn by_hand(task: TaskId, scope: ScopeId, label: &[u8], body: &[u8]) -> Vec<u8> {
@@ -1336,20 +1359,27 @@ mod acceptance {
                 body.as_bytes(),
             );
             let intent_reads = reads();
+            let root_intent = rig.operation(root_id);
             let effect = EffectRequest::new(stepped.clone(), owner(), body.as_bytes().to_vec());
             let step = Step::new(vec![], vec![], vec![effect], StepEnd::Continue);
             let rule = "a continuing step plans its effect";
             assert_eq!(rig.kernel.commit_step(&child_lease, step), Ok(()), "{rule}");
             let child_id = derived_for(&child_task, &stepped, &owner());
+            let child_intent = rig.operation(child_id);
             let sent = [
-                (&root_task, &root_lease, &root_name, root_id),
-                (&child_task, &child_lease, &child_name, child_id),
+                (&root_task, &root_lease, &root_name, root_id, root_intent),
+                (
+                    &child_task,
+                    &child_lease,
+                    &child_name,
+                    child_id,
+                    child_intent,
+                ),
             ];
-            let intents: Vec<Operation> = sent.iter().map(|sent| rig.operation(sent.3)).collect();
-            for ((task, lease, name, id), intent) in sent.into_iter().zip(intents) {
+            for (task, lease, name, id, intent) in sent {
                 let (from, scope) = (task.id, task.scope);
                 let seen = format!("task {from:?}, scope {scope:?}, name {name:?}");
-                let dispatched = rig.kernel.dispatch(lease, id);
+                let dispatched = marked_send(&rig, id, || rig.kernel.dispatch(lease, id));
                 let stored = rig.operation(id);
                 let blobs = rig.ports.ports().blob_store;
                 let bytes = blobs.get(stored.compartment, &stored.payload_hash).unwrap();
@@ -1368,11 +1398,11 @@ mod acceptance {
                 assert_eq!(held, std::slice::from_ref(&want), "{rule}: {seen}");
                 let rule =
                     "payload_hash names the envelope the destination holds, from the intent on";
-                let hashes = (intent.payload_hash, stored.payload_hash);
+                let seen = (intent.state, intent.payload_hash, stored.payload_hash);
                 let want = ContentHash::of(&want);
                 assert_eq!(
-                    hashes,
-                    (want, want),
+                    seen,
+                    (OperationState::Intended, want, want),
                     "{rule}: the Intended and the final row of {id:?}"
                 );
             }
@@ -1394,20 +1424,20 @@ mod acceptance {
             );
             let rule = "an intent to another destination reads no scope row (C3)";
             assert_eq!(reads(), before, "{rule}: reads of the two scope rows");
+            let intent = rig.operation(tracked).payload_hash;
             let rule = "a granted message to tracker sends";
-            assert_eq!(
-                rig.kernel.dispatch(&root_lease, tracked),
-                CONFIRMED,
-                "{rule}"
-            );
+            let dispatched =
+                marked_send(&rig, tracked, || rig.kernel.dispatch(&root_lease, tracked));
+            assert_eq!(dispatched, CONFIRMED, "{rule}");
             let rule = "another destination holds the run's bytes as given (C3)";
             let held = held_writes(&rig, &tracker(), tracked);
             assert_eq!(held, [body.as_bytes().to_vec()], "{rule}");
-            let hash = rig.operation(tracked).payload_hash;
+            let hashes = (intent, rig.operation(tracked).payload_hash);
+            let want = ContentHash::of(body.as_bytes());
             assert_eq!(
-                hash,
-                ContentHash::of(body.as_bytes()),
-                "{rule}: {tracked:?}"
+                hashes,
+                (want, want),
+                "{rule}: the Intended and the final row of {tracked:?}"
             );
         }
 
@@ -1480,21 +1510,14 @@ mod acceptance {
                     }
                     plant(&rig, &task, &kind, rig.scope, state, &control);
                     let rule = "the control sends once with exactly its stored bytes";
-                    let logged = rig.destination.log().len();
-                    assert_eq!(
-                        rig.kernel.dispatch(&lease, id),
-                        CONFIRMED,
-                        "{rule}: {row}, {state:?}"
-                    );
-                    let calls = rig.destination.log().split_off(logged);
-                    let calls: Vec<_> = calls
-                        .into_iter()
-                        .map(|call| (call.verb, call.operation, call.payload))
-                        .collect();
+                    let logged = rig.destination.calls().len();
+                    let dispatched = marked_send(&rig, id, || rig.kernel.dispatch(&lease, id));
+                    assert_eq!(dispatched, CONFIRMED, "{rule}: {row}, {state:?}");
+                    let calls = rig.destination.calls().split_off(logged);
                     let deliver = ("deliver", id, control.clone());
                     let want = match state {
                         OperationState::Intended => vec![deliver],
-                        _ => vec![("lookup", id, vec![]), deliver],
+                        _ => [lookups(&[id]), vec![deliver]].concat(),
                     };
                     assert_eq!(
                         calls, want,
@@ -1521,14 +1544,10 @@ mod acceptance {
             let receipt = destination.deliver(&rig.operation(id), &control).unwrap();
             let rule =
                 "a send again whose write the destination holds confirms by its lookup alone";
-            let logged = rig.destination.log().len();
+            let logged = rig.destination.calls().len();
             assert_eq!(rig.kernel.dispatch(&lease, id), CONFIRMED, "{rule}: {id:?}");
-            let calls = rig.destination.log().split_off(logged);
-            let calls: Vec<_> = calls
-                .into_iter()
-                .map(|call| (call.verb, call.operation))
-                .collect();
-            assert_eq!(calls, [("lookup", id)], "{rule}: the destination's calls");
+            let calls = rig.destination.calls().split_off(logged);
+            assert_eq!(calls, lookups(&[id]), "{rule}: the destination's calls");
             let stored = rig.operation(id);
             let settled = (stored.state, stored.receipt);
             assert_eq!(
@@ -1548,11 +1567,8 @@ mod acceptance {
             let (task, lease) = planted(&rig, &mut stream, rig.scope);
             let question = kind_of(&mut stream, "question");
             let id = intent_of(&rig, &task, &lease, question, owner(), b"which build?");
-            assert_eq!(
-                rig.kernel.dispatch(&lease, id),
-                CONFIRMED,
-                "the question sends"
-            );
+            let dispatched = marked_send(&rig, id, || rig.kernel.dispatch(&lease, id));
+            assert_eq!(dispatched, CONFIRMED, "the question sends");
             let held = held_writes(&rig, &owner(), id);
             let [write] = &held[..] else {
                 panic!("one held write for {id:?}, held {held:?}");
@@ -1600,7 +1616,6 @@ mod acceptance {
             let (rig, store) = Rig::over(NoScan::over);
             let name = name_of(&mut stream, "team");
             let child = child_scope(&rig, &mut stream, rig.scope, &name);
-            let chain = [child, rig.scope];
             let (task, lease) = planted(&rig, &mut stream, child);
             let refuse = |row: &str, id: OperationId| {
                 eprintln!(
@@ -1620,9 +1635,12 @@ mod acceptance {
             let notice = kind_of(&mut stream, "notice");
             let to_owner = intent_of(&rig, &task, &lease, notice, owner(), b"build green");
             refuse("owner under a chain that grants tracker alone", to_owner);
-            grant(&rig, &chain, &owner());
+            grant(&rig, &[child], &owner());
+            refuse("owner granted in the task's own scope alone", to_owner);
+            grant(&rig, &[rig.scope], &owner());
             let rule = "a message to owner sends once owner is granted in every scope";
-            assert_eq!(rig.kernel.dispatch(&lease, to_owner), CONFIRMED, "{rule}");
+            let dispatched = marked_send(&rig, to_owner, || rig.kernel.dispatch(&lease, to_owner));
+            assert_eq!(dispatched, CONFIRMED, "{rule}");
             let want = by_hand(task.id, child, name.as_str().as_bytes(), b"build green");
             assert_eq!(held_writes(&rig, &owner(), to_owner), [want], "{rule}");
             let body = b"to the vendor \x1b[1mbold\xe2\x80\x8d".to_vec();
@@ -1634,7 +1652,8 @@ mod acceptance {
             grant(&rig, &[rig.scope], &mail());
             let rule =
                 "a message to another party carries the run's bytes, with no header or strip";
-            assert_eq!(rig.kernel.dispatch(&lease, to_mail), CONFIRMED, "{rule}");
+            let dispatched = marked_send(&rig, to_mail, || rig.kernel.dispatch(&lease, to_mail));
+            assert_eq!(dispatched, CONFIRMED, "{rule}");
             assert_eq!(held_writes(&rig, &mail(), to_mail), [body], "{rule}");
             let log = rig.destination.log().into_iter();
             let sent: Vec<OperationId> = log
@@ -1993,39 +2012,57 @@ mod oracle_controls {
         let id = TaskId::mint(world.rig.at(), u128::from(world.draw())).unwrap();
         let (scope, at) = (world.rig.scope, world.rig.at());
         let task = Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), at);
-        let mut bound = world.rig.event(event);
-        bound.task = Some(id);
-        let version = world.rig.row(&Key::Event(event)).version();
         let store = world.stores.borrow()[0].clone();
+        // A watched commit that the check must fail, with the message of the check's own rule.
+        let refused = |transaction: Transaction, rule: &str| {
+            let committed =
+                std::panic::catch_unwind(AssertUnwindSafe(|| store.commit(transaction)));
+            let failed = committed.expect_err("the check fails the commit");
+            let said = failed.downcast_ref::<String>().cloned().unwrap_or_default();
+            assert!(
+                said.contains(rule),
+                "the commit fails the check's rule {rule:?}: {said}"
+            );
+        };
+        // The first commit stores the wrong task and clears its opener's subjects, so the two rows agree.
+        let opener = world.rig.event(event);
+        let mut bound = opener.clone();
+        (bound.task, bound.subjects) = (Some(id), vec![]);
+        let version = world.rig.row(&Key::Event(event)).version();
         let first = Transaction::new()
             .put(Record::Task(task.clone()), Expect::Absent)
             .put(Record::Event(bound), Expect::Version(version));
-        let committed = std::panic::catch_unwind(AssertUnwindSafe(|| store.commit(first)));
-        let failed = committed.expect_err("the check fails the first commit");
-        let said = failed.downcast_ref::<String>().cloned().unwrap_or_default();
-        let rule = "a task serves what its event serves (L-3): Task {";
-        assert!(
-            said.contains(rule),
-            "the first commit fails the check's rule: {said}"
-        );
+        refused(first, "a task serves what its event serves (L-3): Task {");
         let corrected = Task {
             serves: Serves::Finding(subject),
             ..task
         };
-        let version = world.rig.row(&Key::Task(id)).version();
-        let second = Transaction::new().put(Record::Task(corrected), Expect::Version(version));
+        let restored = Event {
+            task: Some(id),
+            ..opener
+        };
+        let (task_version, event_version) = (
+            world.rig.row(&Key::Task(id)).version(),
+            world.rig.row(&Key::Event(event)).version(),
+        );
+        let second = Transaction::new()
+            .put(Record::Task(corrected), Expect::Version(task_version))
+            .put(Record::Event(restored), Expect::Version(event_version));
         assert_eq!(store.commit(second), Ok(()));
+        let (key, kind) = (
+            DeliveryKey::new("reply").unwrap(),
+            EventKind::new("reply").unwrap(),
+        );
+        let reply = Arrival::new(key, kind, vec![], b"yes".to_vec()).with_task(id);
+        let reply = world.rig.take_in(reply);
+        let rule = "a subjectless reply to a finding's task judges no task";
+        assert_eq!(world.rig.event(reply).task, Some(id), "{rule}: {reply:?}");
+        let serves = world.rig.task(id).0.serves;
+        assert_eq!(serves, Serves::Finding(subject), "{rule}: {id:?}");
         let alone = TaskId::mint(world.rig.at(), u128::from(world.draw())).unwrap();
         let alone = Task::new(alone, Serves::Goal, scope, CompartmentId::of(scope), at);
         let third = Transaction::new().put(Record::Task(alone), Expect::Absent);
-        let committed = std::panic::catch_unwind(AssertUnwindSafe(|| store.commit(third)));
-        let failed = committed.expect_err("the check fails a task that no event opened");
-        let said = failed.downcast_ref::<String>().cloned().unwrap_or_default();
-        let rule = "every stored task has its event (L-3): Task {";
-        assert!(
-            said.contains(rule),
-            "a task stored with no event fails the check's rule: {said}"
-        );
+        refused(third, "every stored task has its event (L-3): Task {");
     }
 
     #[test]
@@ -2062,55 +2099,66 @@ mod owner_controls {
         }
     }
 
-    /// An `Intended` row stored under the id `derived_for` gives for `derived_to` but holding `stored_to`, as
-    /// only a writer outside the verbs leaves it.
-    fn misrouted(
-        rig: &Rig,
-        task: &Task,
-        kind: &EffectKind,
-        derived_to: &DestinationId,
-        stored_to: &DestinationId,
-    ) -> OperationId {
-        let id = derived_for(task, kind, derived_to);
-        let blobs = rig.ports.ports().blob_store;
-        let hash = blobs.put(task.compartment, b"planted").unwrap();
-        let (scope, compartment) = (task.scope, task.compartment);
-        let operation = Operation::new(
-            id,
-            task.id,
-            hash,
-            stored_to.clone(),
-            scope,
-            compartment,
-            rig.at(),
-        );
+    fn amend_operation(rig: &Rig, id: OperationId, change: impl FnOnce(&mut Operation)) {
+        let mut operation = rig.operation(id);
+        change(&mut operation);
         rig.put(Record::Operation(operation));
-        id
     }
 
+    /// A continuing step that plans `request` alone.
+    fn stepped(rig: &Rig, lease: &Lease, request: EffectRequest) -> Result<(), KernelError> {
+        let step = Step::new(vec![], vec![], vec![request], StepEnd::Continue);
+        rig.kernel.commit_step(lease, step)
+    }
+
+    fn body_of(stream: &mut Stream, tag: &str) -> Vec<u8> {
+        format!("{tag} {:016x}", stream.draw()).into_bytes()
+    }
+
+    /// Each row is stored through the verbs and then changed through the rig, as only a writer outside the
+    /// verbs changes it: an `Intended` row under the id derived for one destination that holds another.
     #[test]
-    fn a_replacement_whose_stored_destination_differs_across_owner_is_refused() {
-        let mut stream = Stream::new(tod_seed(), "a_replacement_whose_stored_destination_differs");
+    fn a_replacement_on_the_other_side_of_owner_is_refused() {
+        let mut stream = Stream::new(tod_seed(), "a_replacement_on_the_other_side_of_owner");
         let (rig, store) = Rig::over(Hooked::over);
         let name = name_of(&mut stream, "ops");
         amend_scope(&rig, rig.scope, |scope| scope.name = name.clone());
-        grant(&rig, &[rig.scope], &owner());
         let (task, lease) = planted(&rig, &mut stream, rig.scope);
         let blobs = rig.ports.ports().blob_store;
-        let directions = [(tracker(), owner()), (owner(), tracker())];
-        for (requested_to, stored_to) in directions {
+        let scope_reads = || store.reads(&Key::Scope(rig.scope));
+        let wrapped = |to: &DestinationId, body: &[u8]| {
+            let label = name.as_str().as_bytes();
+            let owned = *to == owner();
+            owned
+                .then(|| by_hand(task.id, task.scope, label, body))
+                .unwrap_or_else(|| body.to_vec())
+        };
+        for (requested_to, stored_to) in [(tracker(), owner()), (owner(), tracker())] {
             let kind = kind_of(&mut stream, "misrouted");
-            let id = misrouted(&rig, &task, &kind, &requested_to, &stored_to);
-            let body = format!("body {:016x}", stream.draw()).into_bytes();
-            let envelope = by_hand(task.id, task.scope, name.as_str().as_bytes(), &body);
-            let request = || EffectRequest::new(kind.clone(), requested_to.clone(), body.clone());
+            let first = body_of(&mut stream, "first");
+            let id = intent_of(
+                &rig,
+                &task,
+                &lease,
+                kind.clone(),
+                requested_to.clone(),
+                &first,
+            );
+            amend_operation(&rig, id, |operation| {
+                operation.destination = stored_to.clone()
+            });
+            let body = body_of(&mut stream, "body");
+            let request = |bytes: &[u8]| {
+                EffectRequest::new(kind.clone(), requested_to.clone(), bytes.to_vec())
+            };
             let row = format!("a request to {requested_to:?} over a row to {stored_to:?}, {id:?}");
             eprintln!(
-                "rule: a replacement whose stored destination differs across owner stores nothing \
-                 (C3); row: {row}"
+                "rule: a replacement on the other side of owner from its stored row stores nothing (C3); \
+                 row: {row}"
             );
+            let reads = scope_reads();
             let unavailable = KernelError::Unavailable;
-            let ask = || rig.kernel.request_effect(&lease, request());
+            let ask = || rig.kernel.request_effect(&lease, request(&body));
             assert_refused(
                 rig.observer(),
                 store.records(),
@@ -2118,10 +2166,7 @@ mod owner_controls {
                 unavailable.clone(),
                 ask,
             );
-            let step = || {
-                let step = Step::new(vec![], vec![], vec![request()], StepEnd::Continue);
-                rig.kernel.commit_step(&lease, step)
-            };
+            let step = || stepped(&rig, &lease, request(&body));
             assert_refused(
                 rig.observer(),
                 store.records(),
@@ -2129,29 +2174,157 @@ mod owner_controls {
                 unavailable,
                 step,
             );
-            let rule = "a refused replacement puts neither the run's bytes nor an envelope";
+            let rule = "a refused replacement reads no scope row and puts neither the run's bytes nor an envelope";
+            assert_eq!(scope_reads(), reads, "{rule}: {row}");
+            let envelope = by_hand(task.id, task.scope, name.as_str().as_bytes(), &body);
             for bytes in [&body, &envelope] {
                 let put = blobs
                     .get(task.compartment, &ContentHash::of(bytes))
                     .unwrap();
                 assert_eq!(put, None, "{rule}: {row}");
             }
-            let mut consistent = rig.operation(id);
-            consistent.destination = requested_to.clone();
-            rig.put(Record::Operation(consistent));
+            amend_operation(&rig, id, |operation| {
+                operation.destination = requested_to.clone()
+            });
             let rule = "the same request over a consistent row replaces its payload";
             assert_eq!(
-                rig.kernel.request_effect(&lease, request()),
+                rig.kernel.request_effect(&lease, request(&body)),
                 Ok(id),
                 "{rule}: {row}"
             );
-            let want = if requested_to == owner() {
-                envelope
-            } else {
-                body
-            };
-            let stored = rig.operation(id).payload_hash;
-            assert_eq!(stored, ContentHash::of(&want), "{rule}: {row}");
+            let want = ContentHash::of(&wrapped(&requested_to, &body));
+            assert_eq!(rig.operation(id).payload_hash, want, "{rule}: {row}");
+            let reworded = body_of(&mut stream, "reworded");
+            assert_eq!(
+                stepped(&rig, &lease, request(&reworded)),
+                Ok(()),
+                "{rule}: a step, {row}"
+            );
+            let want = ContentHash::of(&wrapped(&requested_to, &reworded));
+            assert_eq!(
+                rig.operation(id).payload_hash,
+                want,
+                "{rule}: a step, {row}"
+            );
+        }
+        let kind = kind_of(&mut stream, "mailed");
+        let first = body_of(&mut stream, "first");
+        let id = intent_of(&rig, &task, &lease, kind.clone(), tracker(), &first);
+        amend_operation(&rig, id, |operation| operation.destination = mail());
+        let body = body_of(&mut stream, "body");
+        let reads = scope_reads();
+        let rule = "a replacement with owner on neither side stores the run's bytes and reads no scope row (C3)";
+        let request = EffectRequest::new(kind, tracker(), body.clone());
+        assert_eq!(rig.kernel.request_effect(&lease, request), Ok(id), "{rule}");
+        let stored = rig.operation(id);
+        let seen = (stored.destination, stored.payload_hash, scope_reads());
+        assert_eq!(
+            seen,
+            (mail(), ContentHash::of(&body), reads),
+            "{rule}: {id:?}"
+        );
+    }
+
+    /// An owner row's compartment changed through the rig, as only a writer outside the verbs changes it.
+    #[test]
+    fn an_owner_row_of_another_compartment_is_refused() {
+        let mut stream = Stream::new(tod_seed(), "an_owner_row_of_another_compartment_is_refused");
+        let (rig, store) = Rig::over(Hooked::over);
+        let name = name_of(&mut stream, "ops");
+        amend_scope(&rig, rig.scope, |scope| scope.name = name.clone());
+        grant(&rig, &[rig.scope], &owner());
+        let (task, lease) = planted(&rig, &mut stream, rig.scope);
+        let foreign = CompartmentId::of(seeded_scope(&rig, stream.draw()));
+        let blobs = rig.ports.ports().blob_store;
+        let label = name.as_str().as_bytes();
+        let unavailable = KernelError::Unavailable;
+        let kind = kind_of(&mut stream, "moved");
+        let first = body_of(&mut stream, "first");
+        let id = intent_of(&rig, &task, &lease, kind.clone(), owner(), &first);
+        amend_operation(&rig, id, |operation| operation.compartment = foreign);
+        let body = body_of(&mut stream, "body");
+        let request = || EffectRequest::new(kind.clone(), owner(), body.clone());
+        eprintln!(
+            "rule: an owner row of another compartment than its task's takes no replacement (L-3); \
+             row: {id:?}"
+        );
+        let ask = || rig.kernel.request_effect(&lease, request());
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            unavailable.clone(),
+            ask,
+        );
+        let step = || stepped(&rig, &lease, request());
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            unavailable.clone(),
+            step,
+        );
+        let envelope = by_hand(task.id, task.scope, label, &body);
+        let rule = "a refused replacement puts no envelope";
+        for compartment in [task.compartment, foreign] {
+            let put = blobs.get(compartment, &ContentHash::of(&envelope)).unwrap();
+            assert_eq!(put, None, "{rule}: {id:?} in {compartment:?}");
+        }
+        amend_operation(&rig, id, |operation| {
+            operation.compartment = task.compartment
+        });
+        let rule = "the request over the task's own compartment replaces its payload, and it sends";
+        assert_eq!(
+            rig.kernel.request_effect(&lease, request()),
+            Ok(id),
+            "{rule}"
+        );
+        let dispatched = marked_send(&rig, id, || rig.kernel.dispatch(&lease, id));
+        assert_eq!(dispatched, CONFIRMED, "{rule}: {id:?}");
+        assert_eq!(
+            held_writes(&rig, &owner(), id),
+            [envelope],
+            "{rule}: {id:?}"
+        );
+        let control = by_hand(task.id, task.scope, label, b"deploy finished");
+        for state in [OperationState::Intended, OperationState::Dispatched] {
+            for present in [true, false] {
+                let kind = kind_of(&mut stream, "foreign");
+                let id = plant(&rig, &task, &kind, rig.scope, state, &control);
+                let hash = if present {
+                    blobs.put(foreign, &control).unwrap()
+                } else {
+                    ContentHash::of(&body_of(&mut stream, "absent"))
+                };
+                amend_operation(&rig, id, |operation| {
+                    (operation.compartment, operation.payload_hash) = (foreign, hash);
+                });
+                eprintln!(
+                    "rule: an owner row of another compartment than its task's passes no mark (L-3); \
+                     row: {state:?}, blob present {present}, {id:?}"
+                );
+                let dispatch = || rig.kernel.dispatch(&lease, id);
+                assert_refused(
+                    rig.observer(),
+                    store.records(),
+                    &rig.destination,
+                    unavailable.clone(),
+                    dispatch,
+                );
+                amend_operation(&rig, id, |operation| {
+                    let own = (task.compartment, ContentHash::of(&control));
+                    (operation.compartment, operation.payload_hash) = own;
+                });
+                let rule = "the row under its task's own compartment sends its bytes once";
+                let dispatched = marked_send(&rig, id, || rig.kernel.dispatch(&lease, id));
+                assert_eq!(dispatched, CONFIRMED, "{rule}: {state:?}, {id:?}");
+                let held = held_writes(&rig, &owner(), id);
+                assert_eq!(
+                    held,
+                    std::slice::from_ref(&control),
+                    "{rule}: {state:?}, {id:?}"
+                );
+            }
         }
     }
 }

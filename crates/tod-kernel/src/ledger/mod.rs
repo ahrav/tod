@@ -63,8 +63,11 @@ impl Kernel {
     /// While the operation is `Intended` a later request replaces its task, its scope and its payload; a new
     /// or replaced intent needs a `Running` task. The commit puts the task unchanged under its version, so a
     /// finish that read the task before this intent conflicts and reads the task's operations again. A request
-    /// to `owner` stores the envelope, and `payload_hash` names it; where the leased task's own scope row is
-    /// absent, such a request returns `NotFound` with that scope's key and stores no envelope.
+    /// to `owner` stores the envelope, and `payload_hash` names it. Where this call plans a new or replacement
+    /// intent to `owner` and the leased task's own scope row is absent, it returns `NotFound` with that scope's
+    /// key and puts no envelope for it. A stored `Intended` row on the other side of `owner` from the request,
+    /// or a stored owner row of another compartment than the task's, answers `Unavailable` while the row
+    /// stands.
     pub fn request_effect(
         &self,
         lease: &Lease,
@@ -108,9 +111,9 @@ impl Kernel {
     /// The put that `request` makes over `current`, the operation its id names as stored or as planned: a new
     /// `Intended` operation, or the replaced task, scope and payload of one still `Intended`. An operation past
     /// its dispatch mark stays as stored, and the plan is `None`. A replacement whose put would leave fewer
-    /// versions than a send needs returns `OutOfRange` before the payload is stored. A stored row whose
-    /// destination differs from the request's, where either is `owner`, returns `Unavailable` before the payload
-    /// is stored. After these checks, a request to `owner` reads the scope row of the task's own scope and
+    /// versions than a send needs returns `OutOfRange` before the payload is stored. A stored row on the other
+    /// side of `owner` from the request, or a stored owner row of another compartment than the task's, returns
+    /// `Unavailable` before this call puts its payload. After these checks, a request to `owner` reads the scope row of the task's own scope and
     /// stores the envelope of the task's id, that scope's id, the row's name and the request's bytes; an absent
     /// row returns `NotFound` with the scope's key before this call puts its payload. A request to any other
     /// destination stores its own bytes.
@@ -131,16 +134,18 @@ impl Kernel {
         {
             return Err(KernelError::OutOfRange);
         }
-        // The id derives from the destination, so a stored row under it with another destination breaks the
-        // store's contract; where either destination is `owner`, the wrap would follow the wrong one.
+        // The id derives from the destination and the compartment. A stored row under it that names another
+        // side of `owner`, or an owner row of another compartment, is one no verb writes, and the wrap or the
+        // put would follow one side while the send follows the other.
+        let to_owner = is_owner_bound(&request.destination);
         if let Some((operation, _)) = &current
-            && operation.destination != request.destination
-            && (is_owner_bound(&operation.destination) || is_owner_bound(&request.destination))
+            && (is_owner_bound(&operation.destination) != to_owner
+                || (to_owner && operation.compartment != task.compartment))
         {
             return Err(KernelError::Unavailable);
         }
         let envelope;
-        let bytes = if is_owner_bound(&request.destination) {
+        let bytes = if to_owner {
             let (scope, _) = self.fetch::<Scope>(Key::Scope(task.scope))?;
             envelope = message::envelope(task.id, task.scope, &scope.name, &request.payload);
             &envelope
@@ -186,7 +191,8 @@ impl Kernel {
     /// stored bytes must read as an envelope whose task id is the leased task's and whose scope id is the
     /// `scope` of that task's row. On a mismatch the pass runs again where a row it read changed, and returns
     /// `Denied(Publish)` where every row held its version; both exits come before any lookup, mark or send.
-    /// For `owner` alone, `dispatch` reports `PayloadMissing` for an absent blob and `Unavailable` for a
+    /// An operation to `owner` whose compartment differs from its task's answers `Unavailable` after the
+    /// publish check and before any payload is read. For `owner` alone, `dispatch` reports `PayloadMissing` for an absent blob and `Unavailable` for a
     /// blob-store error before the lookup of a held write and before `OutOfRange`; every other destination
     /// keeps the order above. The acceptance case `unlabelled_owner_message_passes_no_mark` observes the
     /// header check.
@@ -255,6 +261,10 @@ impl Kernel {
             return Ok(Plan::Retry);
         }
         let loaded = if is_owner_bound(&operation.destination) {
+            // The operation's id derives from its task's compartment, so no verb writes it under another.
+            if operation.compartment != task.compartment {
+                return Err(KernelError::Unavailable);
+            }
             let bytes = self.payload(&operation)?;
             let header = message::read(&bytes).map(|read| (read.task, read.scope));
             if header != Some((task.id, task.scope)) {

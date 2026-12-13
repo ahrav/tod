@@ -24,20 +24,24 @@ pub fn is_owner_bound(destination: &DestinationId) -> bool {
 /// The parts of a format 1 envelope as `read` returns them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message<'a> {
-    /// The id of the task that formed the message.
+    /// The task id the header states. For an envelope the kernel wrote, it is the task that formed the message;
+    /// `read` establishes no origin, and the dispatch mark alone compares it with a leased task.
     pub task: TaskId,
-    /// The id of that task's scope. The id, and only the id, names the scope.
+    /// The scope id the header states: the id, and only the id, names the scope. For an envelope the kernel
+    /// wrote, it is the task's scope at the intent, which a later host write that moves the task leaves as is.
     pub scope: ScopeId,
     /// A copy for display: the name the scope held when the intent was planned, as the header states it.
     pub label: ScopeName,
-    /// The bytes behind the header, as stored. The kernel's writer stripped them; `read` returns them as found,
-    /// so they may hold ill-formed UTF-8 or characters of the hidden set when another writer formed them.
+    /// The bytes behind the header, as stored. `read` returns them as found, so they may hold ill-formed UTF-8
+    /// or characters of the hidden set that `envelope` names; `read` establishes nothing about their writer.
     pub body: &'a [u8],
 }
 
 /// `envelope` writes format 1. It replaces each invalid UTF-8 subsequence that `String::from_utf8_lossy`
-/// finds in `body` with U+FFFD and drops every character of the hidden set but line feed and tab. The
-/// envelope's bytes depend on the four inputs alone.
+/// finds in `body` with U+FFFD and drops every character of the hidden set but line feed and tab, which are
+/// members of the set that the writer keeps. The hidden set is every control character (U+0000 to U+001F and
+/// U+007F to U+009F), U+2028 and U+2029, every code point of the Default_Ignorable_Code_Point property of
+/// Unicode 18.0.0, and U+FFF9 to U+FFFB. The envelope's bytes depend on the four inputs alone.
 #[must_use]
 pub fn envelope(task: TaskId, scope: ScopeId, label: &ScopeName, body: &[u8]) -> Vec<u8> {
     let label = label.as_str().as_bytes();
@@ -154,7 +158,7 @@ mod tests {
     fn the_strip_drops_the_hidden_set_but_line_feed_and_tab() {
         let (task, scope) = ids();
         let each_range = "x\u{1b}x\u{7f}x\u{9b}x\u{ad}x\u{34f}x\u{61c}x\u{115f}x\u{17b4}x\u{180b}x\u{200d}x\u{2028}x\u{2029}x\u{202e}x\u{2066}x\u{3164}x\u{fe0f}x\u{feff}x\u{ffa0}x\u{fff0}x\u{fffa}x\u{1bca0}x\u{1d173}x\u{e0041}x";
-        let rows: [(&str, &[u8], &str); 8] = [
+        let rows: [(&str, &[u8], &str); 10] = [
             ("tab and line feed kept", b"a\tb\nc", "a\tb\nc"),
             (
                 "U+0008, U+000B, CR and form feed dropped",
@@ -174,6 +178,12 @@ mod tests {
             ("ff", &[0xff], "\u{fffd}"),
             ("f1 80 61", &[0xf1, 0x80, 0x61], "\u{fffd}a"),
             ("c0 80", &[0xc0, 0x80], "\u{fffd}\u{fffd}"),
+            ("text around ff", b"ab\xffcd", "ab\u{fffd}cd"),
+            (
+                "a four-byte character kept",
+                "a\u{1f600}b".as_bytes(),
+                "a\u{1f600}b",
+            ),
             ("empty", b"", ""),
         ];
         for (row, given, kept) in rows {

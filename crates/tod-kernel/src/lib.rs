@@ -68,11 +68,15 @@ pub enum KernelError {
     TaskCancelled,
     OutcomeUnknown,
     SourceUnreadable,
-    /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown.
+    /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown. A
+    /// stored operation that breaks the store's contract for `owner` also answers it, and answers it again on
+    /// each call while the row stands: an `Intended` row a request would replace on the other side of `owner`,
+    /// or an owner row of another compartment than its task's at an intent or a dispatch.
     Unavailable,
-    /// The record a call names is absent from the store. A request to `owner`, through `request_effect` or a
-    /// step's effect, also returns it with the key of the leased task's own scope where that scope's row is
-    /// absent; requests to other destinations read no scope row.
+    /// The record a call names is absent from the store. Planning a new or replacement intent to `owner`,
+    /// through `request_effect` or a continuing or parking step, also returns it with the key of the leased
+    /// task's own scope where that scope's row is absent; planning an intent to another destination reads no
+    /// scope row.
     NotFound(Key),
     /// A timeout asked to settle a wait whose deadline the store's clock has yet to reach.
     NotDue,
