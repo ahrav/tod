@@ -4,8 +4,10 @@
 
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
-    FencingToken, Key, OperationId, OperationState, TaskId, TaskState, WaitState, WorkerId,
+    EffectKind, FencingToken, Key, OperationId, OperationState, TaskId, TaskState, WaitState,
+    WorkerId,
 };
+use tod_core::verbs::EffectRequest;
 
 use super::*;
 use crate::roles::step_verb;
@@ -490,23 +492,28 @@ fn row_14_counts_the_kernel_s_cancel_of_a_stored_task() {
     }
 }
 
-/// With `stored_ahead`, slot 0 stores the intent through `request_effect` before the step that requests the
-/// same effect, so the step's commit puts a stored operation again.
-fn steps_over_an_intent(stored_ahead: bool) -> (Scenario, Hooks, Commits) {
+/// With `ahead`, slot 0 stores that request's intent through `request_effect` before the step, which requests
+/// `send_request()`. The last value holds the id of the operation stored ahead, as the stepping call reads it.
+fn steps_over_an_intent(
+    ahead: Option<EffectRequest>,
+) -> (Scenario, Hooks, Commits, Arc<Mutex<Option<OperationId>>>) {
     let (mut hooks, cell) = run_handle();
     let stepping = |verb: &Verb| matches!(verb, Verb::CommitStep { .. });
     let (watch, commits) = commits_during(&cell, stepping);
     hooks.watch = Some(watch);
-    let (mut stepped, mut sent) = (false, false);
+    let stored: Arc<Mutex<Option<OperationId>>> = Arc::default();
+    let seen = Arc::clone(&stored);
+    let mut stepped = false;
     let role = holder(move |ctx, event, lease| {
-        let intent = ctx.world().task_operations(lease.task).pop();
-        if stored_ahead && intent.is_none() {
+        let held = ctx.world().task_operations(lease.task);
+        if let Some(request) = ahead.clone().filter(|_| held.is_empty()) {
             let requested = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
-                kernel.request_effect(&lease, send_request())
+                kernel.request_effect(&lease, request)
             });
             return Some(taken(requested.map(|_| ())));
         }
         if !std::mem::replace(&mut stepped, true) {
+            *hold(&seen, "stored") = held.first().map(|intent| intent.id);
             let step = Step::new(
                 vec![event],
                 Vec::new(),
@@ -518,10 +525,8 @@ fn steps_over_an_intent(stored_ahead: bool) -> (Scenario, Hooks, Commits) {
             });
             return Some(taken(result));
         }
-        let intent = intent.filter(|held| held.state == OperationState::Intended)?;
-        if std::mem::replace(&mut sent, true) {
-            return None;
-        }
+        let intended = |held: &tod_core::records::Operation| held.state == OperationState::Intended;
+        let intent = held.into_iter().find(intended)?;
         let dispatched = ctx.call(Verb::Dispatch(intent.id), Some(&lease), |kernel| {
             kernel.dispatch(&lease, intent.id)
         });
@@ -529,26 +534,49 @@ fn steps_over_an_intent(stored_ahead: bool) -> (Scenario, Hooks, Commits) {
     });
     let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
     scenario.profile.drawn_crashes = false;
-    (scenario, hooks, commits)
+    (scenario, hooks, commits, stored)
 }
 
+/// Row 2 reads a destination: a step counts where its intent lands at a marked destination at which the lease's
+/// task held no operation before the commit. The second row puts again the intent stored ahead, and the third
+/// puts a new operation where the task already holds one of another effect kind.
 #[test]
 fn row_2_counts_a_step_whose_intent_the_store_first_holds_after_its_commit() {
-    for (stored_ahead, count) in [(false, Some(&1)), (true, None)] {
+    let other_kind = EffectRequest::new(
+        EffectKind::new("note").expect("a label"),
+        to(0),
+        b"y".to_vec(),
+    );
+    for (ahead, count) in [
+        (None, Some(&1)),
+        (Some(send_request()), None),
+        (Some(other_kind), None),
+    ] {
         for oracle in [Oracle::On, Oracle::Off] {
-            let (scenario, hooks, commits) = steps_over_an_intent(stored_ahead);
+            let row = format!("{:?} {oracle:?}", ahead.as_ref().map(|held| &held.kind));
+            let (scenario, hooks, commits, stored) = steps_over_an_intent(ahead.clone());
             let (report, _) = execute(scenario, CASE, 0, oracle, hooks);
             passed(&report);
             let commits = hold(&commits, "commits").clone();
             let [(SlotId(0), Outcome::Done, _, puts)] = commits.as_slice() else {
-                panic!("{stored_ahead} {oracle:?}: the step's one commit applies: {commits:?}");
+                panic!("{row}: the step's one commit applies: {commits:?}");
             };
-            let puts_intent = puts.iter().any(|key| matches!(key, Key::Operation(_)));
-            assert!(puts_intent, "{stored_ahead} {oracle:?}: {puts:?}");
+            let put: Vec<&Key> = puts
+                .iter()
+                .filter(|key| matches!(key, Key::Operation(_)))
+                .collect();
+            assert_eq!(put.len(), 1, "{row}: the step puts one intent: {puts:?}");
+            let stored = hold(&stored, "stored").map(Key::Operation);
+            assert_eq!(stored.is_some(), ahead.is_some(), "{row}");
+            let again = stored.as_ref() == Some(put[0]);
+            let same_kind = ahead
+                .as_ref()
+                .is_some_and(|held| held.kind == send_request().kind);
+            assert_eq!(again, same_kind, "{row}: {stored:?} {puts:?}");
             assert_eq!(
                 report.witnesses.get(witness::ROW_2),
                 count,
-                "{stored_ahead} {oracle:?}: {}",
+                "{row}: {}",
                 report.line()
             );
         }

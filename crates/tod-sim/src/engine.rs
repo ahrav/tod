@@ -21,8 +21,8 @@ use tod_core::predicates::{
     i6_c,
 };
 use tod_core::records::{
-    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, SourceId, TaskId,
-    TaskState, Timestamp, WaitState, WorkerId,
+    CorrelationId, DestinationId, EventStatus, FencingToken, Key, OperationId, OperationState,
+    SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease};
 
@@ -124,10 +124,11 @@ struct Core {
     /// `live_cancels[slot]` flags a pending commit that puts the marked `CancelTask` target while the store holds
     /// that task in a state other than `Cancelled`.
     live_cancels: Vec<bool>,
-    /// For a pending `CommitStep` with destinations, `new_intents[slot]` lists the IDs of operation puts whose
-    /// keys are absent from the store before commit.
-    new_intents: Vec<Vec<OperationId>>,
-    /// `first_claims` records the token and worker from each task's first applied claim.
+    /// For a pending commit of a `CommitStep`, `free[slot]` lists the marked destinations at which the store
+    /// holds no operation of the lease's task before the commit.
+    free: Vec<Vec<DestinationId>>,
+    /// `first_claims` records the token and worker from each task's first applied claim: the commit behind
+    /// which the stored task names the claiming slot's worker under a token above the one read before it.
     first_claims: BTreeMap<TaskId, (FencingToken, WorkerId)>,
     crashed: BTreeSet<WorkerId>,
     taken_over: BTreeSet<TaskId>,
@@ -335,7 +336,7 @@ pub(crate) fn execute(
         lost_acks: BTreeSet::new(),
         predecessors: vec![None; n],
         live_cancels: vec![false; n],
-        new_intents: vec![Vec::new(); n],
+        free: vec![Vec::new(); n],
         first_claims: BTreeMap::new(),
         crashed: BTreeSet::new(),
         taken_over: BTreeSet::new(),
@@ -1132,15 +1133,13 @@ impl Engine for Run {
             }
             _ => false,
         };
-        let new_intents = match verb {
-            Some(Verb::CommitStep { destinations, .. })
+        let free = match (verb, lease) {
+            (Some(Verb::CommitStep { destinations, .. }), Some(lease))
                 if call.method == Method::Commit && !destinations.is_empty() =>
             {
-                let new = |key: &Key| match key {
-                    Key::Operation(id) if self.world.read(key).is_none() => Some(*id),
-                    _ => None,
-                };
-                puts.iter().filter_map(new).collect()
+                let held = self.world.task_operations(lease.task);
+                let free = |to: &&DestinationId| held.iter().all(|op| op.destination != **to);
+                destinations.iter().filter(free).cloned().collect()
             }
             _ => Vec::new(),
         };
@@ -1149,7 +1148,7 @@ impl Engine for Run {
         core.positions[slot_index(slot)] = positions;
         core.predecessors[slot_index(slot)] = predecessor;
         core.live_cancels[slot_index(slot)] = live_cancel;
-        core.new_intents[slot_index(slot)] = new_intents;
+        core.free[slot_index(slot)] = free;
         answer.grant
     }
 
@@ -1169,7 +1168,7 @@ impl Engine for Run {
         if applied {
             self.applied.fetch_add(1, Ordering::Relaxed);
         }
-        let (mark, first, mut positions, live_cancel, new_intents, prior, worker) = {
+        let (mark, first, mut positions, live_cancel, free, prior, worker) = {
             let mut core = self.core();
             let flight = core.flights.get(&slot);
             (
@@ -1177,7 +1176,7 @@ impl Engine for Run {
                 applied && flight.is_some_and(|f| !f.has_applied),
                 std::mem::take(&mut core.positions[at]),
                 std::mem::take(&mut core.live_cancels[at]),
-                std::mem::take(&mut core.new_intents[at]),
+                std::mem::take(&mut core.free[at]),
                 core.predecessors[at].take(),
                 core.workers[at],
             )
@@ -1228,9 +1227,9 @@ impl Engine for Run {
                 && (acked || usize::try_from(now).is_ok_and(|n| n <= self.world.pushed_on(source)))
         });
         let carries_step_work = match verb {
-            Some(Verb::CommitStep { waits, destinations, .. }) if first => puts.iter().any(|key| match key {
+            Some(Verb::CommitStep { waits, .. }) if first => puts.iter().any(|key| match key {
                 Key::Wait(id) if waits.contains(id) => matches!(self.world.read(key), Some(Record::Wait(wait)) if Some(wait.task) == lease_task),
-                Key::Operation(id) if new_intents.contains(id) => matches!(self.world.read(key), Some(Record::Operation(op)) if Some(op.task) == lease_task && destinations.contains(&op.destination)),
+                Key::Operation(_) => matches!(self.world.read(key), Some(Record::Operation(op)) if Some(op.task) == lease_task && free.contains(&op.destination)),
                 _ => false,
             }),
             _ => false,
