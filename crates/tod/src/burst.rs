@@ -407,9 +407,10 @@ fn shape(workload: &Workload) -> Result<(), Error> {
 ///
 /// Before pushing, `drive` returns `Start` when the workload is empty or its first delivery's source is not 0.
 /// Otherwise, before pushing, `drive` returns `Source` with the position of the first delivery whose source
-/// index is at least `SOURCES`, if any. `drive` returns `Push` as soon as a push fails, a port or kernel error
-/// for a failed call, and `Interval`, `Counts`, `Position`, `Unacknowledged`, `Undelivered`, `NoPending`,
-/// `Behind` or `Age` when a check fails. The pushes, commits and take-in that ran before an error stay in the
+/// index is at least `SOURCES`, if any, and then `Alias` with the first source slot whose id repeats an earlier
+/// slot's. `drive` returns `Push` as soon as a push fails, a port or kernel error for a failed call, and
+/// `Interval`, `Counts`, `Position`, `Unacknowledged`, `Undelivered`, `Pending`, `NoPending`, `Behind` or `Age`
+/// when a check after the take-in fails. The pushes, commits and take-in that ran before an error stay in the
 /// ports.
 pub fn drive(
     ports: &Ports,
