@@ -8,8 +8,9 @@
 //! stand before the common fields at level 1, which "The rules that keep stored bytes stable" in
 //! `docs/decisions/` allows until the first store that outlives a test run. Discard stores whose `Task` layout
 //! predates `exposed` and `read_private`: if the first two `scope` bytes are each 0 or 1, the decoder can read
-//! them as those flags and shift the remaining fields. A field added at a later level stands after
-//! `schema_version`. Each `new` follows the rule under "What a record's constructor takes" in `docs/decisions/`.
+//! them as those flags and shift the remaining fields. `Scope`'s `paused_at` stands after `budget` at level 1
+//! by the same rule, so a store whose `Scope` layout predates it is discarded too. A field added at a later
+//! level stands after `schema_version`. Each `new` follows the rule under "What a record's constructor takes" in `docs/decisions/`.
 
 use super::{
     Alias, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,
@@ -25,8 +26,10 @@ use super::{
 ///
 /// `parent` is the delegator's scope and is `None` for a root scope. `authority` is what this scope grants; a
 /// task's effective authority is the intersection of the grants from its scope to the root. `budget` holds the
-/// spend cap. A scope's own `scope`
-/// field equals its `id` (see [`Scope::is_well_formed`]).
+/// spend cap. `paused_at` is the store's time of the pause this scope holds, `None` while it holds none: a
+/// scope chain is paused while the store's scope ([`ScopeId::STORE`]) holds a time, or while the walk resolves
+/// the whole chain and a scope of it holds one. On a chain the walk cannot resolve, the store's pause alone
+/// counts. A scope's own `scope` field equals its `id` (see [`Scope::is_well_formed`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     pub id: ScopeId,
@@ -34,6 +37,7 @@ pub struct Scope {
     pub goal_version: GoalVersion,
     pub authority: Authority,
     pub budget: Budget,
+    pub paused_at: Option<Timestamp>,
     pub scope: ScopeId,
     pub compartment: CompartmentId,
     pub created_at: Timestamp,
@@ -206,8 +210,8 @@ pub struct Claim {
 }
 
 impl Scope {
-    /// Builds a root scope: `parent` is `None` and `scope` is `id`. A delegated scope is built the same way and
-    /// then given its `parent`.
+    /// Builds a root scope: `parent` is `None`, `paused_at` is `None` and `scope` is `id`. A delegated scope is
+    /// built the same way and then given its `parent`.
     #[must_use]
     pub fn new(
         id: ScopeId,
@@ -222,11 +226,30 @@ impl Scope {
             goal_version: GoalVersion::INITIAL,
             authority,
             budget,
+            paused_at: None,
             scope: id,
             compartment,
             created_at,
             schema_version: SchemaVersion::INITIAL,
         }
+    }
+
+    /// The store's own scope record at `created_at`: the id [`ScopeId::STORE`], no parent, the empty
+    /// authority, a budget of zero, no pause time and the compartment of its own id. The kernel's chain walk
+    /// stops at its id as an unresolved chain before it loads the row. Its writers reserve the key: the operator's
+    /// `pause` and `resume` of U8, a later unit, are to be its only writers, and neither `ScopeId::mint` nor the
+    /// record's validation enforces it.
+    #[must_use]
+    pub fn store(created_at: Timestamp) -> Self {
+        let id = ScopeId::STORE;
+        let budget = Budget::capped_at(Cost::from_billionths(0));
+        Self::new(
+            id,
+            Authority::empty(),
+            budget,
+            CompartmentId::of(id),
+            created_at,
+        )
     }
 
     /// `true` when `scope` equals `id`. It reads no other field.
