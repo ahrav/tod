@@ -771,6 +771,8 @@ fn takeover_leg(seed: u64, verb: RequestKind) {
     for _ in 0..reads {
         steps.push(Step::Ask(RunRequest::Read(Key::Task(task))));
     }
+    let appended = drawn_bytes(&mut draws, 1, 16);
+    steps.push(Step::Ask(RunRequest::ModelCall(appended)));
     steps.push(match verb {
         RequestKind::RunTool => Step::Ask(RunRequest::RunTool(input)),
         _ => Step::Effect {
@@ -785,6 +787,12 @@ fn takeover_leg(seed: u64, verb: RequestKind) {
     for _ in 0..reads {
         assert_eq!(turn(hand.did(), RequestKind::Read).refused, None);
     }
+    let calls = world.rig.ports.model_access().calls().len();
+    assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+    let invalid = RunReply::Refused(RunRefusal::Invalid);
+    assert_eq!(hand.answered(reads + 2), invalid, "a worker with no policy");
+    let sent = world.rig.ports.model_access().calls().len();
+    assert_eq!(sent, calls, "a worker with no policy calls nothing");
     let (second, _, _) = world.second();
     let (handoff, fired) = (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
     let (handed, flag, observer) = (handoff.clone(), fired.clone(), world.rig.worker_store());
@@ -800,8 +808,13 @@ fn takeover_leg(seed: u64, verb: RequestKind) {
     let (commits, puts) = (hand.commits(), hand.puts());
     let (submitted, live) = (world.submitted(), world.live());
     let sends = world.rig.ports.destination().sends(&tracker());
-    let seq = reads + 2;
-    assert_eq!(hand.did(), PassKind::Ended(EndCause::LeaseLost), "{verb:?}");
+    let seq = reads + 3;
+    let pass = hand.worker.pass();
+    assert!(
+        !pass.renewed,
+        "the hook runs inside the relayed verb, past no renewal"
+    );
+    assert_eq!(pass.did, PassKind::Ended(EndCause::LeaseLost), "{verb:?}");
     assert!(fired.load(Ordering::SeqCst), "the hook ran inside the verb");
     let handed = locked(&handoff)
         .take()
