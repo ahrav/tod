@@ -6,7 +6,8 @@ that a case met with a hang. Each of them inside the ticket's claims now has a c
 against its defect.
 
 The end sequence's grace. `tests/child.rs` starts a peer under the cases' grace of 200 ms. The peer holds a
-helper process, `/bin/sh -c 'exec sleep 30 3>&-'`, names the helper's id in request 2, sends request 3 once
+helper process, the test binary's own `sleep` role behind `/bin/sh -c 'exec "$0" "$@" 3>&-'`, which finds no
+program on the shell's search path, names the helper's id in request 2, sends request 3 once
 it read reply 2, and 20 paced sleeps of 1 ms behind its input's end, a tenth of the grace, kills and collects the
 helper before it exits. The case stops the run with request 3 handed over, so no reply is in flight at the stop:
 with one in flight the writer closes the input behind its write, which hid an end sequence that leaves the input

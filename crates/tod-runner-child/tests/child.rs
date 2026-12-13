@@ -2,7 +2,7 @@
 mod peer;
 
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::Record;
@@ -14,6 +14,7 @@ use tod_runner_child::Launch;
 use peer::{GRACE, Host, IDLE_BOUND, PACE, Part, Peer, run_id};
 
 const CASE: &str = "a_failed_start_leaves_the_id_free";
+const HELPER_LIFE: Duration = Duration::from_secs(30);
 
 struct Ends(PeerMove);
 
@@ -45,6 +46,7 @@ fn roles(role: &str, _seed: u64) -> Part {
             peer.stall();
         }),
         "tidy" => own(tidy),
+        "sleep" => Part::Host(Box::new(|| std::thread::sleep(HELPER_LIFE))),
         "linger" => own(|peer| {
             peer.report();
             peer.checked();
@@ -62,7 +64,12 @@ fn roles(role: &str, _seed: u64) -> Part {
 fn tidy(peer: &mut Peer) {
     peer.report();
     let mut helper = Command::new("/bin/sh")
-        .args(["-c", "exec sleep 30 3>&-"])
+        .arg("-c")
+        .arg("exec \"$0\" \"$@\" 3>&-")
+        .arg(std::env::current_exe().expect("the test binary's path"))
+        .arg(CASE)
+        .args(peer::FLAGS)
+        .env(peer::ROLE, "sleep")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

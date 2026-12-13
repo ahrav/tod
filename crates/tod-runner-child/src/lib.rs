@@ -3,6 +3,8 @@
 
 mod child;
 mod pump;
+#[cfg(test)]
+mod roles;
 pub mod wire;
 
 use std::collections::BTreeMap;

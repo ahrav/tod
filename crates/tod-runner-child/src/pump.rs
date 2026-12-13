@@ -387,19 +387,15 @@ mod tests {
 
     use super::Run;
     use crate::child::Launch;
+    use crate::roles;
 
     const PACE: Duration = Duration::from_millis(1);
     /// `BOUND` paced waits span 20 seconds, the cases' hang guard.
     const BOUND: u32 = 20_000;
 
-    /// A run whose child outlives its input's end: the shell `exec`s `sleep`, which reads no input.
+    /// A run whose child outlives its input's end: the test binary's `sleep` role, which reads no input.
     fn lingering(grace: Duration) -> (Arc<Run>, u32) {
-        let launch = Launch::new("/bin/sh")
-            .arg("-c")
-            .arg("exec sleep 30")
-            .grace(grace)
-            .expect("a grace inside the bound");
-        let run = Run::start(&launch).expect("the shell starts");
+        let run = Run::start(&roles::launch("sleep", grace)).expect("the shell starts");
         let pid = run
             .lock()
             .child
