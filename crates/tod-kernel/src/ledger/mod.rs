@@ -2,10 +2,9 @@ use tod_core::machines;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
-    CorrelationId, Key, Operation, OperationId, OperationState, Receipt, ScopeId, Task, TaskId,
-    TaskState,
+    Key, Operation, OperationId, OperationState, Receipt, ScopeId, Task, TaskId, TaskState,
 };
-use tod_core::verbs::{EffectRequest, Lease, Question};
+use tod_core::verbs::{EffectRequest, Lease};
 
 use crate::gate::{Admission, admission, expect_of};
 use crate::leases::guarded;
@@ -363,19 +362,5 @@ impl Kernel {
             self.reconcile(id)?;
         }
         Ok(())
-    }
-}
-
-#[expect(
-    unused_variables,
-    reason = "ask_person stays NotBuilt through the reference kernel and reads no parameter"
-)]
-impl Kernel {
-    pub fn ask_person(
-        &self,
-        lease: &Lease,
-        question: Question,
-    ) -> Result<CorrelationId, KernelError> {
-        Err(KernelError::NotBuilt)
     }
 }

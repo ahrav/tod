@@ -495,6 +495,8 @@ pub fn slot_ports(
         entropy: wrapped(&gate, inner.entropy),
         intake: wrapped(&gate, inner.intake),
         destination: wrapped(&gate, adapters),
+        sandbox: inner.sandbox,
+        compute: inner.compute,
     };
     (ports, gate)
 }

@@ -39,6 +39,7 @@ mod operator;
 mod queue;
 mod router;
 mod tasks;
+mod tools;
 mod trace;
 
 pub use operator::{FleetStatus, SourceState, SourceStatus, StandingAlert};
@@ -64,6 +65,8 @@ impl Kernel {
 #[non_exhaustive]
 pub enum KernelError {
     NotBuilt,
+    /// The sandbox refused the call, or would refuse its command.
+    Refused,
     Denied(DenialKind),
     /// A finish whose task fails the named check stage.
     Unproven(CheckStage),
@@ -135,6 +138,7 @@ impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotBuilt => f.write_str("the verb is not built"),
+            Self::Refused => f.write_str("the sandbox refused the call"),
             Self::Denied(DenialKind::Read) => f.write_str("read denied"),
             Self::Denied(DenialKind::Publish) => f.write_str("publish denied"),
             Self::Denied(DenialKind::Oversight) => f.write_str("the change needs the owner"),
@@ -388,10 +392,10 @@ mod tests {
     };
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
-        CompartmentId, FencingToken, Key, Position, ScopeId, SourceCursor, SourceId, Statement,
-        TaskId, Timestamp, WorkerId,
+        CompartmentId, FencingToken, Key, Position, ScopeId, SourceCursor, SourceId, TaskId,
+        Timestamp, WorkerId,
     };
-    use tod_core::verbs::{ChangeRequest, Lease, Question, ToolRequest};
+    use tod_core::verbs::{ChangeRequest, Lease};
 
     use super::{Kernel, KernelError};
 
@@ -415,7 +419,7 @@ mod tests {
         assert_eq!(store.commits(), 0);
     }
 
-    /// A crate outside the core builds `Ports` from six trait objects through its public fields.
+    /// A crate outside the core builds `Ports` from eight trait objects through its public fields.
     fn kernel_over(ports: &InMemoryPorts, at: Timestamp) -> Kernel {
         let held = ports.ports();
         let wired = Ports {
@@ -425,31 +429,13 @@ mod tests {
             entropy: held.entropy,
             intake: held.intake,
             destination: held.destination,
+            sandbox: held.sandbox,
+            compute: held.compute,
         };
         Kernel::new(
             wired,
             WorkerId::mint(at, 1).expect("a time inside the 48-bit range"),
         )
-    }
-
-    #[test]
-    fn a_tool_call_and_a_question_refuse_and_write_nothing() {
-        let ports = InMemoryPorts::new(0);
-        let at = Timestamp::from_millis(1);
-        let kernel = kernel_over(&ports, at);
-        let lease = Lease::new(
-            TaskId::mint(at, 2).expect("a time inside the 48-bit range"),
-            FencingToken::INITIAL,
-            at,
-        );
-        let tool = ToolRequest::new(b"tool input".to_vec());
-        assert_eq!(kernel.run_tool(&lease, tool), Err(KernelError::NotBuilt));
-        let question = Question::new(Statement::new("which build?").unwrap());
-        assert_eq!(
-            kernel.ask_person(&lease, question),
-            Err(KernelError::NotBuilt)
-        );
-        assert_store_empty(&ports);
     }
 
     #[test]

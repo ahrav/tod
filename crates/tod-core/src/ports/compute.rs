@@ -1,6 +1,6 @@
 //! `Compute` provisions instances that a task owns until a stated time, and releases them.
 //!
-//! Provisional at M0: no verb calls it and `Ports` holds no field for it.
+//! `Ports::compute` holds it, and `run_tool` finds or provisions the instance of its task's tool calls through it.
 
 use std::collections::BTreeMap;
 use std::fmt;
