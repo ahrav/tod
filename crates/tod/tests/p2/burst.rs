@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tod::stores::BLOBS;
@@ -9,7 +9,7 @@ use tod_core::ports::record_store::{
 };
 use tod_core::predicates::Snapshot;
 use tod_core::records::{
-    CompartmentId, CorrelationId, DeliveryId, DeliveryKey, Event, EventKind, EventStatus,
+    CompartmentId, CorrelationId, DeliveryId, DeliveryKey, Event, EventId, EventKind, EventStatus,
     MAX_BODY_LEN, Position, SourceId, SubjectId, TaskId, Timestamp,
 };
 use tod_core::verbs::HealthState;
@@ -26,6 +26,7 @@ use crate::shared::{
 
 const LARGE: usize = 1_000;
 const FIXTURE_PUTS: usize = 64;
+const TWIN_REPEATS: usize = 2;
 
 const _: () = assert!(COMMIT_BOUND == 30);
 const _: () = assert!(FIXTURE_PUTS <= TRANSACTION_BOUND);
@@ -128,6 +129,22 @@ impl Plan {
                 AfterTheAck => insert_after(&mut draws, &mut a1, 0, &original),
             }
         }
+        // Drawing the twins from `added` preserves the sequence produced by `draws`.
+        let mut added = Draws::new(seed ^ 0xadd5);
+        let twin = |draws: &mut Draws| -> Arrival {
+            let original = &bundles[draws.count(0, window - 1)];
+            let other = bundle(draws, original.key().as_str());
+            let differs = other.key() == original.key() && other.payload() != original.payload();
+            assert!(differs, "a twin keeps the key and changes the bytes");
+            other
+        };
+        let inside = twin(&mut added);
+        let found = a0.iter().rposition(|arrival| arrival.key() == inside.key());
+        let from = found.expect("the original stands in the window") + 1;
+        a0.insert(from, inside);
+        let late = twin(&mut added);
+        let shared = twin(&mut added);
+        insert_after(&mut added, &mut b1, 0, &shared);
         let first = a0.len();
         assert!(first < COMMIT_BOUND, "the first call's max stands below 30");
         a0.extend(a_tail);
@@ -141,10 +158,10 @@ impl Plan {
         Self {
             now,
             sources: [source("ci-alpha"), source("ci-beta")],
-            waves: [[a0, b0], [a1, b1], [Vec::new(), vec![largest]]],
+            waves: [[a0, b0], [a1, b1], [vec![late], vec![largest]]],
             first,
             third,
-            repeats,
+            repeats: repeats + TWIN_REPEATS,
             scopes,
         }
     }
@@ -209,7 +226,7 @@ struct Burst {
     consumed: [usize; 2],
     duplicates: usize,
     created: BTreeMap<(SourceId, DeliveryKey), u64>,
-    handled: bool,
+    handled: BTreeSet<(SourceId, DeliveryKey)>,
     checked: [Option<u64>; 2],
 }
 
@@ -260,6 +277,28 @@ impl Burst {
         let acked = self.watch.spool.acked(&source).expect("the spool's acked");
         let found = (outcome.position, stored.position, acked);
         assert_eq!(found, (end, end, end), "the positions after {site}");
+        let snapshot = self.watch.view();
+        let keys: BTreeMap<EventId, &DeliveryKey> = events(&snapshot)
+            .map(|event| (event.id, event.delivery_id.key()))
+            .collect();
+        let returned: Vec<Option<&DeliveryKey>> = outcome
+            .stored
+            .iter()
+            .map(|id| keys.get(id).copied())
+            .collect();
+        let consumed = self
+            .watch
+            .with(|books| books.ledger.deliveries(&source)[from..from + taken].to_vec());
+        let new: Vec<Option<&DeliveryKey>> = firsts(&consumed)
+            .into_iter()
+            .map(Arrival::key)
+            .filter(|key| !self.created.contains_key(&(source.clone(), (*key).clone())))
+            .map(Some)
+            .collect();
+        assert_eq!(
+            returned, new,
+            "the stored ids of {site} name its new deliveries' events in order"
+        );
         self.consumed[side] = from + taken;
         self.checked[side] = Some(self.clock);
         self.duplicates += outcome.duplicates;
@@ -354,7 +393,7 @@ impl Burst {
         let pending = self
             .created
             .iter()
-            .filter(|((of, _), _)| of == source && !self.handled);
+            .filter(|(key, _)| key.0 == *source && !self.handled.contains(key));
         let times: Vec<u64> = pending.map(|(_, made)| *made).collect();
         let state = if times.is_empty() {
             HealthState::Quiet
@@ -365,30 +404,48 @@ impl Burst {
         let found = (answer.state, answer.pending, answer.oldest_pending_at);
         assert_eq!(found, (state, times.len(), oldest), "{site}");
         let checked = self.checked[side].map(Timestamp::from_millis);
-        assert_eq!(answer.checked_at, checked, "the last good check of {site}");
+        let (stored, _) = cursor(records, source);
+        let evidence = (answer.position, answer.checked_at, &answer.last_failure);
+        assert_eq!(
+            evidence,
+            (stored.position, checked, &None),
+            "the cursor's position, last good check and failure in {site}"
+        );
         self.watch.with(|books| {
             books.oracle.judge(&before.0, &site);
             books.oracle.probe(&after.0, source, &answer, &site);
         });
     }
 
-    fn handle_all(&mut self) {
+    /// With `spare`, the first pending event of each source in scan order stays pending.
+    fn handle(&mut self, spare: bool) {
         let records = &self.watch.records;
         let rows = records
             .scan(RecordKind::Event)
             .expect("a scan of the events");
-        for chunk in rows.chunks(FIXTURE_PUTS) {
+        let mut spared = BTreeSet::new();
+        let mut puts = Vec::new();
+        for row in &rows {
+            let Record::Event(mut event) = row.record().clone() else {
+                panic!("a scan of events holds events");
+            };
+            let source = event.delivery_id.source().clone();
+            let pending = event.status == EventStatus::Pending;
+            if !pending || (spare && spared.insert(source.clone())) {
+                continue;
+            }
+            self.handled
+                .insert((source, event.delivery_id.key().clone()));
+            event.status = EventStatus::Handled;
+            puts.push((Record::Event(event), Expect::Version(row.version())));
+        }
+        for chunk in puts.chunks(FIXTURE_PUTS) {
             let mut fixture = Transaction::new();
-            for row in chunk {
-                let Record::Event(mut event) = row.record().clone() else {
-                    panic!("a scan of events holds events");
-                };
-                event.status = EventStatus::Handled;
-                fixture = fixture.put(Record::Event(event), Expect::Version(row.version()));
+            for (record, expect) in chunk {
+                fixture = fixture.put(record.clone(), *expect);
             }
             records.commit(fixture).expect("the fixture commit");
         }
-        self.handled = true;
     }
 }
 
@@ -460,7 +517,7 @@ pub fn run(test: &str) {
         consumed: [0; 2],
         duplicates: 0,
         created: BTreeMap::new(),
-        handled: false,
+        handled: BTreeSet::new(),
         checked: [None; 2],
     };
     let first = burst.plan.first;
@@ -472,6 +529,10 @@ pub fn run(test: &str) {
         taken, early,
         "the call at 30 takes the second source's first wave"
     );
+    burst.handle(false);
+    for side in 0..2 {
+        burst.probe(side);
+    }
     burst.produce(test, 1);
     let third = burst.plan.third;
     let unread = burst.unread(0);
@@ -484,6 +545,10 @@ pub fn run(test: &str) {
     burst.call(0, LARGE);
     burst.call(1, LARGE);
     burst.produce(test, 2);
+    let stored = burst.created.len();
+    let taken = burst.call(0, LARGE);
+    let alone = (taken, burst.created.len() - stored);
+    assert_eq!(alone, (1, 0), "a read of one repeat stores no event");
     let taken = burst.call(1, LARGE);
     assert_eq!(taken, 1, "the last call takes the largest arrival in");
     let repeats = burst.plan.repeats;
@@ -491,7 +556,15 @@ pub fn run(test: &str) {
         burst.duplicates, repeats,
         "every repeat was taken in as a duplicate"
     );
-    burst.handle_all();
+    burst.handle(true);
+    for side in 0..2 {
+        let source = &burst.plan.sources[side];
+        let left = burst.created.keys().filter(|key| key.0 == *source);
+        let left = left.filter(|key| !burst.handled.contains(key)).count();
+        assert_eq!(left, 1, "one event of {source:?} stays pending");
+        burst.probe(side);
+    }
+    burst.handle(false);
     for side in 0..2 {
         burst.probe(side);
     }
