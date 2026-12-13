@@ -1351,8 +1351,7 @@ impl Mint {
     }
 }
 
-/// `touched` preserves the record key while changing `created_at` and, for a scope, its `name`, `aliases`,
-/// `purpose` and `state`.
+/// `touched` produces a changed record with the same key.
 fn touched(record: &Record) -> Record {
     let mut record = record.clone();
     if let Record::Scope(scope) = &mut record {
@@ -1365,6 +1364,17 @@ fn touched(record: &Record) -> Record {
         scope.state = match scope.state {
             ScopeState::Active => ScopeState::Archived,
             ScopeState::Archived => ScopeState::Active,
+        };
+        scope.paused_at = match scope.paused_at {
+            Some(_) => None,
+            None => Some(scope.created_at),
+        };
+    }
+    if let Record::SourceCursor(cursor) = &mut record {
+        cursor.pending_after_ms = cursor.pending_after_ms.wrapping_add(1);
+        cursor.pending_alert_at = match cursor.pending_alert_at {
+            Some(_) => None,
+            None => Some(cursor.created_at),
         };
     }
     let created_at = match &mut record {
@@ -5761,8 +5771,8 @@ mod tests {
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
         ClaimState, CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, FormError,
-        MAX_BODY_LEN, OperationState, Origin, SchemaVersion, SourceId, TaskId, TaskState,
-        Timestamp, WaitState,
+        IntakeFailure, MAX_BODY_LEN, OperationState, Origin, SchemaVersion, SourceId, TaskId,
+        TaskState, Timestamp, WaitState,
     };
 
     /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
@@ -6479,6 +6489,8 @@ mod tests {
         SizesOnlyInserts,
         TaskKeepsItsFirst(Kept),
         TaskKeepsItsFactsBesideItsState,
+        KeepsTheLow63BitsOf(Wide),
+        KeepsItsStored(Stood),
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6486,6 +6498,23 @@ mod tests {
         State,
         Exposed,
         ReadPrivate,
+    }
+
+    /// A field whose value in the full fixture of its kind has bit 63 set.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Wide {
+        PausedAt,
+        FailedAt,
+        PendingAfterMs,
+        PendingAlertAt,
+    }
+
+    /// `Stood` selects the field that `Fault::KeepsItsStored` copies from the held row.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stood {
+        PausedAt,
+        PendingAfterMs,
+        PendingAlertAt,
     }
 
     /// Each `Fault` injects a `RecordStore` contract violation for `conformance` or `conformance_indexed` to detect.
@@ -7017,6 +7046,62 @@ mod tests {
                             && task.state == old.state
                         {
                             (task.exposed, task.read_private) = (old.exposed, old.read_private);
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(keeping).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::KeepsTheLow63BitsOf(wide) => {
+                    let low = |millis: u64| millis & (u64::MAX >> 1);
+                    let cut = |at: Timestamp| Timestamp::from_millis(low(at.as_millis()));
+                    let cutting = |put: &Put| {
+                        let mut put = put.clone();
+                        match (&mut put.record, wide) {
+                            (Record::Scope(scope), Wide::PausedAt) => {
+                                scope.paused_at = scope.paused_at.map(cut);
+                            }
+                            (Record::SourceCursor(cursor), Wide::FailedAt) => {
+                                cursor.last_failure = cursor.last_failure.take().map(|failure| {
+                                    IntakeFailure::new(cut(failure.at()), failure.reason().clone())
+                                });
+                            }
+                            (Record::SourceCursor(cursor), Wide::PendingAfterMs) => {
+                                cursor.pending_after_ms = low(cursor.pending_after_ms);
+                            }
+                            (Record::SourceCursor(cursor), Wide::PendingAlertAt) => {
+                                cursor.pending_alert_at = cursor.pending_alert_at.map(cut);
+                            }
+                            _ => {}
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(cutting).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::KeepsItsStored(stood) => {
+                    let keeping = |put: &Put| {
+                        let mut put = put.clone();
+                        let old = held(&put.key()).map(Versioned::into_record);
+                        match (&mut put.record, old, stood) {
+                            (Record::Scope(scope), Some(Record::Scope(old)), Stood::PausedAt) => {
+                                scope.paused_at = old.paused_at;
+                            }
+                            (
+                                Record::SourceCursor(cursor),
+                                Some(Record::SourceCursor(old)),
+                                Stood::PendingAfterMs,
+                            ) => cursor.pending_after_ms = old.pending_after_ms,
+                            (
+                                Record::SourceCursor(cursor),
+                                Some(Record::SourceCursor(old)),
+                                Stood::PendingAlertAt,
+                            ) => cursor.pending_alert_at = old.pending_alert_at,
+                            _ => {}
                         }
                         put
                     };
@@ -7951,6 +8036,52 @@ mod tests {
     #[should_panic(expected = "a Task keeps the state it was put in")]
     fn the_first_suite_catches_a_task_that_keeps_its_first_read_private() {
         run_first_faulty(Fault::TaskKeepsItsFirst(Kept::ReadPrivate));
+    }
+
+    /// Under `Fault::KeepsTheLow63BitsOf`, a put stores the selected field without bit 63, as a store that
+    /// holds the number signed would. The full fixture of the field's kind sets that bit, and each expected
+    /// text is the cut field of the row the suite read back.
+    #[test]
+    #[should_panic(expected = "paused_at: Some(Timestamp(9223372036854775805))")]
+    fn the_first_suite_catches_a_pause_time_cut_to_63_bits() {
+        run_first_faulty(Fault::KeepsTheLow63BitsOf(Wide::PausedAt));
+    }
+
+    #[test]
+    #[should_panic(expected = "IntakeFailure { at: Timestamp(9223372036854775806)")]
+    fn the_first_suite_catches_a_failure_time_cut_to_63_bits() {
+        run_first_faulty(Fault::KeepsTheLow63BitsOf(Wide::FailedAt));
+    }
+
+    #[test]
+    #[should_panic(expected = "pending_after_ms: 9223372036854775804,")]
+    fn the_first_suite_catches_an_old_work_threshold_cut_to_63_bits() {
+        run_first_faulty(Fault::KeepsTheLow63BitsOf(Wide::PendingAfterMs));
+    }
+
+    #[test]
+    #[should_panic(expected = "pending_alert_at: Some(Timestamp(9223372036854775803))")]
+    fn the_first_suite_catches_an_old_work_onset_cut_to_63_bits() {
+        run_first_faulty(Fault::KeepsTheLow63BitsOf(Wide::PendingAlertAt));
+    }
+
+    /// Under `Fault::KeepsItsStored`, a put on a held key stores the selected field as the held row has it.
+    #[test]
+    #[should_panic(expected = "Scope stores the changed record at version 2")]
+    fn the_first_suite_catches_a_pause_time_kept_from_the_held_row() {
+        run_first_faulty(Fault::KeepsItsStored(Stood::PausedAt));
+    }
+
+    #[test]
+    #[should_panic(expected = "SourceCursor stores the changed record at version 2")]
+    fn the_first_suite_catches_an_old_work_threshold_kept_from_the_held_row() {
+        run_first_faulty(Fault::KeepsItsStored(Stood::PendingAfterMs));
+    }
+
+    #[test]
+    #[should_panic(expected = "SourceCursor stores the changed record at version 2")]
+    fn the_first_suite_catches_an_old_work_onset_kept_from_the_held_row() {
+        run_first_faulty(Fault::KeepsItsStored(Stood::PendingAlertAt));
     }
 
     #[test]

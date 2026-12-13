@@ -21,8 +21,6 @@ use super::{
 /// that past the newer of the last good check and the last failure's time, or past `created_at` before any
 /// attempt. For both readers a clock exactly at the bound is not stale. `pending_after_ms` is the old-work threshold in
 /// milliseconds: the old-work alert holds while a pending event of the source is more than that old.
-/// `pending_alert_at` is the onset of the old-work episode that stands, `None` while none stands. Every commit of
-/// `intake` loads the cursor and puts it back, so the two fields ride through it unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceCursor {
     pub source: SourceId,
