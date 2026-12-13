@@ -1,4 +1,5 @@
-//! The host and run role steps of the `tasks` scenario. Each step draws the order of its own actions from the
+//! The role steps of the `tasks` scenario. A slot's step draws the order in which it tries the pump, the host
+//! step and the run step, and the host and the run step each draw the order of their own actions, all from the
 //! slot's workload stream.
 
 use std::collections::BTreeSet;
@@ -18,6 +19,7 @@ use tod_kernel::KernelError;
 use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destination, request};
 use crate::ports::{Verb, hold};
 use crate::report::{Failure, Word};
+use crate::roles::intake::Pump;
 use crate::roles::{
     Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb, task_of,
 };
@@ -35,6 +37,8 @@ pub const KIND_BIND: u16 = 0x0502;
 pub const KIND_RECEIPT: u16 = 0x0503;
 /// The receipt verb the slot draws: 1 for `reconcile`, 0 for `record_receipt`.
 pub const KIND_RECEIPT_VERB: u16 = 0x0504;
+/// The slot order permutes the pump, the host step and the run step.
+pub const KIND_ROLE_ORDER: u16 = 0x0505;
 /// The cancel pick's ordinal is the task's plan ordinal.
 pub const KIND_CANCEL: u16 = 0x0506;
 /// The step form pick: ordinal 0 carries the intent inside the step, 1 requests it ahead of the step.
@@ -169,6 +173,39 @@ fn done(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
 fn stored_with(ctx: &SlotContext, key: &Key, receipt: &Receipt) -> bool {
     let held = ctx.world().read(key);
     matches!(held, Some(Record::Operation(op)) if op.state == Confirmed && op.receipt.as_ref() == Some(receipt))
+}
+
+/// One slot of the `tasks` scenario: the pump, the host step and the run step. Each step of the slot draws the
+/// order in which it tries the three, one draw below six from the slot's workload stream that is recorded under
+/// `KIND_ROLE_ORDER` as a Lehmer code over the list pump, host, run. The step tries them in that order up to the
+/// first that acts, and tries no further role once the slot is dead.
+pub struct Slot {
+    pump: Pump,
+    host: Host,
+    run: Run,
+}
+
+impl Slot {
+    #[must_use]
+    pub(crate) const fn new(pump: Pump, host: Host, run: Run) -> Self {
+        Self { pump, host, run }
+    }
+}
+
+impl Role for Slot {
+    fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+        for at in order(ctx, KIND_ROLE_ORDER, 3) {
+            let did = match at {
+                0 => self.pump.step(ctx)?,
+                1 => self.host.step(ctx)?,
+                _ => self.run.step(ctx)?,
+            };
+            if did == Did::Acted || ctx.is_dead() {
+                return Ok(did);
+            }
+        }
+        Ok(Did::Idle)
+    }
 }
 
 /// The host step: `bind`; `reconcile` or `record_receipt` for a held write, and `record_receipt` once more after
