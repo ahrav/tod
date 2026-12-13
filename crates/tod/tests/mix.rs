@@ -908,8 +908,18 @@ mod mix {
                 Err(Unremoved(Place::Run, ErrorKind::DirectoryNotEmpty)),
                 "the run's directory holds the root of the run"
             );
-            case.remove(&[], &[open])
-                .expect("the root of the run is removed");
+            let planted = open.join("planted");
+            plant(&planted, b"kept");
+            fs::set_permissions(&open, Permissions::from_mode(0o770)).expect("the mode is set");
+            assert_eq!(
+                case.remove(std::slice::from_ref(&planted), &[]),
+                Err(Unremoved(Place::Named(0), ErrorKind::PermissionDenied)),
+                "a directory between a name and the run's directory takes that name's label"
+            );
+            fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
+            assert_eq!(fs::read(&planted).ok(), Some(b"kept".to_vec()));
+            case.remove(&[planted], &[open])
+                .expect("the planted file and the root of the run are removed");
             close(case);
         }
 
