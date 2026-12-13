@@ -135,18 +135,24 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
 
 pub(crate) fn make_private_root(root: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(0o700).create(root) {
-        Ok(()) => restore_private(root).map(drop)?,
+        Ok(()) => restore_private(root, |dir, mode| fs::set_permissions(dir, mode)).map(drop)?,
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
     check_private_root(root).map(drop)
 }
 
-fn restore_private(dir: &Path) -> io::Result<Metadata> {
+fn restore_private(
+    dir: &Path,
+    set: impl FnOnce(&Path, Permissions) -> io::Result<()>,
+) -> io::Result<Metadata> {
     let made = fs::symlink_metadata(dir)?;
     let same = |now: &Metadata| now.is_dir() && (now.dev(), now.ino()) == (made.dev(), made.ino());
     if same(&made) {
-        fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+        if made.mode() & 0o777 == 0o700 {
+            return Ok(made);
+        }
+        set(dir, Permissions::from_mode(0o700))?;
         let now = fs::symlink_metadata(dir)?;
         if same(&now) {
             return Ok(now);
@@ -212,7 +218,7 @@ impl Scratch {
     /// `new` makes `root/<name>-<process id>-<nanoseconds since the epoch>-<count>` with mode 0700 through
     /// `DirBuilder::create`, which fails where the name exists; the count rises by one with each call in the
     /// process. The process's user owns the new directory. `remove` checks ancestor directories for the same
-    /// owner.
+    /// owner. Where the process's umask masks an owner permission bit, `new` restores mode 0700.
     ///
     /// # Errors
     ///
@@ -233,7 +239,7 @@ impl Scratch {
         }
         let dir = root.join(name);
         DirBuilder::new().mode(0o700).create(&dir)?;
-        let uid = restore_private(&dir)?.uid();
+        let uid = restore_private(&dir, |dir, mode| fs::set_permissions(dir, mode))?.uid();
         Ok(Self { root, dir, uid })
     }
 
@@ -342,7 +348,7 @@ mod tests {
             .and_then(|mut made| made.write_all(b"a file"))
             .expect("a regular file");
         fs::set_permissions(&file, Permissions::from_mode(0o640)).expect("the mode is set");
-        let refused = restore_private(&file).err().map(|error| error.kind());
+        let refused = restore_private(&file, set).err().map(|error| error.kind());
         assert_eq!(
             refused,
             Some(ErrorKind::NotADirectory),
@@ -357,11 +363,59 @@ mod tests {
         fs::set_permissions(&target, Permissions::from_mode(0o750)).expect("the mode is set");
         let link = case.path().join("link");
         symlink(&target, &link).expect("a link to the directory");
-        let refused = restore_private(&link).err().map(|error| error.kind());
+        let refused = restore_private(&link, set).err().map(|error| error.kind());
         assert_eq!(refused, Some(ErrorKind::NotADirectory), "a link is refused");
         assert_eq!(mode(&target), 0o750, "the link's target keeps its mode");
         case.remove(&[file, link], &[target, case.path().to_path_buf()])
             .expect("the case's names are removed");
+    }
+
+    fn set(dir: &Path, mode: Permissions) -> std::io::Result<()> {
+        fs::set_permissions(dir, mode)
+    }
+
+    #[test]
+    fn a_directory_made_at_0700_takes_no_change_of_mode() {
+        let case = scratch("unchanged");
+        let (made, aside) = (case.path().join("made"), case.path().join("aside"));
+        let (other, masked) = (case.path().join("other"), case.path().join("masked"));
+        for (dir, at) in [(&made, 0o700), (&other, 0o750), (&masked, 0o600)] {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("a directory");
+            fs::set_permissions(dir, Permissions::from_mode(at)).expect("the mode is set");
+        }
+        let mut calls = 0;
+        let kept = restore_private(&made, |dir, mode| {
+            calls += 1;
+            fs::rename(dir, &aside)?;
+            symlink(&other, dir)?;
+            set(dir, mode)
+        });
+        assert_eq!(calls, 0, "a directory of mode 0700 takes no change of mode");
+        assert_eq!(
+            mode(&other),
+            0o750,
+            "a link planted behind the read keeps its target's mode"
+        );
+        let kept = kept.expect("the directory of mode 0700 is accepted");
+        let found = fs::symlink_metadata(&made).expect("the directory reads");
+        assert_eq!((kept.dev(), kept.ino()), (found.dev(), found.ino()));
+        assert_eq!(mode(&made), 0o700);
+        let mut calls = 0;
+        let changed = restore_private(&masked, |dir, mode| {
+            calls += 1;
+            set(dir, mode)
+        });
+        assert!(changed.is_ok(), "{changed:?}");
+        assert_eq!(
+            (calls, mode(&masked)),
+            (1, 0o700),
+            "a directory whose owner bits a mask took takes mode 0700 by one change"
+        );
+        case.remove(&[], &[made, other, masked, case.path().to_path_buf()])
+            .expect("the case's directories are removed");
     }
 
     #[test]

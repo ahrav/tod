@@ -22,8 +22,9 @@ every step, so a change of the working directory during the call pairs no handle
 stands in `records` and the blob store in `blobs` under the root. Both refuse a root that is a link, another file
 or a directory with a group or other write bit (`Root`); the check covers the root's own mode, and the caller
 answers for its owner and its ancestors. `create` makes the root with mode 0700 where it is absent; then it reads
-the name with no link followed, requires a directory, sets mode 0700 by path, whatever the process's umask, and
-reads the name again for the same device and inode and a directory. That the directory it finds at the name is
+the name with no link followed and requires a directory; where that read shows mode 0700 it keeps the root as it
+stands, and for another mode (a umask that takes an owner bit) it sets mode 0700 by path and reads the name again
+for the same device and inode and a directory. That the directory it finds at the name is
 the one it made rests on the caller's duty below, which keeps the root's parent in place and writable by its owner
 alone; where the first read finds a regular file or a link, `create` returns `Root(NotADirectory)` and sets no
 mode. It refuses a root that holds one store with `OneOfTwo` and a root that holds both with `Records(PathExists)`,

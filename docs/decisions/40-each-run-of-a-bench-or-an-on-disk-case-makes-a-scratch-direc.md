@@ -12,9 +12,18 @@ The directory's name is the given name, which holds the measure and the seed (`h
 or the case (`mix-<case>`, and `prompt-rebuilt-exactly-on-disk-<seed>` for the acceptance case), followed by the
 process id, the time in nanoseconds since the epoch and a count that rises with each call in the process.
 `DirBuilder::create` makes it with mode 0700 and fails where the name exists, so a run never adopts a directory
-that an earlier run, a person or another process left; `new` then sets mode 0700 on it through the step that
-`stores::create` takes for a new root (read with no link followed, a directory, mode 0700 by path, the same device
-and inode read again), so the directory is owner-only whatever the process's umask. The case
+that an earlier run, a person or another process left; `new` then takes the step that `stores::create` takes for a
+new root: it reads the name with no link followed and requires a directory, keeps a directory that this read shows
+at mode 0700 as it stands, and only for another mode (a umask that takes an owner bit) sets mode 0700 by path,
+which follows a link at the name, and reads the name again for the same device and inode. So the directory is
+owner-only whatever the process's umask. For that one step, the change of mode by path, the scratch root stays in
+place and writable by its owner alone, the duty the wiring's decision states for the parent of a root that
+`create` makes; `footprint::footprint` takes the same step for a `dir` it makes, under the same duty on the parent
+of `dir`. The comparison reads the permission bits, so a set-group-id bit that a new directory takes from its
+parent stays. The unit case `stores::tests::a_directory_made_at_0700_takes_no_change_of_mode` passes the step a
+change of mode that moves the directory aside and plants a link to another directory at its name behind the read:
+for a directory of mode 0700 it requires no call of that change and the other directory's mode 0750 unchanged, and
+for a directory of mode 0600 one call that ends at mode 0700. The case
 `a_new_directory_is_owner_only_whatever_the_umask` runs the test binary as a child under the masks 0100 and 0400
 and reads 700 on both directories. `new` refuses with `InvalidInput` a name that, with its
 suffix, is more than one plain path component, so no name places the directory outside the scratch root.
