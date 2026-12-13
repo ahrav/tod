@@ -664,11 +664,11 @@ impl Run {
         rows.into_iter().map(Versioned::into_record).collect()
     }
 
-    /// The stored instants that `phase` reads, each where `reachable_past` accepts it. For `Phase::Fault`, the
-    /// fault plan's set: every stored lease expiry and staleness bound, and the deadline of each `Open` wait.
-    /// For `Phase::Liveness`, the set that holds work back: the lease expiry of each task that is neither `Done`
-    /// nor `Cancelled`, and the deadline of each `Open` wait.
-    pub(crate) fn instants(&self, phase: Phase) -> Vec<Timestamp> {
+    /// The stored instants that `phase` reads, split by `reachable_past`: the instants it accepts, then those it
+    /// refuses. For `Phase::Fault`, the fault plan's set: every stored lease expiry and staleness bound, and the
+    /// deadline of each `Open` wait. For `Phase::Liveness`, the set that holds work back: the lease expiry of each
+    /// task that is neither `Done` nor `Cancelled`, and the deadline of each `Open` wait.
+    pub(crate) fn instants(&self, phase: Phase) -> (Vec<Timestamp>, Vec<Timestamp>) {
         let fault = phase == Phase::Fault;
         let kinds: &[RecordKind] = if fault {
             &[RecordKind::Task, RecordKind::Wait, RecordKind::SourceCursor]
@@ -697,8 +697,7 @@ impl Run {
                 }
             }
         }
-        instants.retain(|at| reachable_past(*at));
-        instants
+        instants.into_iter().partition(|at| reachable_past(*at))
     }
 
     /// `cancel_planned` identifies `task` through the first row of a plan marked `cancelled`: the row's delivery
@@ -1023,7 +1022,7 @@ impl Engine for Run {
         };
         let now = self.world.store_time();
         let instants = if faulting && delay {
-            self.instants(Phase::Fault)
+            self.instants(Phase::Fault).0
         } else {
             Vec::new()
         };

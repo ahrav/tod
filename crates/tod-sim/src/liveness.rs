@@ -54,12 +54,11 @@ pub fn bound(expected: &ExpectedWork, arrivals: usize, sources: usize) -> u32 {
     sum.saturating_mul(2)
 }
 
-/// `next_move` targets one millisecond past the earliest supplied instant at or after `now`, or `u64::MAX` for
-/// an instant at `u64::MAX`. It returns `None` when all instants precede `now` or the target is not past `now`.
+/// The liveness phase supplies the instants that `reachable_past` accepts, so the store clock can move one
+/// millisecond past each.
 fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
     let nearest = instants.iter().filter(|at| **at >= now).min()?;
-    let target = nearest.as_millis().saturating_add(1);
-    (target > now.as_millis()).then_some(target)
+    nearest.as_millis().checked_add(1)
 }
 
 /// The liveness phase and the verdict. A round takes each slot in slot order and runs its role steps until it
@@ -101,7 +100,17 @@ pub(crate) fn run(engine: &Run) {
             continue;
         }
         let now = engine.world().store_time();
-        let Some(next) = next_move(now, &engine.instants(Phase::Liveness)) else {
+        let (reachable, refused) = engine.instants(Phase::Liveness);
+        let Some(next) = next_move(now, &reachable) else {
+            if let Some(at) = refused.into_iter().filter(|at| *at >= now).min() {
+                let detail = format!(
+                    "the liveness phase would end as quiet while a lease expiry or an open wait's deadline at {} \
+                     ms holds work back, an instant the store clock cannot move past",
+                    at.as_millis()
+                );
+                conclude(engine, FailureId::NotLive, detail);
+                return;
+            }
             break;
         };
         engine.record(KIND_LIVENESS_CLOCK, next);
@@ -249,8 +258,8 @@ mod tests {
         assert_eq!(next_move(at(301), &[at(100), at(300)]), None);
         assert_eq!(
             next_move(at(0), &[at(u64::MAX)]),
-            Some(u64::MAX),
-            "a deadline at the end of the range is reached on itself"
+            None,
+            "no millisecond follows the end of the range; the liveness phase ends not-live at such an instant"
         );
         assert_eq!(next_move(at(u64::MAX), &[at(u64::MAX)]), None);
         assert_eq!(next_move(at(0), &[]), None);

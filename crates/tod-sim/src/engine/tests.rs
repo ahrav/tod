@@ -2652,3 +2652,63 @@ fn the_kernels_clock_and_entropy_calls_reach_the_engines_count() {
         "the intake's calls counted: {before} to {after}"
     );
 }
+
+/// Claims the first event's task, keeps its lease and registers one wait with the deadline `u64::MAX`, which the
+/// store clock cannot move past, and leaves it `Open`. `registered` records the registration's answer.
+fn keeper_at_the_end_of_time(registered: Arc<Mutex<Option<bool>>>) -> Box<dyn Role> {
+    holder(move |ctx, _, lease| {
+        if hold(&registered, "registered").is_some() {
+            return None;
+        }
+        let mut request = wait_request(ctx);
+        request.deadline = tod_core::records::Timestamp::from_millis(u64::MAX);
+        let verb = Verb::RegisterWait(correlation());
+        let result = ctx.call(verb, Some(&lease), |kernel| {
+            kernel.register_wait(&lease, request)
+        });
+        *hold(&registered, "registered") = Some(result.is_ok());
+        Some(taken(result.map(|_| ())))
+    })
+}
+
+/// A wait left `Open` with the deadline `u64::MAX` holds work back past the reach of the store clock: the
+/// liveness phase, where it would end as quiet, ends with `not-live` naming the instant, with the oracle off as
+/// with it on, where the end conditions also run and name the open wait.
+#[test]
+fn a_wait_whose_deadline_no_clock_can_reach_ends_the_liveness_phase_as_not_live() {
+    for oracle in [Oracle::Off, Oracle::On] {
+        let registered = Arc::new(Mutex::new(None));
+        let role = keeper_at_the_end_of_time(Arc::clone(&registered));
+        let scenario = Scenario {
+            profile: Profile {
+                drawn_crashes: false,
+                ..profile(&[])
+            },
+            ..scenario(vec![vec![pump(), role]], one_arrival())
+        };
+        let report = run(scenario, CASE, 0, oracle);
+        assert_eq!(
+            *hold(&registered, "registered"),
+            Some(true),
+            "{oracle:?}: the kernel stores the wait"
+        );
+        let at = format!("{oracle:?}: {}", report.line());
+        let failure = report.failure.as_ref().expect(&at);
+        assert_eq!(failure.id, FailureId::NotLive, "{at}: {}", failure.detail);
+        assert!(
+            failure.detail.contains(&format!("{} ms", u64::MAX)),
+            "{at}: {}",
+            failure.detail
+        );
+        let start = super::STORE_START.as_millis();
+        let expiry = start + tod_core::verbs::LEASE_TERM_MS;
+        assert_eq!(clock_moves(&report), [expiry + 1], "{at}");
+        if oracle == Oracle::On {
+            assert!(
+                failure.detail.contains("end_waits"),
+                "{at}: {}",
+                failure.detail
+            );
+        }
+    }
+}

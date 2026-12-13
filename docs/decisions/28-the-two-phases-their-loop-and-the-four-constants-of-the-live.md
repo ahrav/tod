@@ -11,10 +11,14 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   whose condition holds (the closing sweep); a push made at any point of the round, before a step, inside a
   `before` or by the closing sweep, read as a move of the world's count of pushes, starts another round. Where
   none was made and a task that is neither `Done` nor `Cancelled` stores a lease expiry, or an `Open` wait a
-  deadline, at or after the store's time, the store clock moves one millisecond past the nearest, or onto it
-  where it is `u64::MAX`, one trace record of kind `0x0302` with the target, and another round starts; else the
-  phase ends. An instant equal to the store's time counts, since the kernel holds a lease live at its expiry, and
-  a wait whose deadline is `u64::MAX` times out at that time. The stopped plan answers every call of the phase
+  deadline, at or after the store's time, the store clock moves one millisecond past the nearest that
+  `reachable_past` accepts, one trace record of kind `0x0302` with the target, and another round starts; else the
+  phase ends. An instant equal to the store's time counts, since the kernel holds a lease live at its expiry. An
+  instant that `reachable_past` refuses, such as a deadline at `u64::MAX`, lies past the reach of the store clock,
+  so the work it holds back never moves: where the phase would end with one at or after the store's time, it ends
+  with `not-live` and names the instant, with the oracle on and off, since the engine reads the instant from the
+  store without a snapshot. The case `a_wait_whose_deadline_no_clock_can_reach_ends_the_liveness_phase_as_not_live`
+  runs it. The stopped plan answers every call of the phase
   plainly, so `before` makes the store reads of a call's fault context in the fault phase alone.
 - **The bound.** `liveness::bound` is twice the sum of `PER_TASK` (8) port calls for each planned task,
   `PER_WAIT_ROW` (31) for each wait row and `PER_EFFECT_ROW` (20) for each effect row, or of `PER_ARRIVAL` (6) for
@@ -43,9 +47,8 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   clock or the entropy port ends its run. The counter stands apart from the cap's, so a run within both phase
   bounds still reaches neither: over the seeds 0 to 63 of each case of the crate's tests a run made at most 222
   clock and entropy calls, 228 over every seed the tests run, and a run below the cap at most 1,110 port, clock
-  and entropy calls together. The case
-  `a_verb_that_calls_the_clock_or_the_entropy_port_in_a_loop_ends_its_run_at_the_bound` runs it with the oracle on
-  and off.
+  and entropy calls together. The case `a_verb_that_calls_the_clock_or_the_entropy_port_in_a_loop_ends_its_run_at_the_bound`
+  runs it with the oracle on and off.
 - **What the bound's detail says.** A round changed a record version where a commit applied in it. The detail
   names the round in progress, cut by the bound, and the last completed round, `none` where no round completed.
   `yes` for the round in progress shows a run still writing at the bound: a constant is too small, and a later
