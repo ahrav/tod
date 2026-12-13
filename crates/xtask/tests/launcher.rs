@@ -39,6 +39,15 @@ const TREE: [(&[&str], &[&str]); 9] = [
     (&["stand"], &["cargo", "cwd", "args"]),
 ];
 
+/// The standard output of the stand-in for `line`: the line and a line end, or nothing for an empty line.
+fn runner_output(line: &str) -> String {
+    if line.is_empty() {
+        String::new()
+    } else {
+        format!("{line}\n")
+    }
+}
+
 /// Makes `dir` new: the case fails with a line that names the path where the name already stands.
 fn new_dir(dir: &Path) {
     if let Err(error) = fs::create_dir(dir) {
@@ -270,11 +279,10 @@ fn the_launcher_answers_2_for_a_pass_line_at_status_1_and_a_fail_line_at_status_
             line,
             status,
         );
-        assert_eq!(
-            run.status.code(),
-            Some(2),
-            "runner status {status}, line {line:?}"
-        );
+        let shown = format!("runner status {status}, line {line:?}");
+        assert_eq!(run.status.code(), Some(2), "{shown}");
+        let stdout = String::from_utf8(run.stdout).unwrap();
+        assert_eq!(stdout, runner_output(line), "{shown}");
     }
 }
 
@@ -323,10 +331,10 @@ fn the_launcher_answers_1_or_0_only_for_the_one_line_of_the_requested_rows_lane(
     let script = layout.dir.join("a/verification/judges/formal.sh");
     let script = script.to_str().unwrap();
     let run = |row: &str, line: &str, status: i32| {
-        layout
-            .run(&[], &layout.dir, script, &[row], line, status)
-            .status
-            .code()
+        let run = layout.run(&[], &layout.dir, script, &[row], line, status);
+        let stdout = String::from_utf8(run.stdout).unwrap();
+        assert_eq!(stdout, runner_output(line), "{row}, {line:?}");
+        run.status.code()
     };
     let other_lane = FAIL.replace("kani-i3", "kani-i6");
     assert_eq!(run("i3-wait-settles-once", &other_lane, 1), Some(2));
@@ -385,10 +393,10 @@ fn the_launcher_answers_2_for_a_second_line_and_names_kani_i6_for_its_row() {
     let script = layout.dir.join("a/verification/judges/formal.sh");
     let script = script.to_str().unwrap();
     let run = |row: &str, line: &str, status: i32| {
-        layout
-            .run(&[], &layout.dir, script, &[row], line, status)
-            .status
-            .code()
+        let run = layout.run(&[], &layout.dir, script, &[row], line, status);
+        let stdout = String::from_utf8(run.stdout).unwrap();
+        assert_eq!(stdout, runner_output(line), "{row}, {line:?}");
+        run.status.code()
     };
     assert_eq!(run("i3-wait-settles-once", FAIL, 1), Some(1));
     let second = format!("{FAIL}\nformal: kani-i3 kani x [y] z: FAIL other");
@@ -404,6 +412,8 @@ fn the_launcher_answers_2_for_a_second_line_and_names_kani_i6_for_its_row() {
     let blank = format!("{FAIL}\n");
     let ended = layout.run(&["-e"], &layout.dir, script, &row, &blank, 1);
     assert_eq!(ended.status.code(), Some(2), "an empty second line, sh -e");
+    let stdout = String::from_utf8(ended.stdout).unwrap();
+    assert_eq!(stdout, runner_output(&blank), "an empty second line, sh -e");
 }
 
 #[test]
@@ -418,6 +428,8 @@ fn the_launcher_answers_0_for_a_pass_alone_and_1_for_a_fail_alone_of_its_rows_la
             let run = layout.run(shell, &layout.dir, script, &[row], line, status);
             let shown = format!("sh {shell:?}, {row}, runner status {status}, line {line:?}");
             assert_eq!(layout.stand_in_cwd(), Some(layout.dir.join("a")), "{shown}");
+            let stdout = String::from_utf8(run.stdout).unwrap();
+            assert_eq!(stdout, runner_output(line), "{shown}");
             (run.status.code(), shown)
         };
         for (row, line) in [
@@ -442,6 +454,14 @@ fn the_launcher_answers_0_for_a_pass_alone_and_1_for_a_fail_alone_of_its_rows_la
         ] {
             let (code, shown) = run(i3, line, 0);
             assert_eq!(code, Some(2), "a line out of form: {shown}");
+            let fail = line.replace("pass", "FAIL x");
+            let (code, shown) = run(i3, &fail, 1);
+            assert_eq!(code, Some(2), "a fail line out of form: {shown}");
+        }
+        let i2_pass = PASS.replace("kani-i3", "kani-i2");
+        for row in ["i2-operation-state", "i2-operation-identity"] {
+            let (code, shown) = run(row, &i2_pass, 0);
+            assert_eq!(code, Some(0), "the i2 lane's pass: {shown}");
         }
         for status in [2, 3, 101, 127, 143] {
             let (code, shown) = run(i3, PASS, status);
