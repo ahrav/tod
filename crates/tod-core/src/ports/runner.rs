@@ -457,11 +457,12 @@ pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
 /// reply the run ends as `Exited` for good, refuses answers, takes `stop` and answers a repeated `submit` with
 /// `Duplicate`.
 /// An `AskThenHang` run polls `Idle` after its answer and `Ended(Stopped)` after `stop`.
-/// The second `AskThenHang` run starts after the first run receives its answer.
-/// The first run polls `Idle` after the second run's fresh `submit`, while the second run has request 1 outstanding.
 /// The first `AskThenHang` run and the `Echo` run both have request 1 outstanding when the `Echo` run receives
 /// reply 1.
 /// The `Echo` run's requests 2 and 3 show that its own peer received replies 1 and 2 meanwhile.
+/// After the `Echo` run ends as `Exited`, a poll of the first `AskThenHang` run returns request 1 again.
+/// The second `AskThenHang` run starts after the first run receives its answer.
+/// The first run polls `Idle` after the second run's fresh `submit`, while the second run has request 1 outstanding.
 /// The second run keeps request 1 outstanding while the first run polls `Idle`, stops, rejects another `answer`
 /// for request 1, and remains `Stopped` after a second `stop`.
 ///
