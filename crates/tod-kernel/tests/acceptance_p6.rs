@@ -1285,6 +1285,43 @@ mod acceptance {
                 );
                 (lease, id)
             };
+            let after_mark = |task: TaskId, id: OperationId| {
+                let fired = Arc::new(AtomicBool::new(false));
+                let read = read_in_hook(rig.other_worker(), task, private.clone(), &fired);
+                let read = Mutex::new(Some(read));
+                world.store.record_commits(move |transaction| {
+                    let marked = transaction.puts().iter().any(|put| {
+                        matches!(put.record(), Record::Operation(operation)
+                            if operation.id == id && operation.state == OperationState::Dispatched)
+                    });
+                    let read = if marked {
+                        read.lock().unwrap().take()
+                    } else {
+                        None
+                    };
+                    if let Some(read) = read {
+                        read();
+                    }
+                });
+                let stored = Arc::new(AtomicBool::new(false));
+                let (seen, landed, view) = (stored.clone(), fired.clone(), rig.worker_store());
+                rig.destination.on_deliver(move || {
+                    let row = view.get(&Key::Task(task)).unwrap().expect("a stored task");
+                    let Record::Task(held) = row.into_record() else {
+                        panic!("a task row under a task key")
+                    };
+                    let both = held.exposed && held.read_private;
+                    seen.store(landed.load(Ordering::SeqCst) && both, Ordering::SeqCst);
+                });
+                (fired, stored)
+            };
+            let delivered = |id: OperationId| {
+                let log = rig.destination.log().into_iter();
+                let calls = log.filter(|call| call.operation == id && call.verb == "deliver");
+                let writes = rig.ports.destination().writes(&tracker()).into_iter();
+                let held = writes.filter(|write| write.operation_id() == id);
+                (calls.count(), held.count())
+            };
 
             let (lease, id) = sent("held");
             let (fired, handoff) = (Arc::new(AtomicBool::new(false)), Handoff::new());
@@ -1320,9 +1357,7 @@ mod acceptance {
             );
 
             let (lease, id) = sent("after");
-            let fired = Arc::new(AtomicBool::new(false));
-            let read = read_in_hook(rig.other_worker(), lease.task, private.clone(), &fired);
-            rig.destination.on_deliver(read);
+            let (fired, stored) = after_mark(lease.task, id);
             assert_eq!(
                 kernel.dispatch(&lease, id),
                 Ok(OperationState::Confirmed),
@@ -1330,10 +1365,15 @@ mod acceptance {
             );
             assert!(
                 fired.load(Ordering::SeqCst),
-                "the private read landed inside the destination call"
+                "the private read landed behind the mark's commit"
+            );
+            assert!(
+                stored.load(Ordering::SeqCst),
+                "both facts stood when the destination call began"
             );
             assert_eq!(world.facts(lease.task), (true, true));
             assert_eq!(rig.operation(id).state, OperationState::Confirmed);
+            assert_eq!(delivered(id), (1, 1), "one delivery, and one write held");
 
             let (lease, id) = sent("resend");
             rig.destination
@@ -1457,11 +1497,21 @@ mod acceptance {
                 sends.filter(|sent| *sent == id).count()
             };
             assert_eq!(landed(), 0, "no call has reached the destination");
+            let (fired, stored) = after_mark(lease.task, id);
             assert_eq!(
                 kernel.dispatch(&lease, id),
                 Ok(OperationState::Confirmed),
                 "the next call sends where the chain still grants"
             );
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "the private read landed behind the send again's mark"
+            );
+            assert!(
+                stored.load(Ordering::SeqCst),
+                "both facts stood when the send again's destination call began"
+            );
+            assert_eq!(world.facts(lease.task), (true, true));
             let after: Vec<_> = rig.destination.log()[log.len()..]
                 .iter()
                 .map(|call| (call.verb, call.operation))
