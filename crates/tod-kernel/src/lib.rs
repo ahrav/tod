@@ -40,6 +40,9 @@ mod queue;
 mod router;
 mod tasks;
 mod trace;
+mod worker;
+
+pub use worker::{EndCause, PassKind, RequestKind, RunLimits, TakeIn, Turn, Worker, WorkerPass};
 
 /// Each transaction has its own planning budget. Within a plan, each completion lookup has a separate
 /// budget of `ATTEMPTS` walks to confirm a later-page match. Exhausting either budget returns `KernelError::Contended`.
