@@ -8,7 +8,11 @@ builds one `InMemoryCompute` and one `InMemorySandbox` over it, `worker()` share
 shares the blob store and the destination, and `sandbox()` and `compute()` give the concrete adapters with their
 controls. The binary's `main` and every `Ports` value a test builds take these in-memory adapters: no command of
 the binary starts a run. The two port files' headers now say that `Ports` holds them. The simulation rig's slot
-ports pass both through unwrapped, since no role of the rig calls the new verbs.
+ports pass both through unwrapped, since no role of the rig calls the new verbs. This narrows "The rig
+interposes at the six called ports" (`docs/decisions/25-the-rig-interposes-at-the-six-called-ports.md`): its
+wrappers stand at the six called ports, and the `sandbox` and `compute` fields of a slot are the bare in-memory
+adapters, whose calls take no engine grant, no fault and no after mark. A later role of the rig that calls the
+new verbs adds their wrappers and a new entry.
 
 **A call note's id.** `tod_core::verbs::call_note_id(kind, correlation, created_at)` gives the id of the note
 that cites a call's wait: `NoteId::mint(created_at, draw)`, where the draw is the first 16 bytes, as a big-endian
@@ -22,7 +26,15 @@ so this function writes the same framing. For the wait whose correlation id has 
 `018bcfe5680074b861a79a327925de0e` and the question note's `018bcfe56800657fe6e33085ec784fe1`; a unit test pins
 both. A call note cites its wait alone, names no subject, holds the hash of the input or the text as `body` and
 takes the wait's scope, compartment and creation time. Like an alert note it cannot be rebuilt from what it
-cites, since the wait holds no hash of the input or the text.
+cites, since the wait holds no hash of the input or the text. The bytes after an input's byte 0 are the sandbox
+adapter's and need not be UTF-8; a question's text is UTF-8.
+
+**A note's kind is told by its id.** This replaces the sentence of "Raise alerts records each onset of stale intake
+and old work" (`docs/decisions/70-raise-alerts-records-each-onset-of-stale-intake-and-old-work.md`) that tells an
+alert note from any other note by its body's hash: a question note's body is the hash of a run-chosen text, which
+can equal an alert kind's text. A note found at `Alert::id` of a known kind, subject and onset, with a pause's
+expected scope version, is that alert's note, and a note found at `call_note_id` of a wait is that call's note;
+an arbitrary note id decodes to no kind.
 
 **Two working figures.** `SANDBOX_TERM_MS` is 3,600,000 (one hour), the limit a provisioned instance takes and so
 the deadline of a tool wait, and `QUESTION_TERM_MS` is 86,400,000 (one day), a question wait's deadline past its

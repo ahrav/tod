@@ -27,7 +27,10 @@ the fence, putting the task row with `exposed` true under the version read, the 
 deadline is the instance's limit, and the tool-call note under absent; then one `submit`. Every failure of a held
 read, a provision or a blob put is `Unavailable`; a held read that fails is never read as no instance. A conflict
 plans the commit again from a fresh lease check, and the held read, the provision, the put and the mint are made
-once a call. After a commit that answers `Unavailable` the verb submits nothing. `New`, `Duplicate`,
+once a call. A plan that finds the task in a compartment other than the one that holds the call's blob commits
+nothing and plans again, so such a call ends `Contended` with no wait, no note and no submit. A call whose every
+plan conflicted answers `TaskCancelled`, `LeaseLost` or `NotLeased` where a fresh lease check finds one, and
+`Contended` otherwise; `ask_person` answers the same way. After a commit that answers `Unavailable` the verb submits nothing. `New`, `Duplicate`,
 `OutcomeUnknown` and every kind the kernel does not know return the id; `Unavailable` and `Refused` cancel the
 wait as "A refused or unavailable submit is a second writer of `Cancelled` on a wait" says. The verb writes no
 trace entry and retries nothing.
@@ -35,13 +38,19 @@ trace entry and retries nothing.
 **`ask_person`**, after the lease check: the store's clock once, with `OutOfRange` where `now + QUESTION_TERM_MS`
 or the note's id passes its range; the text's UTF-8 bytes into the blob store of the task's compartment; the
 mint; one commit guarded by a check of the task row at the version read and the fence, putting the `Open` wait,
-a question term ahead, and the question note, both under absent. It puts no task row, sets no fact and calls no
-port but the two stores. A conflict plans again with the lease check. The answer is an intake event that carries
+a question term ahead, and the question note, both under absent. It puts no task row and sets no fact. It reads
+the store's clock for the wait's creation time and deadline, mints the id from the worker's clock and one entropy
+draw, puts the text in the blob store and commits through the record store; it calls no sandbox, no compute and
+no destination, and it sends nothing to a person. A conflict plans again with the lease check, and a plan that
+finds the task in another compartment plans again as `run_tool`'s does. The answer is an intake event that carries
 the id through a source of the task's compartment; the `read` that serves it sets `exposed`.
 
 **`jobs`**, a host verb, commits nothing and reads no task row: an absent task gives an empty list. It pages the
 task's `Open` waits to the end and reports, for each at whose derived tool-call id a note stands, the correlation
-id, the note's `body` and the sandbox's probe of the job, ordered unknown, gone, live, then by id. **`job_log`**
+id, the note's `body` and the sandbox's probe of the job, ordered unknown, gone, live, then by id. It keeps one
+page of waits and the matching reports while it reads. A report's presence is one probe's answer and settles no
+wait: a call whose wait is `Open` is not made again, whatever its probe reads, and a call whose wait timed out or
+was cancelled may be made again, as a new call with a new id. **`job_log`**
 commits nothing: after the lease check it answers `NotFound` for an absent wait, `WrongTask` for another task's
 wait and `NotFound` for a wait with no tool-call note, each naming the key found absent but for a wait whose
 creation time gives no note id, which names the wait's key; then it reads the sandbox's log, also of a settled
@@ -52,4 +61,11 @@ how a tool result reaches a prompt lands, a value of this unit that returns thir
 source as data beside the bytes as stored, and no label, escape or prompt text is made here. So `job_log`
 returns `JobOutput { job, bytes, next }`, the job's correlation id beside the bytes the sandbox holds and the next
 offset, in place of the sandbox's `JobLog`. No body writes a record that marks an approval or a check as passed
-from a run's text or a tool's output (rule S15).
+from a run's text or a tool's output: a step that needs an approval or a check is refused until the host's own
+record shows it passed, and the approver or the checking system fills that record, never the run.
+
+**Causes the verbs add to existing variants.** `NotFound` from `job_log` names a wait that stands where the
+wait's creation time gives no call note id. `WrongTask` also answers `job_log` for another task's wait, and
+`run_tool`'s cancel for a wait that another task holds. `OutOfRange` also answers `run_tool` and `ask_person`
+where the store time passes a call note id's range or the store time plus the call's term passes the largest
+time, and the mint where the worker's clock passes an id's range.
