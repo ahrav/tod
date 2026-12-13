@@ -52,9 +52,9 @@ after its last parking step, so the lease term of 30 seconds of store time and t
 outside it. A wait's correlation id is minted from the item's ordinal, and each worker takes its own ports from
 one family of in-memory ports with the record store replaced by a handle of its own, so the two workers mint
 different ids. The driver reads each successor event before and after the drain. It credits the item only if the
-event changes from `Pending` to `Handled` in one version increment and the requested wait is present. A test also
-checks each parking transaction submitted to the store: it writes the handled event, the new open wait and the
-waiting task together. The store's clock stands still through the timed drain, so
+event changes from `Pending` to `Handled` in one version increment and the requested wait is present. An in-memory
+test checks all 384 applied successor parking transactions: each writes the handled event, the new open wait
+and the waiting task together. The store's clock stands still through the timed drain, so
 the successor's first commit raises the store's clock mark and the later ones leave it as it stands; a store on a
 moving clock raises it in more of its commits. When the span starts, the first worker's handle has closed and the
 successor's handle is open over the store the first worker wrote; the page cache is left as the first worker's
@@ -124,5 +124,6 @@ the order of the closure calls and the one clock move of the lease term and one 
 that `bench` writes the line alone or fails with no line, and that the removal takes the store file and its
 three engine files.
 
-The measure gate compares the median of five runs against the budget of 32 items per second. The pull request
-records the host, readings and range. The other measures keep their budgets.
+The measure gate compares the head's reading with its base's. For the change from a budget to a measured drain,
+the base reports 32 items per second. The pull request records the host, readings and range. The three remaining
+budget rows and the two storage footprint measures are unchanged.
