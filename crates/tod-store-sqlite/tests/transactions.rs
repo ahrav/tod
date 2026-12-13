@@ -12,11 +12,13 @@ use rusqlite::Connection;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{
-    CommitError, Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore, Transaction,
+    CommitError, DueIndex, Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore,
+    Transaction,
 };
 use tod_core::records::{
-    CompartmentId, CorrelationId, DeliveryId, DeliveryKey, Key, SchemaVersion, ScopeId,
-    SourceCursor, SourceId, Subject, SubjectId, SubjectKind, TaskId, Timestamp,
+    CancelRule, CompartmentId, CorrelationId, DeliveryId, DeliveryKey, Key, NoteId, SchemaVersion,
+    ScopeId, Serves, SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Task, TaskId,
+    Timestamp, Trigger, Wait,
 };
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
 
@@ -451,5 +453,97 @@ fn an_empty_cursor_key_reads_as_damage() {
         );
         drop((store, scanned));
         remove(&dir);
+    }
+}
+
+/// A due row whose stored key is zero-length answers each due read that reaches its time as damage: the first
+/// page, where its time cell is zero-length too, the page behind a cursor of an earlier kind at its time, and the
+/// page behind a cursor of a later kind at the millisecond before it. Each read is `Unavailable` with the handle
+/// quarantined at a read, the reply `scan` gives the same row.
+#[test]
+fn an_empty_due_key_reads_as_damage() {
+    let at = Timestamp::from_millis(1_700_000_000_000);
+    let scope = ScopeId::mint(at, 1).expect("an id time inside the id range");
+    let compartment = CompartmentId::of(scope);
+    let task = Task::new(
+        TaskId::mint(at, 2).expect("an id time inside the id range"),
+        Serves::Goal,
+        scope,
+        compartment,
+        at,
+    );
+    let correlation = CorrelationId::mint(at, 3).expect("an id time inside the id range");
+    let deadline = Timestamp::from_millis(1_700_000_060_000);
+    let wait = Wait::new(
+        correlation,
+        task.id,
+        Trigger::CompletionEvent,
+        deadline,
+        CancelRule::WithTask,
+        scope,
+        compartment,
+        at,
+    );
+    let rows = [
+        (
+            DueIndex::ClaimableFrom,
+            "claimable_from",
+            Record::Task(task.clone()),
+        ),
+        (
+            DueIndex::OpenWaitDeadline,
+            "open_wait_deadline",
+            Record::Wait(wait),
+        ),
+    ];
+    for (index, column, record) in rows {
+        let kind = index.kind();
+        let due = index.time_of(&record).expect("the row is due at a time");
+        let before = Timestamp::from_millis(due.as_millis() - 1);
+        let (earlier, later) = (
+            Key::Scope(scope),
+            Key::Note(NoteId::mint(at, 4).expect("an id time inside the id range")),
+        );
+        assert!(earlier.kind() < kind && kind < later.kind(), "{kind:?}");
+        let starts = [
+            (None, format!("key = x'', {column} = x''")),
+            (Some((due, earlier)), "key = x''".to_owned()),
+            (Some((before, later)), "key = x''".to_owned()),
+        ];
+        for (after, edit) in starts {
+            let dir = fresh("empty-due-key");
+            let (store, _) = adopt(&dir, clock());
+            assert_eq!(store.commit(put(record.clone())), Ok(()));
+            let read =
+                |store: &SqliteStore| store.records_due(index, due, after.as_ref(), PageLimit::MAX);
+            let page = read(&store).map(|rows| rows.len());
+            assert_eq!(page, Ok(1), "{kind:?} after {after:?}: the stored row");
+            drop(store);
+            let code = kind.code();
+            Connection::open(dir.join(FILE_NAME))
+                .and_then(|peer| {
+                    peer.execute_batch(&format!("UPDATE record SET {edit} WHERE kind = {code}"))
+                })
+                .expect("empty the row's key");
+            let (store, _) = adopt(&dir, clock());
+            let damaged = read(&store)
+                .map(|rows| rows.len())
+                .map_err(|error| error.kind());
+            assert_eq!(
+                damaged,
+                Err(PortErrorKind::Unavailable),
+                "{kind:?} after {after:?}: a zero-length key is damage"
+            );
+            assert_eq!(
+                fault_of(&store).map(|(phase, class, _)| (phase, class)),
+                Some((Phase::Read, ErrorClass::Corrupt)),
+                "{kind:?} after {after:?}: the damage quarantines the handle"
+            );
+            let (scanned, _) = adopt(&dir, clock());
+            let scan = scanned.scan(kind).map_err(|error| error.kind());
+            assert_eq!(scan, Err(PortErrorKind::Unavailable), "{kind:?}: scan");
+            drop((store, scanned));
+            remove(&dir);
+        }
     }
 }

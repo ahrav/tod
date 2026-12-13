@@ -16,8 +16,11 @@ the primary key `(kind, key)` of the record table: the rows of the cursor kind w
 key order, up to the limit. A first page, and the page behind a cursor of an earlier kind, carries no key predicate, so a
 damaged key of any length or storage class reaches the row check and reads as damage; the same first form stands
 for the correlation read, the open-wait read and every column entry, in place of the zero-length bound that
-`37-what-a-read-returns.md` and `56-two-general-indexed-reads-and-eight-index-entries.md` describe for them, and
-`records_due` keeps its pair bound. It gains no column, no index and no layout step, and a put stores no column for the
+`37-what-a-read-returns.md` and `56-two-general-indexed-reads-and-eight-index-entries.md` describe for them.
+`records_due` keeps its exclusive pair bound for a continuation behind a key of the index's kind alone: its first page
+has no bound on the pair, and behind a cursor of another kind the page starts at the first row of the cursor's time, or
+of the next millisecond for a later kind, by the time alone, so a stored key of any length at that time reaches the
+row check. It gains no column, no index and no layout step, and a put stores no column for the
 entry; the statement binds the same five values as a column's read, the first of them unused.
 
 The record store's public suite gains one rule function for the entry, since a read of `Source` returns every cursor
