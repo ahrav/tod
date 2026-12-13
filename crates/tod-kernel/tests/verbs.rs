@@ -3201,6 +3201,23 @@ fn a_read_by_an_actor_whose_lease_fields_are_half_set_is_denied_and_writes_nothi
             || rig.kernel.read(actor, &target),
         );
         assert_eq!(store.reads(&target), 0, "{form:?}: the target stays unread");
+        let own = Key::Scope(rig.scope);
+        assert_eq!(
+            store.reads(&own),
+            0,
+            "{form:?}: the actor's scope stays unread"
+        );
+        for row in snapshot(rig.observer()) {
+            let key = row.record().key();
+            if key != Key::Task(actor) {
+                assert_eq!(store.reads(&key), 0, "{form:?}: {key:?} stays unread");
+            }
+        }
+        assert_ne!(
+            store.reads(&Key::Task(actor)),
+            0,
+            "{form:?}: the denial rests on the actor's row"
+        );
     }
     let mut leased = task;
     (leased.lease_holder, leased.lease_expires_at) = (Some(holder), Some(expiry));
