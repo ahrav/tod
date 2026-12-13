@@ -607,14 +607,38 @@ mod acceptance {
                 );
             };
             let race_writers = |key: &Key| {
+                let retried = |verb: &str, task: TaskId, attempts: usize| {
+                    assert_eq!(
+                        world.store.commit_attempts()[attempts..],
+                        [Err(CommitError::Conflict(Key::Task(task))), Ok(())],
+                        "{verb}: the caller's first commit conflicts and its retry commits"
+                    );
+                };
                 let renewed = kernel.claim(world.clean_task()).unwrap();
+                let attempts = world.store.commit_attempts().len();
                 raced("renew", renewed.task, key, &|| {
                     assert!(kernel.renew(&renewed).is_ok());
                 });
+                retried("renew", renewed.task, attempts);
                 let intending = kernel.claim(world.clean_task()).unwrap();
+                let effect = world.effect("raced", &tracker());
+                let attempts = world.store.commit_attempts().len();
                 raced("request_effect", intending.task, key, &|| {
-                    world.intend(&intending, world.home(), world.effect("raced", &tracker()));
+                    world.intend(&intending, world.home(), effect.clone());
                 });
+                retried("request_effect", intending.task, attempts);
+                let (kind, to) = (&effect.kind, &effect.destination);
+                let id = OperationId::derive(world.home(), intending.task, Serves::Goal, kind, to);
+                let intended = rig.operation(id);
+                assert_eq!(
+                    (intended.state, intended.task, intended.payload_hash),
+                    (
+                        OperationState::Intended,
+                        intending.task,
+                        ContentHash::of(&effect.payload)
+                    ),
+                    "request_effect's retry stores the intent under its derived id"
+                );
                 let parking = kernel.claim(world.clean_task()).unwrap();
                 let correlation = rig.correlation();
                 raced("commit_step", parking.task, key, &|| {
