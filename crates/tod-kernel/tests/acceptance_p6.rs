@@ -1263,16 +1263,34 @@ mod acceptance {
                 );
             };
             let calls = rig.destination.log().len();
-            assert_eq!(
-                kernel.dispatch(&held, failed),
-                Ok(OperationState::Failed),
-                "a held task's Failed operation answers from its state"
-            );
-            assert_eq!(
-                kernel.dispatch(&held, *swept),
-                Err(KernelError::OutcomeUnknown),
-                "a held task's Unknown operation answers from its state"
-            );
+            let unmoved = |what: &str, call: &dyn Fn()| {
+                let (before, log) = (world.state(), rig.destination.log());
+                call();
+                assert_eq!(
+                    world.state(),
+                    before,
+                    "{what}: a state-only answer writes and commits nothing"
+                );
+                assert_eq!(
+                    rig.destination.log(),
+                    log,
+                    "{what}: a state-only answer reaches no destination"
+                );
+            };
+            unmoved("Failed", &|| {
+                assert_eq!(
+                    kernel.dispatch(&held, failed),
+                    Ok(OperationState::Failed),
+                    "a held task's Failed operation answers from its state"
+                );
+            });
+            unmoved("OutcomeUnknown", &|| {
+                assert_eq!(
+                    kernel.dispatch(&held, *swept),
+                    Err(KernelError::OutcomeUnknown),
+                    "a held task's Unknown operation answers from its state"
+                );
+            });
             assert_eq!(
                 rig.destination.log().len(),
                 calls,
@@ -1294,10 +1312,12 @@ mod acceptance {
             assert_eq!(kernel.reconcile_task(held.task), Ok(()));
             settled(swept, swept_receipt);
             assert_eq!(delivers(), sent, "no recovery verb delivers again");
-            assert_eq!(
-                kernel.dispatch(&held, confirmed),
-                Ok(OperationState::Confirmed)
-            );
+            unmoved("Confirmed", &|| {
+                assert_eq!(
+                    kernel.dispatch(&held, confirmed),
+                    Ok(OperationState::Confirmed)
+                );
+            });
             let later = world.intend(&held, home, world.effect("later", &tracker()));
             assert_eq!(rig.operation(later).state, OperationState::Intended);
 
