@@ -2558,6 +2558,11 @@ mod acceptance {
             drop(fx.worker);
             assert_eq!(fx.runner.runs(), [], "a seeking worker holds no run");
             assert_eq!(
+                *locked(&fx.logged.stops),
+                [],
+                "the drop of a seeking worker calls no stop"
+            );
+            assert_eq!(
                 snapshot(fx.rig.observer()),
                 before,
                 "the drop writes nothing"
