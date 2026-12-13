@@ -1914,11 +1914,17 @@ mod acceptance {
                 peer.intake(&hooked, 8).unwrap();
             });
             let puts = world.puts();
+            let attempts = world.store.commit_attempts().len();
             let raised = world.kernel().raise_alerts(&source);
             assert_eq!(raised, Ok(vec![]), "the checked cursor is not stale");
             assert_eq!(world.store.ran().after_get, 1, "the hook fired");
             assert!(world.notes().is_empty());
             assert_eq!(world.puts(), puts, "no text is put");
+            assert_eq!(
+                world.store.commit_attempts().len(),
+                attempts,
+                "the caller tries no commit"
+            );
 
             // The source is stale under both bounds, but the peer's update changes which onset determines the
             // note ID.
@@ -1955,6 +1961,33 @@ mod acceptance {
             assert_eq!(world.caller().commits() - commits, 1);
             assert_eq!(world.note_ids(), vec![due]);
             assert_eq!(world.cursor(&source).stale_after_ms, threshold);
+
+            // When a peer sets `pending_after_ms` to `u64::MAX` after `raise_alerts` reads the cursor,
+            // `raise_alerts` preserves the peer's bound and raises only the stale note.
+            let world = World::new();
+            world.set_cursor(|cursor| cursor.pending_after_ms = 1 << 48);
+            world.take_in("late");
+            world.good_check();
+            let checked = world.now().as_millis();
+            world.advance((1 << 48) + 1);
+            let at = world.now();
+            let mut relaxed = world.cursor(&source);
+            relaxed.pending_after_ms = u64::MAX;
+            let key = Key::SourceCursor(source.clone());
+            let peer = peer_put(&world.rig, Record::SourceCursor(relaxed));
+            world.store.after_get(key, peer);
+            let (puts, commits) = (world.puts(), world.caller().commits());
+            let stale = world.stale_id(checked + STALE_AFTER_MS);
+            let raised = world.kernel().raise_alerts(&source);
+            assert_eq!(raised, Ok(vec![stale]), "the stale note alone");
+            assert_eq!(world.store.ran().after_get, 1, "the hook fired");
+            assert_eq!(world.now(), at, "the clock stands across the call");
+            assert_eq!(world.puts() - puts, 1, "one text is put");
+            assert_eq!(world.caller().commits() - commits, 1, "one commit");
+            assert_eq!(world.note_ids(), vec![stale]);
+            let cursor = world.cursor(&source);
+            assert_eq!(cursor.pending_alert_at, None, "no old-work onset is stored");
+            assert_eq!(cursor.pending_after_ms, u64::MAX, "the peer's bound stands");
         }
 
         #[test]
