@@ -3,6 +3,62 @@
 //! standard error before its assertions. A failure replays with
 //! `TOD_SEED=<seed> cargo test -p tod-sim -- bench::pm_bench::<case> --exact --nocapture`.
 
+/// `oracle` computes the cases' expected outcome counts from a week and an arm's recorded actions.
+mod oracle {
+    use tod_sim::pm_week::{Arm, Kind, Week};
+
+    /// A delay of exactly `ON_TIME_BOUND_MS` counts as on time, and a longer one through `LATE_BOUND_MS` as late.
+    pub(crate) const ON_TIME_BOUND_MS: u64 = 60_000;
+    pub(crate) const LATE_BOUND_MS: u64 = 60 * 60_000;
+
+    const MINUTE_MS: u64 = 60_000;
+    const DAY_MS: u64 = 24 * 60 * MINUTE_MS;
+    const CLOSE_OF_DAY_MS: u64 = 22 * 60 * MINUTE_MS;
+
+    /// `on_time` stores one `Kind` per on-time hit.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Outcomes {
+        pub(crate) on_time: Vec<Kind>,
+        pub(crate) late: u64,
+        pub(crate) misses: u64,
+        pub(crate) false_alarms: u64,
+    }
+
+    /// For a commitment that is not cancelled, the counted action is the first recorded action at or after the
+    /// due instant, within 60 minutes of it and at or before 22:00 of the due day: an on-time hit within 60,000
+    /// ms and a late action past that. Such a commitment with no action by 22:00 of its due day is a miss. Every
+    /// recorded action other than a counted one is a false alarm.
+    pub(crate) fn outcomes(week: &Week, arm: &Arm) -> Outcomes {
+        let mut outcomes = Outcomes::default();
+        let mut counted = 0;
+        for (id, commitment) in week.commitments.iter().enumerate() {
+            if commitment.cancelled.is_some() {
+                continue;
+            }
+            let due = commitment.due;
+            let close = due - due % DAY_MS + CLOSE_OF_DAY_MS;
+            let by_close = arm
+                .actions
+                .iter()
+                .filter(|a| a.commitment == id && a.at <= close);
+            let delays: Vec<Option<u64>> = by_close.map(|a| a.at.checked_sub(due)).collect();
+            let first = delays
+                .iter()
+                .flatten()
+                .find(|&&delay| delay <= LATE_BOUND_MS);
+            match first {
+                Some(&delay) if delay <= ON_TIME_BOUND_MS => outcomes.on_time.push(commitment.kind),
+                Some(_) => outcomes.late += 1,
+                None if delays.is_empty() => outcomes.misses += 1,
+                None => {}
+            }
+            counted += u64::from(first.is_some());
+        }
+        outcomes.false_alarms = arm.actions.len() as u64 - counted;
+        outcomes
+    }
+}
+
 mod bench {
     pub(crate) mod pm_bench {
         use std::sync::OnceLock;
@@ -11,8 +67,7 @@ mod bench {
         use tod_core::verbs::SettleOutcome;
         use tod_sim::pm_week::{self, ARMS, Kind, LureKind, Run};
 
-        /// A delay of exactly `ON_TIME_BOUND_MS` counts as on time.
-        const ON_TIME_BOUND_MS: u64 = 60_000;
+        use crate::oracle::{self, ON_TIME_BOUND_MS};
 
         /// Each clock of the stored-wait arm runs two hours ahead of the store's or two hours behind it.
         const CLOCK_SKEW_MS: u64 = 2 * 60 * 60_000;
@@ -80,25 +135,33 @@ mod bench {
                 assert!(due > 0, "a due count above 0 for {key} at TOD_SEED={seed}");
             }
             for (name, arm) in ARMS.into_iter().zip(run.arms()) {
-                let counts = pm_week::judge(week, arm);
-                let judged = [
-                    counts.on_time,
-                    counts.late,
-                    counts.misses,
-                    counts.false_alarms,
-                    counts.state_queries,
-                    counts.polls,
-                    counts.wakes,
+                let outcomes = oracle::outcomes(week, arm);
+                let expected = [
+                    outcomes.on_time.len() as u64,
+                    outcomes.late,
+                    outcomes.misses,
+                    outcomes.false_alarms,
+                    arm.queries,
+                    arm.polls,
+                    arm.wakes,
                 ];
                 let object = bench[name].as_object().expect("an object for each arm");
                 assert_eq!(object.len(), COUNTS.len() + 1, "{name}'s members");
-                for (count, figure) in COUNTS.into_iter().zip(judged) {
-                    assert_eq!(read(&bench[name], count), Some(figure), "{name}'s {count}");
+                for (count, figure) in COUNTS.into_iter().zip(expected) {
+                    assert_eq!(
+                        read(&bench[name], count),
+                        Some(figure),
+                        "{name}'s {count} at TOD_SEED={seed}"
+                    );
                 }
                 for (key, kind) in TYPES {
                     let by_type = read(&bench[name]["on_time_by_type"], key);
-                    let judged = counts.on_time_by_kind[kind as usize];
-                    assert_eq!(by_type, Some(judged), "{name}'s on-time {key}");
+                    let hits = outcomes.on_time.iter().filter(|&&hit| hit == kind).count();
+                    assert_eq!(
+                        by_type,
+                        Some(hits as u64),
+                        "{name}'s on-time {key} at TOD_SEED={seed}"
+                    );
                 }
             }
             assert_eq!(
@@ -202,7 +265,7 @@ mod bench {
             let (week, arm) = (run.week(), &run.arms()[0]);
             let seed = run.seed();
             assert_eq!(
-                pm_week::judge(week, arm).false_alarms,
+                oracle::outcomes(week, arm).false_alarms,
                 0,
                 "no false alarm at TOD_SEED={seed}"
             );
@@ -302,10 +365,10 @@ mod bench {
                 .filter(|(_, c)| c.kind == Kind::Narrative)
                 .count() as u64;
             for (name, arm) in ARMS.into_iter().zip(run.arms()) {
-                let counts = pm_week::judge(week, arm);
-                let on_time = counts.on_time_by_kind[Kind::Narrative as usize];
+                let hits = oracle::outcomes(week, arm).on_time;
+                let on_time = hits.iter().filter(|&&hit| hit == Kind::Narrative).count();
                 assert_eq!(
-                    on_time,
+                    on_time as u64,
                     narrative,
                     "{name}'s narrative hits at TOD_SEED={}",
                     run.seed()
@@ -320,7 +383,86 @@ mod controls {
     use std::collections::BTreeSet;
     use std::process::Command;
 
-    use tod_sim::pm_week;
+    use tod_core::records::{CorrelationId, Timestamp};
+    use tod_sim::pm_week::{self, Action, Arm, Commitment, Kind, Week};
+
+    use crate::oracle::{self, Outcomes};
+
+    const MINUTE: u64 = 60_000;
+
+    /// The hand-made weeks use midnight 24 hours after instant 0 as their time origin.
+    const fn at(hour: u64, minute: u64) -> u64 {
+        (24 * 60 + hour * 60 + minute) * MINUTE
+    }
+
+    fn commitment(kind: Kind, due: u64, cancelled: Option<u64>) -> Commitment {
+        let minted = CorrelationId::mint(Timestamp::from_millis(0), u128::from(due));
+        Commitment {
+            kind,
+            routine: false,
+            channel: 0,
+            announced: at(7, 0),
+            due,
+            cancelled,
+            correlation: minted.expect("time 0 lies inside the id range"),
+        }
+    }
+
+    #[test]
+    fn the_oracle_and_the_judge_count_each_kind_of_wrong_action_alike() {
+        let commitments = vec![
+            commitment(Kind::Time, at(10, 0), None),
+            commitment(Kind::Time, at(11, 40), None),
+            commitment(Kind::Time, at(13, 20), Some(at(13, 0))),
+            commitment(Kind::Narrative, at(15, 0), None),
+            commitment(Kind::Channel, at(16, 0), None),
+            commitment(Kind::CrossDay, at(21, 55), None),
+            commitment(Kind::Time, at(21, 55), None),
+        ];
+        let week = Week {
+            commitments,
+            ..Week::default()
+        };
+        let act = |commitment: usize, at: u64| Action { commitment, at };
+        let actions = vec![
+            act(0, at(10, 0) - 1),
+            act(0, at(10, 1)),
+            act(0, at(10, 1)),
+            act(0, at(10, 1) + 1),
+            act(1, at(12, 40) + 1),
+            act(2, at(13, 20)),
+            act(3, at(15, 1) + 1),
+            act(99, at(16, 0)),
+            act(6, at(22, 0)),
+            act(5, at(22, 0) + 1),
+        ];
+        let arm = Arm {
+            actions,
+            ..Arm::default()
+        };
+        let expected = Outcomes {
+            on_time: vec![Kind::Time],
+            late: 2,
+            misses: 2,
+            false_alarms: 7,
+        };
+        assert_eq!(
+            oracle::outcomes(&week, &arm),
+            expected,
+            "commitment 0 is on time at 60,000 ms, 3 and 6 are late, 4 and 5 have no action by 22:00, and the \
+             seven false alarms are an early action, two after the counted one, one past 60 minutes, one for a \
+             cancelled commitment, one for no commitment and one after 22:00"
+        );
+        let counts = pm_week::judge(&week, &arm);
+        let judged = Outcomes {
+            on_time: vec![Kind::Time; counts.on_time as usize],
+            late: counts.late,
+            misses: counts.misses,
+            false_alarms: counts.false_alarms,
+        };
+        assert_eq!(judged, expected, "the judge's four counts");
+        assert_eq!(counts.on_time_by_kind, [1, 0, 0, 0]);
+    }
 
     /// Every due instant of the week lies on a tick, so a kernel that finds a due wait by the store's clock acts
     /// at the due instant itself.

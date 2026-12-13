@@ -1350,6 +1350,22 @@ mod tests {
             (0, 0, 1, 2),
             "the early action is a false alarm; only the two untouched commitments are misses"
         );
+        let twice = Arm {
+            actions: vec![act(0, due(600)), act(0, due(600) + ON_TIME)],
+            ..Arm::default()
+        };
+        let counts = judge(&week, &twice);
+        assert_eq!(
+            (
+                counts.on_time,
+                counts.late,
+                counts.false_alarms,
+                counts.misses
+            ),
+            (1, 0, 1, 2),
+            "the second on-time action for one commitment is a false alarm"
+        );
+        assert_eq!(counts.on_time_by_kind, [1, 0, 0, 0]);
     }
 
     #[test]
