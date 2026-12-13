@@ -1052,7 +1052,8 @@ mod tests {
         rig.engine.release();
     }
 
-    /// A cancel nested behind the finish's read of its task, ahead of its index read: the finish's commit meets
+    /// A cancel nested behind the finish's read of its task, ahead of its read of the task's open waits (the
+    /// staged finish of ticket 58): the finish's commit meets
     /// the raised token, the refusal is classified, the lease value is dropped, and the task stays `Cancelled`.
     #[test]
     fn a_finish_behind_a_nested_cancel_is_refused_and_drops_its_lease_value() {
@@ -1066,7 +1067,7 @@ mod tests {
             OperationState::Confirmed
         );
         let world = std::sync::Arc::clone(&rig.shared.world);
-        nest_at(&rig, A, 1, Method::RecordsWith, move || {
+        nest_at(&rig, A, 1, Method::OpenWaitsOfTask, move || {
             host_kernel(&world).cancel_task(task).expect("a cancel");
         });
         let before = commits(&rig, A).len();
