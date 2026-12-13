@@ -38,3 +38,11 @@ end edit. A violation row stands at two spaces as `<function> <clause>: <state>`
 row to name the edit's pair. The rows differ from one another, so two copies of one `end_intake` row are one
 row and fail the edit. A line at any other indent, and a line at two spaces that is no row and no decision
 line, fail it too.
+
+**A run with the oracle off judges nothing.** This amends the paragraph "The sweep's list" of
+`30-second-review-changes-to-the-tasks-scenario-s-effect-rows.md`. The sweep compares the digest and the
+witnesses of a case's two runs at the oracle seed and reads premises on the run with the oracle on alone, so a
+case that ran with the oracle on in both modes passed it. The sweep's test now also requires that each case's
+report at the oracle seed with the oracle off holds no premise and no accepted count, and a test holds that a
+case which ignores its mode fails that check. The check stands in the graded file, since `sweep` is the
+engine's.

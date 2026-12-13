@@ -241,7 +241,7 @@ mod witness {
     use tod_sim::engine::witness as engine;
     use tod_sim::faults::{KIND_FIRED, Profile};
     use tod_sim::plan_tasks::Shape;
-    use tod_sim::report::{Decision, Oracle, sweep};
+    use tod_sim::report::{Case, Decision, Oracle, sweep};
     use tod_sim::roles::tasks::witness as roles;
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
 
@@ -270,11 +270,23 @@ mod witness {
 
     const ORACLE_SEED: u64 = 15;
 
+    /// The names of the cases whose run at the oracle seed with the oracle off holds a premise or an accepted
+    /// count. A run with the oracle off judges nothing, so both maps of its report are empty.
+    fn judged_with_the_oracle_off(cases: &[Case]) -> Vec<&'static str> {
+        let judged = |case: &&Case| {
+            let off = (case.run)(ORACLE_SEED, Oracle::Off);
+            !(off.premises.is_empty() && off.accepted.is_empty())
+        };
+        cases.iter().filter(judged).map(|case| case.name).collect()
+    }
+
     #[test]
     fn dev_seeds_reach_every_witness() {
         let premises = [("end_work", "sim::i2::")];
         let found = sweep(&crate::cases(), ORACLE_SEED, &WITNESSES, &premises);
         assert!(found.is_empty(), "{}", found.join("\n"));
+        let judged = judged_with_the_oracle_off(&crate::cases());
+        assert!(judged.is_empty(), "judged with the oracle off: {judged:?}");
         for case in crate::cases() {
             let report = (case.run)(ORACLE_SEED, Oracle::On);
             let inside = [
@@ -291,6 +303,16 @@ mod witness {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn a_case_that_ignores_its_mode_is_judged_with_the_oracle_off() {
+        let always_on = Case {
+            name: I2,
+            invariant: 2,
+            run: |seed, _| run_shape(&I2_SHAPE, I2, seed, Oracle::On),
+        };
+        assert_eq!(judged_with_the_oracle_off(&[always_on]), [I2]);
     }
 
     /// `episode4` counts episode 4 firings. The episodes 1 and 3 profile isolates drawn lost answers, which
