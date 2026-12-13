@@ -259,7 +259,8 @@ impl Scratch {
     }
 
     fn check_above(&self, path: &Path) -> Result<(), Unremoved> {
-        if !path.starts_with(&self.dir) || path.iter().any(|part| part == "..") {
+        let confined = path.strip_prefix(&self.dir);
+        if !confined.is_ok_and(|below| below.iter().all(|part| part != "..")) {
             return Err(Unremoved(path.to_path_buf(), ErrorKind::InvalidInput));
         }
         let above = path.ancestors().skip(1);

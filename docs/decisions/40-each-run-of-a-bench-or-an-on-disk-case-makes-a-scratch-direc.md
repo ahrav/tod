@@ -44,8 +44,13 @@ The removal runs only beneath a chain of directories that the run's user alone c
 deletion, `remove` reads, for each path it is given, each directory from the path's parent up to the scratch root,
 the root included, with `fs::symlink_metadata`: each one present is a directory and no link, writable by no group
 and no other (the check `stores::create` and `stores::open` hold for a store's root), and owned by the user that
-owns the run's directory, which `new` made, so the process's user. A path outside the run's directory, or with a
-component other than a plain name, is refused with `InvalidInput`. Where a read fails, `remove` removes nothing
+owns the run's directory, which `new` made, so the process's user. A path outside the run's directory, or whose
+part below the run's directory holds a `..`, is refused with `InvalidInput`; the test reads that part alone, so a
+scratch root spelled with a `..` (a relative `CARGO_TARGET_DIR` such as `../t` gives one) keeps its removals, and
+the chain check reads each directory of the root's chain as the system resolves it. The case
+`a_scratch_root_spelled_with_dotdot_removes_what_its_run_made` makes a run under `<case>/sub/../tmp`, takes one
+chunk in there and removes the run's stores and its directory, with nothing left under the root, and a `..` below
+the run's directory is refused. Where a read fails, `remove` removes nothing
 and returns `Unremoved { path, kind }` with that directory's path; the bench fails with the line "the bench failed
 to remove the run's directory after the run" followed by that value, and leaves the directory. The case
 `a_run_beneath_a_group_writable_directory_removes_nothing` runs the bench's call under a scratch root of mode

@@ -1011,6 +1011,39 @@ mod mix {
             close(case);
         }
 
+        #[test]
+        fn a_scratch_root_spelled_with_dotdot_removes_what_its_run_made() {
+            let compartments = compartments();
+            let case = scratch("dotdot-root");
+            let (sub, tmp) = (case.path().join("sub"), case.path().join("tmp"));
+            private_dir(&sub);
+            private_dir(&tmp);
+            let spelled = sub.join("..").join("tmp");
+            let run =
+                Scratch::new(&spelled, "run").expect("a run's directory under the spelled root");
+            assert!(
+                run.path().starts_with(&spelled),
+                "the run keeps the root's spelling"
+            );
+            let taken = footprint::footprint(run.path(), 30).expect("one chunk goes in");
+            assert_eq!(taken.events, 30);
+            let below = run.path().join("..");
+            assert_eq!(
+                run.remove(&[], std::slice::from_ref(&below)),
+                Err(Unremoved(below.clone(), ErrorKind::InvalidInput)),
+                "a `..` below the run's directory is refused"
+            );
+            run.remove_stores(run.path(), &compartments)
+                .expect("the run's stores and its directory are removed");
+            assert!(
+                names(&tmp).is_empty(),
+                "no directory is left under the root"
+            );
+            case.remove(&[], &[sub, tmp])
+                .expect("the two directories are removed");
+            close(case);
+        }
+
         const MASKED: &str = "mix-umask-child";
 
         #[test]
