@@ -175,18 +175,19 @@ mod bounds {
 
 mod teardown {
     use std::fs::{self, File, Permissions};
+    use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
     use std::panic;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
-    use tod::stores;
+    use tod::stores::{self, BLOBS};
     use tod_core::ports::blob_store::BlobStore;
     use tod_core::records::Timestamp;
     use tod_intake_spool::IntakeSpool;
 
     use crate::kill::{self, Draws};
     use crate::scratch::ENGINE_SUFFIXES;
-    use crate::shared::{Case, SCRATCH_ROOT, register, scratch_under, source, spool_time};
+    use crate::shared::{Case, Names, SCRATCH_ROOT, register, scratch_under, source, spool_time};
 
     fn stands(path: &Path) -> bool {
         fs::symlink_metadata(path).is_ok()
@@ -234,6 +235,25 @@ mod teardown {
 
     #[test]
     fn a_case_beneath_a_directory_a_group_can_write_removes_nothing() {
+        refused(|shared, _| shared.to_path_buf());
+    }
+
+    #[test]
+    fn a_store_directory_a_group_can_write_inside_the_case_removes_nothing() {
+        refused(|_, case| case.root.join(BLOBS));
+    }
+
+    fn contents(names: &Names) -> Vec<Option<Vec<u8>>> {
+        let read = |file: &PathBuf| match fs::read(file) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => panic!("read {}: {error}", file.display()),
+        };
+        names.files.iter().map(read).collect()
+    }
+
+    /// `writable` selects the directory to set to mode `0o770` while the teardown runs.
+    fn refused(writable: impl FnOnce(&Path, &Case) -> PathBuf) {
         let mut draws = Draws::new(kill::seed());
         let mut outer = scratch_under(Path::new(SCRATCH_ROOT), "teardown");
         let shared = outer.path().to_path_buf();
@@ -260,16 +280,23 @@ mod teardown {
         );
         assert!(own.iter().all(|file| stands(file)), "the four files stand");
         let standing: Vec<_> = names.files.iter().filter(|file| stands(file)).collect();
-        let ended = while_group_writable(&shared, move || case.remove(&[compartment]));
+        let before = contents(&names);
+        let writable = writable(&shared, &case);
+        let ended = while_group_writable(&writable, move || case.remove(&[compartment]));
         let fault = ended.expect_err("the teardown fails");
         let text = fault.downcast_ref::<String>().expect("a formatted panic");
         let expected = format!(
             "the teardown removes nothing: {} lets a group or other user write, mode 770",
-            shared.display()
+            writable.display()
         );
         assert_eq!(text, &expected, "the teardown names the directory");
         for path in standing.iter().copied().chain(&names.dirs) {
             assert!(stands(path), "{} stays in place", path.display());
+        }
+        for ((file, after), before) in names.files.iter().zip(contents(&names)).zip(before) {
+            let lengths = (after.as_ref().map(Vec::len), before.as_ref().map(Vec::len));
+            let kept = after == before;
+            assert!(kept, "{} keeps its bytes: {lengths:?}", file.display());
         }
         outer.dir(dir);
         names.record(&mut outer);
