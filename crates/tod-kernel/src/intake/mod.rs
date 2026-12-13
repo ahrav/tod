@@ -98,8 +98,11 @@ impl Kernel {
             Err(reason) => {
                 let failure = IntakeFailure::new(self.now()?, reason);
                 let (_, seen) = self.fetch::<SourceCursor>(key)?;
-                let answer = KernelError::SourceUnreadable;
-                return Ok(Plan::Done(Err((failure, seen, answer))));
+                return Ok(Plan::Done(Err((
+                    failure,
+                    seen,
+                    KernelError::SourceUnreadable,
+                ))));
             }
         };
         let checked_at = self.now()?;
@@ -148,10 +151,10 @@ impl Kernel {
                     *chunk = nth;
                     return Ok(Plan::Retry);
                 }
-                let reason = PortError::new(PortErrorKind::Refused, REFUSAL);
-                let (_, seen) = self.fetch::<SourceCursor>(key)?;
-                let refused = (IntakeFailure::new(now, reason), seen, KernelError::TooLarge);
-                return Ok(Plan::Done(Err(refused)));
+                let failure =
+                    IntakeFailure::new(now, PortError::new(PortErrorKind::Refused, REFUSAL));
+                let (_, observed) = self.fetch::<SourceCursor>(key)?;
+                return Ok(Plan::Done(Err((failure, observed, KernelError::TooLarge))));
             }
             transaction = transaction.put(Record::Event(event), Expect::Absent);
             stored.push(id);
@@ -159,9 +162,8 @@ impl Kernel {
         cursor.position = batch.position();
         cursor.checked_at = Some(checked_at);
         // A zero `chunk` preserves a stored refusal.
-        if *chunk > 0 || !cursor.last_failure.as_ref().is_some_and(refusal) {
-            cursor.last_failure = None;
-        }
+        let kept = cursor.last_failure.take();
+        cursor.last_failure = kept.filter(|failure| *chunk == 0 && is_refusal(failure));
         let transaction = transaction.put(Record::SourceCursor(cursor), Expect::Version(version));
         let taken = IntakeOutcome::new(stored, duplicates, batch.position());
         Ok(Plan::Commit(transaction, Ok(taken)))
@@ -272,7 +274,7 @@ fn admissible(event: &Event) -> Result<bool, KernelError> {
     Ok(encode(&Record::Event(bound)).is_ok())
 }
 
-fn refusal(failure: &IntakeFailure) -> bool {
+fn is_refusal(failure: &IntakeFailure) -> bool {
     let reason = failure.reason();
     reason.kind() == PortErrorKind::Refused && reason.detail() == REFUSAL
 }

@@ -1724,16 +1724,15 @@ mod acceptance {
                 let earlier = world.kernel.intake(&ci, 1);
                 let ids = world.ids(&ci, held);
                 assert_eq!(earlier, Ok(IntakeOutcome::new(ids, 0, start_end)));
-                let mut ends = Vec::new();
+                let mut kth = start_end;
                 for (nth, key) in keys.iter().enumerate() {
                     let ahead = if nth == dup {
                         oversized(key, world.now())
                     } else {
                         arrival(key, key.as_bytes())
                     };
-                    ends.push(world.push(&ci, ahead));
+                    kth = world.push(&ci, ahead);
                 }
-                let kth = ends[k - 1];
                 world.push(&ci, oversized(&refused, world.now()));
                 world.push_keys(&ci, &behind);
                 world.intake.forget_calls();
@@ -1774,6 +1773,37 @@ mod acceptance {
                 assert_eq!(world.acked(&ci), kth);
                 let named = named(&[&earlier, &first, &again]);
                 assert_eq!(named, world.source_ids(&ci), "each id in one answer");
+            });
+        }
+
+        #[test]
+        fn a_refusal_stands_behind_a_read_of_0_alone() {
+            run("a_refusal_stands_behind_a_read_of_0_alone", |stream| {
+                let (start, skew) = clocks(stream);
+                let keys = stream.keys("waiting", 1, COMMIT);
+                let gap = stream.between(1, 30_000);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                let last = *world.push_keys(&ci, &keys).last().unwrap();
+                let detail = "the arrival is too large to store or to bind";
+                world.fail(&ci, &PortError::new(PortErrorKind::Refused, detail));
+                let failed = world.cursor(&ci);
+                assert_eq!(failed.last_failure, Some(refusal(world.now())));
+                world.advance(gap);
+                let empty = world.kernel.intake(&ci, 0);
+                assert_eq!(empty, Ok(IntakeOutcome::new(vec![], 0, Position::START)));
+                let mut kept = failed;
+                kept.checked_at = Some(world.now());
+                assert_eq!(world.cursor(&ci), kept, "a read of 0 keeps the failure");
+                assert_eq!(world.health(&ci).state, HealthState::Unreadable);
+                let taken = world.kernel.intake(&ci, COMMIT).map(sorted);
+                let all = IntakeOutcome::new(world.ids(&ci, &keys), 0, last);
+                assert_eq!(taken, Ok(all));
+                let cleared = world.cursor(&ci).last_failure;
+                assert_eq!(cleared, None, "a read of one or more clears the failure");
+                assert_eq!(world.health(&ci).state, HealthState::Busy);
             });
         }
 

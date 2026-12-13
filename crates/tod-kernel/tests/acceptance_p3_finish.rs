@@ -1593,10 +1593,9 @@ mod acceptance {
             }
         }
 
-        fn refusal(fx: &Fx) -> IntakeFailure {
+        fn refusal(at: Timestamp) -> IntakeFailure {
             let detail = "the arrival is too large to store or to bind";
-            let reason = PortError::new(PortErrorKind::Refused, detail);
-            IntakeFailure::new(fx.observer().now().unwrap(), reason)
+            IntakeFailure::new(at, PortError::new(PortErrorKind::Refused, detail))
         }
 
         fn split(fx: &Fx, mut rows: Vec<Versioned>) -> (Vec<Versioned>, SourceCursor) {
@@ -1642,7 +1641,7 @@ mod acceptance {
 
         /// The largest unbound arrival that intake admits is stored, and `register_wait`, a step's new wait,
         /// `settle_wait` and `bind` each bind it, its bound body exactly `MAX_BODY_LEN` bytes long. An arrival one
-        /// byte over the limit leaves the source's acknowledged position unchanged regardless of correlation id.
+        /// byte longer leaves the source's acknowledged position unchanged.
         fn bound_at_the_limit(n: u64) {
             let past = largest_admitted(n);
             let fx = Fx::new(n);
@@ -1704,7 +1703,7 @@ mod acceptance {
                 );
                 let got = fx.kernel().intake(&fx.rig.source, 8);
                 assert_eq!(got, Err(KernelError::TooLarge), "{correlation:?}");
-                cursor.last_failure = Some(refusal(fx));
+                cursor.last_failure = Some(refusal(fx.observer().now().unwrap()));
                 assert_eq!(
                     split(fx, snapshot(fx.observer())),
                     (rows, cursor.clone()),
@@ -1715,10 +1714,13 @@ mod acceptance {
                     acked,
                     "the source is acknowledged no further"
                 );
-                let refused = (HealthState::Unreadable, cursor.last_failure);
+                let refused = (HealthState::Unreadable, cursor.last_failure.clone());
                 assert_eq!(health(fx), refused, "the refusal reads Unreadable");
                 let none = IntakeOutcome::new(vec![], 0, cursor.position);
                 assert_eq!(fx.kernel().intake(&fx.rig.source, 0), Ok(none));
+                cursor.checked_at = Some(fx.observer().now().unwrap());
+                let checked = split(fx, snapshot(fx.observer())).1;
+                assert_eq!(checked, cursor, "a good check beside the refusal");
                 assert_eq!(health(fx), refused, "a call with max 0 keeps the refusal");
             };
             over(&fx, Some(fx.rig.correlation()));
@@ -1749,15 +1751,15 @@ mod acceptance {
                 ahead,
                 "acknowledged at the arrival ahead"
             );
+            let at = fx.observer().now().unwrap();
             cursor.position = ahead;
-            cursor.checked_at = Some(fx.rig.at());
-            cursor.last_failure = Some(refusal(fx));
+            cursor.checked_at = Some(at);
+            cursor.last_failure = Some(refusal(at));
             let (after, held) = split(fx, snapshot(fx.observer()));
             assert_eq!(held, cursor, "the cursor holds the refusal");
-            let others = after
-                .iter()
-                .filter(|row| row.record().key() != Key::Event(id));
-            assert!(others.eq(&rows), "the arrival ahead is the one record more");
+            let other = |row: &&Versioned| row.record().key() != Key::Event(id);
+            let others: Vec<Versioned> = after.iter().filter(other).cloned().collect();
+            assert_eq!(others, rows, "the arrival ahead is the one record more");
             let got = fx.kernel().intake(source, 8);
             assert_eq!(got, Err(KernelError::TooLarge), "the refused arrival");
             let unchanged = split(fx, snapshot(fx.observer()));

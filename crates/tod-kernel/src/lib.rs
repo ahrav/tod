@@ -3,7 +3,8 @@
 //! A verb reads what it needs through the record store, plans a transaction from those reads, and commits it.
 //! `intake` commits each chunk separately and records read failures and arrival refusals on the source cursor,
 //! `cancel_task` commits the task and then its waits in batches, and `dispatch` commits its mark before the
-//! destination call and the outcome after it; an error in one phase keeps the commits of the phases before it. `commit_step` and `register_wait` recheck each wait
+//! destination call and the outcome after it; an error in one phase keeps the commits of the phases before it.
+//! `commit_step` and `register_wait` recheck each wait
 //! their first commit stored as `Open`. If the recheck read or settling commit fails, the call answers from
 //! what its first commit stored, and the host's poll settles the wait. On `Conflict`, or where the rows a verb
 //! read changed
@@ -86,7 +87,8 @@ pub enum KernelError {
     /// The blob store holds no bytes for the payload hash an operation names.
     PayloadMissing,
     /// The call's commit holds more guards and puts than the transaction bound or a body past `MAX_BODY_LEN`,
-    /// or intake refused an arrival too large to store or to bind and stored that refusal on the source's cursor.
+    /// or intake refused an arrival too large to store or to bind and stored that refusal on the source's cursor
+    /// unless the cursor holds newer evidence.
     TooLarge,
     /// Other handles changed the records the call read on each of its attempts.
     Contended,
@@ -188,7 +190,8 @@ pub(crate) fn advances<T: Ord>(after: Option<&T>, next: &T) -> Result<(), Kernel
 }
 
 /// What one attempt of a verb decided: a result that needs no write, a transaction to commit first, or a
-/// fresh attempt because the rows it read changed under it.
+/// fresh attempt because the rows it read changed under it or, in `intake`, because the chunk's read narrows to
+/// the arrivals ahead of a refused one.
 enum Plan<T> {
     Done(T),
     Commit(Transaction, T),
