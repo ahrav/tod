@@ -639,6 +639,7 @@ mod acceptance {
                 .collect();
             let mut order = names.clone();
             stream.shuffle(&mut order);
+            let late = stream.between(1, STALE_AFTER_MS);
             let world = World::new(0);
             for name in &order {
                 world.source(name, world.rig.scope);
@@ -654,7 +655,6 @@ mod acceptance {
             assert_eq!(listed.len(), 65, "one more source than a page");
             assert_eq!(listed, names, "each source once, in name order");
 
-            let late = stream.between(1, STALE_AFTER_MS);
             let world = World::new(3 * STALE_AFTER_MS);
             let child = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
             let record = world
