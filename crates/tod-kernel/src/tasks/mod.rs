@@ -479,12 +479,22 @@ impl Kernel {
         correlation_id: CorrelationId,
         settlement: Settlement,
     ) -> Result<SettleOutcome, KernelError> {
+        self.settle_event(correlation_id, settlement)
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) fn settle_event(
+        &self,
+        correlation_id: CorrelationId,
+        settlement: Settlement,
+    ) -> Result<(SettleOutcome, bool), KernelError> {
         self.attempt(|| {
             let Some((mut wait, version)) = self.load::<Wait>(&Key::Wait(correlation_id))? else {
-                return Ok(Plan::Done(SettleOutcome::NotRegistered));
+                return Ok(Plan::Done((SettleOutcome::NotRegistered, false)));
             };
             let settled = SettleOutcome::AlreadySettled(wait.state);
             let mut transaction = Transaction::new();
+            let mut bound = false;
             let to = match settlement {
                 Settlement::Completion(id) => {
                     let (mut event, event_version) = self.fetch::<Event>(Key::Event(id))?;
@@ -496,22 +506,23 @@ impl Kernel {
                     let unbound = event.task.is_none();
                     if event.status == EventStatus::Handled && !(open && unbound) {
                         if !open {
-                            return Ok(Plan::Done(settled));
+                            return Ok(Plan::Done((settled, false)));
                         }
                     } else {
                         event.status = EventStatus::Handled;
+                        bound = unbound;
                         event.task = Some(wait.task);
                         let expect = Expect::Version(event_version);
                         transaction = transaction.put(Record::Event(event), expect);
                         if !open {
-                            return Ok(Plan::Commit(transaction, settled));
+                            return Ok(Plan::Commit(transaction, (settled, bound)));
                         }
                     }
                     WaitState::Completed
                 }
                 Settlement::Timeout => {
                     if wait.state != WaitState::Open {
-                        return Ok(Plan::Done(settled));
+                        return Ok(Plan::Done((settled, false)));
                     }
                     if self.now()? < wait.deadline {
                         return Err(KernelError::NotDue);
@@ -531,7 +542,7 @@ impl Kernel {
                 Some((_, task_version)) => transaction.check(key, Expect::Version(task_version)),
                 None => transaction.check(key, Expect::Absent),
             };
-            Ok(Plan::Commit(transaction, SettleOutcome::Settled))
+            Ok(Plan::Commit(transaction, (SettleOutcome::Settled, bound)))
         })
     }
 

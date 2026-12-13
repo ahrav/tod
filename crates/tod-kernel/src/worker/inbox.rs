@@ -1,79 +1,108 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
-use tod_core::records::{CorrelationId, Event, EventId, EventStatus, Key, Task, TaskState};
-use tod_core::verbs::{DueWait, SettleOutcome, Settlement};
+use tod_core::records::{
+    CorrelationId, Event, EventId, EventStatus, Key, Position, SourceId, Task, TaskState,
+};
+use tod_core::verbs::{DueWait, IntakeOutcome, SettleOutcome, Settlement};
 
 use super::{TakeIn, Worker};
 use crate::{Kernel, KernelError, Plan};
 
+/// A source retains at most one pending page's transiently failed completion offers.
+pub(super) type Retries = BTreeMap<SourceId, Vec<(CorrelationId, EventId)>>;
+
 impl Worker {
-    /// `take_in` calls `intake` and reads one pending page per source, in list order, before it settles the due
-    /// waits that `next_work` lists. After an `intake` error, `take_in` still reads the source's pending page.
-    /// After a `records_with` error, `take_in` preserves the source's cursor and continues to the next source.
-    ///
-    /// Each source scan starts at the first page and advances in key order.
+    /// Scans at most one pending page per source in list order before settling due waits. A source retries
+    /// failed completions before reading its next page. A transient failure defers the wait's due offer.
     pub fn take_in(&mut self) -> TakeIn {
         let mut done = TakeIn::default();
         let page = self.limits.page;
+        let mut deferred = BTreeSet::new();
         for (source, scan) in &mut self.sources {
-            if let Ok(outcome) = self.kernel.intake(source, page.get()) {
-                done.stored += outcome.stored.len();
+            let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
+            let _ = self.kernel.intake_into(source, page.get(), &mut intake);
+            done.stored += intake.stored.len();
+            if let Some(failed) = self.retry.get_mut(source) {
+                failed.retain(|&(id, event)| {
+                    transient(settle(
+                        &self.kernel,
+                        id,
+                        Settlement::Completion(event),
+                        &mut done,
+                    ))
+                });
+                if !failed.is_empty() {
+                    deferred.extend(failed.iter().map(|&(id, _)| id));
+                    continue;
+                }
+                self.retry.remove(source);
             }
             let store = &self.kernel.ports.record_store;
-            let (after, left) = match scan {
-                Some((after, left)) => (Some(&*after), *left),
-                None => {
-                    let summary = store.pending_event_summary(source);
-                    let pages = summary.map(|summary| summary.count().div_ceil(page.get()));
-                    (None, pages.unwrap_or(usize::MAX))
-                }
-            };
+            let after = scan.as_ref().map(|(key, _)| key);
+            let left = scan
+                .as_ref()
+                .map(|(_, left)| *left)
+                .filter(|&left| left != 0)
+                .or_else(|| {
+                    store
+                        .pending_event_summary(source)
+                        .ok()
+                        .map(|summary| summary.count().div_ceil(page.get()))
+                });
             let entry = IndexEntry::PendingSource(source.clone());
             let Ok(rows) = store.records_with(&entry, after, page) else {
                 continue;
             };
             *scan = match rows.last() {
-                Some(last) if rows.len() == page.get() && left > 1 => {
-                    Some((last.record().key(), left - 1))
+                Some(last) if rows.len() == page.get() && left.is_none_or(|left| left > 1) => {
+                    Some((last.record().key(), left.map_or(0, |left| left - 1)))
                 }
                 _ => None,
             };
             for row in rows {
-                if let Record::Event(event) = row.into_record() {
-                    take_event(&self.kernel, &event, &mut done);
+                if let Record::Event(event) = row.into_record()
+                    && let Some(id) = take_event(&self.kernel, &event, &mut done)
+                {
+                    self.retry
+                        .entry(source.clone())
+                        .or_default()
+                        .push((id, event.id));
+                    deferred.insert(id);
                 }
             }
         }
         if let Ok(work) = self.kernel.next_work(page) {
             for due in work.due {
-                settle_due(&self.kernel, &due, &mut done);
+                if !deferred.contains(&due.correlation_id) {
+                    settle_due(&self.kernel, &due, &mut done);
+                }
             }
         }
         done
     }
 }
 
-fn take_event(kernel: &Kernel, event: &Event, done: &mut TakeIn) {
-    match (event.task, event.correlation_id) {
-        (None, None) => {
-            if matches!(kernel.bind(event.id), Ok(Some(_))) {
-                done.bound += 1;
-            }
-        }
-        (bound, Some(id)) => {
-            let Ok(task) = kernel.bind(event.id) else {
-                return;
-            };
-            if bound.is_none() && task.is_some() {
-                done.bound += 1;
-            }
-            drop(settle(kernel, id, Settlement::Completion(event.id), done));
-        }
-        (Some(_), None) => {
-            if retire(kernel, event.id) == Ok(true) {
-                done.retired += 1;
-            }
-        }
+fn transient<T>(answer: Result<T, KernelError>) -> bool {
+    matches!(
+        answer,
+        Err(KernelError::Contended | KernelError::Unavailable)
+    )
+}
+
+fn take_event(kernel: &Kernel, event: &Event, done: &mut TakeIn) -> Option<CorrelationId> {
+    if event.correlation_id.is_none() && event.task.is_some() {
+        done.retired += usize::from(retire(kernel, event.id) == Ok(true));
+        return None;
     }
+    match kernel.bind_event(event.id) {
+        Ok((_, bound)) => done.bound += usize::from(bound),
+        Err(KernelError::Contended | KernelError::Unavailable) => return event.correlation_id,
+        Err(_) => return None,
+    }
+    event
+        .correlation_id
+        .filter(|&id| transient(settle(kernel, id, Settlement::Completion(event.id), done)))
 }
 
 fn settle(
@@ -85,11 +114,10 @@ fn settle(
     if matches!(settlement, Settlement::Completion(_)) {
         done.offered += 1;
     }
-    let answer = kernel.settle_wait(id, settlement);
-    if answer == Ok(SettleOutcome::Settled) {
-        done.settled += 1;
-    }
-    answer
+    let (answer, bound) = kernel.settle_event(id, settlement)?;
+    done.bound += usize::from(bound);
+    done.settled += usize::from(answer == SettleOutcome::Settled);
+    Ok(answer)
 }
 
 /// `settle_due` offers `Timeout` when a completion offer returns `NotFound`, `NotCorrelated` or `WrongTask`.

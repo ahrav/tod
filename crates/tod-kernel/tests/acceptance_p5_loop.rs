@@ -88,7 +88,8 @@ impl Fixture {
             asked: Mutex::new(vec![]),
             answers: Mutex::new(vec![]),
             fail_poll: Mutex::new(None),
-            stop_calls: AtomicUsize::new(0),
+            stops: Mutex::new(vec![]),
+            on_submit: Mutex::new(None),
             panic_stop: AtomicBool::new(false),
         });
         let worker = Worker::new(ports, logged.clone(), sources, limits).unwrap();
@@ -223,12 +224,16 @@ struct Logged {
     asked: Mutex<Vec<RunRequest>>,
     answers: Mutex<Vec<(CorrelationId, u64)>>,
     fail_poll: Mutex<Option<PortErrorKind>>,
-    stop_calls: AtomicUsize,
+    stops: Mutex<Vec<CorrelationId>>,
+    on_submit: Mutex<Option<Hook>>,
     panic_stop: AtomicBool,
 }
 
 impl Runner for Logged {
     fn submit(&self, run: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
+        if let Some(hook) = locked(&self.on_submit).take() {
+            hook();
+        }
         locked(&self.submits).push((run, task));
         self.inner.submit(run, task)
     }
@@ -251,7 +256,7 @@ impl Runner for Logged {
     }
 
     fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
-        self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        locked(&self.stops).push(run);
         assert!(
             !self.panic_stop.load(Ordering::SeqCst),
             "an armed stop panic"
@@ -834,8 +839,8 @@ mod acceptance {
             );
             let steps = vec![
                 Step::Ask(RunRequest::Read(denied)),
-                Step::Ask(RunRequest::RegisterWait(named)),
-                Step::Ask(RunRequest::CommitStep(in_step)),
+                Step::AskAfterRefusal(RunRefusal::Denied, RunRequest::RegisterWait(named)),
+                Step::AskAfterRefusal(RunRefusal::WrongTask, RunRequest::CommitStep(in_step)),
                 Step::Ask(RunRequest::CommitStep(mixed)),
                 Step::Ask(RunRequest::Read(cursor.clone())),
                 Step::Ask(RunRequest::Read(cursor.clone())),
@@ -1268,6 +1273,7 @@ mod acceptance {
                 assert_eq!(submits[0], submits[1], "the repeat uses the same id");
                 assert_eq!(submits[0].1, task, "each submit names the claimed task");
                 assert_eq!(fx.runner.runs(), [submits[0].0], "the runner lists one run");
+                assert_eq!(fx.polls(), 0, "the worker first polls in a running pass");
                 turn(fx.did(), RequestKind::Read);
             }
 
@@ -1289,6 +1295,7 @@ mod acceptance {
                 };
                 let (before, expiry) = (snapshot(fx.rig.observer()), fx.expiry(task));
                 assert_eq!(fx.did(), want);
+                assert_eq!(fx.polls(), 0, "unknown submit {n} hands over no request");
                 if n == 3 {
                     assert_eq!(
                         snapshot(fx.rig.observer()),
@@ -1405,6 +1412,18 @@ mod acceptance {
                     Some(fx.rig.kernel.intake(&side, 8).unwrap().stored[0])
                 };
                 fx.at(at);
+                let store = Arc::downgrade(&fx.store);
+                fx.store.record_commits(move |transaction| {
+                    if transaction.puts().iter().any(|put| {
+                        matches!(put.record(), Record::Wait(wait)
+                            if wait.correlation_id == awaited && wait.state == WaitState::Completed)
+                    }) {
+                        // The read hook catches post-completion lookups that leave the commit log unchanged.
+                        store.upgrade().unwrap().before_get(Key::Wait(awaited), || {
+                            panic!("the take-in reread the wait after completing it");
+                        });
+                    }
+                });
                 let took = fx.worker.take_in();
                 let offered = usize::from(completes);
                 assert_eq!(
@@ -1412,7 +1431,7 @@ mod acceptance {
                     (offered, 1),
                     "{at} {via_page} {completes}"
                 );
-                let bound = usize::from(via_page && completes);
+                let bound = usize::from(completes);
                 assert_eq!(took.bound, bound, "{at} {via_page} {completes}");
                 let settled = if completes {
                     WaitState::Completed
@@ -2293,12 +2312,9 @@ mod acceptance {
         }
 
         #[test]
-        fn effect_contended_after_its_intent_answers_outcome_unknown() {
+        fn effect_contended_after_its_intent_answers_busy() {
             let seed = tod_seed();
-            let mut stream = Stream::new(
-                seed,
-                "effect_contended_after_its_intent_answers_outcome_unknown",
-            );
+            let mut stream = Stream::new(seed, "effect_contended_after_its_intent_answers_busy");
             let page = stream.between(4, 16);
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
             fx.play(seed, |_| Role::once(vec![effect("send"), Step::Hang]));
@@ -2314,7 +2330,7 @@ mod acceptance {
             assert_eq!(fx.store.ran().before_commit, 9, "each hook ran");
             assert!(effect.dispatched);
             assert_eq!(effect.refused, Some(KernelError::Contended));
-            assert_eq!(fx.reply(1), RunReply::Refused(RunRefusal::OutcomeUnknown));
+            assert_eq!(fx.reply(1), RunReply::Refused(RunRefusal::Busy));
             let tried = fx.store.commit_attempts();
             let conflicts = tried
                 .iter()
@@ -2338,7 +2354,12 @@ mod acceptance {
             let mut stream = Stream::new(seed, "effect_contended_before_its_intent_answers_busy");
             let page = stream.between(4, 16);
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
-            fx.play(seed, |_| Role::once(vec![effect("send"), Step::Hang]));
+            fx.play(seed, |_| {
+                Role::once(vec![
+                    effect("send"),
+                    Step::AskAfterRefusal(RunRefusal::Denied, RunRequest::WakeContext),
+                ])
+            });
             let task = fx.task("contended-intent");
             fx.start();
             for _ in 0..8 {
@@ -2366,6 +2387,11 @@ mod acceptance {
             assert_eq!(fx.rig.ports.destination().sends(&tracker()), sends);
             let rows = fx.rig.observer().scan(RecordKind::Operation).unwrap();
             assert_eq!(rows, [], "no operation is stored");
+            assert_eq!(
+                fx.did(),
+                PassKind::Ended(EndCause::PeerGone),
+                "Busy does not match Denied"
+            );
         }
 
         #[test]
@@ -2545,11 +2571,7 @@ mod acceptance {
                 panic!("a panic while the worker lives");
             }));
             assert!(caught.is_err(), "the outer panic is caught");
-            assert_eq!(
-                fx.logged.stop_calls.load(Ordering::SeqCst),
-                1,
-                "the drop tried one stop"
-            );
+            assert_eq!(*locked(&fx.logged.stops), [run], "the drop tried one stop");
             assert_eq!(fx.runner.log(run), [], "the panicking stop reached no run");
         }
 
@@ -2590,12 +2612,22 @@ mod acceptance {
                 fx.play(seed, move |_| reader(Key::Task(task)));
                 assert_eq!(fx.did(), PassKind::Claimed);
                 fx.runner.fail_next(FailedCall::SubmitDropped, kind);
-                let (before, expiry) = (snapshot(fx.rig.observer()), fx.expiry(task));
+                fx.store.before_get(
+                    Key::Task(task),
+                    bump_row(fx.rig.worker_store(), Key::Task(task)),
+                );
+                let expiry = fx.expiry(task);
+                let before = Arc::new(Mutex::new(None));
+                let (seen, observer) = (before.clone(), fx.rig.worker_store());
+                *locked(&fx.logged.on_submit) = Some(Box::new(move || {
+                    *locked(&seen) = Some(snapshot(&observer));
+                }));
                 assert_eq!(fx.did(), PassKind::Ended(EndCause::NotStarted), "{kind:?}");
+                assert_eq!(fx.store.ran().before_get, 1, "the pre-submit write applied");
                 assert_eq!(
-                    snapshot(fx.rig.observer()),
-                    before,
-                    "the end writes nothing"
+                    *locked(&before),
+                    Some(snapshot(fx.rig.observer())),
+                    "the end writes nothing after submit"
                 );
                 assert_eq!(fx.expiry(task), expiry, "the end keeps the expiry");
                 let submits = fx.submits();
@@ -2605,8 +2637,8 @@ mod acceptance {
                 assert_eq!(named, task);
                 assert_eq!(fx.runner.runs(), [], "the refused submit started no run");
                 assert_eq!(
-                    fx.logged.stop_calls.load(Ordering::SeqCst),
-                    1,
+                    *locked(&fx.logged.stops),
+                    [refused],
                     "the end stops the id it submitted"
                 );
                 fx.listed_past_expiry(task);
@@ -2642,8 +2674,8 @@ mod acceptance {
                 assert_eq!((pass.renewed, pass.did), (true, PassKind::Ended(cause)));
                 assert_eq!(fx.submits(), [], "the ended wake submits no run");
                 assert_eq!(
-                    fx.logged.stop_calls.load(Ordering::SeqCst),
-                    0,
+                    *locked(&fx.logged.stops),
+                    [],
                     "a wake with no submit calls no stop"
                 );
                 assert_eq!(
@@ -2793,7 +2825,7 @@ mod acceptance {
                 (first.refused, first.dispatched),
                 (Some(KernelError::Contended), true)
             );
-            assert_eq!(fx.reply(1), RunReply::Refused(RunRefusal::OutcomeUnknown));
+            assert_eq!(fx.reply(1), RunReply::Refused(RunRefusal::Busy));
             let marked = stored(&fx);
             assert_eq!(marked.state, OperationState::Dispatched);
             assert_eq!(sent(&fx), 1, "the mark's send left");
@@ -3061,7 +3093,9 @@ mod acceptance {
 
         #[test]
         fn worker_debug_shows_its_limits_and_its_sources() {
-            let run_limits = limits(7, LONG, 3);
+            let mut stream =
+                Stream::new(tod_seed(), "worker_debug_shows_its_limits_and_its_sources");
+            let run_limits = limits(7, LONG, stream.between(1, 16));
             let fx = Fixture::new(run_limits, 0, &["second"]);
             let second = SourceId::new("second").unwrap();
             let scans: Vec<(SourceId, Option<(Key, usize)>)> =
@@ -3103,8 +3137,8 @@ mod acceptance {
                 );
                 assert_eq!(fx.submits(), [], "the ended wake submits no run");
                 assert_eq!(
-                    fx.logged.stop_calls.load(Ordering::SeqCst),
-                    0,
+                    *locked(&fx.logged.stops),
+                    [],
                     "a wake with no submit calls no stop"
                 );
                 assert_eq!(

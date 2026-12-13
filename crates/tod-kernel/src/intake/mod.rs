@@ -17,6 +17,16 @@ impl Kernel {
     /// returns after a chunk that consumes no delivery or once it has consumed `max`.
     pub fn intake(&self, source: &SourceId, max: usize) -> Result<IntakeOutcome, KernelError> {
         let mut outcome = IntakeOutcome::new(Vec::new(), 0, Position::START);
+        self.intake_into(source, max, &mut outcome)?;
+        Ok(outcome)
+    }
+
+    pub(crate) fn intake_into(
+        &self,
+        source: &SourceId,
+        max: usize,
+        outcome: &mut IntakeOutcome,
+    ) -> Result<(), KernelError> {
         let mut remaining = max;
         loop {
             let chunk = remaining.min(COMMIT_BOUND);
@@ -27,17 +37,17 @@ impl Kernel {
                     return Err(KernelError::SourceUnreadable);
                 }
             };
-            self.ports
-                .intake
-                .ack(source, taken.position)
-                .map_err(unavailable)?;
             let consumed = taken.stored.len() + taken.duplicates;
             outcome.stored.extend(taken.stored);
             outcome.duplicates += taken.duplicates;
             outcome.position = taken.position;
+            self.ports
+                .intake
+                .ack(source, taken.position)
+                .map_err(unavailable)?;
             remaining = remaining.saturating_sub(consumed);
             if consumed == 0 || remaining == 0 {
-                return Ok(outcome);
+                return Ok(());
             }
         }
     }

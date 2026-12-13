@@ -8,12 +8,13 @@ use tod_core::ports::runner::{PeerMove, ScriptedPeer};
 use tod_core::records::{
     CancelRule, CorrelationId, DestinationId, EffectKind, EventId, Timestamp, Trigger,
 };
-use tod_core::run::{RunReply, RunRequest};
+use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, Step as CommittedStep, StepEnd, WaitRequest};
 
 #[derive(Debug, Clone)]
 pub enum Step {
     Ask(RunRequest),
+    AskAfterRefusal(RunRefusal, RunRequest),
     /// The seed and the number of replies received determine the payload.
     Effect {
         kind: EffectKind,
@@ -84,6 +85,12 @@ impl ScriptedPeer for Script {
         };
         match step {
             Step::Ask(request) => PeerMove::Ask(request.clone()),
+            Step::AskAfterRefusal(expected, request) => match reply {
+                Some(RunReply::Refused(actual)) if actual == expected => {
+                    PeerMove::Ask(request.clone())
+                }
+                _ => PeerMove::Exit,
+            },
             Step::Effect { kind, destination } => {
                 let payload = payload(self.seed, self.replies.len());
                 let effect = EffectRequest::new(kind.clone(), destination.clone(), payload);

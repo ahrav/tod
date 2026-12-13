@@ -17,16 +17,20 @@ impl Kernel {
     /// the store's scope, so a pause that lands between the reads and the commit fails it and the next plan
     /// returns no task. An event that names a task and a completion read no pause.
     pub fn bind(&self, event: EventId) -> Result<Option<TaskId>, KernelError> {
+        self.bind_event(event).map(|(task, _)| task)
+    }
+
+    pub(crate) fn bind_event(&self, event: EventId) -> Result<(Option<TaskId>, bool), KernelError> {
         self.attempt(|| {
             let (mut stored, version) = self.fetch::<Event>(Key::Event(event))?;
             if let Some(task) = stored.task {
-                return Ok(Plan::Done(Some(task)));
+                return Ok(Plan::Done((Some(task), false)));
             }
             let mut transaction = Transaction::new();
             let task = if let Some(correlation) = stored.correlation_id {
                 match self.load::<Wait>(&Key::Wait(correlation))? {
                     Some((wait, _)) if completes(&stored, &wait).is_ok() => wait.task,
-                    _ => return Ok(Plan::Done(None)),
+                    _ => return Ok(Plan::Done((None, false))),
                 }
             } else {
                 let store = self.store_scope()?;
@@ -35,7 +39,7 @@ impl Kernel {
                     .judged_chain(store.as_ref(), stored.scope, &mut rows)?
                     .paused
                 {
-                    return Ok(Plan::Done(None));
+                    return Ok(Plan::Done((None, false)));
                 }
                 for (key, version) in rows {
                     transaction = transaction.check(key, expect_of(version));
@@ -52,7 +56,7 @@ impl Kernel {
             };
             stored.task = Some(task);
             let transaction = transaction.put(Record::Event(stored), Expect::Version(version));
-            Ok(Plan::Commit(transaction, Some(task)))
+            Ok(Plan::Commit(transaction, (Some(task), true)))
         })
     }
 }
