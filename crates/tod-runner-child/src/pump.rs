@@ -455,9 +455,9 @@ mod tests {
     /// `BOUND` paced waits span 20 seconds, the cases' hang guard.
     const BOUND: u32 = 20_000;
 
-    /// A run whose child, the test binary's `sleep` role, keeps running after its input closes.
+    /// A run whose child keeps running after its input closes.
     fn lingering(grace: Duration) -> (Arc<Run>, u32) {
-        let run = Run::start(&roles::launch("sleep", grace), reaper()).expect("the shell starts");
+        let run = Run::start(&roles::lingering(grace), reaper()).expect("the shell starts");
         let pid = run
             .lock()
             .child
@@ -587,7 +587,7 @@ mod tests {
         assert!(roles::gone(pid), "the later attempt reaps the child");
 
         let (hand, handed) = mpsc::channel();
-        let run = Run::start(&roles::launch("sleep", Duration::from_millis(200)), hand)
+        let run = Run::start(&roles::lingering(Duration::from_millis(200)), hand)
             .expect("the shell starts");
         run.close(RunEnd::Stopped);
         run.preset(1, 1);

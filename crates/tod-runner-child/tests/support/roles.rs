@@ -14,7 +14,7 @@ const PACE: Duration = Duration::from_millis(1);
 
 /// `exec` keeps the shell's process id for the role, keeps the run's output pipe open as descriptor 3 and sends
 /// the harness's standard output to standard error.
-pub(crate) fn launch(role: &str, grace: Duration) -> Launch {
+fn launch(role: &str, grace: Duration) -> Launch {
     Launch::new("/bin/sh")
         .arg("-c")
         .arg("exec \"$0\" --exact roles::play 3>&1 1>&2")
@@ -24,6 +24,12 @@ pub(crate) fn launch(role: &str, grace: Duration) -> Launch {
         .expect("a grace inside the bound")
 }
 
+/// The child keeps running after its input closes.
+pub(crate) fn lingering(grace: Duration) -> Launch {
+    launch("sleep", grace)
+}
+
+/// The child exits once no process stands under `pid`.
 pub(crate) fn watching(pid: u32, grace: Duration) -> Launch {
     launch("watch", grace).env(WATCHED, pid.to_string())
 }

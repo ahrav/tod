@@ -23,6 +23,7 @@ mod child;
 mod pump;
 mod reaper;
 #[cfg(test)]
+#[path = "../tests/support/roles.rs"]
 mod roles;
 pub mod wire;
 
@@ -203,7 +204,7 @@ mod tests {
 
     #[test]
     fn a_hand_over_reaches_the_reaper_that_submit_started() {
-        let runner = ChildRunner::new(roles::launch("sleep", Duration::ZERO));
+        let runner = ChildRunner::new(roles::lingering(Duration::ZERO));
         let id = run_id(1);
         assert_eq!(runner.submit(id, task()), Ok(Submitted::New));
         let run = runner.run(id).expect("the accepted run");
@@ -254,7 +255,7 @@ mod tests {
             reaper_refused(&refused),
             "the reaper's refused start answers ahead of the start of a program that names no file: {refused:?}"
         );
-        runner.set_launch(roles::launch("sleep", Duration::ZERO));
+        runner.set_launch(roles::lingering(Duration::ZERO));
         let refused = refusing(|| runner.submit(id, task()));
         assert!(
             reaper_refused(&refused),
@@ -284,7 +285,7 @@ mod tests {
 
     #[test]
     fn the_drop_kills_each_run_at_its_own_grace_end() {
-        let runner = ChildRunner::new(roles::launch("sleep", Duration::from_millis(200)));
+        let runner = ChildRunner::new(roles::lingering(Duration::from_millis(200)));
         let (second, first) = (run_id(1), run_id(2));
         assert_eq!(runner.submit(second, task()), Ok(Submitted::New));
         let second_run = runner.run(second).expect("the accepted run");

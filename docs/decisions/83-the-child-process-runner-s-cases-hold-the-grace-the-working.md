@@ -69,4 +69,6 @@ detail and error number though a second attempt began before it woke. The drop c
 refusing `answer` is held to its grace by the tidy peer under request 3, whose helper must be gone behind the
 refusal, and the quiet host role drops its adapter under the hang guard with a live run before it exits, so a
 line that the drop prints fails the comparison with the silent role. The test peer reads a reply it cannot decode
-as none, so the tidy peer kills and collects its helper before its own check fails.
+as none, so the tidy peer kills and collects its helper before its own check fails. The children of the unit
+cases play their roles from `tests/support/roles.rs`, which `src/lib.rs` includes by path under `cfg(test)`, so
+`src/` holds no role name and no read of the process's environment.
