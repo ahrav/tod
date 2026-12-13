@@ -57,8 +57,21 @@ fn drop_honors_each_runs_grace() {
     else {
         panic!("the observer sends the witness pipe's path");
     };
-    let mut witness = File::open(str::from_utf8(&path).expect("an ASCII proc path"))
-        .expect("the host opens the observer's pipe");
+    let path = str::from_utf8(&path).expect("an ASCII proc path");
+    let observer: u32 = path
+        .split('/')
+        .nth(2)
+        .and_then(|pid| pid.parse().ok())
+        .expect("the path names the observer's id");
+    let mut witness = File::open(path).expect("the host opens the observer's pipe");
+    let peers = [(short.pid, "short"), (observer, "observing")];
+    for (pid, which) in peers {
+        assert!(
+            matches!(peer::stat(pid), Some((state, parent, _))
+                if state != 'Z' && parent == std::process::id()),
+            "the {which} peer runs as a live child of the host at the drop's start"
+        );
+    }
     let seen = peer::guarded("drop and witness", move || {
         drop(host);
         let mut seen = String::new();
@@ -71,4 +84,11 @@ fn drop_honors_each_runs_grace() {
         seen, "reaped",
         "the shorter grace expires while the observer lives"
     );
+    let census = peer::children();
+    for (pid, which) in peers {
+        assert!(
+            census.iter().all(|(child, _)| *child != pid),
+            "the drop reaps the {which} peer, so no child stands under its id, zombies counted: {census:?}"
+        );
+    }
 }
