@@ -422,6 +422,24 @@ fn acknowledged_position_is_the_base_or_a_reported_append() {
         let position = Position::new(at).unwrap_or(Position::START);
         assert_eq!(legal_ack(&list, position), expected, "acknowledged {at}");
     }
+    let arrival = bundle(&mut Draws::new(1), "bundle");
+    let gapped = [(11, arrival.clone()), (14, arrival.clone()), (15, arrival)];
+    for (at, expected) in [
+        (10, true),
+        (11, true),
+        (12, false),
+        (13, false),
+        (14, true),
+        (15, true),
+        (16, false),
+    ] {
+        let position = Position::new(at).expect("a position above the start");
+        let found = legal_ack(&gapped, position);
+        assert_eq!(
+            found, expected,
+            "acknowledged {at} among reports with a gap"
+        );
+    }
 }
 
 /// `payloads` reads the referenced bytes through `blobs` and checks them against the first reported payload of
