@@ -556,6 +556,7 @@ mod mix {
         #[test]
         fn stores_create_and_open_both_and_refuse_one_of_two() {
             let case = scratch("stores");
+            let compartment = compartments()[0];
             let root = case.path().join("root");
             assert_eq!(
                 stores::open(&root).err(),
@@ -589,13 +590,32 @@ mod mix {
                 "open passes the system clock, read after the call: {low:?} <= {now:?} <= {high:?}"
             );
             assert_eq!(opened.blobs.durability(), Durability::Full);
+            opened
+                .blobs
+                .put(compartment, b"a payload the refusal keeps")
+                .expect("a payload goes in");
             drop(opened);
+            let held = pair_bytes(&root);
+            let made = |name: &str| held.iter().any(|(held, _)| held == name);
+            assert!(
+                made("records/store.db") && made("blobs/LAYOUT") && held.len() >= 3,
+                "the pair holds the record store's file, the marker and a compartment's file: {:?} {:?}",
+                names(&root.join(RECORDS)),
+                names(&root.join(BLOBS))
+            );
             assert_eq!(
                 stores::create(&root).err(),
                 Some(Error::Records(OpenError::PathExists)),
                 "create refuses existing stores"
             );
-            case.remove_stores(&root, &[])
+            assert!(
+                pair_bytes(&root) == held,
+                "create's refusal keeps both stores' files and bytes: {:?} {:?}",
+                names(&root.join(RECORDS)),
+                names(&root.join(BLOBS))
+            );
+            assert_eq!(names(&root), [BLOBS, RECORDS], "the root's two names");
+            case.remove_stores(&root, &[compartment])
                 .expect("the stores are removed by name");
 
             let pair = case.path().join("dotdot");
@@ -701,7 +721,6 @@ mod mix {
 
             let root = case.path().join("blobs-only");
             private_dir(&root);
-            let compartment = compartments()[0];
             let blobs =
                 FsBlobStore::create(&root.join(BLOBS), Durability::Full).expect("a blob store");
             blobs
@@ -742,12 +761,33 @@ mod mix {
             let root = case.path().join("nosync");
             private_dir(&root);
             drop(SqliteStore::create(&root.join(RECORDS), clock()).expect("a record store"));
-            drop(FsBlobStore::create(&root.join(BLOBS), Durability::NoSync).expect("a blob store"));
+            let blobs =
+                FsBlobStore::create(&root.join(BLOBS), Durability::NoSync).expect("a blob store");
+            blobs
+                .put(compartment, b"a payload the refusal keeps")
+                .expect("a payload goes in");
+            drop(blobs);
+            let held = pair_bytes(&root);
+            let made = |name: &str| held.iter().any(|(held, _)| held == name);
+            assert!(
+                made("records/store.db") && made("blobs/LAYOUT") && held.len() >= 3,
+                "the pair holds the record store's file, the marker and a compartment's file: {:?} {:?}",
+                names(&root.join(RECORDS)),
+                names(&root.join(BLOBS))
+            );
             assert_eq!(
                 stores::open(&root).err(),
                 Some(Error::NotFull(Durability::NoSync))
             );
-            case.remove_stores(&root, &[]).expect("the root is removed");
+            assert!(
+                pair_bytes(&root) == held,
+                "open's refusal keeps both stores' files and bytes: {:?} {:?}",
+                names(&root.join(RECORDS)),
+                names(&root.join(BLOBS))
+            );
+            assert_eq!(names(&root), [BLOBS, RECORDS], "the root's two names");
+            case.remove_stores(&root, &[compartment])
+                .expect("the root is removed");
             close(case);
         }
 
