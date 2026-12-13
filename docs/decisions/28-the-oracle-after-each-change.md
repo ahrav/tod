@@ -6,15 +6,20 @@ Decision 7 of the simulation rig's specification, as the engine applies it. The 
 acknowledgement that applied and every `deliver` that reached its adapter; at a commit that applied it first
 raises the run's shared count of applied commits. The record difference of two consecutive snapshots is then at
 most one transaction, and it belongs to the calling slot and that slot's verb in flight. "The snapshot before" a
-difference is the run's last snapshot, whichever slot took it.
+difference is the run's last snapshot, whichever slot took it. With the oracle on, the engine also builds a
+snapshot of the fixture before the first pick and judges it by the state functions alone; it is snapshot 1, so
+"snapshot N" in a failure text is the state behind change N-1, and every start mark finds a last snapshot for the
+registration rule.
 
 All judging goes through one public entry, `engine::evaluate(report, ordinal, point)`, which the loop calls after
 a change and at a judged probe, the verdict calls at the end, and which a case of the edited values calls with
 values of its own. A `Point::Change` runs the three state functions on the new snapshot (`check_state`, so `i1_b`
-runs after every acknowledgement); where its record difference from the snapshot before is not empty, the step
+runs after every acknowledgement); where a stored record or its version differs from the snapshot before, the step
 functions (`check_step`: `i3_c`, `i3_d`, `i6_h` and `i2_a`, so the operation id rule of ticket 24 holds between
 every two states the rig checks) and, where the calling slot's own verb in flight is fenced, `i6_c` with that
-verb's lease. A difference made inside an unfenced verb is not given to `i6_c`, although a fenced verb waits
+verb's lease. The entry compares the records with their versions, so a pair of values that edits a record and
+keeps its version, as a case of edited values may pass, reaches the step functions; `i6_c` keeps its own test on
+versions alone. A difference made inside an unfenced verb is not given to `i6_c`, although a fenced verb waits
 further up the stack: episode 2's claim, made inside the holder's commit, is judged by the state and step
 functions alone. Then the change runs the call rules it carries: `commit_step` at the first commit that the
 calling slot's own port call applies inside a `commit_step`, and the registration rule at the commit of the

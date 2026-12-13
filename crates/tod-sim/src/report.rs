@@ -148,6 +148,7 @@ impl Oracle {
 pub type Counts = BTreeMap<&'static str, u64>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[must_use = "inspect the simulation verdict"]
 pub struct Report {
     pub case: &'static str,
     pub seed: u64,
@@ -162,7 +163,6 @@ pub struct Report {
 }
 
 impl Report {
-    #[must_use]
     pub fn new(case: &'static str, seed: u64) -> Self {
         Self {
             case,
