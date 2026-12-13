@@ -4,8 +4,9 @@ Area: File destination
 `tod-destination-file` holds `FileDestination`, a destination over a file it is given: `open(path)` takes an
 existing regular file for reading and appending, and creates, truncates and changes nothing. It reads the path's
 type, following links, before it opens the file, and reads it again from the opened file, so a directory, a
-device or another file that is no regular file is refused without being opened for data, a path replaced between
-the two steps is refused once opened, and a link to a regular file opens. It reads no environment variable and
+device or another file that is no regular file is refused without being opened for data, a path replaced by a
+file of another type between the two steps is refused once opened, and a link to a regular file opens; a path
+replaced by another regular file between the steps opens that file. It reads no environment variable and
 checks no mode bits, since a grader makes the file under its own umask. A refusal is an `OpenError`, the crate's
 own `#[non_exhaustive]` enum with `Display` and `Error`: `Io` holds the `io::Error` of a failed type read or
 open, which `source` gives, and `NotRegularFile` names a refused type. The type has no `Clone`; a second handle is
@@ -45,9 +46,10 @@ interrupted one, so it knows when a byte is accepted; a failure from then on, or
 steps' classes are checked by reading the code, since a test of them needs an I/O seam inside the adapter larger
 than the code it tests.
 
-The contract covers an empty file and a file of complete lines whose last byte is a line end. A file whose last
-byte is no line end, or that holds a line of another form, is outside the contract; the adapter then answers as
-follows and repairs nothing. A partial last line holds no write. A key on a complete line keeps its receipt from
+The contract covers an empty file and a file of complete lines of the form above whose last byte is a line end. A
+file that holds a complete line of another form is outside the contract: the adapter counts that line among the
+lines, matches no key on it unless the line opens with that key's prefix, and refuses it nowhere. A file whose
+last byte is no line end is outside the contract too; the adapter then answers as follows and repairs nothing. A partial last line holds no write. A key on a complete line keeps its receipt from
 both verbs. Every other `deliver` answers `Unavailable` and appends nothing, so an append that failed part way
 leaves no second line for any key. A `lookup` whose key field the partial line opens with, or stops inside,
 answers `Unavailable`, since that write's outcome is unknown and can be the call's own; it does so on every call

@@ -29,9 +29,9 @@ use tod_core::records::{Operation, Receipt};
 ///
 /// A call takes its handle's mutex first and then the file's lock, exclusive for `deliver` and shared for
 /// `lookup`. The mutex serializes the callers of one handle: a file lock belongs to the whole open file, and a
-/// second lock taken through an open file that already holds one has unspecified behavior. Locks taken through
-/// separate opens exclude each other, so the check of a key and the append of its line stand under one exclusive
-/// lock across handles and processes. Under the lock a call reads the whole file and matches `key` among its
+/// second lock taken through an open file that already holds one has unspecified behavior. Across separate opens
+/// an exclusive lock excludes every other lock and shared locks admit each other, so the check of a key and the
+/// append of its line stand under one exclusive lock across handles and processes while lookups run together. Under the lock a call reads the whole file and matches `key` among its
 /// complete lines: `deliver` returns the first matching line's receipt, `line-<n>` by the line's ordinal, and
 /// leaves the file as it is also where the call carries other bytes, or it appends the operation's line and syncs
 /// the file's data before the receipt returns. A call that finds its key's line syncs the file's data before the
@@ -214,6 +214,16 @@ fn append_all(mut writer: impl Write, bytes: &[u8]) -> Result<(), PortError> {
     Ok(())
 }
 
+/// Writes all of `bytes` by `append_all` and then calls `sync`, whose failure is `OutcomeUnknown`.
+fn append_synced<W: Write>(
+    mut writer: W,
+    bytes: &[u8],
+    sync: impl FnOnce(&mut W) -> io::Result<()>,
+) -> Result<(), PortError> {
+    append_all(&mut writer, bytes)?;
+    sync(&mut writer).map_err(|error| failed(PortErrorKind::OutcomeUnknown, "sync", &error))
+}
+
 /// The answer of one `deliver` under the lock.
 enum Delivery {
     /// The receipt of the first complete line under the key, which the call found.
@@ -249,9 +259,7 @@ fn append_once(
         hex(operation.payload_hash.as_bytes()),
         receipt.as_str(),
     );
-    append_all(file, line.as_bytes())?;
-    file.sync_data()
-        .map_err(|error| failed(PortErrorKind::OutcomeUnknown, "sync", &error))?;
+    append_synced(file, line.as_bytes(), |file| file.sync_data())?;
     Ok(Delivery::Appended(receipt))
 }
 
@@ -296,7 +304,7 @@ mod tests {
 
     use tod_core::port_error::PortErrorKind;
 
-    use super::append_all;
+    use super::{append_all, append_synced};
 
     /// A writer that answers each call with the next scripted answer: a count of accepted bytes or an error.
     struct Scripted {
@@ -351,5 +359,26 @@ mod tests {
         );
         let whole = [Err(Interrupted), Ok(2), Err(Interrupted), Ok(3)];
         assert_eq!(append(&whole), (Ok(()), b"line\n".to_vec()));
+    }
+
+    #[test]
+    fn a_failed_sync_after_the_whole_line_is_an_unknown_outcome() {
+        let synced = |answer: io::Result<()>| {
+            let mut writer = Scripted {
+                answers: [Ok(5)].into_iter().collect(),
+                accepted: Vec::new(),
+            };
+            let mut answer = Some(answer);
+            let sync = |_: &mut &mut Scripted| answer.take().expect("one sync");
+            let result = append_synced(&mut writer, b"line\n", sync);
+            (result.map_err(|error| error.kind()), writer.accepted)
+        };
+        let failed = Err(io::Error::from(ErrorKind::Other));
+        let line = b"line\n".to_vec();
+        assert_eq!(
+            synced(failed),
+            (Err(PortErrorKind::OutcomeUnknown), line.clone())
+        );
+        assert_eq!(synced(Ok(())), (Ok(()), line));
     }
 }
