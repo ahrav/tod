@@ -133,21 +133,57 @@ mod recovery {
         drained.expect_err("the driver refuses the run")
     }
 
+    /// If the store clock differs from the target of one millisecond past lease expiry, the driver rejects the
+    /// run: the stop's task, wait and event rows keep their versions, and the 256 never-claimed tasks stay
+    /// `Pending`.
+    fn clock_refused(shift: fn(u64) -> u64) -> String {
+        let family = InMemoryPorts::new(0);
+        let stopped = RefCell::new(None);
+        let error = run_with(&family, &|millis| {
+            let store = family.record_store();
+            *stopped.borrow_mut() = Some((versions(store), events(store), pending(store)));
+            store.advance(shift(millis));
+        });
+        let (tasks, events_at_stop, pending_at_stop) =
+            stopped.into_inner().expect("the driver moved the clock");
+        assert_eq!(
+            pending_at_stop.len(),
+            TASKS - CLAIMED,
+            "256 never-claimed tasks"
+        );
+        let store = family.record_store();
+        let still = pending(store);
+        let left: Vec<_> = pending_at_stop.difference(&still).collect();
+        assert!(
+            left.is_empty(),
+            "{} never-claimed tasks left Pending behind the refusal: {error}",
+            left.len()
+        );
+        assert_eq!(
+            (versions(store), events(store)),
+            (tasks, events_at_stop),
+            "a row of the stop moved behind the refusal: {error}"
+        );
+        error
+    }
+
+    fn pending(store: &InMemoryRecordStore) -> BTreeSet<Key> {
+        let rows = store.scan(RecordKind::Task).expect("scan the tasks");
+        rows.iter()
+            .filter(|row| matches!(row.record(), Record::Task(task) if task.state == TaskState::Pending))
+            .map(|row| row.record().key())
+            .collect()
+    }
+
     #[test]
     fn a_clock_move_short_of_the_leases_is_refused() {
-        let family = InMemoryPorts::new(0);
-        let error = run_with(&family, &|millis| {
-            family.record_store().advance(millis - 1);
-        });
+        let error = clock_refused(|millis| millis - 1);
         assert!(error.contains("one millisecond past the leases"), "{error}");
     }
 
     #[test]
     fn a_clock_move_past_the_leases_is_refused() {
-        let family = InMemoryPorts::new(0);
-        let error = run_with(&family, &|millis| {
-            family.record_store().advance(millis + 1);
-        });
+        let error = clock_refused(|millis| millis + 1);
         assert!(error.contains("one millisecond past the leases"), "{error}");
     }
 
@@ -1042,32 +1078,38 @@ mod recovery {
         })
     }
 
+    /// The driver refuses a bad lease at the stop before it calls `advance`.
+    fn refused_at_the_stop(fault: Fault) -> String {
+        let (drained, ran, moves) = faulty(1, fault);
+        assert!(ran > 0, "the fault never ran: {drained:?}");
+        assert!(
+            moves.is_empty(),
+            "the driver moved the clock by {moves:?} ahead of its refusal: {drained:?}"
+        );
+        drained.expect_err("the driver refuses the run")
+    }
+
     #[test]
     fn a_stored_expiry_apart_from_its_grant_fails_the_takeover() {
-        let error = refused(
-            1,
-            after_the_last_claim(|store, task| {
-                let row = store.get(&Key::Task(task)).expect("read the task");
-                let row = row.expect("the claimed task is stored");
-                let Record::Task(mut task) = row.record().clone() else {
-                    unreachable!("a task key holds a task");
-                };
-                let expiry = task.lease_expires_at.expect("a claimed task has an expiry");
-                task.lease_expires_at = Some(Timestamp::from_millis(expiry.as_millis() + 1));
-                let put =
-                    Transaction::new().put(Record::Task(task), Expect::Version(row.version()));
-                store.commit(put).expect("move the stored expiry");
-            }),
-        );
+        let error = refused_at_the_stop(after_the_last_claim(|store, task| {
+            let row = store.get(&Key::Task(task)).expect("read the task");
+            let row = row.expect("the claimed task is stored");
+            let Record::Task(mut task) = row.record().clone() else {
+                unreachable!("a task key holds a task");
+            };
+            let expiry = task.lease_expires_at.expect("a claimed task has an expiry");
+            task.lease_expires_at = Some(Timestamp::from_millis(expiry.as_millis() + 1));
+            let put = Transaction::new().put(Record::Task(task), Expect::Version(row.version()));
+            store.commit(put).expect("move the stored expiry");
+        }));
         assert!(error.contains("apart from its grant"), "{error}");
     }
 
     #[test]
     fn a_lease_expired_before_the_stop_fails_the_takeover() {
-        let error = refused(
-            1,
-            after_the_last_claim(|store, _| store.advance(LEASE_TERM_MS + 1)),
-        );
+        let error = refused_at_the_stop(after_the_last_claim(|store, _| {
+            store.advance(LEASE_TERM_MS + 1)
+        }));
         assert!(error.contains("before the stop at"), "{error}");
     }
 
