@@ -26,6 +26,7 @@ const CASE: &str = "engine::tests::case";
 mod caps;
 mod oracle_regressions;
 mod progress;
+mod source_text;
 mod waves;
 
 #[path = "../../tests/support/nested_panic.rs"]
