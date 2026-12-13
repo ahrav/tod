@@ -4594,21 +4594,11 @@ fn near_the_top(
     operation: OperationId,
     version: u64,
 ) -> (Arc<Shifted>, Arc<Scripted>, Kernel) {
-    near_the_top_with(rig, operation, version, |_| {})
-}
-
-fn near_the_top_with(
-    rig: &Rig,
-    operation: OperationId,
-    version: u64,
-    wire: impl FnOnce(&mut Ports),
-) -> (Arc<Shifted>, Arc<Scripted>, Kernel) {
     let store = Shifted::at(rig, Key::Operation(operation), version);
     let destination = Scripted::over(rig, vec![]);
     let mut ports: Ports = rig.ports.worker().ports();
     ports.record_store = store.clone();
     ports.destination = destination.clone();
-    wire(&mut ports);
     let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
     (store, destination, kernel)
 }
@@ -4800,20 +4790,11 @@ fn reworded(bytes: &[u8]) -> EffectRequest {
 /// Replaces the payload of `intended_comment`'s operation with `bytes`, through `request_effect` or through a
 /// continuing `commit_step`, on `kernel`.
 fn replace(kernel: &Kernel, lease: &Lease, by_step: bool, bytes: &[u8]) -> Result<(), KernelError> {
-    plan(kernel, lease, by_step, reworded(bytes))
-}
-
-fn plan(
-    kernel: &Kernel,
-    lease: &Lease,
-    by_step: bool,
-    request: EffectRequest,
-) -> Result<(), KernelError> {
     if by_step {
-        let step = Step::new(vec![], vec![], vec![request], StepEnd::Continue);
+        let step = Step::new(vec![], vec![], vec![reworded(bytes)], StepEnd::Continue);
         kernel.commit_step(lease, step)
     } else {
-        kernel.request_effect(lease, request).map(|_| ())
+        kernel.request_effect(lease, reworded(bytes)).map(|_| ())
     }
 }
 
@@ -4868,13 +4849,26 @@ fn a_payload_replacement_that_leaves_a_send_too_few_versions_is_refused() {
 fn a_replacement_at_its_version_bound_answers_out_of_range_ahead_of_the_owner_guard() {
     let owner = tod_core::records::DestinationId::new(tod_core::message::OWNER).unwrap();
     let timed_puts = |rig: &Rig, operation: OperationId, version: u64| {
-        near_the_top_with(rig, operation, version, |ports| {
-            ports.blob_store = Arc::new(SlowBlobs {
-                inner: ports.blob_store.clone(),
-                store: rig.worker_store(),
-                skew: 1,
-            });
-        })
+        let store = Shifted::at(rig, Key::Operation(operation), version);
+        let destination = Scripted::over(rig, vec![]);
+        let mut ports: Ports = rig.ports.worker().ports();
+        ports.record_store = store.clone();
+        ports.destination = destination.clone();
+        ports.blob_store = Arc::new(SlowBlobs {
+            inner: ports.blob_store.clone(),
+            store: rig.worker_store(),
+            skew: 1,
+        });
+        let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+        (store, destination, kernel)
+    };
+    let plan = |kernel: &Kernel, lease: &Lease, by_step: bool, request: EffectRequest| {
+        if by_step {
+            let step = Step::new(vec![], vec![], vec![request], StepEnd::Continue);
+            kernel.commit_step(lease, step)
+        } else {
+            kernel.request_effect(lease, request).map(|_| ())
+        }
     };
     let rows = [
         (
