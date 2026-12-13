@@ -194,15 +194,16 @@ fn a_held_arrival_holds_back_no_later_one_and_each_sees_the_count_pushed_before_
     let arrivals = vec![
         push(0, Box::new(|view| super::events(view) >= 1)),
         push(1, Box::new(|_| true)),
+        push(2, Box::new(|_| true)),
     ];
     let report = run(scenario(vec![vec![pump()]], arrivals), CASE, 0, Oracle::On);
     passed(&report);
     assert_eq!(
         pushes(&report),
-        [1, 0],
+        [1, 2, 0],
         "the trace holds each push's ordinal"
     );
-    assert_eq!(*hold(&seen, "seen"), [(1, 0), (0, 1)]);
+    assert_eq!(*hold(&seen, "seen"), [(1, 0), (2, 1), (0, 2)]);
 }
 
 /// `woken` returns the report of one pump over `k0` and `k1`; with `late`, `k1` is ready once the pump has

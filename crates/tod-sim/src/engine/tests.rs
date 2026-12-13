@@ -2168,6 +2168,48 @@ fn a_step_that_reaches_the_bound_and_idles_fails_with_liveness_bound() {
 }
 
 #[test]
+fn a_role_behind_one_that_idles_on_a_live_slot_at_the_bound_is_not_entered() {
+    let probed = Arc::new(AtomicBool::new(false));
+    let scenario_of = |probed: &Arc<AtomicBool>| {
+        scenario(
+            vec![vec![silent_then_probe(0, Arc::clone(probed))]],
+            Vec::new(),
+        )
+    };
+    let probe = run(scenario_of(&probed), CASE, 0, Oracle::Off).liveness_calls;
+    assert!(probe > 0 && probe < 24, "a probe's port calls: {probe}");
+    let probed = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    let (answered, seen) = (Arc::clone(&probed), Arc::clone(&entered));
+    let sibling = script(move |ctx| {
+        if answered.load(Ordering::Relaxed) {
+            assert!(!ctx.is_dead(), "the probe's last call was within the bound");
+            seen.store(true, Ordering::Relaxed);
+        }
+        Ok(Did::Idle)
+    });
+    let mut silent = 24 - probe;
+    let acting = script(move |ctx| {
+        if ctx.phase() == Phase::Fault || silent == 0 {
+            return Ok(Did::Idle);
+        }
+        silent -= 1;
+        Ok(Did::Acted)
+    });
+    let mut scenario = scenario_of(&probed);
+    scenario.slots[0].push(sibling);
+    scenario.slots.insert(0, vec![acting]);
+    let report = run(scenario, CASE, 0, Oracle::On);
+    let failure = report.failure.as_ref().expect("the bound fails the run");
+    assert_eq!(failure.id, FailureId::LivenessBound, "{}", failure.detail);
+    assert!(probed.load(Ordering::Relaxed), "the probe answered");
+    assert!(
+        !entered.load(Ordering::Relaxed),
+        "the role behind the probing role is not entered"
+    );
+}
+
+#[test]
 fn the_liveness_clock_skips_a_cancelled_task_s_expiry() {
     let stored = Arc::new(Mutex::new(None));
     let seen = Arc::clone(&stored);
@@ -2204,6 +2246,16 @@ fn the_liveness_clock_skips_a_cancelled_task_s_expiry() {
         "the cancelled task stores a later lease expiry"
     );
     assert_eq!(clock_moves(&report), Vec::<u64>::new(), "{}", report.line());
+}
+
+#[test]
+fn the_store_clock_s_reach_ends_where_a_skewed_slot_clock_leaves_the_id_range() {
+    let last = (1_u64 << 48) - 1;
+    let ahead = 1 + crate::faults::MAX_CLOCK_OFFSET_MS;
+    let at = tod_core::records::Timestamp::from_millis;
+    assert!(super::reachable_past(at(last - ahead)));
+    assert!(!super::reachable_past(at(last - ahead + 1)));
+    assert!(!super::reachable_past(at(u64::MAX)));
 }
 
 /// A verb that keeps calling a port inside the fault phase reaches the run's cap of port calls: the run fails
