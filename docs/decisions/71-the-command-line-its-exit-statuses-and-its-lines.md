@@ -28,17 +28,21 @@ source's name or `store`. A task's state is its variant's name in lower case. In
 subject, each byte outside `0x21` to `0x7e`, and the backslash, prints as `\xNN` with lower-case digits, so a name
 cannot break a line or a field.
 
-`pause` and `resume` print the header with `sources=-`, since they list no source. `pause` refuses, with exit 1 and
-nothing written, a record at the store's scope key that has a parent or whose `scope` field is not its id. Otherwise
-it puts the alert's text into the blob store in the compartment of the store's scope, and makes one commit: the
+`pause` and `resume` print the header with `sources=-`, since they list no source. `pause`, `resume` and `status`
+read the store's scope row through the kernel's one loader, `Kernel::store_scope_row`, which `bind` and the dispatch
+mark also read it by. A row at the store's scope key whose fields other than `created_at` and `paused_at` differ
+from `Scope::store`'s, as a parent, another `scope` field, compartment, authority or budget does, answers
+`Unavailable`, as a record of another kind there does: `pause` and `resume` end with exit 1 and the reason of an
+unavailable store, `status` with the reason of a failed status read, and none of the three writes a record, a note or
+an alert's text. The kernel honours no pause on such a row, so a resume that refuses it still lifts every pause the
+kernel honours. Otherwise `pause` puts the alert's text into the blob store in the compartment of the store's scope,
+which is the store's own, and makes one commit: the
 store's scope with `paused_at` at the store's time, under `Absent` or the version read, and the pause's alert note,
 built by the core's builder with that expected version (0 where the record is absent), under `Absent`. A paused store
 prints the stored time and writes nothing, and a commit that loses to another writer of the store's scope reads again;
-a note that already stands at the alert's id ends the command with exit 1. `resume` reads the store's scope as the
-kernel does, so it lifts every pause the kernel honours at the store's scope, a record that `pause` refuses included, and commits the
-record with no pause time and every other field as stored under the version read; it refuses a record of another
-kind. Each attempt of both reads the store's scope before the store's time, so a pause time is no earlier than a
-pause the read saw. `resume` on a store that is not paused, or
+a note that already stands at the alert's id ends the command with exit 1. `resume` commits the record with no pause
+time and every other field as stored under the version read. Each attempt of both reads the store's scope before the
+store's time, so a pause time is no earlier than a pause the read saw. `resume` on a store that is not paused, or
 never was, writes nothing and exits 0. `cancel <task>` calls `cancel_task`, then reads the task and prints its
 line; an absent and a `Done` task leave standard output empty and the store unchanged, and an already `Cancelled`
 task exits 0. A commit whose outcome the store leaves unknown ends `pause` or `resume` with exit 1, no second read and its own

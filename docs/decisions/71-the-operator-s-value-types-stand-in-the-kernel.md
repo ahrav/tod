@@ -13,7 +13,8 @@ and a source whose reads fail never reads as an idle one. It answers `None` for 
 know, and `status` then answers `Unavailable`; no test can build such a state, so that arm stays unobserved.
 
 The read, in order: the store's clock once, which is `at` and judges every age and alert condition; the store's scope
-once, for `paused_at` and the pause's alert, built with `expected` set to the stored record's version less one; every
+once, through the gate's `load_store_scope`, for `paused_at` and the pause's alert, built with `expected` set to the
+stored record's version less one, where a row out of `Scope::store`'s shape answers `Unavailable`; every
 page of `IndexEntry::Source`; then for each cursor in name order `intake_health` as it stands, the chain's pause
 through `judged_chain`, the helper `bind` uses, with the store's scope as read once, and the two cursor conditions
 through `conditions`, the function `raise_alerts` uses, from the health answer's last good check and oldest pending
@@ -26,3 +27,7 @@ alert first, then each source's stale-intake and old-work alerts in name order. 
 The state word and the stale-intake alert read different facts, as the decisions of the long outage state: the health
 answer's `Stale` is judged from the newest attempt, good or failed, and the alert from the last good check alone. So
 a source whose reads keep failing after an old good check prints `state=unreadable` beside a stale-intake alert.
+
+`Kernel::store_scope_row()` returns the store's scope with its store version through that loader, `None` where no row
+stands, for the commands `pause` and `resume` of the package `tod`, so the status read, `bind`, the dispatch mark and
+the two commands read one shape of the row.
