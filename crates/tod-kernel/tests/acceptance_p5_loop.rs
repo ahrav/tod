@@ -1440,6 +1440,75 @@ mod acceptance {
         }
 
         #[test]
+        fn seeking_pass_claims_past_a_refused_claim() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "seeking_pass_claims_past_a_refused_claim");
+            let page = stream.between(4, 16);
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let side = SourceId::new("side").unwrap();
+            let compartment = CompartmentId::of(fx.rig.scope);
+            let at = fx.rig.at();
+            let cursor =
+                SourceCursor::new(side.clone(), STALE_AFTER_MS, fx.rig.scope, compartment, at);
+            fx.rig.put(Record::SourceCursor(cursor));
+            for key in ["first", "second"] {
+                fx.rig.ports.intake().push(&side, arrival(key));
+                let event = fx.rig.kernel.intake(&side, 8).unwrap().stored[0];
+                fx.rig.kernel.bind(event).unwrap().expect("a new task");
+            }
+            let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+            let [head, tail] = listed[..] else {
+                panic!("two claimable tasks: {listed:?}");
+            };
+            let rival = fx.rig.other_worker();
+            fx.store.before_get(Key::Task(head), move || {
+                rival
+                    .claim(head)
+                    .expect("the rival claims the first listed task");
+            });
+            assert_eq!(fx.did(), PassKind::Claimed);
+            assert_eq!(fx.store.ran().before_get, 1, "the rival's claim ran");
+            let (first, second) = (fx.rig.task(head).0, fx.rig.task(tail).0);
+            assert_eq!(
+                (first.state, second.state),
+                (TaskState::Running, TaskState::Running)
+            );
+            assert!(first.lease_holder.is_some() && second.lease_holder.is_some());
+            assert_ne!(
+                first.lease_holder, second.lease_holder,
+                "the worker claims the second listed task past the refused first"
+            );
+        }
+
+        #[test]
+        fn relay_answers_a_refused_step_and_goes_on() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "relay_answers_a_refused_step_and_goes_on");
+            let page = stream.between(4, 16);
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let task = fx.task("refused-step");
+            let steps = vec![
+                Step::Ask(RunRequest::WakeContext),
+                Step::Handle(StepEnd::Continue),
+                Step::Ask(RunRequest::Read(Key::Task(task))),
+            ];
+            fx.play(seed, move |_| Role::once(steps.clone()));
+            fx.start();
+            turn(fx.did(), RequestKind::WakeContext);
+            let before = snapshot(fx.rig.observer());
+            let step = turn(fx.did(), RequestKind::CommitStep);
+            assert_eq!(step.refused, Some(KernelError::IllegalTransition));
+            assert_eq!(fx.reply(2), RunReply::Refused(RunRefusal::Invalid));
+            assert_eq!(
+                snapshot(fx.rig.observer()),
+                before,
+                "the refused step commits nothing"
+            );
+            assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
+            assert!(matches!(fx.reply(3), RunReply::Record(_)));
+        }
+
+        #[test]
         fn take_in_rereads_a_source_whose_pages_stay_full() {
             let seed = tod_seed();
             let mut stream = Stream::new(seed, "take_in_rereads_a_source_whose_pages_stay_full");
