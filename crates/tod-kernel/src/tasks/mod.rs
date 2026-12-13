@@ -278,6 +278,8 @@ impl Kernel {
             transaction = transaction.put(Record::Event(event), expect);
         }
         task.state = next;
+        // The task's one put answers its `woken` bit: a park stores a woken task `Pending` with the bit clear,
+        // and a continuing step whose new wait was born `Completed` beside an unlisted completion sets the bit.
         if next == TaskState::Waiting && task.woken {
             task.state = machines::task(next, TaskState::Pending, false)?;
             task.woken = false;
