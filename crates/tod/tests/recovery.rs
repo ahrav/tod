@@ -1,6 +1,6 @@
 mod recovery {
     use std::cell::{Cell, RefCell};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -579,16 +579,9 @@ mod recovery {
 
     #[test]
     fn a_listed_parked_task_fails_the_page_check() {
-        let error = refused(
-            2,
-            Box::new(|call, store, rows| {
-                let listed = matches!(call, Call::Due(DueIndex::ClaimableFrom));
-                if listed {
-                    rows[0] = one(store, RecordKind::Task, parked);
-                }
-                listed
-            }),
-        );
+        let error = page_refused(|store, rows| {
+            rows[1] = one(store, RecordKind::Task, parked);
+        });
         assert!(
             error.contains("outside the backlog or listed twice"),
             "{error}"
@@ -597,16 +590,9 @@ mod recovery {
 
     #[test]
     fn a_task_listed_twice_fails_the_page_check() {
-        let error = refused(
-            2,
-            Box::new(|call, _, rows| {
-                let listed = matches!(call, Call::Due(DueIndex::ClaimableFrom));
-                if listed {
-                    rows[1] = rows[0].clone();
-                }
-                listed
-            }),
-        );
+        let error = page_refused(|_, rows| {
+            rows[2] = rows[0].clone();
+        });
         assert!(
             error.contains("outside the backlog or listed twice"),
             "{error}"
@@ -615,17 +601,43 @@ mod recovery {
 
     #[test]
     fn a_page_of_65_tasks_fails_the_page_bound() {
+        let error = page_refused(|store, rows| {
+            let outside = one(store, RecordKind::Task, |record| {
+                let pending = matches!(record, Record::Task(task) if task.state == TaskState::Pending);
+                pending && rows.iter().all(|row| row.record() != record)
+            });
+            rows.push(outside);
+        });
+        assert!(error.contains("listed 65 tasks in a page of 64"), "{error}");
+    }
+
+    /// `change` edits the successor's first `next_work` page, which contains 64 eligible tasks. The driver must
+    /// reject the malformed page before committing a claim from it.
+    fn page_refused(change: fn(&InMemoryRecordStore, &mut Vec<Versioned>)) -> String {
+        let (paged, claims) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (seen, counted) = (Arc::clone(&paged), Arc::clone(&claims));
         let error = refused(
             2,
-            Box::new(|call, _, rows| {
-                let listed = matches!(call, Call::Due(DueIndex::ClaimableFrom));
-                if listed {
-                    rows.push(rows[0].clone());
+            Box::new(move |call, store, rows| {
+                if seen.load(Ordering::Relaxed) && claimed(call).is_some() {
+                    counted.fetch_add(1, Ordering::Relaxed);
                 }
-                listed
+                let first = matches!(call, Call::Due(DueIndex::ClaimableFrom))
+                    && !seen.swap(true, Ordering::Relaxed);
+                if first {
+                    assert_eq!(rows.len(), 64, "the successor's first page lists 64 tasks");
+                    change(store, rows);
+                }
+                first
             }),
         );
-        assert!(error.contains("listed 65 tasks in a page of 64"), "{error}");
+        assert!(paged.load(Ordering::Relaxed), "the fault saw no page");
+        assert_eq!(
+            claims.load(Ordering::Relaxed),
+            0,
+            "a claim from the refused page committed: {error}"
+        );
+        error
     }
 
     #[test]
