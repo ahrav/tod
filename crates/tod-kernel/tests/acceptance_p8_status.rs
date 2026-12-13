@@ -7,12 +7,13 @@ use tod_core::ports::record_store::{
     CommitError, DueIndex, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary, Record,
     RecordKind, RecordStore, Transaction, Versioned,
 };
+use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     Alert, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
     EventKind, EventStatus, IntakeFailure, Key, Position, Scope, ScopeId, SourceCursor, SourceId,
     TaskId, Timestamp, WorkerId,
 };
-use tod_core::verbs::HealthState;
+use tod_core::verbs::{HealthState, IntakeHealth};
 use tod_kernel::{FleetStatus, Kernel, KernelError, SourceState, SourceStatus, StandingAlert};
 
 mod support;
@@ -115,21 +116,32 @@ const KINDS: [PortErrorKind; 3] = [
     PortErrorKind::OutcomeUnknown,
 ];
 
-/// For sequential calls through `read`, `FailsAt` returns `Unavailable` on call `fails + 1` and forwards each
-/// other call. `scan` and `commit` panic.
+/// `counted` returns `Unavailable` on counted call `fails + 1` and yields `inner` on the other calls. `over`
+/// counts every call through `read`; `on_source_page` counts the `records_with` reads of `IndexEntry::Source`
+/// alone.
 struct FailsAt {
     inner: InMemoryRecordStore,
     fails: usize,
     calls: AtomicUsize,
+    pages: bool,
 }
 
 impl FailsAt {
     fn over(inner: InMemoryRecordStore, fails: usize) -> Arc<Self> {
+        Self::counting(inner, fails, false)
+    }
+
+    fn on_source_page(inner: InMemoryRecordStore, page: usize) -> Arc<Self> {
+        Self::counting(inner, page, true)
+    }
+
+    fn counting(inner: InMemoryRecordStore, fails: usize, pages: bool) -> Arc<Self> {
         let calls = AtomicUsize::new(0);
         Arc::new(Self {
             inner,
             fails,
             calls,
+            pages,
         })
     }
 
@@ -138,7 +150,11 @@ impl FailsAt {
     }
 
     fn read(&self) -> Result<&InMemoryRecordStore, PortError> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == self.fails {
+        self.counted(!self.pages)
+    }
+
+    fn counted(&self, counts: bool) -> Result<&InMemoryRecordStore, PortError> {
+        if counts && self.calls.fetch_add(1, Ordering::SeqCst) == self.fails {
             return Err(PortError::new(PortErrorKind::Unavailable, "an armed fault"));
         }
         Ok(&self.inner)
@@ -191,7 +207,8 @@ impl RecordStore for FailsAt {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.read()?.records_with(entry, after, limit)
+        let counts = !self.pages || *entry == IndexEntry::Source;
+        self.counted(counts)?.records_with(entry, after, limit)
     }
 
     fn records_due(
@@ -223,7 +240,10 @@ mod acceptance {
             let kind = KINDS[stream.index(KINDS.len())];
             let world = World::new(STALE_AFTER_MS);
             let scope = world.rig.scope;
-            for (count, idle) in [(0, HealthState::Quiet), (pending, HealthState::Busy)] {
+            for (count, idle, state) in [
+                (0, HealthState::Quiet, SourceState::Quiet),
+                (pending, HealthState::Busy, SourceState::Busy),
+            ] {
                 let [good, bad] =
                     ["good", "bad"].map(|name| world.source(&format!("{name}-{count}"), scope));
                 for source in [&good, &bad] {
@@ -245,7 +265,17 @@ mod acceptance {
                     "a failing source never reads as an idle one"
                 );
                 assert_eq!(bad.state, SourceState::Unreadable);
+                assert_eq!(
+                    good.state, state,
+                    "the good source reads as its fixture makes it"
+                );
                 assert_eq!(good.health.state, idle);
+                let seeded = Position::new(position).unwrap();
+                let mut held = IntakeHealth::new(idle, seeded, usize::try_from(count).unwrap());
+                held.checked_at = Some(world.ago(checked));
+                held.oldest_pending_at = count.checked_sub(1).map(|oldest| world.ago(oldest));
+                let rule = "the good source's answer holds each value its fixture seeded";
+                assert_eq!(good.health, held, "{rule}");
                 assert_eq!(bad.health.last_failure, Some(failure));
                 let mut same = bad.health.clone();
                 (same.state, same.last_failure) = (idle, None);
@@ -525,7 +555,9 @@ mod acceptance {
                 clock.advance(late);
                 put();
             });
+            let reads = hooked.clock_reads();
             let status = rig.kernel.status().unwrap();
+            let reads = hooked.clock_reads() - reads;
             let rule = "a pause committed after the first reading shows with its own, later time";
             assert_eq!(hooked.ran().before_get, 1, "{rule}");
             assert_eq!((status.at, status.paused_at), (at, Some(paused)), "{rule}");
@@ -541,6 +573,24 @@ mod acceptance {
             }
             let rule = "the store's scope is read once for all sources";
             assert_eq!(hooked.reads(&Key::Scope(ScopeId::STORE)), 1, "{rule}");
+            let health = hooked.clock_reads();
+            for source in [&rig.source, &second] {
+                assert!(rig.kernel.intake_health(source).is_ok());
+            }
+            let health = hooked.clock_reads() - health;
+            let rule = "one status call reads the store's clock once, beside the readings of its health answers";
+            assert!(health > 0, "{rule}: each health answer reads the clock");
+            assert_eq!(reads, health + 1, "{rule}");
+
+            let bare = InMemoryPorts::new(7);
+            let hooked = Hooked::over(bare.record_store().worker());
+            let mut ports: Ports = bare.ports();
+            ports.record_store = hooked.clone();
+            let worker = WorkerId::mint(Timestamp::from_millis(START), 2).unwrap();
+            let status = Kernel::new(ports, worker).status().unwrap();
+            let rule = "one status call over a store with no source reads the store's clock once";
+            assert_eq!(status.sources, Vec::new(), "{rule}");
+            assert_eq!(hooked.clock_reads(), 1, "{rule}");
 
             let (rig, hooked) = Rig::over(Hooked::over);
             let at = rig.observer().now().unwrap();
@@ -646,7 +696,11 @@ mod acceptance {
             let alert = Alert::OldWork { source, onset };
             let rule = "an onset on the cursor with no note reads as not recorded";
             let standing = vec![StandingAlert::new(alert, false)];
+            let (rows, commits) = (snapshot(world.observer()), world.commits());
             assert_eq!(world.status().alerts, standing, "{rule}");
+            let rule = "a read that finds a stored onset with no note writes nothing";
+            assert_eq!(snapshot(world.observer()), rows, "{rule}");
+            assert_eq!(world.commits(), commits, "{rule}");
 
             let world = World::new((1 << 48) + 2 * STALE_AFTER_MS);
             let source = world.source("far", world.rig.scope);
@@ -708,6 +762,14 @@ mod acceptance {
                 .collect();
             assert_eq!(listed.len(), 65, "one more source than a page");
             assert_eq!(listed, names, "each source once, in name order");
+            let failing = FailsAt::on_source_page(world.rig.worker_store(), 1);
+            let (mut ports, _) = world.rig.worker_ports();
+            ports.record_store = failing.clone();
+            let worker = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let read = Kernel::new(ports, worker).status();
+            let rule = "a fleet that needs a second page of sources, and whose second page fails, answers no fleet";
+            assert!(failing.fired(), "{rule}: the read asks for the second page");
+            assert_eq!(read, Err(KernelError::Unavailable), "{rule}");
 
             let world = World::new(3 * STALE_AFTER_MS);
             let child = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
