@@ -3322,6 +3322,80 @@ mod owner_controls {
         let deliver = ("deliver", unheld, control.clone());
         let want = [lookups(&[unheld]), vec![deliver]].concat();
         assert_eq!(calls, want, "{rule}: the destination's calls");
+        let raced = |row: &str, lease: &Lease, id: OperationId, change: Record, loads: usize| {
+            let handoff = Handoff::new();
+            let (peer, handed) = (peer_put(&rig, change), handoff.clone());
+            let view = rig.worker_store();
+            blobs.on_get(move || {
+                peer();
+                handed.hand(&view);
+            });
+            eprintln!(
+                "rule: a send again looks its write up only over rows that held their versions behind \
+                 its payload's read (FD-MARK); row: its write held, {row} inside the read, {id:?}"
+            );
+            let (loaded, ran) = (gets(), hooks_ran());
+            let dispatch = || kernel.dispatch(lease, id);
+            assert_refused_after_hook(
+                rig.observer(),
+                store.records(),
+                &rig.destination,
+                &handoff,
+                KernelError::Denied(DenialKind::Publish),
+                dispatch,
+            );
+            let rule =
+                "a send again whose row changed inside its payload's read plans again (FD-MARK)";
+            assert_eq!(hooks_ran(), ran + 1, "{rule}: the peer's put ran, {row}");
+            let seen = gets() - loaded;
+            assert_eq!(seen, loads, "{rule}: the payload's loads, {row}, {id:?}");
+        };
+        let held_again =
+            |tag: &str, stream: &mut Stream, task: &Task, scope: ScopeId, bytes: &[u8]| {
+                let kind = kind_of(stream, tag);
+                let id = plant(&rig, task, &kind, scope, state, bytes);
+                destination.deliver(&rig.operation(id), bytes).unwrap();
+                id
+            };
+        let swapped = held_again("swapped", &mut stream, &task, rig.scope, &control);
+        let other = TaskId::mint(rig.at(), u128::from(stream.draw())).unwrap();
+        let wrong = by_hand(other, rig.scope, label, b"deploy finished");
+        let shared = rig.ports.ports().blob_store;
+        let mut replaced = rig.operation(swapped);
+        replaced.payload_hash = shared.put(task.compartment, &wrong).unwrap();
+        let row = "a peer replaces the operation's payload with another task's envelope";
+        raced(row, &lease, swapped, Record::Operation(replaced), 2);
+        amend_operation(&rig, swapped, |operation| {
+            operation.payload_hash = ContentHash::of(&control);
+        });
+        let granted = scope_row(&rig, rig.scope);
+        let mut bare = granted.clone();
+        bare.authority = rig.scope_record(rig.scope, None, &[rig.scope]).authority;
+        let rule = "the fixture's row grants no owner";
+        assert!(!bare.authority.can_publish(&owner()), "{rule}");
+        let ungranted = held_again("ungranted", &mut stream, &task, rig.scope, &control);
+        let row = "a peer withdraws owner from the task's own scope row";
+        raced(row, &lease, ungranted, Record::Scope(bare.clone()), 1);
+        rig.put(Record::Scope(granted.clone()));
+        let (deep, deep_lease) = planted(&rig, &mut stream, child);
+        let child_label = child_name.as_str().as_bytes();
+        let deep_control = by_hand(deep.id, child, child_label, b"deploy finished");
+        let inherited = held_again("inherited", &mut stream, &deep, child, &deep_control);
+        let row =
+            format!("a peer withdraws owner from the parent's scope row of a task in {child:?}");
+        raced(&row, &deep_lease, inherited, Record::Scope(bare), 1);
+        rig.put(Record::Scope(granted));
+        let rule = "each send again over rows that stand confirms by its lookup alone";
+        for (lease, id) in [
+            (&lease, swapped),
+            (&lease, ungranted),
+            (&deep_lease, inherited),
+        ] {
+            let logged = rig.destination.calls().len();
+            assert_eq!(kernel.dispatch(lease, id), CONFIRMED, "{rule}: {id:?}");
+            let calls = rig.destination.calls().split_off(logged);
+            assert_eq!(calls, lookups(&[id]), "{rule}: the destination's calls");
+        }
     }
 
     /// The operation's payload hash refers to a missing blob. A peer puts the task's row between the pass's
