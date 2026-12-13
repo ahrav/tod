@@ -1222,8 +1222,8 @@ fn submit_legs(label: &str) {
     );
 }
 
-/// Row 9 of `run_tool`: a refused or unavailable submit cancels the wait in one commit of the wait alone, and
-/// the cancel's own failure, by a kill or a takeover, takes the submit's place and leaves the wait `Open`.
+/// Row 9 of `run_tool`, after a refused or unavailable submit: if the task is `Running` when cancellation checks
+/// it, one commit sets only the wait to `Cancelled`.
 fn cancel_legs(label: &str) {
     for (kind, want) in [
         (PortErrorKind::Unavailable, KernelError::Unavailable),

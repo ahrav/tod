@@ -3,7 +3,9 @@ Area: Kernel verbs
 
 This entry closes "The reference kernel's verb bodies"
 (`docs/decisions/11-the-reference-kernel-s-verb-bodies.md`) where it keeps `run_tool` and `ask_person` at
-`NotBuilt`, and the paragraph of "Fifteen verbs on one handle" on the unit test of the M0 contract's A6; its words
+`NotBuilt`, the sentence of "`propose_change` refuses every target"
+(`docs/decisions/63-propose-change-refuses-every-target.md`) that the two verbs alone stay `NotBuilt`, and the
+paragraph of "Fifteen verbs on one handle" on the unit test of the M0 contract's A6; its words
 on the two verbs staying `NotBuilt`, and the verb counts of earlier entries such as
 `docs/decisions/57-lease-renewal-the-work-queue-the-wake-context-and-a-cancel-t.md`, no longer hold: that test leaves,
 the two stubs leave `tasks/` and `ledger/`, and `KernelError::NotBuilt` stays with no verb that returns it. The
@@ -99,7 +101,8 @@ was cancelled may be made again, as a new call with a new id; behind a timeout t
 `Unavailable` until the backend has ended the instance of the first, as "A call at the limit" says. **`job_log`**
 commits nothing: after the lease check it answers `NotFound` for an absent wait, `WrongTask` for another task's
 wait and `NotFound` for a wait with no tool-call note, each naming the key found absent but for a wait whose
-creation time gives no note id, which names the wait's key; then it reads the sandbox's log, also of a settled
+creation time gives no note id, which names the wait's key; then, under the grant and the recheck that
+`81-job-log-authority-and-waking-a-parked-tool-caller.md` states, it reads the sandbox's log, also of a settled
 wait.
 
 **A job's log carries its source.** By the lead's ruling on the tool-result rule, until the addition that settles
@@ -112,6 +115,10 @@ record shows it passed, and the approver or the checking system fills that recor
 
 **Causes the verbs add to existing variants.** `NotFound` from `job_log` names a wait that stands where the
 wait's creation time gives no call note id. `WrongTask` also answers `job_log` for another task's wait, and
-`run_tool`'s cancel for a wait that another task holds. `OutOfRange` also answers `run_tool` and `ask_person`
+`run_tool`'s cancel for a wait that another task holds. `Denied(Read)` also answers `job_log` where the task, the
+wait and the note do not share a compartment or the task's chain does not grant that compartment's read, and
+`Contended` where each of its attempts found a changed version and a fresh lease check finds the lease held.
+`Unavailable` also answers `run_tool` where `held` lists an instance at or past its limit. `OutOfRange` also
+answers `run_tool` and `ask_person`
 where the store time passes a call note id's range or the store time plus the call's term passes the largest
 time, and the mint where the worker's clock passes an id's range.
