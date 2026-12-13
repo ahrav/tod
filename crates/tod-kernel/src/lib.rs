@@ -270,6 +270,14 @@ impl Kernel {
         mut project: impl FnMut((T, u64)) -> U,
     ) -> Result<Vec<U>, KernelError> {
         debug_assert_eq!(entry.kind(), T::KIND, "an entry names records of its type");
+        self.select_indexed(entry, |row| unpack(row).map(|row| Some(project(row))))
+    }
+
+    fn select_indexed<T>(
+        &self,
+        entry: &IndexEntry,
+        mut select: impl FnMut(Versioned) -> Result<Option<T>, KernelError>,
+    ) -> Result<Vec<T>, KernelError> {
         let (mut rows, mut after) = (Vec::new(), None::<Key>);
         loop {
             let page = self
@@ -283,7 +291,9 @@ impl Kernel {
                 let key = row.record().key();
                 advances(after.as_ref(), &key)?;
                 after = Some(key);
-                rows.push(project(unpack(row)?));
+                if let Some(selected) = select(row)? {
+                    rows.push(selected);
+                }
             }
             if last {
                 return Ok(rows);
