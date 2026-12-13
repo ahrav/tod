@@ -263,7 +263,6 @@ pub(crate) fn execute(
     oracle: Oracle,
     hooks: Hooks,
 ) -> (Report, Weak<Run>) {
-    eprintln!("tod-sim: case {case} seed {seed}");
     let Scenario {
         slots,
         fixture,
@@ -315,6 +314,8 @@ pub(crate) fn execute(
         hooks,
     });
     let driven = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        // If `eprintln!` fails to write the banner to stderr, the report records `FailureId::Panic`.
+        eprintln!("tod-sim: case {case} seed {seed}");
         run.drive(slots, streams.workloads, words);
     }));
     if let Err(payload) = driven {

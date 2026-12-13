@@ -1381,3 +1381,53 @@ fn a_panicking_destructor_of_a_role_or_an_arrival_fails_the_run_inside_the_catch
             .contains("a held arrival's capture fails to drop")
     );
 }
+
+/// The variable that the child process of `a_banner_that_standard_error_refuses_ends_the_run_as_a_report` sets,
+/// so that `banner_child` runs its seed.
+#[cfg(target_os = "linux")]
+const FULL_STDERR: &str = "TOD_SIM_FULL_STDERR";
+
+/// Where `FULL_STDERR` is set, runs seed 0 of the pump scenario and prints its failure to standard output; else
+/// returns at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn banner_child() {
+    if std::env::var_os(FULL_STDERR).is_none() {
+        return;
+    }
+    let report = run(pumps(2), CASE, 0, Oracle::On);
+    let failure = report.failure.map(|f| (f.id.to_string(), f.detail));
+    println!("banner child: {failure:?}");
+}
+
+/// A child process of this test binary runs `banner_child` with the harness's capture off and standard error
+/// on `/dev/full`, where every write fails: the banner's write fails inside the run's catch, and the run ends as
+/// a report with the failure id `panic`, whose detail names the failed write.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_banner_that_standard_error_refuses_ends_the_run_as_a_report() {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("/dev/full opens for writing");
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            "engine::tests::banner_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FULL_STDERR, "1")
+        .stderr(full)
+        .output()
+        .expect("run the child");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "the child's run returns a report: {said}"
+    );
+    assert!(
+        said.contains("banner child: Some((\"panic\", \"failed printing to stderr"),
+        "{said}"
+    );
+}
