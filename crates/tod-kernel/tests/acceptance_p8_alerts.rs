@@ -1987,12 +1987,18 @@ mod acceptance {
             let peer = peer_put(&world.rig, Record::SourceCursor(relaxed));
             world.store.after_get(key, peer);
             let (puts, commits) = (world.puts(), world.caller().commits());
+            let attempts = world.store.commit_attempts().len();
             let stale = world.stale_id(checked + STALE_AFTER_MS);
             let raised = world.kernel().raise_alerts(&source);
             assert_eq!(raised, Ok(vec![stale]), "the stale note alone");
             assert_eq!(world.store.ran().after_get, 1, "the hook fired");
             assert_eq!(world.now(), at, "the clock stands across the call");
             assert_eq!(world.puts() - puts, 1, "one text is put");
+            assert_eq!(
+                world.store.commit_attempts()[attempts..],
+                [Ok(())],
+                "the second plan commits once"
+            );
             assert_eq!(world.caller().commits() - commits, 1, "one commit");
             assert_eq!(world.note_ids(), vec![stale]);
             let cursor = world.cursor(&source);
