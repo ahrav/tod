@@ -809,12 +809,16 @@ mod tests {
             CorrelationId::mint(START, 3).expect("a time inside the id range")
         }
 
+        fn home() -> CompartmentId {
+            CompartmentId::of(ScopeId::mint(START, 9).expect("a time inside the id range"))
+        }
+
         fn event(draw: u128, key: &str) -> Event {
             let id = EventId::mint(START, draw).expect("a time inside the id range");
             let source = SourceId::new("alpha").expect("a valid source");
             let delivery = DeliveryId::new(source, DeliveryKey::new(key).expect("a valid key"));
             let kind = EventKind::new("request").expect("a valid label");
-            let compartment = CompartmentId::of(scope());
+            let compartment = home();
             let mut event = Event::new(
                 id,
                 delivery,
@@ -829,7 +833,7 @@ mod tests {
         }
 
         fn wait(state: WaitState) -> Wait {
-            let compartment = CompartmentId::of(scope());
+            let compartment = home();
             let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
             let mut wait = Wait::new(
                 correlation(),
@@ -846,7 +850,7 @@ mod tests {
         }
 
         fn operation() -> Operation {
-            let compartment = CompartmentId::of(scope());
+            let compartment = home();
             let kind = EffectKind::new("send").expect("a valid label");
             let id = OperationId::derive(compartment, task(), Serves::Goal, &kind, &to(0));
             Operation::new(
@@ -1021,8 +1025,7 @@ mod tests {
             let mut elsewhere = operation();
             elsewhere.destination = to(1);
             let kind = EffectKind::new("send").expect("a valid label");
-            let compartment = CompartmentId::of(scope());
-            elsewhere.id = OperationId::derive(compartment, task(), Serves::Goal, &kind, &to(1));
+            elsewhere.id = OperationId::derive(home(), task(), Serves::Goal, &kind, &to(1));
             let whole = || {
                 vec![
                     Record::Wait(wait(WaitState::Open)),
@@ -1065,8 +1068,7 @@ mod tests {
 
         /// The leased task supplies the registration compartment in `start`.
         fn registering() -> Record {
-            let compartment = CompartmentId::of(scope());
-            Record::Task(Task::new(task(), Serves::Goal, scope(), compartment, START))
+            Record::Task(Task::new(task(), Serves::Goal, scope(), home(), START))
         }
 
         #[test]
@@ -1094,21 +1096,57 @@ mod tests {
                     i3_b,
                     "{binding:?}: a start without the task's row judges the completion"
                 );
+                assert_eq!(tally.premise_count("registration"), 1);
+                assert_eq!(tally.violations[0].function, "registration");
+                for settled in [
+                    WaitState::Completed,
+                    WaitState::TimedOut,
+                    WaitState::Cancelled,
+                ] {
+                    let closed = snapshot(vec![Record::Wait(wait(settled))]);
+                    let tally = registration(&wait_mark(), &unread, &closed);
+                    assert!(
+                        tally.is_clean(),
+                        "{binding:?}: a start without the task's row passes a {settled:?} wait"
+                    );
+                    assert_eq!(tally.premise_count("registration"), 1);
+                }
+                let mut own = completion.clone();
+                own.compartment = CompartmentId::of(scope());
+                let unread = snapshot(vec![Record::Event(own)]);
+                let tally = registration(&wait_mark(), &unread, &after);
+                assert_eq!(
+                    concerns(&tally),
+                    i3_b,
+                    "{binding:?}: a start without the task's row judges an event of any compartment"
+                );
+                assert_eq!(tally.premise_count("registration"), 1);
             }
+            let late = registration(&wait_mark(), &snapshot(Vec::new()), &after);
+            assert!(late.is_clean(), "{:?}", late.violations);
+            assert_eq!(
+                late.premise_count("registration"),
+                0,
+                "a start with no task row and no event counts no premise"
+            );
         }
 
         #[test]
         fn registration_ignores_pending_events_in_another_compartment() {
+            assert_ne!(home(), CompartmentId::of(scope()));
+            let another = CompartmentId::of(ScopeId::mint(START, 8).expect("an id"));
             let mut foreign = event(5, "c1");
             foreign.correlation_id = Some(correlation());
-            foreign.compartment = CompartmentId::of(ScopeId::mint(START, 8).expect("an id"));
             let open = snapshot(vec![Record::Wait(wait(WaitState::Open))]);
-            for binding in [None, Some(task())] {
-                foreign.task = binding;
-                let start = snapshot(vec![registering(), Record::Event(foreign.clone())]);
-                let tally = registration(&wait_mark(), &start, &open);
-                assert!(tally.is_clean(), "{:?}", tally.violations);
-                assert_eq!(tally.premise_count("registration"), 0);
+            for compartment in [another, CompartmentId::of(scope())] {
+                foreign.compartment = compartment;
+                for binding in [None, Some(task())] {
+                    foreign.task = binding;
+                    let start = snapshot(vec![registering(), Record::Event(foreign.clone())]);
+                    let tally = registration(&wait_mark(), &start, &open);
+                    assert!(tally.is_clean(), "{:?}", tally.violations);
+                    assert_eq!(tally.premise_count("registration"), 0);
+                }
             }
         }
 
