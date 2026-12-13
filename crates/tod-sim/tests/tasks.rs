@@ -62,16 +62,18 @@ mod plan {
         CancelRule, CompartmentId, CorrelationId, ScopeId, TaskId, Timestamp, Trigger, Wait,
     };
     use tod_sim::engine::STORE_START;
-    use tod_sim::faults::Profile;
+    use tod_sim::faults::{COHORTS, Profile};
     use tod_sim::plan_tasks::{PlanTask, RowPlan, Rows, Shape, TaskPlan, completion, destination};
     use tod_sim::plan_waits::{Arrives, WaitRow};
     use tod_sim::ports::{SlotId, Verb};
     use tod_sim::report::{Oracle, Word};
+    use tod_sim::roles::tasks::witness;
     use tod_sim::scenarios::View;
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
     use tod_sim::scenarios::waits::{
         I3, I3_SHAPE, I6_CRASH, I6_CRASH_SHAPE, I6_STALE, I6_STALE_SHAPE,
     };
+    use tod_sim::seed::cohort;
     use tod_sim::slot::Mark;
     use tod_sim::world::{Fixture, FixtureSource, World};
 
@@ -217,6 +219,9 @@ mod plan {
                 let slots = u64::try_from(plan.slots).expect("a small count");
                 assert!(rows <= 8 && (1..=4).contains(&plan.tasks.len()), "{at}");
                 assert!((sizes.slots.0..=sizes.slots.1).contains(&slots), "{at}");
+                let bound = tod_sim::liveness::bound(&plan.expected, plan.arrivals().len(), 1);
+                assert!(bound <= 600, "{at}: the liveness bound {bound}");
+                assert_eq!(plan.expected.tasks.len(), plan.tasks.len(), "{at}");
                 let reorder = shape.profile.words(seed).contains(&Word::Reorder);
                 for task in &plan.tasks {
                     check_task(task, sizes.rows, reorder, &at);
@@ -478,6 +483,66 @@ mod plan {
     /// `a_lease_expiry_at_the_store_time_moves_the_clock_past_it`, which observes the clock reach the expiry and
     /// move one millisecond past it.
     #[test]
+    fn a_shape_at_the_edge_of_the_sizes_is_planned() {
+        let pair = Shape {
+            tasks: (0, 0),
+            cancel: false,
+            ..I2_SHAPE
+        };
+        let plan = TaskPlan::new(&pair, I2, 0);
+        assert_eq!((plan.tasks.len(), plan.findings), (2, 0));
+        let four = Shape {
+            tasks: (4, 4),
+            goal_pair: false,
+            cancel: false,
+            ..I2_SHAPE
+        };
+        let rows = (0..64).map(|seed| {
+            let plan = TaskPlan::new(&four, I2, seed);
+            assert!(
+                plan.tasks.iter().all(|task| !task.rows.is_empty()),
+                "seed {seed}"
+            );
+            plan.tasks.iter().map(|task| task.rows.len()).sum::<usize>()
+        });
+        assert_eq!(rows.max(), Some(8));
+    }
+
+    #[test]
+    fn the_repeats_and_the_closing_verb_follow_the_cohort() {
+        for seed in 0..64 {
+            let report = run_shape(&I2_SHAPE, I2, seed, Oracle::Off);
+            let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
+            if !COHORTS[usize::from(cohort(seed))].contains(&Word::Duplicate) {
+                assert_eq!(count(witness::ROW_3_AGAIN), 0, "seed {seed}");
+                assert_eq!(count(witness::RECEIPT_AGAIN), 0, "seed {seed}");
+            }
+            let other = if cohort(seed) % 2 == 1 {
+                witness::ROW_4_RECONCILE
+            } else {
+                witness::ROW_4_RECORD_RECEIPT
+            };
+            assert_eq!(count(other), 0, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn each_code_names_its_own_order() {
+        for (count, total) in [(3, 6), (5, 120)] {
+            let mut orders = std::collections::BTreeSet::new();
+            for code in 0..total {
+                let order = tod_sim::roles::tasks::lehmer(code, count);
+                let mut sorted = order.clone();
+                sorted.sort_unstable();
+                assert_eq!(sorted, (0..count).collect::<Vec<_>>(), "code {code}");
+                orders.insert(order);
+            }
+            assert_eq!(orders.len(), usize::try_from(total).expect("small"));
+        }
+        assert_eq!(tod_sim::roles::tasks::lehmer(1, 3), [1, 0, 2]);
+    }
+
+    #[test]
     fn a_lease_expiry_at_the_store_s_time_is_passed() {
         for (shape, case, seed) in REPLAYS {
             let report = run_shape(shape, case, seed, Oracle::On);
@@ -709,8 +774,13 @@ mod acceptance {
             world.push(0, done.with_correlation_id(completion));
             let worker = WorkerId::mint(STORE_START, 3).expect("an id");
             let kernel = Kernel::new(world.host().ports(), worker);
-            let stored = kernel.intake(&source(), 8).expect("an intake").stored;
-            let task = kernel.bind(stored[0]).expect("a bind").expect("a task");
+            kernel.intake(&source(), 8).expect("an intake");
+            let events = world.snapshot();
+            let request_event = events
+                .events()
+                .find(|event| event.delivery_id == delivery(0, 0));
+            let request_event = request_event.expect("the request event").id;
+            let task = kernel.bind(request_event).expect("a bind").expect("a task");
             let lease = kernel.claim(task).expect("a claim");
             let claimed = world.snapshot();
             let deadline = Timestamp::from_millis(world.store_time().as_millis() + 5_000);
@@ -972,12 +1042,16 @@ mod acceptance {
                 let bare = clause
                     .split_once('(')
                     .map_or(*clause, |(_, rest)| rest.trim_end_matches(')'));
+                let rows = usize::from(clause.starts_with("end_intake")) + 1;
+                let label = |line: &&str| {
+                    let (_, rest) = line.trim_start().split_once(' ')?;
+                    Some(rest.split_once(": ")?.0 == bare)
+                };
                 let lines = text
                     .lines()
                     .filter(|line| line.starts_with("  ") && !line.starts_with("  #"));
-                let others: Vec<&str> = lines
-                    .filter(|line| !line.contains(&format!(" {bare}: ")))
-                    .collect();
+                let (named, others): (Vec<&str>, Vec<&str>) =
+                    lines.partition(|line| label(line) == Some(true));
                 let replays = [
                     format!("replay: TOD_SEED={seed} cargo test -p tod-sim -- {path} --exact"),
                     format!(
@@ -985,11 +1059,14 @@ mod acceptance {
                     ),
                 ];
                 let holds = text.contains(&format!("failed at seed {seed}"))
+                    && text.contains(&format!("failure: {clause}: "))
+                    && named.len() == rows
                     && text.contains("words: crash,delay")
                     && replays.iter().all(|replay| text.contains(replay));
                 if id.as_deref() != Some(*clause) || !others.is_empty() || !holds {
                     found.push(format!(
-                        "{clause}: id {id:?}, other lines {others:?}\n{text}"
+                        "{clause}: id {id:?}, {} of {rows} lines, other lines {others:?}\n{text}",
+                        named.len()
                     ));
                 }
             }

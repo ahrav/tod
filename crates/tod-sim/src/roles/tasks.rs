@@ -1,7 +1,5 @@
-//! The host and run role steps of the `tasks` scenario, with their task and effect-row actions; the wait-row
-//! actions of both stand in `roles::waits`. Each step draws the order in which it tries its actions from the
-//! slot's workload stream and does the first enabled one, so neither the pump nor the host starves the run
-//! step under some plans.
+//! The host and run role steps of the `tasks` scenario; the wait-row actions of both stand in `roles::waits`.
+//! Each step draws the order of its own actions from the slot's workload stream.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -10,10 +8,10 @@ use OperationState::{Confirmed, Dispatched, Intended};
 use TaskState::Running;
 use tod_core::predicates::Snapshot;
 use tod_core::records::{
-    DeliveryId, Event, EventId, EventStatus, Operation, OperationId, OperationState, Receipt,
-    TaskId, TaskState,
+    DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId, OperationState, Receipt,
+    Serves, Task, TaskId, TaskState,
 };
-use tod_core::verbs::{LEASE_TERM_MS, Lease, Step, StepEnd};
+use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::KernelError;
 
 use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destination, request};
@@ -23,16 +21,27 @@ use crate::roles::waits::{self, Registration};
 use crate::roles::{
     Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb, task_of,
 };
-use crate::slot::{Attempt, SlotContext, Stamp};
+use crate::slot::{Attempt, SlotContext};
 
+// An order kind's value is the Lehmer code of the order drawn (see `order`). `SlotContext::pick` packs a pick
+// kind's candidate count into the high 32 bits and the chosen ordinal into the low 32 bits.
+/// The host order permutes `bind`, the receipt call and `cancel_task`.
 pub const KIND_HOST_ORDER: u16 = 0x0500;
+/// The run order permutes `claim`, the row's step, `dispatch`, finish and the repeated request.
 pub const KIND_RUN_ORDER: u16 = 0x0501;
+/// The bind pick's ordinal is the task's plan ordinal.
 pub const KIND_BIND: u16 = 0x0502;
+/// The receipt pick's ordinal is the task's plan ordinal times `MAX_ROWS` plus the row.
 pub const KIND_RECEIPT: u16 = 0x0503;
+/// The receipt verb the slot draws: 1 for `reconcile`, 0 for `record_receipt`.
 pub const KIND_RECEIPT_VERB: u16 = 0x0504;
+/// The cancel pick's ordinal is the task's plan ordinal.
 pub const KIND_CANCEL: u16 = 0x0506;
+/// The step form pick: ordinal 0 carries the intent inside the step, 1 requests it ahead of the step.
 pub const KIND_AHEAD: u16 = 0x0508;
+/// The dispatch pick's ordinal is the row within the lease's task.
 pub const KIND_DISPATCH: u16 = 0x0509;
+/// The repeated request's pick; its ordinal is the row within the lease's task.
 pub const KIND_AGAIN: u16 = 0x050a;
 
 /// The role side's witness counters, counted at the outcome through the slot context.
@@ -43,15 +52,20 @@ pub mod witness {
     pub const ROW_4_RECONCILE: &str = "row4.reconcile";
     pub const GOAL_PAIR: &str = "goal_pair";
     pub const RECEIPT_AGAIN: &str = "fault.receipt_again";
-    /// A step answered `Ok` that names an intent or a wait stored ahead of it.
+    /// A step returns `Ok` after naming a previously stored intent.
     pub const NAMED_STORED: &str = "step.named_stored";
 }
 
 /// The order of `count` actions: one draw below `count!`, recorded under `kind`, read as a Lehmer code.
 fn order(ctx: &mut SlotContext, kind: u16, count: usize) -> Vec<usize> {
     let total = (1..=u64::try_from(count).expect("a small count")).product();
-    let mut code = ctx.draw(total);
+    let code = ctx.draw(total);
     ctx.decide(kind, code);
+    lehmer(code, count)
+}
+
+/// The permutation of `0..count` that `code`, below `count!`, names as a Lehmer code.
+pub fn lehmer(mut code: u64, count: usize) -> Vec<usize> {
     let mut left: Vec<usize> = (0..count).collect();
     let mut order = Vec::with_capacity(count);
     while !left.is_empty() {
@@ -110,29 +124,31 @@ fn receipt_of(snapshot: &Snapshot, operation: &Operation) -> Option<Receipt> {
     write.map(|write| write.receipt.clone())
 }
 
-/// `stored` was created before the lease was granted, and its payload, whose first 16 bytes name the worker
-/// that built it, names another worker than the slot's: the lease's holder succeeds the one that requested it.
-fn succeeds(ctx: &SlotContext, stored: Option<&Operation>, lease: &Lease) -> bool {
-    let granted = lease.expires_at.as_millis().saturating_sub(LEASE_TERM_MS);
-    let Some(held) = stored.filter(|held| held.created_at.as_millis() < granted) else {
-        return false;
-    };
+fn payload(ctx: &SlotContext, held: &Operation) -> Option<Vec<u8>> {
     let blobs = ctx.world().host().ports().blob_store;
     let payload = blobs.get(held.compartment, &held.payload_hash);
-    payload
-        .ok()
-        .flatten()
-        .is_some_and(|bytes| !bytes.starts_with(&ctx.worker().to_bytes()))
+    payload.ok().flatten()
 }
 
-/// Reports `duplicate` where an action made again answered `Ok` and the state moved inside it.
-pub(crate) fn changed_again(ctx: &mut SlotContext, again: bool, before: Stamp) {
-    if again && ctx.stamp() != before {
+fn succeeds(payload: &[u8], ours: &[Vec<u8>; 2]) -> bool {
+    let named = |own: &Vec<u8>| payload.len() == own.len() && payload[16..] == own[16..];
+    ours.iter().any(named) && payload[..16] != ours[0][..16]
+}
+
+/// The store version of the record under `key`, read through the host handle.
+pub(crate) fn version(ctx: &SlotContext, key: &Key) -> Option<u64> {
+    let snapshot = ctx.world().snapshot();
+    snapshot.records().get(key).map(|held| held.version())
+}
+
+/// Reports `duplicate` where a repeated action answered `Ok` and moved the record it targets from `before`.
+pub(crate) fn changed_again(ctx: &mut SlotContext, again: bool, key: &Key, before: Option<u64>) {
+    if again && version(ctx, key) != before {
         ctx.changed(Word::Duplicate);
     }
 }
 
-/// Classifies a verb's error, with `moved` read from the store after the call for `IllegalTransition` alone.
+/// `moved` reads the store after the call only for `IllegalTransition`.
 pub(crate) fn class_after(
     ctx: &SlotContext,
     error: &KernelError,
@@ -143,11 +159,10 @@ pub(crate) fn class_after(
 }
 
 pub(crate) fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
-    move |snapshot| snapshot.task(task).is_none_or(|held| held.state != Running)
+    move |snapshot| matches!(snapshot.task(task), Some(held) if held.state != Running)
 }
 
-/// The host step: `bind`; `settle_wait` with a completion or a timeout; `reconcile` or `record_receipt` for a
-/// held write, and `record_receipt` once more after
+/// The host step: `bind`; `reconcile` or `record_receipt` for a held write, and `record_receipt` once more after
 /// `Confirmed`; the planned `cancel_task`, and the plan's closing verb for each operation of the cancelled task
 /// with a held write.
 pub struct Host {
@@ -231,7 +246,7 @@ impl Host {
                 }
             }
         }
-        let Some((key, form, operation, receipt)) = ctx.pick(KIND_RECEIPT, candidates) else {
+        let Some((key, form, id, receipt)) = ctx.pick(KIND_RECEIPT, candidates) else {
             return Ok(Did::Idle);
         };
         let drawn = ctx.draw(2);
@@ -241,23 +256,35 @@ impl Host {
             Form::Close => self.plan.closing,
         };
         ctx.decide(KIND_RECEIPT_VERB, u64::from(verb == Closing::Reconcile));
-        if form == Form::Again {
-            self.again.insert(operation);
-        }
         attempt(ctx, key, |ctx| {
-            let before = ctx.stamp();
-            let (state, class) = close(ctx, verb, operation, receipt)?;
-            changed_again(ctx, form == Form::Again && state.is_some(), before);
+            let target = Key::Operation(id);
+            let before = version(ctx, &target);
+            let answered = match verb {
+                Closing::RecordReceipt => ctx.call(Verb::RecordReceipt(id), None, |kernel| {
+                    kernel.record_receipt(id, receipt)
+                }),
+                Closing::Reconcile => {
+                    ctx.call(Verb::Reconcile(id), None, |kernel| kernel.reconcile(id))
+                }
+            };
+            let state = match answered {
+                Ok(state) => state,
+                Err(error) => return classify(&error, false).map(Some),
+            };
+            if form == Form::Again {
+                self.again.insert(id);
+            }
+            changed_again(ctx, form == Form::Again, &target, before);
             let counter = match (form, verb) {
                 (Form::Again, _) => Some(witness::RECEIPT_AGAIN),
                 (Form::Close, Closing::RecordReceipt) => Some(witness::ROW_4_RECORD_RECEIPT),
                 (Form::Close, Closing::Reconcile) => Some(witness::ROW_4_RECONCILE),
                 (Form::Late, _) => None,
             };
-            if let Some(counter) = counter.filter(|_| state == Some(Confirmed)) {
+            if let Some(counter) = counter.filter(|_| state == Confirmed) {
                 ctx.count(counter);
             }
-            Ok(class)
+            Ok(None)
         })
     }
 
@@ -286,39 +313,11 @@ impl Host {
             let Err(error) = ctx.call(verb, None, |kernel| kernel.cancel_task(task)) else {
                 return Ok(None);
             };
+            let done = |held: &Task| held.state == TaskState::Done;
             class_after(ctx, &error, |snapshot| {
-                let state = snapshot.task(task).map(|held| held.state);
-                matches!(state, Some(TaskState::Done | TaskState::Cancelled))
+                snapshot.task(task).is_some_and(done)
             })
         })
-    }
-}
-
-/// Calls `verb` on `operation`, with `receipt` for `record_receipt`, and returns the state it answered or the
-/// class of its error. An `IllegalTransition` is a move where the operation stands `Confirmed` after the call.
-fn close(
-    ctx: &mut SlotContext,
-    verb: Closing,
-    operation: OperationId,
-    receipt: Receipt,
-) -> Result<(Option<OperationState>, Option<Class>), Failure> {
-    let answered = match verb {
-        Closing::RecordReceipt => ctx.call(Verb::RecordReceipt(operation), None, |kernel| {
-            kernel.record_receipt(operation, receipt)
-        }),
-        Closing::Reconcile => ctx.call(Verb::Reconcile(operation), None, |kernel| {
-            kernel.reconcile(operation)
-        }),
-    };
-    match answered {
-        Ok(state) => Ok((Some(state), None)),
-        Err(error) => {
-            let confirmed = |snapshot: &Snapshot| {
-                let held = snapshot.operation(operation);
-                held.is_some_and(|held| held.state == Confirmed)
-            };
-            Ok((None, class_after(ctx, &error, confirmed)?))
-        }
     }
 }
 
@@ -340,9 +339,7 @@ impl Role for Host {
 /// request made again with new bytes for a row that already has an operation, or a registration made again.
 pub struct Run {
     pub plan: Arc<TaskPlan>,
-    /// The count of intents this slot built, which gives each its own bytes.
-    sent: u64,
-    /// The rows, by plan ordinal and row, that this slot requested or registered again.
+    /// The rows, by plan ordinal and row, that this slot requested again.
     again: BTreeSet<(usize, usize)>,
 }
 
@@ -358,7 +355,6 @@ impl Run {
     pub const fn new(plan: Arc<TaskPlan>) -> Self {
         Self {
             plan,
-            sent: 0,
             again: BTreeSet::new(),
         }
     }
@@ -378,24 +374,8 @@ impl Run {
         })
     }
 
-    /// The bytes of an intent: the building worker's id, then the row and this slot's count of intents.
-    fn bytes(&mut self, ctx: &SlotContext, at: usize, row: usize) -> Vec<u8> {
-        self.sent = self.sent.wrapping_add(1);
-        let mut bytes = ctx.worker().to_bytes().to_vec();
-        bytes.extend(format!("t{at}r{row}n{}", self.sent).into_bytes());
-        bytes
-    }
-
-    /// Whether the row's continuation goes ahead of its step: always where the plan says so, else by a draw.
-    fn ahead(&self, ctx: &mut SlotContext) -> bool {
-        let drawn = ctx.draw(2) == 0;
-        let ahead = self.plan.ahead || drawn;
-        ctx.decide(KIND_AHEAD, u64::from(ahead));
-        ahead
-    }
-
     /// The step for the first row whose event is not handled, once that event reads as bound to the lease's
-    /// task. Its wait or intent is named in the step also where it was stored ahead of it.
+    /// task. Its intent is named in the step also where it was stored ahead of it.
     fn step_row(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
         let Some(held) = self.held(ctx) else {
             return Ok(Did::Idle);
@@ -410,31 +390,36 @@ impl Run {
         }) else {
             return Ok(Did::Idle);
         };
-        let event = event.id;
         let to = match rows[row] {
             RowPlan::Effect(to) => to,
             RowPlan::Wait(wait) if waits::held_back(&held.view, (held.at, row), &wait) => {
                 return Ok(Did::Idle);
             }
             RowPlan::Wait(wait) => {
-                let ahead = held.view.wait(wait.correlation).is_none() && self.ahead(ctx);
-                let form = if ahead {
-                    Registration::Ahead
-                } else {
-                    Registration::Step(event)
+                let stored = held.view.wait(wait.correlation).is_some();
+                let step =
+                    !(self.plan.ahead && !stored) && !ctx.tried(Attempt("step", held.at, row));
+                let step = step.then_some((0, Registration::Step(event.id)));
+                let open = !stored && !ctx.tried(Attempt("register", held.at, row));
+                let ahead = open.then_some((1, Registration::Ahead));
+                let Some(form) = ctx.pick(KIND_AHEAD, step.into_iter().chain(ahead).collect())
+                else {
+                    return Ok(Did::Idle);
                 };
-                let (view, lease) = (&held.view, &held.lease);
-                return waits::register(ctx, view, lease, (held.at, row), wait, form);
+                return waits::register(ctx, &held.view, &held.lease, (held.at, row), wait, form);
             }
         };
-        let ahead = operation_at(&held.view, held.lease.task, to).is_none() && self.ahead(ctx);
-        let step = (!ahead).then_some(event);
+        let stored = operation_at(&held.view, held.lease.task, to).is_some();
+        let step = !(self.plan.ahead && !stored) && !ctx.tried(Attempt("step", held.at, row));
+        let step = step.then_some((0, Some(event.id)));
+        let ahead = (!stored && !ctx.tried(Attempt("request", held.at, row))).then_some((1, None));
+        let Some(step) = ctx.pick(KIND_AHEAD, step.into_iter().chain(ahead).collect()) else {
+            return Ok(Did::Idle);
+        };
         self.request(ctx, &held, row, to, step)
     }
 
     /// `request_effect` for the row, or with `step` the step that handles that event and carries the intent.
-    /// A request made again counts `row3.again` where the row had an operation, and a request by a lease
-    /// granted after the row's operation was created counts `row3.successor`.
     fn request(
         &mut self,
         ctx: &mut SlotContext,
@@ -444,17 +429,22 @@ impl Run {
         step: Option<EventId>,
     ) -> Result<Did, Failure> {
         let stored = operation_at(&held.view, held.lease.task, to);
-        let successor = succeeds(ctx, stored, &held.lease);
-        let (again, named) = (
-            stored.is_some() && step.is_none(),
-            stored.is_some() && step.is_some(),
-        );
-        let effect = request(to, self.bytes(ctx, held.at, row));
-        let task = held.lease.task;
-        let was = step.is_none() && not_running(task)(&held.view);
+        let payload = stored.and_then(|held| payload(ctx, held));
+        let id = ctx.worker().to_bytes();
+        let own = |mark: &str| [&id[..], format!("t{}r{row}{mark}", held.at).as_bytes()].concat();
+        let ours = [own(""), own("a")];
+        let again = stored.is_some() && step.is_none();
+        let named = stored.is_some() && step.is_some();
+        let bytes = match payload.as_ref() {
+            Some(bytes) if again => ours[usize::from(*bytes == ours[0])].clone(),
+            Some(bytes) if ours.contains(bytes) => bytes.clone(),
+            _ => ours[0].clone(),
+        };
+        let successor = payload.as_ref().is_some_and(|bytes| succeeds(bytes, &ours));
+        let effect = request(to, bytes);
+        let (task, before) = (held.lease.task, stored.map(|held| held.payload_hash));
         let name = if step.is_some() { "step" } else { "request" };
         attempt(ctx, Attempt(name, held.at, row), |ctx| {
-            let before = ctx.stamp();
             let answer = match step {
                 Some(event) => {
                     let step = Step::new(vec![event], Vec::new(), vec![effect], StepEnd::Continue);
@@ -471,7 +461,14 @@ impl Run {
             };
             match answer {
                 Some(Ok(())) => {
-                    changed_again(ctx, again, before);
+                    if again {
+                        self.again.insert((held.at, row));
+                        let now = ctx.world().snapshot();
+                        let after = operation_at(&now, task, to).map(|held| &held.payload_hash);
+                        if after != before.as_ref() {
+                            ctx.changed(Word::Duplicate);
+                        }
+                    }
                     let counters = [
                         (again, witness::ROW_3_AGAIN),
                         (successor, witness::ROW_3_SUCCESSOR),
@@ -482,15 +479,13 @@ impl Run {
                     }
                     Ok(None)
                 }
-                Some(Err(error)) => class_after(ctx, &error, |view| was || not_running(task)(view)),
+                Some(Err(error)) => class_after(ctx, &error, not_running(task)),
                 None => Ok(None),
             }
         })
     }
 
-    /// `dispatch` of the first stepped effect row whose operation is `Intended` or `Dispatched`. An operation of
-    /// a task that the plan cancels goes to `dispatch` only while its write is not held, so the host's closing
-    /// verb settles a held write.
+    /// While the write is held, `dispatch` skips the operation if the plan cancels its task.
     fn dispatch(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
         let Some(held) = self.held(ctx) else {
             return Ok(Did::Idle);
@@ -516,58 +511,57 @@ impl Run {
         let Some((key, operation)) = ctx.pick(KIND_DISPATCH, candidates) else {
             return Ok(Did::Idle);
         };
-        let task = held.lease.task;
         attempt(ctx, key, |ctx| {
             let sent = fenced(ctx, Verb::Dispatch(operation), |kernel, lease| {
                 kernel.dispatch(lease, operation)
             });
-            let Some(Err(error)) = sent else {
-                return Ok(None);
-            };
-            class_after(ctx, &error, |snapshot| {
-                let state = snapshot.operation(operation).map(|held| held.state);
-                let open = matches!(state, Some(Intended | Dispatched));
-                not_running(task)(snapshot) || !open
-            })
+            let error = sent.and_then(Result::err);
+            error.map(|error| classify(&error, false)).transpose()
         })
     }
 
-    /// A request or a registration made again, once for each row, where the run enables `duplicate`.
+    /// A request made again, once for each row, where the run enables `duplicate`.
     fn again(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
-        let held = ctx
-            .enabled(Word::Duplicate)
-            .then(|| self.held(ctx))
-            .flatten();
-        let Some(held) = held else {
+        let held = ctx.enabled(Word::Duplicate).then(|| self.held(ctx));
+        let Some(held) = held.flatten() else {
             return Ok(Did::Idle);
         };
         let mut candidates = Vec::new();
         for (row, kind) in self.plan.tasks[held.at].rows.iter().enumerate() {
-            let stored = match kind {
-                RowPlan::Effect(to) => operation_at(&held.view, held.lease.task, *to).is_some(),
-                RowPlan::Wait(wait) => held
-                    .view
-                    .wait(wait.correlation)
-                    .is_some_and(|stored| stored.task == held.lease.task),
+            let (stored, key) = match kind {
+                RowPlan::Effect(to) => (
+                    operation_at(&held.view, held.lease.task, *to).is_some(),
+                    "request",
+                ),
+                RowPlan::Wait(wait) => {
+                    let mine = held
+                        .view
+                        .wait(wait.correlation)
+                        .filter(|stored| stored.task == held.lease.task);
+                    (mine.is_some(), "again")
+                }
             };
-            if stored && !self.again.contains(&(held.at, row)) {
+            let open = !ctx.tried(Attempt(key, held.at, row));
+            if stored && open && !self.again.contains(&(held.at, row)) {
                 candidates.push((row, (row, *kind)));
             }
         }
         let Some((row, kind)) = ctx.pick(KIND_AGAIN, candidates) else {
             return Ok(Did::Idle);
         };
-        self.again.insert((held.at, row));
         match kind {
             RowPlan::Effect(to) => self.request(ctx, &held, row, to, None),
-            RowPlan::Wait(wait) => waits::register(
-                ctx,
-                &held.view,
-                &held.lease,
-                (held.at, row),
-                wait,
-                Registration::Again,
-            ),
+            RowPlan::Wait(wait) => {
+                self.again.insert((held.at, row));
+                waits::register(
+                    ctx,
+                    &held.view,
+                    &held.lease,
+                    (held.at, row),
+                    wait,
+                    Registration::Again,
+                )
+            }
         }
     }
 
@@ -583,16 +577,20 @@ impl Run {
 
     fn finish(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
         let did = finish(ctx, &self.plan.expected)?;
+        if did == Did::Idle {
+            return Ok(did);
+        }
         let snapshot = ctx.world().snapshot();
         let goal = |at: usize| {
             let held = task_of(&snapshot, &self.plan.expected.tasks[at]);
             let done = held.filter(|held| held.state == TaskState::Done)?;
-            operation_at(&snapshot, done.id, 0).map(|operation| operation.id)
+            let operation = operation_at(&snapshot, done.id, 0)?;
+            (done.serves == Serves::Goal).then_some((done.compartment, operation.id))
         };
         let goals = (0..self.plan.tasks.len()).filter(|&at| self.plan.tasks[at].finding.is_none());
-        let goals: Vec<usize> = goals.collect();
-        let ids: Option<BTreeSet<OperationId>> = goals.iter().map(|&at| goal(at)).collect();
-        if did == Did::Acted && goals.len() == 2 && ids.is_some_and(|ids| ids.len() == 2) {
+        let pair: Option<Vec<_>> = goals.map(goal).collect();
+        let pair = pair.as_deref();
+        if pair.is_some_and(|pair| matches!(pair, [one, two] if one.0 == two.0 && one.1 != two.1)) {
             ctx.count(witness::GOAL_PAIR);
         }
         Ok(did)

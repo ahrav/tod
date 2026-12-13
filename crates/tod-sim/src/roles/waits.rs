@@ -2,7 +2,7 @@
 //! timeout.
 
 use tod_core::predicates::Snapshot;
-use tod_core::records::{EventId, EventStatus, TaskId, Timestamp, WaitState};
+use tod_core::records::{EventId, EventStatus, Key, TaskId, Timestamp, WaitState};
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 use tod_kernel::KernelError;
 
@@ -11,7 +11,7 @@ use crate::plan_waits::{Arrives, WaitRow};
 use crate::ports::Verb;
 use crate::report::{Failure, FailureId, Word};
 use crate::roles::tasks::witness::NAMED_STORED;
-use crate::roles::tasks::{changed_again, class_after, event_at, not_running};
+use crate::roles::tasks::{changed_again, class_after, event_at, not_running, version};
 use crate::roles::{Did, attempt, classify, fenced, step_verb};
 use crate::slot::{Attempt, Phase, SlotContext};
 
@@ -120,7 +120,8 @@ pub(crate) fn register(
         Registration::Again => "again",
     };
     attempt(ctx, Attempt(name, at, row), |ctx| {
-        let before = ctx.stamp();
+        let wait_key = Key::Wait(wait.correlation);
+        let before = version(ctx, &wait_key);
         let answer = if let Registration::Step(event) = form {
             let step = Step::new(vec![event], vec![request], Vec::new(), StepEnd::Continue);
             fenced(ctx, step_verb(&step), |kernel, lease| {
@@ -135,7 +136,7 @@ pub(crate) fn register(
         };
         match answer {
             Some(Ok(())) => {
-                changed_again(ctx, form == Registration::Again, before);
+                changed_again(ctx, form == Registration::Again, &wait_key, before);
                 if found {
                     ctx.changed(Word::Reorder);
                 }

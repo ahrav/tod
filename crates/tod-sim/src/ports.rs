@@ -1,6 +1,6 @@
 //! A slot's port wrappers. For each fallible port call of a live slot, `Engine::before` selects the grant; a
 //! dead slot's wrappers answer fallible calls themselves, under `DEAD_SLOT_BOUND`. `Clock::now` and
-//! `Entropy::next_u128` call their adapters directly.
+//! `Entropy::next_u128` each count toward the run bound through `Engine::local` before calling their adapter.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -32,6 +32,9 @@ pub const DEAD_SLOT_BOUND: u64 = 64;
 pub const DEAD_SLOT_PANIC: &str = "a dead slot made a port call past the bound of 64";
 
 pub const ILLEGAL_GRANT: &str = "the engine granted a fault that Method::allows rules out";
+
+/// A `Clock::now` or `Entropy::next_u128` call that `Engine::local` refuses panics with this payload.
+pub const LOCAL_BOUND_PANIC: &str = "a clock or entropy call passed the run's bound";
 
 /// `slot_ports` panics when the slot number equals `Decision::NO_SLOT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -246,6 +249,11 @@ pub trait Engine: Send + Sync {
     fn start(&self, slot: SlotId, verb: &Verb, lease: Option<&Lease>);
 
     fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>);
+
+    /// For both live and dead slots, the wrapper calls `local` once per `Clock::now` or `Entropy::next_u128`
+    /// call. If `local` returns `true`, the wrapper calls the adapter; if it returns `false`, the wrapper panics
+    /// with `LOCAL_BOUND_PANIC`.
+    fn local(&self, slot: SlotId) -> bool;
 }
 
 /// Takes `lock` with `try_lock` and recovers a poisoned lock.
@@ -307,6 +315,12 @@ impl Gate {
 
     fn after(&self, call: &Call, outcome: &Outcome) {
         self.engine.after(self.slot, call, outcome);
+    }
+
+    fn local(&self) {
+        if !self.engine.local(self.slot) {
+            std::panic::panic_any(LOCAL_BOUND_PANIC);
+        }
     }
 
     fn pass<T>(
@@ -450,12 +464,14 @@ impl BlobStore for Wrapper<dyn BlobStore> {
 
 impl Clock for Wrapper<dyn Clock> {
     fn now(&self) -> Timestamp {
+        self.gate.local();
         self.inner.now()
     }
 }
 
 impl Entropy for Wrapper<dyn Entropy> {
     fn next_u128(&self) -> u128 {
+        self.gate.local();
         self.inner.next_u128()
     }
 }
@@ -559,7 +575,8 @@ pub(crate) mod scripted {
         /// `after` holds this lock while a watcher runs and while it drops its handle of the watcher, and `before`
         /// takes it first, so a wrapper call that reaches `before` from a watcher, or from the `Drop` of what a
         /// released watcher or a step it released captured, panics before it takes an ordinal, a step or a
-        /// grant. Calls on dead slots, clock calls and entropy calls bypass the engine.
+        /// grant. A dead slot's fallible calls end in its gate, and each `Clock::now` or `Entropy::next_u128`
+        /// call reaches `local`, which answers `true`.
         active: Mutex<()>,
     }
 
@@ -717,6 +734,10 @@ pub(crate) mod scripted {
 
         fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>) {
             self.record(Seen::End(slot, verb.clone(), probe.cloned()));
+        }
+
+        fn local(&self, _: SlotId) -> bool {
+            true
         }
     }
 }
@@ -1134,6 +1155,10 @@ mod tests {
         fn start(&self, _: SlotId, _: &Verb, _: Option<&Lease>) {}
 
         fn end(&self, _: SlotId, _: &Verb, _: Option<&Probe>) {}
+
+        fn local(&self, _: SlotId) -> bool {
+            true
+        }
     }
 
     /// The shared destination suite races two threads on each handle, which the scripted engine's locks

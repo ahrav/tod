@@ -20,7 +20,8 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   `PER_WAIT_ROW` (31) for each wait row and `PER_EFFECT_ROW` (20) for each effect row, or of `PER_ARRIVAL` (6) for
   each arrival, with `MIN_ARRIVALS` (2) arrivals at least on each source that receives one, where the expected
   work plans no task. The port calls that reach the engine's gate count, with each step that acted with no port
-  call; `Clock::now` and `Entropy::next_u128` reach no gate and count for nothing. The engine checks the count at
+  call; `Clock::now` and `Entropy::next_u128` reach no gate and count toward no phase bound, and the bound of the
+  next paragraph counts them. The engine checks the count at
   every gated call of the phase, before the call reaches its adapter, after every step, and after a role that
   idles before the step tries the next role: a run that reaches the bound fails with `liveness-bound`, and the
   call at the bound is answered with a crash, so it reaches no adapter and its slot is dead. The end conditions
@@ -33,7 +34,18 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   detail names the cap, and the call at the cap is answered with a crash. The list of failure ids stays closed.
   The workload plans of the `burst` and `tasks` scenarios keep the liveness bound at or under 600, so a run that
   keeps to both phase bounds never reaches the cap. The case `a_verb_that_keeps_calling_a_port_ends_the_run_at_its_cap`
-  runs it with the oracle on and off.
+  runs it with the oracle on and off. The run's `Clock::now` and `Entropy::next_u128` calls, of a live slot or a
+  dead one, count against `liveness::LOCAL_BOUND`, decision 14's figure of 1,200, on a counter of their own, by
+  the lead's ruling, which takes the change the decision panel's seats named on C6 of the liveness draft's second
+  round: each call reaches the engine through `Engine::local` ahead of its adapter, outside the fault gate, and
+  draws nothing from the fault plan or the schedule (decision 1); the call past the bound panics ahead of its
+  adapter, and the run fails with `liveness-bound`, whose detail names that bound, so a verb that loops on the
+  clock or the entropy port ends its run. The counter stands apart from the cap's, so a run within both phase
+  bounds still reaches neither: over the seeds 0 to 63 of each case of the crate's tests a run made at most 222
+  clock and entropy calls, 228 over every seed the tests run, and a run below the cap at most 1,110 port, clock
+  and entropy calls together. The case
+  `a_verb_that_calls_the_clock_or_the_entropy_port_in_a_loop_ends_its_run_at_the_bound` runs it with the oracle on
+  and off.
 - **What the bound's detail says.** A round changed a record version where a commit applied in it. The detail
   names the round in progress, cut by the bound, and the last completed round, `none` where no round completed.
   `yes` for the round in progress shows a run still writing at the bound: a constant is too small, and a later
