@@ -35,5 +35,19 @@ holds expects `Source` on both cursor rows. Two wrong adapters control the rule,
 ignores the page's cursor, and a read that drops a cursor that holds a stored failure. The suite's other rule
 functions keep their text.
 
+The rule function runs the stopped handle's rule, `stopped_handle_refuses_commits`, once its cursors stand, so the
+stopped handle has refused commits before its first read of `Source`; the call leaves the end of `conformance_indexed`
+for that place. The stopped handle then pages every cursor before the other handle commits the new cursor and again
+after it. The three puts of a changed cursor each change one field of its last version: its position, then its check,
+then its failure alone, as a stored intake failure does. After each put, the live and the stopped handle each read the
+page that starts at the changed cursor before any walk, the first reader alternating between them, so no sizing scan
+of a long walk refreshes a row before it is judged; the stopped handle then walks every page at an intermediate limit
+and at the largest, the kernel's. Six more wrong adapters control these checks, each caught under a text of its own: a
+live read that keeps each row until a scan, a live read that loses a change of a cursor's failure alone, a stopped
+read that keeps each row, a stopped read that ends at its first page, one that ends at its first page at the largest
+limit, and one that keeps each page's keys from its first refused commit. The wrong adapter that loses the stopped
+handle's new reads leaves `Source` as it stands, so the comparison of every read catches it under its own text, and
+the four `Source` comparisons of the stopped handle carry texts that hold none of that comparison's text.
+
 This extends "The record store has four indexed reads" and "Two general indexed reads and eight index entries", the
 decisions on index entries.
