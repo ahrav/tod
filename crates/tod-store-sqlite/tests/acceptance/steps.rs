@@ -32,9 +32,7 @@ const CASE: &str = "step_commits_with_resume_state";
 pub const TEST: &str = "acceptance::p1::step_commits_with_resume_state::kills_at_three_sites";
 /// The time every fixture record carries and every id is minted at.
 const AT: u64 = 1_700_000_000_000;
-/// A child that plans step `p` starts its host clock at `WRITER_CLOCK + 10_000 * p`, past every fixture time, and
-/// the clock steps by one millisecond per call.
-const WRITER_CLOCK: u64 = AT + 1_000_000;
+const FIRST_WRITER_CLOCK: u64 = AT + 1_000_000;
 /// The reading parent's host clock, below every reading of a writer.
 const READER_CLOCK: u64 = 1;
 const SITES: [u8; 3] = [1, 2, 3];
@@ -538,14 +536,17 @@ fn open_pass(dir: &Path, clock: &HostClock) -> Connection {
 /// and the child sends the count with each acknowledgement.
 fn child(role: &str, seed: u64) -> ! {
     let words: Vec<&str> = role.split(' ').collect();
-    let [_, site, planned] = words[..] else {
-        panic!("a step child's role names a site and a step: {role}");
+    let (site, planned, start) = match words[..] {
+        ["step", site, "1"] => (site, "1", FIRST_WRITER_CLOCK),
+        ["step", site, planned, start] => {
+            (site, planned, start.parse().expect("a writer clock start"))
+        }
+        _ => panic!("invalid step child role: {role}"),
     };
     let site: u8 = site.parse().expect("a site number");
     let planned: usize = planned.parse().expect("a step number");
     let plan = Plan::draw(seed);
     let dir = pass_dir(&harness::child_dir(), site);
-    let start = WRITER_CLOCK + 10_000 * u64::try_from(planned).expect("a small step");
     let next = Arc::new(AtomicU64::new(start));
     let ticks = Arc::clone(&next);
     let clock: HostClock =
@@ -593,8 +594,6 @@ fn child(role: &str, seed: u64) -> ! {
         let before = next.load(Ordering::SeqCst);
         let reading = store.now().expect("a reading").as_millis();
         let after = next.load(Ordering::SeqCst);
-        // The start of this child's clock lies above every stored mark while `now` takes fewer than 10,000 host
-        // samples per call, so the host term is the greatest of the three. The parent's reopens check the mark.
         assert!(after > before, "step {step}: now calls the host clock");
         assert_eq!(
             reading,
@@ -720,7 +719,16 @@ pub fn case() {
         let dir = pass_dir(&case, site);
         let mut heard = Heard::default();
         for planned in 1..=steps {
-            let child = Child::spawn(TEST, &format!("step {site} {planned}"), seed, &case);
+            let role = match heard.acked {
+                None => format!("step {site} {planned}"),
+                Some(applied) => {
+                    let start = heard.readings[&applied]
+                        .checked_add(1)
+                        .expect("a later writer time");
+                    format!("step {site} {planned} {start}")
+                }
+            };
+            let child = Child::spawn(TEST, &role, seed, &case);
             reached += heard.until_site(&child, site, planned, harness::SITE_DEADLINE);
             let name = format!("site {site} of step {planned}");
             killed += child.kill(&name);
