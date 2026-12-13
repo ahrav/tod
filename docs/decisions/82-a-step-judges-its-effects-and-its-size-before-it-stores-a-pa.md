@@ -38,4 +38,8 @@ a step at three below with the earlier effect's payload unstored.
 The case `step_past_the_transaction_bound_stores_no_payload` of `crates/tod-kernel/tests/acceptance_p5_loop.rs` relays
 a continuing step of 62 new effects, which commits 64 entries, and one of 63. The second is answered as the refusal
 invalid with `TooLarge` in `Turn::refused`: no record changes, the worker's blob store takes no `put` call and holds
-none of the step's payloads.
+none of the step's payloads. Three further legs hold the count's other terms: a step of 61 new effects that marks an
+event fills the bound and commits, one of 62 that marks an event is refused with no payload stored, and one of 62
+beside a reworded effect that was sent commits, since an operation past `Intended` adds no entry. The legs answer two
+mutants of the count that a mutation run over this change's lines left alive: one counted an operation past
+`Intended`, and one subtracted the marked events.
