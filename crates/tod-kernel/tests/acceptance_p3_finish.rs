@@ -2681,7 +2681,7 @@ mod acceptance {
             completed_by(&fx, id, correlation, task);
         }
 
-        /// After the refused look, `settle_wait` can still settle the pending wait in one applied commit.
+        /// After the lease fence rejects the look, `settle_wait` settles the pending wait in one applied commit.
         fn host_settles_unfenced(fx: &Fx, correlation: CorrelationId, id: EventId, key: &str) {
             let (host, watched) = fx.hooked();
             let settling = Arc::new(Mutex::new(vec![]));
@@ -2703,8 +2703,8 @@ mod acceptance {
             );
         }
 
-        /// If another worker claims the lease before the reads or at the look's commit, the look writes nothing for
-        /// either a step or a registration.
+        /// If another worker claims the task before the look's reads or at its commit, the look preserves the stored
+        /// state for both steps and registrations.
         #[test]
         fn a_look_under_a_lost_lease_writes_nothing() {
             let n = Stream::new(tod_seed(), LOST).between(0, u64::from(u32::MAX));

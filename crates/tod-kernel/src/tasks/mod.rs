@@ -274,8 +274,8 @@ impl Kernel {
     /// A pending event that already carries the correlation id completes the wait in the registering commit
     /// and is marked handled there, so an early completion stays observable until then. A wait this call stores
     /// `Open` takes one further look for a completion after the commit, under the fence of `lease`.
-    /// The call returns the state that look settles or finds, or `Open` where the look's read or commit fails.
-    /// If the lease fence rejects the settlement commit, the transaction aborts and `register_wait` returns `Open`.
+    /// The call returns the state that look settles or finds, or `Open` where the look finds no completion or
+    /// its read or commit fails.
     /// After a restart, the lease's task recovers its wait's state by registering the same `correlation_id` again.
     pub fn register_wait(
         &self,
@@ -358,7 +358,8 @@ impl Kernel {
     }
 
     /// When `completion_of` finds a completion, `settle_under` guards the settlement commit with the lease fence.
-    /// `look_again` returns the settlement state on success and `Open` on a read or commit failure.
+    /// `look_again` returns the settlement state on success, and `Open` where `completion_of` finds no completion
+    /// or the read or the commit fails.
     /// Lease loss aborts the settlement transaction.
     fn look_again(&self, lease: &Lease, wait: &Wait) -> WaitState {
         let Ok(Some((event, _))) = self.completion_of(wait, Reach::ToEnd) else {
