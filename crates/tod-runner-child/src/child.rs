@@ -162,6 +162,8 @@ pub(crate) fn end(
             }
         }
         let now = Instant::now();
+        #[cfg(test)]
+        let now = clock(pid).unwrap_or(now);
         if now >= grace_end {
             break;
         }
@@ -177,6 +179,8 @@ pub(crate) fn end(
     };
     loop {
         let now = Instant::now();
+        #[cfg(test)]
+        let now = clock(pid).unwrap_or(now);
         if now >= deadline {
             return (killed, Outcome::Late);
         }
@@ -264,6 +268,31 @@ thread_local! {
     /// Tests set `STOP_READ` to simulate `Status::Stopped` on the calling thread while preserving the child's wait
     /// status.
     pub(crate) static STOP_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// When `CLOCKS` contains `pid`, `end` uses the stored instant for both the `grace_end` and `deadline` checks.
+#[cfg(test)]
+static CLOCKS: std::sync::Mutex<std::collections::BTreeMap<u32, Instant>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn clock(pid: u32) -> Option<Instant> {
+    let clocks = CLOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    clocks.get(&pid).copied()
+}
+
+/// `set_clock(pid, None)` returns the end sequence of the child `pid` to the system clock.
+#[cfg(test)]
+pub(crate) fn set_clock(pid: u32, at: Option<Instant>) {
+    let mut clocks = CLOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match at {
+        Some(at) => clocks.insert(pid, at),
+        None => clocks.remove(&pid),
+    };
 }
 
 #[cfg(test)]

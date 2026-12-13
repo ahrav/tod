@@ -470,13 +470,14 @@ mod tests {
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::runner::{RunEnd, RunPoll};
 
-    use super::{Attempt, Run};
-    use crate::child::{self, Launch, REAP_BOUND};
+    use super::{Attempt, Run, Traced};
+    use crate::child::{self, END_BOUND, Launch, MAX_GRACE, REAP_BOUND};
     use crate::roles;
 
     const PACE: Duration = Duration::from_millis(1);
     /// `BOUND` paced waits span 20 seconds, the cases' hang guard.
     const BOUND: u32 = 20_000;
+    const OVERRUN: &str = "the killed child outlasted the end bound; the adapter finishes its reap";
 
     /// A run whose child keeps running after its input closes.
     fn lingering(grace: Duration) -> (Arc<Run>, u32) {
@@ -498,6 +499,17 @@ mod tests {
     fn counts(run: &Run) -> (u32, u32) {
         let state = run.lock();
         (state.attempts, state.kills)
+    }
+
+    #[track_caller]
+    fn attempt(run: &Run) -> Traced {
+        for _ in 0..BOUND {
+            if let Some(attempt) = run.trace().last() {
+                return *attempt;
+            }
+            thread::sleep(PACE);
+        }
+        panic!("no end attempt begins in {BOUND} paces");
     }
 
     #[test]
@@ -805,5 +817,86 @@ mod tests {
             .recv_timeout(Duration::from_secs(20))
             .expect("the stop returns inside the hang guard")
             .expect("the stop of a child that exits at its input's end");
+    }
+
+    #[test]
+    fn the_longest_grace_is_held_whole_and_its_attempt_ends_at_the_end_bound() {
+        let (run, pid) = lingering(MAX_GRACE);
+        child::set_clock(pid, Some(Instant::now()));
+        run.close(RunEnd::Stopped);
+        let (done, ended) = mpsc::channel();
+        let ending = Arc::clone(&run);
+        thread::spawn(move || {
+            let _ = done.send(ending.end(RunEnd::Stopped));
+        });
+        let begun = attempt(&run);
+        assert_eq!(
+            begun.grace_end - begun.begun,
+            Duration::from_millis(8_000),
+            "the attempt's grace is the launch's 8,000 ms: {begun:?}"
+        );
+        child::set_clock(pid, Some(begun.grace_end - PACE));
+        for _ in 0..20 {
+            thread::sleep(PACE);
+            assert!(
+                !roles::gone(pid) && !child::exited(pid) && ended.try_recv().is_err(),
+                "one millisecond short of 8,000 ms the child runs on unkilled and the attempt is at work"
+            );
+        }
+        child::set_clock(pid, Some(begun.grace_end));
+        let result = ended
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("the attempt returns once its clock reads the grace's end");
+        assert_eq!(
+            result,
+            Ok(()),
+            "at 8,000 ms the attempt kills and reaps the child"
+        );
+        assert!(
+            attempt(&run).killed.is_some() && counts(&run) == (1, 1),
+            "the attempt sent the run's one kill at its grace's end"
+        );
+        assert!(roles::gone(pid), "the attempt reaps the child");
+        child::set_clock(pid, None);
+
+        let (hand, handed) = mpsc::channel();
+        let run = Run::start(&roles::lingering(MAX_GRACE), hand).expect("the shell starts");
+        let pid = run.pid().expect("the run holds its child");
+        child::set_clock(pid, Some(Instant::now()));
+        run.close(RunEnd::Stopped);
+        run.preset(0, 1);
+        let (done, ended) = mpsc::channel();
+        let ending = Arc::clone(&run);
+        thread::spawn(move || {
+            let _ = done.send(ending.end(RunEnd::Stopped));
+        });
+        let begun = attempt(&run);
+        child::set_clock(pid, Some(begun.begun + END_BOUND - PACE));
+        for _ in 0..20 {
+            thread::sleep(PACE);
+            assert!(
+                ended.try_recv().is_err(),
+                "one millisecond short of 10,000 ms behind its start, the attempt of a child that stands is at work"
+            );
+        }
+        child::set_clock(pid, Some(begun.begun + END_BOUND));
+        let result = ended
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("the attempt returns once its clock reads 10,000 ms behind its start");
+        assert!(
+            matches!(&result, Err(error) if error.kind() == PortErrorKind::Unavailable
+                && error.detail() == OVERRUN),
+            "at 10,000 ms behind its start the attempt of the longest grace hands the standing child over: {result:?}"
+        );
+        let mut late = handed
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("the attempt hands the standing child over");
+        assert!(!late.kill, "the hand-over owes no kill");
+        let status = roles::guarded("the collection", move || {
+            late.child.kill().expect("the case kills the child");
+            late.child.wait().expect("the case collects the child")
+        });
+        assert_eq!(status.signal(), Some(9), "the case's kill ends the child");
+        child::set_clock(pid, None);
     }
 }

@@ -408,7 +408,21 @@ fn stop_holds_the_whole_grace(host: &Host) {
     let run = run_id(8);
     let report = host.started(run);
     host.checked(run, 2);
+    let pid = report.pid;
     let start = Instant::now();
+    let watch = std::thread::spawn(move || {
+        loop {
+            let entry = peer::stat(pid);
+            let seen = start.elapsed();
+            if seen > GRACE {
+                return None;
+            }
+            if !matches!(entry, Some((state, _, _)) if state != 'Z' && state != 'X') {
+                return Some(seen);
+            }
+            std::thread::sleep(PACE);
+        }
+    });
     let stopped = host.stop(run);
     let waited = start.elapsed();
     assert_eq!(
@@ -419,6 +433,11 @@ fn stop_holds_the_whole_grace(host: &Host) {
     assert!(
         waited >= GRACE,
         "stop returns no sooner than the grace of {GRACE:?}: it returned after {waited:?}"
+    );
+    assert_eq!(
+        watch.join().expect("the watch of the peer's entry returns"),
+        None,
+        "each read of the peer's entry that ends inside {GRACE:?} of the stop's start finds a live process, so no kill reaches the peer ahead of the grace's end"
     );
     assert!(
         peer::gone(report.pid),
