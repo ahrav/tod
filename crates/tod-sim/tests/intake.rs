@@ -743,6 +743,92 @@ mod binary {
         }
     }
 
+    /// A thread's blocking open of the FIFO for writing sleeps until an open for reading, and Linux wakes it inside
+    /// that open's system call.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[test]
+    fn a_writer_parked_on_the_seed_file_sleeps_through_a_refused_command_line() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        /// The test requires a Linux ABI that assigns `0o4000` to `O_NONBLOCK`.
+        const O_NONBLOCK: i32 = 0o4000;
+        let tmp = env!("CARGO_TARGET_TMPDIR");
+        let dir = format!("{tmp}/seed-audit-{}", std::process::id());
+        std::fs::create_dir(&dir).expect("a new scratch directory");
+        let fifo = format!("{dir}/seeds.fifo");
+        let made = Command::new("mkfifo").arg(&fifo).status();
+        if !made.as_ref().is_ok_and(|status| status.success()) {
+            std::fs::remove_dir(&dir).expect("remove the scratch directory");
+            panic!("mkfifo {fifo}: {made:?}");
+        }
+        let audits = [["--case", "binary::absent"], ["--sed", "1"]].map(|tail| {
+            let returned = Arc::new(AtomicBool::new(false));
+            let (path, flag) = (fifo.clone(), Arc::clone(&returned));
+            let (task, told) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let _ = task.send(std::fs::read_link("/proc/thread-self"));
+                let opened = std::fs::OpenOptions::new().write(true).open(&path);
+                flag.store(true, Ordering::SeqCst);
+                opened.map(drop)
+            });
+            let task = told.recv().expect("the writer names its thread");
+            let task = task.expect("/proc/thread-self reads");
+            let stat = format!("/proc/{}/stat", task.display());
+            // In `stat` the state letter follows the thread's name, which ends at the last `)`.
+            let state = || {
+                let stat = std::fs::read_to_string(&stat).ok()?;
+                let (_, fields) = stat.rsplit_once(") ")?;
+                fields.bytes().next()
+            };
+            let asleep = || state() == Some(b'S') && !returned.load(Ordering::SeqCst);
+            while !asleep() {
+                assert!(
+                    state().is_some() && !returned.load(Ordering::SeqCst),
+                    "{tail:?}: the writer's open ended with no reader"
+                );
+                std::thread::yield_now();
+            }
+            let ran = driven(&list(), &["--seeds", fifo.as_str(), tail[0], tail[1]]);
+            let parked = asleep();
+            let mut reader = std::fs::OpenOptions::new();
+            drop(reader.read(true).custom_flags(O_NONBLOCK).open(&fifo));
+            let woken = !asleep();
+            let opened = writer.join().expect("the writer's thread returns");
+            (tail, parked, woken, opened.is_ok(), ran)
+        });
+        std::fs::remove_file(&fifo).expect("remove the FIFO");
+        std::fs::remove_dir(&dir).expect("remove the scratch directory");
+        let expected = [
+            "tod-sim: no case of the list is named binary::absent\n",
+            "tod-sim: unknown argument --sed\n",
+        ];
+        for ((tail, parked, woken, opened, (status, out)), expected) in
+            audits.into_iter().zip(expected)
+        {
+            assert!(
+                parked,
+                "{tail:?}: the seed file was opened: its writer woke"
+            );
+            assert!(
+                woken && opened,
+                "{tail:?}: the test's open for reading, closed at once, wakes the writer"
+            );
+            assert_eq!(status, 2, "{tail:?}");
+            assert!(out.starts_with(expected), "{out}");
+        }
+    }
+
     /// The seed file is read after the flags and the case list are checked: a bad case name or flag beside an
     /// absent file is refused for itself.
     #[test]
@@ -760,6 +846,22 @@ mod binary {
             out.starts_with("tod-sim: unknown argument --sed\n"),
             "{out}"
         );
+        let file = fixture("order.txt");
+        let held = std::fs::read(&file).expect("the fixture reads");
+        let refused = [
+            (["--case", "binary::absent"], "no case of the list is named"),
+            (["--sed", "1"], "unknown argument --sed"),
+        ];
+        for (tail, reason) in refused {
+            let (status, out) = driven(&list(), &["--seeds", &file, tail[0], tail[1]]);
+            assert_eq!(status, 2, "{tail:?}");
+            assert!(out.starts_with(&format!("tod-sim: {reason}")), "{out}");
+            assert_eq!(
+                std::fs::read(&file).expect("the fixture reads"),
+                held,
+                "{tail:?}: the bytes of a seed file that parses"
+            );
+        }
     }
 
     /// A payload whose destructor panics.
