@@ -30,6 +30,9 @@ pub struct Push {
 
 pub struct Scenario {
     pub slots: Vec<Vec<Box<dyn Role>>>,
+    /// The workload plan's decisions, each a trace kind and its value, which the engine records as decisions of
+    /// the whole run ahead of the first fill.
+    pub decisions: Vec<(u16, u64)>,
     pub fixture: Fixture,
     pub arrivals: Vec<Push>,
     pub expected: ExpectedWork,

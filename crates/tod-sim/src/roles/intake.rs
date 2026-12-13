@@ -1,9 +1,13 @@
 //! The pump and probe role steps: `intake` and `intake_health`.
 
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
+use tod_core::ports::record_store::{Record, RecordStore};
+use tod_core::records::{Key, SourceId, Timestamp, WorkerId};
+
 use crate::ports::Verb;
-use crate::report::Failure;
+use crate::report::{Failure, Word};
 use crate::roles::{Did, Role, attempt, classify};
 use crate::slot::{Attempt, SlotContext};
 
@@ -11,6 +15,13 @@ use crate::slot::{Attempt, SlotContext};
 pub const PUMP: u16 = 0x0201;
 /// The decision kind of the pump's batch: the drawn batch size.
 pub const BATCH: u16 = 0x0202;
+/// The decision kind of the probe's pick: the candidate count and the chosen source's fixture ordinal.
+pub const PROBE: u16 = 0x0400;
+
+/// Row 8's witness: a judged probe with the store's time at the source's staleness bound and no failure stored.
+pub const ROW_8_AT_BOUND: &str = "row8.at_bound";
+/// Row 8's witness: a judged probe one millisecond past the source's staleness bound with no failure stored.
+pub const ROW_8_PAST_BOUND: &str = "row8.past_bound";
 
 /// `intake` on a source that is unread, unacknowledged or failed, for a batch size drawn from `batch`: at least
 /// 1 and at most the range's end, or 1 where the end is 0, and an inverted range takes its end. The pick of the
@@ -47,9 +58,93 @@ impl Role for Pump {
         ctx.decide(BATCH, u64::try_from(max).expect("a batch fits in u64"));
         attempt(ctx, key, |ctx| {
             let verb = Verb::Intake(source.clone());
-            let taken = ctx.call(verb, None, |kernel| kernel.intake(&source, max));
-            taken.err().map(|error| classify(&error, false)).transpose()
+            match ctx.call(verb, None, |kernel| kernel.intake(&source, max)) {
+                Ok(taken) => {
+                    if taken.duplicates > 0 {
+                        ctx.changed(Word::Duplicate);
+                    }
+                    Ok(None)
+                }
+                Err(error) => classify(&error, false).map(Some),
+            }
         })
+    }
+}
+
+/// `intake_health` on one of `sources`, fixture ordinals, where the run's count of applied commits or the
+/// store's time differs from what the slot's worker saw at its last probe of that source. The pick is recorded
+/// under `PROBE`. The step reads the count through the slot context, so it decides alike with the oracle on and
+/// off. For a judged probe of a source whose cursor holds no failure it counts `ROW_8_AT_BOUND` with the
+/// store's time at the staleness bound, the good check or the cursor's creation plus `stale_after_ms`, and
+/// `ROW_8_PAST_BOUND` one millisecond past it. A refill gives a fresh worker, which has probed nothing.
+pub struct Probe {
+    sources: Vec<usize>,
+    worker: Option<WorkerId>,
+    seen: BTreeMap<usize, (u64, Timestamp)>,
+}
+
+impl Probe {
+    #[must_use]
+    pub const fn new(sources: Vec<usize>) -> Self {
+        Self {
+            sources,
+            worker: None,
+            seen: BTreeMap::new(),
+        }
+    }
+}
+
+impl Role for Probe {
+    fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+        if self.worker != Some(ctx.worker()) {
+            self.worker = Some(ctx.worker());
+            self.seen.clear();
+        }
+        let now = (ctx.applied(), ctx.world().store_time());
+        let mut candidates = Vec::new();
+        for &ordinal in &self.sources {
+            if self.seen.get(&ordinal) != Some(&now) {
+                candidates.push((ordinal, ordinal));
+            }
+        }
+        let Some(ordinal) = ctx.pick(PROBE, candidates) else {
+            return Ok(Did::Idle);
+        };
+        self.seen.insert(ordinal, now);
+        let source = ctx.world().fixture().sources[ordinal].source.clone();
+        attempt(ctx, Attempt("probe", ordinal, 0), |ctx| {
+            match ctx.probe(&source) {
+                Ok((_, judged)) => {
+                    if judged {
+                        count_bound(ctx, &source);
+                    }
+                    Ok(None)
+                }
+                Err(error) => classify(&error, false).map(Some),
+            }
+        })
+    }
+}
+
+/// Counts row 8's witnesses for a judged probe of `source`, from its cursor as the store holds it after the
+/// probe, which moved neither the store nor its time.
+fn count_bound(ctx: &mut SlotContext, source: &SourceId) {
+    let key = Key::SourceCursor(source.clone());
+    let row = ctx.world().host().record_store().get(&key);
+    let row = row.expect("the in-memory store answers every read");
+    let Some(Record::SourceCursor(cursor)) = row.map(|row| row.record().clone()) else {
+        return;
+    };
+    if cursor.last_failure.is_some() {
+        return;
+    }
+    let since = cursor.checked_at.unwrap_or(cursor.created_at).as_millis();
+    let bound = since.checked_add(cursor.stale_after_ms);
+    let at = ctx.world().store_time().as_millis();
+    if bound == Some(at) {
+        ctx.count(ROW_8_AT_BOUND);
+    } else if bound.and_then(|bound| bound.checked_add(1)) == Some(at) {
+        ctx.count(ROW_8_PAST_BOUND);
     }
 }
 

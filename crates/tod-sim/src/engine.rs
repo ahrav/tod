@@ -62,6 +62,7 @@ pub mod witness {
     pub const APPLIED_UNAVAILABLE: &str = "fault.applied_unavailable";
     pub const CRASH_AFTER_COMMIT: &str = "fault.crash_after_commit";
     pub const FAILED_STORE_READ: &str = "fault.failed_store_read";
+    pub const FAILED_INTAKE_STORE_READ: &str = "fault.failed_store_read.intake";
     pub const FAILED_SOURCE_READ: &str = "fault.failed_source_read";
     pub const FAILED_ACK: &str = "fault.failed_ack";
     pub const ACK_AGAIN: &str = "fault.ack_again";
@@ -251,6 +252,7 @@ pub(crate) fn execute(
     eprintln!("tod-sim: case {case} seed {seed}");
     let Scenario {
         slots,
+        decisions,
         fixture,
         arrivals,
         expected,
@@ -263,7 +265,7 @@ pub(crate) fn execute(
     let liveness_bound = crate::liveness::bound(&expected, arrivals.len());
     let words = plan.enabled().clone();
     let n = slots.len();
-    let core = Core {
+    let mut core = Core {
         plan,
         report: Report::new(case, seed),
         phase: Phase::Fault,
@@ -289,6 +291,9 @@ pub(crate) fn execute(
         changes: 0,
         pushed: 0,
     };
+    for (kind, value) in decisions {
+        core.record(None, kind, value);
+    }
     let run = Arc::new(Run {
         core: Mutex::new(core),
         seats: Mutex::new(Vec::new()),
@@ -748,6 +753,10 @@ impl Run {
                 if method.port() == Port::RecordStore && method != Method::Commit =>
             {
                 core.count(witness::FAILED_STORE_READ);
+                let flight = core.flights.get(&slot);
+                if flight.is_some_and(|flight| matches!(flight.mark.verb, Verb::Intake(_))) {
+                    core.count(witness::FAILED_INTAKE_STORE_READ);
+                }
             }
             _ => {}
         }

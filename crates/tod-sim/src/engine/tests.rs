@@ -73,6 +73,7 @@ const fn profile(episodes: &'static [u8]) -> Profile {
 
 fn scenario(slots: Vec<Vec<Box<dyn Role>>>, arrivals: Vec<Push>) -> Scenario {
     Scenario {
+        decisions: Vec::new(),
         slots,
         fixture: fixture(),
         arrivals,
@@ -740,6 +741,7 @@ fn an_idle_liveness_round_moves_the_store_clock_past_each_nearest_instant_until_
         },
     ];
     let scenario = Scenario {
+        decisions: Vec::new(),
         profile: Profile {
             drawn_crashes: false,
             ..profile(&[])
