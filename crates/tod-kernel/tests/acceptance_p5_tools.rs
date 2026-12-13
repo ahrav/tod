@@ -2099,6 +2099,11 @@ fn question_case(label: &str) {
         again,
         Ok(SettleOutcome::AlreadySettled(WaitState::Completed))
     );
+    assert_eq!(
+        rig.event_status(event),
+        EventStatus::Handled,
+        "the late answer's event is handled"
+    );
     changed_event_and_cursor(&world, &before, event);
 
     let second = kernel.ask_person(&lease, ask(&other)).unwrap();
