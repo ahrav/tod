@@ -140,18 +140,20 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
 
 pub(crate) fn make_private_root(root: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(0o700).create(root) {
-        Ok(()) => {
-            let dir = File::open(root)?;
-            let (made, named) = (dir.metadata()?, fs::symlink_metadata(root)?);
-            if (made.dev(), made.ino()) != (named.dev(), named.ino()) {
-                return Err(ErrorKind::NotADirectory.into());
-            }
-            dir.set_permissions(Permissions::from_mode(0o700))?;
-        }
+        Ok(()) => restore_private(root)?,
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
     check_private_root(root).map(drop)
+}
+
+fn restore_private(root: &Path) -> io::Result<()> {
+    let dir = File::open(root)?;
+    let (made, named) = (dir.metadata()?, fs::symlink_metadata(root)?);
+    if !made.is_dir() || (made.dev(), made.ino()) != (named.dev(), named.ino()) {
+        return Err(ErrorKind::NotADirectory.into());
+    }
+    dir.set_permissions(Permissions::from_mode(0o700))
 }
 
 pub(crate) fn check_private_root(root: &Path) -> io::Result<Metadata> {
@@ -289,5 +291,62 @@ fn absent_is_removed(path: &Path, result: io::Result<()>) -> Result<(), Unremove
             Err(Unremoved(path.to_path_buf(), error.kind()))
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File, Permissions};
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+    use std::path::Path;
+
+    use super::{Scratch, restore_private};
+
+    fn scratch(case: &str) -> Scratch {
+        let binary = std::env::current_exe().expect("the test binary");
+        let root = binary
+            .ancestors()
+            .nth(3)
+            .expect("the target directory")
+            .join("tmp");
+        if let Err(error) = fs::create_dir(&root) {
+            assert_eq!(error.kind(), ErrorKind::AlreadyExists, "the scratch root");
+        }
+        Scratch::new(&root, &format!("stores-{case}")).expect("a new scratch directory")
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).expect("the name reads").mode() & 0o7777
+    }
+
+    #[test]
+    fn the_mode_is_set_only_on_a_directory() {
+        let case = scratch("restore");
+        let file = case.path().join("file");
+        File::create_new(&file)
+            .and_then(|mut made| made.write_all(b"a file"))
+            .expect("a regular file");
+        fs::set_permissions(&file, Permissions::from_mode(0o640)).expect("the mode is set");
+        let refused = restore_private(&file).map_err(|error| error.kind());
+        assert_eq!(
+            refused,
+            Err(ErrorKind::NotADirectory),
+            "a regular file is refused"
+        );
+        assert_eq!(mode(&file), 0o640, "the file keeps its mode");
+        let target = case.path().join("target");
+        std::fs::DirBuilder::new()
+            .mode(0o750)
+            .create(&target)
+            .expect("a directory");
+        fs::set_permissions(&target, Permissions::from_mode(0o750)).expect("the mode is set");
+        let link = case.path().join("link");
+        symlink(&target, &link).expect("a link to the directory");
+        let refused = restore_private(&link).map_err(|error| error.kind());
+        assert_eq!(refused, Err(ErrorKind::NotADirectory), "a link is refused");
+        assert_eq!(mode(&target), 0o750, "the link's target keeps its mode");
+        case.remove(&[file, link], &[target, case.path().to_path_buf()])
+            .expect("the case's names are removed");
     }
 }
