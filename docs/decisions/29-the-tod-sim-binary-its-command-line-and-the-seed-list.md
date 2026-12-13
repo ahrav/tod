@@ -31,16 +31,22 @@ that refuses writes changes neither a run's verdict nor the binary's exit status
 
 **The seed list.** `sim/seeds.txt` holds one decimal seed a line, then `#` and what the seed found. Blank lines
 and lines that start with `#`, after leading white space, are skipped. For a failed seed the comment names its
-case, its failure id and the short commit it failed on; for a starter seed, its cohort (`seed % 8`) and its
-episode digit (`(seed / 8) % 8`). A line ends at `\n` or `\r\n`. `cli::parse_seeds` refuses a line that holds a
+case or its test, its failure id and the short commit it failed on; for a starter seed, its cohort (`seed % 8`)
+and its episode digit (`(seed / 8) % 8`). A line ends at `\n` or `\r\n`. `cli::parse_seeds` refuses a line that holds a
 control character other than a tab, or a line or paragraph separator, such as a bare carriage return that would
 hide a seed inside a comment; a line with no comment or an empty one, a negative value, a value past 64 bits and
 a value that is not decimal digits, each with the line's number and its text, its control characters escaped;
-and a list that holds no seed. The list holds the seeds that failed on a case the binary lists, ahead of the
+and a list that holds no seed.
+
+The list starts with every seed that failed while the increment was built: a seed that failed on a case the
+binary lists, and each seed that the text of the pull requests of U1, U3, U4, U6 and U7 names as failed, and of
+U9 where it merged first. A unit that lands behind this one enters its own. Behind the failed seeds stand the
 eight starter seeds 0, 9, 18, 27, 36, 45, 54 and 63, which stand in the list always, so that the gate's seed run
-reaches every cohort and every episode digit on every commit. A seed that failed in another unit's own test
-stays in that unit's pull request's text. No seed failed on a listed case while this unit was built, so the
-list holds the starter seeds alone.
+reaches every cohort and every episode digit on every commit. Under a seed that failed in a unit's own test the
+binary runs its listed cases, each on its own schedule for that seed, and the test that found the failure holds
+the seed and stays that failure's replay. No seed failed on a listed case while this unit was built. The texts
+of pull requests 128, 129 and 130 (U7) name seven seeds, each failed in an engine test that the seed's line
+names: 177, 17, 1, 3, 6, 7 and 1497. The texts of the pull requests of U1, U3, U4 and U6 name none.
 
 **The graded file.** `tests/intake.rs` holds `mod sim { mod i1, mod i5 }`, `mod acceptance { mod p10 }`,
 `mod witness` and `mod binary`. Each graded case calls `report::run_case` with the test's own libtest path and
