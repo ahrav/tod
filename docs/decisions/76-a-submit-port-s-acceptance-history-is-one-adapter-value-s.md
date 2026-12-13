@@ -24,7 +24,12 @@ The helper holds four rules that the submit suite owes every adapter, beside its
    every id the helper accepted before it, so on a fresh adapter value an adapter that answers `Duplicate`
    below its lowest accepted id fails here; a unit case runs the helper over such an adapter and observes the
    overlap rule's failure. The first three draws exercise the interior of the accepted range, and this id its
-   lower edge.
+   lower edge. No committed control observes the removal of the barrier's wait while the start gate of
+   `released_together` stays: in a deletion run with the wait taken out, the 525 cases of the core's package
+   passed once and the runner's 30 cases passed 50 of 50 runs, and an adapter of two locks with no hold point
+   failed the rule in 0 to 6 of 2,000 trials where it failed in 29 to 51 with the wait (three runs each on one
+   aarch64 host of 32 cores), so the wait raises the chance that a wrong adapter's callers overlap and no case
+   fails without it.
 4. Reach: one adapter value, as above.
 
 Unit cases also run rules 1 and 2 over an adapter that keeps a high watermark and one that keys an id by its
