@@ -19,6 +19,7 @@ const DIRECT: &str = "a_launch_runs_its_program_with_no_shell";
 const QUIET: &str = "the_adapter_writes_nothing_on_its_hosts_output";
 const HOST_DONE: i32 = 7;
 const WITNESS: &str = "TOD_RUNNER_CHILD_WITNESS";
+const NO_CASE_LINE: &str = "--quiet";
 /// `SHELL_WORDS` tests whether `Launch` preserves argument boundaries and passes shell metacharacters literally.
 const SHELL_WORDS: [&str; 3] = [
     "",
@@ -62,6 +63,7 @@ fn a_launch_runs_its_program_with_no_shell() {
     let exe = std::env::current_exe().expect("the test binary's path");
     let mut args = vec![OsString::from(DIRECT)];
     args.extend(peer::FLAGS.map(OsString::from));
+    args.push(OsString::from(NO_CASE_LINE));
     args.extend(SHELL_WORDS.map(OsString::from));
     let launch = args
         .iter()
