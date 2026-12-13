@@ -493,6 +493,7 @@ impl Host {
     }
 
     /// Polls `run` at `PACE` until a poll returns other than `Idle`, at most `IDLE_BOUND` idle polls.
+    #[track_caller]
     pub fn awaited(&self, run: CorrelationId) -> RunPoll {
         for _ in 0..IDLE_BOUND {
             match self.poll(run) {
@@ -505,6 +506,7 @@ impl Host {
     }
 
     /// Starts a run under `run` and returns the peer's report, request 1, with its reply delivered.
+    #[track_caller]
     pub fn started(&self, run: CorrelationId) -> Report {
         assert_eq!(self.submit(run), Ok(Submitted::New), "a fresh id is new");
         let report = Report::of(&self.awaited(run));
@@ -521,6 +523,7 @@ impl Host {
         report
     }
 
+    #[track_caller]
     pub fn checked(&self, run: CorrelationId, seq: u64) {
         assert_eq!(
             self.awaited(run),
