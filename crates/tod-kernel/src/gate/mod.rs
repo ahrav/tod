@@ -28,6 +28,8 @@ struct Served {
     record: Record,
     task: Task,
     version: u64,
+    /// Each scope the pass judged, with the store version the pass read for it.
+    chain: Vec<(Scope, u64)>,
 }
 
 /// A scope chain as the pause reads it: `paused` holds where the store's scope or a scope of the resolved chain
@@ -77,8 +79,21 @@ pub(crate) fn chain_reads(chain: &[(Scope, u64)], compartment: CompartmentId) ->
 /// `true` for a claim with `untrusted_origin` set that is not `Verified` and stands in a scope other than
 /// `reader`, the scope of the actor's task.
 fn flagged_elsewhere(record: &Record, reader: ScopeId) -> bool {
-    matches!(record, Record::Claim(claim)
-        if claim.untrusted_origin && claim.state != ClaimState::Verified && claim.scope != reader)
+    match record {
+        Record::Claim(claim) => {
+            claim.untrusted_origin && claim.state != ClaimState::Verified && claim.scope != reader
+        }
+        Record::Scope(_)
+        | Record::Event(_)
+        | Record::Task(_)
+        | Record::Wait(_)
+        | Record::Operation(_)
+        | Record::TraceEntry(_)
+        | Record::Subject(_)
+        | Record::Link(_)
+        | Record::SourceCursor(_)
+        | Record::Note(_) => false,
+    }
 }
 
 fn untrusted(record: &Record) -> bool {
@@ -141,7 +156,8 @@ impl Kernel {
     /// note, every cited record's compartment, with every citation path within `NOTE_CHAIN_DEPTH` citations.
     /// A claim with `untrusted_origin` set that is not `Verified` and stands in a scope other than the task's
     /// denies the read, as the requested row and as a cited one. A missing task, scope chain, requested row or
-    /// cited row denies the read. After a pass that admits or denies, `read` compares each recorded version
+    /// cited row denies the read. `read` returns `DENIED` if the task row fails `Task::is_well_formed`, before
+    /// it loads any other row. After a pass that admits or denies, `read` compares each recorded version
     /// with the store's current one, so the answer rests on rows that held their values at one instant; a
     /// mismatch starts a fresh pass.
     ///
@@ -152,6 +168,7 @@ impl Kernel {
     /// lease stops no fact commit. A conflict of that put starts a fresh pass, and after `ATTEMPTS` passes that
     /// meet a moved row or a conflict `read` returns `Contended`; any other failure of the put returns
     /// `Unavailable` and serves nothing.
+    /// The fact commit conflicts if any judged scope's version differs from the version the pass read.
     pub fn read(&self, actor: TaskId, key: &Key) -> Result<Record, KernelError> {
         let served = self.attempt(|| {
             let mut pass = Pass::default();
@@ -164,6 +181,7 @@ impl Kernel {
                 record,
                 mut task,
                 version,
+                chain,
             } = judged?;
             let facts = (
                 task.exposed || pass.exposed,
@@ -173,11 +191,13 @@ impl Kernel {
                 return Ok(Plan::Done(record));
             }
             (task.exposed, task.read_private) = facts;
-            let put = Transaction::new().put(Record::Task(task), Expect::Version(version));
+            let mut commit = Transaction::new();
+            for (scope, scope_version) in chain {
+                commit = commit.check(Key::Scope(scope.id), Expect::Version(scope_version));
+            }
+            let put = commit.put(Record::Task(task), Expect::Version(version));
             Ok(Plan::Commit(put, record))
         });
-        // The fact commit is the one commit of `read`, a single unfenced put, so a refusal of it other than a
-        // conflict is a failed store.
         match served {
             Err(KernelError::TooLarge) => Err(KernelError::Unavailable),
             other => other,
@@ -189,7 +209,9 @@ impl Kernel {
         let task = self.load::<Task>(&task_key)?;
         pass.rows
             .push((task_key, task.as_ref().map(|(_, version)| *version)));
-        let (task, version) = task.ok_or(DENIED)?;
+        let (task, version) = task
+            .filter(|(task, _)| task.is_well_formed())
+            .ok_or(DENIED)?;
         let chain = self
             .scope_chain(task.scope, &mut pass.rows)?
             .ok_or(DENIED)?;
@@ -206,6 +228,7 @@ impl Kernel {
             record,
             task,
             version,
+            chain,
         })
     }
 
