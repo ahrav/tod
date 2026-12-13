@@ -1189,15 +1189,61 @@ mod recovery {
             fs::read_dir(dir).expect("read the directory").count()
         }
 
+        fn mode(path: &Path) -> u32 {
+            let found = fs::symlink_metadata(path).expect("read the path");
+            found.permissions().mode() & 0o777
+        }
+
+        /// `measured` checks the driver's `recovery_throughput` record against the expected wire format.
+        fn measured(line: &str) -> Option<f64> {
+            let start = r#"tod-measure {"measure": "recovery_throughput", "value": "#;
+            let number = line.strip_prefix(start)?.strip_suffix('}')?;
+            json_number(number).then(|| number.parse().ok())?
+        }
+
+        fn json_number(text: &str) -> bool {
+            let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+            let rest = text.strip_prefix('-').unwrap_or(text);
+            let whole = digits(rest);
+            if whole == 0 || (whole > 1 && rest.starts_with('0')) {
+                return false;
+            }
+            let mut rest = &rest[whole..];
+            if let Some(fraction) = rest.strip_prefix('.') {
+                let places = digits(fraction);
+                if places == 0 {
+                    return false;
+                }
+                rest = &fraction[places..];
+            }
+            if let Some(exponent) = rest.strip_prefix(['e', 'E']) {
+                let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+                let places = digits(exponent);
+                if places == 0 {
+                    return false;
+                }
+                rest = &exponent[places..];
+            }
+            rest.is_empty()
+        }
+
+        #[test]
+        fn a_line_holds_its_value_as_a_json_number() {
+            for number in ["358.43", "32", "0.5", "-1", "1e3", "2.5E-2"] {
+                assert!(json_number(number), "{number}");
+            }
+            for number in ["+32", "032", ".5", "5.", "1e", "NaN", "inf", "3 2", ""] {
+                assert!(!json_number(number), "{number}");
+            }
+            let line = r#"tod-measure {"measure": "recovery_throughput", "value": +32}"#;
+            assert_eq!(measured(line), None);
+        }
+
         #[test]
         fn a_run_on_disk_gives_its_line_and_leaves_no_directory() {
             let case = case("fresh");
             let line = on_disk(&case).expect("the run on disk passes its checks");
-            let start = r#"tod-measure {"measure": "recovery_throughput", "value": "#;
-            let value = line
-                .strip_prefix(start)
-                .and_then(|rest| rest.strip_suffix('}'));
-            let value: f64 = value.and_then(|value| value.parse().ok()).expect(&line);
+            let value = measured(&line).expect(&line);
             assert!(value.is_finite() && value > 0.0, "{line}");
             fs::remove_dir(&case).expect("the run left its case's directory empty");
         }
@@ -1207,18 +1253,20 @@ mod recovery {
             let case = case("group-root");
             let root = case.join("root");
             made(&root);
-            fs::set_permissions(&root, Permissions::from_mode(0o770))
+            fs::set_permissions(&root, Permissions::from_mode(0o570))
                 .expect("open the root to its group");
 
             let error = on_disk(&root).expect_err("a root that a group can write");
             assert!(error.contains(&format!("{root:?}")), "{error}");
+            assert_eq!(
+                error,
+                format!("the scratch root {root:?}: permission denied"),
+                "the root check refuses the run"
+            );
             assert_eq!(entries(&root), 0, "the run made an entry under the root");
-            let mode = fs::symlink_metadata(&root)
-                .expect("read the root")
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o770, "the run changed the root's mode");
+            assert_eq!(mode(&root), 0o570, "the run changed the root's mode");
 
+            fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("close the root");
             fs::remove_dir(&root).expect("remove the root");
             fs::remove_dir(&case).expect("remove the case's directory");
         }
@@ -1228,13 +1276,35 @@ mod recovery {
             let case = case("linked-root");
             let (target, link) = (case.join("target"), case.join("link"));
             made(&target);
+            fs::set_permissions(&target, Permissions::from_mode(0o500)).expect("close the target");
             symlink(&target, &link).expect("make the link");
 
             let error = on_disk(&link).expect_err("a root that is a link");
             assert!(error.contains(&format!("{link:?}")), "{error}");
+            assert_eq!(
+                error,
+                format!("the scratch root {link:?}: not a directory"),
+                "the root check refuses the run"
+            );
+            let found = fs::symlink_metadata(&link).expect("read the link");
+            assert!(
+                found.file_type().is_symlink(),
+                "the link's name holds {found:?}"
+            );
+            assert_eq!(
+                fs::read_link(&link).expect("read the link's target"),
+                target
+            );
+            assert!(
+                fs::symlink_metadata(&target)
+                    .expect("read the target")
+                    .is_dir()
+            );
             assert_eq!(entries(&target), 0, "the run made an entry behind the link");
+            assert_eq!(mode(&target), 0o500, "the run changed the target's mode");
 
             fs::remove_file(&link).expect("remove the link");
+            fs::set_permissions(&target, Permissions::from_mode(0o700)).expect("open the target");
             fs::remove_dir(&target).expect("remove the link's target");
             fs::remove_dir(&case).expect("remove the case's directory");
         }

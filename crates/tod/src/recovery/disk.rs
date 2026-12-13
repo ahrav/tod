@@ -280,38 +280,121 @@ mod tests {
     #[test]
     fn run_names_differ_by_time_and_process() {
         let case = scratch("names");
+        let now = || {
+            let since = SystemTime::now().duration_since(UNIX_EPOCH);
+            since.expect("a clock past the epoch").as_nanos()
+        };
         let mut names = Vec::new();
         for _ in 0..2 {
+            let before = now();
+            let mut name = None;
             let error = run_in(&case, |run| {
-                names.push(run.file_name().expect("a run's name").to_owned());
+                name = Some(run.file_name().expect("a run's name").to_owned());
                 (None, Err("the driver failed".into()))
             });
             assert_eq!(error, Err("the driver failed".into()));
+            names.push((before, name.expect("the run took a name"), now()));
         }
-        assert_ne!(names[0], names[1]);
+        assert_ne!(names[0].1, names[1].1);
         let start = format!("{MEASURE}-{}-", std::process::id());
-        for name in &names {
+        for (before, name, after) in &names {
             let name = name.to_str().expect("a run's name in UTF-8");
             let rest = name.strip_prefix(&start).expect(name);
             let (nanos, count) = rest.split_once('-').expect(name);
             assert!(nanos.parse::<u128>().is_ok(), "{name}");
             assert!(count.parse::<u64>().is_ok(), "{name}");
+            let nanos: u128 = nanos.parse().expect(name);
+            assert!(
+                (*before..=*after).contains(&nanos),
+                "{name}: the time field stands outside the readings {before} and {after}"
+            );
         }
         fs::remove_dir(&case).expect("the runs left their case's directory empty");
+    }
+
+    /// `measured` checks the driver's `recovery_throughput` record against the expected wire format.
+    fn measured(line: &str) -> Option<f64> {
+        let start = format!(r#"tod-measure {{"measure": "{MEASURE}", "value": "#);
+        let number = line.strip_prefix(&start)?.strip_suffix('}')?;
+        json_number(number).then(|| number.parse().ok())?
+    }
+
+    fn json_number(text: &str) -> bool {
+        let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+        let rest = text.strip_prefix('-').unwrap_or(text);
+        let whole = digits(rest);
+        if whole == 0 || (whole > 1 && rest.starts_with('0')) {
+            return false;
+        }
+        let mut rest = &rest[whole..];
+        if let Some(fraction) = rest.strip_prefix('.') {
+            let places = digits(fraction);
+            if places == 0 {
+                return false;
+            }
+            rest = &fraction[places..];
+        }
+        if let Some(exponent) = rest.strip_prefix(['e', 'E']) {
+            let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+            let places = digits(exponent);
+            if places == 0 {
+                return false;
+            }
+            rest = &exponent[places..];
+        }
+        rest.is_empty()
+    }
+
+    #[test]
+    fn the_bench_prints_the_value_its_drain_measured() {
+        let case = scratch("measure");
+        let mut seen = None;
+        let run = run_in(&case, |run| {
+            let (made, drained) = super::store_in(run);
+            seen = drained.as_ref().ok().copied();
+            (made, drained)
+        });
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let status = report(run, &mut out, &mut err);
+        let err = String::from_utf8_lossy(&err);
+        assert_eq!(status, ExitCode::SUCCESS, "{err}");
+        let out = String::from_utf8(out).expect("the line in UTF-8");
+        let line = out.strip_suffix('\n').filter(|line| !line.contains('\n'));
+        let line = line.expect(&out);
+        let value = measured(line).expect(line);
+        let drained = seen.expect("the drain passed its checks");
+        let own = drained.items as f64 / drained.elapsed.as_secs_f64();
+        assert_eq!(
+            value.to_bits(),
+            own.to_bits(),
+            "{line} against {} items in {:?}",
+            drained.items,
+            drained.elapsed
+        );
+        assert!(value.is_finite() && value > 0.0, "{line}");
+        fs::remove_dir(&case).expect("the run left its case's directory empty");
     }
 
     #[test]
     fn a_restrictive_umask_allows_the_sqlite_drain() {
         const CHILD: &str = "TOD_RECOVERY_UMASK_CHILD";
-        if std::env::var_os(CHILD).as_deref() == Some("1".as_ref()) {
-            let line = run_in(Path::new("."), |run| {
-                let mode = fs::metadata(run).unwrap().permissions().mode();
-                assert_eq!(mode & 0o777, 0o700);
-                super::store_in(run)
-            })
-            .expect("run the SQLite drain under umask 0777");
-            println!("{line}");
-            return;
+        // The `spawned by <pid>` marker identifies the test child only when `<pid>` matches its parent PID.
+        let spawned = format!("spawned by {}", std::os::unix::process::parent_id());
+        match std::env::var_os(CHILD) {
+            Some(role) if role == spawned.as_str() => {
+                let line = run_in(Path::new("."), |run| {
+                    let mode = fs::metadata(run).unwrap().permissions().mode();
+                    assert_eq!(mode & 0o777, 0o700);
+                    super::store_in(run)
+                })
+                .expect("run the SQLite drain under umask 0777");
+                println!("{line}");
+                return;
+            }
+            Some(role) => panic!(
+                "{CHILD}={role:?} stands in the parent's environment; the case runs with it unset"
+            ),
+            None => {}
         }
 
         let case = scratch("umask");
@@ -324,7 +407,7 @@ mod tests {
                 "--nocapture",
             ])
             .current_dir(&case)
-            .env(CHILD, "1")
+            .env(CHILD, format!("spawned by {}", std::process::id()))
             .output()
             .expect("start the test under its own umask");
         let removed = fs::remove_dir(&case);
@@ -373,6 +456,9 @@ mod tests {
         let root = case.join("missing\nparent");
         let error = run_in(&root, |_| panic!("the drain ran")).expect_err("a missing root");
         assert!(!error.contains('\n'), "{error}");
+        let escaped = format!("{root:?}");
+        assert!(escaped.contains(r"missing\nparent"), "{escaped}");
+        assert!(error.contains(&escaped), "{error}");
         fs::remove_dir(&case).expect("remove the case's directory");
     }
 
