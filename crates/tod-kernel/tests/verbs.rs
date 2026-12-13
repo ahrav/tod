@@ -570,11 +570,17 @@ fn an_intent_over_a_stored_operation_of_another_compartment_is_refused_before_an
 /// The holder and finisher share the named effect's `OperationId` because they serve the same finding in `home`.
 /// The named-effect lookup finds the holder's operation by `OperationId`, and an empty finish reads the
 /// finisher's operations through its `OperationTask` index.
+/// The finisher's scope `child` bounds `elsewhere` and its task row holds `home`, so the case separates the task's
+/// compartment from `CompartmentId::of(child)`.
 #[test]
 fn a_finish_counts_a_confirmed_operation_of_its_own_compartment_alone() {
     let (rig, store) = Rig::over(NoScan::over);
     let home = CompartmentId::of(rig.scope);
-    let elsewhere = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
+    let child = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    let delegated = rig.scope_record(child, Some(rig.scope), &[rig.scope]);
+    rig.put(Record::Scope(delegated));
+    let elsewhere = CompartmentId::of(child);
+    assert_ne!(home, elsewhere);
     let kind = EffectKind::new("comment").unwrap();
     let finish = |named: bool| {
         let effect = EffectRequest::new(kind.clone(), tracker(), b"named".to_vec());
@@ -583,16 +589,18 @@ fn a_finish_counts_a_confirmed_operation_of_its_own_compartment_alone() {
     };
     for (own, named) in [(true, false), (true, true), (false, true)] {
         let serves = Serves::Finding(SubjectId::mint(rig.at(), rig.draw()).unwrap());
-        let claimed = || {
+        let claimed = |scope: ScopeId| {
             let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
-            let task = Task::new(id, serves, rig.scope, home, rig.at());
+            let task = Task::new(id, serves, scope, home, rig.at());
             rig.put(Record::Task(task));
             rig.kernel.claim(id).unwrap()
         };
-        let (holder, finisher) = (claimed(), claimed());
+        let (holder, finisher) = (claimed(rig.scope), claimed(child));
+        let scope_of = |task: TaskId| rig.task(task).0.scope;
+        assert_eq!(CompartmentId::of(scope_of(finisher.task)), elsewhere);
         let id = OperationId::derive(home, finisher.task, serves, &kind, &tracker());
         let stored = |owner: TaskId, compartment: CompartmentId| {
-            let (hash, scope) = (ContentHash::of(b"sent"), rig.scope);
+            let (hash, scope) = (ContentHash::of(b"sent"), scope_of(owner));
             let mut operation =
                 Operation::new(id, owner, hash, tracker(), scope, compartment, rig.at());
             operation.state = OperationState::Confirmed;
