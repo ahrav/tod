@@ -917,11 +917,12 @@ mod tests {
             let mut event = event(4, "k1");
             event.status = EventStatus::Handled;
             let other = TaskId::mint(START, 7).unwrap();
-            for (end, owner, valid) in [
-                (StepEnd::Finish, None, true),
-                (StepEnd::Continue, None, false),
-                (StepEnd::Continue, Some(other), false),
-                (StepEnd::Continue, Some(task()), true),
+            for (end, owner, sends, valid) in [
+                (StepEnd::Finish, None, false, true),
+                (StepEnd::Continue, None, false, false),
+                (StepEnd::Continue, Some(other), false, false),
+                (StepEnd::Continue, Some(task()), false, true),
+                (StepEnd::Continue, None, true, true),
             ] {
                 let mut stored = wait(WaitState::Open);
                 stored.task = owner.unwrap_or(task());
@@ -936,7 +937,12 @@ mod tests {
                     })
                     .into_iter()
                     .collect();
-                let step = Step::new(vec![event.id], waits, vec![], end);
+                let effects = if sends {
+                    vec![crate::roles::fixture::send_request()]
+                } else {
+                    vec![]
+                };
+                let step = Step::new(vec![event.id], waits, effects, end);
                 let mark = Mark {
                     verb: crate::roles::step_verb(&step),
                     ..step_mark(&[])
