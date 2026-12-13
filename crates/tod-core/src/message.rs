@@ -11,6 +11,7 @@ use crate::records::{DestinationId, ScopeId, ScopeName, TaskId, is_hidden};
 pub const OWNER: &str = "owner";
 
 const FORMAT: u8 = 1;
+const _: () = assert!(ScopeName::MAX_LEN <= u8::MAX as usize);
 
 #[must_use]
 pub fn is_owner_bound(destination: &DestinationId) -> bool {
@@ -36,8 +37,7 @@ pub fn envelope(task: TaskId, scope: ScopeId, label: &ScopeName, body: &[u8]) ->
     bytes.push(FORMAT);
     bytes.extend(task.to_bytes());
     bytes.extend(scope.to_bytes());
-    // A `ScopeName` holds at most 64 bytes, so its length fits one byte.
-    bytes.extend(u8::try_from(label.len()).ok());
+    bytes.push(label.len() as u8);
     bytes.extend(label);
     bytes.extend(body.as_bytes());
     bytes
@@ -78,6 +78,13 @@ mod tests {
         core::array::from_fn(|i| from + i as u8)
     }
 
+    fn ids() -> (TaskId, ScopeId) {
+        (
+            TaskId::from_bytes(counting(1)),
+            ScopeId::from_bytes(counting(0x11)),
+        )
+    }
+
     fn header(label: &[u8]) -> Vec<u8> {
         let mut bytes = vec![1];
         bytes.extend(counting(1));
@@ -95,10 +102,7 @@ mod tests {
 
     #[test]
     fn the_writer_gives_the_bytes_of_format_1() {
-        let (task, scope) = (
-            TaskId::from_bytes(counting(1)),
-            ScopeId::from_bytes(counting(0x11)),
-        );
+        let (task, scope) = ids();
         let written = envelope(task, scope, &ScopeName::new("ops").unwrap(), b"hi");
         assert_eq!(written, LITERAL, "format 1 of the fixed message");
     }
@@ -114,8 +118,8 @@ mod tests {
         ];
         for (row, bytes, label, body) in rows {
             let want = Message {
-                task: TaskId::from_bytes(counting(1)),
-                scope: ScopeId::from_bytes(counting(0x11)),
+                task: ids().0,
+                scope: ids().1,
                 label: ScopeName::new(label).unwrap(),
                 body,
             };
@@ -125,10 +129,15 @@ mod tests {
 
     #[test]
     fn the_strip_drops_the_hidden_set_but_line_feed_and_tab() {
+        let (task, scope) = ids();
         let each_range = "x\u{1b}x\u{7f}x\u{9b}x\u{ad}x\u{34f}x\u{61c}x\u{115f}x\u{17b4}x\u{180b}x\u{200d}x\u{2028}x\u{2029}x\u{202e}x\u{2066}x\u{3164}x\u{fe0f}x\u{feff}x\u{ffa0}x\u{fff0}x\u{fffa}x\u{1bca0}x\u{1d173}x\u{e0041}x";
         let rows: [(&str, &[u8], &str); 8] = [
             ("tab and line feed kept", b"a\tb\nc", "a\tb\nc"),
-            ("U+0008 and U+000B dropped", b"a\x08b\x0bc", "abc"),
+            (
+                "U+0008, U+000B, CR and form feed dropped",
+                b"a\x08b\x0bc\rd\x0ce",
+                "abcde",
+            ),
             (
                 "one of each other range dropped",
                 each_range.as_bytes(),
@@ -148,10 +157,6 @@ mod tests {
             let stripped = strip(given);
             assert_eq!(stripped, kept, "the strip of {row}");
             assert_eq!(strip(stripped.as_bytes()), kept, "a second pass over {row}");
-            let (task, scope) = (
-                TaskId::from_bytes(counting(1)),
-                ScopeId::from_bytes(counting(0x11)),
-            );
             let written = envelope(task, scope, &ScopeName::new("ops").unwrap(), given);
             let body = written
                 .strip_prefix(&header(b"ops")[..])
