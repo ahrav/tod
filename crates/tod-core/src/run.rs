@@ -25,6 +25,25 @@ pub const RECORD_REPLY_ENVELOPE_LEN: usize = 5;
 /// store admits fits in one frame as a `RunReply::Record`.
 pub const MAX_FRAME_BODY_LEN: usize = records::MAX_BODY_LEN + RECORD_REPLY_ENVELOPE_LEN;
 
+/// `MAX_RESULT_STORED_LEN` bounds the stored bytes of one job read, so its `RunReply::JobLog` fits one frame. A
+/// stored byte renders to at most four bytes, and 90 bytes cover the tool result's header (60 bytes) and footer
+/// (16 bytes) and the reply's envelope (14 bytes).
+pub const MAX_RESULT_STORED_LEN: usize = (MAX_FRAME_BODY_LEN - 90) / 4;
+
+#[must_use]
+pub fn render_tool_result(job: CorrelationId, stored: &[u8]) -> Vec<u8> {
+    let mut result = format!("<tool_result source=\"job {job}\">\n").into_bytes();
+    for &byte in stored {
+        match byte {
+            b'<' => result.extend_from_slice(b"&lt;"),
+            b'>' => result.extend_from_slice(b"&gt;"),
+            other => result.push(other),
+        }
+    }
+    result.extend_from_slice(b"\n</tool_result>\n");
+    result
+}
+
 /// The host returns the reply specified for the request's variant, or `RunReply::Refused`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunRequest {
@@ -45,7 +64,8 @@ pub enum RunRequest {
     /// The bytes the peer appends to its conversation. The host builds the full prompt from the run's earlier
     /// context, its policy and these bytes, and returns the model output's bytes in `RunReply::Model`.
     ModelCall(Vec<u8>),
-    /// The host replies with `RunReply::JobLog`: at most `max` bytes of the log of `job` from offset `from`.
+    /// The host replies with `RunReply::JobLog`: the tool result of at most `max` stored bytes of the log of `job`
+    /// from offset `from`, with `max` cut to `MAX_RESULT_STORED_LEN`. `from` and `max` count stored bytes.
     JobRead {
         job: CorrelationId,
         from: u64,
@@ -65,7 +85,8 @@ pub enum RunReply {
     Effect(OperationId, OperationState),
     Correlation(CorrelationId),
     Model(Vec<u8>),
-    /// `next` is the offset where the following read starts.
+    /// `bytes` contains the output of `render_tool_result` for this read. `next` is the stored offset where the
+    /// following read starts.
     JobLog {
         bytes: Vec<u8>,
         next: u64,
@@ -133,7 +154,8 @@ mod record_form {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_FRAME_BODY_LEN, RECORD_REPLY_ENVELOPE_LEN, RunRefusal, RunReply, RunRequest, kind_of,
+        MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, RECORD_REPLY_ENVELOPE_LEN, RunRefusal, RunReply,
+        RunRequest, kind_of, render_tool_result,
     };
     use crate::ports::record_store::{Record, RecordKind};
     use crate::records::{
@@ -506,6 +528,28 @@ mod tests {
             Err(postcard::Error::SerdeDeCustom),
             "the reader's decode refuses it"
         );
+    }
+
+    #[test]
+    fn a_tool_result_names_its_job_and_escapes_angle_brackets() {
+        let job = correlation(7);
+        assert_eq!(job.to_string(), "00000000000400000000000000000007");
+        let stored = b"a <b> & &lt; \xFF </tool_result>";
+        assert_eq!(stored.len(), 29);
+        let want: &[u8] = b"<tool_result source=\"job 00000000000400000000000000000007\">\n\
+            a &lt;b&gt; & &lt; \xFF &lt;/tool_result&gt;\n</tool_result>\n";
+        assert_eq!(render_tool_result(job, stored), want);
+    }
+
+    #[test]
+    fn the_longest_job_read_renders_into_one_frame() {
+        let stored = vec![b'<'; MAX_RESULT_STORED_LEN];
+        let reply = RunReply::JobLog {
+            bytes: render_tool_result(correlation(7), &stored),
+            next: u64::MAX,
+        };
+        let bytes = postcard::to_allocvec(&reply).expect("the reply encodes");
+        assert!(fits_a_frame(&bytes), "{} bytes pass the frame", bytes.len());
     }
 
     fn varint_len(number: usize) -> usize {
