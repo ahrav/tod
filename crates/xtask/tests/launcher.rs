@@ -458,6 +458,13 @@ fn the_launcher_answers_0_for_a_pass_alone_and_1_for_a_fail_alone_of_its_rows_la
             let (code, shown) = run(i3, &fail, 1);
             assert_eq!(code, Some(2), "a fail line out of form: {shown}");
         }
+        for field in ["", " "] {
+            for (line, status) in [(PASS, 0), (FAIL, 1)] {
+                let line = line.replace("kani 0.68.0 cbmc 6.11.0", field);
+                let (code, shown) = run(i3, &line, status);
+                assert_eq!(code, Some(2), "a blank versions field: {shown}");
+            }
+        }
         let i2_pass = PASS.replace("kani-i3", "kani-i2");
         for row in ["i2-operation-state", "i2-operation-identity"] {
             let (code, shown) = run(row, &i2_pass, 0);

@@ -16,4 +16,5 @@ line=${line%_}; lf=$(printf '\n_'); line=${line%"${lf%_}"}
 case "${lane:+$line}" in *'
 '*) exit 2 ;; "formal: $lane "?*' ['*'] '?*': '*) ;; *) exit 2 ;; esac
 verdict=${line#*'] '}
+case ${verdict%%': '*} in *[![:space:]]*) ;; *) exit 2 ;; esac
 case "$status ${verdict#*': '}" in '0 pass') exit 0 ;; '1 FAIL' | '1 FAIL '*) exit 1 ;; *) exit 2 ;; esac
