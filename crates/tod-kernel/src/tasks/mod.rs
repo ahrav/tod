@@ -238,16 +238,17 @@ impl Kernel {
         for request in &step.effects {
             requests.insert(operation_id(&task, request), request);
         }
-        let mut scope_rows = Vec::new();
+        let mut counted = Vec::new();
         if to == TaskState::Done {
             let Some(guards) = self.judge_finish(&task, requests.keys())? else {
                 return Ok(Plan::Retry);
             };
             for (key, expect) in guards {
                 if matches!(key, Key::Scope(_)) {
-                    scope_rows.push((key.clone(), Some(expect)));
+                    transaction = transaction.check(key, Expect::Version(expect));
+                } else {
+                    counted.push((key, expect));
                 }
-                transaction = transaction.check(key, Expect::Version(expect));
             }
         } else {
             for (id, request) in requests {
@@ -262,9 +263,25 @@ impl Kernel {
             transaction = transaction.put(Record::Event(event), expect);
         }
         task.state = next;
-        let transaction = transaction.put(Record::Task(task), Expect::Version(version));
-        // A finish transaction that exceeds `TRANSACTION_BOUND` can yield `TooLarge`.
-        if transaction.len() > TRANSACTION_BOUND && !self.unchanged(&scope_rows)? {
+        let mut transaction = transaction.put(Record::Task(task), Expect::Version(version));
+        // The planner validates overflow guards outside the transaction with `unchanged` and returns
+        // `Plan::Retry` on a version mismatch.
+        let mut rest = counted.into_iter();
+        while transaction.len() < TRANSACTION_BOUND
+            && let Some((key, expect)) = rest.next()
+        {
+            transaction = transaction.check(key, Expect::Version(expect));
+        }
+        let rest: Vec<_> = rest.map(|(key, expect)| (key, Some(expect))).collect();
+        if !self.unchanged(&rest)? {
+            return Ok(Plan::Retry);
+        }
+        // For an oversized transaction, the planner returns `KernelError::TooLarge` if every check and put
+        // expectation holds, and `Plan::Retry` otherwise.
+        if transaction.len() > TRANSACTION_BOUND {
+            if self.stands(&transaction)? {
+                return Err(KernelError::TooLarge);
+            }
             return Ok(Plan::Retry);
         }
         Ok(Plan::Commit(transaction, opened))
