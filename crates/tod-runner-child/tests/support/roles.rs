@@ -1,13 +1,20 @@
 //! Unit tests start each child role by rerunning `roles::play` in the test binary.
 
+use std::fs::File;
+use std::io::{self, PipeWriter, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
+use tod_core::run::RunRequest;
+
 use crate::child::Launch;
+use crate::wire;
 
 const ROLE: &str = "TOD_RUNNER_CHILD_ROLE";
 const WATCHED: &str = "TOD_RUNNER_CHILD_WATCHED";
+const WITNESS: &str = "TOD_RUNNER_CHILD_WITNESS";
 /// The iteration limit lets a child exit even if its test fails to clean it up.
 const LIFE: u32 = 30_000;
 const PACE: Duration = Duration::from_millis(1);
@@ -34,15 +41,61 @@ pub(crate) fn watching(pid: u32, grace: Duration) -> Launch {
     launch("watch", grace).env(WATCHED, pid.to_string())
 }
 
+/// The path that names this process's descriptor `end` to a child.
+fn path(end: &impl AsRawFd) -> String {
+    format!("/proc/{}/fd/{}", std::process::id(), end.as_raw_fd())
+}
+
+/// The request that the `relay` and `ask` roles send.
+pub(crate) fn request() -> RunRequest {
+    RunRequest::ModelCall(vec![7])
+}
+
+/// The child sends `request()` before draining stdin, then attempts a second send when `io::copy` returns.
+pub(crate) fn asking(witness: &PipeWriter, grace: Duration) -> Launch {
+    launch("ask", grace).env(WITNESS, path(witness))
+}
+
+pub(crate) const ASKED: &[u8] = b"asked";
+
+fn send_request() -> io::Result<()> {
+    let frame = wire::request_frame(&request()).expect("the request fits one frame");
+    File::options()
+        .write(true)
+        .open("/dev/fd/3")
+        .and_then(|mut out| out.write_all(&frame))
+}
+
+fn witness() -> File {
+    let path = std::env::var_os(WITNESS).expect("the launch names the witness pipe");
+    File::options()
+        .write(true)
+        .open(path)
+        .expect("the witness pipe opens")
+}
+
+fn ask() {
+    let mut witness = witness();
+    send_request().expect("the request reaches the run's output pipe");
+    let _ = io::copy(&mut io::stdin(), &mut io::sink());
+    let _ = send_request();
+    witness
+        .write_all(ASKED)
+        .expect("the host holds the witness pipe");
+}
+
 #[test]
 fn play() {
     let Some(role) = std::env::var_os(ROLE) else {
         return;
     };
+    if role.to_str() == Some("ask") {
+        ask();
+    }
     let watched = std::env::var(WATCHED).ok();
     for _ in 0..LIFE {
         match (role.to_str(), &watched) {
-            (Some("sleep"), _) => {}
+            (Some("sleep" | "ask"), _) => {}
             (Some("watch"), Some(pid)) => {
                 let entry = format!("/proc/{pid}");
                 if !Path::new(&entry)

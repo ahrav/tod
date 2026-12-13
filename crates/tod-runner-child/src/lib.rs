@@ -171,13 +171,22 @@ fn end_by(run: &Arc<Run>, grace_end: Instant) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{PipeReader, Read};
+    use std::sync::Arc;
+    use std::thread;
     use std::time::Duration;
 
-    use tod_core::port_error::PortErrorKind;
+    use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::runner::{RunEnd, RunPoll, Runner, Submitted};
     use tod_core::records::{CorrelationId, TaskId, Timestamp};
+    use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply};
 
-    use super::{ChildRunner, Launch, reaper, roles};
+    use super::pump::{Run, Traced};
+    use super::{ChildRunner, Launch, child, reaper, roles};
+
+    const PACE: Duration = Duration::from_millis(1);
+    const GRACE: Duration = Duration::from_millis(200);
+    const REFUSED_END: &str = "the child could not be ended (os error 1)";
 
     fn run_id(draw: u128) -> CorrelationId {
         CorrelationId::mint(Timestamp::from_millis(9), draw).expect("a time inside the id range")
@@ -200,6 +209,74 @@ mod tests {
     ) -> bool {
         matches!(result, Err(error) if error.kind() == PortErrorKind::Unavailable
             && error.detail().starts_with("the reaper thread failed to start (os error "))
+    }
+
+    fn unavailable<T: std::fmt::Debug>(result: &Result<T, PortError>, detail: &str) -> bool {
+        matches!(result, Err(error) if error.kind() == PortErrorKind::Unavailable
+            && error.detail() == detail)
+    }
+
+    fn standing(pid: u32) -> bool {
+        !roles::gone(pid) && !child::exited(pid)
+    }
+
+    #[track_caller]
+    fn begun(run: &Run, what: &str) -> Traced {
+        for _ in 0..roles::BOUND {
+            if let Some(attempt) = run.trace().first() {
+                return *attempt;
+            }
+            thread::sleep(PACE);
+        }
+        panic!("{what}: no attempt begins in {} paces", roles::BOUND);
+    }
+
+    fn call<T: Send + 'static>(
+        runner: &Arc<ChildRunner>,
+        what: &str,
+        call: impl FnOnce(&ChildRunner) -> T + Send + 'static,
+    ) -> T {
+        let runner = Arc::clone(runner);
+        roles::guarded(what, move || call(&runner))
+    }
+
+    fn asking_run(runner: &Arc<ChildRunner>, id: CorrelationId) -> (Arc<Run>, u32, PipeReader) {
+        let (witness, writer) = std::io::pipe().expect("a witness pipe");
+        runner.set_launch(roles::asking(&writer, GRACE));
+        assert_eq!(runner.submit(id, task()), Ok(Submitted::New));
+        let mut polls = 0;
+        let asked = loop {
+            match call(runner, "a poll", move |runner| runner.poll(id)) {
+                Ok(RunPoll::Idle) => thread::sleep(PACE),
+                polled => break polled,
+            }
+            polls += 1;
+            assert!(polls < roles::BOUND, "the child's request arrives");
+        };
+        assert_eq!(
+            asked,
+            Ok(RunPoll::Asked {
+                seq: 1,
+                request: roles::request(),
+            }),
+            "the child's request is handed over"
+        );
+        let run = runner.run(id).expect("the accepted run");
+        let pid = run.pid().expect("the run holds its child");
+        (run, pid, witness)
+    }
+
+    #[track_caller]
+    fn asked_again(mut witness: PipeReader) {
+        let asked = roles::guarded("the witness read", move || {
+            let mut asked = [0; roles::ASKED.len()];
+            witness.read_exact(&mut asked).map(|()| asked)
+        });
+        assert_eq!(
+            asked.expect("the witness pipe reads").as_slice(),
+            roles::ASKED,
+            "the child read its input's end and went on to its second request"
+        );
     }
 
     #[test]
@@ -318,5 +395,126 @@ mod tests {
         );
         roles::await_gone(watched, "the drop reaps the second run's child");
         roles::await_gone(watcher, "the first run's child is reaped behind its exit");
+    }
+
+    #[test]
+    fn a_refused_kill_leaves_the_child_with_its_run_until_a_later_call_ends_it() {
+        let runner = Arc::new(ChildRunner::new(roles::lingering(GRACE)));
+        let id = run_id(1);
+        let (run, pid, witness) = asking_run(&runner, id);
+        child::refuse_kill(pid, true);
+        let stopped = call(&runner, "the stop", move |runner| runner.stop(id));
+        assert!(
+            unavailable(&stopped, REFUSED_END),
+            "stop answers Unavailable with the system's error number where the kill is refused: {stopped:?}"
+        );
+        let first = begun(&run, "the stop makes an attempt");
+        assert_eq!(
+            (first.grace_end - first.begun, first.killed),
+            (GRACE, None),
+            "the first attempt waits out the grace, and its refused kill counts as unsent"
+        );
+        asked_again(witness);
+        assert!(
+            standing(pid),
+            "the child whose kill the system refuses runs on with its run"
+        );
+        for _ in 0..3 {
+            let polled = call(&runner, "a poll", move |runner| runner.poll(id));
+            assert!(
+                unavailable(&polled, REFUSED_END),
+                "a poll while the kill is refused answers Unavailable and hands over no request of the stopped run: {polled:?}"
+            );
+        }
+        let answered = call(&runner, "an answer", move |runner| {
+            runner.answer(id, 1, RunReply::Stepped)
+        });
+        assert!(
+            matches!(&answered, Err(error) if error.kind() == PortErrorKind::Refused
+                && error.detail() == format!("the run has ended; {REFUSED_END}")),
+            "an answer while the kill is refused is Refused with the failed end in its detail: {answered:?}"
+        );
+        let trace = run.trace();
+        assert_eq!(
+            trace.len(),
+            5,
+            "each call while the kill is refused makes one attempt: {trace:?}"
+        );
+        assert!(
+            trace[1..]
+                .iter()
+                .all(|later| later.grace_end == later.begun && later.killed.is_none()),
+            "a later attempt waits no grace, and its refused kill counts as unsent: {trace:?}"
+        );
+        assert!(standing(pid), "the child runs on through the refused kills");
+        child::refuse_kill(pid, false);
+        let polled = call(&runner, "the poll", move |runner| runner.poll(id));
+        assert_eq!(
+            polled,
+            Ok(RunPoll::Ended(RunEnd::Stopped)),
+            "the poll behind the refusal ends the child and reads the first cause"
+        );
+        assert!(
+            roles::gone(pid),
+            "the retried kill reaps the child that the refused kill left with the run"
+        );
+        let trace = run.trace();
+        let kills = trace.iter().filter(|one| one.killed.is_some()).count();
+        assert!(
+            trace.len() == 6
+                && kills == 1
+                && trace
+                    .last()
+                    .is_some_and(|last| last.grace_end == last.begun && last.killed.is_some()),
+            "the attempt behind the refusal waits no grace and sends the run's one kill: {trace:?}"
+        );
+
+        let id = run_id(2);
+        let (run, pid, witness) = asking_run(&runner, id);
+        child::refuse_kill(pid, true);
+        let refused = call(&runner, "the refusing answer", move |runner| {
+            runner.answer(id, 1, RunReply::Model(vec![0; MAX_FRAME_BODY_LEN]))
+        });
+        assert!(
+            matches!(&refused, Err(error) if error.kind() == PortErrorKind::Refused
+                && error.detail()
+                    == format!("the reply fails to encode or passes the frame bound; {REFUSED_END}")),
+            "the answer that refuses a reply names the refused kill in its detail: {refused:?}"
+        );
+        asked_again(witness);
+        assert!(
+            standing(pid),
+            "the child whose kill the system refuses runs on with its run"
+        );
+        let stopped = call(&runner, "the stop", move |runner| runner.stop(id));
+        assert!(
+            unavailable(&stopped, REFUSED_END),
+            "a stop while the kill is refused answers Unavailable: {stopped:?}"
+        );
+        assert!(standing(pid), "the child runs on through the refused kills");
+        child::refuse_kill(pid, false);
+        let stopped = call(&runner, "the stop", move |runner| runner.stop(id));
+        assert_eq!(
+            stopped,
+            Ok(()),
+            "the stop behind the refusal kills and reaps the child"
+        );
+        assert!(
+            roles::gone(pid),
+            "the retried kill reaps the child that the refused kill left with the run"
+        );
+        let trace = run.trace();
+        let kills = trace.iter().filter(|one| one.killed.is_some()).count();
+        assert_eq!(
+            (trace.len(), kills),
+            (3, 1),
+            "three calls made three attempts and one kill: {trace:?}"
+        );
+        let polled = call(&runner, "the poll", move |runner| runner.poll(id));
+        assert_eq!(
+            polled,
+            Ok(RunPoll::Ended(RunEnd::Broken)),
+            "the first cause stays through the refused and the retried stop"
+        );
     }
 }

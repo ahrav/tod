@@ -226,6 +226,10 @@ fn departed(stat: &[u8], own: Option<&Path>, host: u32) -> bool {
 
 /// `kill` treats `ESRCH` as success because the target process is already gone.
 pub(crate) fn kill(child: &mut Child) -> io::Result<()> {
+    #[cfg(test)]
+    if kill_refused(child.id()) {
+        return Err(io::Error::from_raw_os_error(1));
+    }
     match child.kill() {
         Err(error) if error.raw_os_error() != Some(ESRCH) => Err(error),
         _ => Ok(()),
@@ -293,6 +297,31 @@ pub(crate) fn set_clock(pid: u32, at: Option<Instant>) {
         Some(at) => clocks.insert(pid, at),
         None => clocks.remove(&pid),
     };
+}
+
+/// While `REFUSED_KILLS` holds a child's id, `kill` simulates a refused kill of that child by returning OS error 1.
+#[cfg(test)]
+static REFUSED_KILLS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(test)]
+fn kill_refused(pid: u32) -> bool {
+    REFUSED_KILLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&pid)
+}
+
+#[cfg(test)]
+pub(crate) fn refuse_kill(pid: u32, refused: bool) {
+    let mut kills = REFUSED_KILLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if refused {
+        kills.insert(pid);
+    } else {
+        kills.remove(&pid);
+    }
 }
 
 #[cfg(test)]
