@@ -2534,7 +2534,7 @@ mod owner_controls {
                 });
                 let row = format!("{state:?}, blob present {present}, {id:?}");
                 let refuse = |want: KernelError| {
-                    let loaded = gets();
+                    let (loaded, puts_from) = (gets(), locked(&counted.puts).len());
                     let dispatch = || rig.kernel.dispatch(&lease, id);
                     assert_refused(
                         rig.observer(),
@@ -2545,6 +2545,10 @@ mod owner_controls {
                     );
                     let rule = "a refused dispatch of an owner row of another compartment reads no payload";
                     assert_eq!(gets(), loaded, "{rule}: {want:?}, {row}");
+                    let rule =
+                        "a refused dispatch of an owner row of another compartment puts no bytes";
+                    let puts = counted.puts_since(puts_from);
+                    assert_eq!(puts, Vec::<CompartmentId>::new(), "{rule}: {want:?}, {row}");
                 };
                 amend_scope(&rig, rig.scope, |scope| scope.authority = ungranted.clone());
                 eprintln!(
@@ -2558,6 +2562,20 @@ mod owner_controls {
                      row: {row}"
                 );
                 refuse(unavailable.clone());
+                let unread = scope_row(&rig, rig.scope).authority;
+                amend_scope(&rig, rig.scope, |scope| {
+                    scope.authority = unread.clone().with_read(foreign);
+                });
+                let rule = "the chain's read set holds the owner row's compartment";
+                let read = rig.kernel.read(task.id, &Key::Operation(id));
+                let shown = matches!(read, Ok(Record::Operation(_)));
+                assert!(shown, "{rule}: {row}, the read gave {read:?}");
+                eprintln!(
+                    "rule: an owner row of another compartment than its task's passes no mark (L-3); \
+                     row: {row}, in {foreign:?}, which the chain reads"
+                );
+                refuse(unavailable.clone());
+                amend_scope(&rig, rig.scope, |scope| scope.authority = unread);
                 amend_operation(&rig, id, |operation| {
                     let own = (task.compartment, ContentHash::of(&control));
                     (operation.compartment, operation.payload_hash) = own;
@@ -2757,6 +2775,45 @@ mod owner_controls {
             [(tracked, raw)],
             "{rule}: the tracker's intent alone"
         );
+        let readable = |row: &str, bytes: &[u8]| {
+            let unread = scope_row(&rig, rig.scope).authority;
+            amend_scope(&rig, rig.scope, |scope| {
+                scope.authority = unread.clone().with_read(foreign);
+            });
+            let rule = "the chain's read set holds the compartment of the task's scope row";
+            let read = kernel.read(task.id, &Key::Scope(rig.scope));
+            let shown = matches!(read, Ok(Record::Scope(_)));
+            assert!(shown, "{rule}: {row}, the read gave {read:?}");
+            eprintln!(
+                "rule: an intent to owner of a task outside its scope row's compartment stores nothing \
+                 (F1); row: {row}, the task in {own:?}, its scope row in {foreign:?}, which the chain reads"
+            );
+            let puts_from = locked(&counted.puts).len();
+            let ask = || kernel.request_effect(&lease, request(bytes));
+            assert_refused(
+                rig.observer(),
+                store.records(),
+                &rig.destination,
+                KernelError::Unavailable,
+                ask,
+            );
+            assert_refused(
+                rig.observer(),
+                store.records(),
+                &rig.destination,
+                KernelError::Unavailable,
+                || stepped(bytes),
+            );
+            let rule = "an intent refused for its two compartment fields puts no payload";
+            let puts = counted.puts_since(puts_from);
+            assert_eq!(
+                puts,
+                Vec::<CompartmentId>::new(),
+                "{rule}: the compartment of each blob put of the two calls, {row}"
+            );
+            amend_scope(&rig, rig.scope, |scope| scope.authority = unread);
+        };
+        readable("a new intent", &body);
         amend_scope(&rig, rig.scope, |scope| scope.compartment = own);
         let rule =
             "the same request under a scope row of the task's compartment stores its envelope";
@@ -2800,6 +2857,7 @@ mod owner_controls {
             "{rule}: the compartment of each blob put of the two calls"
         );
         assert_eq!(listed(), want, "{rule}: the wake context's operations");
+        readable(&format!("a replacement of {id:?}"), &reworded);
     }
 
     /// A peer replaces the operation's payload between the pass's read of its row and its header check.
