@@ -485,6 +485,33 @@ mod acceptance {
                 "{rule}: the health answer reads later"
             );
             assert_eq!(status.alerts, Vec::new(), "{rule}");
+
+            let (rig, hooked) = Rig::over(Hooked::over);
+            let at = rig.observer().now().unwrap();
+            let paused = Timestamp::from_millis(at.as_millis() + late);
+            let mut store = Scope::store(paused);
+            store.paused_at = Some(paused);
+            let (clock, put) = (rig.worker_store(), peer_put(&rig, Record::Scope(store)));
+            hooked.before_get(Key::Scope(ScopeId::STORE), move || {
+                clock.advance(late);
+                put();
+            });
+            let status = rig.kernel.status().unwrap();
+            let rule = "a pause committed after the first reading shows with its own, later time";
+            assert_eq!(hooked.ran().before_get, 1, "{rule}");
+            assert_eq!((status.at, status.paused_at), (at, Some(paused)), "{rule}");
+            let alert = Alert::Pause {
+                scope: ScopeId::STORE,
+                onset: paused,
+                expected: 0,
+            };
+            let standing = vec![StandingAlert::new(alert, false)];
+            assert_eq!(status.alerts, standing, "{rule}");
+            assert_eq!(
+                find(&status, &rig.source).state,
+                SourceState::Paused,
+                "{rule}"
+            );
         }
 
         #[test]

@@ -525,6 +525,13 @@ fn as_scope(record: Record) -> Option<Scope> {
     }
 }
 
+fn as_cursor(record: Record) -> Option<SourceCursor> {
+    match record {
+        Record::SourceCursor(cursor) => Some(cursor),
+        _ => None,
+    }
+}
+
 fn as_task(record: Record) -> Option<Task> {
     match record {
         Record::Task(task) => Some(task),
@@ -946,6 +953,16 @@ mod acceptance {
             };
             assert_eq!(pause(&handle), Ok(stored), "{rule}");
             assert_eq!(handle.0.commits(), 3, "{rule}");
+            let command = Command::Pause {
+                root: unused_root(),
+            };
+            let (exit, out, _) = run(&memory.ports(memory.records.worker()), &command);
+            let line = format!(
+                "status at_ms={} paused=yes paused_at_ms={} sources=-\n",
+                later(at, step).as_millis(),
+                at.as_millis()
+            );
+            assert_eq!((exit, out), (Exit::Ran, line), "{rule}, each in its field");
             handle.0.kill_after(0);
             let rule = "a resume whose commit the store refuses fails and the pause stands";
             assert!(operator::resume(&handle).is_err(), "{rule}");
@@ -1134,6 +1151,11 @@ mod acceptance {
                 );
                 scope.paused_at = Some(at);
                 put(&odd.records, vec![Record::Scope(scope.clone())]);
+                let before = every_record(&odd.records);
+                let rule = "a pause refuses the record where it holds a pause time as well";
+                let refused = operator::pause(&handle, &*odd.blobs).unwrap_err();
+                assert_eq!(refused.to_string(), reason, "{rule}");
+                assert_eq!(every_record(&odd.records), before, "{rule}");
                 let rule = "a resume lifts every pause the kernel honours at the store's scope";
                 assert_eq!(operator::resume(&handle), Ok(resumed), "{rule}");
                 let (held, _) = record(&odd.records, Key::Scope(ScopeId::STORE), as_scope);
@@ -1399,12 +1421,14 @@ mod acceptance {
                 ScopeId::mint(Timestamp::from_millis(1), u128::from(stream.draw())).unwrap();
             let mut case = Case::new("twice");
             let (root, stores) = case.stores("store");
-            let (at, mut cursors) = fleet(&stores.records, scope, &["held", "late"]);
+            let (at, mut cursors) = fleet(&stores.records, scope, &["drained", "held", "late"]);
             let checked = earlier(at, back);
-            cursors[1].checked_at = Some(checked);
+            cursors[0].pending_alert_at = Some(checked);
+            cursors[2].checked_at = Some(checked);
             let held = vec![
-                Record::SourceCursor(cursors[1].clone()),
-                Record::Event(event(&cursors[0], "old", checked, 1)),
+                Record::SourceCursor(cursors[0].clone()),
+                Record::SourceCursor(cursors[2].clone()),
+                Record::Event(event(&cursors[1], "old", checked, 1)),
             ];
             put(&stores.records, held);
             drop(stores);
@@ -1417,13 +1441,17 @@ mod acceptance {
                 assert_eq!(out.lines().last(), Some(alert.as_str()), "run {run}");
                 let lines: Vec<&str> = out.lines().collect();
                 let rule = "the old work of a source that is not stale is recorded as well";
-                assert_eq!(lines.len(), 5, "run {run}, {rule}: {out}");
-                assert_eq!(field(lines[1], "state"), "busy", "run {run}, {rule}");
-                assert_eq!(lines[3], old, "run {run}, {rule}");
+                assert_eq!(lines.len(), 6, "run {run}, {rule}: {out}");
+                assert_eq!(field(lines[2], "state"), "busy", "run {run}, {rule}");
+                assert_eq!(lines[4], old, "run {run}, {rule}");
             }
             let stores = stores::open(&root).expect("the stores open");
             let rule = "one note for the episode of each of the two alerts";
             assert_eq!(notes(&stores.records).len(), 2, "{rule}");
+            let key = Key::SourceCursor(cursors[0].source.clone());
+            let (drained, _) = record(&stores.records, key, as_cursor);
+            let rule = "a status run raises for every source, so a stored onset with no backlog is emptied";
+            assert_eq!(drained.pending_alert_at, None, "{rule}");
             drop(stores);
             case.remove(&[scope]);
         }
