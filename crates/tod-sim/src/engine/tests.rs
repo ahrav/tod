@@ -1431,3 +1431,82 @@ fn a_banner_that_standard_error_refuses_ends_the_run_as_a_report() {
         "{said}"
     );
 }
+
+/// A hook that hands the test the run's handle, with the handle's cell for the test's role step.
+fn run_handle() -> (Hooks, Arc<Mutex<std::sync::Weak<super::Run>>>) {
+    let cell = Arc::new(Mutex::new(std::sync::Weak::new()));
+    let hooks = Hooks {
+        run: Some(Arc::clone(&cell)),
+        ..Hooks::default()
+    };
+    (hooks, cell)
+}
+
+/// Wrappers of `slot` over the run's engine, so a role step reaches a port that no kernel verb names.
+fn wrappers(
+    cell: &Arc<Mutex<std::sync::Weak<super::Run>>>,
+    ctx: &SlotContext,
+    slot: SlotId,
+) -> tod_core::ports::wiring::Ports {
+    let run = hold(cell, "the run's handle").upgrade();
+    let engine: Arc<dyn crate::ports::Engine> = run.expect("the run stands while its step runs");
+    let adapters = Arc::new(ctx.world().host().worker());
+    crate::ports::slot_ports(slot, adapters, engine).0
+}
+
+/// One slot whose one step commits source 0's cursor at `position` through the slot's wrapped record store,
+/// inside an `intake` mark, with one arrival pushed on source 0 ahead of it.
+fn cursor_at(position: u64) -> (Scenario, Hooks, Arc<Mutex<Option<bool>>>) {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    let (hooks, cell) = run_handle();
+    let applied = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&applied);
+    let role = script(move |ctx| {
+        if hold(&seen, "applied").is_some() {
+            return Ok(Did::Idle);
+        }
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let key = tod_core::records::Key::SourceCursor(source(0));
+        let store = ctx.world().host().record_store();
+        let row = store
+            .get(&key)
+            .expect("a read")
+            .expect("the fixture's cursor");
+        let Record::SourceCursor(mut cursor) = row.record().clone() else {
+            panic!("a cursor under the cursor's key");
+        };
+        cursor.position = tod_core::records::Position::new(position).expect("a position past 0");
+        let put =
+            Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(row.version()));
+        let committed = ctx.call(Verb::Intake(source(0)), None, |_| {
+            ports
+                .record_store
+                .commit(put)
+                .map_err(|_| KernelError::Unavailable)
+        });
+        *hold(&seen, "applied") = Some(committed.is_ok());
+        Ok(Did::Acted)
+    });
+    let mut scenario = scenario(vec![vec![role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    (scenario, hooks, applied)
+}
+
+/// Row 1's stored count reads a commit that moves source 0's cursor over a pushed delivery: onto the one push it
+/// counts once, and past it, where the source's log holds no delivery at the new position, it counts nothing.
+#[test]
+fn a_commit_that_moves_the_stored_position_past_the_last_push_counts_no_row_1() {
+    for (position, counted) in [(1, Some(&1)), (2, None)] {
+        let (scenario, hooks, applied) = cursor_at(position);
+        assert_eq!(crate::seed::cohort(0), 0, "seed 0 draws no fault");
+        let (report, _) = execute(scenario, CASE, 0, Oracle::Off, hooks);
+        passed(&report);
+        assert_eq!(*hold(&applied, "applied"), Some(true), "the commit applied");
+        assert_eq!(
+            report.witnesses.get(witness::ROW_1_STORED),
+            counted,
+            "position {position}: {}",
+            report.line()
+        );
+    }
+}
