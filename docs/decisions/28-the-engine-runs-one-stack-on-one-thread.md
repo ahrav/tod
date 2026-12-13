@@ -38,7 +38,8 @@ Decision 2 of the simulation rig's specification, as `crates/tod-sim/src/engine.
   no snapshot and takes no arrival, and the loop ends at the top frame, where the report is built.
 - **Panics.** One `catch_unwind(AssertUnwindSafe(..))` in `engine::execute` turns a panic into a failed report:
   `dead-slot-bound` where the payload equals `ports::DEAD_SLOT_PANIC`, else `panic` with the payload text. A
-  failure id that stood before the panic stays. After the catch the engine reads its own trace and counters.
+  failure id that stood before the panic stays. After the catch the engine reads its own trace and counters:
+  the counters of the slots in the table, since a seat that stood on the stack unwound with the panic.
 - **The end of a run.** The top frame takes the slot table empty before `run` returns, which drops every slot's
   kernel and wrappers, so the cycle from a wrapper's gate through the engine to the table breaks and the run
   frees its adapters. The slots' decision sink holds the engine by a weak reference.

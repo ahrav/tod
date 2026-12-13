@@ -133,8 +133,24 @@ fn one_seed_gives_one_digest_and_the_oracle_switch_changes_neither_digest_nor_wi
             "seed {seed}: the oracle switch"
         );
         assert!(
-            off.premises.is_empty(),
-            "the oracle off evaluates no predicate"
+            off.premises.is_empty() && off.accepted.is_empty(),
+            "the oracle off evaluates nothing"
+        );
+        let calls = Arc::new(Mutex::new(0_u32));
+        let counted = Arc::clone(&calls);
+        let check: super::TestCheck = Box::new(move |_, _, _| {
+            *hold(&counted, "calls") += 1;
+            Tally::default()
+        });
+        let hooks = Hooks {
+            check: Some(check),
+            ..Hooks::default()
+        };
+        let _ = execute(pumps(2), CASE, seed, Oracle::Off, hooks);
+        assert_eq!(
+            *hold(&calls, "calls"),
+            0,
+            "the oracle off builds no snapshot"
         );
         assert!(on.premises.get("i1_a").is_some_and(|count| *count > 0));
     }
@@ -148,12 +164,18 @@ fn every_seed_of_the_pump_scenario_passes_and_a_crashed_slot_is_refilled() {
     for seed in 0..64 {
         let report = run(pumps(2), CASE, seed, Oracle::On);
         passed(&report);
-        let refills = report
-            .trace
-            .records()
+        let records = report.trace.records();
+        for (at, refill) in records
             .iter()
-            .filter(|d| d.kind == KIND_REFILL);
-        refilled += refills.count();
+            .enumerate()
+            .filter(|(_, d)| d.kind == KIND_REFILL)
+        {
+            refilled += 1;
+            let picked = records[at..].iter().any(|d| {
+                d.kind == super::KIND_PICK && d.value & 0xffff_ffff == u64::from(refill.slot)
+            });
+            assert!(picked, "seed {seed}: the refilled slot runs again");
+        }
     }
     assert!(refilled > 0, "some seed crashes a slot and refills it");
 }
@@ -161,8 +183,10 @@ fn every_seed_of_the_pump_scenario_passes_and_a_crashed_slot_is_refilled() {
 #[test]
 fn in_cohort_0_no_step_nests() {
     for seed in [0, 8, 16, 24, 32] {
+        assert_eq!(crate::seed::cohort(seed), 0);
         let (report, seen) = watched(pumps(3), seed);
         passed(&report);
+        assert!(!seen.is_empty(), "seed {seed}: the slots made port calls");
         assert!(
             seen.iter().all(|(.., stack)| stack.len() == 1),
             "seed {seed}"
@@ -274,6 +298,30 @@ fn a_test_check_sees_an_acknowledgement_that_moved_no_record() {
     );
 }
 
+/// Asserts that the failure text names the seed and both replay commands.
+fn replays(report: &Report, seed: u64) {
+    let text = report.failure_text().expect("a failure text");
+    assert!(text.contains(&format!("at seed {seed}")), "{text}");
+    let test = format!("replay: TOD_SEED={seed} cargo test -p tod-sim -- {CASE} --exact");
+    let binary = format!(
+        "replay: cargo run --release --locked --bin tod-sim -- --seed {seed} --case {CASE}"
+    );
+    assert!(text.contains(&test) && text.contains(&binary), "{text}");
+}
+
+/// Asserts that the failed run's trace is a strict prefix of the trace of the same seed with no failing check,
+/// so no decision follows the failure.
+fn stops_at_the_failure(failed: &Report, seed: u64) {
+    let full = checked(seed, Box::new(|_, _, _| Tally::default()), None);
+    passed(&full);
+    let (cut, whole) = (failed.trace.records(), full.trace.records());
+    assert!(
+        cut.len() < whole.len() && whole.starts_with(cut),
+        "seed {seed}"
+    );
+    assert!(failed.fault_calls < full.fault_calls, "seed {seed}");
+}
+
 #[test]
 fn a_check_that_fails_at_step_5_ends_the_run_with_its_clause_the_seed_and_the_replay_commands() {
     let check = || -> super::TestCheck {
@@ -287,54 +335,47 @@ fn a_check_that_fails_at_step_5_ends_the_run_with_its_clause_the_seed_and_the_re
     };
     let first = checked(9, check(), None);
     let again = checked(9, check(), None);
-    assert_eq!(
-        first.digest(),
-        again.digest(),
-        "no decision follows the failure"
-    );
-    assert_eq!(first.trace, again.trace);
+    assert_eq!(first.digest(), again.digest());
     let failure = first.failure.as_ref().expect("a failed run");
     assert_eq!(failure.id, FailureId::Clause("T.5".to_owned()));
+    replays(&first, 9);
+    stops_at_the_failure(&first, 9);
     let text = first.failure_text().expect("a failure text");
-    assert!(text.contains("at seed 9"), "{text}");
-    assert!(
-        text.contains(&format!(
-            "TOD_SEED=9 cargo test -p tod-sim -- {CASE} --exact"
-        )),
-        "{text}"
-    );
-    assert!(text.contains(&format!("--seed 9 --case {CASE}")), "{text}");
     assert!(
         text.contains("at snapshot 5"),
         "the state at failure: {text}"
     );
 }
 
+/// A check that fails at the first snapshot taken while two frames stand on the stack.
+fn nested_failure(seed: u64) -> Report {
+    let deep = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&deep);
+    let watch: super::TestWatch = Box::new(move |_, _, _, stack| {
+        flag.store(stack.len() > 1, Ordering::Relaxed);
+    });
+    let check: super::TestCheck = Box::new(move |_, _, _| {
+        if deep.load(Ordering::Relaxed) {
+            violation("T.nested")
+        } else {
+            Tally::default()
+        }
+    });
+    checked(seed, check, Some(watch))
+}
+
 #[test]
 fn a_check_that_fails_inside_a_nested_step_ends_the_run() {
-    let deep = Arc::new(AtomicBool::new(false));
+    let nested = FailureId::Clause("T.nested".to_owned());
     let found = (0..64).find(|&seed| {
-        let flag = Arc::clone(&deep);
-        let watch: super::TestWatch = Box::new(move |_, _, _, stack| {
-            flag.store(stack.len() > 1, Ordering::Relaxed);
-        });
-        let flag = Arc::clone(&deep);
-        let check: super::TestCheck = Box::new(move |_, _, _| {
-            if flag.load(Ordering::Relaxed) {
-                violation("T.nested")
-            } else {
-                Tally::default()
-            }
-        });
-        let report = checked(seed, check, Some(watch));
-        report
-            .failure
-            .is_some_and(|failure| failure.id == FailureId::Clause("T.nested".to_owned()))
+        let report = nested_failure(seed);
+        report.failure.is_some_and(|failure| failure.id == nested)
     });
-    assert!(
-        found.is_some(),
-        "some seed's check fails at a snapshot inside a nested step"
-    );
+    let seed = found.expect("some seed's check fails at a snapshot inside a nested step");
+    let (first, again) = (nested_failure(seed), nested_failure(seed));
+    assert_eq!(first.digest(), again.digest(), "seed {seed}");
+    replays(&first, seed);
+    stops_at_the_failure(&first, seed);
 }
 
 fn correlation() -> CorrelationId {
@@ -559,44 +600,92 @@ fn a_step_whose_first_applied_commit_leaves_its_wait_unstored_fails_the_call_rul
     );
 }
 
+/// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.
+fn nesting(
+    inner: impl FnMut(bool) -> Stepped + Send + 'static,
+    after: impl Fn() + Send + 'static,
+) -> Scenario {
+    let inside = Arc::new(AtomicBool::new(false));
+    let (flag, mark) = (Arc::clone(&inside), inside);
+    let outer = script(move |ctx| {
+        mark.store(true, Ordering::Relaxed);
+        let polled = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        mark.store(false, Ordering::Relaxed);
+        after();
+        Ok(if polled.is_ok() {
+            Did::Acted
+        } else {
+            Did::Idle
+        })
+    });
+    let mut inner = inner;
+    let nested = script(move |_| inner(flag.load(Ordering::Relaxed)));
+    scenario(vec![vec![outer], vec![nested]], arrivals(4))
+}
+
+fn panicking() -> Scenario {
+    nesting(
+        |inside| {
+            assert!(!inside, "the nested step's own panic");
+            Ok(Did::Idle)
+        },
+        || {},
+    )
+}
+
 #[test]
 fn a_panic_inside_a_nested_step_fails_the_run_and_the_next_run_passes() {
-    let inside = Arc::new(AtomicBool::new(false));
-    let found = (0..64).find_map(|seed| {
-        let (flag, mark) = (Arc::clone(&inside), Arc::clone(&inside));
-        let outer = script(move |ctx| {
-            mark.store(true, Ordering::Relaxed);
-            let polled = ctx.call(Verb::Intake(source(0)), None, |kernel| {
-                kernel.intake(&source(0), 1)
-            });
-            mark.store(false, Ordering::Relaxed);
-            Ok(if polled.is_ok() {
-                Did::Acted
-            } else {
-                Did::Idle
-            })
-        });
-        let panicky = script(move |_| {
-            assert!(!flag.load(Ordering::Relaxed), "the nested step's own panic");
-            Ok(Did::Idle)
-        });
-        let report = run(
-            scenario(vec![vec![outer], vec![panicky]], arrivals(4)),
-            CASE,
-            seed,
-            Oracle::On,
-        );
-        (report.failure.as_ref().map(|f| f.id.clone()) == Some(FailureId::Panic)).then_some(report)
-    });
-    let report = found.expect("some seed nests the panicking step");
+    let failed = |report: &Report| report.failure.as_ref().map(|f| f.id.clone());
+    let panicked =
+        |seed| failed(&run(panicking(), CASE, seed, Oracle::On)) == Some(FailureId::Panic);
+    let seed = (0..64)
+        .find(|&seed| panicked(seed))
+        .expect("some seed nests the panicking step");
+    let (report, weak) = execute(panicking(), CASE, seed, Oracle::On, Hooks::default());
+    assert!(
+        weak.upgrade().is_none(),
+        "a panicked run frees its adapters"
+    );
     let text = report.failure_text().expect("a failure text");
     assert!(text.contains("the nested step's own panic"), "{text}");
-    assert!(text.contains("replay: TOD_SEED="), "{text}");
-    assert!(
-        text.contains("replay: cargo run --release --locked --bin tod-sim -- --seed"),
-        "{text}"
-    );
+    replays(&report, seed);
     passed(&run(pumps(2), CASE, 5, Oracle::On));
+}
+
+#[test]
+fn a_failure_that_stood_before_a_panic_stays() {
+    let scenario = || {
+        let failed = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&failed);
+        nesting(
+            move |inside| {
+                if inside {
+                    failed.store(true, Ordering::Relaxed);
+                    return Err(crate::report::Failure {
+                        id: FailureId::UnclassifiedError,
+                        detail: "the nested step's failure".to_owned(),
+                    });
+                }
+                Ok(Did::Idle)
+            },
+            move || {
+                assert!(
+                    !seen.load(Ordering::Relaxed),
+                    "the outer step's panic after the failure"
+                )
+            },
+        )
+    };
+    let found = (0..64).find_map(|seed| {
+        let report = run(scenario(), CASE, seed, Oracle::On);
+        report
+            .failure
+            .filter(|f| f.id == FailureId::UnclassifiedError)
+    });
+    let kept = found.expect("some seed fails inside a nested step and then panics");
+    assert_eq!(kept.detail, "the nested step's failure");
 }
 
 #[test]
@@ -683,5 +772,124 @@ fn a_violation_through_the_evaluation_entry_names_its_clause_the_seed_and_the_st
             "TOD_SEED=41 cargo test -p tod-sim -- {CASE} --exact"
         )),
         "{text}"
+    );
+}
+
+#[test]
+fn episode_2_nests_the_claim_inside_the_holders_commit_and_refuses_that_commit() {
+    let (report, seen) = watched(registering(&[2]), 17);
+    passed(&report);
+    let claim = seen.iter().position(|(slot, method, outcome, stack)| {
+        *slot == SlotId(1)
+            && *method == Method::Commit
+            && *outcome == Outcome::Done
+            && stack.as_slice() == [SlotId(0), SlotId(1)]
+    });
+    let claim = claim.expect("the other slot's claim applies inside the holder's call");
+    let outer = seen[claim..]
+        .iter()
+        .find(|(slot, method, ..)| *slot == SlotId(0) && *method == Method::Commit);
+    assert!(
+        matches!(
+            outer,
+            Some((
+                ..,
+                Outcome::Refused(CommitError::Fenced(_) | CommitError::Conflict(_)),
+                _
+            ))
+        ),
+        "the holder's outer commit is refused: {outer:?}"
+    );
+    let fenced = seen[claim..].iter().any(|(slot, _, outcome, _)| {
+        *slot == SlotId(0) && matches!(outcome, Outcome::Refused(CommitError::Fenced(_)))
+    });
+    assert!(fenced, "the holder's verb ends at a commit answered Fenced");
+}
+
+#[test]
+fn a_refused_step_meets_the_fence_and_is_not_judged() {
+    let (report, seen) = watched(mismarked(true), 0);
+    passed(&report);
+    let fenced = seen.iter().any(|(_, method, outcome, _)| {
+        *method == Method::Commit && matches!(outcome, Outcome::Refused(CommitError::Fenced(_)))
+    });
+    assert!(fenced, "the stale step's commit is answered Fenced");
+    assert_eq!(report.premises.get("commit_step"), None);
+}
+
+#[test]
+fn an_arrival_is_pushed_inside_a_running_verb() {
+    let during = Arc::new(AtomicBool::new(false));
+    let found = (0..64).any(|seed| {
+        let flag = Arc::clone(&during);
+        let mut pushes = arrivals(2);
+        pushes.push(Push {
+            source: 0,
+            ready: Box::new(|view| events(view) >= 1),
+            content: Box::new(move |view| {
+                flag.store(!view.in_flight.is_empty(), Ordering::Relaxed);
+                arrival("late")
+            }),
+        });
+        let report = run(
+            scenario(vec![vec![pump()], vec![pump()]], pushes),
+            CASE,
+            seed,
+            Oracle::On,
+        );
+        passed(&report);
+        during.load(Ordering::Relaxed)
+    });
+    assert!(
+        found,
+        "some seed pushes an arrival while a verb is in flight"
+    );
+}
+
+#[test]
+fn the_end_point_names_its_end_condition_with_its_clauses() {
+    let world = crate::world::World::new(1, super::STORE_START, fixture());
+    world.push(0, arrival("k0"));
+    let last = world.snapshot();
+    let mut report = Report::new(CASE, 3);
+    let expected = ExpectedWork::new(Vec::new());
+    let point = Point::End {
+        last: &last,
+        expected: &expected,
+    };
+    assert!(evaluate(&mut report, 2, &point));
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("an unstored push fails end_intake");
+    let FailureId::End { name, clauses } = &failure.id else {
+        panic!("an end condition's id: {:?}", failure.id);
+    };
+    assert_eq!(
+        (name.as_str(), clauses.as_slice()),
+        ("end_intake", ["I1.e".to_owned()].as_slice())
+    );
+    assert!(
+        report.premises.contains_key("end_work"),
+        "every end condition runs"
+    );
+}
+
+/// One seed's digest, pinned, so a debug and a release run of this test show one digest across profiles.
+#[test]
+fn one_seeds_digest_is_the_same_in_every_profile() {
+    let report = run(pumps(2), CASE, 13, Oracle::On);
+    passed(&report);
+    let hex: String = report
+        .digest()
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        hex,
+        "84b811f118882e46aaddfd792a5c6b8a4b70fc4b8d4f98226a24c18eac3ad173",
+        "{}",
+        report.line()
     );
 }
