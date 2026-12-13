@@ -483,8 +483,11 @@ mod tests {
         }
     }
 
-    /// `enrolled_harness` returns the attribute run and body on success and reports an enrollment error on
-    /// failure.
+    /// Reads `proofs` as text and returns the attribute run and body of the function `harness`, or its
+    /// refusals. The attribute run is the unbroken run of lines that start with `#[` directly above the `fn`
+    /// line. The helper requires one header, a closing brace, exactly one proof attribute in the run with
+    /// only `#[kani::unwind(` lines beside it, and the name once in `proofs`. The check is textual and
+    /// compiles nothing: an item inside a block comment or behind a disabled configuration passes it.
     fn enrolled_harness<'a>(
         proofs: &'a str,
         harness: &str,
@@ -526,11 +529,13 @@ mod tests {
         }
     }
 
-    /// `cargo kani --harness <name>` runs all harnesses that match the filter, and only `--exact` limits the
-    /// match to the exact fully qualified name (`cargo kani --help`). A harness-count failure leaves the row's
-    /// property undecided. `enrolled_harness` returns `Err` unless `run` holds one line equal to `proof` and
-    /// `proofs` holds the harness name once. Within `crates/tod-core/src/proofs.rs` the filter then matches the
-    /// enrolled function alone, and that function is a harness.
+    /// Holds each lane's harness in `crates/tod-core/src/proofs.rs`, read as text, to its lane and ledger
+    /// rows: the cover count, the unwind setting of the attribute run, the number of assumptions, each row's
+    /// assertion message once and each row's fixed statement block once. `enrolled_harness` gives the run and
+    /// the body. `cargo kani --harness <name>` runs every harness whose qualified path holds the filter as a
+    /// substring (`cargo kani --help`), and rule 8 of decision 10 gives no pass to a run of zero or of more
+    /// than one harness. A layout that the compiler reads as no harness passes this test, and the bare command
+    /// then matches no harness.
     #[test]
     fn each_lanes_harness_holds_its_rows_assertions_and_the_bounds_its_line_names() {
         let proofs = include_str!("../../tod-core/src/proofs.rs");
