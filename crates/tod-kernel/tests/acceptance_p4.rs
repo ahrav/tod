@@ -2128,10 +2128,11 @@ mod owner_controls {
         let scope_reads = || store.reads(&Key::Scope(rig.scope));
         let wrapped = |to: &DestinationId, body: &[u8]| {
             let label = name.as_str().as_bytes();
-            let owned = *to == owner();
-            owned
-                .then(|| by_hand(task.id, task.scope, label, body))
-                .unwrap_or_else(|| body.to_vec())
+            if *to == owner() {
+                by_hand(task.id, task.scope, label, body)
+            } else {
+                body.to_vec()
+            }
         };
         for (requested_to, stored_to) in [(tracker(), owner()), (owner(), tracker())] {
             let kind = kind_of(&mut stream, "misrouted");
