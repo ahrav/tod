@@ -879,6 +879,31 @@ fn a_cancel_ends_on_a_stored_parent_cycle() {
 }
 
 #[test]
+fn a_cancel_past_a_stored_parent_cycle_reaches_every_task_it_holds() {
+    let (rig, _) = Rig::over(NoScan::over);
+    let created = rig.observer().now().unwrap();
+    let compartment = CompartmentId::of(rig.scope);
+    let [second, low, first, high] = [1, 2, 3, 4]
+        .map(|millis| TaskId::mint(Timestamp::from_millis(millis), rig.draw()).unwrap());
+    let task = |id: TaskId, parent: TaskId| {
+        let mut task = Task::new(id, Serves::Goal, rig.scope, compartment, created);
+        task.parent_task = Some(parent);
+        Record::Task(task)
+    };
+    rig.put(task(first, second));
+    for child in [second, low, high] {
+        let parent = if child == second { first } else { second };
+        rig.put(task(child, parent));
+    }
+    assert_eq!(rig.kernel.cancel_task(first), Ok(()));
+    let rule = "the walk meets the task it began at between a child whose id sorts before that task and \
+                one whose id sorts after it, skips it and goes on";
+    for id in [first, second, low, high] {
+        assert_eq!(rig.task(id).0.state, TaskState::Cancelled, "{rule}: {id}");
+    }
+}
+
+#[test]
 fn a_token_that_no_claim_granted_is_refused() {
     let rig = Rig::new();
     let event = rig.take_in(arrival("start"));

@@ -1,15 +1,19 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::clock::InMemoryClock;
-use tod_core::ports::record_store::{InMemoryRecordStore, Record, RecordStore};
+use tod_core::ports::record_store::{
+    CommitError, DueIndex, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary, Record,
+    RecordKind, RecordStore, Transaction, Versioned,
+};
 use tod_core::records::{
-    Alert, CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind,
-    EventStatus, IntakeFailure, Key, Position, Scope, ScopeId, SourceCursor, SourceId, Timestamp,
-    WorkerId,
+    Alert, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
+    EventKind, EventStatus, IntakeFailure, Key, Position, Scope, ScopeId, SourceCursor, SourceId,
+    TaskId, Timestamp, WorkerId,
 };
 use tod_core::verbs::HealthState;
-use tod_kernel::{FleetStatus, Kernel, SourceState, SourceStatus, StandingAlert};
+use tod_kernel::{FleetStatus, Kernel, KernelError, SourceState, SourceStatus, StandingAlert};
 
 mod support;
 
@@ -110,6 +114,100 @@ const KINDS: [PortErrorKind; 3] = [
     PortErrorKind::Refused,
     PortErrorKind::OutcomeUnknown,
 ];
+
+/// For sequential calls through `read`, `FailsAt` returns `Unavailable` on call `fails + 1` and forwards each
+/// other call. `scan` and `commit` panic.
+struct FailsAt {
+    inner: InMemoryRecordStore,
+    fails: usize,
+    calls: AtomicUsize,
+}
+
+impl FailsAt {
+    fn over(inner: InMemoryRecordStore, fails: usize) -> Arc<Self> {
+        let calls = AtomicUsize::new(0);
+        Arc::new(Self {
+            inner,
+            fails,
+            calls,
+        })
+    }
+
+    fn fired(&self) -> bool {
+        self.calls.load(Ordering::SeqCst) > self.fails
+    }
+
+    fn read(&self) -> Result<&InMemoryRecordStore, PortError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == self.fails {
+            return Err(PortError::new(PortErrorKind::Unavailable, "an armed fault"));
+        }
+        Ok(&self.inner)
+    }
+}
+
+impl RecordStore for FailsAt {
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.read()?.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        self.read()?.get(key)
+    }
+
+    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        panic!("the status read scans the {kind:?} records")
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.read()?.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.read()?.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.read()?
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.read()?.open_waits_of_task(task, after, limit)
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.read()?.records_with(entry, after, limit)
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.read()?.records_due(index, through, after, limit)
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        panic!("the status read commits {transaction:?}")
+    }
+}
 
 mod acceptance {
     mod p8 {
@@ -479,6 +577,24 @@ mod acceptance {
             let rule = "a condition whose id is out of range reads as not recorded";
             let standing = vec![StandingAlert::new(alert, false)];
             assert_eq!(world.status().alerts, standing, "{rule}");
+
+            let world = World::new(2 * STALE_AFTER_MS);
+            let source = world.source("unchecked", world.rig.scope);
+            let created = world.ago(STALE_AFTER_MS + late);
+            world.edit(&source, |cursor| {
+                cursor.checked_at = None;
+                cursor.created_at = created;
+            });
+            let onset = Timestamp::from_millis(created.as_millis() + STALE_AFTER_MS);
+            let alert = Alert::StaleIntake {
+                source: source.clone(),
+                onset,
+            };
+            let status = world.status();
+            let rule = "a cursor with no good check ages from its creation";
+            let standing = vec![StandingAlert::new(alert, false)];
+            assert_eq!(status.alerts, standing, "{rule}");
+            assert_eq!(find(&status, &source).state, SourceState::Stale, "{rule}");
         }
 
         #[test]
@@ -510,6 +626,49 @@ mod acceptance {
                 .collect();
             assert_eq!(listed.len(), 65, "one more source than a page");
             assert_eq!(listed, names, "each source once, in name order");
+
+            let late = stream.between(1, STALE_AFTER_MS);
+            let world = World::new(3 * STALE_AFTER_MS);
+            let child = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let record = world
+                .rig
+                .scope_record(child, Some(world.rig.scope), &[child]);
+            world.rig.put(Record::Scope(record));
+            let source = world.source("late", child);
+            world.edit(&source, |cursor| {
+                cursor.checked_at = Some(world.ago(STALE_AFTER_MS + late));
+            });
+            let threshold = world.cursor(&source).pending_after_ms;
+            world.pending(&source, "old", world.ago(threshold + late));
+            let mut store = Scope::store(world.now());
+            store.paused_at = Some(world.now());
+            world.rig.put(Record::Scope(store));
+            assert!(world.rig.kernel.raise_alerts(&source).is_ok());
+            let whole = world.status();
+            let recorded: Vec<bool> = whole.alerts.iter().map(|one| one.recorded).collect();
+            let rule =
+                "the pause with no note, then the source's stale intake and old work with theirs";
+            assert_eq!(recorded, [false, true, true], "{rule}");
+            let commits = world.commits();
+            let mut reads = 0;
+            loop {
+                let failing = FailsAt::over(world.rig.worker_store(), reads);
+                let (mut ports, _) = world.rig.worker_ports();
+                ports.record_store = failing.clone();
+                let worker = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+                let read = Kernel::new(ports, worker).status();
+                if !failing.fired() {
+                    assert_eq!(read, Ok(whole), "a read whose every port read passes");
+                    break;
+                }
+                let rule = format!("a read that fails after {reads} port reads answers no fleet");
+                assert_eq!(read, Err(KernelError::Unavailable), "{rule}");
+                reads += 1;
+            }
+            let rule =
+                "the store's clock, the store's scope, a page, and each source's and alert's reads";
+            assert!(reads >= 10, "{rule}: {reads}");
+            assert_eq!(world.commits(), commits, "the read commits nothing");
         }
     }
 }

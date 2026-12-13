@@ -23,9 +23,9 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     Alert, Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost,
-    DeliveryId, DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, IntakeFailure,
-    Key, Note, Operation, OperationId, Position, Receipt, Scope, ScopeId, Serves, SourceCursor,
-    SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
+    DeliveryId, DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, FencingToken,
+    IntakeFailure, Key, Note, Operation, OperationId, Position, Receipt, Scope, ScopeId, Serves,
+    SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_kernel::Kernel;
 
@@ -314,6 +314,27 @@ fn paused_scope(at: Timestamp) -> Scope {
     let mut scope = Scope::store(at);
     scope.paused_at = Some(at);
     scope
+}
+
+/// `contend` makes `handle` lose its next `left` commit attempts to `peer`. Before each attempt `peer` puts the
+/// store's scope with its `budget` capped at `left` billionths, preserving the scope's `paused_at`. `met` counts
+/// these attempts.
+fn contend(handle: &Arc<NoScan>, peer: InMemoryRecordStore, left: usize, met: Arc<AtomicUsize>) {
+    if left == 0 {
+        return;
+    }
+    let armed = handle.clone();
+    handle.before_commit(move || {
+        met.fetch_add(1, Ordering::SeqCst);
+        let key = Key::Scope(ScopeId::STORE);
+        let mut scope = match peer.get(&key).unwrap() {
+            Some(row) => as_scope(row.into_record()).expect("a scope at the store's scope key"),
+            None => Scope::store(peer.now().unwrap()),
+        };
+        scope.budget = Budget::capped_at(Cost::from_billionths(left as u64));
+        put(&peer, vec![Record::Scope(scope)]);
+        contend(&armed, peer, left - 1, met);
+    });
 }
 
 fn cursor(name: &str, scope: ScopeId, at: Timestamp) -> SourceCursor {
@@ -613,11 +634,16 @@ mod acceptance {
             busy.last_failure = Some(failure(earlier(at, failed), kind));
             let created = earlier(at, HOUR + over);
             let held = event(&busy, "held", created, 2);
+            let mut both = cursor("t\tu", scope, at);
+            both.checked_at = Some(earlier(at, HOUR + late));
+            let stuck = event(&both, "stuck", created, 3);
             let records = vec![
                 Record::Scope(scope_record(scope, at)),
                 Record::SourceCursor(odd),
                 Record::SourceCursor(busy),
                 Record::Event(held),
+                Record::SourceCursor(both),
+                Record::Event(stuck),
             ];
             put(&memory.records, records);
             let handle = memory.records.worker();
@@ -627,12 +653,13 @@ mod acceptance {
             };
             let (exit, out, err) = run(&memory.ports(handle), &command);
             assert_eq!(exit, Exit::Failed, "a refused alert record fails the run");
-            assert_eq!(err.lines().count(), 1, "one line on standard error");
+            let rule = "one line on standard error, which names the command and the fixed reason";
+            assert_eq!(err, "tod status: an alert's record failed\n", "{rule}");
             let lines: Vec<&str> = out.lines().collect();
             assert_eq!(
                 lines.len(),
-                5,
-                "the header, two sources and two alerts: {out}"
+                8,
+                "the header, three sources and four alerts: {out}"
             );
             let now = memory.records.now().unwrap().as_millis();
             assert_eq!(
@@ -640,7 +667,8 @@ mod acceptance {
                 now,
                 "the header takes the store's time"
             );
-            assert_eq!(field(lines[0], "sources"), "2");
+            let rule = "sources= counts the source lines, whatever the count of alerts";
+            assert_eq!(field(lines[0], "sources"), "3", "{rule}");
             let name = r"a\x20b\x0ac\x5cd\xc3\xa9";
             assert_eq!(field(lines[1], "source"), name, "the name prints escaped");
             assert_eq!(field(lines[1], "state"), "stale");
@@ -651,15 +679,26 @@ mod acceptance {
             assert_eq!(millis(lines[2], "oldest_pending_age_ms"), HOUR + over);
             assert_eq!(millis(lines[2], "last_failure_age_ms"), failed);
             assert_eq!(field(lines[2], "last_failure_kind"), word);
-            assert_eq!(field(lines[3], "kind"), "stale");
+            let tabbed = r"t\x09u";
+            assert_eq!(field(lines[3], "source"), tabbed, "the name prints escaped");
+            assert_eq!(field(lines[3], "state"), "stale");
+            assert_eq!(millis(lines[3], "pending"), 1);
+            assert_eq!(field(lines[4], "kind"), "stale");
             assert_eq!(
-                field(lines[3], "subject"),
+                field(lines[4], "subject"),
                 name,
                 "the subject prints escaped"
             );
-            assert_eq!(field(lines[4], "kind"), "pending");
-            assert_eq!(millis(lines[4], "onset_ms"), created.as_millis() + HOUR);
-            for line in &lines[3..] {
+            assert_eq!(field(lines[5], "kind"), "pending");
+            assert_eq!(field(lines[5], "subject"), "busy");
+            assert_eq!(millis(lines[5], "onset_ms"), created.as_millis() + HOUR);
+            let rule = "each alert of a source prints the name escaped, stale before old work";
+            let pair: Vec<(&str, &str)> = lines[6..]
+                .iter()
+                .map(|line| (field(line, "kind"), field(line, "subject")))
+                .collect();
+            assert_eq!(pair, [("stale", tabbed), ("pending", tabbed)], "{rule}");
+            for line in &lines[4..] {
                 assert_eq!(field(line, "recorded"), "no", "no alert's record stands");
             }
 
@@ -777,6 +816,52 @@ mod acceptance {
                 [0; 4],
                 "clock, entropy, intake and destination"
             );
+
+            let id = task.id.to_string();
+            let mut lines = Vec::new();
+            for passed in 0.. {
+                let failing = Arc::new(NoScan::over(memory.records.worker()));
+                failing.fail_get_after(passed);
+                let mut ports = memory.ports(memory.records.worker());
+                ports.record_store = failing.clone();
+                let (exit, out, err) = run(&ports, &commands[3]);
+                if failing.faults_fired() == 0 {
+                    assert_eq!(exit, Exit::Ran, "a cancel whose reads all pass: {err}");
+                    break;
+                }
+                let rule = format!("a cancel whose read fails after {passed} reads prints no line");
+                assert_eq!((exit, out.as_str()), (Exit::Failed, ""), "{rule}");
+                lines.push(err);
+            }
+            let (after, walk) = lines.split_last().expect("a cancel reads the store");
+            let stopped = format!("tod cancel: {id}: the cancel stopped and may stand in part\n");
+            let rule = "a walk that stops on an unavailable store says that it may stand in part";
+            assert!(!walk.is_empty(), "{rule}");
+            for line in walk {
+                assert_eq!(*line, stopped, "{rule}");
+            }
+            let rule = "a failed read of the task after the walk names the store";
+            let unread = format!("tod cancel: {id}: a store is unavailable\n");
+            assert_eq!(*after, unread, "{rule}");
+            let (mut last, _) = task_with_wait(scope, at, 4);
+            last.fencing_token = FencingToken::new(u64::MAX).unwrap();
+            put(&memory.records, vec![Record::Task(last.clone())]);
+            let before = every_record(&memory.records);
+            let command = Command::Cancel {
+                root: unused_root(),
+                task: last.id,
+            };
+            let (exit, out, err) = run(&memory.ports(memory.records.worker()), &command);
+            let rule = "a cancel the kernel refuses for a live task at the last token";
+            assert_eq!((exit, out.as_str()), (Exit::Failed, ""), "{rule}");
+            let line = format!("tod cancel: {}: the cancel failed\n", last.id);
+            assert_eq!(err, line, "{rule}");
+            assert_eq!(every_record(&memory.records), before, "{rule}");
+            assert_eq!(
+                memory.unused(),
+                [0; 4],
+                "a failed cancel calls no unused port"
+            );
         }
 
         #[test]
@@ -842,6 +927,9 @@ mod acceptance {
                 paused_at: None,
             };
             assert_eq!(operator::resume(&handle), Ok(resumed));
+            let rule = "a resume of a store that was paused and resumed makes no commit";
+            assert_eq!(operator::resume(&handle), Ok(resumed), "{rule}");
+            assert_eq!(handle.0.commits(), 2, "{rule}");
             assert_eq!(pause(&handle), Ok(paused), "a pause after a resume");
             assert_eq!(handle.0.commits(), 3);
             let mut ids: Vec<_> = notes(&memory.records).iter().map(|note| note.id).collect();
@@ -941,12 +1029,74 @@ mod acceptance {
                     operator::pause(&peer, &*blobs).is_ok(),
                     "the peer pauses again"
                 );
+                let (mut newer, _) = record(&peer, Key::Scope(ScopeId::STORE), as_scope);
+                newer.budget = Budget::capped_at(Cost::from_billionths(7));
+                put(&peer, vec![Record::Scope(newer)]);
             });
-            let rule =
-                "a resume that loses to another writer reads again and lifts the newer pause";
+            let rule = "a resume that loses to another writer reads again, lifts the newer pause and keeps \
+                        the newer record's other fields";
             assert_eq!(operator::resume(&racing), Ok(resumed), "{rule}");
             let (store, version) = record(&raced.records, Key::Scope(ScopeId::STORE), as_scope);
-            assert_eq!((store.paused_at, version), (None, 4), "{rule}");
+            let budget = Budget::capped_at(Cost::from_billionths(7));
+            assert_eq!(
+                (store.paused_at, store.budget, version),
+                (None, budget, 5),
+                "{rule}"
+            );
+
+            let kept = Memory::new(at);
+            let mut scope = Scope::store(at);
+            scope.budget = budget;
+            put(&kept.records, vec![Record::Scope(scope.clone())]);
+            let handle = NoScan::over(kept.records.worker());
+            let rule = "a pause of a stored scope keeps every other field as stored";
+            let outcome = operator::pause(&handle, &*kept.blobs);
+            assert_eq!(outcome, Ok(paused), "{rule}");
+            let (held, version) = record(&kept.records, Key::Scope(ScopeId::STORE), as_scope);
+            scope.paused_at = Some(at);
+            assert_eq!((held, version), (scope, 2), "{rule}");
+
+            for conflicts in [7, 8] {
+                let busy = Memory::new(at);
+                let racing = Arc::new(NoScan::over(busy.records.worker()));
+                let met = Arc::new(AtomicUsize::new(0));
+                contend(&racing, busy.records.worker(), conflicts, met.clone());
+                let outcome = operator::pause(&*racing, &*busy.blobs);
+                let rule = format!("a pause makes at most 8 attempts, {conflicts} of them lost");
+                assert_eq!(met.load(Ordering::SeqCst), conflicts, "{rule}");
+                let (store, _) = record(&busy.records, Key::Scope(ScopeId::STORE), as_scope);
+                if conflicts < 8 {
+                    assert_eq!(outcome, Ok(paused), "{rule}");
+                    assert_eq!(store.paused_at, Some(at), "{rule}");
+                    assert_eq!(notes(&busy.records).len(), 1, "{rule}");
+                } else {
+                    let reason = "other writers changed the store's scope on each attempt";
+                    assert_eq!(outcome.unwrap_err().to_string(), reason, "{rule}");
+                    assert_eq!(racing.0.commits(), 0, "{rule}");
+                    assert_eq!(store.paused_at, None, "{rule}");
+                    assert_eq!(notes(&busy.records), Vec::new(), "{rule}");
+                }
+
+                let busy = Memory::new(at);
+                let peer = NoScan::over(busy.records.worker());
+                assert_eq!(operator::pause(&peer, &*busy.blobs), Ok(paused));
+                let racing = Arc::new(NoScan::over(busy.records.worker()));
+                let met = Arc::new(AtomicUsize::new(0));
+                contend(&racing, busy.records.worker(), conflicts, met.clone());
+                let outcome = operator::resume(&*racing);
+                let rule = format!("a resume makes at most 8 attempts, {conflicts} of them lost");
+                assert_eq!(met.load(Ordering::SeqCst), conflicts, "{rule}");
+                let (store, _) = record(&busy.records, Key::Scope(ScopeId::STORE), as_scope);
+                if conflicts < 8 {
+                    assert_eq!(outcome, Ok(resumed), "{rule}");
+                    assert_eq!(store.paused_at, None, "{rule}");
+                } else {
+                    let reason = "other writers changed the store's scope on each attempt";
+                    assert_eq!(outcome.unwrap_err().to_string(), reason, "{rule}");
+                    assert_eq!(racing.0.commits(), 0, "{rule}");
+                    assert_eq!(store.paused_at, Some(at), "{rule}");
+                }
+            }
 
             let taken = Memory::new(at);
             let first = alert(0).note(ScopeId::STORE, CompartmentId::of(ScopeId::STORE), at);
@@ -974,7 +1124,9 @@ mod acceptance {
                 let before = every_record(&odd.records);
                 let handle = NoScan::over(odd.records.worker());
                 let rule = "a pause on a record at the store's scope key that is no store scope";
-                assert!(operator::pause(&handle, &*odd.blobs).is_err(), "{rule}");
+                let refused = operator::pause(&handle, &*odd.blobs).unwrap_err();
+                let reason = "the record at the store's scope is no store scope";
+                assert_eq!(refused.to_string(), reason, "{rule}");
                 assert_eq!(
                     every_record(&odd.records),
                     before,
@@ -996,7 +1148,9 @@ mod acceptance {
             let beyond = Memory::new(far);
             let handle = NoScan::over(beyond.records.worker());
             let rule = "a pause at a store time past the range of an id writes nothing";
-            assert!(operator::pause(&handle, &*beyond.blobs).is_err(), "{rule}");
+            let refused = operator::pause(&handle, &*beyond.blobs).unwrap_err();
+            let reason = "the store's time is past the range of an id";
+            assert_eq!(refused.to_string(), reason, "{rule}");
             assert_eq!(every_record(&beyond.records), Vec::new(), "{rule}");
             let text = Alert::Pause {
                 scope: ScopeId::STORE,
@@ -1124,6 +1278,8 @@ mod acceptance {
             assert_eq!(err.lines().count(), 1, "one line on standard error");
             let rule = "the line names the command and holds no path";
             assert!(err.starts_with("tod status: "), "{rule}: {err}");
+            let rule = "the line holds the fixed reason and no text of the adapter's error";
+            assert_eq!(err, "tod status: the stores did not open\n", "{rule}");
             assert!(!err.contains(empty.to_str().unwrap()), "{rule}: {err}");
             assert!(!err.contains("empty"), "{rule}: {err}");
             fs::remove_dir(&empty).expect("the empty root is removed");
@@ -1140,16 +1296,20 @@ mod acceptance {
         fn pause_status_and_resume() {
             let mut stream = Stream::new("pause_status_and_resume");
             let pending = stream.between(1, 3);
+            let back = stream.between(2 * HOUR, 12 * HOUR);
             let scope =
                 ScopeId::mint(Timestamp::from_millis(1), u128::from(stream.draw())).unwrap();
             let mut case = Case::new("pause");
             let (root, stores) = case.stores("store");
             let (at, cursors) = fleet(&stores.records, scope, &["idle", "working"]);
+            let created = earlier(at, back);
             let held = (0..pending)
-                .map(|n| Record::Event(event(&cursors[1], &format!("e{n}"), at, n.into())));
+                .map(|n| Record::Event(event(&cursors[1], &format!("e{n}"), created, n.into())));
             put(&stores.records, held.collect());
             drop(stores);
             let header = |out: &str| out.lines().next().expect("a header").to_owned();
+            let onset = created.as_millis() + HOUR;
+            let old = format!("alert kind=pending subject=working onset_ms={onset} recorded=yes");
 
             let (code, out, err) = Case::run(&root, "pause", None);
             assert_eq!((code, out.lines().count()), (0, 1), "{err}");
@@ -1170,8 +1330,8 @@ mod acceptance {
             let lines: Vec<&str> = out.lines().collect();
             assert_eq!(
                 lines.len(),
-                4,
-                "the header, two sources and the pause: {out}"
+                5,
+                "the header, two sources, the pause and the old work: {out}"
             );
             assert_eq!(field(lines[0], "paused"), "yes");
             assert_eq!(millis(lines[0], "paused_at_ms"), paused);
@@ -1180,6 +1340,9 @@ mod acceptance {
             }
             let alert = format!("alert kind=pause subject=store onset_ms={paused} recorded=yes");
             assert_eq!(lines[3], alert);
+            let rule =
+                "a status run under a pause records the old work of a source that reads paused";
+            assert_eq!(lines[4], old, "{rule}");
 
             let (code, out, err) = Case::run(&root, "resume", None);
             assert_eq!((code, out.lines().count()), (0, 1), "{err}");
@@ -1194,10 +1357,18 @@ mod acceptance {
             let (code, out, err) = Case::run(&root, "status", None);
             assert_eq!(code, 0, "{err}");
             let lines: Vec<&str> = out.lines().collect();
-            assert_eq!(lines.len(), 3, "the header and two sources: {out}");
+            assert_eq!(
+                lines.len(),
+                4,
+                "the header, two sources and the old work: {out}"
+            );
             assert_eq!(field(lines[0], "paused"), "no");
-            let states: Vec<&str> = lines[1..].iter().map(|line| field(line, "state")).collect();
+            let states: Vec<&str> = lines[1..3]
+                .iter()
+                .map(|line| field(line, "state"))
+                .collect();
             assert_eq!(states, ["quiet", "busy"]);
+            assert_eq!(lines[3], old, "the old work's alert stays recorded");
 
             let (code, out, _) = Case::run(&root, "pause", None);
             assert_eq!(code, 0);
@@ -1215,7 +1386,8 @@ mod acceptance {
             assert_eq!(code, 0, "{err}");
             let alert = format!("alert kind=pause subject=store onset_ms={again} recorded=yes");
             let rule = "the second pause's alert reads as recorded";
-            assert_eq!(out.lines().last(), Some(alert.as_str()), "{rule}");
+            assert_eq!(out.lines().nth(3), Some(alert.as_str()), "{rule}");
+            assert_eq!(out.lines().last(), Some(old.as_str()), "{rule}");
             case.remove(&[scope]);
         }
 
@@ -1227,23 +1399,31 @@ mod acceptance {
                 ScopeId::mint(Timestamp::from_millis(1), u128::from(stream.draw())).unwrap();
             let mut case = Case::new("twice");
             let (root, stores) = case.stores("store");
-            let (at, mut cursors) = fleet(&stores.records, scope, &["late"]);
+            let (at, mut cursors) = fleet(&stores.records, scope, &["held", "late"]);
             let checked = earlier(at, back);
-            cursors[0].checked_at = Some(checked);
-            put(
-                &stores.records,
-                vec![Record::SourceCursor(cursors[0].clone())],
-            );
+            cursors[1].checked_at = Some(checked);
+            let held = vec![
+                Record::SourceCursor(cursors[1].clone()),
+                Record::Event(event(&cursors[0], "old", checked, 1)),
+            ];
+            put(&stores.records, held);
             drop(stores);
             let onset = checked.as_millis() + HOUR;
             let alert = format!("alert kind=stale subject=late onset_ms={onset} recorded=yes");
+            let old = format!("alert kind=pending subject=held onset_ms={onset} recorded=yes");
             for run in 0..2 {
                 let (code, out, err) = Case::run(&root, "status", None);
                 assert_eq!(code, 0, "run {run}: {err}");
                 assert_eq!(out.lines().last(), Some(alert.as_str()), "run {run}");
+                let lines: Vec<&str> = out.lines().collect();
+                let rule = "the old work of a source that is not stale is recorded as well";
+                assert_eq!(lines.len(), 5, "run {run}, {rule}: {out}");
+                assert_eq!(field(lines[1], "state"), "busy", "run {run}, {rule}");
+                assert_eq!(lines[3], old, "run {run}, {rule}");
             }
             let stores = stores::open(&root).expect("the stores open");
-            assert_eq!(notes(&stores.records).len(), 1, "one note for the episode");
+            let rule = "one note for the episode of each of the two alerts";
+            assert_eq!(notes(&stores.records).len(), 2, "{rule}");
             drop(stores);
             case.remove(&[scope]);
         }
@@ -1356,6 +1536,9 @@ mod acceptance {
                 words(&["cancel", root, &bad]),
                 words(&["cancel", root, &format!("{}A", &id[..31])]),
                 words(&["cancel", root, &format!("{id}0")]),
+                words(&["cancel", root, &format!(" {id}")]),
+                words(&["cancel", root, &format!("{id}\n")]),
+                words(&["STATUS", root]),
                 vec![OsString::from_vec(vec![0xff]), OsString::from(root)],
                 vec![
                     OsString::from("cancel"),
@@ -1367,6 +1550,8 @@ mod acceptance {
                 let (code, out, err) = tod(line.clone());
                 assert_eq!((code, out.as_str()), (2, ""), "{line:?}");
                 assert_eq!(err.lines().count(), 1, "{line:?}");
+                let usage = format!("{}\n", tod::cli::USAGE);
+                assert_eq!(err, usage, "the usage line: {line:?}");
             }
         }
     }
