@@ -1874,11 +1874,21 @@ mod recovery {
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
     mod on_disk {
         use std::fs::{self, DirBuilder, Permissions};
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
         use std::path::{Path, PathBuf};
-        use std::time::{SystemTime, UNIX_EPOCH};
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-        use tod::recovery::on_disk;
+        use tod::recovery::{ITEMS, on_disk};
+
+        mod bench_target {
+            include!("../benches/recovery_throughput.rs");
+
+            pub(super) fn run() -> ExitCode {
+                main()
+            }
+        }
 
         /// `case` makes a new directory of mode 0700 under the build's scratch root.
         fn case(name: &str) -> PathBuf {
@@ -1955,10 +1965,100 @@ mod recovery {
         #[test]
         fn a_run_on_disk_gives_its_line_and_leaves_no_directory() {
             let case = case("fresh");
+            let before = Instant::now();
             let line = on_disk(&case).expect("the run on disk passes its checks");
+            let call = before.elapsed();
             let value = measured(&line).expect(&line);
             assert!(value.is_finite() && value > 0.0, "{line}");
+            let floor = ITEMS as f64 / call.as_secs_f64();
+            assert!(
+                value >= floor,
+                "{line}: the call took {call:?}, and a span inside it gives {floor} or more"
+            );
             fs::remove_dir(&case).expect("the run left its case's directory empty");
+        }
+
+        #[test]
+        fn the_bench_targets_main_prints_one_line_that_its_own_run_bounds() {
+            const CHILD: &str = "TOD_RECOVERY_BENCH_CHILD";
+            const NAME: &str =
+                "recovery::on_disk::the_bench_targets_main_prints_one_line_that_its_own_run_bounds";
+            let spawned = format!("spawned by {}", std::os::unix::process::parent_id());
+            match std::env::var_os(CHILD) {
+                Some(role) if role == spawned.as_str() => {
+                    println!();
+                    assert_eq!(bench_target::run(), std::process::ExitCode::SUCCESS);
+                    return;
+                }
+                Some(role) => panic!(
+                    "{CHILD}={role:?} stands in the parent's environment; the case runs with it unset"
+                ),
+                None => {}
+            }
+
+            let before = Instant::now();
+            let child = Command::new(std::env::current_exe().expect("the test's own path"))
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, format!("spawned by {}", std::process::id()))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("start the bench target's main");
+            let id = child.id();
+            let output = child.wait_with_output().expect("wait for the child");
+            let run = before.elapsed();
+            let out = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{out}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let lines: Vec<_> = out
+                .lines()
+                .filter(|line| line.contains("tod-measure"))
+                .collect();
+            let [line] = lines[..] else {
+                panic!("the child's standard output holds {lines:?}");
+            };
+            let value = measured(line).expect(line);
+            let floor = ITEMS as f64 / run.as_secs_f64();
+            assert!(
+                value.is_finite() && value >= floor,
+                "{line}: the child ran for {run:?}, and a span inside it gives {floor} or more"
+            );
+            let made = format!("recovery_throughput-{id}-");
+            let left = fs::read_dir(env!("CARGO_TARGET_TMPDIR")).expect("read the scratch root");
+            let left: Vec<_> = left
+                .map(|entry| entry.expect("read an entry").file_name())
+                .filter(|name| name.to_string_lossy().starts_with(&made))
+                .collect();
+            assert!(left.is_empty(), "the child left {left:?}");
+        }
+
+        fn stamps(dir: &Path) -> [i64; 4] {
+            let found = fs::symlink_metadata(dir).expect("read the directory");
+            [
+                found.ctime(),
+                found.ctime_nsec(),
+                found.mtime(),
+                found.mtime_nsec(),
+            ]
+        }
+
+        /// `settled` returns `dir`'s stamps when the change time of the directory created at `probe` exceeds
+        /// `dir`'s change time.
+        fn settled(dir: &Path, probe: &Path) -> [i64; 4] {
+            let stood = stamps(dir);
+            for _ in 0..10_000 {
+                made(probe);
+                let now = stamps(probe);
+                fs::remove_dir(probe).expect("remove the probe");
+                if now[..2] > stood[..2] {
+                    return stood;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            panic!("the file system's clock stands at or before {stood:?}");
         }
 
         #[test]
@@ -2018,6 +2118,70 @@ mod recovery {
 
             fs::remove_file(&link).expect("remove the link");
             fs::set_permissions(&target, Permissions::from_mode(0o700)).expect("open the target");
+            fs::remove_dir(&target).expect("remove the link's target");
+            fs::remove_dir(&case).expect("remove the case's directory");
+        }
+
+        #[test]
+        fn a_scratch_root_its_owner_and_a_group_can_write_gets_no_run() {
+            let case = case("owner-group-root");
+            let root = case.join("root");
+            made(&root);
+            fs::set_permissions(&root, Permissions::from_mode(0o770))
+                .expect("open the root to its group");
+            let stood = settled(&root, &case.join("probe"));
+
+            let error = on_disk(&root).expect_err("a root that a group can write");
+            assert_eq!(
+                error,
+                format!("the scratch root {root:?}: permission denied"),
+                "the root check refuses the run"
+            );
+            assert_eq!(entries(&root), 0, "the run made an entry under the root");
+            assert_eq!(mode(&root), 0o770, "the run changed the root's mode");
+            assert_eq!(
+                stamps(&root),
+                stood,
+                "an entry was made or removed under the root, or its mode was set"
+            );
+
+            fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("close the root");
+            fs::remove_dir(&root).expect("remove the root");
+            fs::remove_dir(&case).expect("remove the case's directory");
+        }
+
+        #[test]
+        fn a_link_to_a_directory_its_owner_can_write_gets_no_run() {
+            let case = case("linked-open-root");
+            let (target, link) = (case.join("target"), case.join("link"));
+            made(&target);
+            symlink(&target, &link).expect("make the link");
+            let stood = settled(&target, &case.join("probe"));
+
+            let error = on_disk(&link).expect_err("a root that is a link");
+            assert_eq!(
+                error,
+                format!("the scratch root {link:?}: not a directory"),
+                "the root check refuses the run"
+            );
+            let found = fs::symlink_metadata(&link).expect("read the link");
+            assert!(
+                found.file_type().is_symlink(),
+                "the link's name holds {found:?}"
+            );
+            assert_eq!(
+                fs::read_link(&link).expect("read the link's target"),
+                target
+            );
+            assert_eq!(entries(&target), 0, "the run made an entry behind the link");
+            assert_eq!(mode(&target), 0o700, "the run changed the target's mode");
+            assert_eq!(
+                stamps(&target),
+                stood,
+                "an entry was made or removed behind the link, or the target's mode was set"
+            );
+
+            fs::remove_file(&link).expect("remove the link");
             fs::remove_dir(&target).expect("remove the link's target");
             fs::remove_dir(&case).expect("remove the case's directory");
         }
