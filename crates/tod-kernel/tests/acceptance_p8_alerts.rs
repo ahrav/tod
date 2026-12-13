@@ -7,7 +7,8 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{
-    CommitError, InMemoryRecordStore, PageLimit, Record, RecordKind, RecordStore, TRANSACTION_BOUND,
+    CommitError, InMemoryRecordStore, PageLimit, Record, RecordKind, RecordStore,
+    TRANSACTION_BOUND, Versioned,
 };
 use tod_core::records::{
     Alert, Alias, AliasSet, Authority, Budget, CompartmentId, ContentHash, Cost, DeliveryId,
@@ -392,6 +393,17 @@ impl World {
         let source = self.rig.source.clone();
         let onset = Timestamp::from_millis(onset);
         Alert::OldWork { source, onset }.id().unwrap()
+    }
+
+    /// `put_keys` records one list of put keys per subsequent kernel store commit.
+    fn put_keys(&self) -> Arc<Mutex<Vec<Vec<Key>>>> {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let into = kept.clone();
+        self.store.record_commits(move |transaction| {
+            let puts = transaction.puts().iter();
+            locked(&into).push(puts.map(|put| put.record().key()).collect());
+        });
+        kept
     }
 }
 
@@ -2018,8 +2030,13 @@ mod acceptance {
             let key = Key::SourceCursor(source.clone());
             let mut lowered = world.cursor(&source);
             lowered.stale_after_ms = threshold;
+            let moved = Versioned::new(
+                Record::SourceCursor(lowered.clone()),
+                world.rig.row(&key).version() + 1,
+            );
             let peer = peer_put(&world.rig, Record::SourceCursor(lowered));
             world.store.after_get(key.clone(), peer);
+            let put = world.put_keys();
             let (reads, commits) = (world.store.reads(&key), world.caller().commits());
             let attempts = world.store.commit_attempts().len();
             let due = world.stale_id(START + threshold);
@@ -2043,6 +2060,16 @@ mod acceptance {
             assert_eq!(world.caller().commits() - commits, 1);
             assert_eq!(world.note_ids(), vec![due]);
             assert_eq!(world.cursor(&source).stale_after_ms, threshold);
+            assert_eq!(
+                *locked(&put),
+                vec![vec![Key::Note(due)]],
+                "the second plan's commit puts the note alone"
+            );
+            assert_eq!(
+                world.rig.row(&key),
+                moved,
+                "the cursor row stands as the peer put it, at the peer's version"
+            );
 
             // When a peer sets `pending_after_ms` to `u64::MAX` after `raise_alerts` reads the cursor,
             // `raise_alerts` preserves the peer's bound and raises only the stale note.
@@ -2056,8 +2083,13 @@ mod acceptance {
             let mut relaxed = world.cursor(&source);
             relaxed.pending_after_ms = u64::MAX;
             let key = Key::SourceCursor(source.clone());
+            let moved = Versioned::new(
+                Record::SourceCursor(relaxed.clone()),
+                world.rig.row(&key).version() + 1,
+            );
             let peer = peer_put(&world.rig, Record::SourceCursor(relaxed));
-            world.store.after_get(key, peer);
+            world.store.after_get(key.clone(), peer);
+            let put = world.put_keys();
             let (puts, commits) = (world.puts(), world.caller().commits());
             let attempts = world.store.commit_attempts().len();
             let stale = world.stale_id(checked + STALE_AFTER_MS);
@@ -2076,6 +2108,16 @@ mod acceptance {
             let cursor = world.cursor(&source);
             assert_eq!(cursor.pending_alert_at, None, "no old-work onset is stored");
             assert_eq!(cursor.pending_after_ms, u64::MAX, "the peer's bound stands");
+            assert_eq!(
+                *locked(&put),
+                vec![vec![Key::Note(stale)]],
+                "the second plan's commit puts the note alone"
+            );
+            assert_eq!(
+                world.rig.row(&key),
+                moved,
+                "the cursor row stands as the peer put it, at the peer's version"
+            );
         }
 
         #[test]
