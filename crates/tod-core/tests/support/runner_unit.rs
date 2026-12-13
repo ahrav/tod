@@ -566,6 +566,7 @@ enum Fault {
     /// A `stop` ends every accepted run.
     StopsEveryRun,
     StopOfALiveRunStopsEveryRun,
+    StopOfAnAskingRunStopsEveryRun,
     /// A `stop` of a run that an earlier `stop` named ends every accepted run.
     SecondStopStopsEveryRun,
     /// After a `stop`, an answer under an answered number returns `Ok`.
@@ -832,6 +833,9 @@ impl Runner for Wrong {
                 let ended = |event: &RunEvent| matches!(event, RunEvent::Ended(_));
                 !self.inner.log(target).iter().any(ended)
             }
+            Some(Fault::StopOfAnAskingRunStopsEveryRun) => {
+                matches!(self.inner.log(target).last(), Some(RunEvent::Asked(_)))
+            }
             Some(Fault::SecondStopStopsEveryRun) => repeated,
             _ => false,
         };
@@ -1024,6 +1028,14 @@ fn the_poll_suite_fails_a_fresh_submit_that_ends_an_idle_live_run() {
     the_poll_suite_fails(
         Fault::FreshSubmitEndsIdleRuns,
         "a fresh submit and its run's request leave an idle live run Idle",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_a_stop_of_an_asking_run_that_ends_an_idle_live_run() {
+    the_poll_suite_fails(
+        Fault::StopOfAnAskingRunStopsEveryRun,
+        "a stop of an asking run and the repeated submits behind it leave an idle live run Idle",
     );
 }
 

@@ -473,6 +473,8 @@ pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
 /// with request 1 outstanding, refuses its answer, and a repeated `submit` of a stopped run answers `Duplicate`
 /// and keeps `Stopped`. The fourth run polls `Ended(Stopped)` after its `stop`. On a normal return every run
 /// the suite accepted has ended.
+/// The `stop` of the asking second run and the two repeated submits leave the fourth run live and idle until its
+/// own `stop`.
 pub fn conformance_polls(
     runner: &dyn Runner,
     arm: &dyn Fn(SuiteScript),
@@ -746,6 +748,11 @@ pub fn conformance_polls(
             "the repeat restarts nothing and the first cause stays"
         );
     }
+    assert_eq!(
+        runner.poll(fresh),
+        Ok(RunPoll::Idle),
+        "a stop of an asking run and the repeated submits behind it leave an idle live run Idle"
+    );
     assert_eq!(runner.stop(fresh), Ok(()), "stop on a live run is Ok");
     assert_eq!(
         runner.poll(fresh),
