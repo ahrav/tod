@@ -8,13 +8,21 @@ of a key that gives the payload, and a health answer with a position left at the
 seed of 66 red: a read of repeats alone whose commit is left unacknowledged, and one that is acknowledged
 with no commit.
 
-The burst therefore adds three deliveries. Each is a twin: a bundle with the key of a first-source bundle of
-the first call and other bytes. One stands inside its original's read, behind every delivery of its key
-there. One is appended alone in the last wave, so one read holds a repeat and nothing else. One is appended
-under the second source, where the same key names a delivery of its own and gets an event of its own. The
-first two count as duplicates beside the 4 to 12 drawn repeats, which keep their originals' bytes as a
-producer's retry does. The twins take their draws from a stream of their own, so the drawn plan of every
-seed is as it was.
+The burst therefore adds three twins. A twin is a bundle with the key of a first-source bundle of the first
+call and other bytes. One stands inside its original's read, behind every delivery of its key there. One
+opens the last wave of the first source. One opens the second source's second wave, where the same key names
+a delivery of its own and gets an event of its own.
+
+Two retries with their originals' bytes stand beside the twins. Three further defects were red at a part of
+the 66 seeds, and two of them were green at seed 0, the seed a plain run takes: a lookup left out for the
+first or for the last delivery of a read, and a repeat inside one read found only where it follows its
+original directly. The last wave of the first source therefore ends with a retry of a bundle that a later
+call stored, so one read holds two repeats of two keys and nothing else, and its first and its last delivery
+each meet a stored event. The third twin comes a second time two places behind itself, so one read holds a
+new key, another delivery and then that key's repeat. The first two twins and the two retries count as
+duplicates beside the 4 to 12 drawn repeats, which keep their originals' bytes as a producer's retry does.
+The added deliveries take their draws from a stream of their own, so the drawn plan of every seed is as it
+was.
 
 The case marks events handled at three points. After the first two calls it handles every stored event, so
 each later repeat and both later twins meet a handled event. After the calls on the second wave it handles

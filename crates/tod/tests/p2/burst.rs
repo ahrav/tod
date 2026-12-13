@@ -26,7 +26,7 @@ use crate::shared::{
 
 const LARGE: usize = 1_000;
 const FIXTURE_PUTS: usize = 64;
-const TWIN_REPEATS: usize = 2;
+const ADDED_REPEATS: usize = 4;
 
 const _: () = assert!(COMMIT_BOUND == 30);
 const _: () = assert!(FIXTURE_PUTS <= TRANSACTION_BOUND);
@@ -143,8 +143,10 @@ impl Plan {
         let from = found.expect("the original stands in the window") + 1;
         a0.insert(from, inside);
         let late = twin(&mut added);
+        let retry = bundles[window + added.count(0, later - 1)].clone();
         let shared = twin(&mut added);
-        insert_after(&mut added, &mut b1, 0, &shared);
+        b1.insert(0, shared.clone());
+        b1.insert(2, shared);
         let first = a0.len();
         assert!(first < COMMIT_BOUND, "the first call's max stands below 30");
         a0.extend(a_tail);
@@ -158,10 +160,10 @@ impl Plan {
         Self {
             now,
             sources: [source("ci-alpha"), source("ci-beta")],
-            waves: [[a0, b0], [a1, b1], [vec![late], vec![largest]]],
+            waves: [[a0, b0], [a1, b1], [vec![late, retry], vec![largest]]],
             first,
             third,
-            repeats: repeats + TWIN_REPEATS,
+            repeats: repeats + ADDED_REPEATS,
             scopes,
         }
     }
@@ -555,7 +557,7 @@ pub fn run(test: &str) {
     let stored = burst.created.len();
     let taken = burst.call(0, LARGE);
     let alone = (taken, burst.created.len() - stored);
-    assert_eq!(alone, (1, 0), "a read of one repeat stores no event");
+    assert_eq!(alone, (2, 0), "a read of two repeats stores no event");
     let taken = burst.call(1, LARGE);
     assert_eq!(taken, 1, "the last call takes the largest arrival in");
     let repeats = burst.plan.repeats;
