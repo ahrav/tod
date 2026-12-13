@@ -88,7 +88,8 @@ impl Role for Pump {
 pub struct Probe {
     sources: Vec<usize>,
     worker: Option<WorkerId>,
-    /// What the worker saw at its last probe of each source. A hold that waits for a probe shares it.
+    /// `seen` tracks successful probes for the current worker.
+    /// A worker change makes previously seen sources eligible to be probed again at the same applied count and store time.
     pub(crate) seen: LastProbes,
 }
 
