@@ -24,7 +24,6 @@ pub(super) enum Relayed {
     End(EndCause),
 }
 
-/// `ByRelay` identifies a refusal the relay issues before dispatching a verb.
 enum Refused {
     ByRelay(RunRefusal),
     ByVerb(KernelError),
@@ -42,24 +41,18 @@ pub(super) fn relay(kernel: &Kernel, lease: &Lease, request: RunRequest) -> Rela
         refused: None,
         dispatched: false,
     };
-    let mut then = None;
-    let mut settling = false;
+    let then = match &request {
+        RunRequest::CommitStep(step) => stepped_end(step.then),
+        _ => None,
+    };
     let answered = match request {
         RunRequest::WakeContext => verb(kernel.wake_context(task).map(RunReply::WakeContext)),
         RunRequest::Read(key) => verb(kernel.read(task, &key).map(served)),
         RunRequest::CommitStep(step) => {
-            let ends = stepped_end(step.then);
-            settling = ends.is_some();
-            match owned(
-                kernel,
-                task,
-                step.waits.iter().map(|wait| wait.correlation_id),
-            ) {
+            let waits = step.waits.iter().map(|wait| wait.correlation_id);
+            match owned(kernel, task, waits, RunRefusal::Busy) {
                 Err(refusal) => Err(Refused::ByRelay(refusal)),
-                Ok(()) => verb(kernel.commit_step(lease, step)).map(|()| {
-                    then = ends;
-                    RunReply::Stepped
-                }),
+                Ok(()) => verb(kernel.commit_own_step(lease, step)).map(|()| RunReply::Stepped),
             }
         }
         RunRequest::RegisterWait(wait) => register(kernel, lease, wait),
@@ -77,7 +70,7 @@ pub(super) fn relay(kernel: &Kernel, lease: &Lease, request: RunRequest) -> Rela
     match answered {
         Ok(reply) => Relayed::Answer { reply, turn, then },
         Err(Refused::ByRelay(refusal)) => refused(refusal, turn),
-        Err(Refused::ByVerb(error)) => match map(&error, settling) {
+        Err(Refused::ByVerb(error)) => match map(&error, then.is_some()) {
             Mapped::End(cause) => Relayed::End(cause),
             Mapped::Refuse(refusal) => {
                 turn.refused = Some(error);
@@ -125,12 +118,13 @@ fn owned(
     kernel: &Kernel,
     task: TaskId,
     waits: impl IntoIterator<Item = CorrelationId>,
+    failed: RunRefusal,
 ) -> Result<(), RunRefusal> {
     for id in waits {
         match kernel.load::<Wait>(&Key::Wait(id)) {
             Ok(Some((wait, _))) if wait.task != task => return Err(RunRefusal::WrongTask),
             Ok(_) => {}
-            Err(_) => return Err(RunRefusal::Busy),
+            Err(_) => return Err(failed),
         }
     }
     Ok(())
@@ -138,15 +132,10 @@ fn owned(
 
 fn register(kernel: &Kernel, lease: &Lease, wait: WaitRequest) -> Result<RunReply, Refused> {
     let id = wait.correlation_id;
-    owned(kernel, lease.task, [id]).map_err(Refused::ByRelay)?;
+    owned(kernel, lease.task, [id], RunRefusal::Busy).map_err(Refused::ByRelay)?;
     let state = verb(kernel.register_wait(lease, wait))?;
-    match kernel.load::<Wait>(&Key::Wait(id)) {
-        Ok(Some((stored, _))) if stored.task != lease.task => {
-            Err(Refused::ByRelay(RunRefusal::WrongTask))
-        }
-        Ok(_) => Ok(RunReply::Wait(state)),
-        Err(_) => Err(Refused::ByRelay(RunRefusal::OutcomeUnknown)),
-    }
+    owned(kernel, lease.task, [id], RunRefusal::OutcomeUnknown).map_err(Refused::ByRelay)?;
+    Ok(RunReply::Wait(state))
 }
 
 fn effect_request(
@@ -169,6 +158,10 @@ fn effect_request(
                 Ok(state) => Ok(RunReply::Effect(id, state)),
                 Err(KernelError::OutcomeUnknown) => {
                     Ok(RunReply::Effect(id, OperationState::Unknown))
+                }
+                Err(KernelError::Contended) => {
+                    turn.refused = Some(KernelError::Contended);
+                    Err(Refused::ByRelay(RunRefusal::OutcomeUnknown))
                 }
                 Err(error) => verb(Err(error)),
             }

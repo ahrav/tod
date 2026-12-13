@@ -2,8 +2,10 @@
 Area: Worker loop
 
 In this increment `claim` takes no pause into account, and a run's model and tool calls go on under a pause. The
-pause of #70 still blocks a `bind` that would create a task and the dispatch mark, so a paused store makes no new
-task and sends no effect; a worker that holds a run relays its reads, steps and waits as before. The take-in's case
+pause of #70 still blocks a `bind` that would create a task and each new dispatch mark, a repeat send's among them,
+so a paused store makes no new task and commits no new dispatch mark. A mark that committed before the pause still makes
+its one delivery, as `70-bind-and-the-dispatch-mark-honor-the-store-s-pause.md` keeps it. A worker that holds a run
+relays its reads, steps and waits as before. The take-in's case
 `take_in_binds_and_settles_what_was_left_pending` shows the bind's half: under a pause of the store's scope the
 take-in creates no task, and after the resume the next take-in binds.
 

@@ -93,11 +93,10 @@ pub enum RequestKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndCause {
-    /// A waking pass failed before the runner accepted the run.
     NotStarted,
     /// The poll answered the run's end, or `Refused`.
     PeerGone,
-    /// `answer` returned an error, after the verb's commit.
+    /// `answer` returned an error.
     AnswerFailed,
     /// The peer handed over a request numbered above `RunLimits::turns`.
     TurnCap,
@@ -143,8 +142,8 @@ enum Phase {
 pub struct Worker {
     kernel: Kernel,
     runner: Arc<dyn Runner>,
-    /// `sources` pairs each source with the last key of its previous page.
-    sources: Vec<(SourceId, Option<Key>)>,
+    /// `sources` pairs each source with the last key of its previous page and the time of its scan's first page.
+    sources: Vec<(SourceId, Option<(Key, Timestamp)>)>,
     limits: RunLimits,
     phase: Phase,
 }
@@ -155,6 +154,19 @@ impl fmt::Debug for Worker {
             .field("limits", &self.limits)
             .field("sources", &self.sources)
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let run = match &self.phase {
+            Phase::Seeking => None,
+            Phase::Waking { retry, .. } => retry.map(|(run, _)| run),
+            Phase::Running { run, .. } => Some(*run),
+        };
+        if let Some(run) = run {
+            drop(self.runner.stop(run));
+        }
     }
 }
 
@@ -186,7 +198,7 @@ impl Worker {
             return quiet(false);
         };
         let (next, pass) = match std::mem::replace(&mut self.phase, Phase::Seeking) {
-            Phase::Seeking => self.seek(),
+            Phase::Seeking => self.seek(now),
             Phase::Waking { lease, retry } => self.wake(now, lease, retry),
             Phase::Running {
                 lease,
@@ -198,8 +210,8 @@ impl Worker {
         pass
     }
 
-    fn seek(&mut self) -> (Phase, WorkerPass) {
-        self.take_in();
+    fn seek(&mut self, now: Timestamp) -> (Phase, WorkerPass) {
+        self.take_in_at(Some(now));
         let idle = WorkerPass {
             renewed: false,
             did: PassKind::Idle,
@@ -224,7 +236,7 @@ impl Worker {
     }
 
     fn wake(
-        &mut self,
+        &self,
         now: Timestamp,
         lease: Lease,
         retry: Option<(CorrelationId, u8)>,
@@ -254,14 +266,12 @@ impl Worker {
                 (running, WorkerPass { renewed, did })
             }
             Err(error)
-                if matches!(
-                    error.kind(),
-                    PortErrorKind::Unavailable | PortErrorKind::Refused
-                ) =>
+                if unknown + 1 >= UNKNOWN_SUBMITS
+                    || matches!(
+                        error.kind(),
+                        PortErrorKind::Unavailable | PortErrorKind::Refused
+                    ) =>
             {
-                self.end(renewed, EndCause::NotStarted, Some(run))
-            }
-            Err(_) if unknown + 1 >= UNKNOWN_SUBMITS => {
                 self.end(renewed, EndCause::NotStarted, Some(run))
             }
             Err(_) => {
@@ -279,7 +289,7 @@ impl Worker {
     }
 
     fn run(
-        &mut self,
+        &self,
         now: Timestamp,
         lease: Lease,
         run: CorrelationId,

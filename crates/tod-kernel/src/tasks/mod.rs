@@ -88,7 +88,17 @@ impl Kernel {
     /// new wait is born `Completed` lists that completion as handled. A wait this commit stores `Open` takes one
     /// further look for its completion after the commit.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
-        let planned = self.attempt(|| self.plan_step(lease, &step));
+        self.commit(lease, &step, false)
+    }
+
+    /// Each planning attempt returns `WrongTask` if the step names a wait registered to a task other than the
+    /// leased task.
+    pub(crate) fn commit_own_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
+        self.commit(lease, &step, true)
+    }
+
+    fn commit(&self, lease: &Lease, step: &Step, own_waits: bool) -> Result<(), KernelError> {
+        let planned = self.attempt(|| self.plan_step(lease, step, own_waits));
         let opened = self.size_under(lease, planned)?;
         for wait in &opened {
             self.look_again(wait);
@@ -112,9 +122,14 @@ impl Kernel {
     /// The plan lists the waits that `commit_step` stores as `Open`. A refusal stands while the task row holds
     /// the version `leased` read. If the task version changes, `plan_step` returns `Plan::Retry` so the next
     /// attempt revalidates the lease.
-    fn plan_step(&self, lease: &Lease, step: &Step) -> Result<Plan<Vec<Wait>>, KernelError> {
+    fn plan_step(
+        &self,
+        lease: &Lease,
+        step: &Step,
+        own_waits: bool,
+    ) -> Result<Plan<Vec<Wait>>, KernelError> {
         let (task, version) = self.leased(lease)?;
-        match self.plan_leased(lease, step, task, version) {
+        match self.plan_leased(lease, step, task, version, own_waits) {
             Err(refusal) if is_refusal(&refusal) => {
                 self.answer_under(lease.task, version, Err(refusal))
             }
@@ -143,6 +158,7 @@ impl Kernel {
         step: &Step,
         mut task: Task,
         version: u64,
+        own_waits: bool,
     ) -> Result<Plan<Vec<Wait>>, KernelError> {
         if task.state != TaskState::Running {
             return Err(KernelError::IllegalTransition);
@@ -161,6 +177,9 @@ impl Kernel {
             let correlation = request.correlation_id;
             match self.plan_wait(&task, request)? {
                 WaitPlan::Registered(stored) => {
+                    if own_waits && stored.task != task.id {
+                        return Err(KernelError::WrongTask);
+                    }
                     named.insert(correlation, (stored.task, stored.state, false));
                 }
                 WaitPlan::New(wait, completion) => {

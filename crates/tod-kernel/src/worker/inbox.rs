@@ -1,5 +1,7 @@
-use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
-use tod_core::records::{CorrelationId, Event, EventId, EventStatus, Key, Task, TaskState};
+use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction, Versioned};
+use tod_core::records::{
+    CorrelationId, Event, EventId, EventStatus, Key, Task, TaskState, Timestamp,
+};
 use tod_core::verbs::{DueWait, SettleOutcome, Settlement};
 
 use super::{TakeIn, Worker};
@@ -9,22 +11,41 @@ impl Worker {
     /// `take_in` calls `intake` and reads one pending page per source, in list order, before it settles the due
     /// waits that `next_work` lists. After an `intake` error, `take_in` still reads the source's pending page.
     /// After a `records_with` error, `take_in` preserves the source's cursor and continues to the next source.
+    ///
+    /// Each source scans its pending events in key order from the first page. The scan keeps the timestamp
+    /// `now` of the take-in that read its first page. A short page ends the scan, and so does a full page whose
+    /// events all have a `created_at` later than that timestamp; the next take-in reads the first page again.
+    /// If `kernel.now()` fails when a source starts a scan, the next take-in retries that source's first page.
     pub fn take_in(&mut self) -> TakeIn {
+        let now = self.kernel.now().ok();
+        self.take_in_at(now)
+    }
+
+    pub(super) fn take_in_at(&mut self, now: Option<Timestamp>) -> TakeIn {
         let mut done = TakeIn::default();
         let page = self.limits.page;
-        for (source, after) in &mut self.sources {
+        for (source, sweep) in &mut self.sources {
             if let Ok(outcome) = self.kernel.intake(source, page.get()) {
                 done.stored += outcome.stored.len();
             }
+            let (after, began) = match sweep.take() {
+                Some((after, began)) => (Some(after), Some(began)),
+                None => (None, now),
+            };
             let entry = IndexEntry::PendingSource(source.clone());
             let store = &self.kernel.ports.record_store;
             let Ok(rows) = store.records_with(&entry, after.as_ref(), page) else {
+                *sweep = after.zip(began);
                 continue;
             };
-            *after = if rows.len() < page.get() {
+            let fresh = |row: &Versioned| match row.record() {
+                Record::Event(event) => began.is_some_and(|began| event.created_at > began),
+                _ => false,
+            };
+            *sweep = if rows.len() < page.get() || rows.iter().all(fresh) {
                 None
             } else {
-                rows.last().map(|row| row.record().key())
+                rows.last().map(|row| row.record().key()).zip(began)
             };
             for row in rows {
                 if let Record::Event(event) = row.into_record() {
