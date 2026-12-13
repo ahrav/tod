@@ -1,0 +1,442 @@
+//! A verb's defining commit is the one whose puts hold the record the verb names: the operation of a `dispatch`
+//! and the task of a `claim`.
+
+use tod_core::ports::record_store::{Expect, Record, Transaction};
+use tod_core::records::{
+    FencingToken, Key, OperationId, OperationState, TaskId, TaskState, WaitState, WorkerId,
+};
+
+use super::*;
+use crate::roles::step_verb;
+
+/// `Commit` records the calling slot, outcome, stack, and put keys of one answered commit.
+type Commit = (SlotId, Outcome, Vec<SlotId>, Vec<Key>);
+type Commits = Arc<Mutex<Vec<Commit>>>;
+
+/// The watch records each commit answered while `of` matches slot 0's marked verb.
+fn commits_during(
+    cell: &Arc<Mutex<std::sync::Weak<super::super::Run>>>,
+    of: fn(&Verb) -> bool,
+) -> (super::super::TestWatch, Commits) {
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let (sink, handle) = (Arc::clone(&commits), Arc::clone(cell));
+    let watch: super::super::TestWatch = Box::new(move |slot, call, outcome, stack| {
+        let Keys::Puts(puts) = &call.keys else {
+            return;
+        };
+        let run = hold(&handle, "run").upgrade().unwrap();
+        let marked = run
+            .core()
+            .flights
+            .get(&SlotId(0))
+            .is_some_and(|flight| of(&flight.mark.verb));
+        if marked {
+            let commit = (slot, outcome.clone(), stack.to_vec(), puts.clone());
+            hold(&sink, "commits").push(commit);
+        }
+    });
+    (watch, commits)
+}
+
+/// `Ahead` records the lease's task, the dispatched operation, the cursor commit's result, and whether the
+/// task's fencing token matched `lease.token` after that commit.
+type Ahead = (TaskId, OperationId, Result<(), CommitError>, bool);
+
+#[derive(Default)]
+struct Sends {
+    ahead: Option<Ahead>,
+    successor: Option<Result<OperationState, KernelError>>,
+}
+
+/// Slot 0 binds and claims the first event's task, stores one intent in a step and dispatches it in a later
+/// step. Inside the `Dispatch` mark, before the kernel's call, it commits source 0's stored cursor through the
+/// slot's wrapped record store. The cursor row is that commit's only put. Slot 1 pumps and dispatches the
+/// intent when slot 1 holds the task's lease and the operation is `Intended`.
+fn sends_behind_a_commit() -> (Scenario, Hooks, Arc<Mutex<Sends>>, Commits) {
+    let (mut hooks, cell) = run_handle();
+    let sends: Arc<Mutex<Sends>> = Arc::default();
+    let (recorded, later) = (Arc::clone(&sends), Arc::clone(&sends));
+    let (watch, commits) = commits_during(&cell, |verb| matches!(verb, Verb::Dispatch(_)));
+    hooks.watch = Some(watch);
+    let mut sent = false;
+    let role = holder(move |ctx, event, lease| {
+        let Some(intent) = ctx.world().task_operations(lease.task).pop() else {
+            let step = Step::new(
+                vec![event],
+                Vec::new(),
+                vec![send_request()],
+                StepEnd::Continue,
+            );
+            let stepped = ctx.call(step_verb(&step), Some(&lease), |kernel| {
+                kernel.commit_step(&lease, step)
+            });
+            return Some(taken(stepped));
+        };
+        if intent.state != OperationState::Intended || std::mem::replace(&mut sent, true) {
+            return None;
+        }
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let run = hold(&cell, "run").upgrade().unwrap();
+        let key = Key::SourceCursor(source(0));
+        let dispatched = ctx.call(Verb::Dispatch(intent.id), Some(&lease), |kernel| {
+            let store = run.world.host().record_store();
+            let row = store.get(&key).expect("a read").expect("the cursor");
+            let put = Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+            let answer = ports.record_store.commit(put);
+            let token = run.world.task(lease.task).map(|held| held.fencing_token);
+            let held = token == Some(lease.token);
+            hold(&recorded, "sends").ahead = Some((lease.task, intent.id, answer, held));
+            kernel.dispatch(&lease, intent.id)
+        });
+        Some(taken(dispatched.map(|_| ())))
+    });
+    let successor = script(move |ctx| {
+        let Some(lease) = ctx.lease().cloned() else {
+            return Ok(Did::Idle);
+        };
+        let intended = |held: &tod_core::records::Operation| held.state == OperationState::Intended;
+        let held = ctx.world().task_operations(lease.task).pop();
+        let Some(intent) = held.filter(intended) else {
+            return Ok(Did::Idle);
+        };
+        let dispatched = ctx.call(Verb::Dispatch(intent.id), Some(&lease), |kernel| {
+            kernel.dispatch(&lease, intent.id)
+        });
+        hold(&later, "sends").successor = Some(dispatched.clone());
+        taken(dispatched.map(|_| ())).map(|_| Did::Acted)
+    });
+    let slots = vec![vec![pump(), role], vec![pump(), successor]];
+    let mut scenario = scenario(slots, one_arrival());
+    scenario.profile = Profile {
+        drawn_crashes: false,
+        ..profile(&[2])
+    };
+    (scenario, hooks, sends, commits)
+}
+
+/// The scenario selects episode 2. The hook records commit responses in observation order during slot 0's
+/// `Dispatch` mark.
+#[test]
+fn episode_2_passes_a_commit_without_the_operation_and_fires_at_the_send_mark() {
+    let seed = 33;
+    assert_eq!(
+        (crate::seed::cohort(seed), crate::seed::episode_digit(seed)),
+        (1, 4)
+    );
+    for oracle in [Oracle::On, Oracle::Off] {
+        let (scenario, hooks, sends, commits) = sends_behind_a_commit();
+        let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
+        let commits = hold(&commits, "commits").clone();
+        let ahead = hold(&sends, "sends").ahead.clone();
+        let (task, operation, answer, held) = ahead.expect("the dispatching step ran");
+        let cursor = Key::SourceCursor(source(0));
+        assert_eq!(
+            commits.first(),
+            Some(&(SlotId(0), Outcome::Done, vec![SlotId(0)], vec![cursor])),
+            "{oracle:?}: the commit without the operation comes first: {commits:?}"
+        );
+        let [_, claim, send, ..] = commits.as_slice() else {
+            panic!("{oracle:?}: three commits inside the mark: {commits:?}");
+        };
+        assert_eq!(
+            (answer, held),
+            (Ok(()), true),
+            "{oracle:?}: it applies under the holder's lease"
+        );
+        let (slot, outcome, stack, puts) = claim;
+        assert_eq!(
+            (*slot, outcome, stack.as_slice()),
+            (SlotId(1), &Outcome::Done, [SlotId(0), SlotId(1)].as_slice()),
+            "{oracle:?}: the other slot's claim applies in a nested frame: {commits:?}"
+        );
+        assert!(puts.contains(&Key::Task(task)), "{oracle:?}: {commits:?}");
+        let (slot, outcome, stack, puts) = send;
+        assert_eq!(
+            (*slot, stack.as_slice()),
+            (SlotId(0), [SlotId(0)].as_slice()),
+            "{oracle:?}: {commits:?}"
+        );
+        assert!(
+            puts.contains(&Key::Operation(operation)),
+            "{oracle:?}: the send mark follows the claim: {commits:?}"
+        );
+        let refused = matches!(
+            outcome,
+            Outcome::Refused(CommitError::Conflict(Key::Task(id)) | CommitError::Fenced(id)) if *id == task
+        );
+        assert!(refused, "{oracle:?}: the send mark is refused: {commits:?}");
+        assert_eq!(
+            hold(&sends, "sends").successor,
+            Some(Ok(OperationState::Confirmed)),
+            "{oracle:?}: the successor sends the intent"
+        );
+        passed(&report);
+        assert_eq!(
+            report.witnesses.get(witness::ROW_13_DISPATCH),
+            Some(&1),
+            "{oracle:?}: {}",
+            report.line()
+        );
+    }
+}
+
+/// `Claims` records the engine's first-claim entry for the task after the cursor commit and after the claim,
+/// with the lease's token and the slot's worker.
+type Claims = (
+    Option<(FencingToken, WorkerId)>,
+    Option<(FencingToken, WorkerId)>,
+    FencingToken,
+    WorkerId,
+);
+
+#[test]
+fn a_claim_s_first_token_is_read_at_the_commit_that_puts_the_task() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let (hooks, cell) = run_handle();
+        let claims: Arc<Mutex<Option<Claims>>> = Arc::default();
+        let recorded = Arc::clone(&claims);
+        let mut done = false;
+        let role = script(move |ctx| {
+            if std::mem::replace(&mut done, true) {
+                return Ok(Did::Idle);
+            }
+            let taken = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+                kernel.intake(&source(0), 1)
+            });
+            let event = taken.expect("an intake").stored[0];
+            let bound = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+            let task = bound.expect("a bind").expect("a new task");
+            let ports = wrappers(&cell, ctx, SlotId(0));
+            let run = hold(&cell, "run").upgrade().unwrap();
+            let key = Key::SourceCursor(source(0));
+            let mut early = None;
+            let claimed = ctx.call(Verb::Claim(task), None, |kernel| {
+                let store = run.world.host().record_store();
+                let row = store.get(&key).expect("a read").expect("the cursor");
+                let put =
+                    Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+                ports.record_store.commit(put).expect("the cursor commit");
+                early = run.core().first_claims.get(&task).copied();
+                kernel.claim(task)
+            });
+            let lease = claimed.expect("a claim");
+            let first = run.core().first_claims.get(&task).copied();
+            *hold(&recorded, "claims") = Some((early, first, lease.token, ctx.worker()));
+            Ok(Did::Acted)
+        });
+        let (report, _) = execute(
+            scenario(vec![vec![role]], one_arrival()),
+            CASE,
+            0,
+            oracle,
+            hooks,
+        );
+        passed(&report);
+        let claims = hold(&claims, "claims").take();
+        let (early, first, token, worker) = claims.expect("the claiming step ran");
+        assert_eq!(early, None, "{oracle:?}: the cursor commit is no claim");
+        assert_eq!(first, Some((token, worker)), "{oracle:?}");
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstPut {
+    Cursor,
+    LiveTask,
+    CancelledTask,
+}
+
+#[test]
+fn row_14_needs_a_put_of_the_marked_task_that_moves_it_to_cancelled() {
+    for form in [
+        FirstPut::Cursor,
+        FirstPut::LiveTask,
+        FirstPut::CancelledTask,
+    ] {
+        let (hooks, cell) = run_handle();
+        let mut done = false;
+        let role = script(move |ctx| {
+            if std::mem::replace(&mut done, true) {
+                return Ok(Did::Idle);
+            }
+            let ports = wrappers(&cell, ctx, SlotId(0));
+            let run = hold(&cell, "run").upgrade().unwrap();
+            let (host, task) = bound_by_the_host(&run.world);
+            if form == FirstPut::CancelledTask {
+                host.cancel_task(task).expect("the host's cancel");
+            }
+            let key = match form {
+                FirstPut::Cursor => Key::SourceCursor(source(0)),
+                FirstPut::LiveTask | FirstPut::CancelledTask => Key::Task(task),
+            };
+            let store = run.world.host().record_store();
+            let row = store.get(&key).expect("a read").expect("the record");
+            let put = Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+            let committed = ctx.call(Verb::CancelTask(task), None, |_| {
+                let answer = ports.record_store.commit(put);
+                answer.map_err(|_| KernelError::Unavailable)
+            });
+            committed.expect("the commit applies");
+            let state = run.world.task(task).map(|held| held.state);
+            assert_eq!(
+                state == Some(TaskState::Cancelled),
+                form == FirstPut::CancelledTask,
+                "{form:?}"
+            );
+            Ok(Did::Acted)
+        });
+        let scenario = scenario(vec![vec![role]], Vec::new());
+        let (report, _) = execute(scenario, CASE, 0, Oracle::Off, hooks);
+        passed(&report);
+        assert_eq!(
+            report.witnesses.get(witness::ROW_14),
+            None,
+            "{form:?}: {}",
+            report.line()
+        );
+    }
+}
+
+#[test]
+fn row_14_counts_no_retry_that_only_closes_the_cancelled_task_s_waits() {
+    let (hooks, cell) = run_handle();
+    let mut done = false;
+    let role = script(move |ctx| {
+        if std::mem::replace(&mut done, true) {
+            return Ok(Did::Idle);
+        }
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let run = hold(&cell, "run").upgrade().unwrap();
+        let (host, task) = bound_by_the_host(&run.world);
+        let lease = host.claim(task).expect("the host's claim");
+        let registered = host.register_wait(&lease, wait_request(ctx));
+        assert_eq!(registered, Ok(WaitState::Open));
+        let store = run.world.host().record_store();
+        let row = store.get(&Key::Task(task)).expect("a read");
+        let row = row.expect("the task");
+        let Record::Task(mut cancelled) = row.record().clone() else {
+            panic!("a task under the task's key");
+        };
+        cancelled.state = TaskState::Cancelled;
+        cancelled.fencing_token = cancelled.fencing_token.successor().expect("a later token");
+        let put = Transaction::new().put(Record::Task(cancelled), Expect::Version(row.version()));
+        let first = ctx.call(Verb::CancelTask(task), None, |_| {
+            let answer = ports.record_store.commit(put);
+            answer.map_err(|_| KernelError::Unavailable)
+        });
+        first.expect("the task's put applies");
+        let retried = ctx.call(Verb::CancelTask(task), None, |kernel| {
+            kernel.cancel_task(task)
+        });
+        retried.expect("the retry");
+        let wait = run.world.read(&Key::Wait(correlation()));
+        let closed = matches!(wait, Some(Record::Wait(wait)) if wait.state == WaitState::Cancelled);
+        assert!(closed, "the retry's commit closes the wait");
+        Ok(Did::Acted)
+    });
+    let scenario = scenario(vec![vec![role]], Vec::new());
+    let (report, _) = execute(scenario, CASE, 0, Oracle::Off, hooks);
+    passed(&report);
+    assert_eq!(
+        report.witnesses.get(witness::ROW_14),
+        Some(&1),
+        "{}",
+        report.line()
+    );
+}
+
+#[test]
+fn row_14_counts_the_kernel_s_cancel_of_a_stored_task() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let mut done = false;
+        let role = script(move |ctx| {
+            if std::mem::replace(&mut done, true) {
+                return Ok(Did::Idle);
+            }
+            let taken = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+                kernel.intake(&source(0), 1)
+            });
+            let event = taken.expect("an intake").stored[0];
+            let bound = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+            let task = bound.expect("a bind").expect("a new task");
+            let cancelled = ctx.call(Verb::CancelTask(task), None, |kernel| {
+                kernel.cancel_task(task)
+            });
+            cancelled.expect("a cancel");
+            Ok(Did::Acted)
+        });
+        let report = run(scenario(vec![vec![role]], one_arrival()), CASE, 0, oracle);
+        passed(&report);
+        assert_eq!(
+            report.witnesses.get(witness::ROW_14),
+            Some(&1),
+            "{oracle:?}: {}",
+            report.line()
+        );
+    }
+}
+
+/// With `stored_ahead`, slot 0 stores the intent through `request_effect` before the step that requests the
+/// same effect, so the step's commit puts a stored operation again.
+fn steps_over_an_intent(stored_ahead: bool) -> (Scenario, Hooks, Commits) {
+    let (mut hooks, cell) = run_handle();
+    let stepping = |verb: &Verb| matches!(verb, Verb::CommitStep { .. });
+    let (watch, commits) = commits_during(&cell, stepping);
+    hooks.watch = Some(watch);
+    let (mut stepped, mut sent) = (false, false);
+    let role = holder(move |ctx, event, lease| {
+        let intent = ctx.world().task_operations(lease.task).pop();
+        if stored_ahead && intent.is_none() {
+            let requested = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            return Some(taken(requested.map(|_| ())));
+        }
+        if !std::mem::replace(&mut stepped, true) {
+            let step = Step::new(
+                vec![event],
+                Vec::new(),
+                vec![send_request()],
+                StepEnd::Continue,
+            );
+            let result = ctx.call(step_verb(&step), Some(&lease), |kernel| {
+                kernel.commit_step(&lease, step)
+            });
+            return Some(taken(result));
+        }
+        let intent = intent.filter(|held| held.state == OperationState::Intended)?;
+        if std::mem::replace(&mut sent, true) {
+            return None;
+        }
+        let dispatched = ctx.call(Verb::Dispatch(intent.id), Some(&lease), |kernel| {
+            kernel.dispatch(&lease, intent.id)
+        });
+        Some(taken(dispatched.map(|_| ())))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    (scenario, hooks, commits)
+}
+
+#[test]
+fn row_2_counts_a_step_whose_intent_the_store_first_holds_after_its_commit() {
+    for (stored_ahead, count) in [(false, Some(&1)), (true, None)] {
+        for oracle in [Oracle::On, Oracle::Off] {
+            let (scenario, hooks, commits) = steps_over_an_intent(stored_ahead);
+            let (report, _) = execute(scenario, CASE, 0, oracle, hooks);
+            passed(&report);
+            let commits = hold(&commits, "commits").clone();
+            let [(SlotId(0), Outcome::Done, _, puts)] = commits.as_slice() else {
+                panic!("{stored_ahead} {oracle:?}: the step's one commit applies: {commits:?}");
+            };
+            let puts_intent = puts.iter().any(|key| matches!(key, Key::Operation(_)));
+            assert!(puts_intent, "{stored_ahead} {oracle:?}: {puts:?}");
+            assert_eq!(
+                report.witnesses.get(witness::ROW_2),
+                count,
+                "{stored_ahead} {oracle:?}: {}",
+                report.line()
+            );
+        }
+    }
+}
