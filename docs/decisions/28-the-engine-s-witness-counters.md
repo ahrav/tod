@@ -9,9 +9,9 @@ at the run's end. The engine's counters stand in `engine::witness`:
 |---|---|
 | `row1.stored` | a commit that applied and moved a source's stored cursor position |
 | `row1.acked` | an acknowledgement that applied and moved the source's acknowledged position |
-| `row2` | the first applied commit of a `commit_step` whose mark carries a wait or an intent |
+| `row2` | the first applied commit of a `commit_step` whose puts hold a wait its mark names, or an operation where its mark names a destination; a mark alone shows what the step asked, the puts show what the commit carried |
 | `row7` | an applied commit of an `intake` that puts events while the store holds no task |
-| `row9` | a commit that leaves a task `Done` after a claim took it from a holder whose slot crashed |
+| `row9` | a commit that leaves a task `Done` after a claim took it over from its first holder: the worker of the task's first applied claim crashed, and a different worker's claim applied over it, with the replaced holder read after the claim commit's nested step, just before the commit reaches its adapter; a takeover from a later holder counts nothing |
 | `row10` | a commit answered `Fenced` inside a fenced verb whose lease's token was not the stored one at its start |
 | `row11` | after episode 1 fired, a `deliver` of its operation by another worker, the crashed slot's refill among them |
 | `row13.register_wait`, `row13.request_effect`, `row13.dispatch` | episode 2: the other slot's claim applied inside the holder's outer commit, and the holder's verb then meets a commit answered `Fenced` on the lease's task, with only commits answered `Conflict` on that task, each carrying the lease's fence, ahead of it and none that applied |

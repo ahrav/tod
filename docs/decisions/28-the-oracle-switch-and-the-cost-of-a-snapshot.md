@@ -3,9 +3,10 @@ Area: Simulation rig
 
 With `Oracle::Off` the engine builds no snapshot and evaluates no predicate, call rule or end condition, so no
 premise or accepted state is counted. Every read that a decision or a witness counter uses is still made: the
-stored task, operation and event reads of a call's context, the scan of the stored instants, the cursor and
-acknowledged positions around a call, and the role steps' own reads. So the digest and every witness counter are
-equal both ways, which `one_seed_gives_one_digest_and_the_oracle_switch_changes_neither_digest_nor_witnesses`
+stored task and operation reads of a call's context, the scan of the stored instants where the plan enables
+`delay`, the event scan for a cancelled plan at a `deliver` of a `dispatch`, the cursor and acknowledged
+positions around a call, and the role steps' own reads. So the digest and every witness counter are equal both
+ways for a run whose oracle-on side meets no violation (a failure ends the oracle-on run early), which `one_seed_gives_one_digest_and_the_oracle_switch_changes_neither_digest_nor_witnesses`
 pins for six seeds. The bounds and the panics fail a run with the oracle off too.
 
 Decision 14's measurement. One snapshot built by `World::snapshot` with one predicate pass through

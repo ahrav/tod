@@ -18,5 +18,11 @@ whose condition holds, in the scenario's order, before every pick of a slot and 
 can fall inside a running verb. Each push goes through `World::push`, which logs it for the snapshot builder, and
 is one trace record of kind `0x0301` with the arrival's ordinal.
 
+Both functions only read the view: they push nothing, commit nothing, acknowledge nothing and move no clock. The
+view hands them the world itself, whose methods can change it, so the rule binds the scenario's author and no
+type enforces it; a change made there would stand outside the engine's counts and records. The view's count of
+pushes is the engine's own count of the scenario's arrivals it pushed, so a push made through `World::push` by a
+role or a test leaves it unchanged.
+
 `cases::all` joins the case lists of the three scenario files in the order `burst`, `tasks`, `waits`; each
 file's `cases` returns an empty list until the units of the `burst` and `tasks` scenarios fill it.
