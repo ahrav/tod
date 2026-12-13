@@ -6,8 +6,11 @@ that a case met with a hang. Each of them inside the ticket's claims now has a c
 against its defect.
 
 The end sequence's grace. `tests/child.rs` starts a peer under a grace of ten hang guards. The peer holds a
-helper process, `/bin/sh -c 'exec sleep 30 3>&-'`, names the helper's id in request 2, and 100 paced sleeps of
-1 ms behind its input's end kills and collects the helper before it exits. `stop` returns inside the hang guard with the peer's id and the
+helper process, `/bin/sh -c 'exec sleep 30 3>&-'`, names the helper's id in request 2, sends request 3 once
+it read reply 2, and 100 paced sleeps of 1 ms behind its input's end kills and collects the helper before it
+exits. The case stops the run with request 3 handed over, so no reply is in flight at the stop: with one in
+flight the writer closes the input behind its write, which hid an end sequence that leaves the input open in a
+run of the planted defects under load. `stop` returns inside the hang guard with the peer's id and the
 helper's id gone from `/proc`. An adapter that leaves the child's input open waits out the grace and fails the
 guard. An adapter that kills inside the grace leaves the helper, which only a living peer ends; the port shows
 no exit status, so the helper is what a kill leaves to observe. That second catch rests on the host's kill
@@ -30,7 +33,8 @@ is `Refused` while reply 2 is unwritten: a number is open only once a poll hande
 
 Error details. The `Refused` of a reply past the frame bound holds the named reason and nothing else, compared
 whole, and a unit case requires the debug form of a `Launch` to hold its two counts and its grace and no
-program, argument or pair. A second unit case requires a launch to hold the grace it was given, and
+program, argument or pair, and `tests/child.rs` requires the adapter's debug form to hold its count of runs and
+no word of its launch. A second unit case requires a launch to hold the grace it was given, and
 a third requires a run to hold its launch's grace.
 
 A question's text. A unit case of `wire.rs` writes the frame of an `AskPerson` request field by field: a text
@@ -38,4 +42,10 @@ of 1 byte and one of 4,096 bytes decode, and an empty text and one of 4,097 byte
 that its type refuses is a wire fault at the frame's reader.
 
 The reap's unit case runs the reap of a stalling child on a helper thread under a guard of 20 seconds, so a reap
-that never kills fails the case where it used to hang it.
+that never kills fails the case where it used to hang it, and the unit case of a run's grace stops its run under
+the same guard. A case that fails keeps its adapter value from dropping while it unwinds, since the drop is a
+call that a wrong adapter can block and the conformance case hung there behind its failed assertion; the test
+process's exit ends the value's children. The reader of the frame's unit cases gives its end once and panics at a read behind it, so a
+frame reader that reads on behind the end of its stream fails the case where it used to spin, and the same
+reader with an error as its end holds that a read error counts as the end of the stream: ahead of a frame's
+first byte it is the peer's end, and inside a frame it is a fault.

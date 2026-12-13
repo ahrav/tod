@@ -258,6 +258,8 @@ impl Run {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
     use std::time::Duration;
 
     use tod_core::ports::runner::RunEnd;
@@ -278,7 +280,13 @@ mod tests {
             grace,
             "the end sequence waits the launch's grace"
         );
-        run.end(RunEnd::Stopped)
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(run.end(RunEnd::Stopped));
+        });
+        result
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the stop returns inside the hang guard")
             .expect("the stop of a child that exits at its input's end");
     }
 }

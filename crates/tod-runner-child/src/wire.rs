@@ -140,20 +140,51 @@ mod tests {
     use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
     use tod_core::verbs::{Question, WakeContext};
 
-    /// `Trickle` exercises `read_request`'s handling of short reads and `Interrupted` retries.
-    struct Trickle<'a>(&'a [u8], bool);
+    /// `Trickle` exercises `read_request`'s handling of short reads and `Interrupted` retries. It gives its
+    /// bytes one a read, each behind one `Interrupted`, then its end once: the end of its stream, or the error
+    /// `BrokenPipe` where `fails` is set. A read behind that end panics.
+    struct Trickle<'a> {
+        bytes: &'a [u8],
+        interrupt: bool,
+        fails: bool,
+        ended: bool,
+    }
+
+    impl<'a> Trickle<'a> {
+        fn new(bytes: &'a [u8]) -> Self {
+            Self {
+                bytes,
+                interrupt: false,
+                fails: false,
+                ended: false,
+            }
+        }
+
+        fn failing(bytes: &'a [u8]) -> Self {
+            Self {
+                fails: true,
+                ..Self::new(bytes)
+            }
+        }
+    }
 
     impl Read for Trickle<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.1 = !self.1;
-            if self.1 {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let Some((first, rest)) = self.0.split_first() else {
-                return Ok(0);
+            let Some((first, rest)) = self.bytes.split_first() else {
+                assert!(!self.ended, "the reader reads on behind its stream's end");
+                self.ended = true;
+                return if self.fails {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(0)
+                };
             };
             buf[0] = *first;
-            self.0 = rest;
+            self.bytes = rest;
             Ok(1)
         }
     }
@@ -230,20 +261,30 @@ mod tests {
     fn a_frame_read_in_pieces_with_interruptions_decodes() {
         let frame = [1, 3, 0, 0, 0, 7, 1, 7];
         assert_eq!(
-            read_request(&mut Trickle(&frame, false)),
+            read_request(&mut Trickle::new(&frame)),
             Ok(Some(RunRequest::ModelCall(vec![7])))
         );
-        assert_eq!(read_request(&mut Trickle(&[], false)), Ok(None));
+        assert_eq!(read_request(&mut Trickle::new(&[])), Ok(None));
+        assert_eq!(
+            read_request(&mut Trickle::failing(&[])),
+            Ok(None),
+            "a read error ahead of a frame's first byte counts as the stream's end"
+        );
         for cut in 1..frame.len() {
             assert_eq!(
-                read_request(&mut Trickle(&frame[..cut], false)),
+                read_request(&mut Trickle::new(&frame[..cut])),
                 Err(Fault::Truncated),
                 "a frame cut after {cut} bytes"
+            );
+            assert_eq!(
+                read_request(&mut Trickle::failing(&frame[..cut])),
+                Err(Fault::Truncated),
+                "a read error after {cut} bytes of a frame"
             );
         }
         let trailing = [1, 4, 0, 0, 0, 7, 1, 7, 0];
         assert_eq!(
-            read_request(&mut Trickle(&trailing, false)),
+            read_request(&mut Trickle::new(&trailing)),
             Err(Fault::Trailing)
         );
     }

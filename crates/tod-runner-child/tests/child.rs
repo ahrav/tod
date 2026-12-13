@@ -45,9 +45,9 @@ fn roles(role: &str, _seed: u64) -> Part {
     }
 }
 
-/// The peer holds a helper process, names the helper's id in request 2, and 100 paced sleeps behind its input's
-/// end kills and collects the helper before it exits, so a kill sent at the close reaches the peer first. The
-/// helper closes the peer's descriptor 3 and ends by itself after 30 seconds.
+/// The peer holds a helper process, names the helper's id in request 2, sends request 3 once it read reply 2, and
+/// 100 paced sleeps behind its input's end kills and collects the helper before it exits, so a kill sent at the
+/// close reaches the peer first. The helper closes the peer's descriptor 3 and ends by itself after 30 seconds.
 fn tidy(peer: &mut Peer) {
     peer.report();
     let mut helper = Command::new("/bin/sh")
@@ -59,6 +59,7 @@ fn tidy(peer: &mut Peer) {
         .expect("the peer's helper starts");
     peer.send(&RunRequest::ModelCall(helper.id().to_le_bytes().to_vec()));
     let _ = peer.reply();
+    peer.send(&RunRequest::ModelCall(Vec::new()));
     peer.drain();
     for _ in 0..100 {
         std::thread::sleep(PACE);
@@ -94,6 +95,14 @@ fn a_failed_start_leaves_the_id_free() {
         "the error's detail holds the system's error number and no path, argument or pair: {failed:?}"
     );
     assert!(refused(&host.poll(run)), "the id stays free");
+    let form = format!("{:?}", host.0);
+    assert!(
+        form.contains("runs: 0")
+            && ["nonexistent", "argword", "ENVNAME", "envword"]
+                .iter()
+                .all(|word| !form.contains(word)),
+        "the adapter's debug form holds its count of runs and no path, argument or pair: {form}"
+    );
     for name in ["", "NAME=word"] {
         host.0
             .set_launch(peer::launch(CASE, "hang", 0, GRACE).env(name, "envword"));
@@ -258,6 +267,10 @@ fn stop_lets_a_peer_exit_at_its_inputs_end(host: &Host) {
         host.answer(run, 2, RunReply::Stepped),
         Ok(()),
         "answer 2 is accepted"
+    );
+    assert!(
+        matches!(host.awaited(run), RunPoll::Asked { seq: 3, .. }),
+        "request 3 is handed over once reply 2 was written whole, so the stop finds no reply in flight"
     );
     assert!(
         matches!(peer::stat(helper), Some((state, parent, _)) if state != 'Z' && parent == report.pid),

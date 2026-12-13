@@ -405,9 +405,23 @@ pub fn guarded<T: Send + 'static>(what: &str, call: impl FnOnce() -> T + Send + 
         .unwrap_or_else(|error| panic!("{what} returns inside the hang guard: {error}"))
 }
 
+/// While a failed case unwinds, `keep_while_panicking` leaks one reference to `runner`, so the adapter value's
+/// drop, which a wrong adapter can block, runs in no unwinding case; the test process's exit ends its children.
+pub fn keep_while_panicking(runner: &Arc<ChildRunner>) {
+    if thread::panicking() {
+        std::mem::forget(Arc::clone(runner));
+    }
+}
+
 /// One adapter value with each port call under the hang guard.
 #[derive(Clone)]
 pub struct Host(pub Arc<ChildRunner>);
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        keep_while_panicking(&self.0);
+    }
+}
 
 impl Host {
     pub fn new(launch: Launch) -> Self {

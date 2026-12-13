@@ -95,6 +95,12 @@ mod conformance {
             }
         }
 
+        impl Drop for Counting {
+            fn drop(&mut self) {
+                peer::keep_while_panicking(&self.inner);
+            }
+        }
+
         impl Runner for Counting {
             fn submit(&self, run: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
                 let inner = Arc::clone(&self.inner);
