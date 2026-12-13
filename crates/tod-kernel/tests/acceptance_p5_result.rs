@@ -86,35 +86,39 @@ impl ScriptedPeer for Reader {
 }
 
 /// Each entry of `maxes` is the `max` of one read of the tool call's job, and each read starts at the previous
-/// reply's `next`. The peer then reads `stray` from offset 0, where the case names one.
+/// reply's `next`. The peer then sends each read of `strays` with `max` at `u32::MAX`: its job, where `None` is
+/// the tool call's job, and its `from`.
 struct Pager {
     command: Vec<u8>,
     job: Option<CorrelationId>,
+    from: u64,
     maxes: std::vec::IntoIter<u32>,
-    stray: Option<CorrelationId>,
+    strays: std::vec::IntoIter<(Option<CorrelationId>, u64)>,
 }
 
 impl ScriptedPeer for Pager {
     fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
-        let from = match reply {
+        match reply {
             None => {
                 return PeerMove::Ask(RunRequest::RunTool(ToolRequest::new(self.command.clone())));
             }
-            Some(RunReply::Correlation(job)) => {
-                self.job = Some(*job);
-                0
-            }
-            Some(RunReply::JobLog { next, .. }) => *next,
-            Some(_) => return PeerMove::Exit,
-        };
-        let job = self.job.expect("the tool call's id");
-        if let Some(max) = self.maxes.next() {
-            return PeerMove::Ask(RunRequest::JobRead { job, from, max });
+            Some(RunReply::Correlation(job)) => self.job = Some(*job),
+            Some(RunReply::JobLog { next, .. }) => self.from = *next,
+            Some(_) => {}
         }
-        match self.stray.take() {
-            Some(job) => PeerMove::Ask(RunRequest::JobRead {
-                job,
-                from: 0,
+        let own = self.job.expect("the tool call's id");
+        if let Some(max) = self.maxes.next() {
+            let from = self.from;
+            return PeerMove::Ask(RunRequest::JobRead {
+                job: own,
+                from,
+                max,
+            });
+        }
+        match self.strays.next() {
+            Some((job, from)) => PeerMove::Ask(RunRequest::JobRead {
+                job: job.unwrap_or(own),
+                from,
                 max: u32::MAX,
             }),
             None => PeerMove::Exit,
@@ -247,8 +251,9 @@ mod acceptance {
                 Box::new(Pager {
                     command,
                     job: None,
+                    from: 0,
                     maxes: vec![u32::MAX; 3].into_iter(),
-                    stray: None,
+                    strays: vec![].into_iter(),
                 })
             }));
             let limits = RunLimits::new(200, 600_000, PageLimit::new(8).unwrap());
@@ -279,17 +284,20 @@ mod acceptance {
             assert_pages(job, &answers(&runner, run)[1..], &pages);
         }
 
-        /// The log holds every byte value once, in seeded order. Two reads with a seeded `max` below the log's
+        /// The log holds a line feed, every byte value once in seeded order, and a line feed. Two reads with a seeded `max` below the log's
         /// length and a third with `max` at `u32::MAX` each return the tool result of the next `max` stored
-        /// bytes, and `next` counts stored bytes. A read of a job id that no tool call returned is refused.
+        /// bytes, and `next` counts stored bytes. A read of a job id that no tool call returned is refused, and so
+        /// is a read of the job from an offset past the log's end, which `job_log` refuses.
         #[test]
         fn a_read_renders_at_most_max_stored_bytes() {
             let mut stream = Stream::new(
                 tod_seed(),
                 "acceptance::p5::a_read_renders_at_most_max_stored_bytes",
             );
-            let mut body: Vec<u8> = (0..=u8::MAX).collect();
-            stream.shuffle(&mut body);
+            let mut values: Vec<u8> = (0..=u8::MAX).collect();
+            stream.shuffle(&mut values);
+            let body = [b"\n", &values[..], b"\n"].concat();
+            let past = u64::try_from(body.len()).unwrap() + 1;
             let maxes = [stream.between(1, 100), stream.between(1, 100)].map(|max| max as u32);
             let stray = CorrelationId::mint(Timestamp::from_millis(1), u128::from(stream.draw()));
             let stray = stray.expect("1 ms lies in the id range");
@@ -300,8 +308,9 @@ mod acceptance {
                 Box::new(Pager {
                     command: vec![COMMAND_V1],
                     job: None,
+                    from: 0,
                     maxes: vec![maxes[0], maxes[1], u32::MAX].into_iter(),
-                    stray: Some(stray),
+                    strays: vec![(Some(stray), 0), (None, past)].into_iter(),
                 })
             }));
             let limits = RunLimits::new(200, 600_000, PageLimit::new(8).unwrap());
@@ -321,10 +330,16 @@ mod acceptance {
             for _ in 0..3 {
                 relayed(worker.pass().did, RequestKind::JobRead);
             }
-            let refused = worker.pass().did;
+            let stray = worker.pass().did;
             assert!(
-                matches!(&refused, PassKind::Relayed(turn) if turn.request == RequestKind::JobRead),
-                "the stray read is relayed, got {refused:?}"
+                matches!(&stray, PassKind::Relayed(turn) if turn.request == RequestKind::JobRead),
+                "the read of the stray id is relayed, got {stray:?}"
+            );
+            let past = worker.pass().did;
+            assert!(
+                matches!(&past, PassKind::Relayed(turn)
+                    if turn.request == RequestKind::JobRead && turn.refused.is_some()),
+                "the read past the log's end is a verb's refusal, got {past:?}"
             );
             assert_eq!(worker.pass().did, PassKind::Ended(EndCause::PeerGone));
 
@@ -338,8 +353,8 @@ mod acceptance {
             let replies = answers(&runner, run);
             assert_pages(job, &replies[1..4], &pages);
             assert!(
-                matches!(replies[4..], [RunReply::Refused(_)]),
-                "the stray read answered {:?}",
+                matches!(replies[4..], [RunReply::Refused(_), RunReply::Refused(_)]),
+                "the two stray reads answered {:?}",
                 &replies[4..]
             );
         }
