@@ -1,6 +1,7 @@
 //! The kernel's three trace methods. Each is a host-side write or read with no fence: the host calls them,
 //! supplies each entry's task, scope and compartment in a `TraceContext`, and authorizes every read of a rebuilt
-//! prompt, since no gate check stands in front of a rebuild.
+//! prompt, since no gate check stands in front of a rebuild. Beside the minted writes stand two crate-private
+//! writes at an id the caller passes, which the model path uses for a run's derived ids.
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{CommitError, Expect, Record, Transaction, Versioned};
@@ -39,14 +40,36 @@ impl Kernel {
         context: &TraceContext,
         manifest: &Manifest,
     ) -> Result<TraceId, KernelError> {
+        let payload = self.checked_manifest(context, manifest)?;
+        Ok(self.write_entry(context, TraceLabel::Request.kind(), payload)?)
+    }
+
+    /// `record_model_request` at `id`: the same checks before any write, then the manifest's blob and the entry
+    /// committed under absent at `id`.
+    pub(crate) fn record_request_at(
+        &self,
+        id: TraceId,
+        context: &TraceContext,
+        manifest: &Manifest,
+    ) -> Result<Written, TraceError> {
+        let payload = self.checked_manifest(context, manifest)?;
+        self.write_entry_at(id, context, TraceLabel::Request.kind(), payload)
+    }
+
+    /// The manifest's bytes, after every part reads in the context's compartment and the parts' summed length
+    /// equals `total_len`.
+    fn checked_manifest(
+        &self,
+        context: &TraceContext,
+        manifest: &Manifest,
+    ) -> Result<TracePayload, TraceError> {
         let bytes = manifest.to_bytes().map_err(TraceError::MalformedManifest)?;
         let mut actual: u128 = 0;
         for (index, part) in manifest.parts().iter().enumerate() {
             actual += self.read_part(context.compartment, index, part)?.len() as u128;
         }
         manifest.check_len(actual)?;
-        let payload = TracePayload::Bytes(bytes);
-        Ok(self.write_entry(context, TraceLabel::Request.kind(), payload)?)
+        Ok(TracePayload::Bytes(bytes))
     }
 
     /// Rebuilds a request's prompt from the stores of the entry's own compartment and returns it only when every
@@ -61,7 +84,7 @@ impl Kernel {
         Ok(self.rebuild(trace)?)
     }
 
-    fn rebuild(&self, trace: TraceId) -> Result<Prompt, TraceError> {
+    pub(crate) fn rebuild(&self, trace: TraceId) -> Result<Prompt, TraceError> {
         let Some(Record::TraceEntry(entry)) = self
             .ports
             .record_store
@@ -85,7 +108,7 @@ impl Kernel {
         manifest.rebuild(|index, part| self.read_part(entry.compartment, index, part))
     }
 
-    fn read_part(
+    pub(crate) fn read_part(
         &self,
         compartment: CompartmentId,
         index: usize,
@@ -135,14 +158,56 @@ impl Kernel {
         kind: TraceKind,
         payload: TracePayload,
     ) -> Result<TraceId, TraceError> {
-        let payload_ref = match payload {
+        let payload_ref = self.payload_ref(context, payload)?;
+        let id = TraceId::mint(self.ports.clock.now(), self.ports.entropy.next_u128())
+            .ok_or(TraceError::IdUnavailable)?;
+        let put = self.entry_put(id, context, kind, payload_ref)?;
+        self.ports
+            .record_store
+            .commit(put)
+            .map_err(commit_refusal)?;
+        Ok(id)
+    }
+
+    /// `record_trace` at `id` in place of a minted id. A conflict on the entry's own key is `Written::Taken`; every
+    /// other failure is refused as `record_trace` refuses it.
+    pub(crate) fn write_entry_at(
+        &self,
+        id: TraceId,
+        context: &TraceContext,
+        kind: TraceKind,
+        payload: TracePayload,
+    ) -> Result<Written, TraceError> {
+        let payload_ref = self.payload_ref(context, payload)?;
+        let put = self.entry_put(id, context, kind, payload_ref)?;
+        match self.ports.record_store.commit(put) {
+            Ok(()) => Ok(Written::New),
+            Err(CommitError::Conflict(key)) if key == Key::TraceEntry(id) => Ok(Written::Taken),
+            Err(error) => Err(commit_refusal(error)),
+        }
+    }
+
+    fn payload_ref(
+        &self,
+        context: &TraceContext,
+        payload: TracePayload,
+    ) -> Result<PayloadRef, TraceError> {
+        Ok(match payload {
             TracePayload::Bytes(bytes) => {
                 PayloadRef::Stored(self.ports.blob_store.put(context.compartment, &bytes)?)
             }
             TracePayload::Pointer { locator, hash } => PayloadRef::Fetchable { locator, hash },
-        };
-        let id = TraceId::mint(self.ports.clock.now(), self.ports.entropy.next_u128())
-            .ok_or(TraceError::IdUnavailable)?;
+        })
+    }
+
+    /// The put of the entry at `id` under `Expect::Absent`, its `created_at` from the record store's clock.
+    fn entry_put(
+        &self,
+        id: TraceId,
+        context: &TraceContext,
+        kind: TraceKind,
+        payload_ref: PayloadRef,
+    ) -> Result<Transaction, TraceError> {
         let mut entry = TraceEntry::new(
             id,
             context.task,
@@ -158,13 +223,15 @@ impl Kernel {
         entry
             .instruction_version
             .clone_from(&context.instruction_version);
-        let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
-        self.ports
-            .record_store
-            .commit(put)
-            .map_err(commit_refusal)?;
-        Ok(id)
+        Ok(Transaction::new().put(Record::TraceEntry(entry), Expect::Absent))
     }
+}
+
+/// What a write at a given id did: committed the entry, or met the entry's key already taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Written {
+    New,
+    Taken,
 }
 
 /// `Conflict`, `Fenced` and `Invalid` leave every record unchanged, so they are `Refused`. `Unavailable` can be a
@@ -177,6 +244,15 @@ fn commit_refusal(error: CommitError) -> TraceError {
         _ => PortErrorKind::OutcomeUnknown,
     };
     TraceError::Port(PortError::new(kind, &error.to_string()))
+}
+
+/// The model path's trace refusal: a port failure keeps its kind and loses its detail, so no adapter's text
+/// leaves the path, and every other trace refusal stands as given.
+pub(crate) fn kind_only(error: TraceError) -> KernelError {
+    KernelError::Trace(match error {
+        TraceError::Port(failure) => TraceError::Port(PortError::new(failure.kind(), "")),
+        other => other,
+    })
 }
 
 impl From<TraceError> for KernelError {

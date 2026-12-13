@@ -14,14 +14,15 @@ use tod_core::ports::record_store::{
 };
 use tod_core::records::{
     Authority, Budget, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, Cost,
-    DeliveryKey, DestinationId, EffectKind, EventId, EventKind, EventStatus, FencingToken, Key,
-    LinkId, LinkKind, Note, NoteId, OperationId, OperationState, Origin, Receipt, RunId, Scope,
-    ScopeId, Serves, SourceCursor, SourceId, Spend, Statement, Subject, SubjectId, SubjectKind,
-    Task, TaskId, TaskState, TraceId, WaitState, WorkerId,
+    DeliveryKey, DestinationId, EffectKind, EventId, EventKind, EventStatus, FencingToken,
+    InstructionVersion, Key, LinkId, LinkKind, ModelVersion, Note, NoteId, OperationId,
+    OperationState, Origin, Receipt, RunId, Scope, ScopeId, Serves, SourceCursor, SourceId, Spend,
+    Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, TraceId, WaitState,
+    WorkerId,
 };
 use tod_core::verbs::{
-    ChangeRequest, EffectRequest, LEASE_TERM_MS, Lease, Question, SettleOutcome, Settlement, Step,
-    StepEnd, ToolRequest,
+    ChangeRequest, EffectRequest, LEASE_TERM_MS, Lease, ModelPolicy, Question, SettleOutcome,
+    Settlement, Step, StepEnd, ToolRequest,
 };
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
@@ -105,6 +106,17 @@ impl World {
         let budget = Budget::capped_at(Cost::from_billionths(1));
         let mut scope = Scope::new(id, authority, budget, CompartmentId::of(id), self.rig.at());
         scope.parent = parent;
+        self.rig.put(Record::Scope(scope));
+    }
+
+    /// The owner's raise of the root scope's cap through the observer handle, which no commit record of the
+    /// hooked store sees, so `every_verb`'s model turn has room for its hold.
+    fn raise_cap(&self) {
+        let Record::Scope(mut scope) = self.rig.row(&Key::Scope(self.rig.scope)).into_record()
+        else {
+            unreachable!("a scope under a scope key")
+        };
+        scope.budget = Budget::capped_at(Cost::from_billionths(1 << 40));
         self.rig.put(Record::Scope(scope));
     }
 
@@ -300,6 +312,15 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
     let _ = sweep.run("settle_spend", || {
         kernel.settle_spend(rig.scope, spent, zero)
     });
+    let run = RunId::mint(rig.at(), u128::from(world.draw())).unwrap();
+    let _ = sweep.run("begin_run", || kernel.begin_run(&lease, run, &[]));
+    let model = ModelVersion::new("model-1").unwrap();
+    let rules = InstructionVersion::new("rules-1").unwrap();
+    let policy = ModelPolicy::new(model, rules, b"the host's rules".to_vec(), 8);
+    let no_limit = Cost::from_billionths(u64::MAX);
+    let _ = sweep.run("model_call", || {
+        kernel.model_call(&lease, run, &policy, b"a turn", no_limit)
+    });
     let correlation = rig.correlation();
     let wait = wait_on(correlation, rig.at().as_millis() + 50_000);
     let _ = sweep.run("register_wait", || kernel.register_wait(&lease, wait));
@@ -460,6 +481,7 @@ mod acceptance {
                     }
                 }
             });
+            world.raise_cap();
             let answers = every_verb(&world, held);
             assert!(
                 !lowered.load(Ordering::SeqCst),
@@ -1561,6 +1583,7 @@ mod acceptance {
                 let kinds = transaction.puts().iter().map(|put| put.record().kind());
                 kept.lock().unwrap().extend(kinds);
             });
+            world.raise_cap();
             let answers = every_verb(&world, world.clean_task());
             let (rig, kernel) = (&world.rig, world.kernel());
             let parker = kernel.claim(world.clean_task()).unwrap();
@@ -1608,6 +1631,8 @@ mod acceptance {
                 "ask_person",
                 "reserve_spend",
                 "settle_spend",
+                "begin_run",
+                "model_call",
             ];
             for answer in &answers {
                 assert!(verbs.contains(&answer.verb), "{} is listed", answer.verb);
@@ -1646,6 +1671,7 @@ mod acceptance {
                 RecordKind::Operation,
                 RecordKind::SourceCursor,
                 RecordKind::Spend,
+                RecordKind::TraceEntry,
             ];
             let puts = puts.lock().unwrap();
             assert!(!puts.is_empty());

@@ -3,8 +3,7 @@
 
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
-    Admit, Alert, CorrelationId, Cost, Hold, Key, Note, Scope, ScopeId, Settle, Spend, Task,
-    TaskState,
+    Admit, Alert, CorrelationId, Cost, Hold, Key, Note, Scope, ScopeId, Settle, Spend,
 };
 use tod_core::verbs::Lease;
 
@@ -31,14 +30,7 @@ impl Kernel {
         amount: Cost,
     ) -> Result<(), KernelError> {
         self.attempt(|| {
-            let held = self.fetch::<Task>(Key::Task(lease.task))?;
-            if held.0.state == TaskState::Cancelled {
-                return Err(KernelError::TaskCancelled);
-            }
-            let (task, _) = self.fenced(lease, held)?;
-            if task.state != TaskState::Running {
-                return Err(KernelError::IllegalTransition);
-            }
+            let (task, _) = self.running(lease)?;
             let scope_key = Key::Scope(task.scope);
             let (scope, vs) = self.fetch::<Scope>(scope_key.clone())?;
             if !scope.is_well_formed() {
