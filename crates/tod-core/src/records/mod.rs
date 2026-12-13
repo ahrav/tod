@@ -28,8 +28,8 @@ pub(crate) use form::Bounded;
 pub use form::{FormError, MAX_BODY_LEN, decode, encode};
 pub use hash::ContentHash;
 pub use ids::{
-    ClaimId, CompartmentId, CorrelationId, EventId, LinkId, NoteId, RunId, ScopeId, SubjectId,
-    TaskId, TraceId, WorkerId,
+    ClaimId, CompartmentId, CorrelationId, EventId, IdTextError, LinkId, NoteId, RunId, ScopeId,
+    SubjectId, TaskId, TraceId, WorkerId,
 };
 pub use key::Key;
 pub use operation::OperationId;

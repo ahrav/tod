@@ -13,6 +13,27 @@ fn mint_bits(at: Timestamp, draw: u128) -> Option<u128> {
     (millis <= MAX_MILLIS).then(|| (u128::from(millis) << DRAW_BITS) | (draw & DRAW_MASK))
 }
 
+const ID_DIGITS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdTextError;
+
+impl std::fmt::Display for IdTextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an id's text is 32 lowercase hexadecimal digits")
+    }
+}
+
+impl std::error::Error for IdTextError {}
+
+fn id_bits(text: &str) -> Result<u128, IdTextError> {
+    let digit = |byte: &u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    if text.len() != ID_DIGITS || !text.as_bytes().iter().all(digit) {
+        return Err(IdTextError);
+    }
+    u128::from_str_radix(text, 16).map_err(|_| IdTextError)
+}
+
 /// Defines the minted id types: one definition, one distinct type for each name.
 macro_rules! minted_id {
     ($($(#[$doc:meta])* $name:ident;)+) => {$(
@@ -40,6 +61,20 @@ macro_rules! minted_id {
 
             pub(crate) const fn from_bytes(bytes: [u8; 16]) -> Self {
                 Self(u128::from_be_bytes(bytes))
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{:032x}", self.0)
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = IdTextError;
+
+            fn from_str(text: &str) -> Result<Self, IdTextError> {
+                id_bits(text).map(Self)
             }
         }
 
@@ -110,7 +145,7 @@ impl CompartmentId {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompartmentId, ScopeId, TaskId};
+    use super::{CompartmentId, IdTextError, ScopeId, TaskId};
     use crate::records::Timestamp;
 
     const MAX_DRAW: u128 = (1 << 80) - 1;
@@ -135,6 +170,45 @@ mod tests {
         assert!(TaskId::mint(Timestamp::from_millis(LAST_MILLI), MAX_DRAW).is_some());
         for millis in [1 << 48, u64::MAX] {
             assert_eq!(TaskId::mint(Timestamp::from_millis(millis), 0), None);
+        }
+    }
+
+    #[test]
+    fn an_id_has_one_text() {
+        let id = task(1, 2);
+        assert_eq!(id.to_string(), "00000000000100000000000000000002");
+        assert_eq!(ScopeId::STORE.to_string(), "f".repeat(32));
+        let mut state = 0x9e37_79b9_7f4a_7c15_u128;
+        for _ in 0..64 {
+            state = state.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(1);
+            let id = task(u64::try_from(state >> 80).unwrap(), state);
+            assert_eq!(id.to_string().parse::<TaskId>(), Ok(id));
+        }
+        for text in [
+            "00000000000100000000000000000002",
+            &"f".repeat(32),
+            &"0".repeat(32),
+            "0123456789abcdef0123456789abcdef",
+        ] {
+            let parsed: TaskId = text.parse().unwrap();
+            assert_eq!(parsed.to_string(), text, "parse then print is the identity");
+        }
+        let refused = [
+            String::new(),
+            "0".repeat(31),
+            "0".repeat(33),
+            "0000000000010000000000000000000A".to_owned(),
+            format!("+{}", "0".repeat(31)),
+            format!("0x{}", "0".repeat(30)),
+            format!(" {}", "0".repeat(31)),
+            format!("{}\u{660}", "0".repeat(30)),
+        ];
+        for text in refused {
+            assert_eq!(
+                text.parse::<TaskId>(),
+                Err(IdTextError),
+                "{text:?} is refused"
+            );
         }
     }
 
