@@ -86,6 +86,8 @@ impl Launch {
     }
 
     pub(crate) fn start(&self) -> Result<(Child, ChildStdin, ChildStdout), PortError> {
+        #[cfg(test)]
+        STARTS.with(|starts| starts.set(starts.get() + 1));
         let malformed = |key: &OsString| key.is_empty() || key.as_bytes().contains(&b'=');
         if self.env.iter().any(|(key, _)| malformed(key)) {
             return Err(PortError::new(
@@ -272,6 +274,8 @@ thread_local! {
     /// Tests set `STOP_READ` to simulate `Status::Stopped` on the calling thread while preserving the child's wait
     /// status.
     pub(crate) static STOP_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Reaper-refusal tests use `STARTS` to verify that refusal precedes any launch attempt on the calling thread.
+    pub(crate) static STARTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// When `CLOCKS` contains `pid`, `end` uses the stored instant for both the `grace_end` and `deadline` checks.

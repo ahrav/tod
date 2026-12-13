@@ -211,6 +211,10 @@ mod tests {
             && error.detail().starts_with("the reaper thread failed to start (os error "))
     }
 
+    fn starts() -> u32 {
+        child::STARTS.with(std::cell::Cell::get)
+    }
+
     fn unavailable<T: std::fmt::Debug>(result: &Result<T, PortError>, detail: &str) -> bool {
         matches!(result, Err(error) if error.kind() == PortErrorKind::Unavailable
             && error.detail() == detail)
@@ -327,16 +331,27 @@ mod tests {
     fn a_reaper_that_cannot_start_refuses_the_submit_and_starts_no_child() {
         let runner = ChildRunner::new(Launch::new("/nonexistent/tod-runner-child-program"));
         let id = run_id(1);
+        let before = starts();
         let refused = refusing(|| runner.submit(id, task()));
         assert!(
             reaper_refused(&refused),
             "the reaper's refused start answers ahead of the start of a program that names no file: {refused:?}"
+        );
+        assert_eq!(
+            starts(),
+            before,
+            "the refused submit attempts no start of the program that names no file"
         );
         runner.set_launch(roles::lingering(Duration::ZERO));
         let refused = refusing(|| runner.submit(id, task()));
         assert!(
             reaper_refused(&refused),
             "a launch that would start answers the reaper's refusal: {refused:?}"
+        );
+        assert_eq!(
+            starts(),
+            before,
+            "the refused submit attempts no start of the launch that would start, so no child of it stands"
         );
         assert!(
             matches!(runner.poll(id), Err(error) if error.kind() == PortErrorKind::Refused),
@@ -350,6 +365,11 @@ mod tests {
             runner.submit(id, task()),
             Ok(Submitted::New),
             "with the reaper's start free, the id is new"
+        );
+        assert_eq!(
+            starts(),
+            before + 1,
+            "the accepted submit makes the one start of the case"
         );
         let pid = runner
             .run(id)
