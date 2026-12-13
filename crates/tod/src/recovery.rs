@@ -62,7 +62,7 @@ pub struct Drained {
 
 /// `drain_after_stop` requires `worker` to access an empty store, because the driver writes the `recovery`
 /// cursor and binds every stored task. `worker` returns ports for a fresh worker with its own record store
-/// handle and worker id. A run that returns `Ok` calls `worker` exactly twice: for the first worker, then at
+/// handle. A run that returns `Ok` calls `worker` exactly twice: for the first worker, then at
 /// the start of the timed span for the successor. During the run, only `advance` moves the store clock, in
 /// milliseconds. The driver calls `advance` once before timing to expire the first worker's leases. `push`
 /// puts an arrival into the intake the ports read. The timed span runs from the successor's `worker` call to
