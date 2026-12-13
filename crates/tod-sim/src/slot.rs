@@ -484,11 +484,11 @@ mod tests {
             let answer = slot.call(verb.clone(), right, |_| Ok(()));
             assert_eq!(answer, Ok(()), "{verb:?}");
             let marked = rig.engine.seen().len();
-            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let refused = crate::engine::capture_panic(|| {
                 slot.call(verb.clone(), wrong, |_| -> Result<(), _> {
                     panic!("the refused call runs its closure")
                 })
-            }));
+            });
             let message = refused.expect_err("the other side panics");
             assert_eq!(
                 message.downcast_ref::<&str>(),

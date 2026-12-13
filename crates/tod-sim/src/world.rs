@@ -87,6 +87,10 @@ impl Engine for Watch {
     fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>) {
         self.engine.end(slot, verb, probe);
     }
+
+    fn local(&self, slot: SlotId) -> bool {
+        self.engine.local(slot)
+    }
 }
 
 const NAMES: &str = "the world's names";
