@@ -1393,7 +1393,13 @@ mod acceptance {
                 Ok(WaitState::Open)
             );
             let event = rig.take_in(arrival(&format!("event-{}", world.draw())));
+            let fixture = rig.row(&finding).into_record();
             let read_before = kernel.read(task, &finding);
+            assert_eq!(
+                read_before,
+                Ok(fixture),
+                "the first authorized read answers the fixture's subject"
+            );
             let unread = CompartmentId::of(world.scope_id());
             let outside = world.subject_in(rig.scope, unread);
             let call = || kernel.read(task, &outside);
