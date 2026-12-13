@@ -200,8 +200,9 @@ impl InMemoryPorts {
         &self.destination
     }
 
+    /// The shared stand-in, as an `Arc` a hook can hold.
     #[must_use]
-    pub fn model_access(&self) -> &InMemoryModelAccess {
+    pub const fn model_access(&self) -> &Arc<InMemoryModelAccess> {
         &self.model_access
     }
 }
