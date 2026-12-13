@@ -367,6 +367,15 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
     sweep.answers
 }
 
+fn all_but(
+    rows: Vec<tod_core::ports::record_store::Versioned>,
+    key: &Key,
+) -> Vec<tod_core::ports::record_store::Versioned> {
+    rows.into_iter()
+        .filter(|row| row.record().key() != *key)
+        .collect()
+}
+
 fn compartment_of(record: &Record) -> CompartmentId {
     match record {
         Record::Scope(record) => record.compartment,
@@ -720,15 +729,10 @@ mod acceptance {
                     "{key:?} exposes its reader"
                 );
                 let moved = Key::Task(task);
-                let others = |rows: Vec<tod_core::ports::record_store::Versioned>| {
-                    let rows = rows.into_iter();
-                    rows.filter(|row| row.record().key() != moved)
-                        .collect::<Vec<_>>()
-                };
                 let after = snapshot(world.observer());
                 assert_eq!(
-                    others(after),
-                    others(before),
+                    all_but(after, &moved),
+                    all_but(before, &moved),
                     "the read puts its task row alone"
                 );
             }
@@ -972,11 +976,15 @@ mod acceptance {
                     "{what}: another scope's row in the home compartment"
                 );
                 assert_eq!(world.state(), before, "{what}: a home read sets nothing");
-                assert_eq!(
-                    world.kernel().read(task, &key),
-                    Ok(rig.row(&key).into_record())
-                );
+                let (want, before) = (rig.row(&key).into_record(), snapshot(world.observer()));
+                assert_eq!(world.kernel().read(task, &key), Ok(want));
                 assert_eq!(world.facts(task), (false, true), "{what} is private");
+                let actor = Key::Task(task);
+                assert_eq!(
+                    all_but(snapshot(world.observer()), &actor),
+                    all_but(before, &actor),
+                    "{what}: the read puts its task row alone"
+                );
                 world.stream.borrow_mut().shuffle(&mut homes);
             }
 
@@ -993,9 +1001,10 @@ mod acceptance {
                 row.state = state;
                 rig.put(Record::Task(row.clone()));
                 let event = world.event_in(&rig.source, EventStatus::Pending, None);
+                let (want, before) = (rig.row(&event).into_record(), snapshot(world.observer()));
                 assert_eq!(
                     world.kernel().read(task, &event),
-                    Ok(rig.row(&event).into_record()),
+                    Ok(want),
                     "a {state:?} reader is served"
                 );
                 (row.exposed, row.read_private) = (true, true);
@@ -1003,6 +1012,12 @@ mod acceptance {
                     rig.task(task).0,
                     row,
                     "a {state:?} reader's row gains both facts and keeps every other field"
+                );
+                let actor = Key::Task(task);
+                assert_eq!(
+                    all_but(snapshot(world.observer()), &actor),
+                    all_but(before, &actor),
+                    "a {state:?} reader's read puts its task row alone"
                 );
             }
         }
