@@ -1,4 +1,5 @@
 mod recovery {
+    use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,10 +17,46 @@ mod recovery {
     use tod_core::ports::wiring::InMemoryPorts;
     use tod_core::records::{
         CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId,
-        EffectKind, EventId, EventKind, EventStatus, FencingToken, Key, Operation, OperationId,
-        Position, ScopeId, SourceCursor, SourceId, TaskId, TaskState, Timestamp, WaitState,
+        EffectKind, Event, EventId, EventKind, EventStatus, FencingToken, Key, Operation,
+        OperationId, Position, ScopeId, SourceCursor, SourceId, TaskId, TaskState, Timestamp,
+        WaitState,
     };
     use tod_core::verbs::LEASE_TERM_MS;
+
+    const PAUSE: Duration = Duration::from_millis(20);
+    /// The allocator pauses before the first `PAUSED` allocations in each per-thread counting session.
+    const PAUSED: usize = 8;
+
+    thread_local! {
+        /// While this holds `Some`, the allocator counts this thread's allocations and keeps the instant at
+        /// which the latest began.
+        static ALLOCATIONS: Cell<Option<(usize, Option<Instant>)>> = const { Cell::new(None) };
+    }
+
+    struct Noting;
+
+    // SAFETY: each method forwards its caller's arguments to `System`.
+    unsafe impl GlobalAlloc for Noting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if let Ok(Some((count, _))) = ALLOCATIONS.try_with(Cell::get) {
+                let noted = Some((count + 1, Some(Instant::now())));
+                let _ = ALLOCATIONS.try_with(|allocations| allocations.set(noted));
+                if count < PAUSED {
+                    thread::sleep(PAUSE);
+                }
+            }
+            // SAFETY: the caller upholds `alloc`'s contract for `layout`.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: `ptr` came from `System.alloc` through `alloc` with this `layout`.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Noting = Noting;
 
     #[test]
     fn successor_drains_the_backlog() {
@@ -188,26 +225,55 @@ mod recovery {
     }
 
     /// During the driver's clock move, `changed` commits `pick`'s edits to the first record of `kind` for which
-    /// `pick` returns `true`, then advances the store clock.
-    fn changed(kind: RecordKind, pick: fn(&mut Record) -> bool) -> String {
+    /// `pick` returns `true`, then advances the store clock. It returns the driver's error, the bind-order
+    /// index of the record's task and the record as committed.
+    fn changed(kind: RecordKind, pick: fn(&mut Record) -> bool) -> (String, usize, Record) {
         let family = InMemoryPorts::new(0);
-        run_with(&family, &|millis| {
+        let put = RefCell::new(None);
+        let error = run_with(&family, &|millis| {
             let store = family.record_store();
             let rows = store.scan(kind).expect("scan the records");
             let row = rows.into_iter().find_map(|row| {
                 let mut record = row.record().clone();
-                pick(&mut record).then_some((record, row.version()))
+                pick(&mut record).then_some((record, row))
             });
-            let (record, version) = row.expect("a record to change");
-            let put = Transaction::new().put(record, Expect::Version(version));
+            let (record, row) = row.expect("a record to change");
+            *put.borrow_mut() = Some((bind_index_of(store, row.record()), record.clone()));
+            let put = Transaction::new().put(record, Expect::Version(row.version()));
             store.commit(put).expect("commit the change");
             store.advance(millis);
-        })
+        });
+        let (task, record) = put.into_inner().expect("the driver moved the clock");
+        (error, task, record)
+    }
+
+    /// The driver pushes arrival number `n` under the delivery key `item-<n>`.
+    fn bind_index(event: &Event) -> usize {
+        let key = event.delivery_id.key().as_str();
+        let index = key
+            .strip_prefix("item-")
+            .and_then(|index| index.parse().ok());
+        index.unwrap_or_else(|| panic!("{key}"))
+    }
+
+    fn bind_index_of(store: &InMemoryRecordStore, record: &Record) -> usize {
+        let task = match record {
+            Record::Event(event) => return bind_index(event),
+            Record::Task(task) => task.id,
+            Record::Wait(wait) => wait.task,
+            other => panic!("{other:?} belongs to no task"),
+        };
+        let bound = one(
+            store,
+            RecordKind::Event,
+            |record| matches!(record, Record::Event(event) if event.task == Some(task)),
+        );
+        bind_index_of(store, bound.record())
     }
 
     #[test]
     fn a_moved_wait_deadline_fails_the_wait_check() {
-        let error = changed(RecordKind::Wait, |record| match record {
+        let (error, task, wait) = changed(RecordKind::Wait, |record| match record {
             Record::Wait(wait) => {
                 wait.deadline = Timestamp::from_millis(wait.deadline.as_millis() + 1);
                 true
@@ -215,11 +281,15 @@ mod recovery {
             _ => false,
         });
         assert!(error.contains("holds the wait"), "{error}");
+        assert_eq!(
+            error,
+            format!("task {task} holds the wait {wait:?} after the drain")
+        );
     }
 
     #[test]
     fn an_unbound_event_fails_the_binding_check() {
-        let error = changed(RecordKind::Event, |record| match record {
+        let (error, task, _) = changed(RecordKind::Event, |record| match record {
             Record::Event(event) if event.status == EventStatus::Handled => {
                 event.task = None;
                 true
@@ -230,11 +300,15 @@ mod recovery {
             error.contains("is bound to None after the drain"),
             "{error}"
         );
+        assert_eq!(
+            error,
+            format!("the event of task {task} is bound to None after the drain")
+        );
     }
 
     #[test]
     fn a_released_parked_lease_fails_the_holder_check() {
-        let error = changed(RecordKind::Task, |record| match record {
+        let (error, task, released) = changed(RecordKind::Task, |record| match record {
             Record::Task(task) if task.state == TaskState::Waiting => {
                 (task.lease_holder, task.lease_expires_at) = (None, None);
                 true
@@ -244,6 +318,19 @@ mod recovery {
         assert!(
             error.contains("stands at") && error.contains("after the drain"),
             "{error}"
+        );
+        let Record::Task(released) = released else {
+            unreachable!("the fault changed a task");
+        };
+        let row = (
+            TaskState::Waiting,
+            EventStatus::Handled,
+            released.lease_holder,
+            1_usize,
+        );
+        assert_eq!(
+            error,
+            format!("task {task} stands at {row:?} after the drain")
         );
     }
 
@@ -275,6 +362,7 @@ mod recovery {
     #[test]
     fn an_event_put_back_to_pending_fails_the_check_after_the_drain() {
         let family = InMemoryPorts::new(0);
+        let noted = Cell::new(None);
         let error = run_with(&family, &|millis| {
             let store = family.record_store();
             let events = store.scan(RecordKind::Event).expect("scan the events");
@@ -285,12 +373,25 @@ mod recovery {
                 _ => None,
             });
             let (mut event, version) = handled.expect("the first worker handled an event");
+            let parked = event.task.expect("a handled event is bound to its task");
+            let parked = store.get(&Key::Task(parked)).expect("read the task");
+            let Some(Record::Task(parked)) = parked.map(Versioned::into_record) else {
+                panic!("the handled event's task is stored");
+            };
+            noted.set(Some((bind_index(&event), parked.lease_holder)));
             event.status = EventStatus::Pending;
             let put = Transaction::new().put(Record::Event(event), Expect::Version(version));
             store.commit(put).expect("put the event back to pending");
             store.advance(millis);
         });
         assert!(error.contains("after the drain"), "{error}");
+        let (task, holder) = noted.take().expect("the fault put an event back");
+        let row = (TaskState::Waiting, EventStatus::Pending, holder, 1_usize);
+        assert_eq!(
+            error,
+            format!("task {task} stands at {row:?} after the drain"),
+            "the row check reads the event's status"
+        );
     }
 
     #[test]
@@ -303,7 +404,7 @@ mod recovery {
 
     #[test]
     fn a_parked_lease_with_a_holder_alone_fails_the_lease_check() {
-        let error = changed(RecordKind::Task, |record| match record {
+        let (error, task, _) = changed(RecordKind::Task, |record| match record {
             Record::Task(task) if task.state == TaskState::Waiting => {
                 task.lease_expires_at = None;
                 true
@@ -314,11 +415,15 @@ mod recovery {
             error.contains("holds a lease holder or an expiry alone after the drain"),
             "{error}"
         );
+        assert_eq!(
+            error,
+            format!("task {task} holds a lease holder or an expiry alone after the drain")
+        );
     }
 
     #[test]
     fn a_settled_wait_fails_the_wait_check() {
-        let error = changed(RecordKind::Wait, |record| match record {
+        let (error, task, wait) = changed(RecordKind::Wait, |record| match record {
             Record::Wait(wait) => {
                 wait.state = WaitState::Cancelled;
                 true
@@ -326,6 +431,10 @@ mod recovery {
             _ => false,
         });
         assert!(error.contains("holds the wait"), "{error}");
+        assert_eq!(
+            error,
+            format!("task {task} holds the wait {wait:?} after the drain")
+        );
     }
 
     /// `change` receives a one-based arrival ordinal. Returning `None` drops the arrival; returning `Some`
@@ -371,18 +480,66 @@ mod recovery {
         fn named() -> TaskId {
             TaskId::mint(Timestamp::from_millis(1), 1).expect("mint a task id")
         }
-        let error = pushed(|ordinal, arrival| {
+        let family = Arc::new(InMemoryPorts::new(0));
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&reads);
+        let fault: Fault = Box::new(move |call, _, _| {
+            if let Call::Asked(Key::Event(event)) = call {
+                noted.lock().expect("lock the reads").push(*event);
+            }
+            false
+        });
+        let (drained, _, moves) = driven(&family, &|call| call == 1, fault, |ordinal, arrival| {
             Some(if ordinal == 8 {
                 arrival.with_task(named())
             } else {
                 arrival
             })
         });
+        let error = drained.expect_err("the driver refuses the run");
         let bound = format!(
             " stands Pending under {:?} at version 1 after intake",
             Some(named())
         );
         assert!(error.ends_with(&bound), "{error}");
+        assert!(moves.is_empty(), "the driver moved the clock by {moves:?}");
+
+        let store = family.record_store();
+        let arrived = one(
+            store,
+            RecordKind::Event,
+            |record| matches!(record, Record::Event(event) if event.task == Some(named())),
+        );
+        let Record::Event(event) = arrived.record() else {
+            unreachable!("`one` returned an event");
+        };
+        assert_eq!(
+            (bind_index(event), arrived.version()),
+            (7, 1),
+            "the eighth arrival's event stands as intake stored it"
+        );
+        let reads = reads.lock().expect("lock the reads");
+        let of_the_arrival = reads.iter().filter(|read| **read == event.id).count();
+        assert_eq!(
+            (of_the_arrival, reads.last()),
+            (1, Some(&event.id)),
+            "the first worker's store answered one read of the arrival's event, the driver's, and no read \
+             of an event after it: {error}"
+        );
+        assert_eq!(
+            tasks_and_bound_events(store),
+            (7, 8),
+            "seven binds stand ahead of the refusal, and the arrival's event names its task: {error}"
+        );
+    }
+
+    fn tasks_and_bound_events(store: &InMemoryRecordStore) -> (usize, usize) {
+        let tasks = store.scan(RecordKind::Task).expect("scan the tasks");
+        let events = store.scan(RecordKind::Event).expect("scan the events");
+        let bound = events
+            .iter()
+            .filter(|row| matches!(row.record(), Record::Event(event) if event.task.is_some()));
+        (tasks.len(), bound.count())
     }
 
     /// A refusal must preserve the post-`setup` intake and clock state, keep the `recovery` acknowledgement at
@@ -502,8 +659,9 @@ mod recovery {
         );
     }
 
-    /// One call on a worker's record store, as the case's fault receives it.
+    /// The fault receives `Asked(key)` before the worker reads `key` from the inner store.
     enum Call<'a> {
+        Asked(&'a Key),
         Get(&'a Key),
         With(&'a IndexEntry),
         Due(DueIndex),
@@ -521,7 +679,7 @@ mod recovery {
     struct Faulty {
         inner: Arc<dyn RecordStore>,
         family: Arc<InMemoryPorts>,
-        fault: Fault,
+        fault: Arc<Fault>,
         ran: Arc<AtomicUsize>,
     }
 
@@ -532,29 +690,37 @@ mod recovery {
             }
             rows
         }
+
+        fn uncounted<T>(&self, call: impl FnOnce(&dyn RecordStore) -> T) -> T {
+            let counted = ALLOCATIONS.replace(None);
+            let answer = call(&*self.inner);
+            ALLOCATIONS.set(counted);
+            answer
+        }
     }
 
     impl RecordStore for Faulty {
         fn now(&self) -> Result<Timestamp, PortError> {
-            self.inner.now()
+            self.uncounted(|store| store.now())
         }
 
         fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-            let row = self.inner.get(key)?;
+            self.apply(&Call::Asked(key), Vec::new());
+            let row = self.uncounted(|store| store.get(key))?;
             let rows = self.apply(&Call::Get(key), row.into_iter().collect());
             Ok(rows.into_iter().next())
         }
 
         fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
-            self.inner.scan(kind)
+            self.uncounted(|store| store.scan(kind))
         }
 
         fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
-            self.inner.event_by_delivery(delivery)
+            self.uncounted(|store| store.event_by_delivery(delivery))
         }
 
         fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
-            self.inner.pending_event_summary(source)
+            self.uncounted(|store| store.pending_event_summary(source))
         }
 
         fn pending_events_by_correlation(
@@ -563,8 +729,7 @@ mod recovery {
             after: Option<EventId>,
             limit: PageLimit,
         ) -> Result<Vec<Versioned>, PortError> {
-            self.inner
-                .pending_events_by_correlation(correlation, after, limit)
+            self.uncounted(|store| store.pending_events_by_correlation(correlation, after, limit))
         }
 
         fn open_waits_of_task(
@@ -573,7 +738,7 @@ mod recovery {
             after: Option<CorrelationId>,
             limit: PageLimit,
         ) -> Result<Vec<Versioned>, PortError> {
-            self.inner.open_waits_of_task(task, after, limit)
+            self.uncounted(|store| store.open_waits_of_task(task, after, limit))
         }
 
         fn records_with(
@@ -582,7 +747,7 @@ mod recovery {
             after: Option<&Key>,
             limit: PageLimit,
         ) -> Result<Vec<Versioned>, PortError> {
-            let rows = self.inner.records_with(entry, after, limit)?;
+            let rows = self.uncounted(|store| store.records_with(entry, after, limit))?;
             Ok(self.apply(&Call::With(entry), rows))
         }
 
@@ -593,12 +758,12 @@ mod recovery {
             after: Option<&(Timestamp, Key)>,
             limit: PageLimit,
         ) -> Result<Vec<Versioned>, PortError> {
-            let rows = self.inner.records_due(index, through, after, limit)?;
+            let rows = self.uncounted(|store| store.records_due(index, through, after, limit))?;
             Ok(self.apply(&Call::Due(index), rows))
         }
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-            self.inner.commit(transaction.clone())?;
+            self.uncounted(|store| store.commit(transaction.clone()))?;
             self.apply(&Call::Committed(&transaction), Vec::new());
             Ok(())
         }
@@ -617,17 +782,30 @@ mod recovery {
         at: usize,
         fault: Fault,
     ) -> (Result<Drained, String>, usize, Vec<u64>) {
-        let (calls, fault) = (Cell::new(0), Cell::new(Some(fault)));
+        driven(family, &|call| call == at, fault, |_, arrival| {
+            Some(arrival)
+        })
+    }
+
+    /// `on` receives the one-based `worker` call ordinal and answers whether that worker's record store
+    /// carries `fault`. `change` receives the one-based arrival ordinal as its first argument.
+    fn driven(
+        family: &Arc<InMemoryPorts>,
+        on: &dyn Fn(usize) -> bool,
+        fault: Fault,
+        change: fn(usize, Arrival) -> Option<Arrival>,
+    ) -> (Result<Drained, String>, usize, Vec<u64>) {
+        let (calls, pushes, fault) = (Cell::new(0), Cell::new(0), Arc::new(fault));
         let (ran, moves) = (Arc::new(AtomicUsize::new(0)), RefCell::new(Vec::new()));
         let drained = drain_after_stop(
             &|| {
                 calls.set(calls.get() + 1);
                 let mut ports = family.worker().ports();
-                if calls.get() == at {
+                if on(calls.get()) {
                     ports.record_store = Arc::new(Faulty {
                         inner: Arc::clone(&ports.record_store),
                         family: Arc::clone(family),
-                        fault: fault.take().expect("one worker takes the fault"),
+                        fault: Arc::clone(&fault),
                         ran: Arc::clone(&ran),
                     });
                 }
@@ -638,7 +816,10 @@ mod recovery {
                 family.record_store().advance(millis);
             },
             &|source, arrival| {
-                family.intake().push(source, arrival);
+                pushes.set(pushes.get() + 1);
+                if let Some(arrival) = change(pushes.get(), arrival) {
+                    family.intake().push(source, arrival);
+                }
             },
         );
         (drained, ran.load(Ordering::Relaxed), moves.into_inner())
@@ -702,6 +883,8 @@ mod recovery {
     #[test]
     fn an_event_handled_between_context_and_park_is_not_a_drained_item() {
         let once = AtomicUsize::new(0);
+        let handled = Arc::new(Mutex::new(None));
+        let noted = Arc::clone(&handled);
         let (drained, ran, _) = faulty(
             2,
             Box::new(move |call, store, rows| {
@@ -717,6 +900,7 @@ mod recovery {
                     panic!("the pending-event index lists events");
                 };
                 assert_eq!(event.status, EventStatus::Pending);
+                *noted.lock().expect("lock the note") = Some(bind_index(&event));
                 event.status = EventStatus::Handled;
                 let put =
                     Transaction::new().put(Record::Event(event), Expect::Version(row.version()));
@@ -729,6 +913,15 @@ mod recovery {
         assert_eq!(ran, 1);
         let error = drained.expect_err("handling and parking must share one commit");
         assert!(error.contains("event version"), "{error}");
+        let task = handled.lock().expect("lock the note");
+        let task = task.expect("the fault handled an event");
+        assert_eq!(
+            error,
+            format!(
+                "task {task} holds event version 4 after the drain, where the kernel's puts give 3"
+            ),
+            "intake, bind, the fault's put and the park"
+        );
     }
 
     #[test]
@@ -755,16 +948,20 @@ mod recovery {
                 let again =
                     Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
                 store.commit(again).expect("put the handled event again");
-                *noted = Some(row.version());
+                *noted = Some((row.version(), bind_index_of(store, row.record())));
                 true
             }),
         );
         assert_eq!(ran, 1, "one put, at the successor's first applied commit");
         let stood = stood.lock().expect("lock the note");
-        let stood = stood.expect("the fault put a handled event again");
+        let (stood, put_again) = stood.expect("the fault put a handled event again");
         let error = drained.expect_err("the driver refuses the run");
         let task = task_named(&error);
         assert!(task < PARKED, "a task the successor parked: {error}");
+        assert_eq!(
+            task, put_again,
+            "the error names the task of the event the fault put again: {error}"
+        );
         assert_eq!(
             error,
             format!(
@@ -826,6 +1023,77 @@ mod recovery {
         );
         assert_eq!(drained.expect("all items drained").items, ITEMS);
         assert_eq!(parks as u64, ITEMS);
+    }
+
+    #[test]
+    fn each_park_of_both_workers_commits_its_event_its_wait_and_its_task_together() {
+        let family = Arc::new(InMemoryPorts::new(0));
+        let binds = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&binds);
+        let fault: Fault = Box::new(move |call, _, _| {
+            let Call::Committed(transaction) = call else {
+                return false;
+            };
+            let (mut made, mut parked) = (None, None);
+            let (mut events, mut waits) = (Vec::new(), Vec::new());
+            for put in transaction.puts() {
+                match put.record() {
+                    Record::Task(task) if put.expect() == Expect::Absent => made = Some(task.id),
+                    Record::Task(task) if task.state == TaskState::Waiting => {
+                        parked = Some(task.id);
+                    }
+                    Record::Event(event) => events.push(event),
+                    Record::Wait(wait) => waits.push((wait, put.expect())),
+                    _ => {}
+                }
+            }
+            if let Some(task) = made {
+                assert!(
+                    matches!(events[..], [event] if event.task == Some(task)),
+                    "the bind of {task:?} puts {events:?}"
+                );
+                let mut noted = noted.lock().expect("lock the binds");
+                noted.push(bind_index(events[0]));
+            }
+            let handled = events
+                .iter()
+                .any(|event| event.status == EventStatus::Handled);
+            if parked.is_none() && !handled && waits.is_empty() {
+                return false;
+            }
+            let Some(task) = parked else {
+                panic!(
+                    "a commit that parks no task puts the events {events:?} and the waits {waits:?}"
+                );
+            };
+            assert!(
+                matches!(events[..], [event]
+                    if event.task == Some(task) && event.status == EventStatus::Handled),
+                "the park of {task:?} puts the events {events:?}"
+            );
+            assert!(
+                matches!(waits[..], [(wait, Expect::Absent)]
+                    if wait.task == task && wait.state == WaitState::Open),
+                "the park of {task:?} puts the waits {waits:?}"
+            );
+            assert_eq!(
+                transaction.puts().len(),
+                3,
+                "a park puts its task, its task's event and one new wait"
+            );
+            true
+        });
+        let (drained, parks, _) = driven(&family, &|_| true, fault, |_, arrival| Some(arrival));
+        assert_eq!(drained.expect("all items drained").items, ITEMS);
+        assert_eq!(
+            parks, TASKS,
+            "128 parks of the first worker and 384 of the successor"
+        );
+        assert_eq!(
+            *binds.lock().expect("lock the binds"),
+            (0..TASKS).collect::<Vec<_>>(),
+            "bind number n binds the event of the delivery `item-<n>`"
+        );
     }
 
     fn one(
@@ -1222,7 +1490,10 @@ mod recovery {
 
     /// The fault calls `act` once, with the task of the first worker's claim number `ordinal`, counted from 1,
     /// after that claim applied.
-    fn after_the_claim(ordinal: usize, act: fn(&InMemoryRecordStore, TaskId)) -> Fault {
+    fn after_the_claim(
+        ordinal: usize,
+        act: impl Fn(&InMemoryRecordStore, TaskId) + Send + Sync + 'static,
+    ) -> Fault {
         let claims = AtomicUsize::new(0);
         Box::new(move |call, store, _| {
             let Some(task) = claimed(call) else {
@@ -1237,7 +1508,9 @@ mod recovery {
     }
 
     /// The fault calls `act` once, with the task of the first worker's last claim, after that claim applied.
-    fn after_the_last_claim(act: fn(&InMemoryRecordStore, TaskId)) -> Fault {
+    fn after_the_last_claim(
+        act: impl Fn(&InMemoryRecordStore, TaskId) + Send + Sync + 'static,
+    ) -> Fault {
         after_the_claim(CLAIMED, act)
     }
 
@@ -1281,15 +1554,26 @@ mod recovery {
             *noted = Some(event);
             true
         });
-        let (drained, ran, moves) = faulty(1, fault);
+        let family = Arc::new(InMemoryPorts::new(0));
+        let (drained, ran, moves) = faulty_over(&family, 1, fault);
         assert_eq!(ran, 1, "one put, behind intake's first commit");
         assert!(moves.is_empty(), "the driver moved the clock by {moves:?}");
         let event = put.lock().expect("lock the note");
         let event = event.expect("the fault put an event again");
+        let error = drained.expect_err("the driver refuses the run");
         assert_eq!(
-            drained.expect_err("the driver refuses the run"),
+            error,
             format!("{event:?} stands Pending under None at version 2 after intake")
         );
+        let store = family.record_store();
+        assert_eq!(
+            tasks_and_bound_events(store),
+            (0, 0),
+            "a bind committed ahead of the refusal: {error}"
+        );
+        let row = store.get(&Key::Event(event)).expect("read the event");
+        let row = row.expect("intake stored the event");
+        assert_eq!(row.version(), 2, "intake's put and the fault's: {error}");
     }
 
     /// The first worker's first read of an event is the driver's read after intake. The driver sees `Handled`
@@ -1311,13 +1595,27 @@ mod recovery {
             rows[0] = Versioned::new(Record::Event(event), row.version());
             true
         });
-        let (drained, ran, moves) = faulty(1, fault);
+        let family = Arc::new(InMemoryPorts::new(0));
+        let (drained, ran, moves) = faulty_over(&family, 1, fault);
         assert_eq!(ran, 1, "one answered read");
         assert!(moves.is_empty(), "the driver moved the clock by {moves:?}");
         let error = drained.expect_err("the driver refuses the run");
         assert!(
             error.ends_with(" stands Handled under None at version 1 after intake"),
             "{error}"
+        );
+        let store = family.record_store();
+        assert_eq!(
+            tasks_and_bound_events(store),
+            (0, 0),
+            "a bind committed ahead of the refusal: {error}"
+        );
+        let events = store.scan(RecordKind::Event).expect("scan the events");
+        let moved = events.iter().filter(|row| row.version() != 1).count();
+        assert_eq!(
+            (events.len(), moved),
+            (TASKS, 0),
+            "each event stands at intake's put: {error}"
         );
     }
 
@@ -1429,7 +1727,9 @@ mod recovery {
 
     #[test]
     fn a_never_claimed_event_handled_and_put_back_is_refused_at_the_stop() {
-        let error = refused_at_the_stop(after_the_last_claim(|store, _| {
+        let changed = Arc::new(Mutex::new(None));
+        let noted = Arc::clone(&changed);
+        let error = refused_at_the_stop(after_the_last_claim(move |store, _| {
             let unclaimed = one(
                 store,
                 RecordKind::Task,
@@ -1438,12 +1738,20 @@ mod recovery {
             let Record::Task(task) = unclaimed.record() else {
                 unreachable!("`one` returned a task");
             };
+            let index = bind_index_of(store, unclaimed.record());
+            *noted.lock().expect("lock the note") = Some(index);
             handled_and_put_back(store, task.id);
         }));
         let task = task_named(&error);
         assert!(
             (CLAIMED..TASKS).contains(&task),
             "a task the first worker claimed: {error}"
+        );
+        let changed = changed.lock().expect("lock the note");
+        assert_eq!(
+            Some(task),
+            *changed,
+            "the error names the task whose event the fault put twice: {error}"
         );
         assert_eq!(
             error,
@@ -1471,38 +1779,46 @@ mod recovery {
     #[test]
     fn the_timed_span_runs_from_the_successors_ports_to_its_last_step() {
         let family = Arc::new(InMemoryPorts::new(0));
-        let seen = Arc::new(Mutex::new((0_u64, None::<Instant>, None::<Instant>)));
+        let seen = Arc::new(Mutex::new((0_u64, None::<Instant>, None::<Instant>, None)));
         let notes = Arc::clone(&seen);
         let fault: Fault = Box::new(move |call, _, _| {
             let mut seen = notes.lock().expect("lock the notes");
             match call {
                 Call::Committed(_) => {
                     seen.0 += 1;
+                    let last = seen.0 == 2 * ITEMS;
+                    if last {
+                        thread::sleep(PAUSE);
+                    }
                     seen.1 = Some(Instant::now());
+                    if last {
+                        ALLOCATIONS.set(Some((0, None)));
+                    }
                 }
-                Call::Get(_) if seen.0 == 2 * ITEMS && seen.2.is_none() => {
+                Call::Asked(_) if seen.0 == 2 * ITEMS && seen.2.is_none() => {
+                    seen.3 = ALLOCATIONS.replace(None);
                     seen.2 = Some(Instant::now());
-                    thread::sleep(Duration::from_millis(20));
+                    thread::sleep(PAUSE);
                 }
                 _ => {}
             }
             false
         });
-        let (calls, fault) = (Cell::new(0), Cell::new(Some(fault)));
+        let (calls, fault) = (Cell::new(0), Arc::new(fault));
         let (moved, entered) = (Cell::new(None), Cell::new(None));
         let drained = drain_after_stop(
             &|| {
                 calls.set(calls.get() + 1);
                 if calls.get() == 2 {
                     entered.set(Some(Instant::now()));
-                    thread::sleep(Duration::from_millis(20));
+                    thread::sleep(PAUSE);
                 }
                 let mut ports = family.worker().ports();
                 if calls.get() == 2 {
                     ports.record_store = Arc::new(Faulty {
                         inner: Arc::clone(&ports.record_store),
                         family: Arc::clone(&family),
-                        fault: fault.take().expect("the successor takes the fault"),
+                        fault: Arc::clone(&fault),
                         ran: Arc::new(AtomicUsize::new(0)),
                     });
                 }
@@ -1510,14 +1826,16 @@ mod recovery {
             },
             &|millis| {
                 family.record_store().advance(millis);
+                thread::sleep(PAUSE);
                 moved.set(Some(Instant::now()));
             },
             &|source, arrival| {
                 family.intake().push(source, arrival);
             },
         );
+        ALLOCATIONS.set(None);
         let drained = drained.expect("the driver's checks hold");
-        let (commits, last, read) = *seen.lock().expect("lock the notes");
+        let (commits, last, read, allocations) = *seen.lock().expect("lock the notes");
         assert_eq!(
             commits,
             2 * ITEMS,
@@ -1538,6 +1856,18 @@ mod recovery {
         assert!(
             drained.elapsed <= read.duration_since(moved),
             "the span holds the clock move or the checks after the drain: {drained:?}"
+        );
+        let (allocations, reserved) = allocations.expect("the last commit starts the count");
+        let reserved =
+            reserved.expect("an allocation between the last commit and the read after it");
+        assert!(
+            allocations <= PAUSED,
+            "{allocations} allocations between the last commit and the read after it, {PAUSED} of them \
+             paused"
+        );
+        assert!(
+            drained.elapsed <= reserved.duration_since(moved),
+            "the span holds the last allocation ahead of the first read after the drain: {drained:?}"
         );
     }
 
