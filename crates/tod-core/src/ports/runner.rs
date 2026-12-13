@@ -80,7 +80,9 @@ pub trait Runner: Send + Sync {
     /// If `run` holds accepted work when `stop` is called, every later successful poll of `run` returns `Idle`
     /// or `Ended`, whatever that `stop` call returns.
     /// After `stop` returns `Ok`, a successful poll of that run returns `Ended` with the run's first cause.
-    /// On an ended run `stop` returns `Ok`, and the first cause stays.
+    /// On an ended run `stop` keeps the first cause and returns `Ok` once any required cleanup is complete.
+    /// For a process-backed run, `stop` waits for a reap already in progress. If the system refuses cleanup,
+    /// `stop` returns `Unavailable` and a later call retries the reap.
     /// For an id with no accepted work, `stop` returns an error of kind `Refused` and the id stays free.
     fn stop(&self, run: CorrelationId) -> Result<(), PortError>;
 }

@@ -37,7 +37,7 @@ fn roles(role: &str, _seed: u64) -> Part {
             peer.drain();
         }),
         "report-then-stall" => own(|peer| {
-            peer.report();
+            peer.send(&peer.report_request());
             peer.stall();
         }),
         "tidy" => own(tidy),
@@ -58,14 +58,17 @@ fn tidy(peer: &mut Peer) {
         .spawn()
         .expect("the peer's helper starts");
     peer.send(&RunRequest::ModelCall(helper.id().to_le_bytes().to_vec()));
-    let _ = peer.reply();
-    peer.send(&RunRequest::ModelCall(Vec::new()));
-    peer.drain();
-    for _ in 0..100 {
-        std::thread::sleep(PACE);
+    let reply = peer.reply();
+    if reply == Some(RunReply::Stepped) {
+        peer.send(&RunRequest::ModelCall(Vec::new()));
+        peer.drain();
+        for _ in 0..100 {
+            std::thread::sleep(PACE);
+        }
     }
     helper.kill().expect("the peer kills its helper");
     helper.wait().expect("the peer collects its helper");
+    assert_eq!(reply, Some(RunReply::Stepped), "reply to tidy request 2");
 }
 
 fn refused<T: std::fmt::Debug>(result: &Result<T, tod_core::port_error::PortError>) -> bool {

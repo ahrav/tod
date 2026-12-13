@@ -10,7 +10,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -164,7 +164,7 @@ impl Peer {
     pub fn report(&mut self) {
         let request = self.report_request();
         self.send(&request);
-        let _ = self.reply();
+        assert_eq!(self.reply(), Some(RunReply::Stepped), "reply to the report");
     }
 
     pub fn report_request(&self) -> RunRequest {
@@ -320,10 +320,14 @@ pub fn gone(pid: u32) -> bool {
 /// The state letter, the parent and the process group of `pid` from `/proc/<pid>/stat`, or `None` where no
 /// process stands under `pid`.
 pub fn stat(pid: u32) -> Option<(char, u32, u32)> {
+    read_stat(pid).unwrap_or_else(|error| panic!("/proc/{pid}/stat reads: {error}"))
+}
+
+fn read_stat(pid: u32) -> io::Result<Option<(char, u32, u32)>> {
     let stat = match fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
-        Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => return None,
-        Err(error) => panic!("/proc/{pid}/stat reads: {error}"),
+        Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => return Ok(None),
+        Err(error) => return Err(error),
     };
     let close = stat
         .iter()
@@ -343,7 +347,7 @@ pub fn stat(pid: u32) -> Option<(char, u32, u32)> {
         .next()
         .and_then(|field| field.parse().ok())
         .expect("a stat line holds a process group");
-    Some((state, parent, group))
+    Ok(Some((state, parent, group)))
 }
 
 /// The process group of this process.
@@ -363,6 +367,9 @@ pub fn working_directory() -> Vec<u8> {
 /// The children of this process, each with its state letter from `/proc/<id>/stat`.
 pub fn children() -> Vec<(u32, char)> {
     let me = std::process::id();
+    let uid = fs::metadata("/proc/self")
+        .expect("the host's process directory exists")
+        .uid();
     let entries = fs::read_dir("/proc").expect("/proc lists");
     let mut children = Vec::new();
     for entry in entries {
@@ -374,10 +381,19 @@ pub fn children() -> Vec<(u32, char)> {
         else {
             continue;
         };
-        if let Some((state, parent, _)) = stat(pid)
-            && parent == me
-        {
-            children.push((pid, state));
+        match read_stat(pid) {
+            Ok(Some((state, parent, _))) if parent == me => children.push((pid, state)),
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                // The test peers inherit the host's UID. Restricted procfs can list a foreign PID while denying its stat.
+                match entry.metadata() {
+                    Ok(meta) if meta.uid() != uid => (),
+                    Ok(_) => panic!("/proc/{pid}/stat reads: {error}"),
+                    Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => (),
+                    Err(error) => panic!("/proc/{pid} metadata reads: {error}"),
+                }
+            }
+            Err(error) => panic!("/proc/{pid}/stat reads: {error}"),
         }
     }
     children

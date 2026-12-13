@@ -94,16 +94,20 @@ impl Runner for ChildRunner {
     }
 }
 
-/// The drop closes every run before it reaps any, so the runs' graces pass side by side.
+/// Drop closes all runs, then reaps in deadline order so a longer grace cannot delay a shorter one.
 impl Drop for ChildRunner {
     fn drop(&mut self) {
         let runs = self.runs.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let start = Instant::now();
+        let mut pending = Vec::new();
         for run in runs.values() {
-            run.close(RunEnd::Stopped);
+            if run.close(RunEnd::Stopped) {
+                pending.push((start.elapsed().saturating_add(run.grace()), run));
+            }
         }
-        let closed = Instant::now();
-        for run in runs.values() {
-            let _ = run.finish(run.grace().saturating_sub(closed.elapsed()));
+        pending.sort_unstable_by_key(|&(deadline, _)| deadline);
+        for (deadline, run) in pending {
+            let _ = run.finish(deadline.saturating_sub(start.elapsed()));
         }
     }
 }

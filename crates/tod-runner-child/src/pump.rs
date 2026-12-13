@@ -50,6 +50,13 @@ fn refused(detail: &str) -> PortError {
     PortError::new(PortErrorKind::Refused, detail)
 }
 
+fn refusal_after_cleanup(reason: &str, cleanup: Result<(), PortError>) -> PortError {
+    match cleanup {
+        Ok(()) => refused(reason),
+        Err(error) => refused(&format!("{reason}; {}", error.detail())),
+    }
+}
+
 impl Run {
     pub(crate) fn start(launch: &Launch) -> Result<Arc<Self>, PortError> {
         let (process, input, output) = launch.start()?;
@@ -127,10 +134,7 @@ impl Run {
         let mut state = self.lock();
         if let Some(cause) = state.end {
             drop(state);
-            return Err(match self.end(cause) {
-                Ok(()) => refused("the run has ended"),
-                Err(_) => refused("the run has ended and its child could not be ended"),
-            });
+            return Err(refusal_after_cleanup("the run has ended", self.end(cause)));
         }
         if (1..=state.answered()).contains(&seq) {
             return Ok(());
@@ -146,10 +150,10 @@ impl Run {
         }
         self.record(&mut state, RunEnd::Broken);
         drop(state);
-        Err(match self.finish(self.grace) {
-            Ok(()) => refused("the reply fails to encode or passes the frame bound"),
-            Err(_) => refused("the reply fails to encode, and the child could not be ended"),
-        })
+        Err(refusal_after_cleanup(
+            "the reply fails to encode or passes the frame bound",
+            self.finish(self.grace),
+        ))
     }
 
     pub(crate) fn end(&self, cause: RunEnd) -> Result<(), PortError> {
@@ -157,8 +161,14 @@ impl Run {
         self.finish(self.grace)
     }
 
-    pub(crate) fn close(&self, cause: RunEnd) {
-        self.record(&mut self.lock(), cause);
+    /// Returns whether the child still needs reaping.
+    pub(crate) fn close(&self, cause: RunEnd) -> bool {
+        let mut state = self.lock();
+        if state.reaped {
+            return false;
+        }
+        self.record(&mut state, cause);
+        true
     }
 
     /// `record` preserves the first end cause. It keeps `input` and `reply` exactly when that cause is
@@ -268,20 +278,31 @@ mod tests {
     use crate::child::Launch;
 
     #[test]
+    fn cleanup_refusal_preserves_the_os_error_number() {
+        let error = crate::child::unavailable(
+            "the child could not be ended",
+            &std::io::Error::from_raw_os_error(1),
+        );
+        for reason in [
+            "the run has ended",
+            "the reply fails to encode or passes the frame bound",
+        ] {
+            let refused = super::refusal_after_cleanup(reason, Err(error.clone()));
+            assert_eq!(refused.kind(), tod_core::port_error::PortErrorKind::Refused);
+            assert_eq!(
+                refused.detail(),
+                format!("{reason}; the child could not be ended (os error 1)")
+            );
+        }
+    }
+
+    #[test]
     fn a_run_holds_the_grace_of_its_launch() {
         let grace = Duration::from_millis(7);
-        let launch = Launch::new("/bin/sh")
-            .arg("-c")
-            .arg("read -r line")
-            .grace(grace);
-        let run = Run::start(&launch).expect("the shell starts");
-        assert_eq!(
-            run.grace(),
-            grace,
-            "the end sequence waits the launch's grace"
-        );
         let (done, result) = mpsc::channel();
         thread::spawn(move || {
+            let run = Run::start(&Launch::new("/bin/sh").grace(grace)).expect("the shell starts");
+            assert_eq!(run.grace(), grace, "the run keeps its launch's grace");
             let _ = done.send(run.end(RunEnd::Stopped));
         });
         result

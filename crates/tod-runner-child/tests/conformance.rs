@@ -101,12 +101,34 @@ mod conformance {
             }
         }
 
+        // Linux charges cminflt to the parent at wait. An exec'd peer contributes faults
+        // even when the parent reaps it before submit returns.
+        fn waited_child_minor_faults() -> u64 {
+            let stat = std::fs::read_to_string("/proc/self/stat").expect("the host's stat reads");
+            let (_, fields) = stat.rsplit_once(')').expect("stat encloses the command");
+            fields
+                .split_ascii_whitespace()
+                .nth(8) // Field 11 (cminflt); the suffix starts at field 3 (state).
+                .expect("stat holds cminflt")
+                .parse()
+                .expect("cminflt is a count")
+        }
+
         impl Runner for Counting {
             fn submit(&self, run: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
                 let inner = Arc::clone(&self.inner);
+                // This binary runs one case. During each duplicate call the other live peers
+                // wait for host input, so any reap belongs to this submission.
+                let before = waited_child_minor_faults();
                 let submitted = peer::guarded("submit", move || inner.submit(run, task));
                 if submitted == Ok(Submitted::New) {
                     *self.new.lock().expect("the count's lock") += 1;
+                } else if submitted == Ok(Submitted::Duplicate) {
+                    assert_eq!(
+                        waited_child_minor_faults(),
+                        before,
+                        "a duplicate submission must not start and reap a peer"
+                    );
                 }
                 submitted
             }

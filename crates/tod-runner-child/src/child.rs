@@ -158,7 +158,6 @@ fn status(child: &mut Child) -> io::Result<Option<()>> {
 mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
-    use std::process::{Child, Command, Stdio};
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
@@ -196,47 +195,35 @@ mod tests {
 
     #[test]
     fn reap_kills_a_child_alone_where_the_grace_expires() {
-        let shell = |line: &str| {
-            Command::new("/bin/sh")
-                .args(["-c", line])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .spawn()
-                .expect("the shell starts")
-        };
-        let collected = |child: &Child| {
-            !Path::new(&format!("/proc/{}", child.id()))
-                .try_exists()
-                .expect("the lookup in /proc succeeds")
-        };
-        let mut exits = shell("read -r line; exit 0");
-        drop(exits.stdin.take());
-        reap(&mut exits, Duration::from_millis(200)).expect("the reap of an exiting child");
-        assert!(collected(&exits), "reap collects the exiting child");
-        let status = exits.try_wait().expect("the collected status");
-        assert_eq!(
-            status.map(|status| (status.code(), status.signal())),
-            Some((Some(0), None)),
-            "a child that exits at its input's end inside the grace receives no kill"
-        );
-        let mut stalls = shell("read -r line");
-        let held = stalls.stdin.take();
-        let (done, result) = mpsc::channel();
-        thread::spawn(move || {
-            let reaped = reap(&mut stalls, Duration::ZERO);
-            let _ = done.send((reaped, stalls));
-        });
-        let (reaped, mut stalls) = result
-            .recv_timeout(Duration::from_secs(20))
-            .expect("the reap of a stalling child returns inside the hang guard");
-        reaped.expect("the reap of a stalling child");
-        assert!(collected(&stalls), "reap collects the killed child");
-        drop(held);
-        let status = stalls.try_wait().expect("the collected status");
-        assert_eq!(
-            status.and_then(|status| status.signal()),
-            Some(9),
-            "a child that outlives the grace is killed and collected"
-        );
+        let guard = Duration::from_secs(20);
+        for (hold_input, grace, expected) in [
+            (false, Duration::from_millis(200), (Some(0), None)),
+            (true, Duration::ZERO, (None, Some(9))),
+        ] {
+            let (mut child, input, _output) =
+                Launch::new("/bin/sh").start().expect("the shell starts");
+            let held = hold_input.then_some(input);
+            let (done, result) = mpsc::channel();
+            thread::spawn(move || {
+                let reaped = reap(&mut child, grace);
+                let _ = done.send((reaped, child));
+            });
+            let (reaped, mut child) = result
+                .recv_timeout(guard)
+                .expect("reap returns inside the hang guard");
+            reaped.expect("reap succeeds");
+            assert!(
+                !Path::new(&format!("/proc/{}", child.id()))
+                    .try_exists()
+                    .expect("the lookup in /proc succeeds"),
+                "reap collected the child before returning"
+            );
+            let status = child
+                .try_wait()
+                .expect("the collected status")
+                .expect("the child exited");
+            assert_eq!((status.code(), status.signal()), expected);
+            drop(held);
+        }
     }
 }
