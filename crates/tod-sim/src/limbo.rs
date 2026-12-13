@@ -416,20 +416,22 @@ impl ModeRun {
 /// count is the length of its recorded deliveries:
 ///
 /// ```no_run
-/// let run = tod_sim::limbo::run(0);
-/// let ledger = &run.modes()[0].episodes[0].ledger;
-/// assert_eq!(ledger.sends(), ledger.deliveries.len() as u64);
+/// let mut run = tod_sim::limbo::run(0);
+/// let _ = &mut run;
+/// let mut arm = run.modes()[0].episodes[0].ledger.clone();
+/// let _ = &mut arm;
+/// assert_eq!(arm.sends(), arm.deliveries.len() as u64);
 /// ```
 ///
 /// ```compile_fail,E0616
 /// let mut run = tod_sim::limbo::run(0);
-/// run.modes.pop();
+/// let _ = &mut run.modes;
 /// ```
 ///
 /// ```compile_fail,E0615
 /// let run = tod_sim::limbo::run(0);
 /// let mut arm = run.modes()[0].episodes[0].ledger.clone();
-/// arm.sends = u64::MAX;
+/// let _ = &mut arm.sends;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {

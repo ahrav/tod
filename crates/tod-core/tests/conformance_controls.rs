@@ -281,8 +281,9 @@ mod conformance {
     mod runner {
         use super::refuses;
         use tod_core::port_error::PortError;
-        use tod_core::ports::runner::{InMemoryRunner, Runner, Submitted, conformance};
+        use tod_core::ports::runner::{InMemoryRunner, RunPoll, Runner, Submitted, conformance};
         use tod_core::records::{CorrelationId, TaskId, Timestamp};
+        use tod_core::run::RunReply;
 
         struct AlwaysNew(InMemoryRunner);
 
@@ -293,6 +294,23 @@ mod conformance {
                 task: TaskId,
             ) -> Result<Submitted, PortError> {
                 self.0.submit(correlation, task).map(|_| Submitted::New)
+            }
+
+            fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
+                self.0.poll(run)
+            }
+
+            fn answer(
+                &self,
+                run: CorrelationId,
+                seq: u64,
+                reply: RunReply,
+            ) -> Result<(), PortError> {
+                self.0.answer(run, seq, reply)
+            }
+
+            fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
+                self.0.stop(run)
             }
         }
 
