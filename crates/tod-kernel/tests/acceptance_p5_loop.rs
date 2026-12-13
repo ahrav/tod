@@ -3347,5 +3347,95 @@ mod acceptance {
                 }
             }
         }
+
+        #[test]
+        fn step_refuses_a_completion_beside_another_tasks_wait() {
+            let seed = tod_seed();
+            let mut stream =
+                Stream::new(seed, "step_refuses_a_completion_beside_another_tasks_wait");
+            let page = stream.between(4, 16);
+            let far = START + 10 * LONG;
+            let finishing = || {
+                Role::once(vec![
+                    Step::Ask(RunRequest::WakeContext),
+                    Step::Handle(StepEnd::Finish),
+                    Step::Hang,
+                ])
+            };
+            for settled in [false, true] {
+                let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                let task = fx.task("actor");
+                let owner = fx.rig.leased_task("owner");
+                let foreign = fx.rig.correlation();
+                let registered = fx.rig.kernel.register_wait(&owner, wait_on(foreign, far));
+                assert_eq!(registered, Ok(WaitState::Open));
+                let completion = arrival("theirs")
+                    .with_task(task)
+                    .with_correlation_id(foreign);
+                let event = fx.rig.take_in(completion);
+                if settled {
+                    fx.rig.kernel.cancel_task(owner.task).unwrap();
+                    assert_eq!(fx.rig.wait(foreign).state, WaitState::Cancelled);
+                }
+                fx.play(seed, move |_| finishing());
+                fx.start();
+                turn(fx.did(), RequestKind::WakeContext);
+                let RunReply::WakeContext(context) = fx.reply(1) else {
+                    panic!("request 1 is answered with the wake context");
+                };
+                assert!(
+                    context.pending_events.contains(&event),
+                    "the step lists the completion: {settled}"
+                );
+                let before = snapshot(fx.rig.observer());
+                let step = turn(fx.did(), RequestKind::CommitStep);
+                assert_eq!(
+                    step.refused,
+                    Some(KernelError::WrongTask),
+                    "settled: {settled}"
+                );
+                assert_eq!(fx.reply(2), RunReply::Refused(RunRefusal::WrongTask));
+                assert_eq!(
+                    snapshot(fx.rig.observer()),
+                    before,
+                    "the refused step writes nothing: {settled}"
+                );
+                assert_eq!(fx.rig.event_status(event), EventStatus::Pending);
+                assert_eq!(fx.rig.task(task).0.state, TaskState::Running);
+                assert_eq!(fx.stops(), 0, "the refused step keeps the run");
+            }
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let task = fx.task("actor");
+            let deadline = Timestamp::from_millis(START + 1);
+            let own = script::wait_at(seed, 0, deadline).correlation_id;
+            let steps = vec![
+                Step::Wait {
+                    deadline,
+                    in_step: false,
+                },
+                Step::Ask(RunRequest::WakeContext),
+                Step::Handle(StepEnd::Finish),
+            ];
+            fx.play(seed, move |_| Role::once(steps.clone()));
+            fx.start();
+            turn(fx.did(), RequestKind::RegisterWait);
+            assert_eq!(fx.reply(1), RunReply::Wait(WaitState::Open));
+            let completion = arrival("ours").with_task(task).with_correlation_id(own);
+            let event = fx.rig.take_in(completion);
+            fx.at(1);
+            let timed_out = fx.rig.kernel.settle_wait(own, Settlement::Timeout);
+            assert_eq!(timed_out, Ok(SettleOutcome::Settled));
+            assert_eq!(fx.rig.event_status(event), EventStatus::Pending);
+            turn(fx.did(), RequestKind::WakeContext);
+            assert_eq!(
+                fx.did(),
+                PassKind::Ended(EndCause::Finished),
+                "a completion beside a settled wait of the lease's task is marked"
+            );
+            assert_eq!(fx.reply(3), RunReply::Stepped);
+            assert_eq!(fx.rig.event_status(event), EventStatus::Handled);
+            assert_eq!(fx.rig.task(task).0.state, TaskState::Done);
+        }
     }
 }

@@ -113,6 +113,8 @@ impl Kernel {
 
     /// Each planning attempt returns `WrongTask` if the step names a wait registered to a task other than the
     /// leased task.
+    /// With `refuse_foreign_waits` enabled, the planner returns `WrongTask` when a pending event's correlation ID
+    /// resolves through storage to another task's wait.
     pub(crate) fn commit_own_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         self.commit(lease, &step, true)
     }
@@ -238,9 +240,12 @@ impl Kernel {
             {
                 let state = match named.get(&correlation) {
                     Some(&(_, state, put)) if put || state != WaitState::Open => Some(state),
-                    _ => self
-                        .load::<Wait>(&Key::Wait(correlation))?
-                        .map(|(wait, _)| wait.state),
+                    _ => match self.load::<Wait>(&Key::Wait(correlation))? {
+                        Some((wait, _)) if refuse_foreign_waits && wait.task != task.id => {
+                            return Err(KernelError::WrongTask);
+                        }
+                        stored => stored.map(|(wait, _)| wait.state),
+                    },
                 };
                 if state.is_none_or(|state| state == WaitState::Open) {
                     return Err(KernelError::IllegalTransition);
