@@ -198,8 +198,6 @@ impl RecordStore for BentPages {
     }
 }
 
-/// `BentDue` applies `DueBend` once: `Clock` to the next clock reading, each other bend to the next
-/// `OpenWaitDeadline` read.
 #[derive(Clone, Copy, Debug)]
 enum DueBend {
     Clock,
@@ -212,8 +210,6 @@ enum DueBend {
     Foreign,
 }
 
-/// `cursors` holds the `after` of each `OpenWaitDeadline` read, in call order. `correlated` is the answer of the
-/// next `pending_events_by_correlation` read.
 struct BentDue {
     store: Arc<dyn RecordStore>,
     bend: Mutex<Option<DueBend>>,

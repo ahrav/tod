@@ -2256,9 +2256,8 @@ mod acceptance {
                     assert_eq!(rival.claim(task), Err(KernelError::NotLeased), "{page}");
                 }
 
-                // A page of one holds each half lease alone, so two full pages are refused before the claim.
-                let full = if page == 1 { 2 } else { 1 };
-                for _ in 0..full {
+                let full_pages = refused.len() as u64 / page;
+                for _ in 0..full_pages {
                     assert_eq!(
                         fx.did(),
                         PassKind::Idle,
@@ -2285,7 +2284,7 @@ mod acceptance {
                 fx.runner
                     .fail_next(FailedCall::SubmitDropped, PortErrorKind::Refused);
                 assert_eq!(fx.did(), PassKind::Ended(EndCause::NotStarted), "{page}");
-                for _ in 0..=full {
+                for _ in 0..=full_pages {
                     assert_eq!(
                         fx.did(),
                         PassKind::Idle,
