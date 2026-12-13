@@ -20,11 +20,9 @@ mod mix {
         assert_eq!(sum * 300, mix::DISTINCT_BYTES);
     }
 
-    #[test]
-    fn events_and_first_payloads_hash_to_the_pinned_digest() {
-        let events = events(0);
+    fn event_lines(events: &[mix::MixEvent]) -> Vec<u8> {
         let mut input = Vec::new();
-        for event in &events {
+        for event in events {
             let line = format!(
                 "{} {} {} {} {} {} {} {} {}\n",
                 event.compartment,
@@ -39,6 +37,13 @@ mod mix {
             );
             input.extend_from_slice(line.as_bytes());
         }
+        input
+    }
+
+    #[test]
+    fn events_and_first_payloads_hash_to_the_pinned_digest() {
+        let events = events(0);
+        let mut input = event_lines(&events);
         let first = input
             .iter()
             .position(|&byte| byte == b'\n')
@@ -231,6 +236,62 @@ mod mix {
         }
     }
 
+    /// A second event generator supplies the expected byte lengths, FNV-1a folds, and final lines.
+    #[test]
+    fn events_of_five_more_seeds_fold_to_the_second_generators_values() {
+        for (seed, len, fold, last, last_made) in [
+            (
+                1,
+                6_364_529,
+                0x2521_956b_e21c_b219_u64,
+                "0 1 328 916 7 0 28a85d4c-d75b-9f6e-4a1f-69a8076dc7c2 66994 1110",
+                99_998,
+            ),
+            (
+                2,
+                6_364_648,
+                0x02cd_74da_04e0_1456,
+                "1 2 361 1814 6 0 848ad4b7-c10b-85ee-6439-c05bb5bbe755 74999 1281",
+                99_999,
+            ),
+            (
+                3,
+                6_364_856,
+                0xebe7_54c5_ebb0_9a9e,
+                "0 1 496 1136 7 0 17d3d87b-5eb9-e400-4560-2ab19b6a8cf9 74999 518",
+                99_999,
+            ),
+            (
+                4_294_967_296,
+                6_365_825,
+                0x7a8c_a884_23b7_bf17,
+                "3 7 95 492 4 0 c49e0178-309a-7251-06a6-0130f98c33fd 39714 413",
+                99_998,
+            ),
+            (
+                u64::MAX,
+                6_365_386,
+                0xfa00_ca00_828d_ec17,
+                "0 1 132 264 0 1 f5281fae-93ab-0106-363f-2539f9075101 74999 3971",
+                99_999,
+            ),
+        ] {
+            let events = events(seed);
+            let made = events
+                .iter()
+                .position(|event| event.payload == mix::DISTINCT - 1);
+            assert_eq!(made, Some(last_made), "seed {seed}");
+            let input = event_lines(&events);
+            assert_eq!(input.len(), len, "seed {seed}");
+            let text = std::str::from_utf8(&input).expect("the lines are text");
+            assert_eq!(text.lines().last(), Some(last), "seed {seed}");
+            let folded = input.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+            assert_eq!(folded, fold, "seed {seed}");
+        }
+    }
+
     #[test]
     fn the_line_function_takes_only_a_whole_footprint() {
         let full = Footprint {
@@ -260,13 +321,17 @@ mod mix {
             bytes: full.distinct_bytes,
             ..full
         };
-        assert!(measured_line("hot_bytes", &at_floor).is_some());
+        assert_eq!(
+            measured_line("hot_bytes", &at_floor).as_deref(),
+            Some(r#"tod-measure {"measure": "hot_bytes", "value": 307200000}"#)
+        );
         let above = Footprint {
             distinct_bytes: full.distinct_bytes + 1,
             ..full
         };
-        assert!(
-            measured_line("hot_bytes", &above).is_some(),
+        assert_eq!(
+            measured_line("hot_bytes", &above).as_deref(),
+            Some(r#"tod-measure {"measure": "hot_bytes", "value": 400012345}"#),
             "a distinct sum above the floor"
         );
         for short in [
@@ -313,36 +378,33 @@ mod mix {
     mod on_disk {
         use std::collections::{BTreeMap, BTreeSet};
         use std::fs::{self, DirBuilder, File, Permissions};
-        use std::io::ErrorKind;
+        use std::io::{ErrorKind, Write};
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
         use std::path::{Path, PathBuf};
         use std::process::ExitCode;
         use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
 
         use rusqlite::{Connection, OpenFlags};
         pub(super) use tod::footprint::{self, Error as FootprintError};
         use tod::mix::{self, Stream, payload};
         pub(super) use tod::stores::{self, BLOBS, Error, RECORDS};
         use tod_blob_fs::{Durability, FsBlobStore};
-        use tod_core::ports::blob_store::BlobStore;
-        use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
+        use tod_core::port_error::{PortError, PortErrorKind};
+        use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
+        use tod_core::ports::record_store::{
+            CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, PageLimit,
+            PendingSummary, Record, RecordKind, RecordStore, Transaction, Versioned,
+        };
         use tod_core::records::{
             CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
-            EventKind, ScopeId, SourceCursor, SourceId, SubjectId, TaskId, Timestamp,
+            EventKind, Key, ScopeId, SourceCursor, SourceId, SubjectId, TaskId, Timestamp,
         };
-        use tod_store_sqlite::{OpenError, SqliteStore};
+        use tod_store_sqlite::{OpenError, Phase, SqliteStore};
 
         pub(super) fn scratch(case: &str, compartments: &[CompartmentId]) -> (PathBuf, File) {
-            let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
-            let lock = File::options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(tmp.join(format!("mix-{case}.lock")))
-                .expect("the case's lock file opens");
-            lock.try_lock().expect("no other run holds the case");
-            let dir = tmp.join(format!("mix-{case}"));
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("mix-{case}"));
+            let lock = stores::claim(&dir).expect("no other run holds the case");
             stores::remove(&dir, compartments).expect("an earlier run's files are removed by name");
             (dir, lock)
         }
@@ -352,6 +414,13 @@ mod mix {
                 .mode(0o700)
                 .create(dir)
                 .expect("a private directory");
+            fs::set_permissions(dir, Permissions::from_mode(0o700)).expect("the mode is set");
+        }
+
+        fn plant(file: &Path, bytes: &[u8]) {
+            File::create_new(file)
+                .and_then(|mut planted| planted.write_all(bytes))
+                .expect("a planted file");
         }
 
         pub(super) fn compartments() -> [CompartmentId; 4] {
@@ -371,16 +440,37 @@ mod mix {
                 .is_none()
         }
 
+        fn store_bytes(root: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+            (
+                fs::read(root.join("records").join("store.db")).ok(),
+                fs::read(root.join("blobs").join("LAYOUT")).ok(),
+            )
+        }
+
         #[test]
         fn stores_create_and_open_both_and_refuse_one_of_two() {
             let (root, _lock) = scratch("stores", &[]);
+            assert_eq!(
+                stores::open(&root).err(),
+                Some(Error::Root(ErrorKind::NotFound))
+            );
+            assert!(!root.exists(), "open on an absent root creates nothing");
+            let before = tod_store_sqlite::system_clock();
             let made = stores::create(&root).expect("both stores are made");
+            assert!(
+                made.records.now().expect("the clock reads") >= before,
+                "create passes the system clock"
+            );
             assert_eq!(made.blobs.durability(), Durability::Full);
             assert_eq!(fs::metadata(&root).expect("the root").mode() & 0o777, 0o700);
             drop(made);
             assert!(root.join("records").join("store.db").is_file());
             assert!(root.join("blobs").join("LAYOUT").is_file());
             let opened = stores::open(&root).expect("both stores open again");
+            assert!(
+                opened.records.now().expect("the clock reads") >= before,
+                "open passes the system clock"
+            );
             assert_eq!(opened.blobs.durability(), Durability::Full);
             drop(opened);
             assert_eq!(
@@ -389,6 +479,31 @@ mod mix {
                 "create refuses existing stores"
             );
             stores::remove(&root, &[]).expect("the stores are removed by name");
+
+            let (pair, _lock) = scratch("stores-dotdot", &[]);
+            private_dir(&pair);
+            private_dir(&pair.join("anchor"));
+            drop(stores::create(&pair.join("anchor").join("..")).expect("both stores are made"));
+            assert!(pair.join("records").join("store.db").is_file());
+            assert!(pair.join("blobs").join("LAYOUT").is_file());
+            fs::remove_dir(pair.join("anchor")).expect("the anchor is removed");
+            stores::remove(&pair, &[]).expect("the stores are removed by name");
+
+            let (root, _lock) = scratch("stores-0755", &[]);
+            private_dir(&root);
+            fs::set_permissions(&root, Permissions::from_mode(0o755)).expect("the mode is set");
+            drop(stores::create(&root).expect("a root of mode 0755 takes both stores"));
+            assert_eq!(fs::metadata(&root).expect("the root").mode() & 0o777, 0o755);
+            drop(stores::open(&root).expect("a root of mode 0755 opens"));
+            stores::remove(&root, &[]).expect("the stores are removed by name");
+
+            let (root, _lock) = scratch("stores-file", &[]);
+            plant(&root, b"a file");
+            for refused in [stores::create(&root).err(), stores::open(&root).err()] {
+                assert_eq!(refused, Some(Error::Root(ErrorKind::NotADirectory)));
+            }
+            assert_eq!(fs::read(&root).ok(), Some(b"a file".to_vec()));
+            fs::remove_file(&root).expect("the file is removed");
 
             let (root, _lock) = scratch("stores-empty", &[]);
             private_dir(&root);
@@ -399,6 +514,47 @@ mod mix {
             );
             assert!(empty(&root), "open on an empty root creates nothing");
             stores::remove(&root, &[]).expect("the root is removed");
+
+            let (parent, _lock) = scratch("stores-parent", &[]);
+            private_dir(&parent);
+            let root = parent.join("root");
+            fs::set_permissions(&parent, Permissions::from_mode(0o500)).expect("the mode is set");
+            let writes_anyway = fs::create_dir(parent.join("probe")).is_ok();
+            let refused = stores::create(&root).err();
+            let claimed = stores::claim(&root).map(drop).map_err(|error| error.kind());
+            fs::set_permissions(&parent, Permissions::from_mode(0o700)).expect("the mode is set");
+            if writes_anyway {
+                fs::remove_dir(parent.join("probe")).expect("the probe is removed");
+                stores::remove(&root, &[]).expect("the stores are removed by name");
+                fs::remove_file(parent.join("root.lock")).expect("the lock is removed");
+            } else {
+                assert_eq!(
+                    refused,
+                    Some(Error::Root(ErrorKind::PermissionDenied)),
+                    "create refuses a root it cannot make"
+                );
+                assert_eq!(
+                    claimed,
+                    Err(ErrorKind::PermissionDenied),
+                    "claim refuses a lock it cannot make"
+                );
+                assert!(empty(&parent), "a refused create makes nothing");
+            }
+            fs::set_permissions(&parent, Permissions::from_mode(0o300)).expect("the mode is set");
+            let reads_anyway = File::open(&parent).is_ok();
+            let refused = stores::create(&root).err();
+            fs::set_permissions(&parent, Permissions::from_mode(0o700)).expect("the mode is set");
+            if !reads_anyway {
+                assert_eq!(
+                    refused,
+                    Some(Error::Root(ErrorKind::PermissionDenied)),
+                    "create stops at the sync of the root's parent"
+                );
+                assert!(empty(&root), "no store precedes the parent's sync");
+            }
+            drop(stores::create(&root).expect("both stores are made on a retry"));
+            stores::remove(&root, &[]).expect("the stores are removed by name");
+            fs::remove_dir(&parent).expect("the parent is removed");
 
             let (root, _lock) = scratch("stores-records-only", &[]);
             private_dir(&root);
@@ -411,6 +567,7 @@ mod mix {
             let (root, _lock) = scratch("stores-blobs-only", &[]);
             private_dir(&root);
             drop(FsBlobStore::create(&root.join("blobs"), Durability::Full).expect("a blob store"));
+            let marker = store_bytes(&root).1;
             assert_eq!(stores::create(&root).err(), Some(Error::OneOfTwo));
             assert_eq!(stores::open(&root).err(), Some(Error::OneOfTwo));
             assert!(
@@ -425,6 +582,11 @@ mod mix {
             assert!(
                 !root.join(RECORDS).exists(),
                 "the footprint's refusal makes no record store"
+            );
+            assert_eq!(
+                store_bytes(&root).1,
+                marker,
+                "the blob store stays as it was"
             );
             assert_eq!(stores::open(&root).err(), Some(Error::OneOfTwo));
             stores::remove(&root, &[]).expect("the root is removed");
@@ -442,6 +604,23 @@ mod mix {
 
         #[test]
         fn stores_refuse_an_exposed_or_linked_root() {
+            let (closed, _closed_lock) = scratch("stores-closed", &[]);
+            drop(stores::create(&closed).expect("both stores are made"));
+            fs::set_permissions(&closed, Permissions::from_mode(0o600)).expect("the mode is set");
+            let enters_anyway = fs::symlink_metadata(closed.join(RECORDS)).is_ok();
+            let refused = [stores::create(&closed).err(), stores::open(&closed).err()];
+            fs::set_permissions(&closed, Permissions::from_mode(0o700)).expect("the mode is set");
+            if !enters_anyway {
+                for refused in refused {
+                    assert_eq!(
+                        refused,
+                        Some(Error::Root(ErrorKind::PermissionDenied)),
+                        "a root that cannot be searched is refused as a root"
+                    );
+                }
+            }
+            stores::remove(&closed, &[]).expect("the stores are removed by name");
+
             let (root, _lock) = scratch("stores-exposed", &[]);
             private_dir(&root);
             for mode in [0o770, 0o757] {
@@ -453,10 +632,39 @@ mod mix {
                         "{mode:o}"
                     );
                 }
+                assert_eq!(
+                    footprint::footprint(&root, 30).err(),
+                    Some(FootprintError::Dir(ErrorKind::PermissionDenied)),
+                    "{mode:o}"
+                );
                 assert!(empty(&root), "a refused root stays empty");
+                assert_eq!(fs::metadata(&root).expect("the root").mode() & 0o777, mode);
             }
             fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("the mode is set");
+            drop(stores::create(&root).expect("both stores are made"));
+            let held = store_bytes(&root);
+            for (dir, mode) in [
+                (root.clone(), 0o770),
+                (root.clone(), 0o757),
+                (root.join(RECORDS), 0o770),
+                (root.join(BLOBS), 0o757),
+            ] {
+                fs::set_permissions(&dir, Permissions::from_mode(mode)).expect("the mode is set");
+                assert_eq!(
+                    stores::remove(&root, &[]).map_err(|error| error.kind()),
+                    Err(ErrorKind::PermissionDenied),
+                    "{dir:?} {mode:o}"
+                );
+                assert_eq!(
+                    store_bytes(&root),
+                    held,
+                    "a refused removal deletes nothing"
+                );
+                fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("the mode is set");
+            }
+            stores::remove(&root, &[]).expect("the stores are removed by name");
 
+            private_dir(&root);
             let target = root.join("target");
             let link = root.join("link");
             private_dir(&target);
@@ -466,13 +674,37 @@ mod mix {
                     assert_eq!(refused, Some(Error::Root(ErrorKind::NotADirectory)));
                 }
                 assert_eq!(
-                    stores::remove(&path, &[]).map_err(|error| error.kind()),
-                    Err(ErrorKind::NotADirectory)
+                    footprint::footprint(&path, 30).err(),
+                    Some(FootprintError::Dir(ErrorKind::NotADirectory))
                 );
             }
             assert!(empty(&target), "the link's target stays empty");
+            drop(stores::create(&target).expect("a pair of stores behind the link"));
+            let held = store_bytes(&target);
+            assert!(held.0.is_some() && held.1.is_some());
+            for path in [link.clone(), link.join("")] {
+                assert_eq!(
+                    stores::remove(&path, &[]).map_err(|error| error.kind()),
+                    Err(ErrorKind::NotADirectory)
+                );
+                assert_eq!(
+                    store_bytes(&target),
+                    held,
+                    "the link's target keeps its stores"
+                );
+            }
             fs::remove_file(&link).expect("the link is removed");
-            fs::remove_dir(&target).expect("the target is removed");
+            stores::remove(&target, &[]).expect("the target's stores are removed by name");
+
+            let existing = root.join("existing");
+            private_dir(&existing);
+            let compartments = compartments();
+            let taken = footprint::footprint(&existing, 30).expect("an existing private directory");
+            assert_eq!(taken.events, 30);
+            let blobs = FsBlobStore::open(&existing.join(BLOBS)).expect("the blob store opens");
+            assert_eq!(blobs.durability(), Durability::NoSync);
+            drop(blobs);
+            stores::remove(&existing, &compartments).expect("the stores are removed by name");
             stores::remove(&root, &[]).expect("the root is removed");
         }
 
@@ -480,45 +712,66 @@ mod mix {
         fn remove_refuses_a_linked_store_and_an_unexpected_name() {
             let (outside, _outside_lock) = scratch("remove-sentinel", &[]);
             drop(stores::create(&outside).expect("a sentinel pair of stores"));
-            let sentinel = outside.join(BLOBS).join("LAYOUT");
-            let marker = fs::read(&sentinel).expect("the sentinel's marker");
+            let held = store_bytes(&outside);
             let (root, _lock) = scratch("remove-linked", &[]);
-            for name in [RECORDS, BLOBS] {
+            for (name, sibling, file) in [(RECORDS, BLOBS, "LAYOUT"), (BLOBS, RECORDS, "store.db")]
+            {
                 private_dir(&root);
                 symlink(outside.join(name), root.join(name)).expect("a linked store");
+                private_dir(&root.join(sibling));
+                plant(&root.join(sibling).join(file), b"sibling");
                 assert_eq!(
                     stores::remove(&root, &[]).map_err(|error| error.kind()),
                     Err(ErrorKind::NotADirectory),
                     "{name}"
                 );
-                assert_eq!(fs::read(&sentinel).ok(), Some(marker.clone()));
-                assert!(outside.join(RECORDS).join("store.db").is_file());
+                assert_eq!(
+                    store_bytes(&outside),
+                    held,
+                    "the linked store keeps its files"
+                );
+                assert_eq!(
+                    fs::read(root.join(sibling).join(file)).ok(),
+                    Some(b"sibling".to_vec()),
+                    "the check precedes every removal"
+                );
                 fs::remove_file(root.join(name)).expect("the link is removed");
+                fs::remove_file(root.join(sibling).join(file))
+                    .expect("the sibling's file is removed");
+                fs::remove_dir(root.join(sibling)).expect("the sibling is removed");
                 fs::remove_dir(&root).expect("the root is removed");
             }
 
             drop(stores::create(&root).expect("both stores are made"));
             let planted = root.join(RECORDS).join("planted");
-            fs::write(&planted, b"kept").expect("an unexpected name");
-            assert!(
-                stores::remove(&root, &[]).is_err(),
+            plant(&planted, b"kept");
+            let nonempty = fs::remove_dir(root.join(RECORDS))
+                .expect_err("the record store's directory holds files")
+                .kind();
+            assert_eq!(
+                stores::remove(&root, &[]).map_err(|error| error.kind()),
+                Err(nonempty),
                 "a name outside the list stops it"
             );
             assert_eq!(fs::read(&planted).ok(), Some(b"kept".to_vec()));
             fs::remove_file(&planted).expect("the planted name is removed");
+            plant(
+                &root.join(BLOBS).join(".new-LAYOUT"),
+                b"a marker in the making",
+            );
             stores::remove(&root, &[]).expect("the stores are removed by name");
             assert!(!root.exists(), "the root is gone");
             stores::remove(&outside, &[]).expect("the sentinel is removed");
         }
 
         #[test]
-        fn bench_refuses_another_name_and_an_unexpected_file() {
+        fn the_bench_refuses_another_name_a_held_lock_and_an_unexpected_file() {
             let (scratch_dir, _lock) = scratch("bench", &[]);
             private_dir(&scratch_dir);
             let sentinel = scratch_dir.join("sentinel");
             private_dir(&sentinel);
             private_dir(&sentinel.join(BLOBS));
-            fs::write(sentinel.join(BLOBS).join("LAYOUT"), b"kept").expect("a sentinel");
+            plant(&sentinel.join(BLOBS).join("LAYOUT"), b"kept");
             let absolute = sentinel.to_str().expect("a text path").to_owned();
             for name in [
                 "sentinel",
@@ -526,6 +779,13 @@ mod mix {
                 absolute.as_str(),
                 "burst_intake",
             ] {
+                assert_eq!(
+                    footprint::run(name, &scratch_dir, 30).err(),
+                    Some(
+                        "the bench failed to name a measured measure: \"the name is outside MEASURED\""
+                            .to_owned()
+                    )
+                );
                 assert_eq!(
                     footprint::bench(name, &scratch_dir),
                     ExitCode::FAILURE,
@@ -537,27 +797,222 @@ mod mix {
                     "{name}"
                 );
             }
+
             let dir = scratch_dir.join("hot_bytes");
+            let lock_path = scratch_dir.join("hot_bytes.lock");
+            let claim = || stores::claim(&dir).map(drop).map_err(|error| error.kind());
+            private_dir(&lock_path);
+            assert_eq!(claim(), Err(ErrorKind::InvalidInput), "a directory");
+            fs::remove_dir(&lock_path).expect("the directory is removed");
+            symlink(sentinel.join(BLOBS).join("LAYOUT"), &lock_path).expect("a linked lock");
+            assert_eq!(claim(), Err(ErrorKind::InvalidInput), "a link");
+            fs::remove_file(&lock_path).expect("the link is removed");
+            assert_eq!(
+                fs::read(sentinel.join(BLOBS).join("LAYOUT")).ok(),
+                Some(b"kept".to_vec()),
+                "the link's target stays as it was"
+            );
             private_dir(&dir);
             private_dir(&dir.join(RECORDS));
+            private_dir(&dir.join(BLOBS));
             let planted = dir.join(RECORDS).join("planted");
-            fs::write(&planted, b"kept").expect("an unexpected name");
-            assert_eq!(
-                footprint::bench("hot_bytes", &scratch_dir),
-                ExitCode::FAILURE
+            let layout = dir.join(BLOBS).join("LAYOUT");
+            plant(&planted, b"kept");
+            plant(&layout, b"a run's marker");
+            let held = stores::claim(&dir).expect("the test holds the bench's lock");
+            let refused = footprint::run("hot_bytes", &scratch_dir, 30).expect_err("a held lock");
+            assert!(
+                refused.starts_with("the bench failed to lock the scratch directory"),
+                "{refused}"
+            );
+            assert_eq!(fs::read(&layout).ok(), Some(b"a run's marker".to_vec()));
+            drop(held);
+
+            let refused =
+                footprint::run("hot_bytes", &scratch_dir, 30).expect_err("a planted name");
+            assert!(
+                refused
+                    .starts_with("the bench failed to remove the scratch directory before the run"),
+                "{refused}"
             );
             assert_eq!(fs::read(&planted).ok(), Some(b"kept".to_vec()));
             assert!(
-                !dir.join(BLOBS).exists(),
-                "the failed bench makes no blob store"
+                !layout.exists(),
+                "the removal before the run deletes the named marker"
             );
             fs::remove_file(&planted).expect("the planted name is removed");
+            for dir in [dir.join(RECORDS), dir.join(BLOBS)] {
+                fs::remove_dir(dir).expect("a store directory of the case is removed");
+            }
+            fs::remove_dir(&dir).expect("the measure's directory is removed");
+
+            let short = footprint::run("hot_bytes", &scratch_dir, 30).expect_err("a short take-in");
+            assert!(
+                short.starts_with("the bench failed to read a line from the footprint"),
+                "{short}"
+            );
+            assert!(
+                !dir.exists(),
+                "the run removes its stores after a short take-in"
+            );
+
             fs::remove_file(sentinel.join(BLOBS).join("LAYOUT")).expect("the sentinel is removed");
-            for dir in [dir.join(RECORDS), dir, sentinel.join(BLOBS), sentinel] {
+            for dir in [sentinel.join(BLOBS), sentinel] {
                 fs::remove_dir(dir).expect("a directory of the case is removed");
             }
             fs::remove_file(scratch_dir.join("hot_bytes.lock")).expect("the lock is removed");
             fs::remove_dir(&scratch_dir).expect("the scratch directory is removed");
+        }
+
+        const CHILD: &str = "mix-bench-child=";
+
+        fn child(name: &str) -> std::process::Output {
+            const CASE: &str =
+                "mix::on_disk::a_failed_bench_writes_one_line_to_standard_error_alone";
+            std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                .args(["--exact", CASE, "--nocapture", "--test-threads=1"])
+                .arg(format!("{CHILD}{name}"))
+                .output()
+                .expect("the child runs")
+        }
+
+        #[test]
+        fn a_failed_bench_writes_one_line_to_standard_error_alone() {
+            let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mix-bench-child-absent");
+            assert!(!scratch.exists(), "the child's scratch directory is absent");
+            if let Some(name) =
+                std::env::args().find_map(|arg| arg.strip_prefix(CHILD).map(str::to_owned))
+            {
+                if tod::BUDGETS.iter().any(|(budget, _)| *budget == name) {
+                    tod::print_budget_line(&name);
+                    std::process::exit(0);
+                }
+                let failed = footprint::bench(&name, &scratch) == ExitCode::FAILURE;
+                std::process::exit(if failed { 7 } else { 0 });
+            }
+            let child = child("not_a_measure");
+            let out = String::from_utf8_lossy(&child.stdout);
+            let err = String::from_utf8_lossy(&child.stderr);
+            assert_eq!(child.status.code(), Some(7), "the bench fails: {out} {err}");
+            assert!(
+                !out.contains("the bench failed") && !out.contains("tod-measure"),
+                "a failed bench prints nothing on standard output: {out}"
+            );
+            let lines: Vec<&str> = err
+                .lines()
+                .filter(|line| line.contains("the bench"))
+                .collect();
+            assert_eq!(
+                lines,
+                ["the bench failed to name a measured measure: \"the name is outside MEASURED\""]
+            );
+        }
+
+        #[test]
+        fn a_budget_bench_prints_its_one_line() {
+            for (name, _) in tod::BUDGETS {
+                let child = child(name);
+                let out = String::from_utf8_lossy(&child.stdout);
+                assert_eq!(child.status.code(), Some(0), "{name}: {out}");
+                let line = tod::budget_line(name).expect("a row of the budget table");
+                assert_eq!(out.matches("tod-measure").count(), 1, "{name}: {out}");
+                assert!(out.contains(&format!("{line}\n")), "{name}: {out}");
+            }
+        }
+
+        #[test]
+        fn the_wirings_error_names_its_refusal_and_keeps_an_adapters_error() {
+            use std::error::Error as _;
+            let records = OpenError::PathExists;
+            let blobs = tod_blob_fs::OpenError::NotDirectory;
+            for (error, text, source) in [
+                (
+                    Error::Records(records.clone()),
+                    "the record store's adapter refused the store".to_owned(),
+                    Some(records.to_string()),
+                ),
+                (
+                    Error::Blobs(blobs.clone()),
+                    "the blob store's adapter refused the store".to_owned(),
+                    Some(blobs.to_string()),
+                ),
+                (
+                    Error::OneOfTwo,
+                    "the root holds one store of the two".to_owned(),
+                    None,
+                ),
+                (
+                    Error::NotFull(Durability::NoSync),
+                    "the blob store's durability is NoSync".to_owned(),
+                    None,
+                ),
+                (
+                    Error::Root(ErrorKind::NotADirectory),
+                    format!("the root: {}", ErrorKind::NotADirectory),
+                    None,
+                ),
+            ] {
+                assert_eq!(error.to_string(), text);
+                assert_eq!(error.source().map(ToString::to_string), source, "{text}");
+            }
+        }
+
+        fn new_scratch(case: &str) -> PathBuf {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("a time after the epoch")
+                .as_nanos();
+            let name = format!("mix-{case}-{}-{nanos}", std::process::id());
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .expect("a new scratch directory");
+            dir
+        }
+
+        #[test]
+        fn the_wiring_refuses_a_quarantined_record_store() {
+            let root = new_scratch("stores-fault");
+            let made = stores::create(&root).expect("both stores are made");
+            assert_eq!(made.records.fault(), None);
+            assert_eq!(stores::check_fault(&made.records), Ok(()), "a fresh handle");
+            drop(made);
+            let opened = stores::open(&root).expect("open on a fresh root answers Ok");
+            assert_eq!(
+                stores::check_fault(&opened.records),
+                Ok(()),
+                "an opened handle"
+            );
+            Connection::open_with_flags(
+                root.join(RECORDS).join(tod_store_sqlite::FILE_NAME),
+                OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )
+            .and_then(|peer| peer.execute_batch("UPDATE meta SET form_level = 2"))
+            .expect("a peer moves the meta row");
+            let at = Timestamp::from_millis(START);
+            let scope = ScopeId::mint(at, 1).expect("a scope");
+            let source = SourceId::new("fault-source").expect("a source");
+            let cursor = SourceCursor::new(source, 60_000, scope, CompartmentId::of(scope), at);
+            let transaction = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+            assert_eq!(
+                opened.records.commit(transaction),
+                Err(CommitError::Unavailable)
+            );
+            let fault = opened
+                .records
+                .fault()
+                .expect("the moved meta row quarantines the handle");
+            assert_eq!(fault.phase(), Phase::Meta, "{fault}");
+            let refused = stores::check_fault(&opened.records);
+            assert_eq!(refused, Err(Error::Quarantined(fault)));
+            assert_eq!(
+                refused.map_err(|error| error.to_string()),
+                Err(format!("the record store's handle is quarantined: {fault}"))
+            );
+            drop(opened);
+            stores::remove(&root, &[]).expect("the case's files are removed by name");
+            assert!(!root.exists(), "the case's directory is removed");
         }
 
         pub(super) fn walk(dir: &Path) -> u64 {
@@ -623,7 +1078,6 @@ mod mix {
                         .or_insert((cursor, 1));
                 }
             }
-            events.sort_by_key(|event| event.id);
             (events, cursors)
         }
 
@@ -657,7 +1111,8 @@ mod mix {
             assert_eq!(taken.writes, writes as u64);
             assert_eq!(taken.distinct_bytes, distinct_bytes);
 
-            let (events, cursors) = expected(COUNT);
+            let (mut events, cursors) = expected(COUNT);
+            events.sort_by_key(|event| event.id);
             let fixed: tod_store_sqlite::HostClock = Arc::new(|| Timestamp::from_millis(0));
             let records =
                 SqliteStore::open(&dir.join(RECORDS), fixed).expect("the record store opens");
@@ -730,6 +1185,281 @@ mod mix {
             stores::remove(&dir, &compartments).expect("the stores are removed by name");
         }
 
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum Call {
+            Step(u64),
+            Put(CompartmentId, ContentHash),
+            Now,
+            Commit(Vec<(Record, Expect)>),
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Refuse {
+            Nothing,
+            Put(usize),
+            Now(usize),
+            Commit(usize),
+        }
+
+        struct Watched {
+            records: InMemoryRecordStore,
+            blobs: InMemoryBlobStore,
+            calls: std::sync::Mutex<Vec<Call>>,
+            refuse: Refuse,
+        }
+
+        impl Watched {
+            fn new(refuse: Refuse) -> Self {
+                Self {
+                    records: InMemoryRecordStore::new(),
+                    blobs: InMemoryBlobStore::new(),
+                    calls: std::sync::Mutex::default(),
+                    refuse,
+                }
+            }
+
+            /// `log` returns the zero-based index of `call` among calls of the same `Call` variant.
+            fn log(&self, call: Call) -> usize {
+                let mut calls = self.calls.lock().expect("the call log");
+                let variant = std::mem::discriminant(&call);
+                let earlier = calls
+                    .iter()
+                    .filter(|earlier| std::mem::discriminant(*earlier) == variant)
+                    .count();
+                calls.push(call);
+                earlier
+            }
+
+            fn calls(&self) -> Vec<Call> {
+                self.calls.lock().expect("the call log").clone()
+            }
+        }
+
+        fn planted() -> PortError {
+            PortError::new(PortErrorKind::Refused, "a planted refusal")
+        }
+
+        impl BlobStore for Watched {
+            fn put(
+                &self,
+                compartment: CompartmentId,
+                bytes: &[u8],
+            ) -> Result<ContentHash, PortError> {
+                let nth = self.log(Call::Put(compartment, ContentHash::of(bytes)));
+                if self.refuse == Refuse::Put(nth) {
+                    return Err(planted());
+                }
+                self.blobs.put(compartment, bytes)
+            }
+
+            fn get(
+                &self,
+                compartment: CompartmentId,
+                hash: &ContentHash,
+            ) -> Result<Option<Vec<u8>>, PortError> {
+                self.blobs.get(compartment, hash)
+            }
+        }
+
+        impl RecordStore for Watched {
+            fn now(&self) -> Result<Timestamp, PortError> {
+                let nth = self.log(Call::Now);
+                if self.refuse == Refuse::Now(nth) {
+                    return Err(planted());
+                }
+                self.records.now()
+            }
+
+            fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+                assert_eq!(transaction.guards(), [], "the take-in commits puts alone");
+                let puts = transaction.puts().iter();
+                let puts = puts.map(|put| (put.record().clone(), put.expect()));
+                let nth = self.log(Call::Commit(puts.collect()));
+                if self.refuse == Refuse::Commit(nth) {
+                    return Err(CommitError::Invalid);
+                }
+                self.records.commit(transaction)
+            }
+
+            fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+                self.records.get(key)
+            }
+
+            fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+                self.records.scan(kind)
+            }
+
+            fn event_by_delivery(
+                &self,
+                delivery: &DeliveryId,
+            ) -> Result<Option<Versioned>, PortError> {
+                self.records.event_by_delivery(delivery)
+            }
+
+            fn pending_event_summary(
+                &self,
+                source: &SourceId,
+            ) -> Result<PendingSummary, PortError> {
+                self.records.pending_event_summary(source)
+            }
+
+            fn pending_events_by_correlation(
+                &self,
+                correlation: CorrelationId,
+                after: Option<EventId>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.records
+                    .pending_events_by_correlation(correlation, after, limit)
+            }
+
+            fn open_waits_of_task(
+                &self,
+                task: TaskId,
+                after: Option<CorrelationId>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.records.open_waits_of_task(task, after, limit)
+            }
+
+            fn records_with(
+                &self,
+                entry: &IndexEntry,
+                after: Option<&Key>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.records.records_with(entry, after, limit)
+            }
+
+            fn records_due(
+                &self,
+                index: DueIndex,
+                through: Timestamp,
+                after: Option<&(Timestamp, Key)>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.records.records_due(index, through, after, limit)
+            }
+        }
+
+        fn expected_calls(count: usize) -> Vec<Call> {
+            let (events, _) = expected(count);
+            let mix = &mix::events(0)[..count];
+            let mut held: BTreeMap<u64, (SourceCursor, u64)> = BTreeMap::new();
+            let mut calls = Vec::new();
+            for (first, chunk) in (0..).step_by(30).zip(events.chunks(30)) {
+                let mut puts = Vec::new();
+                for (i, event) in (first..).zip(chunk) {
+                    calls.push(Call::Step(START + i as u64));
+                    calls.push(Call::Put(event.compartment, event.payload_hash));
+                    puts.push((Record::Event(event.clone()), Expect::Absent));
+                }
+                let lead = &chunk[0];
+                let put = match held.get_mut(&mix[first].source) {
+                    Some((cursor, version)) => {
+                        *version += 1;
+                        (cursor.clone(), Expect::Version(*version - 1))
+                    }
+                    None => {
+                        let source = SourceId::new(&format!("mix-source-{}", mix[first].source));
+                        let cursor = SourceCursor::new(
+                            source.expect("a source"),
+                            60_000,
+                            lead.scope,
+                            lead.compartment,
+                            lead.created_at,
+                        );
+                        held.insert(mix[first].source, (cursor.clone(), 1));
+                        (cursor, Expect::Absent)
+                    }
+                };
+                puts.push((Record::SourceCursor(put.0), put.1));
+                calls.push(Call::Now);
+                calls.push(Call::Commit(puts));
+            }
+            calls
+        }
+
+        fn take_in(
+            refuse: Refuse,
+            count: usize,
+        ) -> (Result<tod::Footprint, FootprintError>, Watched) {
+            let watched = Watched::new(refuse);
+            let step = |at| {
+                watched.log(Call::Step(at));
+            };
+            let taken = footprint::take_in(&watched, &watched, &step, count);
+            (taken, watched)
+        }
+
+        #[test]
+        fn take_in_puts_each_chunk_before_its_commit_and_stops_at_a_refusal() {
+            const COUNT: usize = 95;
+            let whole = expected_calls(COUNT);
+            let commits = whole.iter().filter(|call| matches!(call, Call::Commit(_)));
+            assert_eq!(commits.count(), 4, "chunks of 30, 30, 30 and 5 events");
+            assert_eq!(whole.len(), 2 * COUNT + 2 * 4);
+
+            let (taken, watched) = take_in(Refuse::Nothing, COUNT);
+            let taken = taken.expect("the take-in goes through");
+            assert_eq!(watched.calls(), whole);
+            let mut distinct = BTreeSet::new();
+            let mut distinct_bytes = 0;
+            for event in &mix::events(0)[..COUNT] {
+                if distinct.insert(event.payload) {
+                    distinct_bytes += event.len as u64;
+                }
+            }
+            assert!(distinct.len() < COUNT, "the events hold a repeat");
+            assert_eq!(
+                taken,
+                tod::Footprint {
+                    events: COUNT as u64,
+                    writes: distinct.len() as u64,
+                    distinct_bytes,
+                    bytes: 0,
+                }
+            );
+            let stored = |watched: &Watched| {
+                let events = watched.records.scan(RecordKind::Event);
+                events.expect("the events scan").len()
+            };
+            assert_eq!(stored(&watched), COUNT);
+
+            let refused_put = Err(FootprintError::Put(planted()));
+            let refused_now = Err(FootprintError::Clock(planted()));
+            let refused_commit = Err(FootprintError::Commit(CommitError::Invalid));
+            let is_put: fn(&Call) -> bool = |call| matches!(call, Call::Put(..));
+            let is_now: fn(&Call) -> bool = |call| matches!(call, Call::Now);
+            let is_commit: fn(&Call) -> bool = |call| matches!(call, Call::Commit(_));
+            for (refuse, nth, error, refused, kept) in [
+                (Refuse::Put(0), 0, &refused_put, is_put, 0),
+                (Refuse::Put(29), 29, &refused_put, is_put, 0),
+                (Refuse::Put(40), 40, &refused_put, is_put, 30),
+                (Refuse::Now(0), 0, &refused_now, is_now, 0),
+                (Refuse::Now(2), 2, &refused_now, is_now, 60),
+                (Refuse::Commit(0), 0, &refused_commit, is_commit, 0),
+                (Refuse::Commit(1), 1, &refused_commit, is_commit, 30),
+                (Refuse::Commit(3), 3, &refused_commit, is_commit, 90),
+            ] {
+                let end = whole
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, call)| refused(call))
+                    .nth(nth)
+                    .expect("the refused call stands in the whole run")
+                    .0;
+                let (taken, watched) = take_in(refuse, COUNT);
+                assert_eq!(&taken, error, "{refuse:?}");
+                assert_eq!(
+                    watched.calls(),
+                    whole[..=end],
+                    "{refuse:?}: the refused call is the last call"
+                );
+                assert_eq!(stored(&watched), kept, "{refuse:?}");
+            }
+        }
+
         #[test]
         fn the_footprint_fails_where_an_engine_log_remains() {
             let compartments = compartments();
@@ -761,7 +1491,7 @@ mod mix {
             let nested = dir.join(BLOBS).join("nested");
             private_dir(&nested);
             let file = nested.join("file");
-            fs::write(&file, vec![7_u8; 10_000]).expect("a nested file");
+            plant(&file, &[7_u8; 10_000]);
             fs::File::open(&file)
                 .and_then(|file| file.sync_all())
                 .expect("the nested file syncs");
@@ -796,9 +1526,8 @@ mod mix {
             let taken = footprint::footprint(&dir, 30).expect("the footprint takes one chunk in");
             let (linked, _linked_lock) = scratch("footprint-linked-root", &[]);
             private_dir(&linked);
-            for (name, target) in [(RECORDS, BLOBS), (BLOBS, RECORDS)] {
-                symlink(dir.join(target), linked.join(name)).expect("a linked store directory");
-                let other = if name == RECORDS { BLOBS } else { RECORDS };
+            for (name, other) in [(RECORDS, BLOBS), (BLOBS, RECORDS)] {
+                symlink(dir.join(other), linked.join(name)).expect("a linked store directory");
                 private_dir(&linked.join(other));
                 assert_eq!(
                     footprint::allocated(&linked),
@@ -807,6 +1536,12 @@ mod mix {
                 fs::remove_file(linked.join(name)).expect("the link is removed");
                 fs::remove_dir(linked.join(other)).expect("the directory is removed");
             }
+            let root_link = linked.join("root");
+            symlink(&dir, &root_link).expect("a linked common root");
+            for path in [root_link.clone(), root_link.join("")] {
+                assert_eq!(footprint::allocated(&path), Err(FootprintError::Unexpected));
+            }
+            fs::remove_file(&root_link).expect("the link is removed");
             assert_eq!(footprint::allocated(&dir), Ok(taken.bytes));
             fs::remove_dir(&linked).expect("the linked root is removed");
             stores::remove(&dir, &compartments).expect("the stores are removed by name");

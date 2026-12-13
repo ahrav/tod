@@ -1237,9 +1237,9 @@ mod acceptance {
             #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
             #[test]
             fn on_disk() {
-                use std::fs::{DirBuilder, File};
+                use std::fs::{DirBuilder, Permissions};
                 use std::io::ErrorKind;
-                use std::os::unix::fs::DirBuilderExt;
+                use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
                 use std::path::Path;
 
                 use tod::stores;
@@ -1265,22 +1265,15 @@ mod acceptance {
                 let seed = seed();
                 let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
                 let case = format!("prompt-rebuilt-exactly-on-disk-{seed}");
-                let lock = File::options()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(scratch.join(format!("{case}.lock")))
-                    .expect("the case's lock file opens");
-                lock.try_lock()
-                    .expect("no other run holds the case and seed");
                 let root = scratch.join(case);
+                let _lock = stores::claim(&root).expect("no other run holds the case and seed");
                 let fresh = root.join("fresh");
                 let compartments = [context(1).compartment, context(2).compartment];
                 let remove = || {
                     match std::fs::symlink_metadata(&root) {
                         Ok(metadata) => {
-                            assert!(metadata.is_dir(), "the case's root is a directory")
+                            assert!(metadata.is_dir(), "the case's root is a directory");
+                            assert_eq!(metadata.mode() & 0o022, 0, "the case's root is private");
                         }
                         Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound),
                     }
@@ -1323,6 +1316,8 @@ mod acceptance {
                     .mode(0o700)
                     .create(&fresh)
                     .expect("a directory for the new blob store");
+                std::fs::set_permissions(&fresh, Permissions::from_mode(0o700))
+                    .expect("the new blob store's directory is private");
                 let blobs = FsBlobStore::create(&fresh.join(stores::BLOBS), Durability::Full)
                     .expect("a new blob store");
                 let ports = Ports {

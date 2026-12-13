@@ -2,7 +2,7 @@
 //! through both adapters.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -137,15 +137,10 @@ fn source(source: u64) -> Result<SourceId, Error> {
 pub fn footprint(dir: &Path, events: usize) -> Result<Footprint, Error> {
     let dir_error = |error: std::io::Error| Error::Dir(error.kind());
     let dir = &stores::resolve(dir).map_err(dir_error)?;
-    let ids = Ids::mint()?;
-    let mix = mix::events(SEED);
-    let mix = &mix[..events.min(mix.len())];
-    stores::private_root(dir, true).map_err(dir_error)?;
+    stores::make_private_root(dir).map_err(dir_error)?;
     for name in [RECORDS, BLOBS] {
-        match fs::symlink_metadata(dir.join(name)) {
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Ok(_) => return Err(Error::Dir(ErrorKind::AlreadyExists)),
-            Err(error) => return Err(dir_error(error)),
+        if stores::stands(&dir.join(name)).map_err(dir_error)? {
+            return Err(Error::Dir(ErrorKind::AlreadyExists));
         }
     }
     let now = Arc::new(AtomicU64::new(START));
@@ -153,13 +148,36 @@ pub fn footprint(dir: &Path, events: usize) -> Result<Footprint, Error> {
     let clock = Arc::new(move || Timestamp::from_millis(clock.load(Ordering::Relaxed)));
     let records = SqliteStore::create(&dir.join(RECORDS), clock).map_err(Error::Records)?;
     let blobs = FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync).map_err(Error::Blobs)?;
+    let step = |at| now.store(at, Ordering::Relaxed);
+    let mut tally = take_in(&records, &blobs, &step, events)?;
+    drop(records);
+    drop(blobs);
+    tally.bytes = allocated(dir)?;
+    Ok(tally)
+}
+
+/// `take_in` processes up to `events` events of the mix at `SEED` in mix order, in chunks of at most `CHUNK`
+/// events, through `records` and `blobs`.
+///
+/// # Errors
+///
+/// `take_in` propagates errors from ID minting, event construction, and payload writes.
+pub fn take_in(
+    records: &dyn RecordStore,
+    blobs: &dyn BlobStore,
+    step: &dyn Fn(u64),
+    events: usize,
+) -> Result<Footprint, Error> {
+    let ids = Ids::mint()?;
+    let mix = mix::events(SEED);
+    let mix = &mix[..events.min(mix.len())];
     let mut cursors: [Option<(SourceCursor, u64)>; SOURCES] = Default::default();
     let mut seen = BTreeSet::new();
     let mut tally = Footprint::default();
     for (first, chunk) in (0..).step_by(CHUNK).zip(mix.chunks(CHUNK)) {
         let mut transaction = Transaction::new();
         for (i, event) in (first..).zip(chunk) {
-            now.store(START + i, Ordering::Relaxed);
+            step(START + i);
             let compartment = CompartmentId::of(ids.scopes[event.compartment as usize]);
             let bytes = mix::payload(SEED, event.payload, event.len);
             let hash = blobs.put(compartment, &bytes).map_err(Error::Put)?;
@@ -192,13 +210,15 @@ pub fn footprint(dir: &Path, events: usize) -> Result<Footprint, Error> {
         cursors[lead.source as usize] = expect.next().map(|version| (cursor, version));
         tally.events += chunk.len() as u64;
     }
-    drop(records);
-    drop(blobs);
-    tally.bytes = allocated(dir)?;
     Ok(tally)
 }
 
 pub fn allocated(dir: &Path) -> Result<u64, Error> {
+    let walk = |error: std::io::Error| Error::Walk(error.kind());
+    let dir = stores::resolve(dir).map_err(walk)?;
+    if !fs::symlink_metadata(&dir).map_err(walk)?.is_dir() {
+        return Err(Error::Unexpected);
+    }
     Ok(allocated_under(&dir.join(RECORDS))? + allocated_under(&dir.join(BLOBS))?)
 }
 
@@ -212,9 +232,9 @@ fn allocated_under(dir: &Path) -> Result<u64, Error> {
         let entry = entry.map_err(walk)?;
         let name = entry.file_name();
         let name = name.as_encoded_bytes();
-        if [&b"-wal"[..], b"-shm", b"-journal"]
+        if stores::ENGINE_SUFFIXES
             .iter()
-            .any(|suffix| name.ends_with(suffix))
+            .any(|suffix| name.ends_with(suffix.as_bytes()))
         {
             return Err(Error::LogRemains);
         }
@@ -231,47 +251,47 @@ fn allocated_under(dir: &Path) -> Result<u64, Error> {
 }
 
 pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
-    if !MEASURED.contains(&measure) {
-        return failed("name a footprint measure", &"the name is outside MEASURED");
-    }
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(scratch.join(format!("{measure}.lock")));
-    let _lock = match lock.map(|lock| lock.try_lock().map(|()| lock)) {
-        Ok(Ok(lock)) => lock,
-        Ok(Err(error)) => return failed("lock the scratch directory", &error),
-        Err(error) => return failed("open the scratch lock", &error),
-    };
-    let dir = scratch.join(measure);
-    let compartments = match scopes() {
-        Ok(scopes) => scopes.map(CompartmentId::of),
-        Err(error) => return failed("mint the scopes", &error),
-    };
-    if let Err(error) = stores::remove(&dir, &compartments) {
-        return failed("remove the scratch directory before the run", &error);
-    }
-    let taken = footprint(&dir, mix::EVENTS as usize);
-    let removed = stores::remove(&dir, &compartments);
-    let taken = match taken {
-        Ok(taken) => taken,
-        Err(error) => return failed("take the mix in", &error),
-    };
-    if let Err(error) = removed {
-        return failed("remove the scratch directory after the run", &error);
-    }
-    match measured_line(measure, &taken) {
-        Some(line) => {
+    match run(measure, scratch, mix::EVENTS as usize) {
+        Ok(line) => {
             println!("{line}");
             ExitCode::SUCCESS
         }
-        None => failed("read a line from the footprint", &taken),
+        Err(failure) => {
+            eprintln!("{failure}");
+            ExitCode::FAILURE
+        }
     }
 }
 
-fn failed(step: &str, error: &dyn std::fmt::Debug) -> ExitCode {
-    eprintln!("the bench failed to {step}: {error:?}");
-    ExitCode::FAILURE
+/// # Errors
+///
+/// `run` returns the line that names the failed step.
+pub fn run(measure: &str, scratch: &Path, events: usize) -> Result<String, String> {
+    if !MEASURED.contains(&measure) {
+        return Err(failed(
+            "name a measured measure",
+            &"the name is outside MEASURED",
+        ));
+    }
+    let scratch =
+        stores::resolve(scratch).map_err(|error| failed("resolve the scratch", &error))?;
+    let dir = scratch.join(measure);
+    let _lock =
+        stores::claim(&dir).map_err(|error| failed("lock the scratch directory", &error))?;
+    let compartments = scopes().map_err(|error| failed("mint the scopes", &error))?;
+    let compartments = compartments.map(CompartmentId::of);
+    stores::remove(&dir, &compartments)
+        .map_err(|error| failed("remove the scratch directory before the run", &error))?;
+    let taken = footprint(&dir, events);
+    let removed = match taken {
+        Err(Error::Dir(_)) => Ok(()),
+        _ => stores::remove(&dir, &compartments),
+    };
+    let taken = taken.map_err(|error| failed("take the mix in", &error))?;
+    removed.map_err(|error| failed("remove the scratch directory after the run", &error))?;
+    measured_line(measure, &taken).ok_or_else(|| failed("read a line from the footprint", &taken))
+}
+
+fn failed(step: &str, error: &dyn std::fmt::Debug) -> String {
+    format!("the bench failed to {step}: {error:?}")
 }

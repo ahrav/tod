@@ -555,7 +555,7 @@ mod disk {
     pub fn on_disk(dir: &Path, workload: &Workload) -> Result<Reading, Error> {
         let run = |error: io::Error| Error::Run(error.kind());
         let dir = stores::resolve(dir).map_err(run)?;
-        stores::private_root(&dir, false).map_err(run)?;
+        stores::check_private_root(&dir).map_err(run)?;
         let now = system_clock();
         let spool = IntakeSpool::create(&dir.join(SPOOL), now).map_err(Error::Spool)?;
         let spool = Arc::new(spool);
@@ -577,7 +577,7 @@ mod disk {
         let removed = || -> io::Result<()> {
             let dir = stores::resolve(dir)?;
             let spool = dir.join(SPOOL);
-            stores::directories(&[&dir, &spool])?;
+            directories(&[&dir, &spool])?;
             let compartments = workload.scopes.map(CompartmentId::of);
             stores::remove(&dir.join(STORES), &compartments)?;
             for file in stores::engine_files(&spool, tod_intake_spool::FILE_NAME) {
@@ -587,6 +587,19 @@ mod disk {
             absent_is_removed(fs::remove_dir(&dir))
         };
         removed().map_err(|error| Error::Cleanup(error.kind()))
+    }
+
+    /// `directories` returns `NotADirectory` for the first path in `paths` whose entry is a symlink or another
+    /// non-directory. An absent path passes.
+    fn directories(paths: &[&Path]) -> io::Result<()> {
+        for path in paths {
+            match fs::symlink_metadata(path) {
+                Ok(metadata) if !metadata.is_dir() => return Err(ErrorKind::NotADirectory.into()),
+                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     enum Failure {
