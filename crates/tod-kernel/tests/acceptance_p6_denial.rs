@@ -26,6 +26,9 @@ const LABEL: &str = "denial_names_the_rule_and_what_is_allowed";
 /// The peer commits row 5 queues on one task row: more than the reads of that row in the passes the kernel's
 /// attempt bound allows.
 const MOVES: usize = 64;
+/// Row 5's chain holds 16 to 18 scopes, twice `NOTE_CHAIN_DEPTH` and more: a well-formed chain resolves at
+/// that depth.
+const DEEPER: usize = 12;
 
 fn destination(name: &str) -> DestinationId {
     DestinationId::new(name).unwrap()
@@ -42,8 +45,13 @@ struct Row {
 
 impl Row {
     fn new(name: &'static str, seed: u64, stream: &mut Stream) -> Self {
+        Self::deeper(name, seed, stream, 0)
+    }
+
+    /// A row whose chain holds `more` scopes beyond the four to six of `new`.
+    fn deeper(name: &'static str, seed: u64, stream: &mut Stream, more: usize) -> Self {
         let (rig, store) = Rig::over(NoScan::over);
-        let len = 4 + stream.index(3);
+        let len = 4 + stream.index(3) + more;
         let mut chain: Vec<ScopeId> = (0..len)
             .map(|_| ScopeId::mint(rig.at(), rig.draw()).unwrap())
             .collect();
@@ -420,16 +428,17 @@ fn hold_row(row: &Row, stream: &mut Stream) {
 
 /// Row 5: a task with no row is not found, and a peer's commit lands inside a pass of the read. Each answer
 /// the rows of one such pass give is false at every instant of the store, so the read reaches the expected
-/// answer by confirming the versions it read and running the pass again. Scope `low` grants `asked` and scope
-/// `high`, nearer the root, lacks it, until the peer moves the grant from `low` to `high`. Every scope grants
-/// the same 17 to 32 destinations beside `asked`, and each expected list holds them all.
+/// answer by confirming the versions it read and running the pass again. A drawn scope `low` above the task's
+/// own grants `asked` and the root, `high`, lacks it, until the peer moves the grant from `low` to the root.
+/// The chain holds 16 to 18 scopes, so each answer but the first rests on a walk of that depth. Every scope
+/// grants the same 17 to 32 destinations beside `asked`, and each expected list holds them all.
 fn moved_row(row: &Row, stream: &mut Stream) {
     let Names { asked, listed, .. } = Names::draw(stream);
     let many = (0..15 + stream.index(16)).map(|n| destination(&format!("many-{n}")));
     let listed: Vec<DestinationId> = listed.into_iter().chain(many).collect();
     let len = row.chain.len();
     let low = 1 + stream.index(len - 2);
-    let high = low + 1 + stream.index(len - low - 1);
+    let high = len - 1;
     let scope_with = |index: usize, granted: bool| {
         let mut grants = listed.clone();
         grants.extend(granted.then(|| asked.clone()));
@@ -493,7 +502,7 @@ mod acceptance {
             chain_row(&row, &mut stream);
             let row = Row::new("4, the hold", seed, &mut stream);
             hold_row(&row, &mut stream);
-            let row = Row::new("5, a moved row", seed, &mut stream);
+            let row = Row::deeper("5, a moved row", seed, &mut stream, DEEPER);
             moved_row(&row, &mut stream);
         }
     }
