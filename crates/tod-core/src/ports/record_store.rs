@@ -2007,6 +2007,26 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
             }
             holds(store, &state, version, "a conflict changes nothing");
         }
+        if let Some(Record::Task(last)) = states_the_fixtures_leave_out(now).pop() {
+            let flips = [
+                Task {
+                    exposed: !last.exposed,
+                    ..last.clone()
+                },
+                Task {
+                    exposed: !last.exposed,
+                    read_private: !last.read_private,
+                    ..last.clone()
+                },
+            ];
+            for flipped in flips.map(Record::Task) {
+                let rule = "a Task keeps the facts of a put that leaves its state";
+                lands(store, put(&flipped, Expect::Version(version)), rule);
+                version += 1;
+                holds(store, &flipped, version, rule);
+                scans(store, &flipped, version, rule);
+            }
+        }
     }
     let (task, subject) = mint.twins();
     assert_eq!(
