@@ -517,6 +517,28 @@ mod mix {
             let (parent, _lock) = scratch("stores-parent", &[]);
             private_dir(&parent);
             let root = parent.join("root");
+            fs::set_permissions(&parent, Permissions::from_mode(0o500)).expect("the mode is set");
+            let writes_anyway = fs::create_dir(parent.join("probe")).is_ok();
+            let refused = stores::create(&root).err();
+            let claimed = stores::claim(&root).map(drop).map_err(|error| error.kind());
+            fs::set_permissions(&parent, Permissions::from_mode(0o700)).expect("the mode is set");
+            if writes_anyway {
+                fs::remove_dir(parent.join("probe")).expect("the probe is removed");
+                stores::remove(&root, &[]).expect("the stores are removed by name");
+                fs::remove_file(parent.join("root.lock")).expect("the lock is removed");
+            } else {
+                assert_eq!(
+                    refused,
+                    Some(Error::Root(ErrorKind::PermissionDenied)),
+                    "create refuses a root it cannot make"
+                );
+                assert_eq!(
+                    claimed,
+                    Err(ErrorKind::PermissionDenied),
+                    "claim refuses a lock it cannot make"
+                );
+                assert!(empty(&parent), "a refused create makes nothing");
+            }
             fs::set_permissions(&parent, Permissions::from_mode(0o300)).expect("the mode is set");
             let reads_anyway = File::open(&parent).is_ok();
             let refused = stores::create(&root).err();
@@ -581,6 +603,23 @@ mod mix {
 
         #[test]
         fn stores_refuse_an_exposed_or_linked_root() {
+            let (closed, _closed_lock) = scratch("stores-closed", &[]);
+            drop(stores::create(&closed).expect("both stores are made"));
+            fs::set_permissions(&closed, Permissions::from_mode(0o600)).expect("the mode is set");
+            let enters_anyway = fs::symlink_metadata(closed.join(RECORDS)).is_ok();
+            let refused = [stores::create(&closed).err(), stores::open(&closed).err()];
+            fs::set_permissions(&closed, Permissions::from_mode(0o700)).expect("the mode is set");
+            if !enters_anyway {
+                for refused in refused {
+                    assert_eq!(
+                        refused,
+                        Some(Error::Root(ErrorKind::PermissionDenied)),
+                        "a root that cannot be searched is refused as a root"
+                    );
+                }
+            }
+            stores::remove(&closed, &[]).expect("the stores are removed by name");
+
             let (root, _lock) = scratch("stores-exposed", &[]);
             private_dir(&root);
             for mode in [0o770, 0o757] {
@@ -826,24 +865,31 @@ mod mix {
 
         const CHILD: &str = "mix-bench-child=";
 
-        #[test]
-        fn a_failed_bench_writes_one_line_to_standard_error_alone() {
+        fn child(name: &str) -> std::process::Output {
             const CASE: &str =
                 "mix::on_disk::a_failed_bench_writes_one_line_to_standard_error_alone";
+            std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                .args(["--exact", CASE, "--nocapture", "--test-threads=1"])
+                .arg(format!("{CHILD}{name}"))
+                .output()
+                .expect("the child runs")
+        }
+
+        #[test]
+        fn a_failed_bench_writes_one_line_to_standard_error_alone() {
             let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mix-bench-child-absent");
             assert!(!scratch.exists(), "the child's scratch directory is absent");
             if let Some(name) =
                 std::env::args().find_map(|arg| arg.strip_prefix(CHILD).map(str::to_owned))
             {
+                if tod::BUDGETS.iter().any(|(budget, _)| *budget == name) {
+                    tod::print_budget_line(&name);
+                    std::process::exit(0);
+                }
                 let failed = footprint::bench(&name, &scratch) == ExitCode::FAILURE;
                 std::process::exit(if failed { 7 } else { 0 });
             }
-            let child =
-                std::process::Command::new(std::env::current_exe().expect("the test binary"))
-                    .args(["--exact", CASE, "--nocapture", "--test-threads=1"])
-                    .arg(format!("{CHILD}burst_intake"))
-                    .output()
-                    .expect("the child runs");
+            let child = child("not_a_measure");
             let out = String::from_utf8_lossy(&child.stdout);
             let err = String::from_utf8_lossy(&child.stderr);
             assert_eq!(child.status.code(), Some(7), "the bench fails: {out} {err}");
@@ -859,6 +905,55 @@ mod mix {
                 lines,
                 ["the bench failed to name a measured measure: \"the name is outside MEASURED\""]
             );
+        }
+
+        #[test]
+        fn a_budget_bench_prints_its_one_line() {
+            for (name, _) in tod::BUDGETS {
+                let child = child(name);
+                let out = String::from_utf8_lossy(&child.stdout);
+                assert_eq!(child.status.code(), Some(0), "{name}: {out}");
+                let line = tod::budget_line(name).expect("a row of the budget table");
+                assert_eq!(out.matches("tod-measure").count(), 1, "{name}: {out}");
+                assert!(out.contains(&format!("{line}\n")), "{name}: {out}");
+            }
+        }
+
+        #[test]
+        fn the_wirings_error_names_its_refusal_and_keeps_an_adapters_error() {
+            use std::error::Error as _;
+            let records = OpenError::PathExists;
+            let blobs = tod_blob_fs::OpenError::NotDirectory;
+            for (error, text, source) in [
+                (
+                    Error::Records(records.clone()),
+                    "the record store's adapter refused the store".to_owned(),
+                    Some(records.to_string()),
+                ),
+                (
+                    Error::Blobs(blobs.clone()),
+                    "the blob store's adapter refused the store".to_owned(),
+                    Some(blobs.to_string()),
+                ),
+                (
+                    Error::OneOfTwo,
+                    "the root holds one store of the two".to_owned(),
+                    None,
+                ),
+                (
+                    Error::NotFull(Durability::NoSync),
+                    "the blob store's durability is NoSync".to_owned(),
+                    None,
+                ),
+                (
+                    Error::Root(ErrorKind::NotADirectory),
+                    format!("the root: {}", ErrorKind::NotADirectory),
+                    None,
+                ),
+            ] {
+                assert_eq!(error.to_string(), text);
+                assert_eq!(error.source().map(ToString::to_string), source, "{text}");
+            }
         }
 
         pub(super) fn walk(dir: &Path) -> u64 {
