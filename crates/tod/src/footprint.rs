@@ -22,8 +22,8 @@ use tod_core::records::{
 use tod_store_sqlite::SqliteStore;
 
 use crate::mix::{self, MixEvent, Stream};
-use crate::stores::{self, BLOBS, RECORDS};
-use crate::{Footprint, MEASURED, measured_line};
+use crate::stores::{self, BLOBS, RECORDS, Scratch};
+use crate::{Footprint, measured_line};
 
 pub const SEED: u64 = 0;
 /// Scope, task, and subject IDs use `START`; event `i` and its IDs use `START + i` milliseconds.
@@ -267,28 +267,13 @@ pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
 ///
 /// `run` returns the line that names the failed step.
 pub fn run(measure: &str, scratch: &Path, events: usize) -> Result<String, String> {
-    if !MEASURED.contains(&measure) {
-        return Err(failed(
-            "name a measured measure",
-            &"the name is outside MEASURED",
-        ));
-    }
-    let scratch =
-        stores::resolve(scratch).map_err(|error| failed("resolve the scratch", &error))?;
-    let dir = scratch.join(measure);
-    let _lock =
-        stores::claim(&dir).map_err(|error| failed("lock the scratch directory", &error))?;
     let compartments = scopes().map_err(|error| failed("mint the scopes", &error))?;
-    let compartments = compartments.map(CompartmentId::of);
-    stores::remove(&dir, &compartments)
-        .map_err(|error| failed("remove the scratch directory before the run", &error))?;
-    let taken = footprint(&dir, events);
-    let removed = match taken {
-        Err(Error::Dir(_)) => Ok(()),
-        _ => stores::remove(&dir, &compartments),
-    };
+    let dir = Scratch::new(scratch, &format!("{measure}-{SEED}"))
+        .map_err(|error| failed("make the run's directory", &error.kind()))?;
+    let taken = footprint(dir.path(), events);
+    let removed = dir.remove_stores(dir.path(), &compartments.map(CompartmentId::of));
     let taken = taken.map_err(|error| failed("take the mix in", &error))?;
-    removed.map_err(|error| failed("remove the scratch directory after the run", &error))?;
+    removed.map_err(|error| failed("remove the run's directory after the run", &error))?;
     measured_line(measure, &taken).ok_or_else(|| failed("read a line from the footprint", &taken))
 }
 

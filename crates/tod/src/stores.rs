@@ -4,11 +4,13 @@
 //! call of `create` or `open` until both returned handles are dropped.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, File, Permissions};
+use std::fs::{self, DirBuilder, File, Metadata, Permissions};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::records::CompartmentId;
@@ -149,10 +151,10 @@ pub(crate) fn make_private_root(root: &Path) -> io::Result<()> {
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
-    check_private_root(root)
+    check_private_root(root).map(drop)
 }
 
-pub(crate) fn check_private_root(root: &Path) -> io::Result<()> {
+pub(crate) fn check_private_root(root: &Path) -> io::Result<Metadata> {
     let metadata = fs::symlink_metadata(root)?;
     if !metadata.is_dir() {
         return Err(ErrorKind::NotADirectory.into());
@@ -160,7 +162,7 @@ pub(crate) fn check_private_root(root: &Path) -> io::Result<()> {
     if metadata.mode() & 0o022 != 0 {
         return Err(ErrorKind::PermissionDenied.into());
     }
-    Ok(())
+    Ok(metadata)
 }
 
 pub(crate) fn stands(path: &Path) -> io::Result<bool> {
@@ -181,71 +183,92 @@ fn one_of_two(root: &Path) -> Result<bool, Error> {
     }
 }
 
-pub fn claim(dir: &Path) -> io::Result<File> {
-    let mut name = resolve(dir)?.into_os_string();
-    name.push(".lock");
-    let path = PathBuf::from(name);
-    let created = File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path);
-    let lock = match created {
-        Ok(lock) => {
-            lock.set_permissions(Permissions::from_mode(0o600))?;
-            lock
-        }
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            let named = fs::symlink_metadata(&path)?;
-            if !named.is_file() {
-                return Err(ErrorKind::InvalidInput.into());
-            }
-            let lock = File::options().write(true).open(&path)?;
-            let opened = lock.metadata()?;
-            if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
-                return Err(ErrorKind::InvalidInput.into());
-            }
-            lock
-        }
-        Err(error) => return Err(error),
-    };
-    lock.try_lock()?;
-    Ok(lock)
+/// `Unremoved` identifies the path where a `Scratch` removal stopped and the `ErrorKind` that stopped it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unremoved(pub PathBuf, pub ErrorKind);
+
+static MADE: AtomicU64 = AtomicU64::new(0);
+
+/// One run's scratch directory under a scratch root, and the user that owns the directory.
+#[derive(Debug)]
+pub struct Scratch {
+    root: PathBuf,
+    dir: PathBuf,
+    uid: u32,
 }
 
-/// `remove` deletes the named store files under `root`, including those of the given `compartments`, then the
-/// store directories and `root`. An absent name counts as removed. Before the first deletion it requires each
-/// existing path among `root`, `root/records` and `root/blobs` to be a directory, read without following a
-/// link. Each check observes the path only at inspection time.
-///
-/// # Errors
-///
-/// `remove` returns `NotADirectory` for a link or other non-directory at any of the three paths. It also
-/// propagates path-resolution errors and the first metadata or removal error other than `NotFound`.
-pub fn remove(root: &Path, compartments: &[CompartmentId]) -> io::Result<()> {
-    let root = resolve(root)?;
-    let records = root.join(RECORDS);
-    let blobs = root.join(BLOBS);
-    for dir in [&root, &records, &blobs] {
-        match check_private_root(dir) {
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            other => other?,
+impl Scratch {
+    /// `new` makes `root/<name>-<process id>-<nanoseconds since the epoch>-<count>` with mode 0700 through
+    /// `DirBuilder::create`, which fails where the name exists; the count rises by one with each call in the
+    /// process. The process's user owns the new directory. `remove` checks ancestor directories for the same
+    /// owner.
+    ///
+    /// # Errors
+    ///
+    /// `new` returns `InvalidInput` where the name with its suffix is more than one plain path component, and
+    /// the error of the clock reading, of resolving `root` or of making the directory.
+    pub fn new(root: &Path, name: &str) -> io::Result<Self> {
+        let root = resolve(root)?;
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        let nanos = since.map_err(io::Error::other)?.as_nanos();
+        let count = MADE.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{name}-{}-{nanos}-{count}", std::process::id());
+        if Path::new(&name).file_name() != Some(name.as_ref()) {
+            return Err(ErrorKind::InvalidInput.into());
         }
+        let dir = root.join(name);
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        let uid = fs::symlink_metadata(&dir)?.uid();
+        Ok(Self { root, dir, uid })
     }
-    let mut files = vec![blobs.join("LAYOUT"), blobs.join(".new-LAYOUT")];
-    files.extend(engine_files(&records, tod_store_sqlite::FILE_NAME));
-    for compartment in compartments {
-        let bytes = compartment.scope().to_bytes();
-        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        files.extend(engine_files(&blobs, &(hex + ".db")));
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.dir
     }
-    for file in files {
-        absent_is_removed(fs::remove_file(file))?;
+
+    pub fn remove(&self, files: &[PathBuf], dirs: &[PathBuf]) -> Result<(), Unremoved> {
+        for path in files.iter().chain(dirs) {
+            self.check_above(path)?;
+        }
+        for file in files {
+            absent_is_removed(file, fs::remove_file(file))?;
+        }
+        for dir in dirs {
+            absent_is_removed(dir, fs::remove_dir(dir))?;
+        }
+        Ok(())
     }
-    for dir in [&records, &blobs, &root] {
-        absent_is_removed(fs::remove_dir(dir))?;
+
+    pub fn remove_stores(&self, dir: &Path, scopes: &[CompartmentId]) -> Result<(), Unremoved> {
+        let (records, blobs) = (dir.join(RECORDS), dir.join(BLOBS));
+        let mut files = vec![blobs.join("LAYOUT"), blobs.join(".new-LAYOUT")];
+        files.extend(engine_files(&records, tod_store_sqlite::FILE_NAME));
+        for compartment in scopes {
+            let bytes = compartment.scope().to_bytes();
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            files.extend(engine_files(&blobs, &(hex + ".db")));
+        }
+        self.remove(&files, &[records, blobs, dir.to_path_buf()])
     }
-    Ok(())
+
+    fn check_above(&self, path: &Path) -> Result<(), Unremoved> {
+        if !path.starts_with(&self.dir) || path.iter().any(|part| part == "..") {
+            return Err(Unremoved(path.to_path_buf(), ErrorKind::InvalidInput));
+        }
+        let above = path.ancestors().skip(1);
+        for dir in above.take_while(|dir| dir.starts_with(&self.root)) {
+            let refused = match check_private_root(dir) {
+                Ok(metadata) if metadata.uid() != self.uid => Some(ErrorKind::PermissionDenied),
+                Err(error) if error.kind() != ErrorKind::NotFound => Some(error.kind()),
+                _ => None,
+            };
+            if let Some(kind) = refused {
+                return Err(Unremoved(dir.to_path_buf(), kind));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) const ENGINE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -260,9 +283,11 @@ fn engine_files(dir: &Path, base: &str) -> Vec<PathBuf> {
     files
 }
 
-fn absent_is_removed(result: io::Result<()>) -> io::Result<()> {
+fn absent_is_removed(path: &Path, result: io::Result<()>) -> Result<(), Unremoved> {
     match result {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        other => other,
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            Err(Unremoved(path.to_path_buf(), error.kind()))
+        }
+        _ => Ok(()),
     }
 }
