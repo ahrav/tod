@@ -1209,27 +1209,28 @@ mod mix {
             let blobs = run.join(BLOBS);
             let mode = fs::symlink_metadata(&blobs).map(|found| found.mode() & 0o7777);
             let restored = fs::set_permissions(&blobs, Permissions::from_mode(0o700));
-            let Err(unlisted) = listed else {
-                println!(
-                    "this process lists a directory of mode 0300, so the create answers \
-                     PathExists and the case holds nothing here"
-                );
-                restored.expect("the planted directory takes mode 0700");
-                case.remove_stores(&run, &[compartment])
-                    .expect("the planted names and the record store are removed by name");
-                close(case);
-                return;
+            let (refusal, stops) = match &listed {
+                Err(unlisted) => (
+                    tod_blob_fs::OpenError::Failed {
+                        step: "read the root",
+                        class: tod_blob_fs::ErrorClass::Io,
+                        code: unlisted.raw_os_error().unwrap_or(0),
+                    },
+                    "the create stops at its read of the root",
+                ),
+                Ok(()) => {
+                    println!(
+                        "this process lists a directory of mode 0300, so the create answers \
+                         PathExists"
+                    );
+                    (
+                        tod_blob_fs::OpenError::PathExists,
+                        "the create refuses a root it lists and finds holding files",
+                    )
+                }
             };
-            let refusal = FootprintError::Blobs(tod_blob_fs::OpenError::Failed {
-                step: "read the root",
-                class: tod_blob_fs::ErrorClass::Io,
-                code: unlisted.raw_os_error().unwrap_or(0),
-            });
-            assert_eq!(
-                refused.as_ref(),
-                Some(&refusal),
-                "the create stops at its read of the root"
-            );
+            let refusal = FootprintError::Blobs(refusal);
+            assert_eq!(refused.as_ref(), Some(&refusal), "{stops}");
             assert_eq!(
                 line,
                 format!("the bench failed to take the mix in: {refusal:?}")
