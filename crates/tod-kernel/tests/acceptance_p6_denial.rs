@@ -86,7 +86,8 @@ impl Row {
             put = put.put(Record::Scope(scope), expect);
         }
         let committed = self.rig.observer().commit(put);
-        assert_eq!(committed, Ok(()), "{}: the restoring commit", self.at());
+        let rule = "the restoring commit lands on the versions read";
+        assert_eq!(committed, Ok(()), "{}: {rule}: {lacking:?}", self.at());
     }
 
     /// `plant` leaves the task unclaimed.
@@ -101,13 +102,17 @@ impl Row {
 
     fn claim(&self, id: TaskId) -> Lease {
         let lease = self.rig.kernel.claim(id);
-        let lease =
-            lease.unwrap_or_else(|error| panic!("{}: the claim answered {error:?}", self.at()));
+        let lease = lease.unwrap_or_else(|error| {
+            panic!(
+                "{}: a planted task is claimable: the claim of {id:?} answered {error:?}",
+                self.at()
+            )
+        });
         let named = lease.task;
         assert_eq!(
             named,
             id,
-            "{}: the lease of {id:?} names {named:?}",
+            "{}: a claim leases the planted task: the lease of {id:?} names {named:?}",
             self.at()
         );
         lease
