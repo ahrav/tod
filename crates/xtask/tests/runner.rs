@@ -457,6 +457,28 @@ fn a_run_of_every_row_probes_ahead_of_each_lanes_own_harness_and_reads_each_lane
     }
 }
 
+const I2_FAILED: &str = "Failed Checks: \"i2: one operation id holds one identity\"\nVERIFICATION:- FAILED\n\
+Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n";
+
+#[test]
+fn each_i2_row_reads_the_i2_lanes_own_failed_run_as_fail_beside_other_lanes_passing_text() {
+    for row in ["i2-operation-identity", "i2-operation-state"] {
+        let stand = Stand::new(row);
+        let output = stand
+            .bare((PROBE, 0), (PASS, "", 1))
+            .args(["formal", "--row", row])
+            .env("STAND_OUT_I2", I2_FAILED)
+            .output()
+            .unwrap();
+        let line = format!("{I2_PREFIX}FAIL \"i2: one operation id holds one identity\"\n");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), line, "{row}");
+        let replay = format!("{PROBE}{I2_FAILED}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), replay, "{row}");
+        assert_eq!(output.status.code(), Some(1), "{row}");
+        assert_eq!(stand.calls(), [PROBE_CALL, I2_CALL], "{row}");
+    }
+}
+
 /// The stand-in of the second case answers the probe, then names an interpreter that does not exist on its
 /// first line, so the command's `cargo` fails to start. Its one line is read whole before it runs.
 const STARTS_ONCE: &str = "#!/bin/sh\nprintf '%s:%s\\n' \"$#\" \"$*\" >> \"$STAND_DIR/calls\"; \
