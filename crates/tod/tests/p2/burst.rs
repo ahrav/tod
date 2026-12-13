@@ -7,10 +7,11 @@ use tod_core::ports::intake::{Arrival, COMMIT_BOUND};
 use tod_core::ports::record_store::{
     Expect, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
 };
-use tod_core::predicates::Snapshot;
+use tod_core::predicates::{Snapshot, i3_a};
 use tod_core::records::{
-    CompartmentId, CorrelationId, DeliveryId, DeliveryKey, Event, EventId, EventKind, EventStatus,
-    MAX_BODY_LEN, Position, SourceId, SubjectId, TaskId, Timestamp,
+    CancelRule, CompartmentId, CorrelationId, DeliveryId, DeliveryKey, Event, EventId, EventKind,
+    EventStatus, MAX_BODY_LEN, Position, Serves, SourceId, SubjectId, Task, TaskId, Timestamp,
+    Trigger, Wait, WaitState,
 };
 use tod_core::verbs::HealthState;
 use tod_intake_spool::{IntakeSpool, MAX_SUBJECTS};
@@ -25,11 +26,9 @@ use crate::shared::{
 };
 
 const LARGE: usize = 1_000;
-const FIXTURE_PUTS: usize = 64;
 const ADDED_REPEATS: usize = 4;
 
 const _: () = assert!(COMMIT_BOUND == 30);
-const _: () = assert!(FIXTURE_PUTS <= TRANSACTION_BOUND);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Placement {
@@ -179,7 +178,9 @@ impl Plan {
 struct Books {
     ledger: Ledger,
     oracle: Oracle,
-    cuts: Vec<Cut>,
+    active: Option<SourceId>,
+    cuts: Vec<(Cut, Position, Position)>,
+    puts: usize,
 }
 
 struct Watch {
@@ -204,6 +205,14 @@ impl Watch {
         let site = format!("{} {ordinal}", cut.name());
         assert!(ok, "the kernel's {site} returned an error");
         self.with(|books| {
+            if cut == Cut::Put {
+                books.puts += 1;
+                return;
+            }
+            let source = books.active.as_ref().expect("a cut during intake");
+            let (stored, _) = cursor(&self.records, source);
+            let acked = self.spool.acked(source).expect("the spool's acked");
+            books.cuts.push((cut, stored.position, acked));
             let snapshot = view(&self.records, &self.spool, &books.ledger);
             books.oracle.judge(&snapshot, &site);
             payloads(
@@ -213,7 +222,6 @@ impl Watch {
                 &self.compartments,
                 &site,
             );
-            books.cuts.push(cut);
         });
     }
 }
@@ -259,47 +267,73 @@ impl Burst {
         let site = format!("the call on {source:?} with max {max}");
         let from = self.consumed[side];
         let taken = max.min(self.unread(side));
-        self.watch.with(|books| books.cuts.clear());
+        let (expected, mut new, end) = self.watch.with(|books| {
+            books.active = Some(source.clone());
+            let ledger = books.ledger.deliveries(&source);
+            let consumed = &ledger[from..from + taken];
+            let mut seen: BTreeSet<_> = ledger[..from].iter().map(|(_, a)| a.key()).collect();
+            let new = consumed
+                .iter()
+                .map(|(_, arrival)| arrival.key())
+                .filter(|key| seen.insert(*key))
+                .map(|key| DeliveryId::new(source.clone(), key.clone()))
+                .collect::<Vec<_>>();
+            let position = |at| Position::new(at).expect("a spool position");
+            let mut end = ledger[..from]
+                .last()
+                .map_or(Position::START, |(at, _)| position(*at));
+            let mut acked = if from == 0 {
+                position(self.plan.now << 20)
+            } else {
+                end
+            };
+            let mut expected = Vec::new();
+            for chunk in consumed
+                .chunks(COMMIT_BOUND)
+                .chain((taken < max).then_some(&[][..]))
+            {
+                if let Some((at, _)) = chunk.last() {
+                    end = position(*at);
+                }
+                expected.push((Cut::Commit, end, acked));
+                expected.push((Cut::Ack, end, end));
+                acked = end;
+            }
+            (expected, new, end)
+        });
         let outcome = self.kernel.intake(&source, max).expect("intake answers");
-        let cuts = self.watch.with(|books| std::mem::take(&mut books.cuts));
-        let chunks = taken.div_ceil(COMMIT_BOUND) + usize::from(taken < max);
-        let expected: Vec<Cut> = (0..chunks).flat_map(|_| [Cut::Commit, Cut::Ack]).collect();
+        let (cuts, puts) = self.watch.with(|books| {
+            books.active = None;
+            (
+                std::mem::take(&mut books.cuts),
+                std::mem::take(&mut books.puts),
+            )
+        });
         assert_eq!(
             cuts, expected,
-            "a commit, then an ack, for each chunk of {site}"
+            "the cursor and acknowledgement at each chunk boundary of {site}"
         );
+        assert_eq!(puts, new.len(), "one blob put per new delivery in {site}");
         let consumed = outcome.stored.len() + outcome.duplicates;
         assert_eq!(consumed, taken, "the deliveries {site} consumes");
-        let last = (from + taken).checked_sub(1).expect("a consumed delivery");
-        let end = self
-            .watch
-            .with(|books| books.ledger.deliveries(&source)[last].0);
-        let end = Position::new(end).expect("a reported position");
         let (stored, _) = cursor(&self.watch.records, &source);
         let acked = self.watch.spool.acked(&source).expect("the spool's acked");
         let found = (outcome.position, stored.position, acked);
         assert_eq!(found, (end, end, end), "the positions after {site}");
         let snapshot = self.watch.view();
-        let keys: BTreeMap<EventId, &DeliveryKey> = events(&snapshot)
-            .map(|event| (event.id, event.delivery_id.key()))
+        let identities: BTreeMap<EventId, &DeliveryId> = events(&snapshot)
+            .map(|event| (event.id, &event.delivery_id))
             .collect();
-        let returned: Vec<Option<&DeliveryKey>> = outcome
+        let mut returned: Vec<_> = outcome
             .stored
             .iter()
-            .map(|id| keys.get(id).copied())
+            .map(|id| identities[id].clone())
             .collect();
-        let consumed = self
-            .watch
-            .with(|books| books.ledger.deliveries(&source)[from..from + taken].to_vec());
-        let new: Vec<Option<&DeliveryKey>> = firsts(&consumed)
-            .into_iter()
-            .map(Arrival::key)
-            .filter(|key| !self.created.contains_key(&(source.clone(), (*key).clone())))
-            .map(Some)
-            .collect();
+        new.sort_unstable();
+        returned.sort_unstable();
         assert_eq!(
             returned, new,
-            "the stored ids of {site} name its new deliveries' events in order"
+            "the stored ids of {site} name its new deliveries' events"
         );
         self.consumed[side] = from + taken;
         self.checked[side] = Some(self.clock);
@@ -425,9 +459,10 @@ impl Burst {
             .scan(RecordKind::Event)
             .expect("a scan of the events");
         let mut spared = BTreeSet::new();
-        let mut puts = Vec::new();
-        for row in &rows {
-            let Record::Event(mut event) = row.record().clone() else {
+        let mut fixture = Transaction::new();
+        for row in rows {
+            let version = row.version();
+            let Record::Event(mut event) = row.into_record() else {
                 panic!("a scan of events holds events");
             };
             let source = event.delivery_id.source().clone();
@@ -437,14 +472,34 @@ impl Burst {
             }
             self.handled
                 .insert((source, event.delivery_id.key().clone()));
-            event.status = EventStatus::Handled;
-            puts.push((Record::Event(event), Expect::Version(row.version())));
-        }
-        for chunk in puts.chunks(FIXTURE_PUTS) {
-            let mut fixture = Transaction::new();
-            for (record, expect) in chunk {
-                fixture = fixture.put(record.clone(), *expect);
+            let puts = if event.correlation_id.is_some() { 3 } else { 1 };
+            if fixture.puts().len() + puts > TRANSACTION_BOUND {
+                records.commit(fixture).expect("the fixture commit");
+                fixture = Transaction::new();
             }
+            if let Some(correlation) = event.correlation_id {
+                let id = event.task.expect("the correlated arrival's task");
+                let (scope, compartment, at) = (event.scope, event.compartment, event.created_at);
+                let task = Task::new(id, Serves::Goal, scope, compartment, at);
+                let mut wait = Wait::new(
+                    correlation,
+                    id,
+                    Trigger::CompletionEvent,
+                    Timestamp::from_millis(self.clock + HOUR),
+                    CancelRule::WithTask,
+                    scope,
+                    compartment,
+                    at,
+                );
+                wait.state = WaitState::Completed;
+                fixture = fixture
+                    .put(Record::Task(task), Expect::Absent)
+                    .put(Record::Wait(wait), Expect::Absent);
+            }
+            event.status = EventStatus::Handled;
+            fixture = fixture.put(Record::Event(event), Expect::Version(version));
+        }
+        if !fixture.puts().is_empty() {
             records.commit(fixture).expect("the fixture commit");
         }
     }
@@ -503,7 +558,7 @@ pub fn run(test: &str) {
     });
     let seen = Arc::clone(&watch);
     let seam = Seam::new(Box::new(move |cut, ordinal, ok| {
-        if matches!(cut, Cut::Commit | Cut::Ack) {
+        if matches!(cut, Cut::Put | Cut::Commit | Cut::Ack) {
             seen.cut(cut, ordinal, ok);
         }
     }));
@@ -545,6 +600,11 @@ pub fn run(test: &str) {
     assert_eq!(taken, third, "the call with max above 30 consumes {third}");
     burst.call(0, LARGE);
     burst.call(1, LARGE);
+    assert_eq!(
+        burst.call(1, LARGE),
+        0,
+        "an empty intake refreshes the check"
+    );
     burst.handle(true);
     for side in 0..2 {
         let source = &burst.plan.sources[side];
@@ -570,6 +630,16 @@ pub fn run(test: &str) {
         burst.probe(side);
     }
     let last = burst.watch.view();
+    let handled = i3_a(&last);
+    assert!(
+        handled.premise_count("i3_a") > 0,
+        "a correlated event was handled"
+    );
+    assert!(
+        handled.is_clean(),
+        "handled events have settled waits: {:?}",
+        handled.violations
+    );
     burst.watch.with(|books| {
         books.oracle.end(&last, "the case's end");
         books.oracle.close(&["i1_a", "i1_b", "end_intake", "i5_e"]);

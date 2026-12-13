@@ -6,7 +6,7 @@ use tod_blob_fs::FsBlobStore;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::records::{
-    CompartmentId, ContentHash, DeliveryKey, EventStatus, Position, SourceId, Timestamp,
+    CompartmentId, ContentHash, DeliveryKey, Event, EventStatus, Key, Position, SourceId, Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::Kernel;
@@ -160,12 +160,16 @@ fn kernel(
     let stream = entropy(seed, ordinal);
     let (records, blobs) = (Arc::new(stores.records), Arc::new(stores.blobs));
     let ports = seam::ports(&seam, records, blobs, Arc::new(spool), stream);
-    let outcome = Kernel::new(ports, worker(stream)).intake(ci, plan.max);
-    let outcome = outcome.expect("the kernel's intake answers");
+    let kernel = Kernel::new(ports, worker(stream));
+    let mut outcome = kernel
+        .intake(ci, plan.max)
+        .expect("the kernel's intake answers");
+    outcome.stored.sort_unstable();
     kill::report(&format!(
-        "returned {} {}",
-        outcome.stored.len(),
-        outcome.duplicates
+        "returned {} {} {:?}",
+        outcome.position.get(),
+        outcome.duplicates,
+        outcome.stored
     ));
     kill::block()
 }
@@ -210,7 +214,7 @@ struct Run<'a> {
     oracle: Oracle,
     tally: Tally,
     ordinal: u64,
-    stored: BTreeSet<DeliveryKey>,
+    stored: BTreeMap<DeliveryKey, (Event, u64)>,
     acked: Position,
     position: Position,
     version: u64,
@@ -234,11 +238,12 @@ impl Run<'_> {
         let list = self.ledger.deliveries(&self.ci);
         let from = count(list, self.position);
         let taken = &list[from..(from + self.plan.max).min(list.len())];
-        let mut seen = self.stored.clone();
+        let mut seen: BTreeSet<_> = self.stored.keys().collect();
         let fresh = taken
             .iter()
-            .filter(|(_, arrival)| seen.insert(arrival.key().clone()));
-        let new = fresh.map(|(_, arrival)| arrival.clone()).collect();
+            .filter(|(_, arrival)| seen.insert(arrival.key()));
+        let new: Vec<_> = fresh.map(|(_, arrival)| arrival.clone()).collect();
+        assert!(!new.is_empty(), "each nonempty chunk stores a new event");
         let (last, _) = taken.last().expect("a chunk holds a delivery");
         Chunk {
             p0: self.position,
@@ -252,6 +257,7 @@ impl Run<'_> {
         let (cut, ordinal) = row.armed();
         let child = self.spawn(Some((cut, ordinal)));
         let site = format!("kernel {} at {} {ordinal}", self.ordinal, cut.name());
+        self.calls(&child, chunk, row, &site);
         assert_eq!(
             child.line(&site),
             format!("cut {} {ordinal}", cut.name()),
@@ -272,6 +278,43 @@ impl Run<'_> {
         self.tally.killed += 1;
         self.check(chunk, row, &site);
         self.tally.checked += 1;
+    }
+
+    fn calls(&self, child: &Child, chunk: &Chunk, row: Row, site: &str) {
+        let source = self.ci.as_str();
+        let list = self.ledger.deliveries(&self.ci);
+        let start = count(list, chunk.p0);
+        let arrivals: Vec<_> = list[start..start + chunk.taken]
+            .iter()
+            .map(|(_, arrival)| arrival)
+            .collect();
+        let (after, max, end) = (chunk.p0.get(), self.plan.max, chunk.p1.get());
+        let read = format!("read {source} {after} {max} {end} {arrivals:?}");
+        assert_eq!(child.line(site), read, "the planned read at {site}");
+        let puts = match row {
+            Row::Read => return,
+            Row::Put(n) => n,
+            Row::Commit | Row::Ack => chunk.new.len(),
+        };
+        for arrival in &chunk.new[..puts] {
+            let hash = ContentHash::of(arrival.payload());
+            let compartment = self.compartments[&self.ci];
+            assert_eq!(
+                child.line(site),
+                format!("put {compartment:?} {hash:?}"),
+                "the planned put at {site}"
+            );
+        }
+        if matches!(row, Row::Commit | Row::Ack) {
+            assert_eq!(child.line(site), "commit", "the planned commit at {site}");
+        }
+        if row == Row::Ack {
+            assert_eq!(
+                child.line(site),
+                format!("ack {source} {end}"),
+                "the planned ack at {site}"
+            );
+        }
     }
 
     fn check(&mut self, chunk: &Chunk, row: Row, site: &str) {
@@ -306,21 +349,16 @@ impl Run<'_> {
             "the spool's deliveries after {site}"
         );
         let (stored, version) = cursor(&self.records, ci);
-        let mut keys = self.stored.clone();
+        let mut keys: BTreeSet<_> = self.stored.keys().cloned().collect();
         if committed {
             assert_eq!(stored.position, chunk.p1, "the cursor after {site}");
-            assert!(
-                !chunk.new.is_empty(),
-                "the chunk stores a new event at {site}"
-            );
             let good = stored.checked_at.is_some() && stored.last_failure.is_none();
             assert!(good, "a good check and no failure after {site}");
-            let moved = (stored.checked_at >= self.checked_at, version > self.version);
-            assert_eq!(
-                moved,
-                (true, true),
-                "the commit moved the cursor after {site}"
+            assert!(
+                stored.checked_at >= self.checked_at,
+                "the check time after {site}"
             );
+            assert_eq!(version, self.version + 1, "one cursor commit after {site}");
             keys.extend(chunk.new.iter().map(|arrival| arrival.key().clone()));
         } else {
             let found = (stored.position, version);
@@ -335,22 +373,32 @@ impl Run<'_> {
             (&keys, keys.len()),
             "the events after {site}"
         );
-        if committed {
-            for event in events(&snapshot) {
-                let key = event.delivery_id.key();
-                if chunk.new.iter().any(|arrival| arrival.key() == key) {
-                    let status = event.status;
-                    assert_eq!(status, EventStatus::Pending, "a new event after {site}");
-                }
+        for event in events(&snapshot) {
+            let key = event.delivery_id.key();
+            let version = snapshot.records()[&Key::Event(event.id)].version();
+            if let Some((previous, saved_version)) = self.stored.get(key) {
+                assert_eq!(
+                    (event, version),
+                    (previous, *saved_version),
+                    "an unchanged committed event after {site}"
+                );
+            } else {
+                assert_eq!(
+                    event.status,
+                    EventStatus::Pending,
+                    "a new event after {site}"
+                );
+                self.stored.insert(key.clone(), (event.clone(), version));
             }
-            payloads(
-                &snapshot,
-                &self.ledger,
-                &self.blobs,
-                &self.compartments,
-                site,
-            );
-            self.stored = keys;
+        }
+        payloads(
+            &snapshot,
+            &self.ledger,
+            &self.blobs,
+            &self.compartments,
+            site,
+        );
+        if committed {
             self.position = chunk.p1;
             self.version = version;
             self.checked_at = stored.checked_at;
@@ -375,44 +423,33 @@ impl Run<'_> {
     }
 
     fn take(&mut self, chunk: &Chunk) {
+        assert!(
+            chunk.taken == 0 || chunk.taken == self.plan.max,
+            "a returning child takes one full or empty batch"
+        );
         let child = self.spawn(None);
         let site = format!("kernel {} with no cut", self.ordinal);
+        self.calls(&child, chunk, Row::Ack, &site);
         let line = child.line(&site);
-        child.finish(&site);
-        let words: Vec<&str> = line.split(' ').collect();
-        let ["returned", stored, duplicates] = words[..] else {
-            panic!("the kernel's answer after {site}: {line}");
-        };
-        let count = |word: &str| -> usize { word.parse().expect("a count in the answer") };
-        let (stored, duplicates) = (count(stored), count(duplicates));
-        assert_eq!(stored, chunk.new.len(), "the stored ids after {site}");
+        self.check(chunk, Row::Ack, &site);
+        let mut ids: Vec<_> = chunk
+            .new
+            .iter()
+            .map(|arrival| self.stored[arrival.key()].0.id)
+            .collect();
+        ids.sort_unstable();
+        let duplicates = chunk.taken - ids.len();
+        let end = chunk.p1.get();
         assert_eq!(
-            duplicates,
-            chunk.taken - stored,
-            "the duplicates after {site}"
+            line,
+            format!("returned {end} {duplicates} {ids:?}"),
+            "the kernel's outcome at {site}"
         );
         self.returned += duplicates;
-        if chunk.p1 == chunk.p0 {
-            assert_eq!(duplicates, 0, "an empty read returns no duplicate");
-            let (cursor, version) = cursor(&self.records, &self.ci);
-            let found = (cursor.position, version);
-            let expected = (chunk.p0, self.version + 1);
-            assert_eq!(found, expected, "the empty read commits the cursor once");
-            let good = cursor.checked_at.is_some() && cursor.last_failure.is_none();
-            let later = cursor.checked_at >= self.checked_at;
-            assert!(good && later, "a good check, no older, after {site}");
-            let snapshot = view(&self.records, &self.spool, &self.ledger);
-            payloads(
-                &snapshot,
-                &self.ledger,
-                &self.blobs,
-                &self.compartments,
-                &site,
-            );
-            self.oracle.judge(&snapshot, &site);
-        } else {
-            self.check(chunk, Row::Ack, &site);
-        }
+        child.finish(&site);
+        let snapshot = view(&self.records, &self.spool, &self.ledger);
+        self.oracle
+            .judge(&snapshot, "after the returning kernel exits");
     }
 }
 
@@ -430,7 +467,8 @@ pub fn run(test: &str) {
     let (records, blobs) = case.stores(&held);
     let compartment = register(&records, &ci, plan.scope);
     let (_, version) = cursor(&records, &ci);
-    let acked = spool.acked(&ci).expect("the spool's acked");
+    let acked = Position::new(plan.now * (1 << 20)).expect("the spool creation base");
+    assert_eq!(spool.acked(&ci), Ok(acked), "the initial acknowledgement");
     let chunks = plan.planned.len() / plan.max;
     let mut run = Run {
         test,
@@ -449,7 +487,7 @@ pub fn run(test: &str) {
             ..Tally::default()
         },
         ordinal: 0,
-        stored: BTreeSet::new(),
+        stored: BTreeMap::new(),
         acked,
         position: Position::START,
         version,

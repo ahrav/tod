@@ -69,7 +69,7 @@ impl Case {
     }
 
     pub fn under(parent: &Path, name: &str) -> Self {
-        let scratch = Scratch::new(parent, name);
+        let scratch = scratch_under(parent, name);
         let spool = scratch.path().join(SPOOL);
         let root = scratch.path().join(STORES);
         Self {
@@ -135,29 +135,23 @@ pub struct Names {
     pub files: Vec<PathBuf>,
 }
 
+pub fn scratch_under(parent: &Path, name: &str) -> Scratch {
+    if let Err(fault) = private_dir(Path::new(SCRATCH_ROOT), parent) {
+        panic!("the setup creates nothing: {fault}");
+    }
+    Scratch::new(parent, name)
+}
+
 impl Names {
     /// For each name's parent under `top`, `private` checks the metadata of `top` and of each successive path
     /// component, treating a symlink as a link rather than its target. It reports the first path that is absent,
     /// a link or another file, owned by a user other than the process's effective user, or writable by a group
     /// or other user.
     pub fn private(&self, top: &Path) -> Result<(), String> {
-        let user = geteuid();
         let names = self.dirs.iter().chain(&self.files);
         let parents: BTreeSet<&Path> = names.filter_map(|name| name.parent()).collect();
         for parent in parents {
-            let Ok(rest) = parent.strip_prefix(top) else {
-                let (parent, top) = (parent.display(), top.display());
-                return Err(format!("{parent} lies outside the scratch root {top}"));
-            };
-            let mut dir = top.to_path_buf();
-            owned(&dir, user)?;
-            for part in rest.components() {
-                let Component::Normal(name) = part else {
-                    return Err(format!("{} holds {part:?}", parent.display()));
-                };
-                dir.push(name);
-                owned(&dir, user)?;
-            }
+            private_dir(top, parent)?;
         }
         Ok(())
     }
@@ -170,6 +164,24 @@ impl Names {
             scratch.file(file.clone());
         }
     }
+}
+
+fn private_dir(top: &Path, parent: &Path) -> Result<(), String> {
+    let Ok(rest) = parent.strip_prefix(top) else {
+        let (parent, top) = (parent.display(), top.display());
+        return Err(format!("{parent} lies outside the scratch root {top}"));
+    };
+    let user = geteuid();
+    let mut dir = top.to_path_buf();
+    owned(&dir, user)?;
+    for part in rest.components() {
+        let Component::Normal(name) = part else {
+            return Err(format!("{} holds {part:?}", parent.display()));
+        };
+        dir.push(name);
+        owned(&dir, user)?;
+    }
+    Ok(())
 }
 
 unsafe extern "C" {
@@ -371,10 +383,9 @@ pub fn view(records: &SqliteStore, spool: &IntakeSpool, ledger: &Ledger) -> Snap
             legal,
             "{source:?}'s cursor at {stored:?} is a reported position"
         );
-        let base = list.first().is_some_and(|(at, _)| acked.get() < *at);
         assert!(
-            base || reported(acked),
-            "{source:?}'s acked {acked:?} is reported"
+            legal_ack(list, acked),
+            "{source:?}'s acked {acked:?} is the base or a reported position"
         );
         let keys = list
             .iter()
@@ -388,6 +399,29 @@ pub fn view(records: &SqliteStore, spool: &IntakeSpool, ledger: &Ledger) -> Snap
         )
     });
     Snapshot::new(at, rows, logs, Vec::<DestinationLog>::new())
+}
+
+fn legal_ack(list: &[(u64, Arrival)], acked: Position) -> bool {
+    list.first()
+        .is_some_and(|(at, _)| at.checked_sub(1) == Some(acked.get()))
+        || list.iter().any(|(at, _)| *at == acked.get())
+}
+
+#[test]
+fn acknowledged_position_is_the_base_or_a_reported_append() {
+    let arrival = bundle(&mut Draws::new(0), "bundle");
+    let list = [(11, arrival.clone()), (12, arrival)];
+    for (at, expected) in [
+        (0, false),
+        (9, false),
+        (10, true),
+        (11, true),
+        (12, true),
+        (13, false),
+    ] {
+        let position = Position::new(at).unwrap_or(Position::START);
+        assert_eq!(legal_ack(&list, position), expected, "acknowledged {at}");
+    }
 }
 
 /// `payloads` reads the referenced bytes through `blobs` and checks them against the first reported payload of

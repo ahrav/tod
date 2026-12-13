@@ -40,8 +40,8 @@ mod bounds {
     use tod_core::ports::intake::Arrival;
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
     use tod_core::records::{
-        CancelRule, CompartmentId, ContentHash, DeliveryId, Event, EventId, Key, Serves, SourceId,
-        Task, TaskId, Timestamp, Trigger, Wait,
+        CancelRule, CompartmentId, ContentHash, DeliveryId, Event, EventId, EventStatus, Key,
+        Serves, SourceId, Task, TaskId, Timestamp, Trigger, Wait,
     };
     use tod_intake_spool::IntakeSpool;
     use tod_kernel::Kernel;
@@ -141,6 +141,12 @@ mod bounds {
             None,
         );
         assert_eq!(fields, expected, "intake keeps the arrival's fields");
+        assert_eq!(taken_in.scope, compartment.scope(), "the registered scope");
+        assert_eq!(
+            taken_in.status,
+            EventStatus::Pending,
+            "the event starts pending"
+        );
         let reference = (taken_in.payload_hash, taken_in.compartment);
         let hash = ContentHash::of(arrival.payload());
         assert_eq!(reference, (hash, compartment), "the payload's reference");
@@ -168,9 +174,9 @@ mod bounds {
 }
 
 mod teardown {
-    use std::fs::{self, Permissions};
+    use std::fs::{self, File, Permissions};
     use std::os::unix::fs::PermissionsExt;
-    use std::panic::{self, AssertUnwindSafe};
+    use std::panic;
     use std::path::Path;
 
     use tod::stores;
@@ -179,19 +185,58 @@ mod teardown {
     use tod_intake_spool::IntakeSpool;
 
     use crate::kill::{self, Draws};
-    use crate::scratch::{ENGINE_SUFFIXES, Scratch};
-    use crate::shared::{Case, SCRATCH_ROOT, register, source, spool_time};
+    use crate::scratch::ENGINE_SUFFIXES;
+    use crate::shared::{Case, SCRATCH_ROOT, register, scratch_under, source, spool_time};
 
     fn stands(path: &Path) -> bool {
         fs::symlink_metadata(path).is_ok()
     }
 
+    fn while_group_writable<T>(
+        path: &Path,
+        action: impl FnOnce() -> T + panic::UnwindSafe,
+    ) -> std::thread::Result<T> {
+        let dir = File::open(path).expect("open the private directory");
+        let original = dir
+            .metadata()
+            .expect("the directory's metadata")
+            .permissions();
+        dir.set_permissions(Permissions::from_mode(0o770))
+            .expect("set 0770");
+        let result = panic::catch_unwind(action);
+        dir.set_permissions(original)
+            .expect("restore the private mode");
+        result
+    }
+
+    #[test]
+    fn setup_refuses_a_group_writable_ancestor_before_creating_the_case() {
+        let mut outer = scratch_under(Path::new(SCRATCH_ROOT), "setup");
+        let parent = scratch_under(outer.path(), "parent");
+        let path = outer.dir(parent.path());
+        let result = while_group_writable(outer.path(), || Case::under(&path, "case"));
+        if let Ok(case) = &result {
+            outer.dir(case.dir());
+        }
+        let empty = fs::read_dir(&path)
+            .expect("read the fixture parent")
+            .next()
+            .is_none();
+        let expected = format!(
+            "the setup creates nothing: {} lets a group or other user write, mode 770",
+            outer.path().display()
+        );
+        outer.remove();
+        let fault = result.err().expect("setup refuses the writable ancestor");
+        assert_eq!(fault.downcast_ref::<String>(), Some(&expected));
+        assert!(empty, "setup must leave the parent empty");
+    }
+
     #[test]
     fn a_case_beneath_a_directory_a_group_can_write_removes_nothing() {
         let mut draws = Draws::new(kill::seed());
-        let mut outer = Scratch::new(Path::new(SCRATCH_ROOT), "teardown");
+        let mut outer = scratch_under(Path::new(SCRATCH_ROOT), "teardown");
         let shared = outer.path().to_path_buf();
-        fs::set_permissions(&shared, Permissions::from_mode(0o770)).expect("set 0770");
         let case = Case::under(&shared, "case");
         let now = Timestamp::from_millis(spool_time(&mut draws));
         drop(IntakeSpool::create(&case.spool, now).expect("the spool is made"));
@@ -215,7 +260,7 @@ mod teardown {
         );
         assert!(own.iter().all(|file| stands(file)), "the four files stand");
         let standing: Vec<_> = names.files.iter().filter(|file| stands(file)).collect();
-        let ended = panic::catch_unwind(AssertUnwindSafe(move || case.remove(&[compartment])));
+        let ended = while_group_writable(&shared, move || case.remove(&[compartment]));
         let fault = ended.expect_err("the teardown fails");
         let text = fault.downcast_ref::<String>().expect("a formatted panic");
         let expected = format!(
@@ -226,7 +271,6 @@ mod teardown {
         for path in standing.iter().copied().chain(&names.dirs) {
             assert!(stands(path), "{} stays in place", path.display());
         }
-        fs::set_permissions(&shared, Permissions::from_mode(0o700)).expect("set 0700");
         outer.dir(dir);
         names.record(&mut outer);
         outer.remove();

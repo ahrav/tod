@@ -53,19 +53,25 @@ pub type Action = Box<dyn Fn(Cut, usize, bool) + Send + Sync>;
 pub struct Seam {
     counts: Mutex<[usize; 4]>,
     action: Action,
+    report_calls: bool,
 }
 
 impl Seam {
     pub fn new(action: Action) -> Arc<Self> {
+        Self::with_reports(action, false)
+    }
+
+    fn with_reports(action: Action, report_calls: bool) -> Arc<Self> {
         Arc::new(Self {
             counts: Mutex::new([0; 4]),
             action,
+            report_calls,
         })
     }
 
     /// For the armed cut and ordinal, the seam reports and blocks on `Ok` or panics before reporting on `Err`.
     pub fn child(armed: Option<(Cut, usize)>) -> Arc<Self> {
-        Self::new(Box::new(move |cut, ordinal, ok| {
+        let action: Action = Box::new(move |cut, ordinal, ok| {
             if armed == Some((cut, ordinal)) {
                 assert!(
                     ok,
@@ -75,15 +81,27 @@ impl Seam {
                 crate::kill::report(&format!("cut {} {ordinal}", cut.name()));
                 crate::kill::block();
             }
-        }))
+        });
+        Self::with_reports(action, crate::kill::role().is_some())
     }
 
-    fn after<T, E>(&self, cut: Cut, answer: Result<T, E>) -> Result<T, E> {
+    fn after<T, E>(
+        &self,
+        cut: Cut,
+        answer: Result<T, E>,
+        line: impl FnOnce(&T) -> String,
+    ) -> Result<T, E> {
         let ordinal = {
             let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
             counts[cut as usize] += 1;
             counts[cut as usize]
         };
+        if self.report_calls {
+            let value = answer
+                .as_ref()
+                .unwrap_or_else(|_| panic!("{} {ordinal} failed", cut.name()));
+            crate::kill::report(&line(value));
+        }
         (self.action)(cut, ordinal, answer.is_ok());
         answer
     }
@@ -100,12 +118,22 @@ impl Intake for SeamIntake {
             "a read asks for {max}, above COMMIT_BOUND"
         );
         let answer = self.inner.read(source, after, max);
-        self.seam.after(Cut::Read, answer)
+        self.seam.after(Cut::Read, answer, |batch| {
+            format!(
+                "read {} {} {max} {} {:?}",
+                source.as_str(),
+                after.get(),
+                batch.position().get(),
+                batch.arrivals()
+            )
+        })
     }
 
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
         let answer = self.inner.ack(source, through);
-        self.seam.after(Cut::Ack, answer)
+        self.seam.after(Cut::Ack, answer, |()| {
+            format!("ack {} {}", source.as_str(), through.get())
+        })
     }
 }
 
@@ -117,7 +145,9 @@ pub struct SeamBlobs {
 impl BlobStore for SeamBlobs {
     fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
         let answer = self.inner.put(compartment, bytes);
-        self.seam.after(Cut::Put, answer)
+        self.seam.after(Cut::Put, answer, |hash| {
+            format!("put {compartment:?} {hash:?}")
+        })
     }
 
     fn get(
@@ -195,7 +225,8 @@ impl RecordStore for SeamRecords {
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         let answer = self.inner.commit(transaction);
-        self.seam.after(Cut::Commit, answer)
+        self.seam
+            .after(Cut::Commit, answer, |()| String::from("commit"))
     }
 }
 
