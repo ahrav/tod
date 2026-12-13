@@ -163,9 +163,7 @@ impl Kernel {
     /// outcome) and returns `OutOfRange` with fewer, before any mark or send. It commits the fenced mark with a
     /// guard on each scope version it read before the destination call. The call that meets an outcome it
     /// cannot establish stores `Unknown` and returns it. The mark's commit also checks the store's scope at the
-    /// version read, or as absent, so a pause that lands after the admission fails the mark. The no-lookup promise
-    /// of a denial holds for the attempt that reads the pause: an earlier attempt of a send again may have looked
-    /// the write up before a pause failed its mark. A dispatch that answers `Denied(Publish)` delivers nothing.
+    /// version read, or as absent.
     ///
     /// A conflict of the mark's commit after the lookup answers `Contended`, and a conflict before any lookup
     /// plans the mark again. `dispatch` returns `Denied(Publish)` before any lookup, send, or commit.
