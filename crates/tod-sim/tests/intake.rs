@@ -565,9 +565,15 @@ mod binary {
     #[test]
     fn a_seed_file_that_does_not_parse_returns_2_and_names_its_line() {
         let file = fixture("refused.txt");
+        let held = std::fs::read(&file).expect("the fixture reads");
         let (status, out) = driven(
             &counted::<1>(),
             &["--seeds", &file, "--case", "binary::passing"],
+        );
+        assert_eq!(
+            std::fs::read(&file).expect("the fixture reads"),
+            held,
+            "the refused seed file's bytes"
         );
         assert_eq!(status, 2);
         assert!(
@@ -590,20 +596,33 @@ mod binary {
         std::fs::create_dir(&dir).expect("a new scratch directory");
         let (at, past) = (format!("{dir}/at.txt"), format!("{dir}/past.txt"));
         let head = "0 # the one seed of a file at the byte bound\n";
-        let mut text = format!("{head}{}\n", "#".repeat(BOUND - head.len() - 1));
+        let text = format!("{head}{}\n", "#".repeat(BOUND - head.len() - 1));
         assert_eq!(text.len(), BOUND);
+        let longer = format!("{text}\n");
         std::fs::write(&at, &text).expect("the file at the bound is written");
-        text.push('\n');
-        std::fs::write(&past, &text).expect("the file past the bound is written");
+        std::fs::write(&past, &longer).expect("the file past the bound is written");
         let outputs = [&at, &past].map(|file| {
             Command::new(env!("CARGO_BIN_EXE_tod-sim"))
                 .args(["--seeds", file.as_str(), "--case", I5])
                 .output()
         });
+        let left = [&at, &past].map(std::fs::read);
         std::fs::remove_file(&at).expect("remove the file at the bound");
         std::fs::remove_file(&past).expect("remove the file past the bound");
         std::fs::remove_dir(&dir).expect("remove the scratch directory");
         let [at_bound, past_bound] = outputs.map(|output| output.expect("the binary runs"));
+        let [at_left, past_left] = left.map(|bytes| bytes.expect("the seed file reads"));
+        assert!(
+            at_left == text.as_bytes(),
+            "the accepted file holds {} bytes, other than the {BOUND} written",
+            at_left.len()
+        );
+        assert!(
+            past_left == longer.as_bytes(),
+            "the refused file holds {} bytes, other than the {} written",
+            past_left.len(),
+            BOUND + 1
+        );
         assert!(at_bound.status.success(), "{at_bound:?}");
         let out = String::from_utf8(at_bound.stdout).expect("the report line is text");
         assert!(
