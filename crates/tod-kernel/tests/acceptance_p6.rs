@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
-    CommitError, Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction,
+    CommitError, Expect, Guard, InMemoryRecordStore, Record, RecordKind, RecordStore,
+    TRANSACTION_BOUND, Transaction,
 };
 use tod_core::records::{
     Authority, Budget, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, Cost,
@@ -831,11 +832,19 @@ mod acceptance {
             let kept = commits.clone();
             world.store.record_commits(move |transaction| {
                 let kinds = transaction.puts().iter().map(|put| put.record().kind());
-                let guards = transaction.guards().len();
+                let guards = transaction.guards().to_vec();
                 kept.lock()
                     .unwrap()
                     .push((kinds.collect::<Vec<_>>(), guards));
             });
+            let held_chain = |chain: &[ScopeId]| -> Vec<Guard> {
+                let held = chain.iter().rev().map(|&id| {
+                    let key = Key::Scope(id);
+                    let version = rig.row(&key).version();
+                    Guard::Check(key, Expect::Version(version))
+                });
+                held.collect()
+            };
             let contended = world.clean_task();
             let fired = Arc::new(AtomicBool::new(false));
             world
@@ -857,11 +866,11 @@ mod acceptance {
             assert!(conflict, "one conflict, then the fact commit: {tried:?}");
             assert_eq!(world.facts(contended), (false, true));
             let fact_commit = commits.lock().unwrap().clone();
-            let one_put = (vec![RecordKind::Task], 0);
+            let one_put = (vec![RecordKind::Task], held_chain(&[rig.scope]));
             assert_eq!(
                 fact_commit,
                 [one_put],
-                "one put of the task row and no guard"
+                "one put of the task row beside a check of the chain's one scope"
             );
 
             let starved = world.clean_task();
@@ -923,7 +932,7 @@ mod acceptance {
             let both_commit = commits.lock().unwrap().clone();
             assert_eq!(
                 both_commit,
-                [(vec![RecordKind::Task], 0)],
+                [(vec![RecordKind::Task], held_chain(&[rig.scope]))],
                 "both facts go in one put"
             );
 
@@ -960,6 +969,82 @@ mod acceptance {
             );
             assert_eq!(world.facts(revoked), (false, true));
 
+            let scoped = world.clean_task();
+            let narrowed = rig.scope_record(rig.scope, None, &[rig.scope]);
+            let narrow = peer_put(rig, Record::Scope(narrowed));
+            let (handoff, peer_view) = (Handoff::new(), rig.worker_store());
+            let hand = handoff.clone();
+            let (ran, attempts) = (
+                world.store.ran().before_commit,
+                world.store.commit_attempts().len(),
+            );
+            world.store.before_commit(move || {
+                narrow();
+                hand.hand(&peer_view);
+            });
+            let call = || world.kernel().read(scoped, &private);
+            assert_refused_after_hook(observer, caller, &rig.destination, &handoff, READ, call);
+            assert_eq!(
+                world.store.ran().before_commit - ran,
+                1,
+                "the revoke of the scope row alone landed ahead of the fact commit"
+            );
+            assert_eq!(
+                world.store.commit_attempts()[attempts..],
+                [Err(CommitError::Conflict(Key::Scope(rig.scope)))],
+                "the fact commit's check of the scope row refused it"
+            );
+            assert_eq!(
+                world.facts(scoped),
+                (false, false),
+                "a fact commit whose scope row moved stores no fact"
+            );
+            world.put_scope(rig.scope, None, &[world.home(), world.far()], true);
+            assert_eq!(
+                world.kernel().read(scoped, &private),
+                Ok(rig.row(&private).into_record()),
+                "the restored grant serves the read"
+            );
+            assert_eq!(world.facts(scoped), (false, true));
+
+            let holding = world.task_in(rig.scope, world.home(), (false, true));
+            let narrowed = rig.scope_record(rig.scope, None, &[rig.scope]);
+            let narrow = peer_put(rig, Record::Scope(narrowed));
+            let (handoff, peer_view) = (Handoff::new(), rig.worker_store());
+            let hand = handoff.clone();
+            let actor = Key::Task(holding);
+            // The empty hook defers the revoke to the second load of the actor's row, after the judgment.
+            world.store.before_get(actor.clone(), || {});
+            world.store.before_get(actor, move || {
+                narrow();
+                hand.hand(&peer_view);
+            });
+            let ran = world.store.ran().before_get;
+            let call = || world.kernel().read(holding, &private);
+            assert_refused_after_hook(observer, caller, &rig.destination, &handoff, READ, call);
+            assert_eq!(
+                world.store.ran().before_get - ran,
+                2,
+                "the revoke of the scope row alone landed behind the judgment"
+            );
+            assert_eq!(
+                world.facts(holding),
+                (false, true),
+                "a read that sets no fact keeps the row as it stood"
+            );
+            world.put_scope(rig.scope, None, &[world.home(), world.far()], true);
+            let before = world.state();
+            assert_eq!(
+                world.kernel().read(holding, &private),
+                Ok(rig.row(&private).into_record()),
+                "the restored grant serves the read"
+            );
+            assert_eq!(
+                world.state(),
+                before,
+                "a read whose facts the row holds commits nothing"
+            );
+
             let overlapped = world.clean_task();
             let narrowed = rig.scope_record(rig.scope, None, &[rig.scope]);
             let narrow = peer_put(rig, Record::Scope(narrowed));
@@ -988,6 +1073,55 @@ mod acceptance {
                 "the restored grant serves the read"
             );
             assert_eq!(world.facts(overlapped), (false, true));
+
+            let reads = [world.home(), world.far()];
+            let mut chain = vec![rig.scope];
+            while chain.len() < TRANSACTION_BOUND - 1 {
+                let id = world.scope_id();
+                world.put_scope(id, chain.last().copied(), &reads, true);
+                chain.push(id);
+            }
+            commits.lock().unwrap().clear();
+            let deep = world.task_in(chain[chain.len() - 1], world.home(), (false, false));
+            assert_eq!(
+                world.kernel().read(deep, &private),
+                Ok(rig.row(&private).into_record()),
+                "a read under a chain of one scope fewer than the bound is served"
+            );
+            assert_eq!(world.facts(deep), (false, true));
+            let deep_commit = commits.lock().unwrap().clone();
+            assert_eq!(
+                deep_commit,
+                [(vec![RecordKind::Task], held_chain(&chain))],
+                "the fact commit checks every scope of the chain, the task's own first"
+            );
+            assert_eq!(
+                deep_commit[0].1.len() + 1,
+                TRANSACTION_BOUND,
+                "the deepest chain's fact commit fills the transaction bound"
+            );
+
+            let id = world.scope_id();
+            world.put_scope(id, chain.last().copied(), &reads, true);
+            let deeper = world.task_in(id, world.home(), (false, false));
+            let attempts = world.store.commit_attempts().len();
+            let call = || world.kernel().read(deeper, &private);
+            let unavailable = KernelError::Unavailable;
+            assert_refused(observer, caller, &rig.destination, unavailable, call);
+            assert_eq!(
+                world.store.commit_attempts()[attempts..],
+                [Err(CommitError::Invalid)],
+                "the store refuses a fact commit past the transaction bound"
+            );
+            assert_eq!(world.facts(deeper), (false, false));
+            let holding = world.task_in(id, world.home(), (false, true));
+            let before = world.state();
+            assert_eq!(
+                world.kernel().read(holding, &private),
+                Ok(rig.row(&private).into_record()),
+                "a read that sets no fact is served under the deeper chain"
+            );
+            assert_eq!(world.state(), before, "and commits nothing");
         }
 
         #[test]

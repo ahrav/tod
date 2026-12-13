@@ -26,7 +26,10 @@ kernel's verb bodies" that `dispatch` checks the publish set of the task's effec
   log can hold that lookup; the call sends nothing. The specification's words promise no lookup for the denied
   call; this entry reads that promise for the attempt that answers, by the lead's ruling, because a lookup
   changes nothing at the destination and the earlier attempt looked up while the chain and the facts still
-  admitted the send. A held task's `Confirmed` operation still answers `Confirmed`
+  admitted the send. A hold that lands between the recheck and the lookup inside one call is met by that call's
+  lookup, which changes nothing at the destination: a write it finds confirms the operation, as a reconcile does,
+  and with none found the mark of that attempt conflicts on the task row, so the call sends nothing. A held task's
+  `Confirmed` operation still answers `Confirmed`
   from its state.
 - **What tests no fact.** `reconcile`, `reconcile_task` and `record_receipt` test no fact, and `request_effect`
   judges no authority, so it stays admitted for a held task. A parker's lease still dispatches an intent of its
