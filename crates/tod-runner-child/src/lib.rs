@@ -10,6 +10,7 @@ pub mod wire;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread;
 use std::time::Instant;
 
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -45,7 +46,7 @@ pub struct ChildRunner {
     runs: Mutex<BTreeMap<CorrelationId, Arc<Run>>>,
 }
 
-/// What a start reads: the launch, and the sender of the reaper thread from the first start that began it.
+/// Each start reads the launch and the sender stored when the reaper thread first starts.
 struct Starts {
     launch: Launch,
     reaper: Option<mpsc::Sender<Handed>>,
@@ -117,29 +118,35 @@ impl Runner for ChildRunner {
     }
 }
 
-/// Drop closes all runs, then ends each by the deadlines of one attempt counted from the drop's start, in the order
-/// of their graces' ends, so a longer grace cannot delay a shorter one and the drop holds one `END_BOUND`. A killed
-/// child that stands at its deadline goes to the reaper thread, which finishes its wait after the drop.
 impl Drop for ChildRunner {
     fn drop(&mut self) {
         let runs = self.runs.get_mut().unwrap_or_else(PoisonError::into_inner);
         let start = Instant::now();
-        let mut pending = Vec::new();
-        for run in runs.values() {
-            if run.close(RunEnd::Stopped) {
-                pending.push((start + run.grace(), run));
+        let pending: Vec<&Arc<Run>> = runs
+            .values()
+            .filter(|run| run.close(RunEnd::Stopped))
+            .collect();
+        thread::scope(|scope| {
+            for run in pending {
+                let grace_end = start + run.grace();
+                let spawned = thread::Builder::new()
+                    .name("tod-runner-child-drop".into())
+                    .spawn_scoped(scope, move || end_by(run, grace_end));
+                if spawned.is_err() {
+                    end_by(run, grace_end);
+                }
             }
-        }
-        pending.sort_unstable_by_key(|&(grace_end, _)| grace_end);
-        for (grace_end, run) in pending {
-            let now = Instant::now();
-            let _ = run.finish(
-                grace_end.saturating_duration_since(now),
-                (grace_end + REAP_BOUND).saturating_duration_since(now.max(grace_end)),
-            );
-            run.abandon();
-        }
+        });
     }
+}
+
+fn end_by(run: &Arc<Run>, grace_end: Instant) {
+    let now = Instant::now();
+    let _ = run.finish(
+        grace_end.saturating_duration_since(now),
+        (grace_end + REAP_BOUND).saturating_duration_since(now.max(grace_end)),
+    );
+    run.abandon();
 }
 
 #[cfg(test)]
@@ -160,7 +167,7 @@ mod tests {
         TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range")
     }
 
-    /// Runs `call` with every start of a reaper thread on the calling thread refused.
+    /// While `call` runs, each start of a reaper thread on the calling thread fails.
     fn refusing<T>(call: impl FnOnce() -> T) -> T {
         reaper::REFUSED.with(|refused| refused.set(true));
         let result = call();
@@ -240,5 +247,42 @@ mod tests {
             .expect("the run holds its child");
         assert_eq!(runner.stop(id), Ok(()), "stop on the live run is Ok");
         assert!(roles::gone(pid), "the stop reaps the child");
+    }
+
+    #[test]
+    fn the_drop_kills_each_run_at_its_own_grace_end() {
+        let runner = ChildRunner::new(roles::launch("sleep", Duration::from_millis(200)));
+        let (second, first) = (run_id(1), run_id(2));
+        assert_eq!(runner.submit(second, task()), Ok(Submitted::New));
+        let second_run = runner.run(second).expect("the accepted run");
+        let watched = second_run.pid().expect("the run holds its child");
+        runner.set_launch(roles::watching(watched, Duration::ZERO));
+        assert_eq!(runner.submit(first, task()), Ok(Submitted::New));
+        let first_run = runner.run(first).expect("the accepted run");
+        let watcher = first_run.pid().expect("the run holds its child");
+        first_run.preset(0, 1);
+        roles::guarded("the drop", move || drop(runner));
+        let first_attempt = *first_run
+            .trace()
+            .last()
+            .expect("the drop ends the first run");
+        let second_attempt = *second_run
+            .trace()
+            .last()
+            .expect("the drop ends the second run");
+        let killed = second_attempt
+            .killed
+            .expect("the drop kills the second run's child");
+        assert!(
+            killed >= second_attempt.grace_end,
+            "the second run's kill waits out its own grace: {second_attempt:?}"
+        );
+        let first_end = first_attempt.ended.expect("the first run's attempt ends");
+        assert!(
+            killed < first_end,
+            "the second run's kill comes while the first run's attempt, whose kill counts as sent, waits for its watcher to see the second child gone: {first_attempt:?} against {second_attempt:?}"
+        );
+        roles::await_gone(watched, "the drop reaps the second run's child");
+        roles::await_gone(watcher, "the first run's child is reaped behind its exit");
     }
 }

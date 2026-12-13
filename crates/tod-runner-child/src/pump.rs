@@ -34,7 +34,7 @@ struct State {
     /// The frame that `answer` accepted.
     reply: Option<Vec<u8>>,
     input: Option<ChildStdin>,
-    /// The child while the run holds it. An end attempt at work or the adapter's reaper thread holds it in its place.
+    /// The child while the run holds it. An end attempt at work or the reaper thread holds it in its place.
     child: Option<Child>,
     /// The deadline of the end attempt at work.
     ending: Option<Instant>,
@@ -45,6 +45,16 @@ struct State {
     /// Why the last end attempt left the child unreaped.
     unended: Option<PortError>,
     reaped: bool,
+    #[cfg(test)]
+    trace: Vec<Traced>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Traced {
+    pub(crate) grace_end: Instant,
+    pub(crate) killed: Option<Instant>,
+    pub(crate) ended: Option<Instant>,
 }
 
 impl State {
@@ -119,6 +129,19 @@ impl Run {
     #[cfg(test)]
     pub(crate) fn pid(&self) -> Option<u32> {
         self.lock().child.as_ref().map(Child::id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trace(&self) -> Vec<Traced> {
+        self.lock().trace.clone()
+    }
+
+    /// Seeds the end-attempt and kill counts to simulate a prior attempt.
+    #[cfg(test)]
+    pub(crate) fn preset(&self, attempts: u32, kills: u32) {
+        let mut state = self.lock();
+        state.attempts = attempts;
+        state.kills = kills;
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -237,16 +260,28 @@ impl Run {
             Duration::ZERO
         };
         state.attempts += 1;
-        let grace_end = Instant::now() + grace;
+        let begun = Instant::now();
+        let grace_end = begun + grace;
         let deadline = grace_end + reap_bound;
         state.ending = Some(deadline);
         state.unended = None;
         let kill = state.kills == 0;
+        #[cfg(test)]
+        state.trace.push(Traced {
+            grace_end,
+            killed: None,
+            ended: None,
+        });
         drop(state);
         let (killed, outcome) = child::end(&mut process, grace_end, deadline, kill);
         let mut state = self.lock();
+        #[cfg(test)]
+        if let Some(last) = state.trace.last_mut() {
+            last.killed = killed;
+            last.ended = Some(Instant::now());
+        }
         state.ending = None;
-        state.kills += u32::from(killed);
+        state.kills += u32::from(killed.is_some());
         self.changed.notify_all();
         let unended = match outcome {
             Outcome::Reaped => {
@@ -309,8 +344,6 @@ impl Run {
         }
     }
 
-    /// The drop and a failed start call `abandon` behind their end attempt, since no later call reaches their
-    /// run: a child that the run still holds goes to the reaper thread, with the kill where no attempt sent one.
     pub(crate) fn abandon(self: &Arc<Self>) {
         let mut state = self.lock();
         let kill = state.kills == 0;
@@ -404,7 +437,7 @@ mod tests {
     /// `BOUND` paced waits span 20 seconds, the cases' hang guard.
     const BOUND: u32 = 20_000;
 
-    /// A run whose child outlives its input's end: the test binary's `sleep` role, which reads no input.
+    /// A run whose child, the test binary's `sleep` role, keeps running after its input closes.
     fn lingering(grace: Duration) -> (Arc<Run>, u32) {
         let run = Run::start(&roles::launch("sleep", grace), reaper()).expect("the shell starts");
         let pid = run

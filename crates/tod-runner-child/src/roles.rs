@@ -24,6 +24,10 @@ pub(crate) fn launch(role: &str, grace: Duration) -> Launch {
         .expect("a grace inside the bound")
 }
 
+pub(crate) fn watching(pid: u32, grace: Duration) -> Launch {
+    launch("watch", grace).env(WATCHED, pid.to_string())
+}
+
 #[test]
 fn play() {
     let Some(role) = std::env::var_os(ROLE) else {
@@ -49,7 +53,6 @@ fn play() {
     std::process::exit(0);
 }
 
-/// The cases' hang guard: a call on a helper thread that outlasts it fails the case.
 pub(crate) const HANG_GUARD: Duration = Duration::from_secs(20);
 /// `BOUND` paced waits span `HANG_GUARD`.
 pub(crate) const BOUND: u32 = 20_000;
@@ -73,7 +76,7 @@ pub(crate) fn gone(pid: u32) -> bool {
         .expect("the lookup in /proc succeeds")
 }
 
-/// Paces until no process stands under `pid`, at most `BOUND` paces.
+/// Polling ends when `pid` disappears or after `BOUND` paced waits.
 #[track_caller]
 pub(crate) fn await_gone(pid: u32, what: &str) {
     for _ in 0..BOUND {

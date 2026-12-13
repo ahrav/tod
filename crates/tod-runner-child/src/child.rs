@@ -135,19 +135,18 @@ pub(crate) enum Outcome {
 
 /// `end` reads the child's status at `PACE` until it exits or `grace_end` passes, sends the kill where `kill`
 /// holds and the child still stands, then reads the status at `PACE` until `deadline`, which it judges ahead of
-/// each read behind the kill. A status wait that reports no such child sends no kill. The flag is whether this
-/// call sent the kill.
+/// each read behind the kill. A status wait that reports no such child sends no kill.
 pub(crate) fn end(
     child: &mut Child,
     grace_end: Instant,
     deadline: Instant,
     kill: bool,
-) -> (bool, Outcome) {
+) -> (Option<Instant>, Outcome) {
     loop {
         match status(child) {
-            Ok(Some(())) => return (false, Outcome::Reaped),
+            Ok(Some(())) => return (None, Outcome::Reaped),
             Ok(None) => {}
-            Err(error) => return (false, Outcome::Failed(error)),
+            Err(error) => return (None, Outcome::Failed(error)),
         }
         let now = Instant::now();
         if now >= grace_end {
@@ -155,22 +154,27 @@ pub(crate) fn end(
         }
         thread::sleep(PACE.min(grace_end - now));
     }
-    if kill && let Err(error) = child.kill() {
-        return match status(child) {
-            Ok(Some(())) => (false, Outcome::Reaped),
-            Ok(None) => (false, Outcome::Failed(error)),
-            Err(error) => (false, Outcome::Failed(error)),
-        };
-    }
+    let killed = if kill {
+        if let Err(error) = child.kill() {
+            return match status(child) {
+                Ok(Some(())) => (None, Outcome::Reaped),
+                Ok(None) => (None, Outcome::Failed(error)),
+                Err(error) => (None, Outcome::Failed(error)),
+            };
+        }
+        Some(Instant::now())
+    } else {
+        None
+    };
     loop {
         let now = Instant::now();
         if now >= deadline {
-            return (kill, Outcome::Late);
+            return (killed, Outcome::Late);
         }
         match status(child) {
-            Ok(Some(())) => return (kill, Outcome::Reaped),
+            Ok(Some(())) => return (killed, Outcome::Reaped),
             Ok(None) => thread::sleep(PACE.min(deadline - now)),
-            Err(error) => return (kill, Outcome::Failed(error)),
+            Err(error) => return (killed, Outcome::Failed(error)),
         }
     }
 }
@@ -298,7 +302,7 @@ mod tests {
                 .try_wait()
                 .expect("the collected status")
                 .expect("the child exited");
-            assert_eq!((killed, status.code(), status.signal()), expected);
+            assert_eq!((killed.is_some(), status.code(), status.signal()), expected);
             drop(held);
         }
     }
