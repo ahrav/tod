@@ -16,11 +16,9 @@ use tod_store_sqlite::SqliteStore;
 use crate::kill::{self, Child, Draws, Tally};
 use crate::seam::{self, Cut, Seam};
 use crate::shared::{
-    Case, Held, Ledger, Oracle, SPOOL, STORES, bundle, cursor, entropy, firsts, producer, register,
-    source, view, worker,
+    Case, HOUR, Held, Ledger, Oracle, SPOOL, STORES, bundle, cursor, entropy, firsts, producer,
+    register, source, view, worker,
 };
-
-const HOUR: u64 = 3_600_000;
 
 struct Plan {
     now: u64,
@@ -78,6 +76,22 @@ impl Plan {
             window,
         }
     }
+}
+
+fn rows_through(case: &Case, source: &SourceId, through: Position) -> i64 {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let path = case.spool.join(tod_intake_spool::FILE_NAME);
+    let connection =
+        rusqlite::Connection::open_with_flags(path, flags).expect("open the spool file");
+    let through = i64::try_from(through.get()).expect("a position below 2^63");
+    let sql = "SELECT count(*) FROM delivery WHERE source = ?1 AND position <= ?2";
+    let count = connection.query_row(
+        sql,
+        rusqlite::params![source.as_str().as_bytes(), through],
+        |row| row.get(0),
+    );
+    count.expect("count the rows at or below a position")
 }
 
 fn chunks_hold_new(list: &[Arrival], max: usize) -> bool {
@@ -143,9 +157,21 @@ enum Row {
     Ack,
 }
 
+impl Row {
+    const fn armed(self) -> (Cut, usize) {
+        match self {
+            Self::Read => (Cut::Read, 1),
+            Self::Put(put) => (Cut::Put, put),
+            Self::Commit => (Cut::Commit, 1),
+            Self::Ack => (Cut::Ack, 1),
+        }
+    }
+}
+
 struct Chunk {
     p0: Position,
     p1: Position,
+    taken: usize,
     new: Vec<Arrival>,
 }
 
@@ -167,6 +193,7 @@ struct Run<'a> {
     acked: Position,
     position: Position,
     version: u64,
+    checked_at: Option<Timestamp>,
     first_kills: BTreeSet<Cut>,
     windows: usize,
     returned: usize,
@@ -195,11 +222,13 @@ impl Run<'_> {
         Chunk {
             p0: self.position,
             p1: crate::shared::at(*last),
+            taken: taken.len(),
             new,
         }
     }
 
-    fn kill(&mut self, cut: Cut, ordinal: usize, chunk: &Chunk, row: Row) {
+    fn kill(&mut self, chunk: &Chunk, row: Row) {
+        let (cut, ordinal) = row.armed();
         let child = self.spawn(Some((cut, ordinal)));
         let site = format!("kernel {} at {} {ordinal}", self.ordinal, cut.name());
         assert_eq!(
@@ -208,7 +237,7 @@ impl Run<'_> {
             "{site}"
         );
         self.tally.reached += 1;
-        if self.first_kills.insert(cut) && self.windows < 4 {
+        if self.first_kills.insert(cut) {
             let deliveries = [(self.ci.clone(), self.plan.window[self.windows].clone())];
             let role = format!("window {}", self.windows);
             self.ledger
@@ -231,6 +260,11 @@ impl Run<'_> {
             self.acked
         };
         assert_eq!(self.spool.acked(ci), Ok(acked), "acked after {site}");
+        assert_eq!(
+            rows_through(self.case, ci, acked),
+            0,
+            "no row at or below acked after {site}"
+        );
         let batch = self
             .spool
             .read(ci, Position::START, usize::MAX)
@@ -254,6 +288,12 @@ impl Run<'_> {
             );
             let good = stored.checked_at.is_some() && stored.last_failure.is_none();
             assert!(good, "a good check and no failure after {site}");
+            let moved = (stored.checked_at >= self.checked_at, version > self.version);
+            assert_eq!(
+                moved,
+                (true, true),
+                "the commit moved the cursor after {site}"
+            );
             keys.extend(chunk.new.iter().map(|arrival| arrival.key().clone()));
         }
         let view = view(&self.records, &self.spool, &self.ledger);
@@ -268,7 +308,16 @@ impl Run<'_> {
             "the events after {site}"
         );
         let read = |hash: &ContentHash| self.blobs.get(self.compartment, hash).expect("a read");
-        if let Row::Put(puts) = row {
+        let puts = match row {
+            Row::Read => Some(0),
+            Row::Put(puts) => Some(puts),
+            Row::Commit | Row::Ack => None,
+        };
+        if let Some(puts) = puts {
+            for arrival in &chunk.new[puts..] {
+                let bytes = read(&ContentHash::of(arrival.payload()));
+                assert_eq!(bytes, None, "a payload not yet put after {site}");
+            }
             for arrival in &chunk.new[..puts] {
                 let bytes = read(&ContentHash::of(arrival.payload()));
                 assert_eq!(
@@ -302,7 +351,7 @@ impl Run<'_> {
                         "a new event after {site}"
                     );
                 }
-                if row == Row::Commit {
+                {
                     let bytes = read(&hash);
                     assert_eq!(
                         bytes.as_deref(),
@@ -314,6 +363,7 @@ impl Run<'_> {
             self.stored = keys;
             self.position = chunk.p1;
             self.version = version;
+            self.checked_at = stored.checked_at;
         }
         self.acked = acked;
         self.oracle.judge(&view, site);
@@ -324,18 +374,18 @@ impl Run<'_> {
         let site = format!("kernel {} with no cut", self.ordinal);
         let line = child.line(&site);
         child.finish(&site);
-        let counts: Vec<usize> = line
-            .strip_prefix("returned ")
-            .map(|rest| {
-                rest.split(' ')
-                    .filter_map(|part| part.parse().ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let [stored, duplicates] = counts[..] else {
+        let words: Vec<&str> = line.split(' ').collect();
+        let ["returned", stored, duplicates] = words[..] else {
             panic!("the kernel's answer after {site}: {line}");
         };
+        let count = |word: &str| -> usize { word.parse().expect("a count in the answer") };
+        let (stored, duplicates) = (count(stored), count(duplicates));
         assert_eq!(stored, chunk.new.len(), "the stored ids after {site}");
+        assert_eq!(
+            duplicates,
+            chunk.taken - stored,
+            "the duplicates after {site}"
+        );
         self.returned += duplicates;
         if chunk.p1 == chunk.p0 {
             assert_eq!(duplicates, 0, "an empty read returns no duplicate");
@@ -346,6 +396,7 @@ impl Run<'_> {
         }
     }
 }
+
 pub fn run(test: &str) {
     let seed = kill::seed();
     let plan = Plan::draw(seed);
@@ -387,6 +438,7 @@ pub fn run(test: &str) {
         acked,
         position: Position::START,
         version,
+        checked_at: None,
         first_kills: BTreeSet::new(),
         windows: 0,
         returned: 0,
@@ -401,14 +453,14 @@ pub fn run(test: &str) {
     run.oracle.judge(&first, "the first producer's end");
     for k in 0..chunks {
         let chunk = run.chunk();
-        run.kill(Cut::Read, 1, &chunk, Row::Read);
+        run.kill(&chunk, Row::Read);
         for put in 1..=chunk.new.len() {
-            run.kill(Cut::Put, put, &chunk, Row::Put(put));
+            run.kill(&chunk, Row::Put(put));
         }
         if k % 2 == 0 {
-            run.kill(Cut::Commit, 1, &chunk, Row::Commit);
+            run.kill(&chunk, Row::Commit);
         } else {
-            run.kill(Cut::Ack, 1, &chunk, Row::Ack);
+            run.kill(&chunk, Row::Ack);
         }
     }
     assert_eq!(
@@ -422,10 +474,11 @@ pub fn run(test: &str) {
         run.take(&chunk);
     }
     let last = run.chunk();
-    run.kill(Cut::Commit, 1, &last, Row::Commit);
+    run.kill(&last, Row::Commit);
     let empty = Chunk {
         p0: run.position,
         p1: run.position,
+        taken: 0,
         new: Vec::new(),
     };
     run.take(&empty);
@@ -440,6 +493,7 @@ pub fn run(test: &str) {
         run.returned <= plan.repeats,
         "the returned duplicates stay within the repeats"
     );
+    assert_eq!(run.returned, 0, "the returning kernels meet no repeat");
     let last = view(&run.records, &run.spool, &run.ledger);
     run.oracle.end(&last, "the case's end");
     run.oracle.close(&["i1_a", "i1_b", "end_intake"]);

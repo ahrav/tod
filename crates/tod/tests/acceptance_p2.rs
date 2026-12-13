@@ -35,14 +35,50 @@ mod bounds {
 
     use tod::stores;
     use tod_core::ports::blob_store::BlobStore;
-    use tod_core::ports::record_store::{Record, RecordStore};
-    use tod_core::records::{Key, Timestamp};
+    use tod_core::ports::intake::Arrival;
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{
+        CancelRule, CompartmentId, Key, Serves, Task, TaskId, Timestamp, Trigger, Wait,
+    };
     use tod_intake_spool::IntakeSpool;
     use tod_kernel::Kernel;
+    use tod_store_sqlite::SqliteStore;
 
     use crate::kill::{self, Draws};
     use crate::seam::{self, Seam};
-    use crate::shared::{Case, entropy, register, source, worker};
+    use crate::shared::{Case, HOUR, entropy, register, source, worker};
+
+    fn wait(
+        records: &SqliteStore,
+        arrival: &Arrival,
+        compartment: CompartmentId,
+        draw: u128,
+    ) -> TaskId {
+        let now = records.now().expect("the store's time");
+        let id = TaskId::mint(now, draw).expect("a task id");
+        let scope = compartment.scope();
+        let task = Task::new(id, Serves::Goal, scope, compartment, now);
+        let correlation = arrival
+            .correlation_id()
+            .expect("the arrival's correlation id");
+        let deadline = Timestamp::from_millis(now.as_millis() + HOUR);
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let wait = Wait::new(
+            correlation,
+            id,
+            trigger,
+            deadline,
+            rule,
+            scope,
+            compartment,
+            now,
+        );
+        let fixture = Transaction::new()
+            .put(Record::Task(task), Expect::Absent)
+            .put(Record::Wait(wait), Expect::Absent);
+        records.commit(fixture).expect("the fixture commit");
+        id
+    }
 
     #[test]
     fn the_largest_arrival_append_takes_is_taken_in_and_bound() {
@@ -52,7 +88,7 @@ mod bounds {
         let case = Case::new("bounds");
         let now = Timestamp::from_millis(draws.within(1_690_000_000_000, 1_790_000_000_000));
         let spool = Arc::new(IntakeSpool::create(&case.spool, now).expect("the spool is made"));
-        let ci = source("ci");
+        let ci = source(&"s".repeat(256));
         spool
             .append(&ci, &arrival)
             .expect("append takes the arrival");
@@ -60,6 +96,7 @@ mod bounds {
         let records = Arc::new(made.records);
         let blobs = Arc::new(made.blobs);
         let compartment = register(&records, &ci, u128::from(draws.next()));
+        let waiting = wait(&records, &arrival, compartment, u128::from(draws.next()));
         let seam = Seam::child(None);
         let ports = seam::ports(
             &seam,
@@ -80,11 +117,8 @@ mod bounds {
         let Some(Record::Event(stored)) = row.map(|row| row.into_record()) else {
             panic!("the event is stored");
         };
-        assert_eq!(
-            (stored.task, task.is_some()),
-            (task, true),
-            "the event is bound to its task"
-        );
+        assert_eq!(task, Some(waiting), "the binding names the waiting task");
+        assert_eq!(stored.task, task, "the event is bound to its task");
         let hash = stored.payload_hash;
         let payload = blobs
             .get(compartment, &hash)

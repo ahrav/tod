@@ -25,7 +25,8 @@ use crate::scratch::Scratch;
 
 pub const SPOOL: &str = "spool";
 pub const STORES: &str = "stores";
-pub const STALE_AFTER_MS: u64 = 3_600_000;
+pub const HOUR: u64 = 3_600_000;
+pub const STALE_AFTER_MS: u64 = HOUR;
 
 pub fn source(name: &str) -> SourceId {
     SourceId::new(name).expect("a valid source")
@@ -275,6 +276,7 @@ impl Oracle {
     }
 
     pub fn probe(&mut self, view: &View, source: &SourceId, answer: &IntakeHealth, site: &str) {
+        self.judge(view, site);
         self.take(i5_e(&view.snapshot, source, answer), site);
     }
 

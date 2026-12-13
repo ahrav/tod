@@ -18,12 +18,11 @@ use tod_store_sqlite::SqliteStore;
 use crate::kill::{self, Draws};
 use crate::seam::{self, Cut, Seam};
 use crate::shared::{
-    Case, Held, Ledger, Oracle, View, bundle, cursor, entropy, firsts, key, producer, register,
-    source, view, worker,
+    Case, HOUR, Held, Ledger, Oracle, View, bundle, cursor, entropy, firsts, key, producer,
+    register, source, view, worker,
 };
 
 const LARGE: usize = 1_000;
-const HOUR: u64 = 3_600_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Placement {
@@ -53,7 +52,7 @@ fn insert_after(draws: &mut Draws, list: &mut Vec<Arrival>, from: usize, arrival
 
 /// `largest` exercises `append` with `MAX_BODY_LEN` payload bytes, `MAX_SUBJECTS` subjects, and a 256-byte key
 /// in one arrival.
-pub fn largest(draws: &mut Draws, bound: bool) -> Arrival {
+pub fn largest(draws: &mut Draws, with_task: bool) -> Arrival {
     let stamp = Timestamp::from_millis(draws.within(1, 1 << 40));
     let mut text = String::from("\u{7}\u{e9}");
     while text.len() < 256 {
@@ -68,15 +67,16 @@ pub fn largest(draws: &mut Draws, bound: bool) -> Arrival {
         payload.extend_from_slice(&draws.next().to_le_bytes());
     }
     payload.truncate(MAX_BODY_LEN);
-    let kind = EventKind::new("bounds").expect("a valid kind");
-    let arrival = Arrival::new(key(&text), kind, subjects, payload);
-    if !bound {
+    let kind = EventKind::new(&"k".repeat(EventKind::MAX_LEN)).expect("a valid kind");
+    let correlation = CorrelationId::mint(stamp, id(draws)).expect("a correlation id");
+    let arrival =
+        Arrival::new(key(&text), kind, subjects, payload).with_correlation_id(correlation);
+    if !with_task {
         return arrival;
     }
-    let task = TaskId::mint(stamp, id(draws)).expect("a task id");
-    let correlation = CorrelationId::mint(stamp, id(draws)).expect("a correlation id");
-    arrival.with_task(task).with_correlation_id(correlation)
+    arrival.with_task(TaskId::mint(stamp, id(draws)).expect("a task id"))
 }
+
 impl Plan {
     fn draw(seed: u64) -> Self {
         use Placement::{AfterTheAck, InALaterRead, InTheRead};
@@ -100,12 +100,17 @@ impl Plan {
         let second = distinct - window - later;
         let early = draws.count(1, second - 1);
         let mut a0 = bundles[..window].to_vec();
-        let mut b0 = bundles[window + later..][..early].to_vec();
+        let b0 = bundles[window + later..][..early].to_vec();
         let mut a_tail = bundles[window..window + tail].to_vec();
         let mut a1 = bundles[window + tail..window + later].to_vec();
         let mut b1 = bundles[window + later + early..].to_vec();
         for placement in placements.iter().copied() {
-            let original = bundles[draws.count(0, window - 1)].clone();
+            let beside = placement == AfterTheAck && draws.next().is_multiple_of(2);
+            let original = if beside {
+                b0[draws.count(0, early - 1)].clone()
+            } else {
+                bundles[draws.count(0, window - 1)].clone()
+            };
             match placement {
                 InTheRead => {
                     let found = a0.iter().position(|arrival| *arrival == original);
@@ -113,13 +118,8 @@ impl Plan {
                     insert_after(&mut draws, &mut a0, from, &original);
                 }
                 InALaterRead => insert_after(&mut draws, &mut a_tail, 0, &original),
-                AfterTheAck if draws.next().is_multiple_of(2) => {
-                    insert_after(&mut draws, &mut a1, 0, &original);
-                }
-                AfterTheAck => {
-                    let original = b0[draws.count(0, early - 1)].clone();
-                    insert_after(&mut draws, &mut b1, 0, &original);
-                }
+                AfterTheAck if beside => insert_after(&mut draws, &mut b1, 0, &original),
+                AfterTheAck => insert_after(&mut draws, &mut a1, 0, &original),
             }
         }
         let first = a0.len();
@@ -128,7 +128,6 @@ impl Plan {
         let pending = a0.len() - first + a1.len();
         let third = draws.count(31, pending);
         let largest = largest(&mut draws, true);
-        b0.shrink_to_fit();
         Self {
             now,
             sources: [source("ci-alpha"), source("ci-beta")],
@@ -180,6 +179,7 @@ struct Burst {
     duplicates: usize,
     created: BTreeMap<(SourceId, DeliveryKey), u64>,
     handled: bool,
+    checked: [Option<u64>; 2],
 }
 
 impl Burst {
@@ -199,6 +199,7 @@ impl Burst {
         self.held.set(self.clock);
         let source = &self.plan.sources[side];
         let outcome = self.kernel.intake(source, max).expect("intake answers");
+        self.checked[side] = Some(self.clock);
         self.duplicates += outcome.duplicates;
         self.check(&format!("the call on {source:?} with max {max}"));
         for side in 0..2 {
@@ -262,6 +263,7 @@ impl Burst {
             self.duplicates, repeats,
             "the summed duplicates after {site}"
         );
+        self.watch.with(|_, oracle| oracle.judge(&view, site));
     }
 
     fn probe(&self, side: usize) {
@@ -292,6 +294,8 @@ impl Burst {
         let oldest = times.iter().min().map(|made| Timestamp::from_millis(*made));
         let found = (answer.state, answer.pending, answer.oldest_pending_at);
         assert_eq!(found, (state, times.len(), oldest), "{site}");
+        let checked = self.checked[side].map(Timestamp::from_millis);
+        assert_eq!(answer.checked_at, checked, "the last good check of {site}");
         self.watch
             .with(|_, oracle| oracle.probe(&view, source, &answer, &site));
     }
@@ -381,6 +385,7 @@ pub fn run(test: &str) {
         duplicates: 0,
         created: BTreeMap::new(),
         handled: false,
+        checked: [None; 2],
     };
     let first = burst.plan.first;
     assert_eq!(

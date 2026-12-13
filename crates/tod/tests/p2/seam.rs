@@ -154,8 +154,8 @@ impl RecordStore for SeamRecords {
         after: Option<EventId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        let inner = &self.inner;
-        inner.pending_events_by_correlation(correlation, after, limit)
+        self.inner
+            .pending_events_by_correlation(correlation, after, limit)
     }
 
     fn open_waits_of_task(
