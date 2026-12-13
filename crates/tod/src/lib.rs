@@ -1,6 +1,4 @@
-//! Four bench targets report a budget estimate for their measure. `bytes_per_event` and `hot_bytes` report the
-//! storage footprint of the fixed event mix.
-
+pub mod burst;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod footprint;
 pub mod mix;
@@ -8,10 +6,8 @@ pub mod mix;
 pub mod stores;
 
 /// Each bench target shares its measure's name.
-pub const BUDGETS: [(&str, f64); 4] = [
-    ("burst_intake", 32.0),
+pub const BUDGETS: [(&str, f64); 2] = [
     ("recovery_throughput", 32.0),
-    ("oldest_pending_age", 60.0),
     ("cost_per_accepted_report", 15.54),
 ];
 
@@ -81,7 +77,7 @@ pub fn measured_line(measure: &str, footprint: &Footprint) -> Option<String> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{BUDGETS, MEASURED, budget_line};
+    use super::{BUDGETS, MEASURED, budget_line, burst};
 
     #[test]
     fn budget_lines_match_decision_12() {
@@ -89,9 +85,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                r#"tod-measure {"measure": "burst_intake", "value": 32}"#,
                 r#"tod-measure {"measure": "recovery_throughput", "value": 32}"#,
-                r#"tod-measure {"measure": "oldest_pending_age", "value": 60}"#,
                 r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
             ]
             .map(|line| Some(line.to_owned()))
@@ -99,19 +93,20 @@ mod tests {
         for near_miss in [
             "unknown_measure",
             "",
-            "burst",
-            "burst_intakes",
-            "Burst_Intake",
-            "burst-intake",
+            "recovery",
+            "recovery_throughputs",
+            "Recovery_Throughput",
+            "recovery-throughput",
             "bytes_per_event",
             "hot_bytes",
+            "burst_intake",
+            "oldest_pending_age",
         ] {
             assert_eq!(budget_line(near_miss), None, "{near_miss:?} matched a row");
         }
     }
 
-    /// The manifest's `[[bench]]` tables name exactly the measures in `BUDGETS` and `MEASURED`, each with
-    /// `harness = false`, and `autobenches = false` makes those tables the whole set of bench targets.
+    /// With `autobenches = false`, the manifest's `[[bench]]` tables define the complete set of bench targets.
     #[test]
     fn each_measure_has_a_bench_target() {
         let manifest = include_str!("../Cargo.toml");
@@ -143,7 +138,8 @@ mod tests {
             let name = name
                 .expect("each bench target has a name")
                 .trim_matches('"');
-            let measured = MEASURED.contains(&name);
+            let footprint = MEASURED.contains(&name);
+            let read = burst::MEASURES.contains(&name);
             let required: BTreeSet<&str> = table
                 .iter()
                 .find_map(|line| {
@@ -161,11 +157,15 @@ mod tests {
                         .collect()
                 })
                 .unwrap_or_default();
-            let both: BTreeSet<&str> = ["store-sqlite", "blob-fs"].into();
-            let expected = if measured { both } else { BTreeSet::new() };
+            let expected: BTreeSet<&str> = match (footprint, read) {
+                (true, _) => ["store-sqlite", "blob-fs"].into(),
+                (_, true) => ["intake-spool", "store-sqlite", "blob-fs"].into(),
+                _ => BTreeSet::new(),
+            };
             assert_eq!(
                 required, expected,
-                "a measured bench target needs both store features, and a budget target needs none: {name}"
+                "a footprint target needs both store features, a burst target the spool's as well, and a \
+                 budget target none: {name}"
             );
             benches.push(name);
         }
@@ -173,7 +173,7 @@ mod tests {
             .iter()
             .find_map(|line| line.strip_prefix("default = "))
             .expect("the manifest names its default features");
-        for feature in ["store-sqlite", "blob-fs"] {
+        for feature in ["store-sqlite", "blob-fs", "intake-spool"] {
             assert!(
                 defaults.contains(&format!("\"{feature}\"")),
                 "the default features hold {feature}"
@@ -181,11 +181,18 @@ mod tests {
         }
         let mut expected: Vec<&str> = BUDGETS.map(|(name, _)| name).to_vec();
         expected.extend(MEASURED);
+        expected.extend(burst::MEASURES);
         benches.sort_unstable();
         expected.sort_unstable();
         assert_eq!(
             benches, expected,
             "the bench targets differ from the budget table and the measured names"
+        );
+        expected.dedup();
+        assert_eq!(
+            benches.len(),
+            expected.len(),
+            "a name stands twice among the budget rows and the measured names"
         );
     }
 }

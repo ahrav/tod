@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 autobenches = false
-description = "Tod's binary and library: the wiring of the two stores, the fixed event mix, the footprint it takes in, and the bench targets of the six measures."
+description = "Tod's binary and library: the wiring of the two stores, the fixed event mix, the footprint it takes in, the burst driver, and the bench targets of the six measures."
 
 [package.metadata.tod]
 layer = "bin"
@@ -12,6 +12,7 @@ layer = "bin"
 [[bench]]
 name = "burst_intake"
 harness = false
+required-features = ["intake-spool", "store-sqlite", "blob-fs"]
 
 [[bench]]
 name = "recovery_throughput"
@@ -20,6 +21,7 @@ harness = false
 [[bench]]
 name = "oldest_pending_age"
 harness = false
+required-features = ["intake-spool", "store-sqlite", "blob-fs"]
 
 [[bench]]
 name = "bytes_per_event"
@@ -36,16 +38,18 @@ name = "cost_per_accepted_report"
 harness = false
 
 [features]
-default = ["store-sqlite", "blob-fs"]
+default = ["store-sqlite", "blob-fs", "intake-spool"]
 store-sqlite = ["dep:tod-store-sqlite"]
 blob-fs = ["dep:tod-blob-fs"]
+intake-spool = ["dep:tod-intake-spool"]
 
 [dependencies]
 tod-core = { path = "../tod-core" }
+tod-kernel = { path = "../tod-kernel" }
+tod-intake-spool = { path = "../tod-intake-spool", optional = true }
 tod-store-sqlite = { path = "../tod-store-sqlite", optional = true }
 tod-blob-fs = { path = "../tod-blob-fs", optional = true }
 
 [dev-dependencies]
-tod-kernel = { path = "../tod-kernel" }
 # The row count of a compartment's file in `tests/mix.rs` reads it through a connection of the test's own.
 rusqlite.workspace = true
