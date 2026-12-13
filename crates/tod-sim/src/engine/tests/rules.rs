@@ -759,8 +759,8 @@ fn fired(report: &Report) -> Option<u64> {
     fired.map(|d| d.value)
 }
 
-#[test]
-fn a_holder_whose_token_the_store_does_not_hold_arms_no_episode_2() {
+/// Slot 0 registers its wait once, under its lease or, with `stale`, under that lease with the next token.
+fn registering_once(stale: bool) -> Scenario {
     let mut done = false;
     let role = holder(move |ctx, _, lease| {
         if done {
@@ -768,22 +768,35 @@ fn a_holder_whose_token_the_store_does_not_hold_arms_no_episode_2() {
         }
         done = true;
         let token = lease.token.successor().expect("a later token");
-        let stale = tod_core::verbs::Lease::new(lease.task, token, lease.expires_at);
+        let token = if stale { token } else { lease.token };
+        let held = tod_core::verbs::Lease::new(lease.task, token, lease.expires_at);
         let request = super::wait_request(ctx);
         let verb = Verb::RegisterWait(correlation());
-        let result = ctx.call(verb, Some(&stale), |kernel| {
-            kernel.register_wait(&stale, request)
+        let result = ctx.call(verb, Some(&held), |kernel| {
+            kernel.register_wait(&held, request)
         });
+        ctx.drop_lease();
         Some(taken(result.map(|_| ())))
     });
-    let scenario = Scenario {
+    let idle = script(|_| Ok(Did::Idle));
+    Scenario {
         profile: Profile {
             drawn_crashes: false,
             ..profile(&[2])
         },
-        ..scenario(vec![vec![pump(), role], vec![pump()]], one_arrival())
-    };
-    let report = run(scenario, CASE, 17, Oracle::On);
+        ..scenario(vec![vec![pump(), role], vec![idle]], one_arrival())
+    }
+}
+
+#[test]
+fn a_holder_whose_token_the_store_does_not_hold_arms_no_episode_2() {
+    let current = run(registering_once(false), CASE, 17, Oracle::Off);
+    assert_eq!(
+        fired(&current),
+        Some(2),
+        "the same call under the current lease fires the episode"
+    );
+    let report = run(registering_once(true), CASE, 17, Oracle::On);
     passed(&report);
     assert_eq!(fired(&report), None, "{}", report.line());
     assert_eq!(report.witnesses.get(witness::ROW_13_REGISTER_WAIT), None);

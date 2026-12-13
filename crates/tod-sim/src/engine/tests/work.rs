@@ -138,7 +138,11 @@ fn worker_seen(work: Work, unmet: Arc<AtomicBool>) -> Box<dyn Role> {
                         ctx.keep_lease(lease);
                         Ok(None)
                     }
-                    Err(error) => classify(&error, false).map(Some),
+                    Err(error) => {
+                        let stored = ctx.world().snapshot().task(task).map(|held| held.state);
+                        let moved = matches!(stored, Some(TaskState::Done | TaskState::Cancelled));
+                        classify(&error, moved).map(Some)
+                    }
                 }
             });
         }
@@ -608,7 +612,7 @@ fn episode_2_counts_row_13_for_request_effect_and_for_dispatch_under_its_own_nam
     ];
     for (digit, name) in [(3, names[1]), (4, names[2])] {
         let mut fired_laps = 0;
-        for lap in 0..16 {
+        for lap in 0..64 {
             let seed = seed_of(digit) + 64 * lap;
             let (report, states) = ended(working(vec![SENDS, GIVEN], &[2], false), seed);
             passed(&report);
