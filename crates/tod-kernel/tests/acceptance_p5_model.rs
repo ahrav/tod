@@ -878,11 +878,12 @@ mod acceptance {
                 else {
                     panic!("turn {at} is answered: {outcome:?}")
                 };
-                assert_eq!(
-                    got == StopReason::Refused,
-                    at == refused_at,
-                    "a refused answer is an answer"
-                );
+                let want = if at == refused_at {
+                    StopReason::Refused
+                } else {
+                    StopReason::End
+                };
+                assert_eq!(got, want, "turn {at} returns the port's stop reason");
                 let position = at as u64;
                 case.holds(
                     TraceLabel::Input,
@@ -1022,6 +1023,23 @@ mod acceptance {
             assert!(bytes.ends_with(&winner) && !bytes.ends_with(&lost));
             assert!(case.entry(TraceLabel::Output, position).is_some());
             assert_eq!(case.entry(TraceLabel::Input, position + 1), None);
+
+            // An output limit below the stand-in's 32-byte answer cuts it.
+            let mut short = case.policy.clone();
+            short.max_output = 8;
+            let cut = Case::new(short, ROOMY);
+            let handle = cut.handle();
+            let lease = handle.worker.lease(&cut.rig, cut.scope);
+            handle.kernel().begin_run(&lease, cut.run, &[]).unwrap();
+            let outcome = handle.call(&cut, &lease, &appends[0]).unwrap();
+            let ModelOutcome::Answered { output, stop, .. } = outcome else {
+                panic!("the cut turn is answered: {outcome:?}")
+            };
+            assert_eq!(
+                (output.len(), stop),
+                (8, StopReason::OutputLimit),
+                "an answer cut at the output limit returns that stop reason"
+            );
 
             let moved = Case::new(case.policy.clone(), ROOMY);
             let rig = &moved.rig;
