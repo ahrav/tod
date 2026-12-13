@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::entropy::Entropy;
 use tod_core::ports::model_access::{
     ModelAccess, ModelAnswer, ModelError, ModelRequest, Submitted,
 };
@@ -20,12 +21,13 @@ use tod_core::records::{
 use super::support::locked;
 
 /// Forwards every call to `inner`. It keeps the bytes of each put in call order, refuses the first put of the
-/// armed bytes, and refuses the first get after `fail_next_get`. Each refusal is counted and names its hash.
+/// armed bytes, refuses the first get after `fail_next_get`, and answers the first get after `lose_next_get`
+/// as an absent blob. Each refusal and each lost get is counted and names its hash.
 pub struct Blobs {
     inner: Arc<dyn BlobStore>,
     puts: Mutex<Vec<Vec<u8>>>,
     put_fault: Mutex<Option<(Vec<u8>, PortError)>>,
-    get_fault: Mutex<Option<PortError>>,
+    get_fault: Mutex<Option<Option<PortError>>>,
     refused: Mutex<Vec<ContentHash>>,
 }
 
@@ -50,10 +52,14 @@ impl Blobs {
     }
 
     pub fn fail_next_get(&self, error: PortError) {
-        *locked(&self.get_fault) = Some(error);
+        *locked(&self.get_fault) = Some(Some(error));
     }
 
-    /// The hash of each refused put or get, in order.
+    pub fn lose_next_get(&self) {
+        *locked(&self.get_fault) = Some(None);
+    }
+
+    /// The hash of each refused put, refused get or lost get, in order.
     pub fn refused(&self) -> Vec<ContentHash> {
         locked(&self.refused).clone()
     }
@@ -77,9 +83,9 @@ impl BlobStore for Blobs {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
-        if let Some(error) = locked(&self.get_fault).take() {
+        if let Some(fault) = locked(&self.get_fault).take() {
             locked(&self.refused).push(*hash);
-            return Err(error);
+            return fault.map_or(Ok(None), Err);
         }
         self.inner.get(compartment, hash)
     }
@@ -124,22 +130,63 @@ impl ModelAccess for Quotes {
     }
 }
 
+/// `Draws` forwards every draw to `inner` and counts the draws, so a case shows how many ids a verb minted.
+pub struct Draws {
+    inner: Arc<dyn Entropy>,
+    drawn: Mutex<usize>,
+}
+
+impl Draws {
+    pub fn over(inner: Arc<dyn Entropy>) -> Arc<Self> {
+        let drawn = Mutex::new(0);
+        Arc::new(Self { inner, drawn })
+    }
+
+    /// The count of draws taken through this wrapper.
+    pub fn drawn(&self) -> usize {
+        *locked(&self.drawn)
+    }
+}
+
+impl Entropy for Draws {
+    fn next_u128(&self) -> u128 {
+        *locked(&self.drawn) += 1;
+        self.inner.next_u128()
+    }
+}
+
 /// `LostReply` forwards every call to `inner`. After `lose_next`, the next commit that `inner` applies returns
-/// `CommitError::Unavailable`.
+/// `CommitError::Unavailable`. After `refuse_get_of`, the next `get` of the armed key returns the armed error.
 pub struct LostReply<S> {
     inner: Arc<S>,
     armed: Mutex<bool>,
     lost: Mutex<usize>,
+    get_fault: Mutex<Option<(Key, PortError)>>,
 }
 
 impl<S: RecordStore> LostReply<S> {
     pub fn over(inner: Arc<S>) -> Arc<Self> {
         let (armed, lost) = (Mutex::new(false), Mutex::new(0));
-        Arc::new(Self { inner, armed, lost })
+        let get_fault = Mutex::new(None);
+        Arc::new(Self {
+            inner,
+            armed,
+            lost,
+            get_fault,
+        })
     }
 
     pub fn lose_next(&self) {
         *locked(&self.armed) = true;
+    }
+
+    pub fn refuse_get_of(&self, key: Key, error: PortError) {
+        *locked(&self.get_fault) = Some((key, error));
+    }
+
+    /// `true` while a `get` armed by `refuse_get_of` has not fired.
+    pub fn get_armed(&self) -> bool {
+        locked(&self.get_fault).is_some()
     }
 
     /// `lost` counts applied commits for which `LostReply` returned `CommitError::Unavailable`.
@@ -154,6 +201,12 @@ impl<S: RecordStore> RecordStore for LostReply<S> {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        let mut armed = locked(&self.get_fault);
+        if armed.as_ref().is_some_and(|(chosen, _)| chosen == key) {
+            let (_, error) = armed.take().expect("an armed get fault");
+            return Err(error);
+        }
+        drop(armed);
         self.inner.get(key)
     }
 

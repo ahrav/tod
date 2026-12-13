@@ -1038,6 +1038,7 @@ mod tests {
         SpentAnswersUnknown,
         FirstCostAboveQuote,
         SharedHistory,
+        SubmitSpends,
         RefusesUnmarked,
         RefusesIrregular,
         RefusesFalling,
@@ -1055,6 +1056,9 @@ mod tests {
             if self.flaw == Flaw::SharedHistory && !self.seen.lock().unwrap().0.insert(correlation)
             {
                 return Ok(Submitted::Duplicate);
+            }
+            if self.flaw == Flaw::SubmitSpends {
+                self.seen.lock().unwrap().0.insert(correlation);
             }
             Ok(Submitted::New)
         }
@@ -1084,6 +1088,7 @@ mod tests {
                 | Flaw::SpentAnswersUnknown
                 | Flaw::FirstCostAboveQuote
                 | Flaw::SharedHistory
+                | Flaw::SubmitSpends
                 | Flaw::RefusesUnmarked
                 | Flaw::RefusesIrregular
                 | Flaw::RefusesFalling
@@ -1176,6 +1181,7 @@ mod tests {
             (Flaw::SpentAnswersUnknown, "rule 3"),
             (Flaw::FirstCostAboveQuote, "rule 2"),
             (Flaw::SharedHistory, "rule 4"),
+            (Flaw::SubmitSpends, "rule 2"),
         ] {
             for requests in [[&first, &second], [&second, &first]] {
                 let message = failure(flaw, requests);
@@ -1218,6 +1224,16 @@ mod tests {
             let message = payload.downcast::<String>().unwrap();
             assert!(message.contains(shape), "{flaw:?}: {message}");
         }
+        // With the eight-byte limit the stand-in's cost equals the quote, so one billionth more exceeds it.
+        let adapter = flawed(Flaw::FirstCostAboveQuote);
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            conformance_offsets(&adapter, &request, 1);
+        }))
+        .expect_err(
+            "the suite fails an answer of offsets out of shape that costs more than its quote",
+        );
+        let message = payload.downcast::<String>().unwrap();
+        assert!(message.contains("costs at most its quote"), "{message}");
         let empty = ModelRequest {
             prompt: b"",
             ..request
