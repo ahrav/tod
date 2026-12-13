@@ -1611,11 +1611,12 @@ mod acceptance {
             let kept = puts.clone();
             world.store.record_commits(move |transaction| {
                 let kinds = transaction.puts().iter().map(|put| put.record().kind());
-                kept.lock().unwrap().extend(kinds);
+                kept.lock().unwrap().push(kinds.collect::<Vec<_>>());
             });
             world.raise_cap();
             let swept = world.clean_task();
             let answers = every_verb(&world, swept);
+            let swept_commits = puts.lock().unwrap().len();
             let (rig, kernel) = (&world.rig, world.kernel());
             let lease = kernel.claim(swept).unwrap();
             let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
@@ -1713,12 +1714,33 @@ mod acceptance {
                 RecordKind::SourceCursor,
                 RecordKind::Spend,
                 RecordKind::TraceEntry,
-                RecordKind::Note,
             ];
             let puts = puts.lock().unwrap();
             assert!(!puts.is_empty());
-            for kind in puts.iter() {
-                assert!(allowed.contains(kind), "a verb puts a {kind:?}");
+            let commits: u64 = answers.iter().map(|answer| answer.commits).sum();
+            assert_eq!(
+                commits as usize, swept_commits,
+                "each commit of the sweep stands in a verb's answer"
+            );
+            let mut applied = puts.iter();
+            for answer in &answers {
+                let verb = answer.verb;
+                let calls = ["run_tool", "ask_person"].contains(&verb);
+                let own = applied.by_ref().take(answer.commits as usize);
+                let own: Vec<&RecordKind> = own.flatten().collect();
+                for kind in &own {
+                    let note = calls && **kind == RecordKind::Note;
+                    assert!(note || allowed.contains(kind), "{verb} puts a {kind:?}");
+                }
+                if calls {
+                    assert!(own.contains(&&RecordKind::Note), "{verb} puts its note");
+                }
+            }
+            for kind in applied.flatten() {
+                assert!(
+                    allowed.contains(kind),
+                    "a verb after the sweep puts a {kind:?}"
+                );
             }
         }
 
