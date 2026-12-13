@@ -18,7 +18,8 @@ The bench target `recovery_throughput` now runs the recovery driver, the public 
 2. 512 arrivals with no correlation id are pushed; `intake` stores 512 pending events, each of a delivery the
    driver pushed, and `bind` makes one task for each. The driver requires the intake's `recovery` source to hold
    no unread delivery before the call and to take arrivals from `push` alone during it; it reads the source once,
-   before the commit of step 1, and refuses a source that holds an unread delivery, acknowledging nothing.
+   before the commit of step 1, and refuses a source that holds an unread delivery, acknowledging nothing. During
+   the call only the driver acknowledges the source's deliveries, and both workers reach one store.
 3. The first worker claims 256 of the tasks, each claim granting the task it asked for with the successor of the
    initial fencing token, and makes a parking step for the first 128 of them: the task's event,
    read `Pending` and bound to the task just before the step, handled; one new wait whose deadline lies one day of
