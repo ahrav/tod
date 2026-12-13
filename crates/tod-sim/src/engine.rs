@@ -249,7 +249,7 @@ fn banner(case: &str, seed: u64) {
     #[cfg(not(test))]
     {
         use std::io::Write as _;
-        let _ = writeln!(std::io::stderr().lock(), "tod-sim: case {case} seed {seed}");
+        let _ = writeln!(std::io::stderr(), "tod-sim: case {case} seed {seed}");
     }
     #[cfg(test)]
     eprintln!("tod-sim: case {case} seed {seed}");

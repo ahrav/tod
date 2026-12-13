@@ -24,6 +24,7 @@ use crate::world::testing::{arrival, fixture, source, to};
 const CASE: &str = "engine::tests::case";
 
 mod oracle_regressions;
+mod source_text;
 
 #[path = "../../tests/support/nested_panic.rs"]
 mod nested;
