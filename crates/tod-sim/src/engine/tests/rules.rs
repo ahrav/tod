@@ -583,10 +583,14 @@ fn a_probe_is_judged_at_the_store_s_time_at_the_probe() {
 
 #[test]
 fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
+    use tod_core::port_error::PortErrorKind;
+    use tod_core::ports::intake::Intake;
+    use tod_core::records::Position;
+
     let mut nested_failures = 0;
     for seed in 0..64 {
-        let slot = || Arc::new(Mutex::new(None));
-        let (at_failure, behind_verb) = (slot(), slot());
+        let at_failure = Arc::new(Mutex::new(None));
+        let behind_verb = Arc::new(Mutex::new(None));
         let inside = Arc::new(AtomicBool::new(false));
         let (mark, failed, behind) = (
             Arc::clone(&inside),
@@ -600,7 +604,11 @@ fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
             });
             mark.store(false, Ordering::Relaxed);
             if hold(&failed, "failed").is_some() {
-                hold(&behind, "behind").get_or_insert_with(|| ctx.world().snapshot());
+                hold(&behind, "behind").get_or_insert_with(|| {
+                    let world = ctx.world();
+                    let read = world.host().intake().read(&source(0), Position::START, 1);
+                    (world.snapshot(), read.err().map(|error| error.kind()))
+                });
             }
             Ok(if polled.is_ok() {
                 Did::Acted
@@ -614,6 +622,8 @@ fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
                 return Ok(Did::Idle);
             }
             *hold(&sink, "failed") = Some(ctx.world().snapshot());
+            // Only an adapter read consumes this fault; snapshots leave it armed.
+            ctx.world().host().intake().fail_next_reads(&source(0), 1);
             Err(Failure {
                 id: FailureId::UnclassifiedError,
                 detail: "the nested step's failure".to_owned(),
@@ -626,11 +636,17 @@ fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
         nested_failures += 1;
         let id = report.failure.map(|failure| failure.id);
         assert_eq!(id, Some(FailureId::UnclassifiedError), "seed {seed}");
-        let behind = hold(&behind_verb, "behind").clone();
+        let (behind, read_error) = hold(&behind_verb, "behind")
+            .clone()
+            .expect("the outer verb returned after the nested failure");
         assert_eq!(
-            behind,
-            Some(held),
+            behind, held,
             "seed {seed}: the world behind the outer verb is the world at the failure"
+        );
+        assert_eq!(
+            read_error,
+            Some(PortErrorKind::Unavailable),
+            "seed {seed}: the outer call consumed the adapter's next read fault"
         );
     }
     assert!(nested_failures > 0, "some seed nests the failing step");

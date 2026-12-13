@@ -12,9 +12,8 @@ use crate::ports::{Call, Grant, Keys, Method, Outcome, Port, SlotId, hold};
 use crate::report::{Counts, Oracle, Report, Word};
 use crate::scenarios::{Push, Scenario};
 
-/// `Held` stores each source's stored and acknowledged lengths and the counts of stored events and tasks.
 struct Held {
-    positions: BTreeMap<SourceId, (usize, usize)>,
+    positions: BTreeMap<SourceId, (usize, usize, usize)>,
     events: usize,
     tasks: usize,
 }
@@ -31,7 +30,7 @@ fn held(snapshot: &Snapshot) -> Held {
     let positions = snapshot
         .sources()
         .iter()
-        .map(|(source, log)| (source.clone(), (log.stored, log.acked)));
+        .map(|(source, log)| (source.clone(), (log.stored, log.acked, log.pushed.len())));
     Held {
         positions: positions.collect(),
         events: snapshot.events().count(),
@@ -122,9 +121,9 @@ fn recount(log: &[Seen]) -> Counts {
             Seen::Snapshot(now) => {
                 let before = last.replace(now);
                 let Some(before) = before else { continue };
-                for (source, (stored, acked)) in &now.positions {
-                    let (was_stored, was_acked) = before.positions[source];
-                    if *stored > was_stored {
+                for (source, (stored, acked, pushed)) in &now.positions {
+                    let (was_stored, was_acked, _) = before.positions[source];
+                    if *stored > was_stored && stored <= pushed {
                         add(witness::ROW_1_STORED);
                     }
                     if *acked > was_acked {
@@ -141,6 +140,31 @@ fn recount(log: &[Seen]) -> Counts {
         }
     }
     counts
+}
+
+#[test]
+fn recount_counts_a_stored_advance_onto_the_last_push_but_not_past_it() {
+    use tod_core::predicates::SourceLog;
+    use tod_core::records::DeliveryKey;
+
+    let snapshot = |stored| {
+        let pushes = vec![DeliveryKey::new("k0").expect("a valid key")];
+        let source = SourceLog::new(super::source(0), pushes, stored, 0);
+        Seen::Snapshot(held(&Snapshot::new(
+            crate::engine::STORE_START,
+            [],
+            [source],
+            [],
+        )))
+    };
+    for (position, expected) in [(1, Some(&1)), (2, None)] {
+        let counts = recount(&[snapshot(0), snapshot(position)]);
+        assert_eq!(
+            counts.get(witness::ROW_1_STORED),
+            expected,
+            "position {position}"
+        );
+    }
 }
 
 /// `late` holds `k0` ready at once and five more arrivals once the store holds a task.

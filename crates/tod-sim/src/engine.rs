@@ -286,7 +286,7 @@ pub(crate) type TestGrant = Box<dyn Fn(SlotId, &Call, Grant) + Send + Sync>;
 
 /// A unit test's view of the stored instants that a call of the fault phase hands the fault plan.
 #[cfg(test)]
-pub(crate) type TestInstants = Box<dyn Fn(&[Timestamp]) + Send + Sync>;
+pub(crate) type TestTimestamps = Box<dyn Fn(&[Timestamp]) + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct Hooks {
@@ -297,7 +297,7 @@ pub(crate) struct Hooks {
     #[cfg(test)]
     pub(crate) grant: Option<TestGrant>,
     #[cfg(test)]
-    pub(crate) instants: Option<TestInstants>,
+    pub(crate) instants: Option<TestTimestamps>,
     /// The answer of episode 2's claim, in place of the kernel's.
     #[cfg(test)]
     pub(crate) ordered_claim: Option<tod_kernel::KernelError>,
@@ -449,11 +449,11 @@ pub(crate) fn execute(
     if let Some(handle) = &run.hooks.run {
         *hold(handle, "the test's run handle") = Arc::downgrade(&run);
     }
-    let driven = std::panic::catch_unwind(AssertUnwindSafe(|| {
+    let driven = capture_panic(|| {
         // If `eprintln!` fails to write the banner to stderr, the report records `FailureId::Panic`.
         eprintln!("tod-sim: case {case} seed {seed}");
         run.drive(slots, streams.workloads, words);
-    }));
+    });
     if let Err(payload) = driven {
         let detail = panic_text(payload);
         let id = if detail == DEAD_SLOT_PANIC {
@@ -467,6 +467,10 @@ pub(crate) fn execute(
     let weak = Arc::downgrade(&run);
     drop(run);
     (report, weak)
+}
+
+pub(crate) fn capture_panic<T>(run: impl FnOnce() -> T) -> Result<T, Box<dyn Any + Send>> {
+    std::panic::catch_unwind(AssertUnwindSafe(run))
 }
 
 impl Run {
