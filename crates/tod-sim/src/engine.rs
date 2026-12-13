@@ -129,6 +129,8 @@ struct Core {
     /// The liveness round in progress: the applied commits at its start, and whether the last completed round
     /// changed a record version, `None` before one completed.
     round: (u64, Option<bool>),
+    /// `local` counts `Clock::now` and `Entropy::next_u128` calls through wrappers for both live and dead slots.
+    local: u32,
 }
 
 impl Core {
@@ -312,6 +314,7 @@ pub(crate) fn execute(
         effects: 0,
         changes: 0,
         round: (0, None),
+        local: 0,
     };
     let run = Arc::new(Run {
         core: Mutex::new(core),
@@ -408,6 +411,11 @@ impl Run {
     pub(crate) fn calls(&self) -> u32 {
         let core = self.core();
         core.spent[0].saturating_add(core.spent[1])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_calls(&self) -> u32 {
+        self.core().local
     }
 
     /// The port calls of the phase, with each role step of the phase that acted with no port call.
@@ -1278,6 +1286,19 @@ impl Engine for Run {
             stale,
         };
         core.flights.insert(slot, flight);
+    }
+
+    fn local(&self, _slot: SlotId) -> bool {
+        let within = {
+            let mut core = self.core();
+            let within = core.local < crate::liveness::LOCAL_BOUND;
+            core.local = core.local.saturating_add(u32::from(within));
+            within
+        };
+        if !within {
+            crate::liveness::fail_local(self);
+        }
+        within
     }
 
     fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>) {

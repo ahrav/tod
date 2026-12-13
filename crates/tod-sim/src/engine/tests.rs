@@ -2560,3 +2560,95 @@ fn a_commit_that_moves_the_stored_position_past_the_last_push_counts_no_row_1() 
         );
     }
 }
+
+/// A role step that calls slot 0's wrapped clock, or its wrapped entropy port, 100,000 times inside an `intake`
+/// mark, far above the run's bound of 1,200 clock and entropy calls, through wrappers over the run's engine.
+fn local_loop(entropy: bool, cell: Arc<Mutex<std::sync::Weak<super::Run>>>) -> Box<dyn Role> {
+    let mut done = false;
+    script(move |ctx| {
+        if done {
+            return Ok(Did::Idle);
+        }
+        done = true;
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let looped = ctx.call(Verb::Intake(source(0)), None, |_| {
+            for _ in 0..100_000 {
+                if entropy {
+                    let _ = ports.entropy.next_u128();
+                } else {
+                    let _ = ports.clock.now();
+                }
+            }
+            Ok(())
+        });
+        taken(looped).map(|_| Did::Acted)
+    })
+}
+
+/// A verb that calls the clock, or the entropy port, in a loop ends its run at the bound of 1,200 such calls
+/// with `liveness-bound`, with the oracle on and off, and the run frees its adapters.
+#[test]
+fn a_verb_that_calls_the_clock_or_the_entropy_port_in_a_loop_ends_its_run_at_the_bound() {
+    for entropy in [false, true] {
+        for oracle in [Oracle::On, Oracle::Off] {
+            let (hooks, cell) = run_handle();
+            let role = local_loop(entropy, cell);
+            let (report, weak) = execute(
+                scenario(vec![vec![role]], Vec::new()),
+                CASE,
+                0,
+                oracle,
+                hooks,
+            );
+            let at = format!("entropy {entropy}, oracle {oracle:?}: {}", report.line());
+            let failure = report.failure.as_ref().expect(&at);
+            assert_eq!(
+                failure.id,
+                FailureId::LivenessBound,
+                "{at}: {}",
+                failure.detail
+            );
+            assert!(
+                failure
+                    .detail
+                    .contains("its bound of 1200 clock and entropy calls"),
+                "{at}: {}",
+                failure.detail
+            );
+            assert!(weak.upgrade().is_none(), "{at}: the run frees its adapters");
+        }
+    }
+}
+
+/// The kernel's own clock and entropy calls of an `intake` that stores one event go through the slot's wrappers
+/// and the world's watch to the engine's count.
+#[test]
+fn the_kernels_clock_and_entropy_calls_reach_the_engines_count() {
+    let (hooks, cell) = run_handle();
+    let counted = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&counted);
+    let role = script(move |ctx| {
+        if hold(&seen, "counted").is_some() {
+            return Ok(Did::Idle);
+        }
+        let run = hold(&cell, "the run's handle").upgrade();
+        let run = run.expect("the run stands while its step runs");
+        let before = run.local_calls();
+        let polled = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        let after = run.local_calls();
+        drop(run);
+        *hold(&seen, "counted") = Some((before, after));
+        taken(polled.map(|_| ())).map(|_| Did::Acted)
+    });
+    let mut scenario = scenario(vec![vec![role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    let (report, _) = execute(scenario, CASE, 0, Oracle::Off, hooks);
+    passed(&report);
+    let (before, after) = hold(&counted, "counted").expect("the step ran");
+    assert!(
+        after > before,
+        "the intake's calls counted: {before} to {after}"
+    );
+}
