@@ -2,7 +2,7 @@
 //! slot's workload stream.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use OperationState::{Confirmed, Dispatched, Intended};
 use TaskState::Running;
@@ -16,7 +16,7 @@ use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::KernelError;
 
 use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destination, request};
-use crate::ports::Verb;
+use crate::ports::{Verb, hold};
 use crate::report::{Failure, Word};
 use crate::roles::{
     Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb, task_of,
@@ -346,7 +346,14 @@ pub struct Run {
     pub plan: Arc<TaskPlan>,
     /// The rows, by plan ordinal and row, that this slot requested again.
     again: BTreeSet<(usize, usize)>,
+    sending: Sending,
 }
+
+/// The operations of planned-cancel tasks whose `dispatch` a slot holds in flight. The run roles of one
+/// scenario share one set.
+pub(crate) type Sending = Arc<Mutex<BTreeSet<OperationId>>>;
+
+const SENDING: &str = "the dispatches in flight";
 
 /// The lease's task with its plan ordinal, where the slot holds a lease value on a planned task.
 struct Held {
@@ -357,10 +364,11 @@ struct Held {
 
 impl Run {
     #[must_use]
-    pub const fn new(plan: Arc<TaskPlan>) -> Self {
+    pub const fn new(plan: Arc<TaskPlan>, sending: Sending) -> Self {
         Self {
             plan,
             again: BTreeSet::new(),
+            sending,
         }
     }
 
@@ -471,7 +479,9 @@ impl Run {
         })
     }
 
-    /// While the write is held, `dispatch` skips the operation if the plan cancels its task.
+    /// While the write is held, `dispatch` skips the operation if the plan cancels its task. It skips such an
+    /// operation also while a slot's `dispatch` of it is in flight, and holds the operation's id in `sending`
+    /// across its own fenced call.
     fn dispatch(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
         let Some(held) = self.held(ctx) else {
             return Ok(Did::Idle);
@@ -485,10 +495,11 @@ impl Run {
             };
             let open = matches!(operation.state, Intended | Dispatched);
             let written = receipt_of(&held.view, operation).is_some();
+            let in_flight = || hold(&self.sending, SENDING).contains(&operation.id);
             let key = Attempt("dispatch", held.at, row);
             if open
                 && Self::handled(&held, row)
-                && !(planned.cancelled && written)
+                && !(planned.cancelled && (written || in_flight()))
                 && !ctx.tried(key)
             {
                 candidates.push((row, (key, operation.id)));
@@ -498,9 +509,13 @@ impl Run {
             return Ok(Did::Idle);
         };
         attempt(ctx, key, |ctx| {
+            if planned.cancelled {
+                hold(&self.sending, SENDING).insert(operation);
+            }
             let sent = fenced(ctx, Verb::Dispatch(operation), |kernel, lease| {
                 kernel.dispatch(lease, operation)
             });
+            hold(&self.sending, SENDING).remove(&operation);
             let error = sent.and_then(Result::err);
             error.map(|error| classify(&error, false)).transpose()
         })
@@ -564,13 +579,145 @@ impl Role for Run {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use super::*;
     use crate::plan_tasks::PlanTask;
-    use crate::ports::{Grant, Method, Outcome};
+    use crate::ports::scripted::{Scripted, Seen};
+    use crate::ports::{Grant, Method, Outcome, SlotId};
     use crate::roles::faults::grant_delivery;
-    use crate::roles::fixture::{planned, step_and_dispatch};
-    use crate::world::testing::{A, rig};
+    use crate::roles::fixture::{another, before_calls, past, planned, step_and_dispatch, step_to};
+    use crate::world::World;
+    use crate::world::testing::{A, B, Rig, rig};
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::predicates::ExpectedWork;
+
+    /// A plan of one goal-serving task with one effect row at the first destination, which the plan cancels.
+    fn cancelled_plan(closing: Closing, expected: ExpectedWork) -> Arc<TaskPlan> {
+        Arc::new(TaskPlan {
+            tasks: vec![PlanTask {
+                finding: None,
+                rows: vec![RowPlan::Effect(0)],
+                cancelled: true,
+            }],
+            closing,
+            expected,
+            slots: 2,
+            findings: 0,
+        })
+    }
+
+    /// One entry of a script: a port method, and what runs ahead of the slot's next call of that method with
+    /// the engine and the call's ordinal among the slot's port calls.
+    type Ahead = (Method, Box<dyn FnOnce(&Scripted, u32) + Send>);
+
+    /// Runs the entries of `entries`, in order, each ahead of the next port call of `slot` of its method.
+    fn script(rig: &Rig, slot: SlotId, entries: Vec<Ahead>) {
+        let entries = Arc::new(Mutex::new(VecDeque::from(entries)));
+        let first = before_calls(rig, slot);
+        for nth in first..first + 48 {
+            let (engine, entries) = (Arc::downgrade(&rig.engine), Arc::clone(&entries));
+            rig.engine.nest(slot, nth, move || {
+                let engine = engine.upgrade().expect("the rig is running");
+                let seen = engine.seen();
+                let Some(Seen::Before(_, call)) = seen.last() else {
+                    panic!("a nested step runs ahead of a port call");
+                };
+                let mut left = hold(&entries, "the script");
+                let due = left.front().is_some_and(|entry| entry.0 == call.method);
+                let entry = if due { left.pop_front() } else { None };
+                drop(left);
+                if let Some((_, act)) = entry {
+                    act(&engine, nth);
+                }
+            });
+        }
+    }
+
+    /// The entry that grants `slot`'s next `method` call `ApplyAndFail`.
+    fn lose(slot: SlotId, method: Method) -> Ahead {
+        let grant = move |engine: &Scripted, nth| engine.grant(slot, nth, Grant::ApplyAndFail);
+        (method, Box::new(grant))
+    }
+
+    fn stored(world: &World, id: OperationId) -> Operation {
+        let Some(Record::Operation(held)) = world.read(&Key::Operation(id)) else {
+            panic!("the stored operation");
+        };
+        held
+    }
+
+    /// The schedule of the short round's C15. The outer holder's first `dispatch` applies its mark and answers
+    /// `Unavailable`, so the operation stands `Dispatched` with no write. Ahead of the destination lookup of
+    /// its second `dispatch`, the other slot takes the task over and takes its run step's `dispatch`, whose
+    /// first delivery loses its answer.
+    #[test]
+    fn a_nested_dispatch_leaves_a_planned_cancel_write_to_the_closing_verb() {
+        for (closing, counter) in [
+            (Closing::RecordReceipt, witness::ROW_4_RECORD_RECEIPT),
+            (Closing::Reconcile, witness::ROW_4_RECONCILE),
+        ] {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut outer = rig.slot(A, 0);
+            let (planned, task) = another(&rig, &mut outer, "t0r0", 0);
+            let expected = ExpectedWork::new(vec![planned]);
+            let plan = cancelled_plan(closing, expected.clone());
+            let sending = Sending::default();
+            let mut first = Run::new(Arc::clone(&plan), Arc::clone(&sending));
+            let second = Run::new(Arc::clone(&plan), sending);
+            assert_eq!(claim(&mut outer, &expected), Ok(Did::Acted));
+            let expiry = outer.lease().expect("a lease").expires_at;
+            let id = step_to(&rig, &mut outer, task, &expected.tasks[0].rows[0]);
+            let nested = Arc::new(Mutex::new((rig.slot(B, 0), second, None)));
+            let (inner, clock, work) = (Arc::clone(&nested), Arc::clone(&world), expected);
+            let takeover = move |_: &Scripted, _| {
+                let mut inner = hold(&inner, "the nested slot");
+                let (slot, run, did) = &mut *inner;
+                clock.move_store(past(expiry));
+                assert_eq!(claim(slot, &work), Ok(Did::Acted));
+                assert_eq!(slot.lease().map(|lease| lease.task), Some(task));
+                *did = Some(run.dispatch(slot));
+            };
+            script(
+                &rig,
+                A,
+                vec![
+                    lose(A, Method::Commit),
+                    (Method::Lookup, Box::new(takeover)),
+                ],
+            );
+            script(&rig, B, vec![lose(B, Method::Deliver)]);
+            assert_eq!(first.dispatch(&mut outer), Ok(Did::Acted));
+            let marked = stored(&world, id);
+            assert_eq!(marked.state, Dispatched, "{closing:?}: the mark applied");
+            assert!(!world.holds_write(&marked), "{closing:?}: no send yet");
+            assert_eq!(first.dispatch(&mut outer), Ok(Did::Acted));
+            let mut inner = hold(&nested, "the nested slot");
+            let (slot, run, did) = &mut *inner;
+            assert_ne!(
+                stored(&world, id).state,
+                Confirmed,
+                "{closing:?}: the outer dispatch confirmed a nested slot's write ahead of the cancel"
+            );
+            assert_eq!(*did, Some(Ok(Did::Idle)), "{closing:?}: in flight");
+            assert_eq!(run.dispatch(slot), Ok(Did::Acted), "{closing:?}");
+            let mut host = Host::new(plan);
+            assert_eq!(host.cancel(slot), Ok(Did::Acted), "{closing:?}");
+            let state = world.task(task).map(|held| held.state);
+            assert_eq!(state, Some(TaskState::Cancelled), "{closing:?}");
+            let held = stored(&world, id);
+            assert_eq!(held.state, OperationState::Unknown, "{closing:?}");
+            assert!(world.holds_write(&held), "{closing:?}: a held write");
+            assert_eq!(host.receipt(slot), Ok(Did::Acted), "{closing:?}");
+            let closed = stored(&world, id);
+            let receipt = receipt_of(&world.snapshot(), &closed);
+            assert!(receipt.is_some(), "{closing:?}");
+            assert_eq!((closed.state, &closed.receipt), (Confirmed, &receipt));
+            assert_eq!(slot.counters().get(counter), Some(&1), "{closing:?}");
+            rig.engine.release();
+        }
+    }
 
     #[test]
     fn row4_counts_only_confirmed_with_the_held_receipt() {
@@ -612,17 +759,7 @@ mod tests {
                         store.commit(put).unwrap();
                     }
                 });
-                let mut host = Host::new(Arc::new(TaskPlan {
-                    tasks: vec![PlanTask {
-                        finding: None,
-                        rows: vec![RowPlan::Effect(0)],
-                        cancelled: true,
-                    }],
-                    closing,
-                    expected,
-                    slots: 2,
-                    findings: 0,
-                }));
+                let mut host = Host::new(cancelled_plan(closing, expected));
                 assert_eq!(host.receipt(&mut slot), Ok(Did::Acted));
                 assert_eq!(
                     slot.counters().get(counter).copied().unwrap_or(0),

@@ -25,8 +25,13 @@ the count and the chosen ordinal, as the role core's rules give; the kinds of th
   `Cancelled`. A `deliver` that a dead slot's wrapper refused never reached the adapter and does not count.
 - Once the cancelled task reads `Cancelled`: for each of its operations with a held write that is not
   `Confirmed`, the plan's closing verb, enabled until the operation reads `Confirmed`. No other host call closes
-  such an operation, and the run step dispatches an operation of a task that the plan cancels only while its
-  write is not held, so row 4's witness stands.
+  such an operation. The run step dispatches an operation of a task that the plan cancels only while its write
+  is not held and no slot's `dispatch` of it is in flight: the run roles of one scenario share a set of
+  operation ids, a `dispatch` of such an operation holds its id in the set from ahead of its fenced call until
+  the call returns, and the selection skips an id that the set holds. A run step's `dispatch` then confirms no
+  write that a lost answer left held, so such a write of a cancelled task waits for the closing verb and row
+  4's witness stands for it. A first send whose answer arrives confirms its own write, and row 4 counts
+  nothing there.
 
 **The run step** does one enabled thing of:
 

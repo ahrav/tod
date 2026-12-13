@@ -8,7 +8,7 @@ use crate::plan_tasks::{DESTINATIONS, Shape, TaskPlan, destination, source};
 use crate::report::{Case, Oracle, Report};
 use crate::roles::Role;
 use crate::roles::intake::Pump;
-use crate::roles::tasks::{Host, Run};
+use crate::roles::tasks::{Host, Run, Sending};
 use crate::scenarios::Scenario;
 use crate::world::{Fixture, FixtureSource};
 
@@ -31,12 +31,14 @@ pub const I2_SHAPE: Shape = Shape {
 /// The scenario of `plan`: each slot loops the pump, host and run steps over one source and two destinations.
 fn scenario(plan: &TaskPlan, profile: Profile) -> Scenario {
     let plan = Arc::new(plan.clone());
+    let sending = Sending::default();
     let slot = |_| -> Vec<Box<dyn Role>> {
         let pump = Pump {
             batch: 1..=3,
             hold: Box::new(|_| false),
         };
-        let (host, run) = (Host::new(Arc::clone(&plan)), Run::new(Arc::clone(&plan)));
+        let host = Host::new(Arc::clone(&plan));
+        let run = Run::new(Arc::clone(&plan), Arc::clone(&sending));
         vec![Box::new(pump), Box::new(host), Box::new(run)]
     };
     let source = FixtureSource {

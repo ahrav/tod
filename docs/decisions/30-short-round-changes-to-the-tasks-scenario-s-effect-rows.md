@@ -11,3 +11,13 @@ returns a failed report of the case at its seed, with the failure id `panic` and
 runner prints the failure text with both replay commands and the binary exits with status 1. A payload other
 than text is leaked, as the engine's handler leaks it, since its destructor could panic outside the capture.
 The engine's `text`, which reads a payload's text, is `pub(crate)` for this use.
+
+**A planned-cancel operation in flight.** This amends `30-the-host-and-run-steps-of-the-tasks-scenario.md`,
+whose sentence on row 4's witness is corrected in place. The run step's selection read the step's own snapshot
+alone. A slot nested inside another slot's `dispatch` could send the same operation, lose the answer and leave
+a write that the outer call's lookup confirmed ahead of the cancel, and no closing verb then reached row 4 for
+that operation. The run roles of one scenario now share one set of operation ids, built with the scenario. A
+`dispatch` of an operation whose task the plan cancels holds the id in the set from ahead of its fenced call
+until the call returns, whatever the call answers, and the selection skips such an operation while the set
+holds its id. The set adds no draw to a slot's stream, and both oracle settings read it alike. An operation
+that stands `Dispatched` with no held write and no `dispatch` in flight stays a candidate.
