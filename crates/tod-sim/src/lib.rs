@@ -2,8 +2,9 @@
 //! `Ports` value. For each fallible port call of a live slot, the wrappers take a grant from one engine.
 //! `ports` holds the wrappers, the engine trait and the lock helper `hold`; `report` holds the trace of a run's
 //! decisions, its digest, the report line, the failure text, the case type, `run_case` and `sweep`; `seed` holds
-//! `below`, a draw below a bound. `limbo` holds the LIMBO benchmark harness and `score` the score line that its
-//! graded cases print.
+//! `below`, a draw below a bound. `limbo` holds the LIMBO benchmark harness and `pm_week` the PM-Bench
+//! baseline's harness; both read `score`, which holds the score line and the kernel fixture, and the `score`
+//! case of each harness prints its line.
 
 #![forbid(unsafe_code)]
 
@@ -16,6 +17,7 @@ pub mod liveness;
 pub mod plan;
 pub mod plan_tasks;
 pub mod plan_waits;
+pub mod pm_week;
 pub mod ports;
 pub mod report;
 #[cfg(test)]
