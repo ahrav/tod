@@ -2,9 +2,6 @@
 //! path (`claim`, `reconcile_task`, `wake_context`, `submit`), or relays at most one request of the run under
 //! the worker's lease, acting as the lease's task. Each pass judges time by one reading of the store's clock at
 //! its top.
-//!
-//! Across passes, the worker retains the phase, lease, run id, deadline, unknown-submit count for the wake, and
-//! page key and the pages left of the scan for each source.
 
 use std::cell::Cell;
 use std::fmt;
@@ -145,7 +142,8 @@ pub struct Worker {
     kernel: Kernel,
     runner: Arc<dyn Runner>,
     sources: Vec<(SourceId, Option<(Key, usize)>)>,
-    retry: inbox::Retries,
+    due_after: Option<(Timestamp, Key)>,
+    completion_after: Option<(CorrelationId, tod_core::records::EventId)>,
     limits: RunLimits,
     phase: Phase,
     held: Cell<Option<CorrelationId>>,
@@ -192,7 +190,8 @@ impl Worker {
             kernel: Kernel::new(ports, worker),
             runner,
             sources: sources.map(|source| (source, None)).collect(),
-            retry: inbox::Retries::new(),
+            due_after: None,
+            completion_after: None,
             limits,
             phase: Phase::Seeking,
             held: Cell::new(None),
@@ -316,10 +315,7 @@ impl Worker {
         if seq > u64::from(self.limits.turns) {
             return Err(EndCause::TurnCap);
         }
-        let (reply, turn, then) = match relay::relay(&self.kernel, lease, request) {
-            relay::Relayed::Answer { reply, turn, then } => (reply, turn, then),
-            relay::Relayed::End(cause) => return Err(cause),
-        };
+        let relay::Answer { reply, turn, then } = relay::relay(&self.kernel, lease, request)?;
         let answered = self.runner.answer(run, seq, reply);
         if let Some(cause) = then {
             return Err(cause);

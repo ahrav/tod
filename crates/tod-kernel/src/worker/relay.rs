@@ -9,19 +9,10 @@ use tod_core::verbs::{EffectRequest, Lease, StepEnd, WaitRequest};
 use super::{EndCause, RequestKind, Turn};
 use crate::{Kernel, KernelError};
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a relayed answer lives for one pass on the stack and is matched at once"
-)]
-pub(super) enum Relayed {
-    /// A successful `Park` or `Finish` commit ends the run after the reply.
-    Answer {
-        reply: RunReply,
-        turn: Turn,
-        then: Option<EndCause>,
-    },
-    /// The run ends unanswered.
-    End(EndCause),
+pub(super) struct Answer {
+    pub reply: RunReply,
+    pub turn: Turn,
+    pub then: Option<EndCause>,
 }
 
 enum Refused {
@@ -29,12 +20,11 @@ enum Refused {
     ByVerb(KernelError),
 }
 
-enum Mapped {
-    End(EndCause),
-    Refuse(RunRefusal),
-}
-
-pub(super) fn relay(kernel: &Kernel, lease: &Lease, request: RunRequest) -> Relayed {
+pub(super) fn relay(
+    kernel: &Kernel,
+    lease: &Lease,
+    request: RunRequest,
+) -> Result<Answer, EndCause> {
     let task = lease.task;
     let mut turn = Turn {
         request: kind_of(&request),
@@ -67,25 +57,20 @@ pub(super) fn relay(kernel: &Kernel, lease: &Lease, request: RunRequest) -> Rela
             Err(Refused::ByRelay(RunRefusal::Invalid))
         }
     };
-    match answered {
-        Ok(reply) => Relayed::Answer { reply, turn, then },
-        Err(Refused::ByRelay(refusal)) => refused(refusal, turn),
-        Err(Refused::ByVerb(error)) => match map(&error, then.is_some()) {
-            Mapped::End(cause) => Relayed::End(cause),
-            Mapped::Refuse(refusal) => {
-                turn.refused = Some(error);
-                refused(refusal, turn)
-            }
-        },
-    }
-}
-
-const fn refused(refusal: RunRefusal, turn: Turn) -> Relayed {
-    Relayed::Answer {
+    let refusal = match answered {
+        Ok(reply) => return Ok(Answer { reply, turn, then }),
+        Err(Refused::ByRelay(refusal)) => refusal,
+        Err(Refused::ByVerb(error)) => {
+            let refusal = map(&error, then.is_some())?;
+            turn.refused = Some(error);
+            refusal
+        }
+    };
+    Ok(Answer {
         reply: RunReply::Refused(refusal),
         turn,
         then: None,
-    }
+    })
 }
 
 fn verb<T>(result: Result<T, KernelError>) -> Result<T, Refused> {
@@ -184,17 +169,15 @@ fn served(record: Record) -> RunReply {
     clippy::wildcard_enum_match_arm,
     clippy::match_wildcard_for_single_variants
 )]
-const fn map(error: &KernelError, settling: bool) -> Mapped {
+const fn map(error: &KernelError, settling: bool) -> Result<RunRefusal, EndCause> {
     match error {
-        KernelError::LeaseLost | KernelError::NotLeased => Mapped::End(EndCause::LeaseLost),
-        KernelError::TaskCancelled => Mapped::End(EndCause::Cancelled),
-        KernelError::Unavailable if settling => Mapped::End(EndCause::Unsettled),
-        KernelError::Denied(_) => Mapped::Refuse(RunRefusal::Denied),
-        KernelError::WrongTask => Mapped::Refuse(RunRefusal::WrongTask),
-        KernelError::Contended => Mapped::Refuse(RunRefusal::Busy),
-        KernelError::OutcomeUnknown | KernelError::Unavailable => {
-            Mapped::Refuse(RunRefusal::OutcomeUnknown)
-        }
+        KernelError::LeaseLost | KernelError::NotLeased => Err(EndCause::LeaseLost),
+        KernelError::TaskCancelled => Err(EndCause::Cancelled),
+        KernelError::Unavailable if settling => Err(EndCause::Unsettled),
+        KernelError::Denied(_) => Ok(RunRefusal::Denied),
+        KernelError::WrongTask => Ok(RunRefusal::WrongTask),
+        KernelError::Contended => Ok(RunRefusal::Busy),
+        KernelError::OutcomeUnknown | KernelError::Unavailable => Ok(RunRefusal::OutcomeUnknown),
         KernelError::NotBuilt
         | KernelError::LeaseHeld
         | KernelError::SourceUnreadable
@@ -206,6 +189,6 @@ const fn map(error: &KernelError, settling: bool) -> Mapped {
         | KernelError::TooLarge
         | KernelError::OutOfRange
         | KernelError::Unproven(_)
-        | KernelError::Trace(_) => Mapped::Refuse(RunRefusal::Invalid),
+        | KernelError::Trace(_) => Ok(RunRefusal::Invalid),
     }
 }

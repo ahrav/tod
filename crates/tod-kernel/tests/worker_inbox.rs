@@ -4,11 +4,15 @@ use std::sync::{Arc, Mutex};
 use support::{Hooked, Rig, STALE_AFTER_MS, START, arrival, locked, peer_put, wait_on};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::{Batch, Intake};
-use tod_core::ports::record_store::{PageLimit, Record};
+use tod_core::ports::record_store::{
+    CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
+    Transaction, Versioned,
+};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CompartmentId, Key, Position, Scope, SourceCursor, SourceId, Timestamp, WaitState,
+    CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, Key, Position, Scope,
+    SourceCursor, SourceId, TaskId, Timestamp, WaitState,
 };
 use tod_core::verbs::Settlement;
 use tod_kernel::{RunLimits, Worker};
@@ -54,6 +58,41 @@ fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
 }
 
 struct FailedAck(Arc<dyn Intake>);
+
+struct KeyFault {
+    store: Arc<dyn RecordStore>,
+    blocked: Mutex<Vec<Key>>,
+    faults: Mutex<usize>,
+}
+
+macro_rules! forward {
+    ($(fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {$(fn $name(&self, $($arg:$ty),*) -> $ret { self.store.$name($($arg),*) })*};
+}
+
+impl RecordStore for KeyFault {
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        if locked(&self.blocked).contains(key) {
+            *locked(&self.faults) += 1;
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "key unavailable",
+            ))
+        } else {
+            self.store.get(key)
+        }
+    }
+    forward! {
+        fn now() -> Result<Timestamp, PortError>;
+        fn scan(kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
+        fn event_by_delivery(delivery: &DeliveryId) -> Result<Option<Versioned>, PortError>;
+        fn pending_event_summary(source: &SourceId) -> Result<PendingSummary, PortError>;
+        fn pending_events_by_correlation(id: CorrelationId, after: Option<EventId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn open_waits_of_task(task: TaskId, after: Option<CorrelationId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn records_with(index: &IndexEntry, after: Option<&Key>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn records_due(index: DueIndex, through: Timestamp, after: Option<&(Timestamp, Key)>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
+        fn commit(tx: Transaction) -> Result<(), CommitError>;
+    }
+}
 
 impl Intake for FailedAck {
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
@@ -115,9 +154,7 @@ fn full_pages_after_one_failed_count_revisit_the_paused_event() {
     assert!(rig.event(first).task.is_some());
 }
 
-#[test]
-fn failed_offer_outside_due_lookup_retries_before_timeout() {
-    let rig = Rig::new();
+fn hidden_completion(rig: &Rig) -> (SourceId, CorrelationId, EventId, TaskId) {
     let lease = rig.leased_task("waiting");
     let other = rig.leased_task("other");
     let id = rig.correlation();
@@ -131,7 +168,7 @@ fn failed_offer_outside_due_lookup_retries_before_timeout() {
                 .with_task(other.task),
         );
     }
-    let side = source(&rig, "side");
+    let side = source(rig, "side");
     rig.ports.clock().set(Timestamp::from_millis(START + 1));
     rig.ports.intake().push(
         &side,
@@ -139,7 +176,14 @@ fn failed_offer_outside_due_lookup_retries_before_timeout() {
             .with_task(lease.task)
             .with_correlation_id(id),
     );
-    rig.kernel.intake(&side, 1).unwrap();
+    let event = rig.kernel.intake(&side, 1).unwrap().stored[0];
+    (side, id, event, other.task)
+}
+
+#[test]
+fn failed_offer_outside_due_lookup_retries_before_timeout() {
+    let rig = Rig::new();
+    let (side, id, _, _) = hidden_completion(&rig);
     rig.ports.clock().set(Timestamp::from_millis(START + 2));
     rig.ports.intake().push(&side, arrival("second-page"));
     rig.kernel.intake(&side, 1).unwrap();
@@ -170,4 +214,136 @@ fn failed_offer_outside_due_lookup_retries_before_timeout() {
         (next.offered, next.settled, rig.wait(id).state),
         (1, 1, WaitState::Completed)
     );
+}
+
+#[test]
+fn repeated_completion_fault_leaves_other_work_running() {
+    for fail_bind in [false, true] {
+        let rig = Rig::new();
+        let (side, id, completion, cancelled) = hidden_completion(&rig);
+        let independent = rig.leased_task("independent");
+        let due = rig.correlation();
+        rig.kernel
+            .register_wait(&independent, wait_on(due, START + 1))
+            .unwrap();
+        rig.ports
+            .record_store()
+            .set(Timestamp::from_millis(START + 1));
+        rig.kernel.cancel_task(cancelled).unwrap();
+        let mut ports = rig.worker_ports().0;
+        let store = Arc::new(KeyFault {
+            store: ports.record_store.clone(),
+            blocked: Mutex::default(),
+            faults: Mutex::default(),
+        });
+        ports.record_store = store.clone();
+        let mut worker = worker(ports, vec![side.clone()]);
+        let mut later = vec![];
+        for (n, arrival) in [
+            arrival("ordinary"),
+            arrival("cancelled").with_task(cancelled),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rig.ports
+                .clock()
+                .set(Timestamp::from_millis(START + 2 + n as u64));
+            rig.ports.intake().push(&side, arrival);
+            later.push(rig.kernel.intake(&side, 1).unwrap().stored[0]);
+        }
+        let key = if fail_bind {
+            Key::Event(completion)
+        } else {
+            Key::Wait(id)
+        };
+        locked(&store.blocked).push(key);
+        for _ in 1..=8 {
+            worker.take_in();
+            assert_eq!(rig.wait(id).state, WaitState::Open);
+        }
+        assert!(*locked(&store.faults) > 1);
+        assert!(rig.event(later[0]).task.is_some());
+        assert_eq!(rig.event(later[1]).status, EventStatus::Handled);
+        assert_eq!(rig.wait(due).state, WaitState::TimedOut);
+        locked(&store.blocked).clear();
+        for _ in 0..4 {
+            worker.take_in();
+        }
+        assert_eq!(rig.wait(id).state, WaitState::Completed);
+    }
+}
+
+#[test]
+fn fresh_worker_finishes_a_correlation_walk_before_timing_out() {
+    for matches in [true, false] {
+        let rig = Rig::new();
+        let (_, id, completion, other) = hidden_completion(&rig);
+        if !matches {
+            let mut row = rig.event(completion);
+            row.task = Some(other);
+            rig.put(Record::Event(row));
+        }
+        let mut worker = worker(rig.worker_ports().0, vec![]);
+        assert_eq!(worker.take_in().settled, 0);
+        assert_eq!(rig.wait(id).state, WaitState::Open);
+        assert_eq!(worker.take_in().settled, 1);
+        assert_eq!(
+            rig.wait(id).state,
+            if matches {
+                WaitState::Completed
+            } else {
+                WaitState::TimedOut
+            }
+        );
+    }
+}
+
+#[test]
+fn observed_completion_behind_the_correlation_cursor_invalidates_the_walk() {
+    let rig = Rig::new();
+    let (side, id, high, wrong_task) = hidden_completion(&rig);
+    let mut high = rig.event(high);
+    let owner = high.task.unwrap();
+    high.task = Some(wrong_task);
+    rig.put(Record::Event(high));
+    let first = rig
+        .worker_store()
+        .pending_events_by_correlation(id, None, PageLimit::MAX)
+        .unwrap();
+    let Record::Event(mut low) = first[0].record().clone() else {
+        panic!("pending event")
+    };
+    let earlier = low.id;
+    let store = Hooked::over(rig.worker_store());
+    let mut ports = rig.ports.worker().ports();
+    ports.record_store = store.clone();
+    let mut worker = worker(ports, vec![side.clone()]);
+    store.fail_read_of(
+        IndexEntry::PendingSource(side.clone()),
+        PortErrorKind::Unavailable,
+    );
+    assert_eq!(worker.take_in().settled, 0);
+    low.task = Some(owner);
+    low.delivery_id = DeliveryId::new(side.clone(), low.delivery_id.key().clone());
+    rig.put(Record::Event(low));
+    let wait = Record::Wait(rig.wait(id));
+    let conflicts: Vec<_> = (0..8).map(|_| peer_put(&rig, wait.clone())).collect();
+    let hooks = store.clone();
+    store.before_get(Key::Wait(id), move || {
+        for conflict in conflicts {
+            hooks.before_commit(conflict);
+        }
+    });
+    assert_eq!(worker.take_in().settled, 0);
+    assert_eq!(store.ran().before_commit, 8);
+    for _ in 0..4 {
+        store.fail_read_of(
+            IndexEntry::PendingSource(side.clone()),
+            PortErrorKind::Unavailable,
+        );
+        worker.take_in();
+    }
+    assert_eq!(rig.wait(id).state, WaitState::Completed);
+    assert_eq!(rig.event(earlier).status, EventStatus::Handled);
 }

@@ -5,7 +5,7 @@ use tod_core::ports::record_store::{
     Expect, IndexEntry, PageLimit, Record, TRANSACTION_BOUND, Transaction,
 };
 use tod_core::records::{
-    CorrelationId, Event, EventStatus, Key, Task, TaskId, TaskState, Wait, WaitState,
+    CorrelationId, Event, EventId, EventStatus, Key, Task, TaskId, TaskState, Wait, WaitState,
 };
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, ToolRequest, WaitRequest};
 
@@ -16,10 +16,11 @@ use crate::{Kernel, KernelError, Plan, advances, unavailable, unpack};
 mod finish;
 mod wake;
 
-/// How far `completion_of` reads a correlation id's pending events: one page of `PageLimit::MAX`, or every
-/// page to the end.
-pub(crate) enum Reach {
+/// `OnePage` reads from the start, `Resume` advances a caller's cursor by one page, and `ToEnd`
+/// walks the index until a match or the end. A full unmatched `Resume` page leaves a continuation.
+pub(crate) enum Reach<'a> {
     OnePage,
+    Resume(&'a mut Option<EventId>),
     ToEnd,
 }
 
@@ -420,18 +421,21 @@ impl Kernel {
     pub(crate) fn completion_of(
         &self,
         wait: &Wait,
-        reach: Reach,
+        mut reach: Reach<'_>,
     ) -> Result<Option<(Event, u64)>, KernelError> {
         let store = &self.ports.record_store;
         let mut candidate = None;
         self.attempt(|| {
-            let mut after = None;
+            let mut after = match &reach {
+                Reach::Resume(cursor) => **cursor,
+                _ => None,
+            };
             loop {
                 let first_page = after.is_none();
                 let page = store
                     .pending_events_by_correlation(wait.correlation_id, after, PageLimit::MAX)
                     .map_err(unavailable)?;
-                let last = matches!(reach, Reach::OnePage) || page.len() < PageLimit::MAX.get();
+                let short = page.len() < PageLimit::MAX.get();
                 let mut found = None;
                 for row in page {
                     let (event, version) = unpack::<Event>(row)?;
@@ -443,13 +447,16 @@ impl Kernel {
                 }
                 if let Some((event, version)) = found {
                     let witness = Some((event.id, version));
-                    if first_page || candidate == witness {
+                    if first_page || matches!(reach, Reach::Resume(_)) || candidate == witness {
                         return Ok(Plan::Done(Some((event, version))));
                     }
                     candidate = witness;
                     return Ok(Plan::Retry);
                 }
-                if last {
+                if let Reach::Resume(cursor) = &mut reach {
+                    **cursor = if short { None } else { after };
+                }
+                if short || !matches!(reach, Reach::ToEnd) {
                     return Ok(Plan::Done(None));
                 }
             }
@@ -483,6 +490,7 @@ impl Kernel {
             .map(|(outcome, _)| outcome)
     }
 
+    /// Returns `(outcome, true)` when this settlement committed a new event binding.
     pub(crate) fn settle_event(
         &self,
         correlation_id: CorrelationId,

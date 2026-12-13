@@ -20,6 +20,7 @@ impl Kernel {
         self.bind_event(event).map(|(task, _)| task)
     }
 
+    /// Returns `(task, true)` only when this call committed the event's binding.
     pub(crate) fn bind_event(&self, event: EventId) -> Result<(Option<TaskId>, bool), KernelError> {
         self.attempt(|| {
             let (mut stored, version) = self.fetch::<Event>(Key::Event(event))?;
