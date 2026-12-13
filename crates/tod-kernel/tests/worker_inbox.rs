@@ -12,9 +12,9 @@ use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     CompartmentId, CorrelationId, DeliveryId, DeliveryKey, EventId, EventStatus, Key, Position,
-    Scope, SourceCursor, SourceId, TaskId, Timestamp, WaitState, WorkerId,
+    Scope, SourceCursor, SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
-use tod_core::verbs::Settlement;
+use tod_core::verbs::{Settlement, Step, StepEnd};
 use tod_kernel::{RunLimits, TakeIn, Worker};
 
 fn worker(ports: Ports, sources: Vec<SourceId>) -> Worker {
@@ -824,6 +824,92 @@ fn a_deferred_wait_releases_the_due_slot_while_its_offer_keeps_failing() {
         rig.wait(due).state,
         WaitState::TimedOut,
         "the third walk reads past the deferred wait and times out the wait behind it"
+    );
+}
+
+#[test]
+fn a_deferred_id_is_offered_the_completion_its_search_finds() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("waiting");
+    let other = rig.leased_task("other");
+    let id = rig.correlation();
+    let park = Step::new(vec![], vec![wait_on(id, START)], vec![], StepEnd::Park);
+    rig.kernel.commit_step(&lease, park).unwrap();
+    let side = source(&rig, "side");
+    let wrong = arrival("wrong")
+        .with_correlation_id(id)
+        .with_task(other.task);
+    rig.ports.intake().push(&side, wrong);
+    let wrong = rig.kernel.intake(&side, 1).unwrap().stored[0];
+    let hooked = Hooked::over(rig.worker_store());
+    let store = Arc::new(KeyFault {
+        store: hooked.clone(),
+        blocked: Mutex::new(vec![Key::Event(wrong)]),
+        faults: Mutex::default(),
+    });
+    let mut ports = rig.ports.worker().ports();
+    ports.record_store = store.clone();
+    let limits = RunLimits::new(200, 600_000, PageLimit::new(2).unwrap());
+    let runner = Arc::new(InMemoryRunner::default());
+    let mut worker = Worker::new(ports, runner, vec![side], limits).unwrap();
+    let mut faults = 0;
+    let mut fired = |pass: usize| {
+        let before = std::mem::replace(&mut faults, *locked(&store.faults));
+        assert!(
+            faults > before,
+            "pass {pass}: the read of the other task's event failed"
+        );
+    };
+    for pass in 1..=3 {
+        assert_eq!(
+            worker.take_in(),
+            TakeIn::default(),
+            "pass {pass}: a deferred id whose search finds no completion gets no timeout"
+        );
+        fired(pass);
+        assert_eq!(rig.wait(id).state, WaitState::Open, "pass {pass}");
+    }
+
+    rig.ports.clock().set(Timestamp::from_millis(START + 1));
+    let taken = rig.take_in(arrival("taken").with_correlation_id(id));
+    let mut rebound = rig.event(taken);
+    rebound.task = Some(other.task);
+    hooked.before_get(Key::Event(taken), peer_put(&rig, Record::Event(rebound)));
+    let took = worker.take_in();
+    fired(4);
+    assert_eq!(
+        hooked.ran().before_get,
+        1,
+        "a peer bound the found event to the other task ahead of its offer"
+    );
+    assert_eq!(
+        (took.offered, took.settled),
+        (1, 0),
+        "the offer is refused, and the deferred id gets no timeout behind it"
+    );
+    assert_eq!(rig.wait(id).state, WaitState::Open);
+
+    rig.ports.clock().set(Timestamp::from_millis(START + 2));
+    let right = rig.take_in(arrival("right").with_correlation_id(id));
+    let took = worker.take_in();
+    fired(5);
+    assert_eq!(
+        (took.offered, took.bound, took.settled),
+        (1, 1, 1),
+        "the due walk offers the completion of a source the worker does not list"
+    );
+    assert_eq!(rig.wait(id).state, WaitState::Completed);
+    let completion = rig.event(right);
+    assert_eq!(
+        (completion.status, completion.task),
+        (EventStatus::Handled, Some(lease.task))
+    );
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Pending);
+    let unread = rig.event(wrong);
+    assert_eq!(
+        (unread.status, unread.task),
+        (EventStatus::Pending, Some(other.task)),
+        "the other task's event stands as stored"
     );
 }
 

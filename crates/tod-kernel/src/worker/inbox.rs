@@ -81,14 +81,15 @@ impl Worker {
                         self.completion_after = Some((id, next));
                         return Ok(());
                     }
-                    Ok(hit) if !skip => {
+                    Ok(hit) => {
                         let result = hit.map(|(e, _)| {
                             settle(&self.kernel, id, Settlement::Completion(e.id), done)
                         });
-                        if matches!(
+                        let unmatched = matches!(
                             result,
                             None | Some(Err(NotFound(_) | NotCorrelated | WrongTask))
-                        ) {
+                        );
+                        if unmatched && !skip {
                             let _ = settle(&self.kernel, id, Settlement::Timeout, done);
                         }
                     }
