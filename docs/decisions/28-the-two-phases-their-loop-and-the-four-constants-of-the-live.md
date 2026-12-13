@@ -8,9 +8,13 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   each crashed slot is refilled. A round takes each slot in slot order and runs its role steps until one idles;
   before each step the engine pushes the arrivals that are ready, as it does inside every `before`. A round that
   applied a commit with at least one put starts another round; a guard-only commit spends its call and starts none
-  (`28-what-counts-as-liveness-progress.md` gives the round's rule). After a round whose count of written commits
-  did not move, a round whose only commits were guard-only among them, the engine pushes each held arrival whose
-  condition holds (the closing sweep); a push made at any point of the round, before a step, inside a `before` or
+  (`28-what-counts-as-liveness-progress.md` gives the round's rule). A round in which a role step returned
+  `Did::Acted` starts another round too, whatever it changed. This departs from issue 28's loop rule, which reads
+  record versions alone: a step can enable an earlier slot through state the engine does not observe, such as a
+  flag two roles share, and that slot would stand runnable at the verdict (C4 of pull request 129's third round;
+  the case `a_round_in_which_a_role_acted_starts_another_in_either_slot_order`). After a round in which no role
+  acted, the engine pushes each held arrival whose condition holds (the closing sweep); a push made at any point
+  of the round, before a step, inside a `before` or
   by the closing sweep, read as a move of the world's count of pushes, starts another round. Where none was made
   and a task that is neither `Done` nor `Cancelled` stores a lease expiry, or an `Open`
   wait a deadline, at or after the store's time, the store clock moves one millisecond past the nearest that

@@ -93,6 +93,7 @@ pub(crate) fn run(engine: &Run) {
     loop {
         let pushed = engine.world().pushed();
         engine.begin_round(last);
+        let mut acted = false;
         for at in 0..engine.slots() {
             loop {
                 engine.push_ready();
@@ -103,11 +104,13 @@ pub(crate) fn run(engine: &Run) {
                 if did == Did::Idle {
                     break;
                 }
+                acted = true;
             }
         }
         let (changed, _) = engine.round();
         last = Some(changed);
-        if changed {
+        // A step that acted may have enabled an earlier slot through state the engine does not observe.
+        if changed || acted {
             continue;
         }
         engine.push_ready();

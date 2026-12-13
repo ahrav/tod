@@ -446,3 +446,62 @@ fn a_wait_due_at_the_clock_s_reach_is_settled_by_its_timeout_at_the_deadline() {
         }
     }
 }
+
+/// One slot's pump rests until a flag is set; the other slot's role sets the flag at its first step of the
+/// liveness phase, with no port call, and reports that it acted. The engine observes no record version, push or
+/// clock move in that round. With the pump in the earlier slot the round's own steps leave it runnable, and the
+/// next round, which the acting step starts, drains the arrival. Both slot orders end with the delivery stored
+/// and acknowledged and the run passed, with the oracle on and off.
+#[test]
+fn a_round_in_which_a_role_acted_starts_another_in_either_slot_order() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for pump_first in [true, false] {
+        for oracle in [Oracle::On, Oracle::Off] {
+            let at = format!("pump first {pump_first}, {oracle:?}");
+            let (hooks, cell) = run_handle();
+            let released = Arc::new(AtomicBool::new(false));
+            let (flag, held) = (Arc::clone(&released), Arc::clone(&released));
+            let pump: Box<dyn Role> = Box::new(Pump {
+                batch: 1..=1,
+                hold: Box::new(move |_| !held.load(Ordering::Relaxed)),
+            });
+            let ends: Arc<Mutex<Option<(usize, u64, u64)>>> = Arc::default();
+            let seen = Arc::clone(&ends);
+            let release = script(move |ctx| {
+                if ctx.phase() == Phase::Fault {
+                    return Ok(Did::Idle);
+                }
+                let run = hold(&cell, "run").upgrade().unwrap();
+                let stored = match run.world.read(&Key::SourceCursor(source(0))) {
+                    Some(Record::SourceCursor(cursor)) => cursor.position.get(),
+                    _ => 0,
+                };
+                let acked = run.world.host().intake().acked(&source(0)).get();
+                let events = run.world.host().record_store().scan(RecordKind::Event);
+                *hold(&seen, "ends") = Some((events.expect("a read").len(), stored, acked));
+                Ok(if flag.swap(true, Ordering::Relaxed) {
+                    Did::Idle
+                } else {
+                    Did::Acted
+                })
+            });
+            let (pumping, releasing) = if pump_first { (0, 1) } else { (1, 0) };
+            let mut slots: Vec<Vec<Box<dyn Role>>> = vec![Vec::new(), Vec::new()];
+            slots[pumping].push(pump);
+            slots[releasing].push(release);
+            let (report, _) = execute(scenario(slots, one_arrival()), CASE, 0, oracle, hooks);
+            assert_eq!(report.failure, None, "{at}: {}", report.line());
+            assert_eq!(
+                report.fault_calls, 0,
+                "{at}: the pump rests through the fault phase"
+            );
+            assert_eq!(
+                *hold(&ends, "ends"),
+                Some((1, 1, 1)),
+                "{at}: the releasing slot's last step reads the event, the stored position and the \
+                 acknowledgement"
+            );
+            assert_eq!(clock_moves(&report), Vec::<u64>::new(), "{at}");
+        }
+    }
+}

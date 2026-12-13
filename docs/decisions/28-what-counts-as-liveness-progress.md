@@ -4,9 +4,16 @@ Area: Simulation rig
 This replaces the progress and clock rules in `28-the-two-phases-their-loop-and-the-four-constants-of-the-live.md`,
 and gives the round, wave and cap rules that entry points to.
 A successful commit with at least one put changes a record version. A successful guard-only commit still spends
-a port call and counts as an applied commit, but does not start another liveness round. When a bound interrupts
-liveness, the report names the bound and says whether this round and the last completed round changed a record
-version. This applies to the phase budget, the run-wide port budget and the clock-and-entropy budget.
+a port call and counts as an applied commit, but does not by itself start another liveness round. When a bound
+interrupts liveness, the report names the bound and says whether this round and the last completed round changed
+a record version. This applies to the phase budget, the run-wide port budget and the clock-and-entropy budget.
+
+A round in which a role step returned `Did::Acted` starts another round, whether or not a record version
+changed. This departs from issue 28's loop rule, which ends the rounds after one that changed no record version.
+A role's step can enable an earlier slot through state the engine does not observe, and the phase reaches its
+closing sweep, its clock move and its verdict only after a round in which every slot idled at its first step.
+A step that acts with no port call counts one against the liveness bound, so a role that acts without end
+still ends the run at that bound.
 
 During the fault phase the engine reserves room for the largest possible clock skew because a refill may draw
 a new offset. After the final refill it uses the actual slot offsets. It moves past reachable lease expiries
