@@ -55,14 +55,23 @@ fn a_fifty_arrival_burst_with_grouped_ready_pushes_keeps_its_planned_bound() {
         })
         .collect();
     let (hooks, cell) = run_handle();
-    let observe = script(move |_| {
-        assert_eq!(hold(&cell, "run").upgrade().unwrap().liveness_bound(), 600);
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&steps);
+    let observe = script(move |ctx| {
+        let bound = hold(&cell, "run").upgrade().unwrap().liveness_bound();
+        hold(&seen, "steps").push((ctx.phase(), ctx.world().pushed(), bound));
+        assert_eq!(bound, 600);
         Ok(Did::Idle)
     });
     let slots = vec![vec![held_pump(2..=2)], vec![observe]];
     let (report, _) = execute(scenario(slots, pushes), CASE, 0, Oracle::On, hooks);
     passed(&report);
     assert_eq!(report.premises.get("end_intake"), Some(&50));
+    assert_eq!(
+        hold(&steps, "steps").last(),
+        Some(&(Phase::Liveness, 50, 600)),
+        "the observer's last step: its phase, the arrivals pushed and the bound"
+    );
 }
 
 #[test]
