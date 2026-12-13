@@ -91,8 +91,9 @@ the adapter value closes every run before it ends any, counts each run's deadlin
 each run that still needs a reap on a scoped thread of its own, so one run's late reap holds back no other run's
 kill: each kill comes at its own grace's end, and the drop returns inside one end bound. Where a run's thread
 fails to start, that run is ended on the dropping thread, inside the loop that starts the threads. A run behind
-it in the map gets its thread only when that attempt returns, so its kill comes at most one end bound late, and
-at once when the loop reaches it, since its own grace's end has passed. No child is lost: each deadline still
+it in the map gets its thread only when that attempt returns, so its kill comes at most one end bound late: at
+once when the loop reaches it where its own grace's end has passed by then, and at its own grace's end, counted
+from the drop's start, where it has not. No child is lost: each deadline still
 counts from the drop's start, and a child that stands at its deadline goes to the reaper thread with the kill it
 is owed. No case drives a failed start of a drop thread.
 

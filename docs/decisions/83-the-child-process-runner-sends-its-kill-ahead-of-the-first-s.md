@@ -91,7 +91,12 @@ The cases. `tests/child.rs` gains a peer that makes the adapter its tracer and r
 which the kernel stops at its start; the case waits for the state letter `t` in `/proc` and holds that `stop`
 answers `Ok`, that the id is gone and that a poll reads `Ended(Stopped)`, then the same peer under a second
 adapter value whose drop leaves no entry under the id. The peer's one foreign call, `ptrace`, stands in the
-test support file, since std has no call for it and `src/` forbids unsafe code.
+test support file, since std has no call for it and `src/` forbids unsafe code. This corrects one sentence of
+the entry "The reservation test binary holds unsafe code of its own" in
+`39-a-model-request-is-a-trace-entry-whose-payload-is-a-manifest.md`, "no other file of the workspace holds
+`unsafe`": `crates/tod-runner-child/tests/support/peer.rs` is a second file of the workspace with `unsafe`, the
+declaration of `ptrace` and its one call, compiled into the crate's five integration test binaries and so
+outside the library's `#![forbid(unsafe_code)]`, which covers every line of `src/`.
 Beside Linux with `/bin/sh` and `/proc`, which every case of the crate needs, the two traced legs need a system
 that grants the peer `PTRACE_TRACEME`; Yama's `ptrace_scope` at 2 or 3, a seccomp filter or an outer tracer
 refuses it. A refused peer exits, and the wait for the tracing stop then fails the case at once, where the
