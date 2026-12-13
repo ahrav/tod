@@ -662,6 +662,12 @@ fn held_writes(rig: &Rig, to: &DestinationId, id: OperationId) -> Vec<Vec<u8>> {
     held.map(|write| write.payload().to_vec()).collect()
 }
 
+fn scope_rows_read(store: &Hooked) -> usize {
+    let gets = store.gets();
+    let scopes = gets.iter().filter(|key| matches!(key, Key::Scope(_)));
+    scopes.count()
+}
+
 fn counted_kernel(rig: &Rig) -> (Kernel, Arc<NoScan>, Arc<Counted>) {
     let (ports, store) = rig.worker_ports();
     let (kernel, blobs) = counted_over(rig, ports);
@@ -2331,7 +2337,7 @@ mod owner_controls {
         amend_scope(&rig, rig.scope, |scope| scope.name = name.clone());
         let (task, lease) = planted(&rig, &mut stream, rig.scope);
         let blobs = rig.ports.ports().blob_store;
-        let scope_reads = || store.reads(&Key::Scope(rig.scope));
+        let scope_reads = || scope_rows_read(&store);
         let wrapped = |to: &DestinationId, body: &[u8]| {
             let label = name.as_str().as_bytes();
             if *to == owner() {
@@ -2445,7 +2451,7 @@ mod owner_controls {
         let mut stream = Stream::new(tod_seed(), "an_owner_row_of_another_compartment_is_refused");
         let (rig, store, counted) = counted_rig(Hooked::over);
         let gets = || counted.gets.load(Ordering::SeqCst);
-        let scope_reads = || store.reads(&Key::Scope(rig.scope));
+        let scope_reads = || scope_rows_read(&store);
         let name = name_of(&mut stream, "ops");
         amend_scope(&rig, rig.scope, |scope| scope.name = name.clone());
         let ungranted = scope_row(&rig, rig.scope).authority;
@@ -2612,7 +2618,7 @@ mod owner_controls {
         let mut stream = Stream::new(tod_seed(), "a_neighbour_of_owner");
         let (rig, store) = Rig::over(Hooked::over);
         let (task, lease) = planted(&rig, &mut stream, rig.scope);
-        let scope_reads = || store.reads(&Key::Scope(rig.scope));
+        let scope_reads = || scope_rows_read(&store);
         for near in ["Owner", "owner ", "owners"] {
             let to = DestinationId::new(near).unwrap();
             grant(&rig, &[rig.scope], &to);
