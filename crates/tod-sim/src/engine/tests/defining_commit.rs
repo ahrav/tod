@@ -1,5 +1,6 @@
-//! A verb's defining commit is the one whose puts hold the record the verb names: the operation of a `dispatch`
-//! and the task of a `claim`.
+//! A verb's defining commit is the one that makes the verb's change to the record the verb names: the put that
+//! proposes `Dispatched` for the operation of a `dispatch`, and the put that raises the token of a `claim`'s task
+//! under the slot's worker.
 
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
@@ -287,6 +288,7 @@ fn episode_2_passes_a_fenced_put_that_leaves_the_operation_intended() {
 type Claims = (
     Option<(FencingToken, WorkerId)>,
     Option<(FencingToken, WorkerId)>,
+    Option<(FencingToken, WorkerId)>,
     FencingToken,
     WorkerId,
 );
@@ -310,20 +312,26 @@ fn a_claim_s_first_token_is_read_at_the_commit_that_puts_the_task() {
             let task = bound.expect("a bind").expect("a new task");
             let ports = wrappers(&cell, ctx, SlotId(0));
             let run = hold(&cell, "run").upgrade().unwrap();
-            let key = Key::SourceCursor(source(0));
-            let mut early = None;
+            let (mut early, mut unchanged) = (None, None);
             let claimed = ctx.call(Verb::Claim(task), None, |kernel| {
                 let store = run.world.host().record_store();
-                let row = store.get(&key).expect("a read").expect("the cursor");
-                let put =
-                    Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
-                ports.record_store.commit(put).expect("the cursor commit");
-                early = run.core().first_claims.get(&task).copied();
+                let again = |key: Key| {
+                    let row = store.get(&key).expect("a read").expect("the row");
+                    let put = Transaction::new()
+                        .put(row.record().clone(), Expect::Version(row.version()));
+                    ports.record_store.commit(put).expect("the commit applies");
+                    run.core().first_claims.get(&task).copied()
+                };
+                early = again(Key::SourceCursor(source(0)));
+                unchanged = again(Key::Task(task));
+                let held = run.world.task(task).expect("the stored task");
+                assert_eq!(held.lease_holder, None, "the put leaves the task unleased");
                 kernel.claim(task)
             });
             let lease = claimed.expect("a claim");
             let first = run.core().first_claims.get(&task).copied();
-            *hold(&recorded, "claims") = Some((early, first, lease.token, ctx.worker()));
+            let claims = (early, unchanged, first, lease.token, ctx.worker());
+            *hold(&recorded, "claims") = Some(claims);
             Ok(Did::Acted)
         });
         let (report, _) = execute(
@@ -335,8 +343,12 @@ fn a_claim_s_first_token_is_read_at_the_commit_that_puts_the_task() {
         );
         passed(&report);
         let claims = hold(&claims, "claims").take();
-        let (early, first, token, worker) = claims.expect("the claiming step ran");
+        let (early, unchanged, first, token, worker) = claims.expect("the claiming step ran");
         assert_eq!(early, None, "{oracle:?}: the cursor commit is no claim");
+        assert_eq!(
+            unchanged, None,
+            "{oracle:?}: a put that leaves the task's token and holder as stored is no claim"
+        );
         assert_eq!(first, Some((token, worker)), "{oracle:?}");
     }
 }

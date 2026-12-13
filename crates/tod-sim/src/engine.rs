@@ -118,8 +118,9 @@ struct Core {
     /// Per slot, the source positions its pending call may move: stored for a commit, acknowledged for an `ack`.
     positions: Vec<Vec<(SourceId, u64)>>,
     lost_acks: BTreeSet<SourceId>,
-    /// `predecessors` records the prior task holder for each slot's pending claim.
-    predecessors: Vec<Option<WorkerId>>,
+    /// `predecessors[slot]` holds the stored holder and token of the marked task, read just before a pending
+    /// commit of `claim` that puts that task.
+    predecessors: Vec<Option<(Option<WorkerId>, FencingToken)>>,
     /// `live_cancels[slot]` flags a pending commit that puts the marked `CancelTask` target while the store holds
     /// that task in a state other than `Cancelled`.
     live_cancels: Vec<bool>,
@@ -1117,7 +1118,8 @@ impl Engine for Run {
             Some(Verb::Claim(task))
                 if call.method == Method::Commit && puts.contains(&Key::Task(*task)) =>
             {
-                self.world.task(*task).and_then(|held| held.lease_holder)
+                let held = self.world.task(*task);
+                held.map(|held| (held.lease_holder, held.fencing_token))
             }
             _ => None,
         };
@@ -1167,7 +1169,7 @@ impl Engine for Run {
         if applied {
             self.applied.fetch_add(1, Ordering::Relaxed);
         }
-        let (mark, first, mut positions, live_cancel, new_intents) = {
+        let (mark, first, mut positions, live_cancel, new_intents, prior, worker) = {
             let mut core = self.core();
             let flight = core.flights.get(&slot);
             (
@@ -1176,6 +1178,8 @@ impl Engine for Run {
                 std::mem::take(&mut core.positions[at]),
                 std::mem::take(&mut core.live_cancels[at]),
                 std::mem::take(&mut core.new_intents[at]),
+                core.predecessors[at].take(),
+                core.workers[at],
             )
         };
         let verb = mark.as_ref().map(|mark| &mark.verb);
@@ -1187,9 +1191,16 @@ impl Engine for Run {
             Keys::Puts(puts) => puts,
             _ => &[],
         };
-        let claimed = match verb {
-            Some(Verb::Claim(task)) if applied && puts.contains(&Key::Task(*task)) => {
-                self.world.task(*task)
+        let claimed = match (verb, prior) {
+            (Some(Verb::Claim(task)), Some((predecessor, token))) if applied => {
+                let raised = |held: &tod_core::records::Task| {
+                    held.lease_holder.is_some()
+                        && held.lease_holder == worker
+                        && held.fencing_token > token
+                };
+                let held = self.world.task(*task).filter(raised);
+                held.zip(worker)
+                    .map(|(held, worker)| (held, worker, predecessor))
             }
             _ => None,
         };
@@ -1254,15 +1265,12 @@ impl Engine for Run {
             if lone {
                 core.count(witness::ROW_7);
             }
-            if let (Some(task), Some(Verb::Claim(id)), Some(claimant)) =
-                (&claimed, verb, core.workers[at])
-            {
-                let predecessor = core.predecessors[at].take();
-                let first = (task.fencing_token, claimant);
-                let (_, first_worker) = *core.first_claims.entry(*id).or_insert(first);
+            if let Some((task, claimant, predecessor)) = &claimed {
+                let first = (task.fencing_token, *claimant);
+                let (_, first_worker) = *core.first_claims.entry(task.id).or_insert(first);
                 let crashed = core.crashed.contains(&first_worker);
-                if predecessor == Some(first_worker) && claimant != first_worker && crashed {
-                    core.taken_over.insert(*id);
+                if *predecessor == Some(first_worker) && *claimant != first_worker && crashed {
+                    core.taken_over.insert(task.id);
                 }
             }
             if let Some(task) = &done
