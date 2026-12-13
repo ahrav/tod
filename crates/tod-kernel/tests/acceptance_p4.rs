@@ -159,6 +159,13 @@ fn check(view: &InMemoryPorts, scope: ScopeId, expected: &Expected) {
             let stored = (task.scope, task.compartment, task.serves);
             assert_eq!(stored, fixture, "{rule}: {task:?} under {event:?}");
         }
+        let made = expected.tasks.iter().find(|(id, _)| *id == task.id);
+        if let Some(&(_, serves)) = made {
+            let fixture = (scope, compartment, serves);
+            let stored = (task.scope, task.compartment, task.serves);
+            let rule = "a known task keeps what the fixture asked for (L-3)";
+            assert_eq!(stored, fixture, "{rule}: {task:?}");
+        }
     }
 }
 
@@ -2086,6 +2093,54 @@ mod oracle_controls {
         assert_eq!(world.rig.event(reply).task, Some(id), "{rule}: {reply:?}");
         let serves = world.rig.task(id).0.serves;
         assert_eq!(serves, Serves::Finding(subject), "{rule}: {id:?}");
+        let other = world.subject();
+        let (found, goal) = (world.task(Serves::Finding(other)), world.task(Serves::Goal));
+        let [.., (found_event, _), (goal_event, _)] = locked(&world.expected).opened[..] else {
+            panic!("the fixture recorded the two opening events");
+        };
+        let version = |key: Key| Expect::Version(world.rig.row(&key).version());
+        let rows = [
+            Record::Task(world.rig.task(found).0),
+            Record::Task(world.rig.task(goal).0),
+            Record::Event(world.rig.event(found_event)),
+            Record::Event(world.rig.event(goal_event)),
+        ];
+        let swapped = |task: TaskId, serves: Serves| {
+            let put = Task {
+                serves,
+                ..world.rig.task(task).0
+            };
+            (Record::Task(put), version(Key::Task(task)))
+        };
+        let rebound = |event: EventId, task: TaskId| {
+            let put = Event {
+                task: Some(task),
+                ..world.rig.event(event)
+            };
+            (Record::Event(put), version(Key::Event(event)))
+        };
+        let exchange = [
+            swapped(found, Serves::Goal),
+            swapped(goal, Serves::Finding(other)),
+            rebound(found_event, goal),
+            rebound(goal_event, found),
+        ];
+        let exchange = exchange
+            .into_iter()
+            .fold(Transaction::new(), |transaction, (record, expect)| {
+                transaction.put(record, expect)
+            });
+        refused(
+            exchange,
+            "a known task keeps what the fixture asked for (L-3): Task {",
+        );
+        let restore = rows
+            .into_iter()
+            .fold(Transaction::new(), |transaction, row| {
+                let expect = version(row.key());
+                transaction.put(row, expect)
+            });
+        assert_eq!(store.commit(restore), Ok(()), "the rows as bound pass");
         let alone = TaskId::mint(world.rig.at(), u128::from(world.draw())).unwrap();
         let alone = Task::new(alone, Serves::Goal, scope, CompartmentId::of(scope), at);
         let third = Transaction::new().put(Record::Task(alone), Expect::Absent);
