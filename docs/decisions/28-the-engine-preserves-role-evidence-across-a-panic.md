@@ -6,7 +6,10 @@ The run and the slot share the slot's witness counts and reported words. A role 
 happens. The top frame reads all slots' evidence, including that of a slot whose role was on the stack when
 a panic unwound it. The first failure remains the verdict.
 
-One catch covers the banner, the drive and normal teardown. During normal execution each pushed arrival's
+One catch covers the banner, the drive and normal teardown. Outside unit tests the banner's write drops its
+error, and the binary writes its usage, unknown-case and failure texts the same way, so a refused standard
+error changes neither a run's verdict nor the binary's exit status; under `cfg(test)` the banner goes through
+`eprintln!`, which libtest captures. During normal execution each pushed arrival's
 callbacks drop after its push. Normal teardown drops the roles and held arrivals. If any callback or its
 destructor panics, the engine releases the contexts, kernels and wrapper references it owns, and deliberately
 leaks any scenario callbacks whose destructors have not started. This includes their captures and any resources

@@ -242,6 +242,19 @@ fn reachable_past(at: Timestamp) -> bool {
         .is_some()
 }
 
+/// Writes the run's case and seed to standard error ahead of its first step. Outside unit tests the write drops
+/// its error, so a refused standard error leaves the run's verdict as it is. Under `cfg(test)` the banner goes
+/// through `eprintln!`, which libtest captures, and a refused write panics inside the run's catch.
+fn banner(case: &str, seed: u64) {
+    #[cfg(not(test))]
+    {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), "tod-sim: case {case} seed {seed}");
+    }
+    #[cfg(test)]
+    eprintln!("tod-sim: case {case} seed {seed}");
+}
+
 fn text(payload: &(dyn Any + Send)) -> String {
     payload.downcast_ref::<&str>().map_or_else(
         || {
@@ -350,8 +363,7 @@ pub(crate) fn execute(
         .map(|roles| roles.into_iter().map(ManuallyDrop::new).collect())
         .collect();
     let driven = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        // If `eprintln!` fails to write the banner to stderr, the report records `FailureId::Panic`.
-        eprintln!("tod-sim: case {case} seed {seed}");
+        banner(case, seed);
         run.drive(slots, streams.workloads, words);
     }));
     if let Err(payload) = driven {

@@ -55,3 +55,48 @@ fn the_binary_replays_the_nested_panic_and_returns_failure() {
         assert!(text.contains(&field), "{text}");
     }
 }
+
+/// With standard error on `/dev/full`, where every write fails, the binary keeps its outcome's exit status: 2
+/// for refused arguments and an unknown case, 0 for a passing replay and 1 for a failing one, each replay with
+/// the report line of the same run made in this process.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_standard_error_leaves_the_exit_status_and_the_report_line() {
+    let full = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("/dev/full opens for writing")
+    };
+    let binary = env!("CARGO_BIN_EXE_tod-sim");
+    let refused: [&[&str]; 3] = [
+        &["--seed"],
+        &["--seed", "invalid", "--case", NESTED_PANIC.name],
+        &["--seed", "1", "--case", "absent"],
+    ];
+    for args in refused {
+        let output = Command::new(binary)
+            .args(args)
+            .stderr(full())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    for (seed, code) in [(0, 0), (1, 1)] {
+        let expected = (NESTED_PANIC.run)(seed, Oracle::On);
+        assert_eq!(
+            expected.failure.is_some(),
+            seed == 1,
+            "seed 1 nests the panic"
+        );
+        let output = Command::new(binary)
+            .args(["--seed", &seed.to_string(), "--case", NESTED_PANIC.name])
+            .stderr(full())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "seed {seed}");
+        let line = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(line, format!("{}\n", expected.line()), "seed {seed}");
+    }
+}
