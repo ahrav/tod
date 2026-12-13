@@ -471,18 +471,86 @@ mod mix {
             )
         }
 
-        /// Waiting for `low > called` makes a clock frozen at a value at or below `called` read below `low`.
-        fn read_between(records: &SqliteStore) -> (Timestamp, Timestamp, Timestamp) {
-            let called = tod_store_sqlite::system_clock();
-            let low = loop {
-                let reading = tod_store_sqlite::system_clock();
-                if reading > called {
-                    break reading;
-                }
+        const SAMPLES: usize = 8;
+
+        /// A store clock frozen at a value at or below `called` reads below `low`. The host clock must advance
+        /// from `called` to `low`; `before == called` and `low == high` are valid.
+        fn read_between(
+            mut before: Timestamp,
+            mut host: impl FnMut() -> Timestamp,
+            mut store: impl FnMut() -> Timestamp,
+        ) -> [Timestamp; 4] {
+            for _ in 0..SAMPLES {
+                let called = host();
                 std::thread::sleep(std::time::Duration::from_millis(1));
+                let low = host();
+                let now = store();
+                let high = host();
+                if before <= called && called < low && low <= high {
+                    return [before, low, now, high];
+                }
+                before = host();
+            }
+            panic!("the host's clock stood still or stepped back in each of {SAMPLES} samples");
+        }
+
+        #[test]
+        fn a_host_clock_that_stands_or_steps_back_is_read_again() {
+            let at = Timestamp::from_millis;
+            let sample = |host: &[u64], store: &[u64]| {
+                let mut host = host.iter().copied().map(at);
+                let mut store = store.iter().copied().map(at);
+                let read = read_between(
+                    at(999),
+                    || host.next().expect("a host reading for each call"),
+                    || store.next().expect("a store reading for each sample"),
+                );
+                assert_eq!(
+                    (host.next(), store.next()),
+                    (None, None),
+                    "every scripted reading is taken"
+                );
+                read
             };
-            let now = records.now().expect("the clock reads");
-            (low, now, tod_store_sqlite::system_clock())
+            assert_eq!(
+                sample(&[1000, 1001, 1003], &[1002]),
+                [999, 1001, 1002, 1003].map(at),
+                "readings that rise are returned as read"
+            );
+            assert_eq!(
+                sample(&[1000, 1001, 1003], &[1000]),
+                [999, 1001, 1000, 1003].map(at),
+                "a store reading below the interval is returned as read"
+            );
+            assert_eq!(
+                sample(&[1000, 1001, 1000, 1000, 1001, 1002, 1004], &[1002, 1003]),
+                [1000, 1002, 1003, 1004].map(at),
+                "a step back behind the store's reading"
+            );
+            assert_eq!(
+                sample(&[1000, 900, 901, 901, 902, 903, 905], &[900, 904]),
+                [901, 903, 904, 905].map(at),
+                "a step back in the wait"
+            );
+            assert_eq!(
+                sample(&[900, 901, 902, 902, 903, 904, 906], &[901, 905]),
+                [902, 904, 905, 906].map(at),
+                "a step back behind the reading ahead of the constructor"
+            );
+            assert_eq!(
+                sample(&[1000, 1000, 1000, 1000, 1001, 1002, 1002], &[1000, 1002]),
+                [1000, 1002, 1002, 1002].map(at),
+                "a host clock that stands still across the wait"
+            );
+        }
+
+        #[test]
+        #[should_panic(
+            expected = "the host's clock stood still or stepped back in each of 8 samples"
+        )]
+        fn a_host_clock_that_never_rises_ends_the_sampling() {
+            let at = Timestamp::from_millis;
+            read_between(at(1000), || at(1000), || at(1000));
         }
 
         #[test]
@@ -496,7 +564,10 @@ mod mix {
             assert!(!root.exists(), "open on an absent root creates nothing");
             let before = tod_store_sqlite::system_clock();
             let made = stores::create(&root).expect("both stores are made");
-            let (low, now, high) = read_between(&made.records);
+            let [before, low, now, high] =
+                read_between(before, tod_store_sqlite::system_clock, || {
+                    made.records.now().expect("the clock reads")
+                });
             assert!(now >= before, "create passes the system clock");
             assert!(
                 (low..=high).contains(&now),
@@ -508,7 +579,10 @@ mod mix {
             assert!(root.join("records").join("store.db").is_file());
             assert!(root.join("blobs").join("LAYOUT").is_file());
             let opened = stores::open(&root).expect("both stores open again");
-            let (low, now, high) = read_between(&opened.records);
+            let [before, low, now, high] =
+                read_between(before, tod_store_sqlite::system_clock, || {
+                    opened.records.now().expect("the clock reads")
+                });
             assert!(now >= before, "open passes the system clock");
             assert!(
                 (low..=high).contains(&now),
