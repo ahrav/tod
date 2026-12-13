@@ -409,7 +409,13 @@ mod tests {
                 accepted: Vec::new(),
             };
             let mut answer = Some(answer);
-            let sync = |_: &mut &mut Scripted| answer.take().expect("one sync");
+            let sync = |writer: &mut &mut Scripted| {
+                assert_eq!(
+                    writer.accepted, b"line\n",
+                    "the sync runs once the writer holds the whole line"
+                );
+                answer.take().expect("one sync")
+            };
             let result = append_synced(&mut writer, b"line\n", sync);
             (result.map_err(|error| error.kind()), writer.accepted)
         };
