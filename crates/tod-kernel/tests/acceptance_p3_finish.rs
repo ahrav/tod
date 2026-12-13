@@ -961,7 +961,10 @@ mod acceptance {
             let (kernel, probe, hooked) = fx.probed(false);
             let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
             let (key, put, handed) = (moved.key(), peer_put(&fx.rig, moved), handoff.clone());
+            let (owner, walked) = (IndexEntry::OwnerLinkTo(finding), Arc::new(Mutex::new(0)));
+            let (seen, counter, entry) = (walked.clone(), probe.clone(), owner.clone());
             hooked.before_get(key, move || {
+                *seen.lock().unwrap() = counter.reads_of(&entry);
                 put();
                 handed.hand(&observer);
             });
@@ -984,8 +987,9 @@ mod acceptance {
             );
             let plans = probe.reads_of(&IndexEntry::OperationTask(lease.task));
             assert_eq!(plans, 2, "{rule}: the finish planned again");
-            let walks = probe.reads_of(&IndexEntry::OwnerLinkTo(finding));
-            assert!(walks > 2, "{rule}: the second plan walked the links");
+            let first = *walked.lock().unwrap();
+            let walks = probe.reads_of(&owner);
+            assert!(walks > first, "{rule}: the second plan walked the links");
         }
 
         /// With 63 handled events, a goal-serving finish exceeds the bound and returns `TooLarge`, leaving stored
