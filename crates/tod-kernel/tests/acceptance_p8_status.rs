@@ -491,6 +491,11 @@ mod acceptance {
             let paused = Timestamp::from_millis(at.as_millis() + late);
             let mut store = Scope::store(paused);
             store.paused_at = Some(paused);
+            let second = SourceId::new("second").unwrap();
+            let compartment = CompartmentId::of(rig.scope);
+            let cursor =
+                SourceCursor::new(second.clone(), STALE_AFTER_MS, rig.scope, compartment, at);
+            rig.put(Record::SourceCursor(cursor));
             let (clock, put) = (rig.worker_store(), peer_put(&rig, Record::Scope(store)));
             hooked.before_get(Key::Scope(ScopeId::STORE), move || {
                 clock.advance(late);
@@ -507,11 +512,11 @@ mod acceptance {
             };
             let standing = vec![StandingAlert::new(alert, false)];
             assert_eq!(status.alerts, standing, "{rule}");
-            assert_eq!(
-                find(&status, &rig.source).state,
-                SourceState::Paused,
-                "{rule}"
-            );
+            for source in [&rig.source, &second] {
+                assert_eq!(find(&status, source).state, SourceState::Paused, "{rule}");
+            }
+            let rule = "the store's scope is read once for all sources";
+            assert_eq!(hooked.reads(&Key::Scope(ScopeId::STORE)), 1, "{rule}");
         }
 
         #[test]
