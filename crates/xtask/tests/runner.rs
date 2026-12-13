@@ -9,8 +9,8 @@
 //! A shell sets its own `PWD` from its directory where the variable it received is absent or names another
 //! directory, so the shell's `$PWD` shows nothing of what the runner passed. The stand-in reads the received
 //! value from `/proc/$$/environ`, the environment of its process at its start, and logs `=<value>`, an empty
-//! field where the runner passed no `PWD`, or `unread` on a system without that file, where the log shows
-//! nothing of the received `PWD`.
+//! field where the runner passed no `PWD`, or `unread` on a system without that file, where each case that
+//! holds the received `PWD` fails with a message that names the missing reading.
 #![cfg(unix)]
 
 use std::fs;
@@ -186,16 +186,16 @@ fn a_pass_runs_the_probe_and_the_command_at_the_root_with_the_childs_environment
 /// of a `cargo run` removed and `CARGO_HOME` kept.
 fn assert_each_call_ran_at_the_root_with_the_childs_environment(stand: &Stand) {
     let root = root().display().to_string();
-    let received = if Path::new("/proc/self/environ").exists() {
-        format!("={root}")
-    } else {
-        "unread".to_string()
-    };
+    let received = format!("={root}");
     let unset = "unset";
     let log = stand.log();
     assert!(!log.is_empty(), "a call was logged");
     for line in log.lines() {
         let fields: Vec<&str> = line.split('|').collect();
+        assert_ne!(
+            fields[2], "unread",
+            "the stand-in read no /proc/$$/environ, so the received PWD is unchecked: {line}"
+        );
         assert_eq!(
             fields[1..],
             [
