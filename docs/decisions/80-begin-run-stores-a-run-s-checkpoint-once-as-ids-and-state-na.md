@@ -11,7 +11,9 @@ for the run, apart from the runner's correlation id, and with each of the task's
    `TaskCancelled`, a stale token `LeaseLost`, a token no claim granted `NotLeased`, a task that is not `Running`
    `IllegalTransition`. `renew`, `reserve_spend` and the two verbs of this ticket share one helper for it.
 2. A key read of the entry at the run's checkpoint id. Where it stands and names the lease's task, the run and
-   the checkpoint label, the call returns its id and writes nothing, so a repeat and a second kernel handle keep
+   the checkpoint label, the call judges the scope chain's read authority over the task's compartment, as
+   `wake_context` does (`Denied(Read)` otherwise, by the decision panel's ruling), then returns its id and writes
+   nothing, so a repeat and a second kernel handle keep
    the first checkpoint; an entry there that names another task, run or label is `WrongTask`. The caller mints a
    fresh run id for each run of a task.
 3. `wake_context` of the lease's task; its refusals, `Denied(Read)` among them, are returned as given. An

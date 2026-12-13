@@ -28,6 +28,7 @@ impl Kernel {
             .run_entry(id, &task, run, TraceLabel::Checkpoint)?
             .is_some()
         {
+            self.reads_own(&task)?;
             return Ok(id);
         }
         let wake = self.wake_context(lease.task)?;

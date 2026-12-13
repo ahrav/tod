@@ -965,6 +965,42 @@ mod acceptance {
                 parked.stand_in().calls().is_empty(),
                 "a refused lease sends nothing"
             );
+
+            let revoked = Case::new(case.policy.clone(), ROOMY);
+            let rig = &revoked.rig;
+            let handle = revoked.handle();
+            let lease = handle.worker.lease(rig, revoked.scope);
+            handle.kernel().begin_run(&lease, revoked.run, &[]).unwrap();
+            handle.call(&revoked, &lease, &appends[0]).unwrap();
+            let (granted, version) = p5::scope_of(rig, revoked.scope);
+            let mut bare = granted.clone();
+            bare.authority = tod_core::records::Authority::empty();
+            rig.put(Record::Scope(bare));
+            let roomy = Cost::from_billionths(ROOMY);
+            revoked.observer.cap(revoked.scope, version + 1, roomy);
+            let (kernel, caller) = (handle.kernel(), handle.records());
+            let destination = &handle.worker.destination;
+            let denied = KernelError::Denied(DenialKind::Read);
+            let policy = &revoked.policy;
+            assert_refused(rig.observer(), caller, destination, denied.clone(), || {
+                kernel.model_call(&lease, revoked.run, policy, &appends[0], NO_LIMIT)
+            });
+            assert_refused(rig.observer(), caller, destination, denied, || {
+                kernel.begin_run(&lease, revoked.run, &[])
+            });
+            assert_eq!(
+                revoked.stand_in().calls().len(),
+                1,
+                "a revoked read sends nothing"
+            );
+            rig.put(Record::Scope(granted));
+            revoked.observer.cap(revoked.scope, version + 2, roomy);
+            handle.call(&revoked, &lease, &appends[0]).unwrap();
+            let (bytes, _) = revoked.rebuilt(1);
+            assert!(
+                bytes.starts_with(&revoked.rebuilt(0).0),
+                "the run goes on with its prefix"
+            );
         }
 
         #[test]

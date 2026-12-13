@@ -12,6 +12,11 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
   starts with the earlier whole. A changed instruction text changes the request's first part, and the instruction
   version records the change (the policy's entry). A byte prefix is what the path keeps; whether a provider serves
   it from a cache is the provider's.
+- **Read authority at each call.** By the decision panel's ruling on this pull request (invariant 4 of issue 1:
+  authority is computed from current scope records at each access), the lease read is followed by a judgment of
+  the scope chain's read authority over the task's compartment, as `wake_context` judges it. A chain that does not
+  read it answers `Denied(Read)` before the quote, with nothing written, no id minted and nothing sent. This step
+  is added to the text of issue 80, whose step table lists no read check.
 - **Whose entries.** Every entry the path reads at one of the run's derived ids (the checkpoint, an input, an
   output) must name the lease's task, the run and the label of its id. An entry there that names another is
   `WrongTask`, before the quote and before any write.

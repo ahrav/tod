@@ -10,8 +10,9 @@ use tod_core::records::{
 use tod_core::trace::{Manifest, TraceContext, TraceError, TraceLabel, run_entry_id};
 use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy};
 
+use crate::gate::chain_reads;
 use crate::trace::{Written, kind_only, stored_hash};
-use crate::{Kernel, KernelError};
+use crate::{DenialKind, Kernel, KernelError};
 
 const NOTHING: Cost = Cost::from_billionths(0);
 
@@ -30,6 +31,13 @@ fn grown(len: u64, more: usize) -> Result<u64, KernelError> {
 }
 
 impl Kernel {
+    pub(crate) fn reads_own(&self, task: &Task) -> Result<(), KernelError> {
+        match self.scope_chain(task.scope, &mut Vec::new())? {
+            Some(chain) if chain_reads(&chain, task.compartment) => Ok(()),
+            _ => Err(KernelError::Denied(DenialKind::Read)),
+        }
+    }
+
     pub(crate) fn run_entry(
         &self,
         id: TraceId,
@@ -113,6 +121,7 @@ impl Kernel {
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
         let (task, _) = self.running(lease)?;
+        self.reads_own(&task)?;
         let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
         let Some(checkpoint) = self.run_entry(id, &task, run, TraceLabel::Checkpoint)? else {
             return Err(KernelError::NotFound(Key::TraceEntry(id)));
