@@ -245,6 +245,14 @@ fn charge_of(outcome: &ModelOutcome) -> Cost {
     }
 }
 
+/// `InMemoryModelAccess` prices `prompt` and `output` by their byte counts.
+fn price(prompt: usize, output: usize) -> Cost {
+    let (prompt, output) = (prompt as u64, output as u64);
+    Cost::from_billionths(
+        InMemoryModelAccess::PRICE_IN * prompt + InMemoryModelAccess::PRICE_OUT * output,
+    )
+}
+
 /// The fixture's records of the leased task: an operation in `state`, a pending event bound to the task, and an
 /// open wait under `correlation`, each committed through the observer handle.
 impl Case {
@@ -731,11 +739,9 @@ mod acceptance {
                 assert_eq!(&case.payload(&input), append);
                 let sent = case.stand_in().calls().pop().unwrap();
                 let output = case.payload(&case.entry(TraceLabel::Output, position).unwrap());
-                let price = InMemoryModelAccess::PRICE_IN * sent.prompt.len() as u64
-                    + InMemoryModelAccess::PRICE_OUT * output.len() as u64;
                 assert_eq!(
                     charge,
-                    Cost::from_billionths(price),
+                    price(sent.prompt.len(), output.len()),
                     "turn {at} charges the answer's cost"
                 );
                 assert!(
@@ -1000,6 +1006,51 @@ mod acceptance {
             assert!(
                 bytes.starts_with(&revoked.rebuilt(0).0),
                 "the run goes on with its prefix"
+            );
+
+            let vanished = Case::new(case.policy.clone(), ROOMY);
+            let rig = &vanished.rig;
+            let (handle, peer) = (vanished.handle(), vanished.handle());
+            let lease = handle.worker.lease(rig, vanished.scope);
+            handle
+                .kernel()
+                .begin_run(&lease, vanished.run, &[])
+                .unwrap();
+            let (settler, scope) = (peer.worker.kernel.clone(), vanished.scope);
+            let stand_in = Arc::downgrade(vanished.stand_in());
+            vanished.stand_in().on_call(Box::new(move || {
+                let sent = stand_in.upgrade().unwrap().calls().pop().unwrap();
+                let settled = settler.settle_spend(scope, sent.correlation, NOTHING);
+                assert_eq!(
+                    settled,
+                    Ok(()),
+                    "the peer settles the turn's hold at nothing"
+                );
+            }));
+            let outcome = handle.call(&vanished, &lease, &appends[0]).unwrap();
+            let calls = vanished.stand_in().calls();
+            assert_eq!(calls.len(), 1, "the turn sent once");
+            let hold = vanished.quote(calls[0].prompt.len());
+            let output = vanished.entry(TraceLabel::Output, 0).unwrap();
+            let cost = price(calls[0].prompt.len(), vanished.payload(&output).len());
+            assert!(
+                NOTHING < cost && cost < hold,
+                "the answer's cost lies inside its hold"
+            );
+            assert_eq!(
+                output.cost, cost,
+                "the output entry holds the answer's cost"
+            );
+            assert_eq!(
+                charge_of(&outcome),
+                hold,
+                "a turn whose settle found no hold reports the hold's amount"
+            );
+            let (spend, version) = spend_of(rig, vanished.scope).unwrap();
+            assert_eq!(
+                (spend.holds.len(), spend.settled, version),
+                (0, NOTHING, 2),
+                "the turn's own settle posted nothing"
             );
         }
 

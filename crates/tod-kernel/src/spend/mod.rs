@@ -111,16 +111,27 @@ impl Kernel {
         correlation: CorrelationId,
         charge: Cost,
     ) -> Result<(), KernelError> {
+        self.settle_applied(scope, correlation, charge).map(|_| ())
+    }
+
+    /// `settle_applied` returns `Ok(true)` when the spend update commits and `Ok(false)` when the spend row or
+    /// matching hold is missing.
+    pub(crate) fn settle_applied(
+        &self,
+        scope: ScopeId,
+        correlation: CorrelationId,
+        charge: Cost,
+    ) -> Result<bool, KernelError> {
         self.attempt(|| {
             let Some((row, version)) = self.load::<Spend>(&Key::Spend(scope))? else {
-                return Ok(Plan::Done(()));
+                return Ok(Plan::Done(false));
             };
             match row.settle(correlation, charge) {
-                Settle::NoHold => Ok(Plan::Done(())),
+                Settle::NoHold => Ok(Plan::Done(false)),
                 Settle::Overflow => Err(KernelError::OutOfRange),
                 Settle::Settled(next) => {
                     let put = Transaction::new().put(Record::Spend(next), Expect::Version(version));
-                    Ok(Plan::Commit(put, ()))
+                    Ok(Plan::Commit(put, true))
                 }
             }
         })

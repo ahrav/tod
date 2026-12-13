@@ -60,9 +60,14 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
   outcome and then returns the write's error. A failed settle returns the outcome with the hold's amount as its
   charge. A settle refused before it applied leaves the hold; a settle answered `Unavailable` may have applied, so
   the row holds either the hold or the charge, and the outcome's amount is the conservative one in both cases. A
-  hold that an outside writer removed before the settle is settled as no hold, and the outcome reports the
-  charge the outcome asked for. A kill leaves its hold, which counts until a settle: the store's kill refuses the
-  handle's own settle too.
+  hold that another writer removed before the settle is found as no hold: the turn's settle posts nothing and
+  counts as failed, and the outcome reports the hold's amount, the same conservative figure, which is no receipt
+  of what that writer posted. So `charge` has one meaning here, in the rustdoc of `ModelOutcome` and in "The
+  model policy is the host's, and its instruction version names it whole"
+  (`80-the-model-policy-is-the-host-s-and-its-instruction-version-n.md`): what the turn settled against its hold,
+  and the hold's amount where its settle failed. The public `settle_spend` still answers `Ok(())` for a missing
+  row or hold; the turn reads whether its put applied from the same plan and commit. A kill leaves its hold,
+  which counts until a settle: the store's kill refuses the handle's own settle too.
 - **The lost position, by design.** A turn whose input id another turn took first has lost its position: it
   settles at nothing, writes no trace entry and returns `Contended`, and a new call takes the next position. It
   leaves two commits on the spend row and `append` as an unreferenced blob, so it commits by design (C6). A

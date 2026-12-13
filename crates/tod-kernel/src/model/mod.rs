@@ -273,7 +273,7 @@ impl Turn<'_> {
         let asked = context.cost;
         let wrote = kernel.write_entry_at(self.id(label), &context, label.kind(), payload, absent);
         // `settle` attempts to charge the hold for the outcome before returning a trace-write error.
-        let settled = kernel.settle_spend(self.scope, self.correlation, asked);
+        let settled = kernel.settle_applied(self.scope, self.correlation, asked);
         match wrote.map_err(kind_only)? {
             Written::New => {}
             Written::Taken | Written::Guarded => {
@@ -281,7 +281,11 @@ impl Turn<'_> {
                 return Err(KernelError::Trace(TraceError::Port(refused)));
             }
         }
-        let charge = if settled.is_ok() { asked } else { self.hold };
+        let charge = if matches!(settled, Ok(true)) {
+            asked
+        } else {
+            self.hold
+        };
         Ok(match sent {
             Ok(answer) => ModelOutcome::Answered {
                 output: answer.output,

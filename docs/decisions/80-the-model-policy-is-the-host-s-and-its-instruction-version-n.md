@@ -13,4 +13,6 @@ builds a policy keeps the rule.
 
 `tod_core::verbs::ModelOutcome` is closed: `Answered { output, stop, charge }`, `Faulted { recovery, charge }`
 and `OverLimit`. `charge` is what the turn settled against its hold, and the hold's amount where the settle
-failed. The model that served stands in the output entry, where a reader of the run's trace finds it.
+failed. A settle that found no hold under the turn's id counts as failed here: the turn posted nothing, so it
+reports the hold's amount, which is a conservative figure for the turn and no receipt of what the spend row
+holds. The model that served stands in the output entry, where a reader of the run's trace finds it.
