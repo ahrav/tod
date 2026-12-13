@@ -999,7 +999,11 @@ mod acceptance {
             world.store.before_commit(world.pause_hook(ScopeId::STORE));
             let log = world.rig.destination.log().len();
             let attempts = world.store.commit_attempts().len();
-            assert_eq!(world.kernel().dispatch(&lease, operation), Err(PUBLISH));
+            assert_eq!(
+                world.kernel().dispatch(&lease, operation),
+                Err(KernelError::Contended),
+                "a send again whose mark a pause fails behind its lookup answers Contended"
+            );
             assert_eq!(world.store.ran().before_commit, 1, "the hook fired");
             assert_eq!(
                 world.store.commit_attempts()[attempts..],
@@ -1012,6 +1016,14 @@ mod acceptance {
                 .map(|call| call.verb)
                 .collect();
             assert_eq!(verbs, ["lookup"], "one lookup and no delivery");
+            let attempts = world.store.commit_attempts().len();
+            world.refused(&lease, operation);
+            assert_eq!(
+                world.store.commit_attempts().len(),
+                attempts,
+                "the next call answers the denial and tries no commit"
+            );
+            assert_eq!(world.operation(operation), before, "no mark is stored");
 
             for (resumes, payload) in [false, true].into_iter().zip(rechecked) {
                 let world = World::new();
