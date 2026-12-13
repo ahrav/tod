@@ -2383,11 +2383,9 @@ fn rewrite(rig: &Rig, task: TaskId, change: fn(&mut Task)) -> impl FnOnce() + Se
     }
 }
 
-/// After the peer writes to `task`, the hook gives `handoff` the resulting store snapshot.
-fn last_write(world: &World, task: TaskId, last: Writer, handoff: &Handoff) -> Hook {
-    let rig = &world.rig;
-    let (peer, observer, handed) = (rig.other_worker(), rig.worker_store(), handoff.clone());
-    let write: Hook = match last {
+fn peer_write(rig: &Rig, task: TaskId, last: Writer) -> Hook {
+    let peer = rig.other_worker();
+    match last {
         Writer::Cancel => Box::new(move || {
             assert_eq!(peer.cancel_task(task), Ok(()), "the host cancels the task");
         }),
@@ -2402,7 +2400,13 @@ fn last_write(world: &World, task: TaskId, last: Writer, handoff: &Handoff) -> H
             (row.lease_holder, row.lease_expires_at) = (None, None);
         })),
         Writer::Conflict => Box::new(rewrite(rig, task, |_| {})),
-    };
+    }
+}
+
+/// After the peer writes to `task`, the hook gives `handoff` the resulting store snapshot.
+fn last_write(world: &World, task: TaskId, last: Writer, handoff: &Handoff) -> Hook {
+    let (write, observer) = (peer_write(&world.rig, task, last), world.rig.worker_store());
+    let handed = handoff.clone();
     Box::new(move || {
         write();
         handed.hand(&observer);
@@ -2509,7 +2513,16 @@ fn cancel_contention_legs(label: &str) {
     for (last, want, state) in legs {
         let world = World::new(label);
         let lease = world.leased();
-        let handoff = contend(&world, lease.task, 7, last);
+        let (slot, observer) = (Arc::new(Mutex::new(None)), world.rig.worker_store());
+        let (kept, write) = (slot.clone(), peer_write(&world.rig, lease.task, last));
+        world.store.before_commit(move || {
+            write();
+            *locked(&kept) = Some(snapshot(&observer));
+        });
+        for _ in 0..7 {
+            let conflict = rewrite(&world.rig, lease.task, |_| {});
+            world.store.before_commit(conflict);
+        }
         world.store.before_commit(|| {});
         let refused = PortErrorKind::Refused;
         world.rig.ports.sandbox().fail_next_submit(refused);
@@ -2523,7 +2536,7 @@ fn cancel_contention_legs(label: &str) {
         );
         assert_eq!(
             Some(snapshot(world.observer())),
-            handoff.take(),
+            locked(&slot).take(),
             "{last:?}: the cancel writes nothing after the last peer write"
         );
         let ran = world.store.ran().before_commit;

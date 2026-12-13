@@ -31,10 +31,6 @@ impl Handoff {
     pub fn hand(&self, observer: &InMemoryRecordStore) {
         *locked(&self.0) = Some(snapshot(observer));
     }
-
-    pub fn take(&self) -> Option<Vec<Versioned>> {
-        locked(&self.0).take()
-    }
 }
 
 /// Asserts that `call` returns `Err(want)` and that the store read through `observer`, the commit count of
