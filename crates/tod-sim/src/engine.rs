@@ -594,7 +594,9 @@ impl Run {
                     break;
                 }
                 Err(failure) => {
-                    self.fail(failure);
+                    if !self.fail_at_bound() {
+                        self.fail(failure);
+                    }
                     break;
                 }
             }
@@ -863,7 +865,9 @@ impl Run {
             Err(error) => {
                 let state = self.world.task(task).map(|held| held.state);
                 let moved = matches!(state, Some(TaskState::Done | TaskState::Cancelled));
-                if let Err(failure) = classify(&error, moved) {
+                if let Err(failure) = classify(&error, moved)
+                    && !self.fail_at_bound()
+                {
                     self.fail(failure);
                 }
             }
@@ -1287,7 +1291,7 @@ impl Engine for Run {
             Some(Order::Claim(other, task)) => self.claim_for(slot, mark.as_ref(), other, task),
             None => {}
         }
-        if self.failed() {
+        if (answer.order.is_some() && self.fail_at_bound()) || self.failed() {
             return Grant::Crash;
         }
         let positions = self.positions(call);

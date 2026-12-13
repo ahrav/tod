@@ -23,12 +23,16 @@ empty read. A separate wave can require a separate empty read before the pump re
 of the planned bound and this intake cost plus one: reaching the bound exactly stops the run. The run-wide cap
 still applies. Two deliveries on one source in separate waves can therefore use their full 28 calls.
 
-The engine checks both bounds before every gated call and after every step of either phase, and the liveness
-phase checks them before it stops the faults. A fault-phase step whose last call is the run's 1,200th ends the
-run with `liveness-bound` there, whatever the step returns: no arrival is pushed, the phase does not change and
-no liveness role runs behind it. The case
-`a_fault_step_that_ends_at_the_run_cap_starts_no_arrival_and_no_liveness_role` runs it with the oracle on and
-off.
+The engine checks both bounds before every gated call, after every step of either phase, behind a nested step or
+claim that `before` runs, and before it records a role step's error or a nested claim's classified error; the
+liveness phase also checks them before it stops the faults. A fault-phase step whose last call is the run's
+1,200th ends the run with `liveness-bound` there, whatever the step returns, an error among them: no arrival is
+pushed, the phase does not change and no liveness role runs behind it. Where a nested step or claim makes the
+run's 1,200th call, the suspended call that ordered it is answered with a crash, so it reaches no adapter, and a
+failure recorded inside the nested frame, by the oracle or by a role, stays the run's failure (C5 of the
+liveness draft's second delta round). The cases
+`a_fault_step_that_ends_at_the_run_cap_starts_no_arrival_and_no_liveness_role` and
+`a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied` run them with the oracle on and off.
 
 The first failure closes admission to both fallible and infallible port adapters. The clock and entropy wrappers
 share one atomic counter: each admitted call consumes one unit, and a recorded failure closes the counter.
