@@ -13,6 +13,7 @@ use tod_core::verbs::EffectRequest;
 
 use crate::faults::Profile;
 use crate::plan_waits::{self, Rows, WaitRow, Waits};
+use crate::report::Word;
 use crate::scenarios::{Push, View};
 use crate::seed::{Stream, below, cohort, stream};
 
@@ -132,6 +133,7 @@ impl TaskPlan {
     pub fn new(shape: &Shape, case: &str, seed: u64) -> Self {
         let params = stream(case, seed, Stream::Params);
         let slots = usize::try_from(draw_in(&params, "slots", shape.slots, (2, 3))).expect("small");
+        let reorder = shape.profile.words(seed).contains(&Word::Reorder);
         let goal = |_| PlanTask {
             finding: None,
             rows: vec![RowPlan::Effect(0)],
@@ -151,7 +153,14 @@ impl TaskPlan {
             let size = (1 + below(&params, MAX_TASK_ROWS)).min(room + 1);
             let rows = match shape.waits.rows {
                 Rows::Effects => rows_of(&params, size.min(EFFECT_ROWS)),
-                _ => plan_waits::rows(&params, &shape.waits, tasks.len(), size, finding == 0),
+                _ => plan_waits::rows(
+                    &params,
+                    &shape.waits,
+                    tasks.len(),
+                    size,
+                    finding == 0,
+                    reorder,
+                ),
             };
             tasks.push(PlanTask {
                 finding: Some(finding),

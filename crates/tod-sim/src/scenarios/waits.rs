@@ -3,7 +3,7 @@
 use crate::faults::Profile;
 use crate::plan_tasks::Shape;
 use crate::plan_waits::{Rows, Waits};
-use crate::report::{Case, Oracle, Report};
+use crate::report::Case;
 use crate::scenarios::tasks::run_shape;
 
 pub const I3: &str = "sim::i3::waits_settle_once_under_racing_settlers";
@@ -47,11 +47,7 @@ pub const I6_CRASH_SHAPE: Shape = Shape {
 };
 
 pub const I6_STALE_SHAPE: Shape = Shape {
-    slots: (2, 2),
-    tasks: (1, 4),
-    goal_pair: false,
     cancel: true,
-    probe: false,
     waits: Waits {
         rows: Rows::Mixed,
         ahead: true,
@@ -62,19 +58,8 @@ pub const I6_STALE_SHAPE: Shape = Shape {
         drawn_crashes: false,
         all_words: false,
     },
+    ..I6_CRASH_SHAPE
 };
-
-fn i3(seed: u64, oracle: Oracle) -> Report {
-    run_shape(&I3_SHAPE, I3, seed, oracle)
-}
-
-fn i6_crash(seed: u64, oracle: Oracle) -> Report {
-    run_shape(&I6_CRASH_SHAPE, I6_CRASH, seed, oracle)
-}
-
-fn i6_stale(seed: u64, oracle: Oracle) -> Report {
-    run_shape(&I6_STALE_SHAPE, I6_STALE, seed, oracle)
-}
 
 #[must_use]
 pub fn cases() -> Vec<Case> {
@@ -82,17 +67,17 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: I3,
             invariant: 3,
-            run: i3,
+            run: |seed, oracle| run_shape(&I3_SHAPE, I3, seed, oracle),
         },
         Case {
             name: I6_CRASH,
             invariant: 6,
-            run: i6_crash,
+            run: |seed, oracle| run_shape(&I6_CRASH_SHAPE, I6_CRASH, seed, oracle),
         },
         Case {
             name: I6_STALE,
             invariant: 6,
-            run: i6_stale,
+            run: |seed, oracle| run_shape(&I6_STALE_SHAPE, I6_STALE, seed, oracle),
         },
     ]
 }

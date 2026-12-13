@@ -64,8 +64,8 @@ mod plan {
     use tod_core::records::DestinationId;
     use tod_sim::faults::COHORTS;
     use tod_sim::plan_tasks::{RowPlan, Shape, TaskPlan, delivery, destination};
-    use tod_sim::plan_waits::{Class, DEADLINES_MS, Rows, correlation};
-    use tod_sim::report::{Oracle, Word};
+    use tod_sim::plan_waits::{CLASSES, Class, DEADLINES_MS, Rows, correlation};
+    use tod_sim::report::{Decision, Oracle, Word};
     use tod_sim::roles::tasks::witness;
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
     use tod_sim::scenarios::waits;
@@ -113,6 +113,17 @@ mod plan {
                                 assert_eq!(wait.correlation, correlation(ordinal, row), "{at}");
                                 assert!(DEADLINES_MS.contains(&wait.deadline_ms), "{at}");
                                 assert!(wait.ahead || !shape.waits.ahead, "{at}");
+                                let reorder = shape.profile.words(seed).contains(&Word::Reorder);
+                                let forced =
+                                    shape.waits.early_first && task.finding == Some(0) && row == 0;
+                                if !reorder && !forced {
+                                    assert_ne!(wait.class, Class::Early, "{at}: reorder is off");
+                                    let short = wait.deadline_ms < 20_000;
+                                    assert!(
+                                        wait.class == Class::Never || !short,
+                                        "{at}: reorder is off"
+                                    );
+                                }
                                 RowKind::Wait(wait.correlation)
                             }
                         };
@@ -183,6 +194,34 @@ mod plan {
                 .map(|d| (d.kind, d.value))
                 .collect();
             assert_eq!(recorded, plan.decisions(), "seed {seed}");
+            let mut records = recorded.iter();
+            for (at, task) in plan.tasks.iter().enumerate() {
+                let rows = u64::try_from(task.rows.len()).expect("small");
+                let Some(&(_, value)) =
+                    records.find(|d| d.0 == tod_sim::plan_waits::KIND_PLAN_TASK)
+                else {
+                    panic!("seed {seed}: task {at} has no record");
+                };
+                assert_eq!(value & 0xffff, rows, "seed {seed}");
+                for (row, kind) in task.rows.iter().enumerate() {
+                    let (_, value) = *records.next().expect("a row record");
+                    let place = (u64::try_from(at).expect("small") << 40)
+                        | (u64::try_from(row).expect("small") << 32);
+                    assert_eq!(value & !0xffff_ffff, place, "seed {seed}");
+                    let RowPlan::Wait(wait) = kind else { continue };
+                    let class = CLASSES[usize::try_from((value >> 8) & 0xff).expect("small")];
+                    assert_eq!(
+                        (value >> 31 & 1, class, value & 1 == 1),
+                        (1, wait.class, wait.ahead)
+                    );
+                    let deadline = records.next().expect("a deadline record");
+                    assert_eq!(
+                        *deadline,
+                        (KIND_PLAN_DEADLINE, wait.deadline_ms),
+                        "seed {seed}"
+                    );
+                }
+            }
         }
         assert_eq!(classes.len(), 4, "{classes:?}");
         assert_eq!(deadlines.into_iter().collect::<Vec<_>>(), DEADLINES_MS);
@@ -194,13 +233,16 @@ mod plan {
             (waits::I6_CRASH_SHAPE, waits::I6_CRASH),
             (waits::I6_STALE_SHAPE, waits::I6_STALE),
         ] {
-            assert!(!shape.probe, "{case}");
+            assert_eq!((shape.slots, shape.probe), ((2, 2), false), "{case}");
             for seed in 0..64 {
-                assert_eq!(
-                    TaskPlan::new(&shape, case, seed).slots,
-                    2,
-                    "{case} seed {seed}"
-                );
+                let report = run_shape(&shape, case, seed, Oracle::Off);
+                let records = report.trace.records();
+                let slots: BTreeSet<u16> = records.iter().map(|d| d.slot).collect();
+                let slots: Vec<u16> = slots
+                    .into_iter()
+                    .filter(|&slot| slot != Decision::NO_SLOT)
+                    .collect();
+                assert_eq!(slots, [0, 1], "{case} seed {seed}");
             }
         }
     }
@@ -347,7 +389,7 @@ mod witness {
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 28] = [
+    const WITNESSES: [(&str, Option<&str>); 29] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -356,7 +398,8 @@ mod witness {
         (waits::ROW_5_EARLY, None),
         (waits::ROW_5_NO_WAIT, None),
         (waits::ROW_5_REGISTER, None),
-        (waits::ROW_6, None),
+        (waits::ROW_6_AFTER_TIMEOUT, None),
+        (waits::ROW_6_AFTER_COMPLETION, None),
         (engine::ROW_9, None),
         (engine::ROW_10, None),
         (engine::ROW_11, Some("sim::i2::")),
@@ -380,7 +423,7 @@ mod witness {
 
     /// The sweep uses `ORACLE_SEED` to compare `Oracle::On` with `Oracle::Off` and check the expected premises.
     const ORACLE_SEED: u64 = 0;
-    const FAULT_SEED: u64 = 15;
+    const FAULT_SEED: u64 = 7;
 
     /// The names of the cases whose run at the oracle seed with the oracle off holds a premise or an accepted
     /// count. A run with the oracle off judges nothing, so both maps of its report are empty.
@@ -416,6 +459,7 @@ mod witness {
             for seed in (FAULT_SEED..64).step_by(8) {
                 let report = (case.run)(seed, Oracle::On);
                 let off = (case.run)(seed, Oracle::Off);
+                assert_eq!(report.failure, None, "{} at seed {seed}", case.name);
                 assert_eq!(
                     report.digest(),
                     off.digest(),

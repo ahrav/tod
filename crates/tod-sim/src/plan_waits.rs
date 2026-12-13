@@ -8,7 +8,9 @@ use tod_core::records::{
     CorrelationId, DeliveryId, DeliveryKey, EventKind, Key, TaskState, Timestamp,
 };
 
-use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, source, stored_task};
+use crate::plan_tasks::{
+    Closing, DESTINATIONS, EFFECT_ROWS, MAX_ROWS, RowPlan, TaskPlan, source, stored_task,
+};
 use crate::ports::Verb;
 use crate::scenarios::{Push, View};
 use crate::seed::below;
@@ -108,6 +110,7 @@ pub(crate) fn rows(
     task: usize,
     size: u64,
     first: bool,
+    reorder: bool,
 ) -> Vec<RowPlan> {
     let mixed = waits.rows == Rows::Mixed;
     let size = usize::try_from(if mixed && first { size.max(2) } else { size }).expect("small");
@@ -119,15 +122,22 @@ pub(crate) fn rows(
         let effect = if mixed && first && row < 2 {
             row == 1
         } else {
-            drawn && effects < 2
+            drawn && wide(effects) < EFFECT_ROWS
         };
         if effect {
-            rows.push(RowPlan::Effect((start + effects) % 2));
+            rows.push(RowPlan::Effect((start + effects) % DESTINATIONS.len()));
             effects += 1;
             continue;
         }
-        let class = CLASSES[draw_index(params, CLASSES.len())];
-        let deadline_ms = DEADLINES_MS[draw_index(params, DEADLINES_MS.len())];
+        let classes = if reorder { &CLASSES[..] } else { &CLASSES[1..] };
+        let class = classes[draw_index(params, classes.len())];
+        let long = !reorder && class != Class::Never;
+        let deadlines = if long {
+            &DEADLINES_MS[2..]
+        } else {
+            &DEADLINES_MS[..]
+        };
+        let deadline_ms = deadlines[draw_index(params, deadlines.len())];
         let early = waits.early_first && first && row == 0;
         rows.push(RowPlan::Wait(WaitRow {
             correlation: correlation(task, row),
@@ -212,5 +222,66 @@ impl TaskPlan {
             }
         }
         decisions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::verbs::StepEnd;
+
+    use super::*;
+    use crate::roles::fixture::another;
+    use crate::slot::Mark;
+    use crate::world::testing::{A, rig};
+
+    #[test]
+    fn a_racing_completion_is_released_while_its_registration_is_in_flight() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let _ = another(&rig, &mut slot, "t0r0", 0);
+        let id = correlation(0, 0);
+        let wait = |class| WaitRow {
+            correlation: id,
+            class,
+            deadline_ms: 1,
+            ahead: false,
+        };
+        let mark = |verb| Mark {
+            slot: A,
+            verb,
+            lease: None,
+        };
+        let step = Verb::CommitStep {
+            then: StepEnd::Continue,
+            handled: Vec::new(),
+            waits: vec![id],
+            destinations: Vec::new(),
+        };
+        let other = Verb::RegisterWait(correlation(0, 1));
+        for (flight, registering) in [
+            (Vec::new(), false),
+            (vec![mark(other)], false),
+            (vec![mark(Verb::RegisterWait(id))], true),
+            (vec![mark(step)], true),
+        ] {
+            let view = View {
+                world: &rig.shared.world,
+                pushed: 0,
+                in_flight: &flight,
+            };
+            assert_eq!(
+                released(&view, 0, wait(Class::Racing)),
+                registering,
+                "{flight:?}"
+            );
+            assert!(!released(&view, 0, wait(Class::Late)), "{flight:?}");
+            assert!(released(&view, 0, wait(Class::Early)), "{flight:?}");
+            assert!(!released(&view, 0, wait(Class::Never)), "{flight:?}");
+            assert!(
+                !released(&view, 1, wait(Class::Early)),
+                "task 1 is not stored"
+            );
+        }
+        rig.engine.release();
     }
 }
