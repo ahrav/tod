@@ -36,6 +36,9 @@ use support::*;
 
 const LONG: u64 = 600_000;
 
+/// One relayed `register_wait` that stores a new wait accounts for three additional reads of the wait's key.
+const REGISTRATION_READS: usize = 3;
+
 struct Fixture {
     rig: Rig,
     store: Arc<Hooked>,
@@ -729,6 +732,14 @@ mod acceptance {
                         assert_eq!(turn(did, kind).refused, None);
                         assert_eq!(fx.reply(k as u64), reply);
                         assert_eq!(commits, 1, "a wait or a step is one applied transaction");
+                        if !*in_step {
+                            let id = script::wait_at(seed, k as u64 - 1, far).correlation_id;
+                            assert_eq!(
+                                fx.store.reads(&Key::Wait(id)),
+                                REGISTRATION_READS,
+                                "pass {k} calls register_wait once"
+                            );
+                        }
                     }
                     Step::Handle(_) => {
                         assert_eq!(did, PassKind::Ended(EndCause::Parked));
@@ -821,7 +832,10 @@ mod acceptance {
             let early = script::wait_at(seed, 0, far).correlation_id;
             let completion = fx.rig.take_in(arrival("early").with_correlation_id(early));
             fx.start();
-            let before = applied.load(Ordering::SeqCst);
+            let (before, read) = (
+                applied.load(Ordering::SeqCst),
+                fx.store.reads(&Key::Wait(early)),
+            );
             assert_eq!(turn(fx.did(), RequestKind::RegisterWait).refused, None);
             assert_eq!(
                 fx.reply(1),
@@ -832,6 +846,11 @@ mod acceptance {
                 applied.load(Ordering::SeqCst) - before,
                 1,
                 "the wait and its completion are one applied transaction"
+            );
+            assert_eq!(
+                fx.store.reads(&Key::Wait(early)) - read,
+                REGISTRATION_READS,
+                "the pass calls register_wait once"
             );
             assert_eq!(fx.rig.event_status(completion), EventStatus::Handled);
         }
