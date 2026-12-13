@@ -18,7 +18,7 @@ impl Kernel {
             let task = if let Some(correlation) = stored.correlation_id {
                 match self.load::<Wait>(&Key::Wait(correlation))? {
                     Some((wait, _)) if wait.compartment == stored.compartment => wait.task,
-                    Some(_) | None => return Ok(Plan::Done(None)),
+                    _ => return Ok(Plan::Done(None)),
                 }
             } else {
                 let serves = stored

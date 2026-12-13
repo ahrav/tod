@@ -437,8 +437,8 @@ impl Kernel {
     /// One unfenced commit settles an `Open` wait under its version, marks a completion event handled and
     /// returns a `Waiting` task to `Pending`. A completion is judged before the wait's state: the event must
     /// exist, carry the wait's correlation id, stand in the wait's compartment and be unbound or bound to the
-    /// wait's task. A completion offered
-    /// to a settled wait ends `Handled` and bound to the wait's task, in a commit of the event alone, and the
+    /// wait's task. A completion offered to a settled wait ends `Handled` and bound to the wait's task, in a
+    /// commit of the event alone, and the
     /// call returns `AlreadySettled`; an event already handled is left as stored. A settled wait keeps its
     /// record and its store version, and a timeout offered to it answers `AlreadySettled` at any store time.
     pub fn settle_wait(

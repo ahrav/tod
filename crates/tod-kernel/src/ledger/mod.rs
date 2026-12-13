@@ -155,7 +155,8 @@ impl Kernel {
     /// destination blocks it, and a task row that holds both `exposed` and `read_private` defers it; either
     /// answers `Denied(Publish)` once the rows the mark read hold their versions, with nothing written, looked up
     /// or sent. The mark's commit checks the task row's version, so a fact committed after the admission fails
-    /// the mark. On `Dispatched` an admitted send then looks the write up, and a held write's confirmation takes one store version of the operation. A send
+    /// the mark. On `Dispatched` an admitted send then looks the write up, and a held write's confirmation takes
+    /// one store version of the operation. A send
     /// needs three versions left (the mark, the outcome, and the receipt or lookup that settles an `Unknown`
     /// outcome) and returns `OutOfRange` with fewer, before any mark or send. It commits the fenced mark with a
     /// guard on each scope version it read before the destination call. The call that meets an outcome it

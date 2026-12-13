@@ -12,15 +12,15 @@ use crate::{DenialKind, Kernel, KernelError, Plan};
 const DENIED: KernelError = KernelError::Denied(DenialKind::Read);
 
 /// `admitted` records the greatest citation depth at which the pass admitted each source. `rows` records the
-/// key and store version of every row the pass read, `None` for a key it found absent. `exposed` and `private`
-/// are the facts the closure owes the actor's task: an event or a flagged claim, and a row of a compartment
-/// other than the task's own.
+/// key and store version of every row the pass read, `None` for a key it found absent. `exposed` and
+/// `read_private` are the facts the closure owes the actor's task: an event or a flagged claim, and a row of a
+/// compartment other than the task's own.
 #[derive(Default)]
 struct Pass {
     admitted: BTreeMap<Key, usize>,
     rows: Vec<(Key, Option<u64>)>,
     exposed: bool,
-    private: bool,
+    read_private: bool,
 }
 
 /// A judged read: the served record, and the actor's task row with its store version.
@@ -113,7 +113,7 @@ impl Reader<'_> {
             return Err(DENIED);
         }
         pass.exposed |= untrusted(record);
-        pass.private |= at != self.home;
+        pass.read_private |= at != self.home;
         Ok(())
     }
 }
@@ -148,19 +148,21 @@ impl Kernel {
                 mut task,
                 version,
             } = judged?;
-            let owed = (pass.exposed && !task.exposed) || (pass.private && !task.read_private);
-            if !owed {
+            let facts = (
+                task.exposed || pass.exposed,
+                task.read_private || pass.read_private,
+            );
+            if facts == (task.exposed, task.read_private) {
                 return Ok(Plan::Done(record));
             }
-            task.exposed |= pass.exposed;
-            task.read_private |= pass.private;
+            (task.exposed, task.read_private) = facts;
             let put = Transaction::new().put(Record::Task(task), Expect::Version(version));
             Ok(Plan::Commit(put, record))
         });
         // The fact commit is the one commit of `read`, a single unfenced put, so a refusal of it other than a
         // conflict is a failed store.
         match served {
-            Err(KernelError::LeaseLost | KernelError::TooLarge) => Err(KernelError::Unavailable),
+            Err(KernelError::TooLarge) => Err(KernelError::Unavailable),
             other => other,
         }
     }
