@@ -2294,28 +2294,44 @@ fn rewrite(rig: &Rig, task: TaskId, change: fn(&mut Task)) -> impl FnOnce() + Se
     }
 }
 
-/// Queues a peer's write before each of the next `conflicts + 1` commits of the world's kernel: a rewrite of
-/// `task`'s unchanged row under its stored version before each of the first `conflicts` commit attempts, then
-/// `last`.
-fn contend(world: &World, task: TaskId, conflicts: usize, last: Writer) {
+/// After the peer writes to `task`, the hook gives `handoff` the resulting store snapshot.
+fn last_write(world: &World, task: TaskId, last: Writer, handoff: &Handoff) -> Hook {
     let rig = &world.rig;
-    let (peer, observer) = (rig.other_worker(), rig.worker_store());
-    match last {
-        Writer::Cancel => world.store.before_commit(move || {
+    let (peer, observer, handed) = (rig.other_worker(), rig.worker_store(), handoff.clone());
+    let write: Hook = match last {
+        Writer::Cancel => Box::new(move || {
             assert_eq!(peer.cancel_task(task), Ok(()), "the host cancels the task");
         }),
-        Writer::Takeover => world.store.before_commit(move || {
-            observer.advance(LEASE_TERM_MS + 1);
-            assert!(peer.claim(task).is_ok(), "the peer claims past the lease");
-        }),
-        Writer::Unlease => world.store.before_commit(rewrite(rig, task, |row| {
+        Writer::Takeover => {
+            let clock = rig.worker_store();
+            Box::new(move || {
+                clock.advance(LEASE_TERM_MS + 1);
+                assert!(peer.claim(task).is_ok(), "the peer claims past the lease");
+            })
+        }
+        Writer::Unlease => Box::new(rewrite(rig, task, |row| {
             (row.lease_holder, row.lease_expires_at) = (None, None);
         })),
-        Writer::Conflict => world.store.before_commit(rewrite(rig, task, |_| {})),
-    }
+        Writer::Conflict => Box::new(rewrite(rig, task, |_| {})),
+    };
+    Box::new(move || {
+        write();
+        handed.hand(&observer);
+    })
+}
+
+/// Queues a peer's write before each of the next `conflicts + 1` commits of the world's kernel: a rewrite of
+/// `task`'s unchanged row under its stored version before each of the first `conflicts` commit attempts, then
+/// `last`. After `last`, its hook gives the returned handoff the resulting store snapshot.
+fn contend(world: &World, task: TaskId, conflicts: usize, last: Writer) -> Handoff {
+    let handoff = Handoff::new();
+    world
+        .store
+        .before_commit(last_write(world, task, last, &handoff));
     for _ in 0..conflicts {
-        world.store.before_commit(rewrite(rig, task, |_| {}));
+        world.store.before_commit(rewrite(&world.rig, task, |_| {}));
     }
+    handoff
 }
 
 /// After seven version conflicts under the same token, a cancel, a takeover or a rewrite of the row with no
@@ -2333,10 +2349,18 @@ fn question_contention_legs(label: &str) {
     for (last, want) in wants {
         let world = World::new(label);
         let lease = world.leased();
-        contend(&world, lease.task, 7, last);
+        let handoff = contend(&world, lease.task, 7, last);
         let kinds = |kind| world.observer().scan(kind).unwrap().len();
         let (waits, notes) = (kinds(RecordKind::Wait), kinds(RecordKind::Note));
-        assert_eq!(world.kernel.ask_person(&lease, ask()), Err(want.clone()));
+        let destination = &world.rig.destination;
+        assert_refused_after_hook(
+            world.observer(),
+            world.caller(),
+            destination,
+            &handoff,
+            want.clone(),
+            || world.kernel.ask_person(&lease, ask()),
+        );
         let ran = world.store.ran().before_commit;
         assert_eq!(ran, 8, "{want:?}: eight plans conflicted");
         let stored = (kinds(RecordKind::Wait), kinds(RecordKind::Note));
@@ -2359,11 +2383,18 @@ fn tool_contention_legs(label: &str) {
     for (conflicts, last, want) in legs {
         let world = World::new(label);
         let lease = world.leased();
-        contend(&world, lease.task, conflicts, last);
+        let handoff = contend(&world, lease.task, conflicts, last);
         let kinds = |kind| world.observer().scan(kind).unwrap().len();
         let (waits, notes) = (kinds(RecordKind::Wait), kinds(RecordKind::Note));
-        let answer = world.kernel.run_tool(&lease, world.input(8));
-        assert_eq!(answer, Err(want), "{last:?} after {conflicts} conflicts");
+        let (destination, request) = (&world.rig.destination, world.input(8));
+        assert_refused_after_hook(
+            world.observer(),
+            world.caller(),
+            destination,
+            &handoff,
+            want,
+            || world.kernel.run_tool(&lease, request),
+        );
         let ran = world.store.ran().before_commit;
         assert_eq!(ran, conflicts + 1, "{last:?}: each queued write fired");
         let stored = (kinds(RecordKind::Wait), kinds(RecordKind::Note));
@@ -2389,12 +2420,23 @@ fn cancel_contention_legs(label: &str) {
     for (last, want, state) in legs {
         let world = World::new(label);
         let lease = world.leased();
-        contend(&world, lease.task, 7, last);
+        let handoff = contend(&world, lease.task, 7, last);
         world.store.before_commit(|| {});
         let refused = PortErrorKind::Refused;
         world.rig.ports.sandbox().fail_next_submit(refused);
+        let commits = world.caller().commits();
         let answer = world.kernel.run_tool(&lease, world.input(8));
         assert_eq!(answer, Err(want), "{last:?}: the cancel's own error");
+        assert_eq!(
+            world.caller().commits(),
+            commits + 1,
+            "{last:?}: the call's commit applies and no commit of the cancel"
+        );
+        assert_eq!(
+            Some(snapshot(world.observer())),
+            handoff.take(),
+            "{last:?}: the cancel writes nothing after the last peer write"
+        );
         let ran = world.store.ran().before_commit;
         assert_eq!(ran, 9, "{last:?}: each queued write fired");
         let [call] = world.submitted()[..] else {
