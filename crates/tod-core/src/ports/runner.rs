@@ -641,11 +641,13 @@ pub fn conformance_polls(
     // across the `stop`, the refused `answer` and the repeated `stop` of `hang`.
     start(SuiteScript::AskThenHang, stopped);
     assert_eq!(wait_for(stopped), first, "the first request is number 1");
-    assert_eq!(
-        runner.poll(hang),
-        Ok(RunPoll::Idle),
-        "a fresh submit and its run's request leave an idle live run Idle"
-    );
+    for _ in 0..3 {
+        assert_eq!(
+            runner.poll(hang),
+            Ok(RunPoll::Idle),
+            "a fresh submit and its run's request leave an idle live run Idle"
+        );
+    }
     assert_eq!(runner.stop(hang), Ok(()), "stop on a live run is Ok");
     for _ in 0..2 {
         assert_eq!(

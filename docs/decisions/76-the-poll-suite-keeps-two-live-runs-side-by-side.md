@@ -8,7 +8,9 @@ one run while another lived. The first run has its answer and polls `Idle` when 
 The suite checks that the first run polls `Idle` again behind that fresh `submit` and the second run's first
 hand-over, so a runner that ends idle live runs on a fresh `submit` fails, and that the second run's request
 stays outstanding through the first run's `stop`, its refused `answer` under an answered number and its second
-`stop`, which keeps the cause `Stopped`. The first `AskThenHang` run is itself submitted behind step 1, while
+`stop`, which keeps the cause `Stopped`. The poll behind that hand-over is three polls in a row, each `Idle`,
+so a runner that answers a consecutive poll of an idle run with another run's outstanding request fails.
+The first `AskThenHang` run is itself submitted behind step 1, while
 the `Echo` run has request 1 outstanding, and the suite requires its request 1 outstanding after the `Echo`
 run's three accepted answers, its end and the calls behind that end.
 The three refused calls of the ticket's step 6, `poll`, `answer` and `stop` under an id with no accepted work,

@@ -599,6 +599,9 @@ enum Fault {
     FreshSubmitEndsIdleRuns,
     /// A poll that returns `Idle` stops its run, so the run's next poll returns `Ended(Stopped)`.
     IdlePollStopsItsRun,
+    /// A poll of an idle run directly after an `Idle` poll of the same id returns the outstanding request of
+    /// another run, if another run has one.
+    SecondIdlePollReadsAnAsker,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -626,6 +629,8 @@ struct Seen {
     /// `free_answers` retains the `(run, seq)` pairs of answers under a free id, so a fault matches a later
     /// answer to an earlier one.
     free_answers: Vec<(CorrelationId, u64)>,
+    /// The id of the latest call, if that call was a poll that returned `Idle`.
+    idle_poll: Option<CorrelationId>,
 }
 
 impl Wrong {
@@ -690,11 +695,21 @@ impl Wrong {
         let inner_ids: Vec<_> = self.seen().runs.iter().map(|(_, inner)| *inner).collect();
         inner_ids.into_iter().filter(|inner| asks(*inner)).collect()
     }
+
+    fn another_asker(&self, own: CorrelationId) -> Option<CorrelationId> {
+        let asks =
+            |inner: CorrelationId| matches!(self.inner.log(inner).last(), Some(RunEvent::Asked(_)));
+        let inner_ids: Vec<_> = self.seen().runs.iter().map(|(_, inner)| *inner).collect();
+        inner_ids
+            .into_iter()
+            .find(|inner| *inner != own && asks(*inner))
+    }
 }
 
 impl Runner for Wrong {
     fn submit(&self, correlation: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
         let mut seen = self.seen();
+        seen.idle_poll = None;
         let known = seen.runs.iter().any(|(outer, _)| *outer == correlation);
         let restarts = known && self.fault == Some(Fault::DuplicateRestarts);
         let inner = if restarts {
@@ -720,6 +735,7 @@ impl Runner for Wrong {
     }
 
     fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
+        let repeats = self.seen().idle_poll.take() == Some(run);
         self.free_id(Call::Poll, run)?;
         let target = self.target(run, true);
         let polled = self.inner.poll(target)?;
@@ -736,12 +752,21 @@ impl Runner for Wrong {
             (Some(Fault::IdlePollStopsItsRun), RunPoll::Idle) => {
                 let _ = self.inner.stop(target);
             }
+            (Some(Fault::SecondIdlePollReadsAnAsker), RunPoll::Idle) if repeats => {
+                if let Some(asker) = self.another_asker(target) {
+                    return self.inner.poll(asker);
+                }
+            }
             _ => {}
+        }
+        if polled == RunPoll::Idle {
+            self.seen().idle_poll = Some(run);
         }
         Ok(polled)
     }
 
     fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError> {
+        self.seen().idle_poll = None;
         self.free_id(Call::Answer, run)?;
         let named = self.named(run);
         let refused_before = self.seen().free_answers.contains(&(run, seq));
@@ -786,6 +811,7 @@ impl Runner for Wrong {
     }
 
     fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
+        self.seen().idle_poll = None;
         self.free_id(Call::Stop, run)?;
         let (repeated, inner_ids): (bool, Vec<_>) = {
             let mut seen = self.seen();
@@ -1006,6 +1032,14 @@ fn the_poll_suite_fails_an_idle_poll_that_stops_its_run() {
     the_poll_suite_fails(
         Fault::IdlePollStopsItsRun,
         "a live run that asks nothing new polls Idle",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_a_second_idle_poll_that_reads_another_asking_run() {
+    the_poll_suite_fails(
+        Fault::SecondIdlePollReadsAnAsker,
+        "a fresh submit and its run's request leave an idle live run Idle",
     );
 }
 
