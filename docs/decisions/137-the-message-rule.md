@@ -1,0 +1,89 @@
+# The message rule
+Area: Tasks, ledger and gate
+
+The host admits an owner-bound operation only where its stored bytes carry a header for the leased task and its
+scope. An operation written by this kernel's verbs passes while its task stays in the scope it was written
+under; the check exists for every other writer: a fixture, an import, a migration, a host tool, a kernel of
+another build on the same store. The mark establishes the header's two ids and nothing else; that the body is
+stripped is the writer's property ("The hidden set, its cost and the first channel adapter's duties",
+`137-the-hidden-set-its-cost-and-the-first-channel-adapter-s-duti.md`).
+
+**The reserved id.** An effect is owner-bound where its destination id equals `tod_core::message::OWNER`, the
+text `owner`, by byte equality and nothing else: `Owner`, `owner` followed by a space and `owners` are other
+destinations. One function of the core, `is_owner_bound`, answers it, and the kernel calls it at two moments,
+the intent and the mark, since an operation holds no effect kind. A scope's chain must grant `owner` like any
+destination, with no implicit grant and no exemption, so a scope stays quiet toward the owner until a host
+grants it. The limit: a deployment that reaches the owner through another id sends bytes with no header and no
+strip, and the kernel cannot see it. The first channel adapter registers under `owner`. Weighed: reserved
+effect kinds, which a run evades by naming another kind; a field of `Authority` or of `Operation`, each a
+further change of the frozen contract.
+
+**Format 1.** The envelope is the format number 1 as one byte; the task id's 16 bytes and the scope id's 16
+bytes, each most significant first, as `to_bytes` gives them; the label as one length byte and its 1 to 64
+bytes; then the body to the end, with no length of its own. A header is 35 to 98 bytes. For the task id `01 02
+.. 10`, the scope id `11 12 .. 20`, the label `ops` and the body `hi` the envelope is `01`, the 32 id bytes,
+`03 6f 70 73`, `68 69`: 39 bytes. The format number covers the header's bytes and the values its three types
+accept; a change of any of them takes the next number, and a later reader keeps format 1 while a stored
+operation that can still be sent holds one. The writer, `envelope`, takes a task id, a scope id, a `ScopeName`
+and a run's bytes, strips the body, cannot fail, takes no destination, and its bytes depend on those four
+inputs alone.
+
+**The reader.** `read` returns an `Option` of a `Message`: the task id, the scope id, the label as a
+`ScopeName`, and the body as the bytes behind the header, borrowed and unjudged. It returns `None` for empty
+bytes, for format 0, for a format it does not know, for bytes that end inside the header and for a label that
+`ScopeName` refuses, and it never panics. It judges no body: a right header before an ill-formed byte reads,
+with that byte as its body.
+
+**The label.** The label is a copy for display: the name the scope held when the intent was planned, read from
+the scope row as stored, with no well-formedness judged there. No reader resolves a scope from it or compares it
+with a scope's current name; the scope id names the scope. The intent's commit checks no version of the scope
+row, since the planning function keeps its signature, so the label is the name the row held at that read.
+
+**At the intent.** For an owner-bound request, the ledger's one planning function reads the scope row of the
+leased task's own scope behind its two early answers (no plan for an operation past `Intended`; `OutOfRange` for
+a replacement that leaves too few versions) and ahead of the payload's put, and stores the envelope of that
+task's id, its scope id, the row's name and the request's bytes. `payload_hash` names the envelope, the bytes the
+destination receives, and the run's own bytes are stored nowhere. The read judges no authority. An absent scope
+row returns `NotFound` with the scope's key, with no payload put by that call and no commit. `request_effect`
+and a step's effects both call the function, so both paths wrap, and a request that replaces the task, the scope
+or the payload of an `Intended` operation builds the envelope again from the requesting task. For every other
+destination the function reads no scope row and stores the run's bytes.
+
+**At the mark.** `dispatch` keeps its answers in their order through the publish check: the absent task, the
+cancelled task, the fence, the absent operation, another task's operation, the state-only answers, then the
+chain's denial, which loads no payload. Behind the publish check and ahead of the lookup of a send again, for an
+owner-bound operation alone, it loads the payload and calls the reader. It requires the header's task id to be
+the leased task's id and its scope id to be the `scope` of that task's stored row. It compares the label with
+nothing and neither decodes nor judges the body. A failure returns `Denied(DenialKind::Publish)` through the
+publish denial's own confirmation: the answer stands where the rows the pass read still hold their versions, and
+else the pass runs again. Nothing is written, looked up or sent, for a first send and for a send again. The
+bytes handed to the destination are the bytes the check loaded.
+
+**Two orders change for `owner`.** A `Dispatched` operation whose write the destination holds and whose payload
+is absent or unreadable answers `PayloadMissing` or `Unavailable` where the held write confirmed it before; a
+reconcile still confirms it. An operation with too few store versions left and such a payload answers those
+errors where `OutOfRange` answered before. `reconcile`, `reconcile_task`, `record_receipt` and the outcome's
+commit read no payload and stay as they were.
+
+**The reply.** A reply binds to a task when its stored event names that task: `bind` returns the task an event
+names after one read of the event's row, with no commit and no read of a task row, and the kernel's ports hold
+no model port. Binding checks nothing about the task and changes no scope, task or grant. A task id is an
+address and no credential: whoever can write an arrival to a source can name any task. Whether a reply is the
+owner's word is decided by the source's authentication of its sender, which this increment does not build.
+
+**What a publish denial's read leaves unexplained.** An operation to `owner` without a valid header is a cause
+behind `Denied(Publish)` that rests on one operation's stored bytes, and a read of a publish denial from a task
+and a destination does not take those bytes, so such a read, once the kernel holds one, does not explain this
+cause.
+
+**A task moved by a host write.** A task that a host write moves to another scope fails the check at every mark
+for its `Dispatched` messages to the owner, since their headers name the scope they were written under.
+`cancel_task` is the way out.
+
+**Weighed and not built.** A comparison of the label with the scope's current name at the mark, which would
+strand a dispatched operation after a rename.
+
+**When the owner reads a host-written header before a stripped body.** A message reaches the owner with a
+host-written header and a stripped body where all four hold: every owner-bound operation is written by this
+kernel's verbs; the channel is wired under `owner` alone; the adapter meets its duties; and the run has no
+other path to the channel.

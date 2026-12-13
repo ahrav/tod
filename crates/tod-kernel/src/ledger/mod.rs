@@ -1,8 +1,10 @@
 use tod_core::machines;
+use tod_core::message::{self, is_owner_bound};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::records::{
-    CorrelationId, Key, Operation, OperationId, OperationState, Receipt, Task, TaskId, TaskState,
+    CorrelationId, Key, Operation, OperationId, OperationState, Receipt, Scope, Task, TaskId,
+    TaskState,
 };
 use tod_core::verbs::{EffectRequest, Lease, Question};
 
@@ -60,7 +62,8 @@ impl Kernel {
     /// Creates the operation `Intended` in a fenced commit, or returns the id the same action already has.
     /// While the operation is `Intended` a later request replaces its task, its scope and its payload; a new
     /// or replaced intent needs a `Running` task. The commit puts the task unchanged under its version, so a
-    /// finish that read the task before this intent conflicts and reads the task's operations again.
+    /// finish that read the task before this intent conflicts and reads the task's operations again. A request
+    /// to `owner` stores the envelope, and `payload_hash` names it.
     pub fn request_effect(
         &self,
         lease: &Lease,
@@ -104,7 +107,11 @@ impl Kernel {
     /// The put that `request` makes over `current`, the operation its id names as stored or as planned: a new
     /// `Intended` operation, or the replaced task, scope and payload of one still `Intended`. An operation past
     /// its dispatch mark stays as stored, and the plan is `None`. A replacement whose put would leave fewer
-    /// versions than a send needs returns `OutOfRange` before the payload is stored.
+    /// versions than a send needs returns `OutOfRange` before the payload is stored. After the state and
+    /// version checks, a request to `owner` reads the scope row of the task's own scope and stores the envelope
+    /// of the task's id, that scope's id, the row's name and the request's bytes; an absent row returns
+    /// `NotFound` with the scope's key before any payload is put. A request to any other destination stores
+    /// its own bytes.
     pub(crate) fn plan_effect(
         &self,
         task: &Task,
@@ -122,10 +129,18 @@ impl Kernel {
         {
             return Err(KernelError::OutOfRange);
         }
+        let envelope;
+        let bytes = if is_owner_bound(&request.destination) {
+            let (scope, _) = self.fetch::<Scope>(Key::Scope(task.scope))?;
+            envelope = message::envelope(task.id, task.scope, &scope.name, &request.payload);
+            &envelope
+        } else {
+            &request.payload
+        };
         let payload = self
             .ports
             .blob_store
-            .put(task.compartment, &request.payload)
+            .put(task.compartment, bytes)
             .map_err(unavailable)?;
         let put = match current {
             Some((mut operation, expect)) => {
@@ -156,6 +171,13 @@ impl Kernel {
     /// outcome) and returns `OutOfRange` with fewer, before any mark or send. It commits the fenced mark with a
     /// guard on each scope version it read before the destination call. The call that meets an outcome it
     /// cannot establish stores `Unknown` and returns it.
+    ///
+    /// After the publish check succeeds for `owner`, `dispatch` loads the payload and checks its header: the
+    /// stored bytes must read as an envelope whose task id is the leased task's and whose scope id is the
+    /// `scope` of that task's row. On a mismatch the pass runs again where a row it read changed, and returns
+    /// `Denied(Publish)` where every row held its version; both exits come before any lookup, mark or send.
+    /// For `owner`, `dispatch` reports `PayloadMissing` for an absent blob and `Unavailable` for a blob-store
+    /// error before checking for a held write or `OutOfRange`.
     pub fn dispatch(
         &self,
         lease: &Lease,
@@ -218,6 +240,19 @@ impl Kernel {
             return Ok(Plan::Retry);
         }
         let chain = granted.ok_or(KernelError::Denied(DenialKind::Publish))?;
+        let loaded = if is_owner_bound(&operation.destination) {
+            let bytes = self.payload(&operation)?;
+            let header = message::read(&bytes).map(|read| (read.task, read.scope));
+            if header != Some((task.id, task.scope)) {
+                if !self.unchanged(&rows)? {
+                    return Ok(Plan::Retry);
+                }
+                return Err(KernelError::Denied(DenialKind::Publish));
+            }
+            Some(bytes)
+        } else {
+            None
+        };
         if !first {
             let found = self.ports.destination.lookup(&operation);
             if let Some(receipt) = found.map_err(unavailable)? {
@@ -235,12 +270,10 @@ impl Kernel {
         for (scope, scope_version) in chain {
             transaction = transaction.check(Key::Scope(scope.id), Expect::Version(scope_version));
         }
-        let bytes = self
-            .ports
-            .blob_store
-            .get(operation.compartment, &operation.payload_hash)
-            .map_err(unavailable)?
-            .ok_or(KernelError::PayloadMissing)?;
+        let bytes = match loaded {
+            Some(bytes) => bytes,
+            None => self.payload(&operation)?,
+        };
         if first {
             operation.state = machines::operation(operation.state, OperationState::Dispatched)?;
         }
@@ -254,6 +287,14 @@ impl Kernel {
             transaction.put(put, Expect::Version(version)),
             send,
         ))
+    }
+
+    fn payload(&self, operation: &Operation) -> Result<Vec<u8>, KernelError> {
+        self.ports
+            .blob_store
+            .get(operation.compartment, &operation.payload_hash)
+            .map_err(unavailable)?
+            .ok_or(KernelError::PayloadMissing)
     }
 
     /// Stores the outcome a destination call established, under the operation's version and with no fence, as
