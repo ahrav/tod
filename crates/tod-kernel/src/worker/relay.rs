@@ -1,6 +1,9 @@
 //! The relay acts on behalf of `lease.task`. It keeps the wait rule of one run: the waits this run stored, what
 //! its model calls charged under an open one, and whether such a call was made.
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
 use tod_core::port_error::PortError;
 use tod_core::ports::model_access::{ModelRecovery, StopReason};
 use tod_core::ports::record_store::Record;
@@ -39,8 +42,9 @@ pub(super) type Policy = (ModelPolicy, Cost);
 /// is true from the first such call that the limit did not refuse until a reload finds no wait of the set
 /// `Open`.
 pub(super) struct Rule {
-    run: RunId,
+    run_id: RunId,
     waits: Vec<Joined>,
+    index: BTreeMap<CorrelationId, usize>,
     charged: Cost,
     budgeted: bool,
 }
@@ -61,20 +65,29 @@ const fn rest(a: Cost, b: Cost) -> Cost {
 }
 
 impl Rule {
-    pub(super) const fn new(run: RunId) -> Self {
+    pub(super) const fn new(run_id: RunId) -> Self {
         Self {
-            run,
+            run_id,
             waits: Vec::new(),
+            index: BTreeMap::new(),
             charged: Cost::from_billionths(0),
             budgeted: false,
         }
     }
 
-    fn join(&mut self, ids: impl IntoIterator<Item = CorrelationId>) {
-        for id in ids {
-            if !self.waits.iter().any(|joined| joined.id == id) {
-                self.waits.push(Joined { id, settled: false });
-            }
+    fn join(&mut self, id: CorrelationId) {
+        if let Entry::Vacant(entry) = self.index.entry(id) {
+            entry.insert(self.waits.len());
+            self.waits.push(Joined { id, settled: false });
+        }
+    }
+
+    fn observed(&mut self, wait: &Wait, task: TaskId) {
+        if wait.task == task && wait.state == WaitState::Open {
+            return;
+        }
+        if let Some(&at) = self.index.get(&wait.correlation_id) {
+            self.waits[at].settled = true;
         }
     }
 
@@ -120,9 +133,33 @@ impl Rule {
         }
         match self.reload(kernel, task) {
             Err(refusal) => Err(Refused::ByRelay(refusal)),
-            Ok(true) if self.budgeted => Err(Refused::ByRelay(RunRefusal::Quiet)),
+            Ok(_) if self.budgeted => Err(Refused::ByRelay(RunRefusal::Quiet)),
             Ok(_) => Ok(()),
         }
+    }
+
+    /// While a joined wait is `Open`, `call` returns `Ok(Ok(ModelOutcome::OverLimit))` for a zero budget.
+    fn call(
+        &mut self,
+        kernel: &Kernel,
+        lease: &Lease,
+        (model, budget): &Policy,
+        bytes: &[u8],
+    ) -> Result<Result<ModelOutcome, KernelError>, RunRefusal> {
+        if !self.reload(kernel, lease.task)? {
+            let limit = Cost::from_billionths(u64::MAX);
+            return Ok(kernel.model_call(lease, self.run_id, model, bytes, limit));
+        }
+        if budget.billionths() == 0 {
+            return Ok(Ok(ModelOutcome::OverLimit));
+        }
+        let limit = rest(*budget, self.charged);
+        let (outcome, charge) = kernel.charged_model_call(lease, self.run_id, model, bytes, limit);
+        if !matches!(outcome, Ok(ModelOutcome::OverLimit)) {
+            self.charged = sum(self.charged, charge);
+            self.budgeted = true;
+        }
+        Ok(outcome)
     }
 }
 
@@ -155,7 +192,9 @@ pub(super) fn relay(
             RunRequest::RunTool(tool) => joined(rule, kernel.run_tool(lease, tool)),
             RunRequest::AskPerson(question) => joined(rule, kernel.ask_person(lease, question)),
             RunRequest::ModelCall(bytes) => model(kernel, lease, &bytes, policy, rule, &mut then),
-            RunRequest::JobRead { job, from, max } => job_read(kernel, lease, job, from, max),
+            RunRequest::JobRead { job, from, max } => {
+                job_read(kernel, lease, (job, from, max), rule)
+            }
         },
     };
     let refusal = match answered {
@@ -185,11 +224,12 @@ fn joined(
     stored: Result<CorrelationId, KernelError>,
 ) -> Result<RunReply, Refused> {
     let id = verb(stored)?;
-    rule.join([id]);
+    rule.join(id);
     Ok(RunReply::Correlation(id))
 }
 
-/// Each wait the step names whose load found it absent joins the run's wait set, whatever the step answers.
+/// Each wait the step names whose load found it absent joins the run's wait set before the next wait's load,
+/// even if `commit_own_step` later fails.
 fn commit(
     kernel: &Kernel,
     lease: &Lease,
@@ -197,8 +237,7 @@ fn commit(
     rule: &mut Rule,
 ) -> Result<RunReply, Refused> {
     let waits = step.waits.iter().map(|wait| wait.correlation_id);
-    let absent = owned(kernel, lease.task, waits, RunRefusal::Busy).map_err(Refused::ByRelay)?;
-    rule.join(absent);
+    owned(kernel, lease.task, waits, RunRefusal::Busy, rule, true).map_err(Refused::ByRelay)?;
     verb(kernel.commit_own_step(lease, step)).map(|()| RunReply::Stepped)
 }
 
@@ -224,23 +263,28 @@ const fn kind_of(request: &RunRequest) -> RequestKind {
     }
 }
 
-/// Loads each named wait and returns the ids that no wait is stored under.
 fn owned(
     kernel: &Kernel,
     task: TaskId,
     waits: impl IntoIterator<Item = CorrelationId>,
     failed: RunRefusal,
-) -> Result<Vec<CorrelationId>, RunRefusal> {
-    let mut absent = Vec::new();
+    rule: &mut Rule,
+    joins: bool,
+) -> Result<(), RunRefusal> {
     for id in waits {
         match kernel.load::<Wait>(&Key::Wait(id)) {
-            Ok(Some((wait, _))) if wait.task != task => return Err(RunRefusal::WrongTask),
-            Ok(Some(_)) => {}
-            Ok(None) => absent.push(id),
+            Ok(Some((wait, _))) => {
+                rule.observed(&wait, task);
+                if wait.task != task {
+                    return Err(RunRefusal::WrongTask);
+                }
+            }
+            Ok(None) if joins => rule.join(id),
+            Ok(None) => {}
             Err(_) => return Err(failed),
         }
     }
-    Ok(absent)
+    Ok(())
 }
 
 /// A context whose stored rows would pass one frame is refused, and the run reads its rows by `read`.
@@ -264,11 +308,13 @@ fn fits(wake: &WakeContext) -> bool {
             Ok(body) => sum = sum.saturating_add(body.len()),
             Err(_) => return false,
         }
+        if sum > MAX_FRAME_BODY_LEN {
+            return false;
+        }
     }
-    sum <= MAX_FRAME_BODY_LEN
+    true
 }
 
-/// While a wait of the run is `Open`, the call's limit is the wait budget less what the run charged under one.
 fn model(
     kernel: &Kernel,
     lease: &Lease,
@@ -277,26 +323,12 @@ fn model(
     rule: &mut Rule,
     then: &mut Option<EndCause>,
 ) -> Result<RunReply, Refused> {
-    let Some((model, budget)) = policy else {
+    let Some(policy) = policy else {
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
-    let open = rule.reload(kernel, lease.task).map_err(Refused::ByRelay)?;
-    let limit = if open {
-        rest(*budget, rule.charged)
-    } else {
-        Cost::from_billionths(u64::MAX)
-    };
-    let outcome = kernel.model_call(lease, rule.run, model, bytes, limit);
-    if open {
-        match &outcome {
-            Ok(ModelOutcome::OverLimit) => {}
-            Ok(ModelOutcome::Answered { charge, .. } | ModelOutcome::Faulted { charge, .. }) => {
-                rule.charged = sum(rule.charged, *charge);
-                rule.budgeted = true;
-            }
-            Err(_) => rule.budgeted = true,
-        }
-    }
+    let outcome = rule
+        .call(kernel, lease, policy, bytes)
+        .map_err(Refused::ByRelay)?;
     match outcome {
         Ok(ModelOutcome::Answered { output, stop, .. }) => {
             if stop == StopReason::Refused {
@@ -320,17 +352,12 @@ fn model(
 fn job_read(
     kernel: &Kernel,
     lease: &Lease,
-    job: CorrelationId,
-    from: u64,
-    max: u32,
+    (job, from, max): (CorrelationId, u64, u32),
+    rule: &mut Rule,
 ) -> Result<RunReply, Refused> {
-    owned(kernel, lease.task, [job], RunRefusal::Busy).map_err(Refused::ByRelay)?;
+    owned(kernel, lease.task, [job], RunRefusal::Busy, rule, false).map_err(Refused::ByRelay)?;
     if max == 0 {
-        let jobs = verb(kernel.jobs(lease.task))?;
-        let found = jobs.into_iter().find(|report| report.job == job);
-        return found
-            .map(|report| RunReply::Presence(report.presence))
-            .ok_or(Refused::ByRelay(RunRefusal::Invalid));
+        return verb(kernel.job_presence(lease, job)).map(RunReply::Presence);
     }
     job_log(kernel, lease, job, from, max)
 }
@@ -359,10 +386,10 @@ fn register(
     rule: &mut Rule,
 ) -> Result<RunReply, Refused> {
     let id = wait.correlation_id;
-    let absent = owned(kernel, lease.task, [id], RunRefusal::Busy).map_err(Refused::ByRelay)?;
-    rule.join(absent);
+    owned(kernel, lease.task, [id], RunRefusal::Busy, rule, true).map_err(Refused::ByRelay)?;
     let state = verb(kernel.register_wait(lease, wait))?;
-    owned(kernel, lease.task, [id], RunRefusal::OutcomeUnknown).map_err(Refused::ByRelay)?;
+    let postcheck = RunRefusal::OutcomeUnknown;
+    owned(kernel, lease.task, [id], postcheck, rule, false).map_err(Refused::ByRelay)?;
     Ok(RunReply::Wait(state))
 }
 

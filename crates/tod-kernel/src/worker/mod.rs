@@ -205,8 +205,6 @@ impl Worker {
         })
     }
 
-    /// The worker relays each run's model calls under `policy`. While a wait that a run stored stands `Open`,
-    /// that run's model calls may charge `wait_budget` in all; the budget is zero until a caller sets one.
     #[must_use]
     pub fn with_model(mut self, policy: ModelPolicy, wait_budget: Cost) -> Self {
         self.model = Some((policy, wait_budget));
@@ -331,12 +329,12 @@ impl Worker {
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, RunId), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
         self.kernel.wake_context(lease.task)?;
-        let submit = self.kernel.mint(CorrelationId::mint)?;
-        let run = self.kernel.mint(RunId::mint)?;
+        let run = self.kernel.mint(CorrelationId::mint)?;
+        let run_id = self.kernel.mint(RunId::mint)?;
         let jobs = self.kernel.jobs(lease.task)?;
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
-        self.kernel.begin_run(lease, run, &pairs)?;
-        Ok((submit, run))
+        self.kernel.begin_run(lease, run_id, &pairs)?;
+        Ok((run, run_id))
     }
 
     fn run(
@@ -358,10 +356,13 @@ impl Worker {
         let relay::Answer { reply, turn, then } =
             relay::relay(&self.kernel, lease, request, self.model.as_ref(), rule)?;
         let answered = self.runner.answer(run, seq, reply);
-        if let Some(cause) = then {
+        if let Some(cause @ (EndCause::Parked | EndCause::Finished)) = then {
             return Err(cause);
         }
         answered.map_err(|_| EndCause::AnswerFailed)?;
+        if let Some(cause) = then {
+            return Err(cause);
+        }
         Ok(PassKind::Relayed(turn))
     }
 }

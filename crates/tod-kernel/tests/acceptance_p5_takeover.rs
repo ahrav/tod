@@ -20,7 +20,9 @@ use tod_core::records::{
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{ModelPolicy, Step as Committed, StepEnd, ToolRequest};
-use tod_kernel::{EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, Worker};
+use tod_kernel::{
+    DenialKind, EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, Worker,
+};
 
 #[path = "support/script.rs"]
 mod script;
@@ -952,6 +954,7 @@ mod acceptance {
             }
             asks.extend([read(none, 0), read(none, max)]);
             asks.push(Ask::Fixed(RunRequest::RunTool(input.clone())));
+            asks.extend([Ask::Own { from: 0, max: 0 }, read(none, 0), Ask::Own { from, max }]);
             asks.extend([Ask::Own { from: 0, max: 0 }, Ask::Own { from, max }]);
             let mut hand = world.plain(64);
             hand.play_with(move |_| {
@@ -975,8 +978,9 @@ mod acceptance {
                     assert_eq!(snapshot(world.rig.observer()), before, "B's rows stand");
                 }
             }
+            let absent = Some(KernelError::NotFound(Key::Wait(none)));
             seq += 1;
-            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, absent);
             assert_eq!(hand.answered(seq), RunReply::Refused(RunRefusal::Invalid));
             seq += 1;
             let absent = turn(hand.did(), RequestKind::JobRead).refused;
@@ -992,6 +996,11 @@ mod acceptance {
             assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
             assert_eq!(hand.answered(seq), RunReply::Presence(Presence::Live));
             seq += 1;
+            let listed = turn(hand.did(), RequestKind::JobRead).refused;
+            assert_eq!(listed, Some(KernelError::NotFound(Key::Wait(none))));
+            let invalid = RunReply::Refused(RunRefusal::Invalid);
+            assert_eq!(hand.answered(seq), invalid, "an unlisted id beside a listed job");
+            seq += 1;
             assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
             let start = usize::try_from(from).unwrap();
             let end = own_log.len().min(start + max as usize);
@@ -1002,6 +1011,15 @@ mod acceptance {
                     assert_eq!(n, seq, "the run's own read alone carries log bytes");
                     assert_eq!(bytes, own_log[start..end]);
                 }
+            }
+            let rig = &world.rig;
+            rig.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
+            for _ in 0..2 {
+                seq += 1;
+                let denied = turn(hand.did(), RequestKind::JobRead).refused;
+                assert_eq!(denied, Some(KernelError::Denied(DenialKind::Read)));
+                let reply = RunReply::Refused(RunRefusal::Denied);
+                assert_eq!(hand.answered(seq), reply, "a revoked grant, request {seq}");
             }
         }
 

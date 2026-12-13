@@ -65,6 +65,9 @@ impl Kernel {
                 return Ok(history);
             }
             history.parts.push(EvidenceRef::Trace(input));
+            // Each output write requires its successor input to be absent. An input at this position therefore
+            // makes earlier output guards redundant.
+            history.absent.clear();
             let output = run_entry_id(run, TraceLabel::Output, position);
             if self.run_entry(output, task, run, TraceLabel::Output)? {
                 history.parts.push(EvidenceRef::Trace(output));
@@ -84,6 +87,32 @@ impl Kernel {
         policy: &ModelPolicy,
         append: &[u8],
         limit: Cost,
+    ) -> Result<ModelOutcome, KernelError> {
+        let mut charged = NOTHING;
+        self.turn(lease, run, policy, append, limit, &mut charged)
+    }
+
+    pub(crate) fn charged_model_call(
+        &self,
+        lease: &Lease,
+        run: RunId,
+        policy: &ModelPolicy,
+        append: &[u8],
+        limit: Cost,
+    ) -> (Result<ModelOutcome, KernelError>, Cost) {
+        let mut charged = NOTHING;
+        let outcome = self.turn(lease, run, policy, append, limit, &mut charged);
+        (outcome, charged)
+    }
+
+    fn turn(
+        &self,
+        lease: &Lease,
+        run: RunId,
+        policy: &ModelPolicy,
+        append: &[u8],
+        limit: Cost,
+        charged: &mut Cost,
     ) -> Result<ModelOutcome, KernelError> {
         let (task, _) = self.running(lease)?;
         let checkpoint = run_entry_id(run, TraceLabel::Checkpoint, 0);
@@ -123,7 +152,7 @@ impl Kernel {
             hold,
         };
         match turn.send(history, append, len, hash) {
-            Ok(sent) => turn.settle(sent),
+            Ok(sent) => turn.settle(sent, charged),
             Err(error) => {
                 let _ = self.settle_spend(scope, correlation, NOTHING);
                 Err(error)
@@ -200,7 +229,7 @@ impl Turn<'_> {
         Ok(kernel.ports.model_access.call(self.correlation, &sent))
     }
 
-    fn settle(&self, sent: Reply) -> Result<ModelOutcome, KernelError> {
+    fn settle(&self, sent: Reply, charged: &mut Cost) -> Result<ModelOutcome, KernelError> {
         let kernel = self.kernel;
         let next = self.position.checked_add(1);
         let next: Vec<TraceId> = next
@@ -229,6 +258,8 @@ impl Turn<'_> {
         let wrote = kernel.write_entry_at(self.id(label), &context, label.kind(), payload, absent);
         // `settle` attempts to charge the hold for the outcome before returning a trace-write error.
         let settled = kernel.settle_spend(self.scope, self.correlation, asked);
+        let charge = if settled.is_ok() { asked } else { self.hold };
+        *charged = charge;
         match wrote.map_err(kind_only)? {
             Written::New => {}
             Written::Taken => return Err(KernelError::Contended),
@@ -237,7 +268,6 @@ impl Turn<'_> {
                 return Err(KernelError::Trace(TraceError::Port(refused)));
             }
         }
-        let charge = if settled.is_ok() { asked } else { self.hold };
         Ok(match sent {
             Ok(answer) => ModelOutcome::Answered {
                 output: answer.output,

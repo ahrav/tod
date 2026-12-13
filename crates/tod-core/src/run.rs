@@ -348,8 +348,7 @@ mod tests {
         }
     }
 
-    /// The number one past the last variant of `T`, the first that the decoder refuses as no variant. Each
-    /// candidate is a varint, so a number from 128 to 255 reaches the decoder as a whole variant number.
+    /// The number one past the last variant of `T`, the first that the decoder refuses as no variant.
     fn variant_count<T: serde::de::DeserializeOwned>() -> usize {
         (0..=usize::from(u8::MAX))
             .find(|number| {
