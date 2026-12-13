@@ -2365,16 +2365,18 @@ mod conformance {
             a_panicking_factory_or_peer_leaves_its_run_idle();
 
             fn arm(runner: &InMemoryRunner, script: SuiteScript) {
-                runner.on_submit(match script {
-                    SuiteScript::Echo { asks } => Box::new(move |_| {
-                        Box::new(Echo {
-                            asks,
-                            replies: 0,
-                            first: None,
-                        })
+                runner.on_submit(Box::new(move |_| peer(script)));
+            }
+
+            fn peer(script: SuiteScript) -> Box<dyn ScriptedPeer> {
+                match script {
+                    SuiteScript::Echo { asks } => Box::new(Echo {
+                        asks,
+                        replies: 0,
+                        first: None,
                     }),
-                    SuiteScript::AskThenHang => Box::new(|_| Box::new(AskThenHang)),
-                });
+                    SuiteScript::AskThenHang => Box::new(AskThenHang),
+                }
             }
 
             fn task(draw: u128) -> TaskId {
@@ -2394,13 +2396,13 @@ mod conformance {
                 }
             }
 
-            /// A factory that counts the peers it makes; each peer asks request 1 and then hangs.
-            fn counting(runner: &InMemoryRunner) -> Arc<AtomicU32> {
+            /// The cases read the returned count to check that a repeated submission keeps one peer for its id.
+            fn counting(runner: &InMemoryRunner, script: SuiteScript) -> Arc<AtomicU32> {
                 let made = Arc::new(AtomicU32::new(0));
                 let counter = Arc::clone(&made);
                 runner.on_submit(Box::new(move |_| {
                     counter.fetch_add(1, Ordering::SeqCst);
-                    Box::new(AskThenHang)
+                    peer(script)
                 }));
                 made
             }
@@ -2413,7 +2415,7 @@ mod conformance {
                 ];
                 for (draw, kind) in (1..).zip(kinds) {
                     let runner = InMemoryRunner::default();
-                    let made = counting(&runner);
+                    let made = counting(&runner, SuiteScript::AskThenHang);
                     let run = run_id(draw);
                     runner.fail_next(FailedCall::SubmitDropped, kind);
                     assert_eq!(
@@ -2455,7 +2457,7 @@ mod conformance {
 
             fn submit_applied_accepts_the_run_once() {
                 let runner = InMemoryRunner::default();
-                let made = counting(&runner);
+                let made = counting(&runner, SuiteScript::Echo { asks: 1 });
                 let run = run_id(4);
                 runner.fail_next(FailedCall::SubmitApplied, PortErrorKind::OutcomeUnknown);
                 assert_eq!(
@@ -2507,6 +2509,28 @@ mod conformance {
                     "the accepted ids stand in the order of their acceptance"
                 );
                 assert_eq!(made.load(Ordering::SeqCst), 3, "one peer for each run");
+                assert_eq!(runner.poll(lower), Ok(first_request()), "the peer asks");
+                assert_eq!(
+                    runner.answer(lower, 1, RunReply::Correlation(lower)),
+                    Ok(()),
+                    "answer 1"
+                );
+                assert_eq!(runner.stop(higher), Ok(()), "stop on a live run is Ok");
+                for (ended, cause) in [(lower, RunEnd::Exited), (higher, RunEnd::Stopped)] {
+                    let end = RunPoll::Ended(cause);
+                    assert_eq!(runner.poll(ended), Ok(end.clone()), "the run ended");
+                    assert_eq!(
+                        runner.submit(ended, task(2)),
+                        Ok(Submitted::Duplicate),
+                        "a repeated submit of an ended run is Duplicate"
+                    );
+                    assert_eq!(
+                        made.load(Ordering::SeqCst),
+                        3,
+                        "a repeated submit of a run that ended as {cause:?} makes no peer"
+                    );
+                    assert_eq!(runner.poll(ended), Ok(end), "the first cause stays");
+                }
                 let other_kind = std::panic::catch_unwind(|| {
                     InMemoryRunner::default()
                         .fail_next(FailedCall::SubmitApplied, PortErrorKind::Refused);
