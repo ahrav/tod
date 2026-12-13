@@ -570,30 +570,29 @@ mod acceptance {
             assert_eq!(world.kernel().cancel_task(held), Ok(()));
             assert_eq!(world.facts(held), (true, true), "a cancel keeps both facts");
 
-            let claimed = world.clean_task();
-            let fired = Arc::new(AtomicBool::new(false));
-            let peer = rig.other_worker();
-            world
-                .store
-                .before_commit(read_in_hook(peer, claimed, private.clone(), &fired));
-            let lease = world
-                .kernel()
-                .claim(claimed)
-                .expect("the claim commits on its next attempt");
-            assert!(
-                fired.load(Ordering::SeqCst),
-                "the fact commit landed inside the claim"
-            );
-            let (task, _) = rig.task(claimed);
-            assert_eq!(
-                (task.state, task.fencing_token),
-                (TaskState::Running, lease.token)
-            );
-            assert_eq!(
-                world.facts(claimed),
-                (false, true),
-                "the claim keeps the fact"
-            );
+            let seen = world.event_in(&rig.source, EventStatus::Pending, None);
+            for (key, facts) in [(&private, (false, true)), (&seen, (true, false))] {
+                let claimed = world.clean_task();
+                let fired = Arc::new(AtomicBool::new(false));
+                let peer = rig.other_worker();
+                world
+                    .store
+                    .before_commit(read_in_hook(peer, claimed, key.clone(), &fired));
+                let lease = world
+                    .kernel()
+                    .claim(claimed)
+                    .expect("the claim commits on its next attempt");
+                assert!(
+                    fired.load(Ordering::SeqCst),
+                    "the fact commit landed inside the claim"
+                );
+                let (task, _) = rig.task(claimed);
+                assert_eq!(
+                    (task.state, task.fencing_token),
+                    (TaskState::Running, lease.token)
+                );
+                assert_eq!(world.facts(claimed), facts, "the claim keeps the fact");
+            }
 
             let kernel = world.kernel();
             let raced = |verb: &str, task: TaskId, key: &Key, call: &dyn Fn()| {
@@ -606,50 +605,92 @@ mod acceptance {
                     "{verb}: the fact commit landed inside the call"
                 );
             };
-            let renewed = kernel.claim(world.clean_task()).unwrap();
-            raced("renew", renewed.task, &private, &|| {
-                assert!(kernel.renew(&renewed).is_ok());
-            });
-            let intending = kernel.claim(world.clean_task()).unwrap();
-            raced("request_effect", intending.task, &private, &|| {
-                world.intend(&intending, world.home(), world.effect("raced", &tracker()));
-            });
-            let parking = kernel.claim(world.clean_task()).unwrap();
-            let correlation = rig.correlation();
-            raced("commit_step", parking.task, &private, &|| {
-                let deadline = world.observer().now().unwrap().as_millis() + 100;
-                let waits = vec![wait_on(correlation, deadline)];
-                let park = Step::new(vec![], waits, vec![], StepEnd::Park);
-                assert_eq!(kernel.commit_step(&parking, park), Ok(()));
-            });
-            let cancelled = world.clean_task();
-            raced("cancel_task", cancelled, &private, &|| {
-                assert_eq!(kernel.cancel_task(cancelled), Ok(()));
-            });
-            for (verb, task, state) in [
-                ("renew", renewed.task, TaskState::Running),
-                ("request_effect", intending.task, TaskState::Running),
-                ("commit_step", parking.task, TaskState::Waiting),
-                ("cancel_task", cancelled, TaskState::Cancelled),
-            ] {
-                assert_eq!(rig.task(task).0.state, state, "{verb} landed");
-                assert_eq!(
-                    world.facts(task),
-                    (false, true),
-                    "{verb} keeps the fact committed under it"
-                );
+            let race_writers = |key: &Key| {
+                let renewed = kernel.claim(world.clean_task()).unwrap();
+                raced("renew", renewed.task, key, &|| {
+                    assert!(kernel.renew(&renewed).is_ok());
+                });
+                let intending = kernel.claim(world.clean_task()).unwrap();
+                raced("request_effect", intending.task, key, &|| {
+                    world.intend(&intending, world.home(), world.effect("raced", &tracker()));
+                });
+                let parking = kernel.claim(world.clean_task()).unwrap();
+                let correlation = rig.correlation();
+                raced("commit_step", parking.task, key, &|| {
+                    let deadline = world.observer().now().unwrap().as_millis() + 100;
+                    let waits = vec![wait_on(correlation, deadline)];
+                    let park = Step::new(vec![], waits, vec![], StepEnd::Park);
+                    assert_eq!(kernel.commit_step(&parking, park), Ok(()));
+                });
+                let cancelled = world.clean_task();
+                raced("cancel_task", cancelled, key, &|| {
+                    assert_eq!(kernel.cancel_task(cancelled), Ok(()));
+                });
+                let rows = [
+                    ("renew", renewed.task, TaskState::Running),
+                    ("request_effect", intending.task, TaskState::Running),
+                    ("commit_step", parking.task, TaskState::Waiting),
+                    ("cancel_task", cancelled, TaskState::Cancelled),
+                ];
+                (rows, parking.task, correlation)
+            };
+            let (private_rows, parking, correlation) = race_writers(&private);
+            let (exposed_rows, exposing, exposed_wait) = race_writers(&seen);
+            for (rows, facts) in [(private_rows, (false, true)), (exposed_rows, (true, false))] {
+                for (verb, task, state) in rows {
+                    assert_eq!(rig.task(task).0.state, state, "{verb} landed");
+                    assert_eq!(
+                        world.facts(task),
+                        facts,
+                        "{verb} keeps the fact committed under it"
+                    );
+                }
             }
             let taken_in = world.event_in(&rig.source, EventStatus::Pending, None);
             world.observer().advance(200);
-            raced("settle_wait", parking.task, &taken_in, &|| {
+            raced("settle_wait", parking, &taken_in, &|| {
                 let settled = kernel.settle_wait(correlation, Settlement::Timeout);
                 assert_eq!(settled, Ok(SettleOutcome::Settled));
             });
-            assert_eq!(rig.task(parking.task).0.state, TaskState::Pending);
+            assert_eq!(rig.task(parking).0.state, TaskState::Pending);
             assert_eq!(
-                world.facts(parking.task),
+                world.facts(parking),
                 (true, true),
                 "the waking settle keeps both facts"
+            );
+            raced("settle_wait", exposing, &private, &|| {
+                let settled = kernel.settle_wait(exposed_wait, Settlement::Timeout);
+                assert_eq!(settled, Ok(SettleOutcome::Settled));
+            });
+            assert_eq!(rig.task(exposing).0.state, TaskState::Pending);
+            assert_eq!(
+                world.facts(exposing),
+                (true, true),
+                "the waking settle keeps the private fact committed under it"
+            );
+
+            let reading = world.clean_task();
+            let fired = Arc::new(AtomicBool::new(false));
+            let exposing_read = read_in_hook(rig.other_worker(), reading, seen.clone(), &fired);
+            world.store.before_commit(exposing_read);
+            let (want, attempts) = (
+                rig.row(&private).into_record(),
+                world.store.commit_attempts().len(),
+            );
+            assert_eq!(kernel.read(reading, &private), Ok(want));
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "the peer's exposing commit landed inside the read"
+            );
+            assert_eq!(
+                world.store.commit_attempts()[attempts..],
+                [Err(CommitError::Conflict(Key::Task(reading))), Ok(())],
+                "the read's first fact commit conflicts and its retry commits"
+            );
+            assert_eq!(
+                world.facts(reading),
+                (true, true),
+                "the read's retry keeps the peer's fact beside its own"
             );
 
             let reader = world.clean_task();
