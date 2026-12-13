@@ -1337,7 +1337,11 @@ mod acceptance {
                     .count()
             };
             let (commits, mut log) = (world.caller().commits(), rig.destination.log());
-            assert_eq!(kernel.dispatch(&lease, id), Err(PUBLISH));
+            assert_eq!(
+                kernel.dispatch(&lease, id),
+                Err(KernelError::Contended),
+                "a mark that conflicts behind the call's lookup answers Contended"
+            );
             assert!(
                 fired.load(Ordering::SeqCst),
                 "the private read landed after the lookup"
@@ -1367,11 +1371,94 @@ mod acceptance {
             );
             assert_eq!(world.facts(lease.task), (true, true));
             assert_eq!(rig.operation(id).state, OperationState::Dispatched);
+            let call = || kernel.dispatch(&lease, id);
+            assert_refused(observer, caller, &rig.destination, PUBLISH, call);
+            assert_eq!(rig.operation(id).state, OperationState::Dispatched);
             assert_eq!(
                 (calls("lookup"), calls("deliver")),
                 (1, 1),
-                "the raced attempt's lookup stands in the log, and nothing is sent again"
+                "the raced call's lookup stands in the log, and nothing is sent again"
             );
+
+            let (lease, id) = sent("contended");
+            rig.destination
+                .fail_next(tod_core::port_error::PortErrorKind::Unavailable);
+            assert_eq!(kernel.dispatch(&lease, id), Err(KernelError::Unavailable));
+            assert_eq!(rig.operation(id).state, OperationState::Dispatched);
+            let fired = Arc::new(AtomicBool::new(false));
+            let touched = touch(rig.worker_store(), lease.task, &fired);
+            let behind = Arc::new(Mutex::new(None));
+            let (kept, peer_view) = (behind.clone(), rig.worker_store());
+            world.store.before_commit(move || {
+                touched();
+                *kept.lock().unwrap() = Some(snapshot(&peer_view));
+            });
+            let (commits, mut log) = (world.caller().commits(), rig.destination.log());
+            assert_eq!(
+                kernel.dispatch(&lease, id),
+                Err(KernelError::Contended),
+                "with both facts as they stood, a mark that conflicts behind a lookup answers Contended"
+            );
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "the unchanged put landed after the lookup"
+            );
+            let behind = behind.lock().unwrap().take();
+            let behind = behind.expect("the peer's put took its snapshot");
+            assert_eq!(
+                snapshot(world.observer()),
+                behind,
+                "the contended resend writes nothing behind the peer's put"
+            );
+            assert_eq!(
+                world.caller().commits(),
+                commits,
+                "the contended resend commits nothing"
+            );
+            log.push(Call {
+                handle: "rig",
+                verb: "lookup",
+                operation: id,
+                payload: vec![],
+            });
+            assert_eq!(
+                rig.destination.log(),
+                log,
+                "the contended resend's one destination call is its lookup"
+            );
+            assert_eq!(world.facts(lease.task), (true, false));
+            assert_eq!(rig.operation(id).state, OperationState::Dispatched);
+            let landed = || {
+                let sends = rig.ports.destination().sends(&tracker()).into_iter();
+                sends.filter(|sent| *sent == id).count()
+            };
+            assert_eq!(landed(), 0, "no call has reached the destination");
+            assert_eq!(
+                kernel.dispatch(&lease, id),
+                Ok(OperationState::Confirmed),
+                "the next call sends where the chain still grants"
+            );
+            let after: Vec<_> = rig.destination.log()[log.len()..]
+                .iter()
+                .map(|call| (call.verb, call.operation))
+                .collect();
+            assert_eq!(
+                after,
+                [("lookup", id), ("deliver", id)],
+                "the next call looks the write up, then sends it"
+            );
+            assert_eq!(
+                landed(),
+                1,
+                "the destination takes one delivery of the operation"
+            );
+            let writes = rig.ports.destination().writes(&tracker()).into_iter();
+            assert_eq!(
+                writes.filter(|write| write.operation_id() == id).count(),
+                1,
+                "the destination holds one write of the operation"
+            );
+            assert_eq!(rig.operation(id).state, OperationState::Confirmed);
         }
 
         #[test]

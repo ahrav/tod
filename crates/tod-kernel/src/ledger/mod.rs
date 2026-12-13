@@ -8,7 +8,7 @@ use tod_core::verbs::{EffectRequest, Lease, Question};
 
 use crate::gate::{Admission, admission};
 use crate::leases::guarded;
-use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
+use crate::{DenialKind, Kernel, KernelError, Plan, commit_error, unavailable};
 
 /// The store versions of its operation a send needs: the mark, the outcome, and the receipt or lookup that
 /// settles an `Unknown` outcome.
@@ -161,6 +161,9 @@ impl Kernel {
     /// outcome) and returns `OutOfRange` with fewer, before any mark or send. It commits the fenced mark with a
     /// guard on each scope version it read before the destination call. The call that meets an outcome it
     /// cannot establish stores `Unknown` and returns it.
+    ///
+    /// A conflict of the mark's commit after the lookup answers `Contended`, and a conflict before any lookup
+    /// plans the mark again. `dispatch` returns `Denied(Publish)` before any lookup, send, or commit.
     pub fn dispatch(
         &self,
         lease: &Lease,
@@ -253,10 +256,16 @@ impl Kernel {
             admitted: first.then(|| version.saturating_add(1)),
         };
         let put = Record::Operation(operation);
-        Ok(Plan::Commit(
-            transaction.put(put, Expect::Version(version)),
-            send,
-        ))
+        let transaction = transaction.put(put, Expect::Version(version));
+        if first {
+            return Ok(Plan::Commit(transaction, send));
+        }
+        // A send again commits its mark here, after its lookup: a conflict ends the call as `Contended`.
+        self.ports
+            .record_store
+            .commit(transaction)
+            .map_err(commit_error)?;
+        Ok(Plan::Done(send))
     }
 
     /// Stores the outcome a destination call established, under the operation's version and with no fence, as
