@@ -81,6 +81,5 @@ The change is compatible in neither direction: neither binary is built to read t
 that holds for every channel that carries one, a runner's record reply among them, since that reply carries the
 stored body (`76-the-frame-s-body-bound-is-the-largest-stored-body-plus-a-rec.md`); a host and its runner peer
 are built from the same change. The workspace holds no fallback read, no second struct of the earlier shape, no
-conversion and no `serde`
-attribute on the new types other than `try_from`. A store file made before the change is deleted, not
-converted.
+conversion and no `serde` attribute on the new types other than `try_from`. A store file made before the change
+is deleted, not converted.
