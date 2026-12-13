@@ -11,7 +11,8 @@ pub const BUDGETS: [(&str, f64); 2] = [
     ("cost_per_accepted_report", 15.54),
 ];
 
-/// The measures whose bench targets print a measurement through `measured_line`.
+/// `MEASURED` lists footprint measures whose bench targets print measurements through `measured_line`;
+/// `burst::MEASURES` lists burst measures.
 pub const MEASURED: [&str; 2] = ["bytes_per_event", "hot_bytes"];
 
 /// Returns the grader's line `tod-measure {"measure": "<name>", "value": <budget>}` for the row of `BUDGETS`
@@ -169,13 +170,23 @@ mod tests {
             );
             benches.push(name);
         }
-        let defaults = lines
+        let features = lines
             .iter()
+            .skip_while(|line| **line != "[features]")
+            .skip(1);
+        let defaults = features
+            .take_while(|line| !line.starts_with('['))
             .find_map(|line| line.strip_prefix("default = "))
-            .expect("the manifest names its default features");
+            .expect("the manifest's features name the defaults");
+        let defaults: BTreeSet<&str> = defaults
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .map(|feature| feature.trim().trim_matches('"'))
+            .collect();
         for feature in ["store-sqlite", "blob-fs", "intake-spool"] {
             assert!(
-                defaults.contains(&format!("\"{feature}\"")),
+                defaults.contains(feature),
                 "the default features hold {feature}"
             );
         }
@@ -186,13 +197,7 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(
             benches, expected,
-            "the bench targets differ from the budget table and the measured names"
-        );
-        expected.dedup();
-        assert_eq!(
-            benches.len(),
-            expected.len(),
-            "a name stands twice among the budget rows and the measured names"
+            "the bench targets differ from the budget table and the measured names, each once"
         );
     }
 }

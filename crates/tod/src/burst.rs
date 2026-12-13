@@ -15,9 +15,9 @@ use tod_kernel::{Kernel, KernelError};
 use crate::mix::{self, Stream};
 
 pub const SEED: u64 = 0;
-/// Source `s` is `burst-source-<s>` and lies in compartment `s / 2`.
-pub const SOURCES: usize = 8;
 pub const COMPARTMENTS: usize = 4;
+/// Source `s` is `burst-source-<s>` and lies in compartment `s / 2`.
+pub const SOURCES: usize = 2 * COMPARTMENTS;
 pub const DISTINCT: usize = 240;
 /// Each duplicate repeats an earlier distinct delivery from the same source.
 pub const DUPLICATES: usize = 80;
@@ -55,6 +55,15 @@ pub enum Error {
     Intake(KernelError),
     Health(KernelError),
     Read(PortError),
+    /// Delivery `delivery` names a source index of `SOURCES` or above.
+    Source {
+        delivery: usize,
+    },
+    /// The workload requires its first delivery to belong to source 0.
+    Start,
+    /// The host's readings run backwards or span zero time.
+    Interval,
+    End(PortError),
     Counts {
         stored: usize,
         duplicates: usize,
@@ -69,13 +78,28 @@ pub enum Error {
         source: usize,
     },
     NoPending,
-    Age,
+    /// The store's `now` after the take-in stands below the oldest pending time.
+    Behind {
+        end: Timestamp,
+        oldest: Timestamp,
+    },
+    /// The store's age lies outside `low..=high`, the bounds from the host's readings.
+    Age {
+        age: Duration,
+        low: Duration,
+        high: Duration,
+    },
+    #[cfg(feature = "intake-spool")]
     Figure,
     #[cfg(feature = "intake-spool")]
     Spool(tod_intake_spool::OpenError),
     #[cfg(feature = "intake-spool")]
     Stores(crate::stores::Error),
+    #[cfg(feature = "intake-spool")]
     Dir(std::io::ErrorKind),
+    #[cfg(feature = "intake-spool")]
+    Cleanup(std::io::ErrorKind),
+    #[cfg(feature = "intake-spool")]
     Measure,
 }
 
@@ -86,7 +110,10 @@ impl fmt::Display for Error {
             Self::Text(error) => write!(f, "a text of the workload: {error}"),
             Self::Bundle(error) => write!(f, "a bundle of the workload: {error}"),
             Self::Push(error) => write!(f, "a push failed: {error}"),
-            Self::Clock(error) => write!(f, "the store's clock failed: {error}"),
+            Self::Clock(error) => write!(
+                f,
+                "the store's clock failed before the cursors' commit: {error}"
+            ),
             Self::Cursors(error) => {
                 let kind = match error {
                     CommitError::Conflict(_) => "a conflict",
@@ -97,12 +124,24 @@ impl fmt::Display for Error {
                 };
                 write!(f, "the commit of the cursors met {kind}")
             }
-            Self::Intake(KernelError::NotFound(_)) | Self::Health(KernelError::NotFound(_)) => {
-                f.write_str("a source's cursor is absent")
+            Self::Intake(KernelError::NotFound(_)) => {
+                f.write_str("an intake call found a record of the source absent")
+            }
+            Self::Health(KernelError::NotFound(_)) => {
+                f.write_str("a health call found a record of the source absent")
             }
             Self::Intake(error) => write!(f, "an intake call failed: {error}"),
             Self::Health(error) => write!(f, "a health call failed: {error}"),
             Self::Read(error) => write!(f, "the read of an acknowledgement failed: {error}"),
+            Self::Source { delivery } => write!(
+                f,
+                "delivery {delivery} names a source outside the workload's {SOURCES}"
+            ),
+            Self::Start => f.write_str("the workload's first delivery belongs to no source 0"),
+            Self::Interval => f.write_str("the host's readings run backwards or span no time"),
+            Self::End(error) => {
+                write!(f, "the store's clock failed after the last intake: {error}")
+            }
             Self::Counts { stored, duplicates } => write!(
                 f,
                 "the take-in stored {stored} events and counted {duplicates} duplicates, apart from the \
@@ -121,13 +160,27 @@ impl fmt::Display for Error {
                 "source {source} holds no delivery of the workload and its take-in counted one"
             ),
             Self::NoPending => f.write_str("the health answers name no oldest pending time"),
-            Self::Age => f.write_str("the age lies outside the bounds of the host's clock"),
+            Self::Behind { end, oldest } => write!(
+                f,
+                "the store's now, {} ms, stands below the oldest pending time, {} ms",
+                end.as_millis(),
+                oldest.as_millis()
+            ),
+            Self::Age { age, low, high } => write!(
+                f,
+                "the age of {age:?} lies outside the host's bounds {low:?} to {high:?}"
+            ),
+            #[cfg(feature = "intake-spool")]
             Self::Figure => f.write_str("the reading gives no figure for the measure"),
             #[cfg(feature = "intake-spool")]
             Self::Spool(error) => write!(f, "the spool: {error}"),
             #[cfg(feature = "intake-spool")]
             Self::Stores(error) => write!(f, "the stores: {error}"),
-            Self::Dir(kind) => write!(f, "a directory of the run: {kind}"),
+            #[cfg(feature = "intake-spool")]
+            Self::Dir(kind) => write!(f, "making the run's directory: {kind}"),
+            #[cfg(feature = "intake-spool")]
+            Self::Cleanup(kind) => write!(f, "removing the run's files: {kind}"),
+            #[cfg(feature = "intake-spool")]
             Self::Measure => f.write_str("the measure is none of the burst's"),
         }
     }
@@ -177,6 +230,9 @@ impl Fields {
         }
     }
 
+    /// # Errors
+    ///
+    /// `bundle` returns `Text` when an artifact text fails locator validation.
     pub fn bundle(&self) -> Result<FailureBundle, Error> {
         let artifacts = self.artifacts.iter().map(|text| Locator::new(text));
         Ok(FailureBundle::new(
@@ -207,6 +263,10 @@ pub struct Workload {
 }
 
 impl Workload {
+    /// # Errors
+    ///
+    /// `Workload::new` returns `Mint` if ID creation fails, `Text` if text creation fails, or `Bundle` if bundle
+    /// creation fails.
     pub fn new(seed: u64) -> Result<Self, Error> {
         let mut draws = Stream::keyed(seed, SCOPE_TAG, 0);
         let scopes = array(|_| {
@@ -302,12 +362,39 @@ pub struct Reading {
     pub oldest_pending_age: f64,
 }
 
+/// Each workload cursor must be new to the record store when `drive` starts because `drive` commits each cursor
+/// as new. `push` appends to the intake that `ports.intake` reads. `host` returns elapsed time from one monotonic
+/// origin; the age comes from the record store's timestamps. A workload may be a prefix of the generated list,
+/// and each delivery's source index must lie below `SOURCES`, with the first delivery from source 0.
+///
+/// # Errors
+///
+/// Before pushing, `drive` returns `Start` when the workload is empty or its first delivery's source is not 0.
+/// Otherwise, before pushing, `drive` returns `Source` with the position of the first delivery whose source
+/// index is at least `SOURCES`, if any. `drive` returns `Push` as soon as a push fails, a port or kernel error
+/// for a failed call, and `Interval`, `Counts`, `Position`, `Unacknowledged`, `Undelivered`, `NoPending`,
+/// `Behind` or `Age` when a check fails. The pushes, commits and take-in that ran before an error stay in the
+/// ports.
 pub fn drive(
     ports: &Ports,
     workload: &Workload,
     push: &dyn Fn(&SourceId, &Arrival) -> Result<Position, PortError>,
     host: &dyn Fn() -> Duration,
 ) -> Result<Reading, Error> {
+    if workload
+        .deliveries
+        .first()
+        .is_none_or(|first| first.source != 0)
+    {
+        return Err(Error::Start);
+    }
+    if let Some(delivery) = workload
+        .deliveries
+        .iter()
+        .position(|delivery| delivery.source >= SOURCES)
+    {
+        return Err(Error::Source { delivery });
+    }
     let mut pushed = [None; SOURCES];
     for delivery in &workload.deliveries {
         let source = &workload.sources[delivery.source];
@@ -341,7 +428,10 @@ pub fn drive(
     }
     let end = ports.record_store.now();
     let h2 = host();
-    let end = end.map_err(Error::Clock)?;
+    let end = end.map_err(Error::End)?;
+    if h1 < h0 || h2 < h1 || h2 == h0 {
+        return Err(Error::Interval);
+    }
 
     let mut pending = Vec::with_capacity(SOURCES);
     for source in &workload.sources {
@@ -384,22 +474,23 @@ pub fn drive(
     let millis = end
         .as_millis()
         .checked_sub(oldest.as_millis())
-        .ok_or(Error::Age)?;
+        .ok_or(Error::Behind { end, oldest })?;
     let age = Duration::from_millis(millis);
-    let low = h2.saturating_sub(h1).saturating_sub(SLACK);
-    let high = h2.saturating_sub(h0) + SLACK;
+    let low = (h2 - h1).saturating_sub(SLACK);
+    let high = (h2 - h0).saturating_add(SLACK);
     if age < low || age > high {
-        return Err(Error::Age);
+        return Err(Error::Age { age, low, high });
     }
     Ok(Reading {
         stored,
         duplicates,
-        burst_intake: stored as f64 / h2.saturating_sub(h0).as_secs_f64(),
+        burst_intake: stored as f64 / (h2 - h0).as_secs_f64(),
         oldest_pending_age: millis as f64 / 1_000.0,
     })
 }
 
-/// The grader consumes the `tod-measure` line for `measure`.
+/// `line` produces a `tod-measure` line for a name in `MEASURES` when the counts and value meet its output
+/// requirements.
 #[must_use]
 pub fn line(measure: &str, reading: &Reading) -> Option<String> {
     let value = match measure {
@@ -417,20 +508,20 @@ pub use disk::{bench, on_disk, remove};
 
 #[cfg(feature = "intake-spool")]
 mod disk {
-    use std::fs::{self, DirBuilder};
-    use std::io;
-    use std::os::unix::fs::DirBuilderExt;
+    use std::fs::{self, DirBuilder, Permissions};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::path::Path;
     use std::process::ExitCode;
     use std::sync::Arc;
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::time::Instant;
 
     use tod_core::ports::clock::InMemoryClock;
     use tod_core::ports::destination::InMemoryDestination;
     use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::ports::wiring::Ports;
-    use tod_core::records::{CompartmentId, Timestamp};
+    use tod_core::records::CompartmentId;
     use tod_intake_spool::IntakeSpool;
+    use tod_store_sqlite::system_clock;
 
     use super::{Error, MEASURES, Reading, SEED, Workload, drive, line};
     use crate::stores::{self, absent_is_removed};
@@ -438,13 +529,8 @@ mod disk {
     const SPOOL: &str = "spool";
     const STORES: &str = "stores";
 
-    fn host_millis() -> u64 {
-        let since = SystemTime::now().duration_since(UNIX_EPOCH);
-        since.map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(0))
-    }
-
     pub fn on_disk(dir: &Path, workload: &Workload) -> Result<Reading, Error> {
-        let now = Timestamp::from_millis(host_millis());
+        let now = system_clock();
         let spool = IntakeSpool::create(&dir.join(SPOOL), now).map_err(Error::Spool)?;
         let spool = Arc::new(spool);
         let made = stores::create(&dir.join(STORES)).map_err(Error::Stores)?;
@@ -462,45 +548,44 @@ mod disk {
     }
 
     pub fn remove(dir: &Path, workload: &Workload) -> Result<(), Error> {
-        let removed = || -> io::Result<()> {
+        let removed = || -> std::io::Result<()> {
+            let dir = stores::resolve(dir)?;
             let spool = dir.join(SPOOL);
-            for suffix in ["", "-wal", "-shm", "-journal"] {
-                let name = format!("{}{suffix}", tod_intake_spool::FILE_NAME);
-                absent_is_removed(fs::remove_file(spool.join(name)))?;
-            }
-            absent_is_removed(fs::remove_dir(&spool))?;
+            stores::directories(&[&dir, &spool])?;
             let compartments = workload.scopes.map(CompartmentId::of);
             stores::remove(&dir.join(STORES), &compartments)?;
-            absent_is_removed(fs::remove_dir(dir))
+            for file in stores::engine_files(&spool, tod_intake_spool::FILE_NAME) {
+                absent_is_removed(fs::remove_file(file))?;
+            }
+            absent_is_removed(fs::remove_dir(&spool))?;
+            absent_is_removed(fs::remove_dir(&dir))
         };
-        removed().map_err(|error| Error::Dir(error.kind()))
+        removed().map_err(|error| Error::Cleanup(error.kind()))
     }
 
     pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
         match run(measure, scratch) {
-            Ok(line) => {
-                println!("{line}");
-                ExitCode::SUCCESS
-            }
+            Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("the bench {measure} failed: {error}");
+                eprintln!("the burst bench failed: {error}");
                 ExitCode::FAILURE
             }
         }
     }
 
-    fn run(measure: &str, scratch: &Path) -> Result<String, Error> {
+    fn run(measure: &str, scratch: &Path) -> Result<(), Error> {
         if !MEASURES.contains(&measure) {
             return Err(Error::Measure);
         }
         let workload = Workload::new(SEED)?;
-        let name = format!("{measure}-{}-{}", std::process::id(), host_millis());
-        let dir = scratch.join(name);
+        let millis = system_clock().as_millis();
+        let dir = scratch.join(format!("{measure}-{}-{millis}", std::process::id()));
         let made = DirBuilder::new().mode(0o700).create(&dir);
-        made.map_err(|error| Error::Dir(error.kind()))?;
+        made.and_then(|()| fs::set_permissions(&dir, Permissions::from_mode(0o700)))
+            .map_err(|error| Error::Dir(error.kind()))?;
         let reading = on_disk(&dir, &workload)?;
         let line = line(measure, &reading).ok_or(Error::Figure)?;
-        remove(&dir, &workload)?;
-        Ok(line)
+        println!("{line}");
+        remove(&dir, &workload)
     }
 }

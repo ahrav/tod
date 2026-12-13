@@ -166,13 +166,7 @@ pub fn remove(root: &Path, compartments: &[CompartmentId]) -> io::Result<()> {
     let root = resolve(root)?;
     let records = root.join(RECORDS);
     let blobs = root.join(BLOBS);
-    for dir in [&root, &records, &blobs] {
-        match fs::symlink_metadata(dir) {
-            Ok(metadata) if !metadata.is_dir() => return Err(ErrorKind::NotADirectory.into()),
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-    }
+    directories(&[&root, &records, &blobs])?;
     let mut files = vec![blobs.join("LAYOUT"), blobs.join(".new-LAYOUT")];
     files.extend(engine_files(&records, tod_store_sqlite::FILE_NAME));
     for compartment in compartments {
@@ -189,7 +183,20 @@ pub fn remove(root: &Path, compartments: &[CompartmentId]) -> io::Result<()> {
     Ok(())
 }
 
-fn engine_files(dir: &Path, base: &str) -> [PathBuf; 4] {
+/// `directories` returns `NotADirectory` for the first path in `paths` whose entry is a symlink or another
+/// non-directory. An absent path passes.
+pub(crate) fn directories(paths: &[&Path]) -> io::Result<()> {
+    for path in paths {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if !metadata.is_dir() => return Err(ErrorKind::NotADirectory.into()),
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn engine_files(dir: &Path, base: &str) -> [PathBuf; 4] {
     ["", "-wal", "-shm", "-journal"].map(|suffix| dir.join(format!("{base}{suffix}")))
 }
 

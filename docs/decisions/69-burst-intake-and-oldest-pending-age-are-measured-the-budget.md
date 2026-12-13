@@ -11,14 +11,23 @@ unit test `each_measure_has_a_bench_target` compares the manifest's bench target
 `intake-spool` on the burst targets and no required feature on the two others, and checks that the default
 features hold all three. Every other line of the replaced entries stands, and a budget still only tightens.
 
+It also replaces in part "The package tod wires the two stores behind two features": the burst's bench targets
+and its on-disk cases hold no lock file beside their directory, since each makes its directory new under a name
+that holds the process id and the host's time and fails where the name exists; the footprint's benches and cases
+keep their lock. And it replaces in part the dependency line of "A model request is a trace entry whose payload
+is a manifest blob": `tod-kernel` becomes a normal dependency of the package `tod` for the driver, and
+`tod-intake-spool` an optional normal dependency behind `intake-spool`; `tod-core` was already a normal
+dependency.
+
 | Measure | Budget it replaces, never measured | Median of five runs | Least | Greatest |
 |---|---|---|---|---|
 | `burst_intake` | 32 events/s | 531.763 events/s | 474.943 | 532.851 |
 | `oldest_pending_age` | 60 s | 3.538 s | 3.531 | 3.540 |
 
 The runs stood on the aarch64 build host (32 cores, `CARGO_TARGET_TMPDIR` on a local XFS file system on NVMe),
-by `cargo bench -p tod --bench <measure>`, on the branch of ticket 69 over the start branch that holds tickets 11
-and 40 (the base predates the sibling's indexed reads, so `intake` scans every event of a chunk).
+by `cargo bench -p tod --bench <measure>`, at commit 0ffee94 of ticket 69's branch over the start branch that holds
+tickets 11 and 40. That base holds the sibling's indexed reads: `intake` looks up each distinct delivery key of a
+chunk through `event_by_delivery`.
 
 ## The workload "bundle burst v1"
 
@@ -52,16 +61,29 @@ seed 0. Its figures are estimates, which the first deployment's readings replace
 ## The driver and the two figures
 
 `burst::drive` takes the ports, the workload, the push as `&dyn Fn(&SourceId, &Arrival) -> Result<Position,
-PortError>` (the spool's `append`) and the host's monotonic clock as `&dyn Fn() -> Duration`. It pushes every
+PortError>` (the spool's `append`) and the host's monotonic clock as `&dyn Fn() -> Duration`. Before the first push
+it refuses a workload whose first delivery is not source 0's, or an empty one (`Error::Start`), and a delivery whose
+source index is `SOURCES` or above (`Error::Source`), so a hand-built workload makes no push and no panic. It pushes every
 delivery in list order and keeps each source's last position; a failed push ends the run with `Error::Push`, and
 nothing is retried. It commits the eight cursors, builds the kernel, reads `h0`, takes source 0 in with `max` 30,
 reads `h1`, takes source 0 and then each further source in with `max` at `usize::MAX` (each ends with one empty
 chunk), reads the store's `now` in the first statement after the last `intake`, then `h2`, and asks
-`intake_health` of each source. A reading exists only after these checks, each a named error: the outcomes sum
+`intake_health` of each source. The record store holds none of the workload's cursors at the start, since the
+cursors commit as new. A reading exists only after these checks, each a named error: the host's readings run in
+order and `h2` stands above `h0` (`Error::Interval`); the outcomes sum
 to the workload's distinct and duplicate counts; each source's last outcome stands at its last pushed position,
 and `read(source, Position::START, 1)` returns no arrival and that position; a source with no delivery stored and
-counted nothing and reads no arrival; an oldest pending time exists; and the age lies between `h2 - h1` and
-`h2 - h0`, each widened by 2 ms for the store's whole milliseconds.
+counted nothing and reads no arrival; an oldest pending time exists and the store's `now` stands at or above it
+(`Error::Behind`); and the age lies between `h2 - h1` and `h2 - h0`, each widened by 2 ms for the store's whole
+milliseconds, with the upper bound saturating (`Error::Age`, which carries the age and both bounds). A source
+with no delivery is valid, so a prefix of the list gives a reading; the lower bound rests on source 0's first chunk
+storing the oldest event, which the rule on the first delivery gives every non-empty prefix. Each error leaves in
+the ports what ran before it.
+
+At `h0` the record store holds only the eight cursors and the blob store no compartment file: in the on-disk bench
+both stores are made new in the same process, so the take-in between `h0` and `h2` builds the four compartment
+files. Each bench takes the burst in once, with no warm-up, and the page cache's contents are left as the
+appends and the stores' creation leave them.
 
 - `burst_intake` is the stored count, 1,920, divided by `h2 - h0` in seconds. It leaves out the time of the
   appends, which run before `h0`.
@@ -69,7 +91,13 @@ counted nothing and reads no arrival; an oldest pending time exists; and the age
   answers, in whole milliseconds over 1,000. Until a runner drains the inbox it is the length of the take-in of
   the fixed burst, read from the store's clock when the last chunk is acknowledged: it moves only with
   `burst_intake`, counts no time a bundle waited in the spool, and says nothing about how fast pending work is
-  handled.
+  handled. Its interval starts at the stamp of source 0's first chunk, which the kernel takes after that chunk's
+  read, lookups and payload writes, so it runs shorter than `h2 - h0` by that work (about 0.07 s of 3.61 s in the
+  first readings).
+- The lower bound of the age assumes the store's last `now` returns within about the first chunk's commit and
+  acknowledgement of `h2`. A delay longer than that between the store's clock sample and `h2` refuses the run with
+  `Error::Age` and prints no figure, as does a step of the host's wall clock that moves the store's time outside
+  the bounds.
 - Producers are stopped during the take-in, and nothing drains: no task is bound and no event is handled.
 - `burst::line` gives the grader's line only for a reading of 1,920 stored events and 640 duplicates whose figure
   is finite and positive.
@@ -83,10 +111,18 @@ The workload, the driver, the reading and `line` need no adapter and stand ungat
 `CARGO_TARGET_TMPDIR` named from the measure, the process id and the host's time in milliseconds, with a call that
 fails where the name exists; in it the spool at `spool`, created with the host's time, and the two stores through
 `stores::create` at `stores`, at their production sync levels; the core's in-memory clock, entropy and
-destination. After the line it removes by name the spool's file with its three engine suffixes, the stores'
-files as `stores::remove` lists them, and each directory, with no walk; a listed name that is absent is no error,
-and a failed check leaves the directory in place. No error text holds a path, a key, a payload byte or an engine
-text.
+destination. Once the driver's checks pass and `line` gives the line, it prints the line, then removes by name the
+stores' files as `stores::remove` lists them, the spool's file with its three engine suffixes, and each directory,
+with no walk; a listed name that is absent is no error, a failed check leaves the directory in place, and a failed
+removal prints its error on standard error after the line and exits non-zero. Before the first deletion
+`burst::remove` resolves the directory once and refuses (`Error::Cleanup` with `NotADirectory`) a run directory,
+a `spool` directory or a store directory that is a link or another non-directory; each check reads the path at
+inspection time, so a replacement between the check and an unlink stays outside it, as for `stores::remove`. The
+caller of `burst::on_disk` keeps the run directory and every directory above it in place and writable by the
+owner alone until `burst::remove` returns, and passes `burst::remove` the same directory and workload. The bench
+sets the new directory's mode to 0700 after it makes it, whatever the umask. `Error::Dir` names a failed creation
+and `Error::Cleanup` a failed removal. No error text holds a path, a key, a payload byte or an engine text, and the
+bench's failure line names no measure.
 
 ## The same-commit check (OQ1)
 
@@ -102,7 +138,9 @@ Both stay within 2 percent, so each bench takes the burst in once. A single run 
 
 ## The review of the hash's build mode
 
-#1 left a review of the `blake3` build mode for the first measurement of `burst_intake`. Hashing the 2,560
-payloads of the burst with `ContentHash::of` in a release build takes 1.4 ms at best of 20 runs on the same host,
-about 0.04 percent of the 3.6 s take-in, which syncs each chunk's payloads, its commit and its acknowledgement.
+#1 left a review of the `blake3` build mode for the first measurement of `burst_intake`. A standalone sweep that
+hashes the 2,560 payloads of the burst with `ContentHash::of` in a release build takes 1.4 ms at best of 20 runs
+on the same host; intake itself hashes the 1,920 distinct payloads once each. The sweep is an isolated estimate, no
+share measured in the take-in's path, and stands near 0.04 percent of the 3.6 s take-in, which syncs each chunk's
+payloads, its commit and its acknowledgement.
 The build mode stays as #1 set it, with the default features off.
