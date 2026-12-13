@@ -42,13 +42,20 @@ fn commits_during(
 /// task's fencing token matched `lease.token` after that commit.
 type Ahead = (TaskId, OperationId, Result<(), CommitError>, bool);
 
+#[derive(Default)]
+struct Sends {
+    ahead: Option<Ahead>,
+    successor: Option<Result<OperationState, KernelError>>,
+}
+
 /// Slot 0 binds and claims the first event's task, stores one intent in a step and dispatches it in a later
 /// step. Inside the `Dispatch` mark, before the kernel's call, it commits source 0's stored cursor through the
-/// slot's wrapped record store. The cursor row is that commit's only put. Slot 1 pumps.
-fn sends_behind_a_commit() -> (Scenario, Hooks, Arc<Mutex<Option<Ahead>>>, Commits) {
+/// slot's wrapped record store. The cursor row is that commit's only put. Slot 1 pumps and dispatches the
+/// intent when slot 1 holds the task's lease and the operation is `Intended`.
+fn sends_behind_a_commit() -> (Scenario, Hooks, Arc<Mutex<Sends>>, Commits) {
     let (mut hooks, cell) = run_handle();
-    let ahead = Arc::new(Mutex::new(None));
-    let recorded = Arc::clone(&ahead);
+    let sends: Arc<Mutex<Sends>> = Arc::default();
+    let (recorded, later) = (Arc::clone(&sends), Arc::clone(&sends));
     let (watch, commits) = commits_during(&cell, |verb| matches!(verb, Verb::Dispatch(_)));
     hooks.watch = Some(watch);
     let mut sent = false;
@@ -78,17 +85,33 @@ fn sends_behind_a_commit() -> (Scenario, Hooks, Arc<Mutex<Option<Ahead>>>, Commi
             let answer = ports.record_store.commit(put);
             let token = run.world.task(lease.task).map(|held| held.fencing_token);
             let held = token == Some(lease.token);
-            *hold(&recorded, "ahead") = Some((lease.task, intent.id, answer, held));
+            hold(&recorded, "sends").ahead = Some((lease.task, intent.id, answer, held));
             kernel.dispatch(&lease, intent.id)
         });
         Some(taken(dispatched.map(|_| ())))
     });
-    let mut scenario = scenario(vec![vec![pump(), role], vec![pump()]], one_arrival());
+    let successor = script(move |ctx| {
+        let Some(lease) = ctx.lease().cloned() else {
+            return Ok(Did::Idle);
+        };
+        let intended = |held: &tod_core::records::Operation| held.state == OperationState::Intended;
+        let held = ctx.world().task_operations(lease.task).pop();
+        let Some(intent) = held.filter(intended) else {
+            return Ok(Did::Idle);
+        };
+        let dispatched = ctx.call(Verb::Dispatch(intent.id), Some(&lease), |kernel| {
+            kernel.dispatch(&lease, intent.id)
+        });
+        hold(&later, "sends").successor = Some(dispatched.clone());
+        taken(dispatched.map(|_| ())).map(|_| Did::Acted)
+    });
+    let slots = vec![vec![pump(), role], vec![pump(), successor]];
+    let mut scenario = scenario(slots, one_arrival());
     scenario.profile = Profile {
         drawn_crashes: false,
         ..profile(&[2])
     };
-    (scenario, hooks, ahead, commits)
+    (scenario, hooks, sends, commits)
 }
 
 /// The scenario selects episode 2. The hook records commit responses in observation order during slot 0's
@@ -101,10 +124,10 @@ fn episode_2_passes_a_commit_without_the_operation_and_fires_at_the_send_mark() 
         (1, 4)
     );
     for oracle in [Oracle::On, Oracle::Off] {
-        let (scenario, hooks, ahead, commits) = sends_behind_a_commit();
+        let (scenario, hooks, sends, commits) = sends_behind_a_commit();
         let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
         let commits = hold(&commits, "commits").clone();
-        let ahead = hold(&ahead, "ahead").clone();
+        let ahead = hold(&sends, "sends").ahead.clone();
         let (task, operation, answer, held) = ahead.expect("the dispatching step ran");
         let cursor = Key::SourceCursor(source(0));
         assert_eq!(
@@ -142,6 +165,11 @@ fn episode_2_passes_a_commit_without_the_operation_and_fires_at_the_send_mark() 
             Outcome::Refused(CommitError::Conflict(Key::Task(id)) | CommitError::Fenced(id)) if *id == task
         );
         assert!(refused, "{oracle:?}: the send mark is refused: {commits:?}");
+        assert_eq!(
+            hold(&sends, "sends").successor,
+            Some(Ok(OperationState::Confirmed)),
+            "{oracle:?}: the successor sends the intent"
+        );
         passed(&report);
         assert_eq!(
             report.witnesses.get(witness::ROW_13_DISPATCH),
