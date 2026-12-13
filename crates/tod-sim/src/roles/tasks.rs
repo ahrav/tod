@@ -817,8 +817,10 @@ mod tests {
         plan: Arc<TaskPlan>,
         task: TaskId,
         id: OperationId,
-        inner: Arc<Mutex<(SlotContext, Run, Option<Result<Did, Failure>>)>>,
+        inner: Arc<Mutex<Taken>>,
     }
+
+    type Taken = (SlotContext, Run, Option<Result<Did, Failure>>);
 
     #[test]
     fn a_nested_dispatch_leaves_a_planned_cancel_write_to_the_closing_verb() {
