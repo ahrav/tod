@@ -2771,6 +2771,19 @@ fn past_limit_case(label: &str) {
     world.refused(KernelError::Unavailable, || {
         kernel.run_tool(&lease, request.clone())
     });
+    world.observer().advance(1);
+    assert!(
+        a.until < world.now() && world.now() < b.until,
+        "the store's clock stands past A's limit and ahead of B's"
+    );
+    assert_eq!(
+        world.live(),
+        vec![(lease.task, a), (lease.task, b)],
+        "A stands past its limit beside B"
+    );
+    world.refused(KernelError::Unavailable, || {
+        kernel.run_tool(&lease, request.clone())
+    });
 
     rig.ports.compute().reap(a.until);
     assert_eq!(
