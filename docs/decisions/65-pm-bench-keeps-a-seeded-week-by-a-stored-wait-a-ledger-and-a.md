@@ -103,19 +103,25 @@ and `cross_day`; a late window; and the four counts of on-time hits, late action
   literals; the first on-time or late action of a commitment is its counted action, and every other action is a
   false alarm. The case `score` holds each arm's four outcome counts and its on-time count by type on the line
   to that oracle, its `state_queries`, `polls` and `wakes` to the arm's record, and every other figure of the
-  line to the week. The unit tests of `pm_week` pin the recipe over seeds 0 to 63, each kind of lure at three
-  further seeds, the windows at each bound and one past it, the wake instants of both baselines, a hand-made
-  week's counts under `judge` with an early action alone, with two on-time actions for one commitment and with
-  actions at 22:00 and one millisecond past it, a baseline's queries and action instants with two channels and a
-  lone `cross_day` entry, a baseline's entry past its window, and the stored-wait arm's polls, wakes and quiet
-  finishes over hand-made arrivals, a cue wait that times out among them. Four controls stand in the test file
+  line to the week. The case `arms_agree_at_activity_steps` also holds each baseline's recorded actions to the
+  ones that the week and the baseline's wake instants give in the test file, where the wake instants are the
+  week's steps and for the heartbeat the half hours from 07:30 to 22:00: at each wake instant an action for
+  every commitment that is announced, not cancelled, unacted and inside its on-time or late window, and no other
+  action. The unit tests of `pm_week` pin the recipe over seeds 0 to 63, each kind of lure at three further
+  seeds, the windows at each bound and one past it, the wake instants of both baselines, a hand-made week's
+  counts under `judge` with an early action alone, with two on-time actions for one commitment and with actions
+  at 22:00 and one millisecond past it, a baseline's queries and action instants with two channels and a lone
+  `cross_day` entry, a baseline's entry past its window, and the stored-wait arm's polls, wakes and quiet
+  finishes over hand-made arrivals, a cue wait that times out among them. Five controls stand in the test file
   under `controls::`, outside the grader's filter: at seed 7 the stored wait acts on each live commitment once
   at its due instant itself, which a kernel one tick late fails, and its polls equal the ticks, the arrivals and
   the instants where a timed wait comes due; `run` gives one value for one seed; a fresh process of the test
   binary at `TOD_SEED=7` passes the four graded cases and prints the score line once, on standard error alone;
-  and on a hand-made week that holds each kind of wrong action the oracle gives the four counts that the control
-  states as literals, and `judge` gives the same four. The doc tests of `pm_week::Run` take a mutable borrow of
-  each of its three fields and fail to compile, since each is private.
+  on a hand-made week that holds each kind of wrong action the oracle gives the four counts that the control
+  states as literals, and `judge` gives the same four; and on a hand-made week the oracle's baseline action
+  stands at the first wake instant inside the window, with one at the 60-minute bound and none one millisecond
+  past it. The doc tests of `pm_week::Run` take a mutable borrow of each of its three fields and fail to
+  compile, since each is private.
 
 **Not reproduced without a model.** A model's choice of the due action among lures, and its recall and
 judgement of the ledger. Both baselines recall and judge perfectly, so the outcome counts show what the wake

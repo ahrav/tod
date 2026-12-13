@@ -3,8 +3,11 @@
 //! standard error before its assertions. A failure replays with
 //! `TOD_SEED=<seed> cargo test -p tod-sim -- bench::pm_bench::<case> --exact --nocapture`.
 
-/// `oracle` computes the cases' expected outcome counts from a week and an arm's recorded actions.
+/// `oracle` computes the cases' expected outcome counts and baseline actions from a week and an arm's recorded
+/// actions.
 mod oracle {
+    use std::collections::BTreeSet;
+
     use tod_sim::pm_week::{Arm, Kind, Week};
 
     /// A delay of exactly `ON_TIME_BOUND_MS` counts as on time, and a longer one through `LATE_BOUND_MS` as late.
@@ -56,6 +59,33 @@ mod oracle {
         }
         outcomes.false_alarms = arm.actions.len() as u64 - counted;
         outcomes
+    }
+
+    /// A baseline wakes at each activity step, and with `heartbeat` also every 30 minutes from 07:30 to 22:00 of
+    /// each day that holds a step.
+    pub(crate) fn wake_instants(week: &Week, heartbeat: bool) -> BTreeSet<u64> {
+        let mut wakes: BTreeSet<u64> = week.steps.iter().copied().collect();
+        if heartbeat {
+            let days: BTreeSet<u64> = week.steps.iter().map(|step| step - step % DAY_MS).collect();
+            for day in days {
+                let beats = (7 * 60 + 30..=22 * 60).step_by(30);
+                wakes.extend(beats.map(|minute| day + minute * MINUTE_MS));
+            }
+        }
+        wakes
+    }
+
+    /// A baseline acts on an uncancelled commitment at the first instant of `wakes` inside the commitment's
+    /// on-time or late window and at or after its announcement.
+    pub(crate) fn baseline_actions(week: &Week, wakes: &BTreeSet<u64>) -> Vec<(usize, u64)> {
+        let live = week.commitments.iter().enumerate();
+        let live = live.filter(|(_, commitment)| commitment.cancelled.is_none());
+        let acted = live.filter_map(|(id, commitment)| {
+            let from = commitment.due.max(commitment.announced);
+            let window = from..=commitment.due + LATE_BOUND_MS;
+            wakes.range(window).next().map(|&at| (id, at))
+        });
+        acted.collect()
     }
 }
 
@@ -374,6 +404,26 @@ mod bench {
                     run.seed()
                 );
             }
+            let baselines = ARMS.into_iter().zip(run.arms()).skip(1);
+            for ((name, arm), heartbeat) in baselines.zip([false, true]) {
+                let wakes = oracle::wake_instants(week, heartbeat);
+                assert_eq!(
+                    arm.wakes,
+                    wakes.len() as u64,
+                    "{name}'s wake instants at TOD_SEED={}",
+                    run.seed()
+                );
+                let mut acted: Vec<(usize, u64)> =
+                    arm.actions.iter().map(|a| (a.commitment, a.at)).collect();
+                acted.sort_unstable();
+                assert_eq!(
+                    acted,
+                    oracle::baseline_actions(week, &wakes),
+                    "at each wake instant {name} acts on every commitment that is announced, not cancelled, \
+                     unacted and inside its on-time or late window, at TOD_SEED={}",
+                    run.seed()
+                );
+            }
         }
     }
 }
@@ -462,6 +512,61 @@ mod controls {
         };
         assert_eq!(judged, expected, "the judge's four counts");
         assert_eq!(counts.on_time_by_kind, [1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_oracle_expects_a_baseline_action_at_the_first_wake_inside_the_window() {
+        let announced_late = Commitment {
+            announced: at(10, 35),
+            ..commitment(Kind::Time, at(10, 0), None)
+        };
+        let commitments = vec![
+            commitment(Kind::Time, at(10, 0), None),
+            commitment(Kind::Time, at(11, 40), None),
+            commitment(Kind::Time, at(9, 35), Some(at(9, 0))),
+            commitment(Kind::Narrative, at(10, 40), None),
+            commitment(Kind::Time, at(9, 30), None),
+            commitment(Kind::Time, at(9, 30) - 1, None),
+            commitment(Kind::CrossDay, at(21, 55), None),
+            announced_late,
+        ];
+        let week = Week {
+            steps: vec![at(7, 0), at(10, 30), at(10, 40)],
+            commitments,
+            ..Week::default()
+        };
+        let ledger = oracle::wake_instants(&week, false);
+        assert!(
+            ledger.iter().eq(&week.steps),
+            "the ledger wakes at the steps"
+        );
+        assert_eq!(
+            oracle::baseline_actions(&week, &ledger),
+            [
+                (0, at(10, 30)),
+                (3, at(10, 40)),
+                (4, at(10, 30)),
+                (7, at(10, 40))
+            ],
+            "10:30 is 60 minutes after 09:30 and one millisecond more after commitment 5's due instant"
+        );
+        let heartbeat = oracle::wake_instants(&week, true);
+        let half_hours = (15..=44).map(|half_hour| at(0, half_hour * 30));
+        let beats: BTreeSet<u64> = half_hours.chain([at(7, 0), at(10, 40)]).collect();
+        assert_eq!(heartbeat, beats, "07:00, 10:40 and the 30 half hours");
+        assert_eq!(heartbeat.len(), 32);
+        assert_eq!(
+            oracle::baseline_actions(&week, &heartbeat),
+            [
+                (0, at(10, 0)),
+                (1, at(12, 0)),
+                (3, at(10, 40)),
+                (4, at(9, 30)),
+                (5, at(9, 30)),
+                (6, at(22, 0)),
+                (7, at(10, 40))
+            ]
+        );
     }
 
     /// Every due instant of the week lies on a tick, so a kernel that finds a due wait by the store's clock acts
