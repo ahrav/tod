@@ -1,7 +1,8 @@
 # What counts as liveness progress
 Area: Simulation rig
 
-This replaces the progress and clock rules in `28-the-two-phases-their-loop-and-the-four-constants-of-the-live.md`.
+This replaces the progress and clock rules in `28-the-two-phases-their-loop-and-the-four-constants-of-the-live.md`,
+and gives the round, wave and cap rules that entry points to.
 A successful commit with at least one put changes a record version. A successful guard-only commit still spends
 a port call and counts as an applied commit, but does not start another liveness round. When a bound interrupts
 liveness, the report names the bound and says whether this round and the last completed round changed a record
