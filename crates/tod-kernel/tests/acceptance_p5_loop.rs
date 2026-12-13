@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::clock::Clock;
+use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
     PendingSummary, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
@@ -12,7 +14,7 @@ use tod_core::ports::runner::{
     FailedCall, InMemoryRunner, PeerMove, RunEnd, RunEvent, RunPoll, Runner, ScriptedPeer,
     Submitted,
 };
-use tod_core::ports::wiring::InMemoryPorts;
+use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, EffectKind, EventId, EventStatus,
     IntakeFailure, Key, Note, NoteId, OperationState, Scope, ScopeId, SourceCursor, SourceId,
@@ -295,6 +297,45 @@ impl BlobStore for PutLog {
     ) -> Result<Option<Vec<u8>>, PortError> {
         self.inner.get(compartment, hash)
     }
+}
+
+struct ReadClock {
+    inner: Arc<dyn Clock>,
+    reads: AtomicUsize,
+}
+
+impl Clock for ReadClock {
+    fn now(&self) -> Timestamp {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.now()
+    }
+}
+
+struct DrawLog {
+    inner: Arc<dyn Entropy>,
+    draws: Mutex<Vec<u128>>,
+}
+
+impl Entropy for DrawLog {
+    fn next_u128(&self) -> u128 {
+        let draw = self.inner.next_u128();
+        locked(&self.draws).push(draw);
+        draw
+    }
+}
+
+fn counted(ports: &mut Ports) -> (Arc<ReadClock>, Arc<DrawLog>) {
+    let clock = Arc::new(ReadClock {
+        inner: ports.clock.clone(),
+        reads: AtomicUsize::new(0),
+    });
+    let entropy = Arc::new(DrawLog {
+        inner: ports.entropy.clone(),
+        draws: Mutex::new(vec![]),
+    });
+    ports.clock = clock.clone();
+    ports.entropy = entropy.clone();
+    (clock, entropy)
 }
 
 enum Failing {
@@ -3169,14 +3210,48 @@ mod acceptance {
                 "two workers made at one instant hold distinct ids"
             );
 
+            let own = fx.rig.ports.worker();
+            let reading = Timestamp::from_millis(START + stream.between(1, LONG));
+            own.clock().set(reading);
+            let mut ports = own.ports();
+            let (clock, entropy) = counted(&mut ports);
+            ports.record_store = NoScan::over(fx.rig.worker_store());
+            let runner = Arc::new(InMemoryRunner::default());
+            let sources = vec![fx.rig.source.clone()];
+            let mut third = Worker::new(ports, runner, sources, limits(200, LONG, page)).unwrap();
+            assert_eq!(
+                clock.reads.load(Ordering::SeqCst),
+                1,
+                "Worker::new reads its clock once"
+            );
+            let draws = locked(&entropy.draws).clone();
+            assert_eq!(draws.len(), 1, "Worker::new takes one draw");
+            let task = fx.task("third");
+            assert_eq!(third.pass().did, PassKind::Claimed);
+            assert_eq!(
+                fx.rig.task(task).0.lease_holder,
+                WorkerId::mint(reading, draws[0]),
+                "the worker's id holds its clock's reading, away from the store's time, and its one draw"
+            );
+
             let late = fx.rig.ports.worker();
             late.clock().set(Timestamp::from_millis(u64::MAX));
+            let mut ports = late.ports();
+            let (clock, entropy) = counted(&mut ports);
             let runner = Arc::new(InMemoryRunner::default());
-            let made = Worker::new(late.ports(), runner, vec![], limits(200, LONG, page));
+            let made = Worker::new(ports, runner, vec![], limits(200, LONG, page));
             assert_eq!(
                 made.err(),
                 Some(KernelError::OutOfRange),
                 "a clock outside the id range mints no worker"
+            );
+            assert_eq!(
+                (
+                    clock.reads.load(Ordering::SeqCst),
+                    locked(&entropy.draws).len()
+                ),
+                (1, 1),
+                "the refused mint read its clock once and took one draw"
             );
         }
 
