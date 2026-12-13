@@ -34,5 +34,7 @@ name = "cost_per_accepted_report"
 harness = false
 
 [dev-dependencies]
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 tod-core = { path = "../tod-core" }
+tod-destination-file = { path = "../tod-destination-file" }
 tod-kernel = { path = "../tod-kernel" }
