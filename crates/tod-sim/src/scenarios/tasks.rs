@@ -12,9 +12,6 @@ use crate::roles::tasks::{Host, Run};
 use crate::scenarios::Scenario;
 use crate::world::{Fixture, FixtureSource};
 
-/// The staleness bound of the fixture's source.
-pub const STALE_AFTER_MS: u64 = 60_000;
-
 pub const I2: &str = "sim::i2::one_action_one_write_across_workers";
 
 /// Effect rows at two destinations, the pair of goal-serving tasks, a cancel set of one, receipts late and
@@ -45,7 +42,7 @@ pub fn scenario(plan: &TaskPlan, profile: Profile) -> Scenario {
     };
     let source = FixtureSource {
         source: source(),
-        stale_after_ms: STALE_AFTER_MS,
+        stale_after_ms: 60_000,
     };
     Scenario {
         slots: (0..plan.slots).map(slot).collect(),

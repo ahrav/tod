@@ -15,8 +15,7 @@ use crate::faults::Profile;
 use crate::scenarios::{Push, View};
 use crate::seed::{Stream, below, cohort, stream};
 
-/// The fixture's one source and its two destinations, by fixture ordinal.
-pub const SOURCE: &str = "alpha";
+/// The fixture's two destinations, by fixture ordinal; its one source is `source()`.
 pub const DESTINATIONS: [&str; 2] = ["mail", "tracker"];
 /// No plan holds more rows than this, nor a task more than `MAX_TASK_ROWS`.
 pub const MAX_ROWS: usize = 8;
@@ -76,7 +75,7 @@ fn key(text: &str) -> DeliveryKey {
 
 #[must_use]
 pub fn source() -> SourceId {
-    SourceId::new(SOURCE).expect("a valid source")
+    SourceId::new("alpha").expect("a valid source")
 }
 
 #[must_use]
@@ -134,7 +133,10 @@ impl TaskPlan {
         for finding in 0..count {
             let used: usize = tasks.iter().map(|task| task.rows.len()).sum();
             let later = count - finding - 1;
-            let room = u64::try_from(MAX_ROWS - used - later).expect("a small count");
+            let room = MAX_ROWS
+                .checked_sub(used + later)
+                .expect("a shape fits in MAX_ROWS rows");
+            let room = u64::try_from(room).expect("a small count");
             let size = draw_in(&params, (1, MAX_TASK_ROWS)).min(room);
             tasks.push(PlanTask {
                 finding: Some(finding),

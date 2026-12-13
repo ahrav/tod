@@ -13,17 +13,23 @@ by its own assertion with the text that `run_case` returns; no test uses `#[shou
   the effect rows with all four episodes, and passes with every state and step function, the end conditions and
   the `commit_step` rule evaluated. It asserts no word, since some seed's schedule reaches none of a word's
   faults.
-- `acceptance::p10::each_edited_value_is_rejected_by_exactly_its_clause` holds one edit for each of fourteen
-  functions: the eight predicate functions, the four end conditions and the two call rules. The clean values come
+- `acceptance::p10::each_edited_value_is_rejected_by_exactly_its_clause` holds one edit for each of fifteen
+  functions: the eight predicate functions of the specification, `i2_a`, which the core added beside them, the
+  four end conditions and the two call rules. The clean values come
   from a store that the reference kernel wrote; each edit goes through `engine::evaluate`, and the case asserts
   the failure id, that every violation line names that clause, and that the failure text holds the seed, the
   words and both replay commands.
 - `witness::dev_seeds_reach_every_witness` calls `report::sweep` over this file's cases with the oracle seed 0
   and asserts that nothing is missing or unequal.
 
+The file's `plan` module checks the plan's sizes over seeds 0 to 63 and replays, with the oracle on, the seed
+that found the liveness rule of `30-the-liveness-phase-moves-past-an-expiry-that-the-store-s-tim.md`, since
+the seed list does not stand on this branch's base.
+
 The role side counts its witnesses at the outcome through the slot context: row 3's `row3.again` (a request
-made again with new bytes, answered `Ok`, for a row that had an operation) and `row3.successor` (a request,
-ahead of a step or inside it, by a lease granted after the row's operation was created); row 4's
+made again with new bytes, answered `Ok`, for a row that had an operation) and `row3.successor` (a request or
+a step answered `Ok` for a row whose operation was created before the lease was granted and whose payload names
+another worker); `step.named_stored` (a step answered `Ok` that names a continuation stored ahead of it); row 4's
 `row4.record_receipt` and `row4.reconcile` (the closing verb answered `Confirmed` after the cancel);
 `goal_pair`; and `fault.receipt_again`, a receipt recorded again after `Confirmed` and answered `Confirmed`,
 which stands for the destination that answers twice or late. A receipt recorded late, after a cancel, is row 4's

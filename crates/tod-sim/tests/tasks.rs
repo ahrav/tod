@@ -43,6 +43,73 @@ mod sim {
     }
 }
 
+/// The plan's rules over seeds 0 to 63, and seeds that failed while this file's cases were built.
+mod plan {
+    use tod_sim::plan_tasks::{EFFECT_ROWS, MAX_ROWS, MAX_TASK_ROWS, RowPlan, TaskPlan};
+    use tod_sim::report::Oracle;
+    use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
+
+    /// At most `MAX_ROWS` rows, one to `MAX_TASK_ROWS` in a task, one effect row at most at each destination,
+    /// a finding of its own for each finding-serving task, the pair of goal-serving tasks outside the cancel
+    /// set of one, and the slot count within the shape's bounds.
+    #[test]
+    fn each_plan_keeps_its_sizes() {
+        for seed in 0..64 {
+            let plan = TaskPlan::new(&I2_SHAPE, I2, seed);
+            let rows: usize = plan.tasks.iter().map(|task| task.rows.len()).sum();
+            assert!(
+                rows <= MAX_ROWS && (2..=3).contains(&plan.slots),
+                "seed {seed}"
+            );
+            for task in &plan.tasks {
+                let size = u64::try_from(task.rows.len()).expect("a small count");
+                assert!((1..=MAX_TASK_ROWS).contains(&size), "seed {seed}");
+                let mut to: Vec<usize> = task
+                    .rows
+                    .iter()
+                    .map(|row| match row {
+                        RowPlan::Effect(to) => *to,
+                    })
+                    .collect();
+                to.sort_unstable();
+                to.dedup();
+                assert_eq!(
+                    to.len(),
+                    task.rows.len(),
+                    "seed {seed}: distinct destinations"
+                );
+                assert!(u64::try_from(to.len()).expect("small") <= EFFECT_ROWS);
+            }
+            let findings: Vec<_> = plan.tasks.iter().filter_map(|task| task.finding).collect();
+            assert_eq!(
+                findings,
+                (0..plan.findings).collect::<Vec<_>>(),
+                "seed {seed}"
+            );
+            let goals = plan.tasks.iter().filter(|task| task.finding.is_none());
+            assert!(goals.clone().count() == 2 && goals.clone().all(|task| !task.cancelled));
+            assert_eq!(
+                plan.tasks.iter().filter(|task| task.cancelled).count(),
+                1,
+                "seed {seed}"
+            );
+        }
+    }
+
+    /// The liveness phase once ended with the store clock on a stored lease expiry, and `end_operations`
+    /// failed I2.m at this seed; the phase now moves one millisecond past such an expiry.
+    #[test]
+    fn a_lease_expiry_at_the_store_s_time_is_passed() {
+        let report = run_shape(&I2_SHAPE, I2, 45, Oracle::On);
+        assert_eq!(
+            report.failure,
+            None,
+            "{}",
+            report.failure_text().unwrap_or_default()
+        );
+    }
+}
+
 mod witness {
     use tod_sim::engine::witness as engine;
     use tod_sim::report::sweep;
@@ -52,7 +119,7 @@ mod witness {
     /// wrong-kernel table, episodes 1, 3 and 4, the pair of goal-serving tasks and the five fault kinds, each
     /// with the prefix whose cases must reach it. Rows 11 and 4 stand for episodes 1 and 4; episode 3 has a
     /// counter of its own. A receipt recorded a second time is the destination that answers twice or late.
-    const WITNESSES: [(&str, Option<&str>); 17] = [
+    const WITNESSES: [(&str, Option<&str>); 18] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -70,6 +137,7 @@ mod witness {
         (engine::FAILED_STORE_READ, None),
         (engine::FAILED_ACK, None),
         (roles::RECEIPT_AGAIN, None),
+        (roles::NAMED_STORED, None),
     ];
 
     #[test]
@@ -261,18 +329,9 @@ mod acceptance {
             records.insert(key.clone(), Versioned::new(record, version + 1));
         }
 
-        fn with_state<T>(
-            records: &mut BTreeMap<Key, Versioned>,
-            key: &Key,
-            change: impl FnOnce(&mut Record) -> T,
-        ) {
-            put(records, key, |record| {
-                change(record);
-            });
-        }
-
-        /// One edit of a clean value for each of the eight predicate functions, the four end conditions and the
-        /// two call rules, each passed through the engine's evaluation entry. Each is rejected with exactly its
+        /// One edit of a clean value for each of the nine predicate functions (the eight of the specification
+        /// and `i2_a`), the four end conditions and the two call rules, each passed through the engine's
+        /// evaluation entry. Each is rejected with exactly its
         /// clause, and the failure text holds the seed, the words, the clause and both replay commands.
         #[test]
         fn each_edited_value_is_rejected_by_exactly_its_clause() {
@@ -299,7 +358,7 @@ mod acceptance {
                 sources[0].acked = sources[0].stored + 1
             });
             let handled = edited(&b.claimed, |records, _| {
-                with_state(records, &done, |record| {
+                put(records, &done, |record| {
                     if let Record::Event(event) = record {
                         event.status = EventStatus::Handled;
                     }
@@ -308,14 +367,14 @@ mod acceptance {
             let completed = Key::Wait(b.completion);
             let rewritten = edited(&b.settled, |records, _| put(records, &completed, |_| {}));
             let early_timeout = edited(&b.open, |records, _| {
-                with_state(records, &Key::Wait(b.other), |record| {
+                put(records, &Key::Wait(b.other), |record| {
                     if let Record::Wait(wait) = record {
                         wait.state = WaitState::TimedOut;
                     }
                 });
             });
             let cancelled = edited(&b.claimed, |records, _| {
-                with_state(records, &Key::Task(task), |record| {
+                put(records, &Key::Task(task), |record| {
                     if let Record::Task(held) = record {
                         held.state = TaskState::Cancelled;
                     }
@@ -333,7 +392,7 @@ mod acceptance {
                     .keys()
                     .find(|key| matches!(key, Key::Operation(_)))
                     .cloned();
-                with_state(records, &operation.expect("the intent"), |record| {
+                put(records, &operation.expect("the intent"), |record| {
                     if let Record::Operation(held) = record {
                         held.state = OperationState::Confirmed;
                         held.receipt = Some(Receipt::new("r").expect("a receipt"));
@@ -350,6 +409,17 @@ mod acceptance {
                     Key::Wait(b.completion),
                     Versioned::new(Record::Wait(wait), 1),
                 );
+            });
+            let rehomed = edited(&b.settled, |records, _| {
+                let operation = records
+                    .keys()
+                    .find(|key| matches!(key, Key::Operation(_)))
+                    .cloned();
+                put(records, &operation.expect("the intent"), |record| {
+                    if let Record::Operation(held) = record {
+                        held.destination = destination(1);
+                    }
+                });
             });
             let none = ExpectedWork::new(Vec::new());
             let planned = ExpectedWork::new(vec![PlannedTask::new(
@@ -396,6 +466,7 @@ mod acceptance {
                 ("I3.c", change(Some(&b.settled), &rewritten)),
                 ("I3.d", change(Some(&b.open), &early_timeout)),
                 ("I6.h", change(Some(&b.claimed), &cancelled)),
+                ("I2.a", change(Some(&b.settled), &rehomed)),
                 (
                     "I6.c, I6.d",
                     Point::Change {
