@@ -12,8 +12,8 @@ use tod_core::ports::record_store::{
 use tod_core::records::{
     Alert, Alias, AliasSet, Authority, Budget, CompartmentId, ContentHash, Cost, DeliveryId,
     DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus, FencingToken, GoalVersion,
-    Key, Note, NoteId, OperationId, OperationState, PENDING_AFTER_MS, Purpose, RunId, Scope,
-    ScopeId, ScopeName, ScopeState, Serves, SourceCursor, SourceId, Task, TaskId, TaskState,
+    Key, Note, NoteId, OperationId, OperationState, PENDING_AFTER_MS, Purpose, Receipt, RunId,
+    Scope, ScopeId, ScopeName, ScopeState, Serves, SourceCursor, SourceId, Task, TaskId, TaskState,
     Timestamp, WaitState, WorkerId,
 };
 use tod_core::trace::{TraceContext, TraceLabel, TracePayload};
@@ -318,6 +318,23 @@ impl World {
     fn operation(&self, id: OperationId) -> (OperationState, u64) {
         let row = self.rig.row(&Key::Operation(id));
         (self.rig.operation(id).state, row.version())
+    }
+
+    /// `held_receipt` returns the receipt from the destination's first write for `id`.
+    fn held_receipt(&self, id: OperationId) -> Receipt {
+        let writes = self.rig.ports.destination().writes(&tracker());
+        let write = writes.iter().find(|write| write.operation_id() == id);
+        write.expect("the held write").receipt().clone()
+    }
+
+    #[track_caller]
+    fn confirmed(&self, id: OperationId, label: &str) {
+        let stored = self.rig.operation(id);
+        assert_eq!(
+            (stored.state, stored.receipt),
+            (OperationState::Confirmed, Some(self.held_receipt(id))),
+            "{label}: the confirmation is stored with the write's receipt"
+        );
     }
 
     /// Asserts that dispatching `id` under `lease` answers `Denied(Publish)` with the store, the caller's commit
@@ -1117,6 +1134,12 @@ mod acceptance {
                     );
                     let verbs: Vec<_> = calls.iter().map(|call| call.verb).collect();
                     assert_eq!(verbs, ["lookup"], "the held write is looked up");
+                    world.confirmed(operation, "a resume before the recheck");
+                    assert_eq!(
+                        world.operation(operation).1,
+                        before.1 + 1,
+                        "the confirmation takes one store version"
+                    );
                 } else {
                     assert_eq!(sent, Err(PUBLISH), "a pause before the recheck");
                     assert_eq!(world.operation(operation), before);
@@ -1302,6 +1325,7 @@ mod acceptance {
                 (&held, branched),
             ] {
                 assert_eq!(world.kernel().dispatch(lease, id), confirmed);
+                world.confirmed(id, "a send after the resume");
             }
             let sends = world.rig.ports.destination().sends(&tracker());
             for id in [fresh, again, late, branched, receipted, looked] {
