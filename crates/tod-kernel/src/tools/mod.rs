@@ -133,8 +133,6 @@ impl Kernel {
         }
     }
 
-    /// A latest instance at or past its limit blocks `sandbox_of` from provisioning a replacement while
-    /// `held(task)` still lists the instance.
     fn sandbox_of(
         &self,
         task: TaskId,
@@ -142,12 +140,14 @@ impl Kernel {
         limit: Timestamp,
     ) -> Result<LiveInstance, KernelError> {
         let held = self.ports.compute.held(task).map_err(unavailable)?;
+        if held.iter().any(|live| live.until <= now) {
+            return Err(KernelError::Unavailable);
+        }
         let latest = held
             .into_iter()
             .max_by_key(|live| (live.until, live.instance));
         match latest {
-            Some(live) if now < live.until => Ok(live),
-            Some(_) => Err(KernelError::Unavailable),
+            Some(live) => Ok(live),
             None => {
                 let instance = self
                     .ports

@@ -2581,7 +2581,17 @@ fn choice_leg(label: &str) {
         held.windows(2).all(|pair| pair[0] < pair[1]),
         "the handles rise in the order of provisioning"
     );
-    let job = world.call(&lease, &world.input(8));
+    let request = world.input(8);
+    world.refused(KernelError::Unavailable, || {
+        world.kernel.run_tool(&lease, request.clone())
+    });
+    assert_eq!(
+        compute.release(held[4]),
+        Ok(()),
+        "the instance at its limit ends alone"
+    );
+    let live = world.live();
+    let job = world.call(&lease, &request);
     assert_eq!(
         world.submits_of(job)[0].instance,
         held[2],
@@ -2592,7 +2602,75 @@ fn choice_leg(label: &str) {
         at(20),
         "the chosen instance's limit is the wait's deadline"
     );
-    assert_eq!(world.live().len(), limits.len(), "the call provisions none");
+    assert_eq!(live.len(), limits.len() - 1, "four usable instances");
+    assert_eq!(world.live(), live, "the call provisions none");
+}
+
+fn past_limit_case(label: &str) {
+    let world = World::new(label);
+    let (rig, kernel) = (&world.rig, &world.kernel);
+    let lease = world.leased();
+    let request = world.input(8);
+    let first = world.call(&lease, &request);
+    let [(_, a)] = world.live()[..] else {
+        panic!("the first call provisions one instance")
+    };
+    let later = Timestamp::from_millis(a.until.as_millis() + 1_000);
+    let instance = rig.ports.ports().compute.provision(lease.task, later);
+    let b = LiveInstance {
+        instance: instance.unwrap(),
+        until: later,
+    };
+    let second = world.call(&lease, &world.input(8));
+    assert_eq!(
+        world.submits_of(second)[0].instance,
+        b.instance,
+        "ahead of A's limit a call runs in B, whose limit is later"
+    );
+
+    world.observer().set(a.until);
+    let lease = kernel.renew(&lease).unwrap();
+    assert_eq!(
+        kernel.settle_wait(first, Settlement::Timeout),
+        Ok(SettleOutcome::Settled),
+        "the first call's wait times out at A's limit"
+    );
+    assert_eq!(world.live(), vec![(lease.task, a), (lease.task, b)]);
+    assert_eq!(
+        world.probe(first),
+        Presence::Live,
+        "the first job is live in A behind its wait's timeout"
+    );
+    world.refused(KernelError::Unavailable, || {
+        kernel.run_tool(&lease, request.clone())
+    });
+
+    rig.ports.compute().reap(a.until);
+    assert_eq!(
+        world.live(),
+        vec![(lease.task, b)],
+        "the backend ends A alone"
+    );
+    let again = world.call(&lease, &request);
+    let [retry] = world.submits_of(again)[..] else {
+        panic!("one submit of the retry")
+    };
+    assert_eq!(
+        (retry.instance, retry.answer),
+        (b.instance, Ok(Submitted::New)),
+        "the retry runs in B"
+    );
+    assert_eq!(rig.wait(again).deadline, later);
+    assert_eq!(
+        world.live(),
+        vec![(lease.task, b)],
+        "the retry provisions none"
+    );
+    assert_eq!(
+        world.submits_of(first).len(),
+        1,
+        "the first id keeps its one call"
+    );
 }
 
 fn session_case(label: &str) {
@@ -2876,6 +2954,11 @@ mod acceptance {
         fn sandbox_has_owner_limit_and_release() {
             limit_case("sandbox_has_owner_limit_and_release");
             choice_leg("sandbox_has_owner_limit_and_release");
+        }
+
+        #[test]
+        fn an_instance_past_its_limit_refuses_a_call_beside_a_usable_one() {
+            past_limit_case("an_instance_past_its_limit_refuses_a_call_beside_a_usable_one");
         }
 
         #[test]
