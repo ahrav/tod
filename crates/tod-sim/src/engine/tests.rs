@@ -356,13 +356,15 @@ fn a_test_check_sees_an_acknowledgement_that_moved_no_record() {
     );
 }
 
-/// Asserts that the failure text names the seed and both replay commands.
-fn replays(report: &Report, seed: u64) {
+/// Asserts that the failure text holds the seed and both A6 command lines for `case`. The check reads the text's
+/// form alone: a fixture built from a test-only hook or a direct `evaluate` call has no test or binary case that
+/// these lines select.
+fn holds_replay_lines(report: &Report, case: &str, seed: u64) {
     let text = report.failure_text().expect("a failure text");
     assert!(text.contains(&format!("at seed {seed}")), "{text}");
-    let test = format!("replay: TOD_SEED={seed} cargo test -p tod-sim -- {CASE} --exact");
+    let test = format!("replay: TOD_SEED={seed} cargo test -p tod-sim -- {case} --exact");
     let binary = format!(
-        "replay: cargo run --release --locked --bin tod-sim -- --seed {seed} --case {CASE}"
+        "replay: cargo run --release --locked --bin tod-sim -- --seed {seed} --case {case}"
     );
     assert!(text.contains(&test) && text.contains(&binary), "{text}");
 }
@@ -402,7 +404,7 @@ fn a_check_that_fails_at_step_5_ends_the_run_with_its_clause_the_seed_and_the_re
     assert_eq!(first.digest(), again.digest());
     let failure = first.failure.as_ref().expect("a failed run");
     assert_eq!(failure.id, FailureId::Clause("T.5".to_owned()));
-    replays(&first, 9);
+    holds_replay_lines(&first, CASE, 9);
     stops_at_the_failure(&first, 9);
     let text = first.failure_text().expect("a failure text");
     assert!(
@@ -438,7 +440,7 @@ fn a_check_that_fails_inside_a_nested_step_ends_the_run() {
     let seed = found.expect("some seed's check fails at a snapshot inside a nested step");
     let (first, again) = (nested_failure(seed), nested_failure(seed));
     assert_eq!(first.digest(), again.digest(), "seed {seed}");
-    replays(&first, seed);
+    holds_replay_lines(&first, CASE, seed);
     stops_at_the_failure(&first, seed);
 }
 
@@ -987,7 +989,7 @@ fn a_violation_through_the_evaluation_entry_names_its_clause_the_seed_and_the_st
     assert!(evaluate(&mut report, 7, &point));
     let failure = report.failure.as_ref().expect("the edited value fails");
     assert_eq!(failure.id, FailureId::Clause("I1.b".to_owned()));
-    replays(&report, 41);
+    holds_replay_lines(&report, CASE, 41);
     let text = report.failure_text().expect("a failure text");
     assert!(text.contains("at snapshot 7"), "{text}");
     assert!(text.contains("acked: 1"), "the state at failure: {text}");
@@ -1146,20 +1148,62 @@ fn opaque_panic() -> Scenario {
     )
 }
 
+/// The opaque-payload panic under the full libtest path of `opaque_panic_fixture`, whose name feeds the run's
+/// streams.
+const OPAQUE_PANIC: crate::report::Case = crate::report::Case {
+    name: "engine::tests::opaque_panic_fixture",
+    invariant: 0,
+    run: |seed, oracle| run(opaque_panic(), OPAQUE_PANIC.name, seed, oracle),
+};
+
+/// Runs `OPAQUE_PANIC` once at the seed `TOD_SEED` names, so the libtest line of its failure text reruns it.
+#[test]
+fn opaque_panic_fixture() {
+    if let Err(text) = crate::report::run_case(
+        &[OPAQUE_PANIC],
+        OPAQUE_PANIC.name,
+        crate::seed::read_seed(),
+        &mut std::io::stdout(),
+    ) {
+        panic!("{text}");
+    }
+}
+
 #[test]
 fn a_panic_payload_whose_drop_panics_gives_a_report_and_frees_the_run() {
     let panicked = |seed| {
-        let report = run(opaque_panic(), CASE, seed, Oracle::On);
+        let report = (OPAQUE_PANIC.run)(seed, Oracle::On);
         report.failure.is_some_and(|f| f.id == FailureId::Panic)
     };
+    assert!(!panicked(0), "the fixture passes at the default seed");
     let seed = (0..64)
         .find(|&seed| panicked(seed))
         .expect("some seed nests the panicking step");
-    let (report, weak) = execute(opaque_panic(), CASE, seed, Oracle::On, Hooks::default());
+    let (report, weak) = execute(
+        opaque_panic(),
+        OPAQUE_PANIC.name,
+        seed,
+        Oracle::On,
+        Hooks::default(),
+    );
     assert!(weak.upgrade().is_none(), "the run frees its adapters");
     let text = report.failure_text().expect("a failure text");
     assert!(text.contains("a panic payload that is not text"), "{text}");
-    replays(&report, seed);
+    holds_replay_lines(&report, OPAQUE_PANIC.name, seed);
+    let replay = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([OPAQUE_PANIC.name, "--exact", "--nocapture"])
+        .env("TOD_SEED", seed.to_string())
+        .output()
+        .unwrap();
+    let output = String::from_utf8(replay.stdout).unwrap();
+    assert!(!replay.status.success(), "seed {seed}: {output}");
+    assert!(
+        output.contains("1 failed"),
+        "the filter selects the fixture: {output}"
+    );
+    assert!(output.contains(&report.line()), "{output}");
+    let error = String::from_utf8(replay.stderr).unwrap();
+    assert!(error.contains(&text), "{error}");
 }
 
 /// A first role that runs the pump and reports `Idle` where its slot died or `failed` is set, and a second role

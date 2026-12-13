@@ -22,3 +22,10 @@ The exact test name `engine::tests::nested_panic_fixture` selects the same diagn
 and the binary. The test reads `TOD_SEED`; the binary reads `--seed`. Both use the case runner's report line,
 digest and failure text, and both exit unsuccessfully when the nested role panics. The diagnostic stays out
 of the graded case list so ordinary sweeps do not run it.
+
+The exact test name `engine::tests::opaque_panic_fixture` selects the opaque-payload panic, whose payload's own
+destructor panics, in the unit tests alone: its payload type stands in the test build, so the binary refuses the
+name as an unknown case, and only the failure text's libtest line reruns it. The engine's other failure
+fixtures, a check that fails at step 5, a check that fails inside a nested step and the edited I1.b value
+judged through `evaluate`, rest on test-only hooks or a direct call; their tests check the form of the two
+replay lines and claim no replay.
