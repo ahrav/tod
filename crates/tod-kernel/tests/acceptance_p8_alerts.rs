@@ -917,6 +917,7 @@ mod acceptance {
                 })
                 .collect();
             let order = stream.between(2, 4) as usize;
+            let later = stream.between(1, 5_000);
             for (way, (depth, middle)) in ways.into_iter().zip(plans) {
                 let world = World::new();
                 let chain = world.chain(depth);
@@ -986,6 +987,11 @@ mod acceptance {
             let chain = world.chain(order);
             let event = world.event_in(*chain.last().unwrap(), "ordered");
             let seen = world.seen_at_the_store_read(&chain);
+            let clock = world.rig.worker_store();
+            let moved = Timestamp::from_millis(world.now().as_millis() + later);
+            world
+                .store
+                .after_get(Key::Scope(chain[0]), move || clock.advance(later));
             let before = (world.chain_reads(&chain), world.draws());
             let task = world.kernel().bind(event).unwrap();
             assert!(task.is_some());
@@ -993,6 +999,18 @@ mod acceptance {
                 *locked(&seen),
                 Some(before),
                 "bind reads the store's scope before the chain and before its draw"
+            );
+            assert_eq!(world.store.ran().after_get, 2, "both hooks fired");
+            assert_eq!(
+                world.now(),
+                moved,
+                "the root's read moved the store's clock"
+            );
+            let task = task.expect("a new task");
+            assert_eq!(
+                world.rig.task(task).0.created_at,
+                moved,
+                "bind reads the store's time after the chain's last scope row"
             );
         }
 
