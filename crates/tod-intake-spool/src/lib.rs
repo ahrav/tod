@@ -83,8 +83,9 @@ const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 /// A handle on one spool file. After an engine error other than a busy lock, after damage, after a failed read
-/// of the log's metadata or header and after an error of a commit, every call answers `Unavailable`, and the
-/// caller opens a new handle; after a busy lock or [`LOG_FULL`] the same handle goes on. Calls on one handle run one at a time: the busy timeout bounds each call's wait for the
+/// of the log's metadata or header, or after a commit failure, every call that uses the handle's connection
+/// answers `Unavailable`, and the caller opens a new handle; [`IntakeSpool::replacement`] uses the base the
+/// handle holds in memory. After a busy lock or [`LOG_FULL`], the handle remains usable. Each handle serializes calls: the busy timeout bounds each call's wait for the
 /// engine's lock and leaves out its wait for the handle, so each producer thread takes a handle of its own.
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
@@ -556,10 +557,9 @@ impl IntakeSpool {
     /// It answers [`OpenError::NowOutOfRange`] for a `now` of 0 or of 2^43 milliseconds or more, then
     /// [`OpenError::NowNotLater`] for a `now` less than 2 milliseconds after this spool's creation time, which
     /// it takes from the base this handle holds in memory. Both answers come before any path is resolved, also
-    /// on a failed handle. Otherwise `replacement` returns the result of [`IntakeSpool::create`]`(dir, now)`.
-    /// `replacement` checks `now` against the base held in memory, so even a failed handle can create a
-    /// successor. `dir` follows `create`'s rules for a spool directory and stands outside this spool's
-    /// directory.
+    /// on a failed handle. Otherwise `replacement` returns the result of [`IntakeSpool::create`]`(dir, now)`,
+    /// on a failed handle too. The host passes a `dir` that follows `create`'s rules for a spool directory and
+    /// lies outside this spool's directory.
     /// A passed call gives a base of this spool's base plus 2^21 or more, above this spool's ceiling, so each
     /// position of the successor stands above every position this spool issued and every cursor a kernel kept
     /// from it. For a spool created in the last two milliseconds under 2^43 the call refuses every `now`.
@@ -573,7 +573,8 @@ impl IntakeSpool {
     ///    the same key, so that every later append goes to the new spool.
     /// 4. The kernel drains the old spool by its ordinary reads and acknowledgements until `acked` equals
     ///    `last` for each source the host feeds.
-    /// 5. The host builds a new kernel value over the new handle.
+    /// 5. Once every append and every `intake` call on the old spool has returned and `acked` equals `last`
+    ///    for each source the host feeds, the host builds a new kernel value over a handle on the new spool.
     ///
     /// # The host's rules
     ///

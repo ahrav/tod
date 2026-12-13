@@ -23,13 +23,24 @@ fn seed(dir: &Path, name: &SourceId, under: u64) {
         .expect("seed the source under its ceiling");
 }
 
+fn stored_base(dir: &Path) -> Vec<(i64, i64)> {
+    let connection = other(dir, Duration::ZERO);
+    let mut statement = connection
+        .prepare("SELECT id, position FROM base ORDER BY id")
+        .expect("prepare");
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query");
+    rows.collect::<Result<_, _>>().expect("read the base")
+}
+
 #[test]
 fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path() {
     let mut case = case("replacement-floor");
     let (dir, old) = spool(&mut case);
     let name = source("producer");
     old.append(&name, &arrival("a")).expect("append");
-    let before = stored_rows(&dir);
+    let before = (stored_rows(&dir), stored_base(&dir));
     let free = case.path().join("free");
     let not_later = OpenError::NowNotLater {
         earlier: Timestamp::from_millis(NOW),
@@ -37,6 +48,7 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
     let refusals = [
         (0, OpenError::NowOutOfRange),
         (1 << 43, OpenError::NowOutOfRange),
+        (NOW - 2, not_later.clone()),
         (NOW - 1, not_later.clone()),
         (NOW, not_later.clone()),
         (NOW + 1, not_later),
@@ -48,12 +60,6 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
             assert!(absent(&free), "no entry at the free path");
         }
     }
-    let taken = old.replacement(&dir, Timestamp::from_millis(NOW + 2));
-    assert_eq!(
-        taken.err(),
-        Some(OpenError::PathExists),
-        "past both checks, create answers"
-    );
     let next = old
         .replacement(&case.spool("next"), Timestamp::from_millis(NOW + 2))
         .expect("two milliseconds later passes");
@@ -63,14 +69,21 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
         at(((NOW + 2) << 20) + 1),
         "above the old spool's ceiling"
     );
-    assert_eq!(stored_rows(&dir), before, "the old spool's rows stand");
+    let taken = next.replacement(&dir, Timestamp::from_millis(NOW + 4));
+    assert_eq!(
+        taken.err(),
+        Some(OpenError::PathExists),
+        "past both checks, create answers"
+    );
+    let after = (stored_rows(&dir), stored_base(&dir));
+    assert_eq!(after, before, "the old spool's rows and base stand");
     let kept = old.read(&name, at(BASE), 4).expect("read the old spool");
     assert_eq!(kept.arrivals(), [arrival("a")], "the old delivery stands");
     let later = next
-        .replacement(&case.spool("later"), Timestamp::from_millis(NOW + 5))
+        .replacement(&case.spool("later"), Timestamp::from_millis(NOW + 6))
         .expect("a time above the floor passes");
     let third = later.append(&name, &arrival("c")).expect("append");
-    assert_eq!(third, at(((NOW + 5) << 20) + 1), "the requested time");
+    assert_eq!(third, at(((NOW + 6) << 20) + 1), "the requested time");
     drop((old, next, later));
     case.remove();
 }
@@ -180,6 +193,13 @@ fn the_reading_gives_a_sources_distance_at_the_start_near_the_end_and_at_the_end
     );
     assert_eq!(handle.left(&near), Ok(2), "near keeps its own count");
     assert_eq!(handle.left(&unseen), Ok(1 << 20), "a name with no row");
+    let peer = IntakeSpool::open(&dir).expect("open a second handle");
+    assert_eq!(peer.append(&unseen, &arrival("d")), Ok(at(BASE + 1)));
+    assert_eq!(
+        handle.left(&unseen),
+        Ok((1 << 20) - 1),
+        "the watcher sees the peer's append"
+    );
     assert_eq!(
         handle.acked(&full),
         Ok(at(CEILING - 1)),
@@ -198,6 +218,12 @@ fn the_reading_gives_a_sources_distance_at_the_start_near_the_end_and_at_the_end
     let free = case.path().join("late-free");
     let refusals = [
         (
+            NOW,
+            OpenError::NowNotLater {
+                earlier: Timestamp::from_millis((1 << 43) - 1),
+            },
+        ),
+        (
             (1 << 43) - 1,
             OpenError::NowNotLater {
                 earlier: Timestamp::from_millis((1 << 43) - 1),
@@ -210,6 +236,25 @@ fn the_reading_gives_a_sources_distance_at_the_start_near_the_end_and_at_the_end
         assert_eq!(answer.err(), Some(refusal), "the last spool at {millis} ms");
         assert!(absent(&free), "no entry at the free path");
     }
-    drop((handle, late));
+    let second = IntakeSpool::create(&case.spool("second"), Timestamp::from_millis((1 << 43) - 2))
+        .expect("create in the second-last millisecond");
+    let answer = second.replacement(&free, Timestamp::from_millis((1 << 43) - 1));
+    let floor = OpenError::NowNotLater {
+        earlier: Timestamp::from_millis((1 << 43) - 2),
+    };
+    assert_eq!(answer.err(), Some(floor), "the second-last spool");
+    assert!(absent(&free), "no entry at the free path");
+    let third = IntakeSpool::create(&case.spool("third"), Timestamp::from_millis((1 << 43) - 3))
+        .expect("create in the third-last millisecond");
+    let last = third
+        .replacement(&case.spool("last"), Timestamp::from_millis((1 << 43) - 1))
+        .expect("the last spool that has a replacement");
+    let first = last.append(&fresh, &arrival("e")).expect("append");
+    assert_eq!(
+        first,
+        at((((1 << 43) - 1) << 20) + 1),
+        "the last millisecond's base"
+    );
+    drop((handle, peer, late, second, third, last));
     case.remove();
 }
