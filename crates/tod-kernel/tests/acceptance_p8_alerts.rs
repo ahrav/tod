@@ -2340,6 +2340,7 @@ mod acceptance {
             let ancestor = stream.index(60);
             let grown = format!("grown {}", stream.draw());
             let cancelled = format!("cancelled {}", stream.draw());
+            let landed = format!("landed {}", stream.draw());
             // `chain(n)` gives `n + 1` scopes with the root: bind takes 61 and refuses 62.
             for (depth, binds) in [(60, true), (61, false)] {
                 let world = World::new();
@@ -2613,6 +2614,58 @@ mod acceptance {
                 "the next call answers the denial and tries no commit"
             );
             assert_eq!(world.operation(operation), before, "no mark is stored");
+
+            // The record handle dies after the two-scope mark commits, but the destination still accepts
+            // delivery. A fixture commit then re-parents the leaf under 59 further scopes.
+            let world = World::new();
+            let chain = world.chain(59);
+            let leaf = world.scope_id();
+            world.put_scope(leaf, Some(chain[0]));
+            let lease = world.kernel().claim(world.task_in(leaf)).unwrap();
+            let request = world.effect("deep", &landed);
+            let operation = world.kernel().request_effect(&lease, request).unwrap();
+            let (mut ports, killed) = world.rig.worker_ports();
+            killed.records().kill_after(1);
+            ports.destination = world.rig.ports.ports().destination;
+            let worker = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let sent = Kernel::new(ports, worker).dispatch(&lease, operation);
+            assert_eq!(sent, Err(KernelError::Unavailable), "the first mark fit");
+            let before = world.rig.operation(operation);
+            assert_eq!(
+                (before.state, &before.receipt),
+                (OperationState::Dispatched, &None),
+                "the outcome is not stored"
+            );
+            let receipt = world.held_receipt(operation);
+            let (mut deep, _) = world.scope(leaf).unwrap();
+            deep.parent = chain.last().copied();
+            world.rig.put(Record::Scope(deep));
+            let version = world.operation(operation).1;
+            let log = world.rig.destination.log().len();
+            let attempts = world.store.commit_attempts().len();
+            let sent = world.kernel().dispatch(&lease, operation);
+            assert_eq!(
+                sent,
+                Ok(OperationState::Confirmed),
+                "a held write over 61 scopes confirms ahead of the mark's size"
+            );
+            let calls = world.rig.destination.log();
+            let verbs: Vec<&'static str> = calls[log..].iter().map(|call| call.verb).collect();
+            assert_eq!(verbs, ["lookup"], "one lookup and no delivery");
+            assert_eq!(
+                world.store.commit_attempts()[attempts..],
+                [Ok(())],
+                "the caller's one commit stores the outcome"
+            );
+            let stored = world.rig.operation(operation);
+            assert_eq!(
+                (stored.state, stored.receipt),
+                (OperationState::Confirmed, Some(receipt)),
+                "the row holds the receipt of the destination's write"
+            );
+            assert_eq!(world.operation(operation).1, version + 1);
+            let sends = world.rig.ports.destination().sends(&tracker());
+            assert_eq!(sends, vec![operation], "the killed handle's one delivery");
         }
 
         #[test]
