@@ -8,8 +8,8 @@ use crate::faults::Profile;
 use crate::plan_tasks::{DESTINATIONS, Shape, TaskPlan, destination, source};
 use crate::report::{Case, Oracle, Report};
 use crate::roles::Role;
-use crate::roles::intake::{Probe, Pump};
-use crate::roles::tasks::{Host, Run, Sending, Slot};
+use crate::roles::intake::Probe;
+use crate::roles::tasks::Slot;
 use crate::scenarios::Scenario;
 use crate::world::{Fixture, FixtureSource};
 
@@ -35,23 +35,15 @@ pub const I2_SHAPE: Shape = Shape {
 /// slots probes the source's intake health, as the `burst` scenario's probe slot does.
 fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
     let plan = Arc::new(plan.clone());
-    let sending = Sending::default();
-    let slot = |_| -> Vec<Box<dyn Role>> {
-        let pump = Pump {
-            batch: 1..=3,
-            hold: Box::new(|_| false),
-        };
-        let host = Host::new(Arc::clone(&plan));
-        let run = Run::new(Arc::clone(&plan), Arc::clone(&sending));
-        vec![Box::new(Slot::new(pump, host, run))]
-    };
+    let slot = |slot: Slot| -> Vec<Box<dyn Role>> { vec![Box::new(slot)] };
     let source = FixtureSource {
         source: source(),
         stale_after_ms: 60_000,
     };
     let probe = || -> Vec<Box<dyn Role>> { vec![Box::new(Probe::new(vec![0]))] };
     Scenario {
-        slots: (0..plan.slots)
+        slots: Slot::all(&plan)
+            .into_iter()
             .map(slot)
             .chain(shape.probe.then(probe))
             .collect(),
