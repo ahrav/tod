@@ -38,6 +38,9 @@ pub struct Shared {
     pub world: Arc<World>,
     pub engine: Arc<dyn Engine>,
     pub applied: Arc<AtomicU64>,
+    /// The run's count of applied commits that put at least one record, which the stamp reads in the liveness
+    /// phase. Guard-only commits preserve record versions.
+    pub written: Arc<AtomicU64>,
     pub words: BTreeSet<Word>,
     pub decide: Arc<dyn Fn(SlotId, u16, u64) + Send + Sync>,
 }
@@ -233,10 +236,15 @@ impl SlotContext {
         self.shared.applied.load(Ordering::Relaxed)
     }
 
-    /// The state an attempt sees: the run's applied commits, the store's time, the pushes and the phase.
+    /// The state an attempt sees: the run's applied commits in the fault phase or its applied commits with a put in
+    /// the liveness phase.
     pub fn stamp(&self) -> Stamp {
+        let commits = match self.phase {
+            Phase::Fault => self.applied(),
+            Phase::Liveness => self.shared.written.load(Ordering::Relaxed),
+        };
         Stamp {
-            commits: self.applied(),
+            commits,
             at: self.shared.world.store_time(),
             pushes: self.shared.world.pushed(),
             phase: self.phase,

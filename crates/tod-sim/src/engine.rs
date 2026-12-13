@@ -214,6 +214,8 @@ pub struct Run {
     arrivals: Mutex<Vec<Option<ManuallyDrop<Push>>>>,
     world: Arc<World>,
     applied: Arc<AtomicU64>,
+    /// Counts applied commits that put at least one record, each a change of a record version.
+    written: Arc<AtomicU64>,
     expected: ExpectedWork,
     oracle: Oracle,
     schedule: InMemoryEntropy,
@@ -358,6 +360,7 @@ pub(crate) fn execute(
         ),
         world,
         applied: Arc::new(AtomicU64::new(0)),
+        written: Arc::new(AtomicU64::new(0)),
         expected,
         oracle,
         schedule: streams.schedule,
@@ -495,6 +498,7 @@ impl Run {
             world: Arc::clone(&self.world),
             engine,
             applied: Arc::clone(&self.applied),
+            written: Arc::clone(&self.written),
             words,
             decide: Arc::new(move |slot, kind, value| {
                 if let Some(run) = weak.upgrade() {
@@ -1313,8 +1317,16 @@ impl Engine for Run {
         let applied = call.method == Method::Commit && *outcome == Outcome::Done;
         let acked = call.method == Method::Ack && *outcome == Outcome::Done;
         let changed = applied || acked || call.method == Method::Deliver;
+        let puts: &[Key] = match &call.keys {
+            Keys::Puts(puts) => puts,
+            _ => &[],
+        };
+        let wrote = applied && !puts.is_empty();
         if applied {
             self.applied.fetch_add(1, Ordering::Relaxed);
+        }
+        if wrote {
+            self.written.fetch_add(1, Ordering::Relaxed);
         }
         let (mark, first, mut positions) = {
             let mut core = self.core();
@@ -1330,10 +1342,6 @@ impl Engine for Run {
             .as_ref()
             .and_then(|mark| mark.lease.as_ref())
             .map(|lease| lease.task);
-        let puts: &[Key] = match &call.keys {
-            Keys::Puts(puts) => puts,
-            _ => &[],
-        };
         let claimed = match verb {
             Some(Verb::Claim(task)) if applied => self.world.task(*task),
             _ => None,
@@ -1365,7 +1373,7 @@ impl Engine for Run {
         let (fence, rules) = {
             let mut core = self.core();
             core.plan.outcome(slot, outcome);
-            core.round.0 |= applied && !puts.is_empty();
+            core.round.0 |= wrote;
             if changed {
                 core.effects = core.effects.wrapping_add(1);
                 core.changed();

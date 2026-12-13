@@ -187,3 +187,90 @@ fn successful_guard_only_commits_do_not_report_version_progress_at_bound() {
         failure.detail
     );
 }
+
+/// In the liveness phase, one guard-only commit of slot `committer` through its wrapped record store, then idle.
+fn guard_once(
+    cell: Arc<Mutex<std::sync::Weak<crate::engine::Run>>>,
+    committer: SlotId,
+) -> Box<dyn Role> {
+    let mut done = false;
+    script(move |ctx| {
+        if ctx.phase() == Phase::Fault || std::mem::replace(&mut done, true) {
+            return Ok(Did::Idle);
+        }
+        let key = Key::SourceCursor(source(0));
+        let row = ctx
+            .world()
+            .host()
+            .record_store()
+            .get(&key)
+            .unwrap()
+            .unwrap();
+        let txn = Transaction::new().check(key, Expect::Version(row.version()));
+        let ports = wrappers(&cell, ctx, committer);
+        ports.record_store.commit(txn).unwrap();
+        Ok(Did::Acted)
+    })
+}
+
+/// A held `Contended` attempt stays held across another slot's guard-only commit in the liveness phase, so the
+/// run ends `not-live` and names the attempt whichever slot comes first, with the oracle on and off.
+#[test]
+fn a_guard_only_commit_of_another_slot_releases_no_contended_attempt_in_either_slot_order() {
+    for contender_first in [true, false] {
+        for oracle in [Oracle::On, Oracle::Off] {
+            let (hooks, cell) = run_handle();
+            let (contending, committing) = if contender_first { (0, 1) } else { (1, 0) };
+            let mut slots: Vec<Vec<Box<dyn Role>>> = vec![Vec::new(), Vec::new()];
+            slots[contending].push(contender(|| true));
+            slots[committing].push(guard_once(cell, crate::faults::slot_id(committing)));
+            let (report, _) = execute(scenario(slots, Vec::new()), CASE, 0, oracle, hooks);
+            let at = format!("contender first {contender_first}, {oracle:?}");
+            let failure = report.failure.as_ref().expect(&at);
+            assert_eq!(failure.id, FailureId::NotLive, "{at}: {}", failure.detail);
+            let named = format!("slot {contending}: the attempt contend 0 0");
+            assert!(failure.detail.contains(&named), "{at}: {}", failure.detail);
+            assert!(
+                report.liveness_calls >= 1,
+                "{at}: the guard-only commit is a liveness call"
+            );
+        }
+    }
+}
+
+/// An attempt whose own commit in the liveness phase is guard-only changes no record version, so the slot's
+/// memory holds it and the slot idles: the run passes with that one commit.
+#[test]
+fn an_attempt_whose_own_commit_is_guard_only_is_held_in_the_liveness_phase() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let (hooks, cell) = run_handle();
+        let role = script(move |ctx| {
+            if ctx.phase() == Phase::Fault {
+                return Ok(Did::Idle);
+            }
+            let ports = wrappers(&cell, ctx, SlotId(0));
+            attempt(ctx, Attempt("guard", 0, 0), |ctx| {
+                let key = Key::SourceCursor(source(0));
+                let row = ctx
+                    .world()
+                    .host()
+                    .record_store()
+                    .get(&key)
+                    .unwrap()
+                    .unwrap();
+                let txn = Transaction::new().check(key, Expect::Version(row.version()));
+                ports.record_store.commit(txn).unwrap();
+                Ok(None)
+            })
+        });
+        let (report, _) = execute(
+            scenario(vec![vec![role]], Vec::new()),
+            CASE,
+            0,
+            oracle,
+            hooks,
+        );
+        passed(&report);
+        assert_eq!(report.liveness_calls, 1, "{oracle:?}: {}", report.line());
+    }
+}
