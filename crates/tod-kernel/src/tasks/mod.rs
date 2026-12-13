@@ -371,8 +371,8 @@ impl Kernel {
         }
     }
 
-    /// The first pending event, in key order, that carries the wait's correlation id and is unbound or bound
-    /// to the wait's task, found within `reach` of that id's pending events. `wait` is stored or planned.
+    /// The first pending event, in key order, that carries the wait's correlation id, stands in the wait's
+    /// compartment and is unbound or bound to the wait's task, found within `reach` of that id's pending events. `wait` is stored or planned.
     /// Event IDs must strictly increase within each page, including after its first match, and across
     /// pages; otherwise the read ends with `Unavailable`.
     ///
@@ -401,7 +401,10 @@ impl Kernel {
                     let (event, version) = unpack::<Event>(row)?;
                     advances(after.as_ref(), &event.id)?;
                     after = Some(event.id);
-                    if found.is_none() && event.task.is_none_or(|bound| bound == wait.task) {
+                    if found.is_none()
+                        && event.compartment == wait.compartment
+                        && event.task.is_none_or(|bound| bound == wait.task)
+                    {
                         found = Some((event, version));
                     }
                 }
@@ -433,7 +436,8 @@ impl Kernel {
 
     /// One unfenced commit settles an `Open` wait under its version, marks a completion event handled and
     /// returns a `Waiting` task to `Pending`. A completion is judged before the wait's state: the event must
-    /// exist, carry the wait's correlation id and be unbound or bound to the wait's task. A completion offered
+    /// exist, carry the wait's correlation id, stand in the wait's compartment and be unbound or bound to the
+    /// wait's task. A completion offered
     /// to a settled wait ends `Handled` and bound to the wait's task, in a commit of the event alone, and the
     /// call returns `AlreadySettled`; an event already handled is left as stored. A settled wait keeps its
     /// record and its store version, and a timeout offered to it answers `AlreadySettled` at any store time.
@@ -451,7 +455,9 @@ impl Kernel {
             let to = match settlement {
                 Settlement::Completion(id) => {
                     let (mut event, event_version) = self.fetch::<Event>(Key::Event(id))?;
-                    if event.correlation_id != Some(correlation_id) {
+                    if event.correlation_id != Some(correlation_id)
+                        || event.compartment != wait.compartment
+                    {
                         return Err(KernelError::NotCorrelated);
                     }
                     if event.task.is_some_and(|bound| bound != wait.task) {

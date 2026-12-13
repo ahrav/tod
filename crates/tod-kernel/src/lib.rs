@@ -82,7 +82,7 @@ pub enum KernelError {
     /// An event a step marks handled is not bound to the lease's task, an operation belongs to another task, a
     /// completion and its wait belong to different tasks, or a registration names another task's wait.
     WrongTask,
-    /// A completion event lacks the wait's correlation id.
+    /// A completion event lacks the wait's correlation id, or stands in a compartment other than the wait's.
     NotCorrelated,
     /// The blob store holds no bytes for the payload hash an operation names.
     PayloadMissing,
@@ -94,7 +94,7 @@ pub enum KernelError {
     /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, a lease
     /// expiry leaves no later store time, or an operation's store version leaves too few versions for
     /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
-    /// its state-only answers and its publish check, which come first. A payload replacement of an `Intended`
+    /// its state-only answers and its admission, which come first. A payload replacement of an `Intended`
     /// operation that would leave fewer than three is refused the same way.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
@@ -349,9 +349,18 @@ impl Kernel {
     }
 
     /// Runs `plan` until its transaction commits or it decides without a write. A `Conflict` starts the next
-    /// attempt from fresh reads; each other commit failure ends the call.
+    /// attempt from fresh reads; each other commit failure ends the call with the error `commit_error` gives.
     fn attempt<T>(
         &self,
+        plan: impl FnMut() -> Result<Plan<T>, KernelError>,
+    ) -> Result<T, KernelError> {
+        self.attempt_mapping(commit_error, plan)
+    }
+
+    /// `attempt` with `failed` giving the error of each commit failure other than `Conflict`.
+    fn attempt_mapping<T>(
+        &self,
+        failed: impl Fn(CommitError) -> KernelError,
         mut plan: impl FnMut() -> Result<Plan<T>, KernelError>,
     ) -> Result<T, KernelError> {
         for _ in 0..ATTEMPTS {
@@ -362,7 +371,7 @@ impl Kernel {
                     match self.ports.record_store.commit(transaction) {
                         Ok(()) => return Ok(value),
                         Err(CommitError::Conflict(_)) => {}
-                        Err(error) => return Err(commit_error(error)),
+                        Err(error) => return Err(failed(error)),
                     }
                 }
             }
@@ -440,7 +449,7 @@ mod tests {
         );
         assert_eq!(
             kernel.propose_change(&lease, request),
-            Err(KernelError::NotBuilt)
+            Err(KernelError::NotFound(Key::Task(task)))
         );
         assert_store_empty(&ports);
     }
