@@ -12,8 +12,9 @@ use tod_core::records::{
 use tod_core::verbs::EffectRequest;
 
 use crate::engine::STORE_START;
-use crate::faults::Profile;
+use crate::faults::{COHORTS, Profile};
 use crate::plan_waits::WaitRow;
+use crate::report::Word;
 use crate::scenarios::{Push, View};
 use crate::seed::{Stream, below, cohort, stream};
 
@@ -132,7 +133,13 @@ fn arrival(task: usize, row: usize, subjects: Vec<tod_core::records::SubjectId>)
 
 /// A task's rows: effect rows at the two destinations in drawn order, one at most at each, and wait rows; with
 /// `both` one wait row and one effect row at least, in drawn order.
-fn rows_of(params: &InMemoryEntropy, rows: Rows, count: u64, both: bool) -> Vec<RowPlan> {
+fn rows_of(
+    params: &InMemoryEntropy,
+    rows: Rows,
+    count: u64,
+    both: bool,
+    reorder: bool,
+) -> Vec<RowPlan> {
     let first = usize::try_from(below(params, 2)).expect("0 or 1");
     let mut kinds = Vec::new();
     for at in 0..count {
@@ -150,7 +157,7 @@ fn rows_of(params: &InMemoryEntropy, rows: Rows, count: u64, both: bool) -> Vec<
         kinds.push(if effect && room {
             RowPlan::Effect((first + effects) % DESTINATIONS.len())
         } else {
-            RowPlan::Wait(WaitRow::draw(params, STORE_START))
+            RowPlan::Wait(WaitRow::draw(params, STORE_START, reorder))
         });
     }
     kinds
@@ -172,6 +179,12 @@ impl TaskPlan {
         let mut tasks: Vec<PlanTask> = (0..2).filter(|_| shape.goal_pair).map(goal).collect();
         let count = usize::try_from(draw_in(&params, shape.tasks)).expect("a small count");
         let cancelled = usize::from(shape.both);
+        let words = if shape.profile.all_words {
+            COHORTS[7]
+        } else {
+            COHORTS[usize::from(cohort(seed))]
+        };
+        let reorder = words.contains(&Word::Reorder);
         for finding in 0..count {
             let used: usize = tasks.iter().map(|task| task.rows.len()).sum();
             let later = count - finding - 1;
@@ -190,7 +203,7 @@ impl TaskPlan {
             };
             tasks.push(PlanTask {
                 finding: Some(finding),
-                rows: rows_of(&params, kinds, size, both),
+                rows: rows_of(&params, kinds, size, both, reorder),
                 cancelled: cancel,
             });
         }

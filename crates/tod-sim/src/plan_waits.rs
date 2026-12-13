@@ -16,7 +16,8 @@ use crate::seed::below;
 /// past two.
 pub const DEADLINES_MS: [u64; 4] = [5_000, 20_000, 45_000, 90_000];
 
-/// When a row's completion arrives: `Early` at once, so it is stored before the wait registers; `Racing` while
+/// When a row's completion arrives: `Early`, a `reorder` form drawn only where the run enables `reorder`, at
+/// once, so it is stored before the wait registers; `Racing` while
 /// a verb in flight registers its wait, or once the wait is stored; `Late` once the wait is stored; `Never`, so
 /// the wait times out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,17 +48,20 @@ pub(crate) fn pick<T: Copy>(params: &InMemoryEntropy, from: &[T]) -> T {
 }
 
 impl WaitRow {
+    /// Draws the row with its id minted at `at`; `Early` stands among the classes only with `reorder`.
+    ///
     /// # Panics
     ///
     /// Where `at` lies outside the time range of an id.
     #[must_use]
-    pub fn draw(params: &InMemoryEntropy, at: Timestamp) -> Self {
+    pub fn draw(params: &InMemoryEntropy, at: Timestamp, reorder: bool) -> Self {
         let correlation = CorrelationId::mint(at, params.next_u128());
+        let classes = if reorder { &CLASSES[..] } else { &CLASSES[1..] };
         Self {
             correlation: correlation
                 .expect("the store's start lies inside the time range of an id"),
             after_ms: pick(params, &DEADLINES_MS),
-            arrives: pick(params, &CLASSES),
+            arrives: pick(params, classes),
         }
     }
 

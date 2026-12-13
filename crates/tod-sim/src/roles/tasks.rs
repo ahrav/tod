@@ -132,7 +132,7 @@ pub(crate) fn changed_again(ctx: &mut SlotContext, again: bool, before: Stamp) {
 }
 
 /// Classifies a verb's error with `moved` read from the store after the call.
-fn class_after(
+pub(crate) fn class_after(
     ctx: &SlotContext,
     error: &KernelError,
     moved: impl FnOnce(&Snapshot) -> bool,
@@ -140,7 +140,7 @@ fn class_after(
     classify(error, moved(&ctx.world().snapshot())).map(Some)
 }
 
-fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
+pub(crate) fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
     move |snapshot| snapshot.task(task).is_none_or(|held| held.state != Running)
 }
 
@@ -386,7 +386,8 @@ impl Run {
 
     /// Whether the row's continuation goes ahead of its step: always where the plan says so, else by a draw.
     fn ahead(&self, ctx: &mut SlotContext) -> bool {
-        let ahead = self.plan.ahead || ctx.draw(2) == 0;
+        let drawn = ctx.draw(2) == 0;
+        let ahead = self.plan.ahead || drawn;
         ctx.decide(KIND_AHEAD, u64::from(ahead));
         ahead
     }
@@ -415,8 +416,12 @@ impl Run {
             }
             RowPlan::Wait(wait) => {
                 let ahead = held.view.wait(wait.correlation).is_none() && self.ahead(ctx);
-                let row = (held.at, row);
-                return waits::step(ctx, &held.view, &held.lease, row, wait, event, ahead);
+                let (view, lease, row) = (&held.view, &held.lease, (held.at, row));
+                return if ahead {
+                    waits::register(ctx, view, lease, row, wait, false)
+                } else {
+                    waits::step(ctx, view, lease, row, wait, event)
+                };
             }
         };
         let ahead = operation_at(&held.view, held.lease.task, to).is_none() && self.ahead(ctx);

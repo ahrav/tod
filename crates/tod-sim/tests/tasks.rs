@@ -55,70 +55,109 @@ mod sim {
 
 /// The plan's rules over seeds 0 to 63, and seeds that failed while this file's cases were built.
 mod plan {
-    use tod_sim::plan_tasks::{EFFECT_ROWS, MAX_ROWS, MAX_TASK_ROWS, RowPlan, TaskPlan};
+    use tod_sim::plan_tasks::{EFFECT_ROWS, MAX_ROWS, MAX_TASK_ROWS, RowPlan, Shape, TaskPlan};
     use tod_sim::report::Oracle;
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
+    use tod_sim::scenarios::waits::{
+        I3, I3_SHAPE, I6_CRASH, I6_CRASH_SHAPE, I6_STALE, I6_STALE_SHAPE,
+    };
+
+    const SHAPES: [(&Shape, &str); 4] = [
+        (&I2_SHAPE, I2),
+        (&I3_SHAPE, I3),
+        (&I6_CRASH_SHAPE, I6_CRASH),
+        (&I6_STALE_SHAPE, I6_STALE),
+    ];
 
     /// At most `MAX_ROWS` rows, one to `MAX_TASK_ROWS` in a task, one effect row at most at each destination,
-    /// a finding of its own for each finding-serving task, the pair of goal-serving tasks outside the cancel
-    /// set of one, and the slot count within the shape's bounds.
+    /// a finding of its own for each finding-serving task, the pair of goal-serving tasks where the shape asks
+    /// for it, a cancel set of one where it asks for one, holding effect rows alone, a wait row and an effect
+    /// row in the first task with `both`, and exactly two slots for both `sim::i6::` cases.
     #[test]
     fn each_plan_keeps_its_sizes() {
-        for seed in 0..64 {
-            let plan = TaskPlan::new(&I2_SHAPE, I2, seed);
-            let rows: usize = plan.tasks.iter().map(|task| task.rows.len()).sum();
-            assert!(
-                rows <= MAX_ROWS && (2..=3).contains(&plan.slots),
-                "seed {seed}"
-            );
-            for task in &plan.tasks {
-                let size = u64::try_from(task.rows.len()).expect("a small count");
-                assert!((1..=MAX_TASK_ROWS).contains(&size), "seed {seed}");
-                let mut to: Vec<usize> = task
-                    .rows
-                    .iter()
-                    .filter_map(|row| match row {
-                        RowPlan::Effect(to) => Some(*to),
-                        RowPlan::Wait(_) => None,
-                    })
-                    .collect();
-                to.sort_unstable();
-                to.dedup();
-                assert_eq!(
-                    to.len(),
-                    task.rows.len(),
-                    "seed {seed}: distinct destinations"
+        for (shape, case) in SHAPES {
+            for seed in 0..64 {
+                let plan = TaskPlan::new(shape, case, seed);
+                let at = format!("{case} seed {seed}");
+                let rows: usize = plan.tasks.iter().map(|task| task.rows.len()).sum();
+                let slots = u64::try_from(plan.slots).expect("a small count");
+                assert!(
+                    rows <= MAX_ROWS && (shape.slots.0..=shape.slots.1).contains(&slots),
+                    "{at}"
                 );
-                assert!(u64::try_from(to.len()).expect("small") <= EFFECT_ROWS);
+                assert!(!case.starts_with("sim::i6::") || plan.slots == 2, "{at}");
+                for task in &plan.tasks {
+                    let size = u64::try_from(task.rows.len()).expect("a small count");
+                    assert!((1..=MAX_TASK_ROWS).contains(&size), "{at}");
+                    let effect = |row: &&RowPlan| matches!(row, RowPlan::Effect(_));
+                    let mut to: Vec<usize> = task
+                        .rows
+                        .iter()
+                        .filter_map(|row| match row {
+                            RowPlan::Effect(to) => Some(*to),
+                            RowPlan::Wait(_) => None,
+                        })
+                        .collect();
+                    let effects = to.len();
+                    to.sort_unstable();
+                    to.dedup();
+                    assert_eq!(to.len(), effects, "{at}: distinct destinations");
+                    assert!(
+                        u64::try_from(effects).expect("small") <= EFFECT_ROWS,
+                        "{at}"
+                    );
+                    assert!(
+                        !task.cancelled || task.rows.iter().all(|row| effect(&row)),
+                        "{at}"
+                    );
+                }
+                let findings: Vec<_> = plan.tasks.iter().filter_map(|task| task.finding).collect();
+                assert_eq!(findings, (0..plan.findings).collect::<Vec<_>>(), "{at}");
+                let goals: Vec<_> = plan
+                    .tasks
+                    .iter()
+                    .filter(|task| task.finding.is_none())
+                    .collect();
+                assert_eq!(goals.len(), if shape.goal_pair { 2 } else { 0 }, "{at}");
+                assert!(goals.iter().all(|task| !task.cancelled), "{at}");
+                let cancelled = plan.tasks.iter().filter(|task| task.cancelled).count();
+                assert_eq!(cancelled, usize::from(shape.cancel), "{at}");
+                if shape.both {
+                    let first = &plan.tasks[0].rows;
+                    assert!(
+                        first.iter().any(|row| matches!(row, RowPlan::Wait(_))),
+                        "{at}"
+                    );
+                    assert!(
+                        first.iter().any(|row| matches!(row, RowPlan::Effect(_))),
+                        "{at}"
+                    );
+                }
             }
-            let findings: Vec<_> = plan.tasks.iter().filter_map(|task| task.finding).collect();
+        }
+    }
+
+    /// The liveness phase once ended with the store clock on a stored lease expiry, and an end condition
+    /// failed at these seeds; the phase now moves one millisecond past such an expiry.
+    #[test]
+    fn a_lease_expiry_at_the_store_s_time_is_passed() {
+        for (shape, case, seed) in REPLAYS {
+            let report = run_shape(shape, case, seed, Oracle::On);
             assert_eq!(
-                findings,
-                (0..plan.findings).collect::<Vec<_>>(),
-                "seed {seed}"
-            );
-            let goals = plan.tasks.iter().filter(|task| task.finding.is_none());
-            assert!(goals.clone().count() == 2 && goals.clone().all(|task| !task.cancelled));
-            assert_eq!(
-                plan.tasks.iter().filter(|task| task.cancelled).count(),
-                1,
-                "seed {seed}"
+                report.failure,
+                None,
+                "{}",
+                report.failure_text().unwrap_or_default()
             );
         }
     }
 
-    /// The liveness phase once ended with the store clock on a stored lease expiry, and `end_operations`
-    /// failed I2.m at this seed; the phase now moves one millisecond past such an expiry.
-    #[test]
-    fn a_lease_expiry_at_the_store_s_time_is_passed() {
-        let report = run_shape(&I2_SHAPE, I2, 45, Oracle::On);
-        assert_eq!(
-            report.failure,
-            None,
-            "{}",
-            report.failure_text().unwrap_or_default()
-        );
-    }
+    const REPLAYS: [(&Shape, &str, u64); 4] = [
+        (&I2_SHAPE, I2, 45),
+        (&I3_SHAPE, I3, 10),
+        (&I6_CRASH_SHAPE, I6_CRASH, 45),
+        (&I6_STALE_SHAPE, I6_STALE, 95),
+    ];
 }
 
 mod witness {
@@ -131,7 +170,7 @@ mod witness {
     /// goal-serving tasks and the five fault kinds, each with the prefix whose cases must reach it. Rows 11, 13
     /// and 4 stand for episodes 1, 2 and 4; episode 3 has a counter of its own. A receipt recorded a second
     /// time is the destination that answers twice or late.
-    const WITNESSES: [(&str, Option<&str>); 27] = [
+    const WITNESSES: [(&str, Option<&str>); 28] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -159,6 +198,7 @@ mod witness {
         (engine::FAILED_ACK, None),
         (roles::RECEIPT_AGAIN, None),
         (roles::NAMED_STORED, None),
+        (waits::RACING, Some("sim::i3::")),
     ];
 
     /// `i6_c` must count a premise in each `sim::i6::` case with the oracle on.

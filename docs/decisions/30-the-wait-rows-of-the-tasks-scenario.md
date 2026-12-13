@@ -10,7 +10,9 @@ the request) and the arrival class of its completion, an arrival under delivery 
 carries the correlation id and names no task:
 
 - early: pushed at once, so it is stored before its wait registers; the run step holds the row's registration,
-  ahead of the step and inside it, back until the completion's event is stored;
+  ahead of the step and inside it, back until the completion's event is stored. A completion taken in before
+  its wait registers is a `reorder` form of the fault table, so the plan draws this class only where the run
+  enables `reorder`;
 - racing: released while a verb in flight registers the wait (a `register_wait` of its id, or a `commit_step`
   that carries it), or once the wait is stored; the engine pushes inside every port call, so the push lands
   inside the registration;
@@ -45,4 +47,6 @@ The role side counts row 5's three witnesses (`row5.early`: a registration, ahea
 answered `NotRegistered`; `row5.registration`: such a `register_wait` ahead of its step), row 6's (`row6`: a
 settlement answered `AlreadySettled`) and row 12's two (`row12.store`: a timeout answered `NotDue` while the
 store's time stayed below the deadline; `row12.clock`: such an attempt by a slot whose own clock was at or past
-the deadline before the call).
+the deadline before the call), and `wait.racing`, a registration answered `Ok` whose completion's event was
+stored inside the call. A registration made again reports `duplicate` where it answered `Ok` and the state
+moved inside it. A wait row's step that names a wait registered ahead of it counts `step.named_stored`.

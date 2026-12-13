@@ -2,7 +2,7 @@
 //! timeout.
 
 use tod_core::predicates::Snapshot;
-use tod_core::records::{EventId, EventStatus, TaskState, Timestamp, WaitState};
+use tod_core::records::{EventId, EventStatus, WaitState};
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd};
 use tod_kernel::KernelError;
 
@@ -10,7 +10,7 @@ use crate::plan_tasks::{MAX_ROWS, RowPlan, TaskPlan, completion};
 use crate::plan_waits::{Arrives, WaitRow};
 use crate::ports::Verb;
 use crate::report::Failure;
-use crate::roles::tasks::{event_at, ordinal};
+use crate::roles::tasks::{self, changed_again, class_after, event_at, not_running, ordinal};
 use crate::roles::{Class, Did, attempt, classify, fenced, step_verb};
 use crate::slot::{Attempt, Phase, SlotContext};
 
@@ -22,6 +22,8 @@ pub mod witness {
     pub const ROW_6: &str = "row6";
     pub const ROW_12_STORE: &str = "row12.store";
     pub const ROW_12_CLOCK: &str = "row12.clock";
+    /// A registration answered `Ok` whose completion's event was stored inside the call.
+    pub const RACING: &str = "wait.racing";
 }
 
 pub const KIND_SETTLE: u16 = 0x0510;
@@ -53,8 +55,19 @@ fn early(snapshot: &Snapshot, (at, row): (usize, usize), wait: &WaitRow) -> bool
     pending && snapshot.wait(wait.correlation).is_none()
 }
 
-/// The step for a wait row, which carries the row's wait also where it was registered ahead; with `ahead` the
-/// wait is registered first.
+/// Counts what a registration answered `Ok` shows: `row5.early` where its completion was stored `Pending` with no
+/// wait stored at its start, and `wait.racing` where the completion's event was stored inside the call.
+fn registered(ctx: &mut SlotContext, rule: (usize, usize), found: bool, absent: bool) {
+    if found {
+        ctx.count(witness::ROW_5_EARLY);
+    }
+    let stored = event_at(&ctx.world().snapshot(), &completion(rule.0, rule.1)).is_some();
+    if absent && stored {
+        ctx.count(witness::RACING);
+    }
+}
+
+/// The step for a wait row, which carries the row's wait also where it was registered ahead of it.
 pub(crate) fn step(
     ctx: &mut SlotContext,
     snapshot: &Snapshot,
@@ -62,24 +75,25 @@ pub(crate) fn step(
     rule: (usize, usize),
     wait: WaitRow,
     event: EventId,
-    ahead: bool,
 ) -> Result<Did, Failure> {
-    if ahead {
-        return register(ctx, snapshot, lease, rule, wait, false);
-    }
     let found = early(snapshot, rule, &wait);
+    let absent = event_at(snapshot, &completion(rule.0, rule.1)).is_none();
+    let named = snapshot.wait(wait.correlation).is_some();
     let request = wait.request(ctx.world().store_time());
     let step = Step::new(vec![event], vec![request], Vec::new(), StepEnd::Continue);
     let task = lease.task;
     attempt(ctx, Attempt("step", rule.0, rule.1), |ctx| {
         let verb = step_verb(&step);
         match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
-            Some(Ok(())) if found => {
-                ctx.count(witness::ROW_5_EARLY);
+            Some(Ok(())) => {
+                registered(ctx, rule, found, absent);
+                if named {
+                    ctx.count(tasks::witness::NAMED_STORED);
+                }
                 Ok(None)
             }
-            Some(Err(error)) => moved(ctx, &error, task),
-            _ => Ok(None),
+            Some(Err(error)) => class_after(ctx, &error, not_running(task)),
+            None => Ok(None),
         }
     })
 }
@@ -89,40 +103,33 @@ pub(crate) fn register(
     ctx: &mut SlotContext,
     snapshot: &Snapshot,
     lease: &Lease,
-    (at, row): (usize, usize),
+    rule: (usize, usize),
     wait: WaitRow,
     again: bool,
 ) -> Result<Did, Failure> {
-    let found = early(snapshot, (at, row), &wait);
+    let found = early(snapshot, rule, &wait);
+    let absent = event_at(snapshot, &completion(rule.0, rule.1)).is_none();
     let request = wait.request(ctx.world().store_time());
     let task = lease.task;
     let name = if again { "again" } else { "register" };
-    attempt(ctx, Attempt(name, at, row), |ctx| {
+    attempt(ctx, Attempt(name, rule.0, rule.1), |ctx| {
+        let before = ctx.stamp();
         let verb = Verb::RegisterWait(wait.correlation);
         match fenced(ctx, verb, |kernel, lease| {
             kernel.register_wait(lease, request)
         }) {
-            Some(Ok(_)) if found => {
-                ctx.count(witness::ROW_5_EARLY);
-                if !again {
+            Some(Ok(_)) => {
+                changed_again(ctx, again, before);
+                registered(ctx, rule, found, absent);
+                if found && !again {
                     ctx.count(witness::ROW_5_REGISTRATION);
                 }
                 Ok(None)
             }
-            Some(Err(error)) => moved(ctx, &error, task),
-            _ => Ok(None),
+            Some(Err(error)) => class_after(ctx, &error, not_running(task)),
+            None => Ok(None),
         }
     })
-}
-
-fn moved(
-    ctx: &SlotContext,
-    error: &KernelError,
-    task: tod_core::records::TaskId,
-) -> Result<Option<Class>, Failure> {
-    let snapshot = ctx.world().snapshot();
-    let state = snapshot.task(task).map(|held| held.state);
-    classify(error, state != Some(TaskState::Running)).map(Some)
 }
 
 /// Parks the lease's task once every row's event is handled and a wait of the task is `Open`. The lease value
@@ -157,11 +164,9 @@ pub(crate) fn park(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<Did, Failur
                 Ok(None)
             }
             Some(Err(error)) => {
-                let snapshot = ctx.world().snapshot();
-                let running = snapshot
-                    .task(lease.task)
-                    .is_some_and(|held| held.state == TaskState::Running);
-                classify(&error, !running || !open(&snapshot)).map(Some)
+                let moved =
+                    |snapshot: &Snapshot| not_running(lease.task)(snapshot) || !open(snapshot);
+                class_after(ctx, &error, moved)
             }
             None => Ok(None),
         }
@@ -226,7 +231,7 @@ pub(crate) fn settle_timeout(ctx: &mut SlotContext, plan: &TaskPlan) -> Result<D
         return Ok(Did::Idle);
     };
     attempt(ctx, key, |ctx| {
-        let own: Timestamp = ctx.clock();
+        let own = ctx.clock();
         let verb = Verb::SettleWait(correlation, Settlement::Timeout);
         let settled = ctx.call(verb, None, |kernel| {
             kernel.settle_wait(correlation, Settlement::Timeout)
