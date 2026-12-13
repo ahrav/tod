@@ -206,3 +206,55 @@ fn a_fault_step_that_ends_at_the_run_cap_starts_no_arrival_and_no_liveness_role(
         );
     }
 }
+
+#[test]
+fn a_clock_or_entropy_refusal_after_an_earlier_failure_names_that_cause() {
+    use crate::ports::{DEAD_SLOT_PANIC, LOCAL_BOUND_PANIC};
+    for entropy in [false, true] {
+        let (mut hooks, cell) = run_handle();
+        hooks.check = Some(Box::new(|_, _, ordinal| {
+            if ordinal == 2 {
+                violation("T.stop")
+            } else {
+                Tally::default()
+            }
+        }));
+        let payload = Arc::new(std::sync::Mutex::new(None));
+        let seen = Arc::clone(&payload);
+        let role = script(move |ctx| {
+            let ports = wrappers(&cell, ctx, SlotId(0));
+            let _ = ctx.call(Verb::Intake(source(0)), None, |k| k.intake(&source(0), 1));
+            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if entropy {
+                    let _ = ports.entropy.next_u128();
+                } else {
+                    let _ = ports.clock.now();
+                }
+            }));
+            let text = refused
+                .expect_err("the call after the failure panics")
+                .downcast_ref::<&str>()
+                .copied();
+            *hold(&seen, "payload") = text;
+            Ok(Did::Idle)
+        });
+        let (report, _) = execute(
+            scenario(vec![vec![role]], one_arrival()),
+            CASE,
+            0,
+            Oracle::On,
+            hooks,
+        );
+        assert_eq!(
+            report.failure.unwrap().id,
+            FailureId::Clause("T.stop".into())
+        );
+        let text = hold(&payload, "payload").expect("a text payload");
+        assert_eq!(text, LOCAL_BOUND_PANIC);
+        assert_ne!(text, DEAD_SLOT_PANIC);
+        assert!(
+            text.contains("bound") && text.contains("first failure"),
+            "the text names both causes: {text}"
+        );
+    }
+}
