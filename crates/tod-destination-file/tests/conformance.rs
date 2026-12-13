@@ -139,7 +139,7 @@ fn held(path: &Path, id: OperationId) -> Vec<Vec<u8>> {
 }
 
 mod conformance {
-    pub(crate) mod destination {
+    mod destination {
         use std::fs::{self, OpenOptions};
         use std::io::Write;
         use std::sync::{Arc, mpsc};
@@ -155,7 +155,7 @@ mod conformance {
 
         use crate::{Scratch, held, lines};
 
-        pub(crate) const PAYLOADS: [&[u8]; 2] = [b"the first wording", b"another wording"];
+        const PAYLOADS: [&[u8]; 2] = [b"the first wording", b"another wording"];
 
         fn file() -> DestinationId {
             DestinationId::new("file").expect("a valid destination")
@@ -166,7 +166,7 @@ mod conformance {
         }
 
         /// One operation of a fixed scope and task, under the effect kind `kind`, carrying `payload`'s hash.
-        pub(crate) fn operation(kind: &str, payload: &[u8]) -> Operation {
+        fn operation(kind: &str, payload: &[u8]) -> Operation {
             let at = Timestamp::from_millis(0);
             let mint = "time 0 lies inside the id range";
             let scope = ScopeId::mint(at, 1).expect(mint);
@@ -460,7 +460,7 @@ mod conformance {
         }
 
         /// The answer with an error reduced to its kind.
-        pub(crate) fn kind<T>(answer: Result<T, PortError>) -> Result<T, PortErrorKind> {
+        fn kind<T>(answer: Result<T, PortError>) -> Result<T, PortErrorKind> {
             answer.map_err(|error| error.kind())
         }
 
@@ -654,6 +654,64 @@ mod conformance {
             scratch.finish();
         }
 
+        /// On Linux `/proc/self/mem` is a regular file that opens for reading and appending and takes the file
+        /// lock, but reading at offset 0 fails because address 0 is unmapped.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_failed_read_is_unavailable_from_both_verbs() {
+            let unreadable = std::path::Path::new("/proc/self/mem");
+            let destination = FileDestination::open(unreadable).expect(
+                "the case needs this host to open /proc/self/mem for reading and appending",
+            );
+            let operation = operation("unread", PAYLOADS[0]);
+            let lookup = destination.lookup(&operation).expect_err("lookup fails");
+            let deliver = destination
+                .deliver(&operation, PAYLOADS[0])
+                .expect_err("deliver fails");
+            for (verb, error) in [("lookup", lookup), ("deliver", deliver)] {
+                assert_eq!(error.kind(), PortErrorKind::Unavailable, "{verb}: {error}");
+                assert!(
+                    error
+                        .detail()
+                        .starts_with("the destination file's read failed:"),
+                    "{verb}: {error}"
+                );
+            }
+        }
+
+        /// `/proc/thread-self/comm` supports locking, exposes the thread name as one line, and reports a successful
+        /// write before `sync_data` fails.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_failed_sync_of_an_appended_line_is_an_unknown_outcome() {
+            let unsynced = std::path::Path::new("/proc/thread-self/comm");
+            let destination = FileDestination::open(unsynced).expect(
+                "the case needs this host to open /proc/thread-self/comm for reading and appending",
+            );
+            let name = fs::read(unsynced).expect("read the thread's name");
+            let operation = operation("unsynced", PAYLOADS[0]);
+            assert_eq!(
+                destination.lookup(&operation),
+                Ok(None),
+                "the file holds no line of the key"
+            );
+            assert_eq!(
+                kind(destination.deliver(&operation, PAYLOADS[0])),
+                Err(PortErrorKind::OutcomeUnknown),
+                "a deliver whose line was accepted and whose sync failed"
+            );
+            assert_ne!(
+                fs::read(unsynced).expect("read the thread's name"),
+                name,
+                "the file accepted the line's bytes"
+            );
+            let mut comm = OpenOptions::new()
+                .write(true)
+                .open(unsynced)
+                .expect("the case needs this host to open /proc/thread-self/comm for writing");
+            comm.write_all(&name).expect("put the thread's name back");
+        }
+
         /// `open` checks the target's file type before opening it and rejects directories.
         #[test]
         fn open_takes_a_regular_file_alone() {
@@ -681,73 +739,5 @@ mod conformance {
             }
             scratch.finish();
         }
-    }
-}
-
-/// These tests require the host to expose `/proc/self/mem` and `/proc/thread-self/comm`.
-#[cfg(target_os = "linux")]
-mod procfs_faults {
-    use std::fs::{self, OpenOptions};
-    use std::io::Write;
-
-    use tod_core::port_error::PortErrorKind;
-    use tod_core::ports::destination::Destination;
-    use tod_destination_file::FileDestination;
-
-    use crate::conformance::destination::{PAYLOADS, kind, operation};
-
-    /// On Linux `/proc/self/mem` is a regular file that opens for reading and appending and takes the file
-    /// lock, but reading at offset 0 fails because address 0 is unmapped.
-    #[test]
-    fn a_failed_read_is_unavailable_from_both_verbs() {
-        let unreadable = std::path::Path::new("/proc/self/mem");
-        let destination = FileDestination::open(unreadable)
-            .expect("the case needs this host to open /proc/self/mem for reading and appending");
-        let operation = operation("unread", PAYLOADS[0]);
-        let lookup = destination.lookup(&operation).expect_err("lookup fails");
-        let deliver = destination
-            .deliver(&operation, PAYLOADS[0])
-            .expect_err("deliver fails");
-        for (verb, error) in [("lookup", lookup), ("deliver", deliver)] {
-            assert_eq!(error.kind(), PortErrorKind::Unavailable, "{verb}: {error}");
-            assert!(
-                error
-                    .detail()
-                    .starts_with("the destination file's read failed:"),
-                "{verb}: {error}"
-            );
-        }
-    }
-
-    /// `/proc/thread-self/comm` supports locking, exposes the thread name as one line, and reports a successful
-    /// write before `sync_data` fails.
-    #[test]
-    fn a_failed_sync_of_an_appended_line_is_an_unknown_outcome() {
-        let unsynced = std::path::Path::new("/proc/thread-self/comm");
-        let destination = FileDestination::open(unsynced).expect(
-            "the case needs this host to open /proc/thread-self/comm for reading and appending",
-        );
-        let name = fs::read(unsynced).expect("read the thread's name");
-        let operation = operation("unsynced", PAYLOADS[0]);
-        assert_eq!(
-            destination.lookup(&operation),
-            Ok(None),
-            "the file holds no line of the key"
-        );
-        assert_eq!(
-            kind(destination.deliver(&operation, PAYLOADS[0])),
-            Err(PortErrorKind::OutcomeUnknown),
-            "a deliver whose line was accepted and whose sync failed"
-        );
-        assert_ne!(
-            fs::read(unsynced).expect("read the thread's name"),
-            name,
-            "the file accepted the line's bytes"
-        );
-        let mut comm = OpenOptions::new()
-            .write(true)
-            .open(unsynced)
-            .expect("the case needs this host to open /proc/thread-self/comm for writing");
-        comm.write_all(&name).expect("put the thread's name back");
     }
 }

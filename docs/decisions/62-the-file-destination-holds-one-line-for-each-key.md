@@ -62,8 +62,7 @@ closes too, and a conflicting call on another open waits for the lock until then
 The crate's unit tests drive the append over a scripted writer for the byte boundary and for a failed sync after
 the whole line, and pass a failed release to `settle`, the one function that handles the release's result,
 while the descriptor holds the file's lock. That failure is injected at `settle`; the tests observe no failed
-unlock of the system. On Linux two cases of the module `procfs_faults` reach a failed read through both verbs
-and a failed sync
+unlock of the system. On Linux two conformance cases reach a failed read through both verbs and a failed sync
 of an appended line through `deliver` over two files of the process filesystem, as
 `62-the-adapter-s-tests-reach-a-failed-read-and-a-failed-sync-th.md` records. On every other target the rule of
 the append's sync stands on the unit test alone and the rule of a failed read has no test. The sync of a found
@@ -82,8 +81,8 @@ until the file is repaired, so `reconcile_task` stops at that operation. A `look
 partial line already leaves answers `None`, so the walk goes on past unrelated keys. A torn-tail repair and the
 refusal of a foreign line wait for the first process kill at a destination.
 
-The crate's cases over regular files stand under `conformance::destination::`, the graded filter. They run
-`conformance` and `conformance_shared`
+The crate's own cases stand under `conformance::destination::`, the graded filter. They run `conformance` and
+`conformance_shared`
 over two handles from two `open` calls, on a fresh file and again after both are dropped and the file is opened
 anew, with an `observe` that parses each line with `serde_json`, rebuilds the line from its five fields in their
 order and compares it with the line's bytes, checks its ordinal, its payload hash and its destination text, and
@@ -94,12 +93,12 @@ key appends nothing; show the answers over a partial last line under a full key 
 the key's field or before its first digit, and over a whole line that lacks its line end, with the file's bytes
 unchanged; and show in `a_key_that_differs_in_its_last_digit_is_another_key` that a line whose key differs from
 an operation's id in its last hex digit alone is another key's, so the operation's `lookup` answers `None` and
-its `deliver` appends a line of its own. The two cases over the process filesystem stand in `procfs_faults`, a
-module of the same test file beside `conformance`, so the workspace's run holds them and the graded filter rests
-on regular files alone: a Linux host whose process files are masked passes the filter over a correct adapter. On
-Linux `procfs_faults::a_failed_read_is_unavailable_from_both_verbs` runs both verbs over `/proc/self/mem` and
-`procfs_faults::a_failed_sync_of_an_appended_line_is_an_unknown_outcome` runs `deliver` over
-`/proc/thread-self/comm`, two files of the process filesystem.
+its `deliver` appends a line of its own. On Linux `a_failed_read_is_unavailable_from_both_verbs` runs both verbs
+over `/proc/self/mem` and `a_failed_sync_of_an_appended_line_is_an_unknown_outcome` runs `deliver` over
+`/proc/thread-self/comm`, two files of the process filesystem. Under the graded filter, then, two cases open a
+file of the process filesystem on Linux, and each fails with a message that names the host need where the host
+masks that file; one case, `open_takes_a_regular_file_alone`, passes `open` a directory on every target and, on
+Unix, a device and a link.
 The case `a_call_waits_for_a_conflicting_file_lock` holds the lock through a third open of the file,
 as another process would: under a shared lock a `lookup` answers and a `deliver` is still waiting after a wait
 window, and under an exclusive lock a `deliver` and a `lookup` on a second handle are still waiting, then the
