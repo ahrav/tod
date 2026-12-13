@@ -1,5 +1,6 @@
 mod recovery {
     use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -496,7 +497,15 @@ mod recovery {
     /// successor. The answer holds the driver's result, the count of calls `fault` changed, and each move of the
     /// store's clock.
     fn faulty(at: usize, fault: Fault) -> (Result<Drained, String>, usize, Vec<u64>) {
-        let family = Arc::new(InMemoryPorts::new(0));
+        faulty_over(&Arc::new(InMemoryPorts::new(0)), at, fault)
+    }
+
+    /// `faulty_over` runs `faulty`'s drive over `family`, so the case reads the store after the run.
+    fn faulty_over(
+        family: &Arc<InMemoryPorts>,
+        at: usize,
+        fault: Fault,
+    ) -> (Result<Drained, String>, usize, Vec<u64>) {
         let (calls, fault) = (Cell::new(0), Cell::new(Some(fault)));
         let (ran, moves) = (Arc::new(AtomicUsize::new(0)), RefCell::new(Vec::new()));
         let drained = drain_after_stop(
@@ -506,7 +515,7 @@ mod recovery {
                 if calls.get() == at {
                     ports.record_store = Arc::new(Faulty {
                         inner: Arc::clone(&ports.record_store),
-                        family: Arc::clone(&family),
+                        family: Arc::clone(family),
                         fault: fault.take().expect("one worker takes the fault"),
                         ran: Arc::clone(&ran),
                     });
@@ -528,6 +537,55 @@ mod recovery {
         let (drained, ran, _) = faulty(at, fault);
         assert!(ran > 0, "the fault never ran: {drained:?}");
         drained.expect_err("the driver refuses the run")
+    }
+
+    /// Key order lets the case compare task and wait versions across two scans.
+    fn versions(store: &InMemoryRecordStore) -> Vec<(Key, u64)> {
+        let mut rows = Vec::new();
+        for kind in [RecordKind::Task, RecordKind::Wait] {
+            let scanned = store.scan(kind).expect("scan the records");
+            rows.extend(
+                scanned
+                    .iter()
+                    .map(|row| (row.record().key(), row.version())),
+            );
+        }
+        rows.sort();
+        rows
+    }
+
+    /// `refused_before_work` runs `fault` on the successor's store and requires the driver to refuse the run.
+    /// When `fault` first returns `true`, `watched` notes each task's and wait's version and then counts each
+    /// later `Call::Committed`; the refusal leaves zero commits and the noted versions.
+    fn refused_before_work(fault: Fault) -> String {
+        let family = Arc::new(InMemoryPorts::new(0));
+        let noted = Arc::new(Mutex::new((None, 0_usize)));
+        let notes = Arc::clone(&noted);
+        let watched: Fault = Box::new(move |call, store, rows| {
+            let mut notes = notes.lock().expect("lock the notes");
+            if notes.0.is_some() && matches!(call, Call::Committed(_)) {
+                notes.1 += 1;
+            }
+            let ran = fault(call, store, rows);
+            if ran && notes.0.is_none() {
+                notes.0 = Some(versions(store));
+            }
+            ran
+        });
+        let (drained, ran, _) = faulty_over(&family, 2, watched);
+        assert!(ran > 0, "the fault never ran: {drained:?}");
+        let error = drained.expect_err("the driver refuses the run");
+        let (before, commits) = noted.lock().expect("lock the notes").clone();
+        assert_eq!(
+            commits, 0,
+            "a commit applied behind the refused answer: {error}"
+        );
+        assert_eq!(
+            Some(versions(family.record_store())),
+            before,
+            "a task or a wait moved behind the refused answer: {error}"
+        );
+        error
     }
 
     #[test]
@@ -665,28 +723,25 @@ mod recovery {
     }
 
     /// `change` edits the successor's first `next_work` page, which contains 64 eligible tasks. The driver must
-    /// reject the malformed page before committing a claim from it.
+    /// reject the malformed page before applying any commit.
     fn page_refused(change: fn(&InMemoryRecordStore, &mut Vec<Versioned>)) -> String {
         let (paged, claims) = (
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicUsize::new(0)),
         );
         let (seen, counted) = (Arc::clone(&paged), Arc::clone(&claims));
-        let error = refused(
-            2,
-            Box::new(move |call, store, rows| {
-                if seen.load(Ordering::Relaxed) && claimed(call).is_some() {
-                    counted.fetch_add(1, Ordering::Relaxed);
-                }
-                let first = matches!(call, Call::Due(DueIndex::ClaimableFrom))
-                    && !seen.swap(true, Ordering::Relaxed);
-                if first {
-                    assert_eq!(rows.len(), 64, "the successor's first page lists 64 tasks");
-                    change(store, rows);
-                }
-                first
-            }),
-        );
+        let error = refused_before_work(Box::new(move |call, store, rows| {
+            if seen.load(Ordering::Relaxed) && claimed(call).is_some() {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+            let first = matches!(call, Call::Due(DueIndex::ClaimableFrom))
+                && !seen.swap(true, Ordering::Relaxed);
+            if first {
+                assert_eq!(rows.len(), 64, "the successor's first page lists 64 tasks");
+                change(store, rows);
+            }
+            first
+        }));
         assert!(paged.load(Ordering::Relaxed), "the fault saw no page");
         assert_eq!(
             claims.load(Ordering::Relaxed),
@@ -698,17 +753,27 @@ mod recovery {
 
     #[test]
     fn a_due_wait_fails_the_drain() {
-        let error = refused(
-            2,
-            Box::new(|call, store, rows| {
-                let listed = matches!(call, Call::Due(DueIndex::OpenWaitDeadline));
-                if listed {
-                    rows.push(one(store, RecordKind::Wait, |_| true));
-                }
-                listed
-            }),
-        );
+        let error = refused_before_work(Box::new(|call, store, rows| {
+            let listed = matches!(call, Call::Due(DueIndex::OpenWaitDeadline));
+            if listed {
+                rows.push(due(store));
+            }
+            listed
+        }));
         assert!(error.contains("next_work offered 1 due waits"), "{error}");
+    }
+
+    fn due(store: &InMemoryRecordStore) -> Versioned {
+        let row = one(store, RecordKind::Wait, |_| true);
+        let Record::Wait(mut wait) = row.record().clone() else {
+            unreachable!("`one` returned a wait");
+        };
+        wait.deadline = store.now().expect("read the store's clock");
+        let key = Key::Wait(wait.correlation_id);
+        let put = Transaction::new().put(Record::Wait(wait), Expect::Version(row.version()));
+        store.commit(put).expect("move the deadline to the clock");
+        let row = store.get(&key).expect("read the wait");
+        row.expect("the wait is stored")
     }
 
     #[test]
@@ -758,12 +823,21 @@ mod recovery {
     }
 
     /// The fault puts the scope again, with its record unchanged, during each of the first `times` reads of a
-    /// task's pending events, so `wake_context` finds a scope version moved and answers `Contended`.
-    fn contended(times: usize) -> (Result<Drained, String>, usize) {
-        let seen = AtomicUsize::new(0);
+    /// task's pending events, so `wake_context` finds a scope version moved and answers `Contended`. The driver
+    /// calls `wake_context` again only after `Contended`, and each call reads its task's pending events once, so
+    /// `k` reads of one task's pending events are `k - 1` answers of `Contended` and one context, or `k` answers
+    /// of `Contended` if the driver exhausts its retry limit for that task. `contended` returns task IDs in
+    /// pending-event read order.
+    fn contended(times: usize) -> (Result<Drained, String>, usize, Vec<TaskId>) {
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&reads);
         let fault: Fault = Box::new(move |call, store, _| {
-            let context = matches!(call, Call::With(IndexEntry::PendingEventTask(_)));
-            if !context || seen.fetch_add(1, Ordering::Relaxed) >= times {
+            let Call::With(IndexEntry::PendingEventTask(task)) = call else {
+                return false;
+            };
+            let mut noted = noted.lock().expect("lock the reads");
+            noted.push(*task);
+            if noted.len() > times {
                 return false;
             }
             let scope = one(store, RecordKind::Scope, |_| true);
@@ -773,13 +847,27 @@ mod recovery {
             true
         });
         let (drained, ran, _) = faulty(2, fault);
-        (drained, ran)
+        let reads = reads.lock().expect("lock the reads").clone();
+        (drained, ran, reads)
     }
 
     #[test]
     fn a_contended_context_is_asked_again_and_counts_once() {
-        let (drained, ran) = contended(7);
+        let (drained, ran, reads) = contended(7);
         assert_eq!(ran, 7, "seven answers of Contended for the first item");
+        let first = reads[0];
+        assert_eq!(
+            reads[..8],
+            [first; 8],
+            "seven answers of Contended for the first task, then its context"
+        );
+        let later: BTreeSet<_> = reads[8..].iter().collect();
+        assert_eq!(
+            (reads.len(), later.len()),
+            (391, 383),
+            "one read for each later task"
+        );
+        assert!(!later.contains(&first), "the first task woke again");
         let drained = drained.expect("the eighth call answers");
         assert_eq!(
             drained.contexts, 384,
@@ -793,8 +881,12 @@ mod recovery {
 
     #[test]
     fn a_context_contended_eight_times_fails_the_drain() {
-        let (drained, ran) = contended(8);
+        let (drained, ran, reads) = contended(8);
         assert_eq!(ran, 8);
+        assert_eq!(
+            reads, [reads[0]; 8],
+            "eight answers of Contended for one task"
+        );
         let error = drained.expect_err("the driver refuses the run");
         assert!(
             error.contains("wake_context answered Contended 8 times"),
