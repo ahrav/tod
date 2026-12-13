@@ -30,8 +30,11 @@ points that the tasks, ledger and gate specification (#52) and its unit U4 leave
   and sends it once. Where that form stopped a destination call, the second form runs at the same count as a
   store kill alone, so the call goes through: a send lands and the commit of its outcome is refused, and the
   successor's reconcile finds the held write and confirms it. Every sweep whose script holds an effect
-  starts a successor from such a held write. The reason: the sealed cases kill the store alone, and a crashed
-  worker can stop on either side of its send.
+  starts a successor from such a held write and from a `Dispatched` operation whose write is absent, and the
+  call log of every destination handle shows which verb made each call: a reconcile looks each `Dispatched`
+  or `Unknown` operation up once and sends nothing, and each send is made inside a `dispatch` of its
+  operation. The reason: the sealed cases kill the store alone, and a crashed worker can stop on either side
+  of its send.
 - Where a wake's record holds a `Failed` operation, or an `Unknown` one whose write the reconcile did not find,
   and no `Open` wait, the host loop registers a wait due half a lease term after its claim and parks. The
   worker mints that wait's correlation id when it registers it. The rows of this rule run outside the sweep,
@@ -40,7 +43,8 @@ points that the tasks, ledger and gate specification (#52) and its unit U4 leave
 - The host loop makes at most four calls of `wake_context` in a row while it answers `Contended`, as the
   ruling on ticket 59 asks, and it settles a due wait by timeout where the listed completion is refused, as
   the ticket's host loop names. In these single-threaded runs neither answer has a cause, so each case counts
-  both and asserts that no worker met either.
+  both and asserts that no worker met either, at the end of every sweep run and of every row of unsettled
+  work.
 - A holder whose lease a takeover claim replaced asks again for its effects, as the plan's entry for this
   ticket asks. The killed worker's store handle refuses every commit, so the replaced holder is a fresh kernel
   handle over the same records that carries the replaced lease: the fence judges the token, and a handle keeps
@@ -57,6 +61,15 @@ points that the tasks, ledger and gate specification (#52) and its unit U4 leave
   decision 3; `register_wait` answers the stored state of a wait it finds; and each held write carries the
   requested payload and the receipt its operation stores. The reason: with a kernel planted wrong in any one
   of these points, all three cases passed before the assertion stood.
+- A read of the file by a reader who built none of it added six checks of the same kind: the call log that
+  every destination handle writes holds one send of each operation, whatever destination a call names; a
+  reconcile sends nothing, and each send follows a `dispatch`; each worker's first `next_work` lists the task
+  that the stored row makes claimable at the store's time, beside the due offers it lists; each scripted wait
+  keeps the deadline its step asked for, the store time of the claim behind the commit that first stores it
+  plus the step's offset; the registration of the wait behind unsettled work answers `Open`; and the rows of
+  unsettled work end through the check that no worker met a refused offer or a `Contended` answer. The
+  reason: with a kernel or an adapter planted wrong in any one of these points, all three cases passed before
+  the check stood.
 - No case of this file changes a task's goal. The base admits no change request: `propose_change` answers
   `NotBuilt`. A case that changes the goal in the middle of a step needs a path that admits such a change,
   which no unit of this increment builds.
