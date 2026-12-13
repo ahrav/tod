@@ -350,7 +350,7 @@ fn counted(scenario: Scenario, seed: u64) -> (Report, u64, u64, u64) {
     let (built, changes, delivers) = (cell(), cell(), cell());
     let (count, sent) = (Arc::clone(&changes), Arc::clone(&delivers));
     let hooks = Hooks {
-        built: Some(Arc::clone(&built)),
+        judged: Some(Arc::clone(&built)),
         watch: Some(Box::new(move |_, call: &Call, outcome, _| {
             let done = *outcome == Outcome::Done;
             let deliver = call.method == Method::Deliver;
@@ -690,19 +690,31 @@ fn episodes_1_and_4_fire_by_whether_the_plan_cancels_the_dispatching_task() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Passes,
+    AtEndWork,
+}
+
 /// Asserts that `scenario`'s task reads as not planned for cancellation under each episode's profile: episode 1
 /// fires and episode 4 does not. The run then passes or ends at `end_work`, whose plan row the stored events
 /// may leave unmet.
-fn reads_as_not_cancelled(name: &str, scenario: impl Fn(&'static [u8]) -> Scenario) {
+fn reads_as_not_cancelled(name: &str, end: End, scenario: impl Fn(&'static [u8]) -> Scenario) {
     for episode in [1, 4] {
         let (episodes, seed) = aimed(episode);
         let report = run(scenario(episodes), CASE, seed, Oracle::On);
         let expected = (episode == 1).then_some(1);
         assert_eq!(fired(&report), expected, "{name}, episode {episode}");
         let at_end_work = |failure: &Failure| matches!(&failure.id, FailureId::End { name, .. } if name == "end_work");
-        assert!(
-            report.failure.as_ref().is_none_or(at_end_work),
-            "{name}, episode {episode}: {:?}",
+        let ended = match report.failure.as_ref() {
+            None => Some(End::Passes),
+            Some(failure) if at_end_work(failure) => Some(End::AtEndWork),
+            Some(_) => None,
+        };
+        assert_eq!(
+            ended,
+            Some(end),
+            "{name}, episode {episode}, seed {seed}: {:?}",
             report.failure
         );
     }
@@ -714,7 +726,7 @@ fn a_correlated_event_of_the_planned_delivery_names_no_cancelled_task() {
         behind_completion: true,
         ..SENDS
     };
-    reads_as_not_cancelled("a correlated event", |episodes| {
+    reads_as_not_cancelled("a correlated event", End::AtEndWork, |episodes| {
         let mut scenario = Scenario {
             expected: plan("c0", true),
             ..working(vec![behind, IDLE], episodes, false)
@@ -759,8 +771,8 @@ fn host_put(ctx: &SlotContext, record: Record, version: Option<u64>) {
 
 #[test]
 fn a_planned_delivery_with_two_events_names_no_cancelled_task_in_either_key_order() {
-    for twin_first in [false, true] {
-        reads_as_not_cancelled("two events of one delivery", |episodes| {
+    for (twin_first, end) in [(false, End::AtEndWork), (true, End::Passes)] {
+        reads_as_not_cancelled("two events of one delivery", end, |episodes| {
             let twin = move |ctx: &mut SlotContext| {
                 let snapshot = ctx.world().snapshot();
                 let mut stored = events_of(&snapshot, "k0");
@@ -795,7 +807,7 @@ fn a_planned_delivery_with_two_events_names_no_cancelled_task_in_either_key_orde
 
 #[test]
 fn a_planned_delivery_bound_to_another_task_names_no_cancelled_task() {
-    reads_as_not_cancelled("another task's delivery", |episodes| {
+    reads_as_not_cancelled("another task's delivery", End::AtEndWork, |episodes| {
         let bind_k1 = |ctx: &mut SlotContext| {
             let snapshot = ctx.world().snapshot();
             let Some(event) = events_of(&snapshot, "k1").next() else {

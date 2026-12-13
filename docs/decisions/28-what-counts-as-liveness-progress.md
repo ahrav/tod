@@ -1,0 +1,39 @@
+# What counts as liveness progress
+Area: Simulation rig
+
+This replaces the progress and clock rules in `28-the-two-phases-their-loop-and-the-four-constants-of-the-live.md`,
+and gives the round, wave and cap rules that entry points to.
+A successful commit with at least one put changes a record version. A successful guard-only commit still spends
+a port call and counts as an applied commit, but does not start another liveness round. When a bound interrupts
+liveness, the report names the bound and says whether this round and the last completed round changed a record
+version. This applies to the phase budget, the run-wide port budget and the clock-and-entropy budget.
+
+During the fault phase the engine reserves room for the largest possible clock skew because a refill may draw
+a new offset. After the final refill it uses the actual slot offsets. It moves past reachable lease expiries
+and wait deadlines before deciding whether work remains. An open wait with an unreachable deadline fails as
+`not-live`; an unreachable lease expiry alone does not. A valid deadline near the upper limit of an identifier's
+timestamp can therefore release work on a run whose slots have no skew.
+
+For taskless runs, the planned bound remains a floor. The engine budgets eight calls per unacknowledged arrival
+at the phase boundary or later push, plus six calls for each time a source starts with or returns to a nonempty
+backlog. A source that has no unacknowledged arrival at the phase boundary but still needs the pump, since its
+cursor holds a stored read failure, takes one empty chunk of six calls, which the engine charges there; a
+source with a backlog at the boundary takes no second charge, since its backlog's six calls cover its closing
+empty read. A separate wave can require a separate empty read before the pump returns. The engine takes the greater
+of the planned bound and this intake cost plus one: reaching the bound exactly stops the run. The run-wide cap
+still applies. Two deliveries on one source in separate waves can therefore use their full 28 calls.
+
+The engine checks both bounds before every gated call, after every step of either phase, behind a nested step or
+claim that `before` runs, and before it records a role step's error or a nested claim's classified error; the
+liveness phase also checks them before it stops the faults. A fault-phase step whose last call is the run's
+1,200th ends the run with `liveness-bound` there, whatever the step returns, an error among them: no arrival is
+pushed, the phase does not change and no liveness role runs behind it. Where a nested step or claim makes the
+run's 1,200th call, the suspended call that ordered it is answered with a crash, so it reaches no adapter, and a
+failure recorded inside the nested frame, by the oracle or by a role, stays the run's failure (C5 of the
+liveness draft's second delta round). The cases
+`a_fault_step_that_ends_at_the_run_cap_starts_no_arrival_and_no_liveness_role` and
+`a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied` run them with the oracle on and off.
+
+The first failure closes admission to both fallible and infallible port adapters. The clock and entropy wrappers
+share one atomic counter: each admitted call consumes one unit, and a recorded failure closes the counter.
+This keeps a resumed outer verb from consuming another entropy draw after a nested failure.

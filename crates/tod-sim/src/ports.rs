@@ -20,7 +20,7 @@ use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DestinationId, EventId, FencingToken,
     Key, Operation, OperationId, Position, Receipt, SourceId, TaskId, Timestamp,
 };
-use tod_core::verbs::{IntakeHealth, Lease, Settlement};
+use tod_core::verbs::{IntakeHealth, Lease, Settlement, StepEnd};
 
 use crate::report::Decision;
 
@@ -33,8 +33,10 @@ pub const DEAD_SLOT_PANIC: &str = "a dead slot made a port call past the bound o
 
 pub const ILLEGAL_GRANT: &str = "the engine granted a fault that Method::allows rules out";
 
-/// A `Clock::now` or `Entropy::next_u128` call that `Engine::local` refuses panics with this payload.
-pub const LOCAL_BOUND_PANIC: &str = "a clock or entropy call passed the run's bound";
+/// A `Clock::now` or `Entropy::next_u128` call that `Engine::local` refuses, past the run's bound or after the
+/// run's first failure, panics with this payload.
+pub const LOCAL_BOUND_PANIC: &str =
+    "a clock or entropy call came past the run's bound or after the run's first failure";
 
 /// `slot_ports` panics when the slot number equals `Decision::NO_SLOT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -47,6 +49,7 @@ pub enum Verb {
     Bind(EventId),
     Claim(TaskId),
     CommitStep {
+        then: StepEnd,
         handled: Vec<EventId>,
         waits: Vec<CorrelationId>,
         destinations: Vec<DestinationId>,
@@ -770,8 +773,8 @@ mod tests {
     use super::on_drop::OnDrop;
     use super::scripted::{Scripted, Seen};
     use super::{
-        Call, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Gate, Grant, ILLEGAL_GRANT, Keys, Method, Outcome,
-        Port, Probe, SlotId, Verb, hold, slot_ports,
+        Call, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Gate, Grant, ILLEGAL_GRANT, Keys,
+        LOCAL_BOUND_PANIC, Method, Outcome, Port, Probe, SlotId, Verb, hold, slot_ports,
     };
 
     const A: SlotId = SlotId(0);
@@ -876,19 +879,32 @@ mod tests {
     }
 
     const fn plain(method: Method) -> Call {
-        Call::plain(method)
+        Call {
+            method,
+            keys: Keys::None,
+            fences: Vec::new(),
+        }
     }
 
     fn source_call(method: Method) -> Call {
-        Call::keyed(method, Keys::Source(source()))
+        Call {
+            keys: Keys::Source(source()),
+            ..plain(method)
+        }
     }
 
     fn operation_call(method: Method, operation: &Operation) -> Call {
-        Call::keyed(method, Keys::Operation(operation.id, to()))
+        Call {
+            keys: Keys::Operation(operation.id, to()),
+            ..plain(method)
+        }
     }
 
     fn commit_call(task: &Task) -> Call {
-        Call::commit(&put(task))
+        Call {
+            keys: Keys::Puts(vec![Key::Task(task.id)]),
+            ..plain(Method::Commit)
+        }
     }
 
     fn failed<T>(result: Result<T, PortError>) -> Option<PortErrorKind> {
@@ -1161,6 +1177,42 @@ mod tests {
         }
     }
 
+    /// An engine whose `local` refuses every clock and entropy call, as the run's engine does past its bound or
+    /// after its first failure.
+    struct Refusing;
+
+    impl super::Engine for Refusing {
+        fn before(&self, _: SlotId, _: &Call) -> Grant {
+            Grant::Proceed
+        }
+
+        fn after(&self, _: SlotId, _: &Call, _: &Outcome) {}
+
+        fn start(&self, _: SlotId, _: &Verb, _: Option<&Lease>) {}
+
+        fn end(&self, _: SlotId, _: &Verb, _: Option<&Probe>) {}
+
+        fn local(&self, _: SlotId) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_refused_clock_or_entropy_call_panics_with_a_text_that_names_both_causes() {
+        let (ports, _) = slot_ports(A, Arc::new(InMemoryPorts::new(5)), Arc::new(Refusing));
+        let clock = catch_unwind(AssertUnwindSafe(|| ports.clock.now()));
+        let entropy = catch_unwind(AssertUnwindSafe(|| ports.entropy.next_u128()));
+        for payload in [clock.map(|_| ()), entropy.map(|_| ())] {
+            let payload = payload.expect_err("the refused call panics ahead of its adapter");
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&LOCAL_BOUND_PANIC));
+        }
+        assert_ne!(LOCAL_BOUND_PANIC, DEAD_SLOT_PANIC);
+        assert!(
+            LOCAL_BOUND_PANIC.contains("bound") && LOCAL_BOUND_PANIC.contains("first failure"),
+            "the text names both causes: {LOCAL_BOUND_PANIC}"
+        );
+    }
+
     /// The shared destination suite races two threads on each handle, which the scripted engine's locks
     /// refuse. The rig's two handles of one destination, wired as `rig` wires them, run it under `Passing`.
     fn shared_destination(payloads: &[&[u8]; 2]) {
@@ -1264,7 +1316,10 @@ mod tests {
             let seen = tasks.each_ref().map(|task| stored(&watched, task));
             assert_eq!(seen, expected_rows, "`after` sees both applied rows");
         });
-        let call = Call::commit(&both());
+        let call = Call {
+            keys: Keys::Puts(vec![Key::Task(first.id), Key::Task(second.id)]),
+            ..plain(Method::Commit)
+        };
         rig.engine.grant(A, 0, Grant::ApplyAndFail);
         rig.engine.grant(A, 1, Grant::ApplyAndFail);
         assert_eq!(
@@ -2239,10 +2294,12 @@ mod tests {
     fn a_refused_commit_returns_the_stores_answer_under_either_grant() {
         let (task, absent) = (task(2), task(8).id);
         let token = FencingToken::new(1).expect("a token");
+        let second = FencingToken::new(2).expect("a token");
         let row = || Record::Task(task.clone());
         let fenced = || {
             Transaction::new()
                 .fence(absent, token)
+                .fence(task.id, second)
                 .put(row(), Expect::Absent)
         };
         let invalid = || {
@@ -2252,17 +2309,33 @@ mod tests {
         let fence_alone = Transaction::new().fence(absent, token);
         let key = Key::Task(task.id);
         let refusals = [
-            (fenced(), vec![key.clone()], CommitError::Fenced(absent)),
-            (invalid(), vec![key.clone(), key], CommitError::Invalid),
-            (fence_alone, vec![], CommitError::Fenced(absent)),
+            (
+                fenced(),
+                vec![key.clone()],
+                vec![(absent, token), (task.id, second)],
+                CommitError::Fenced(absent),
+            ),
+            (
+                invalid(),
+                vec![key.clone(), key],
+                vec![],
+                CommitError::Invalid,
+            ),
+            (
+                fence_alone,
+                vec![],
+                vec![(absent, token)],
+                CommitError::Fenced(absent),
+            ),
         ];
         for grant in [Grant::Proceed, Grant::ApplyAndFail] {
-            for (transaction, puts, refusal) in refusals.clone() {
+            for (transaction, puts, fences, refusal) in refusals.clone() {
                 let rig = rig();
                 rig.engine.grant(A, 0, grant);
                 let call = Call {
+                    method: Method::Commit,
                     keys: Keys::Puts(puts),
-                    ..Call::commit(&transaction)
+                    fences,
                 };
                 let result = rig.a.record_store.commit(transaction);
                 assert_eq!(result, Err(refusal.clone()), "{grant:?}");

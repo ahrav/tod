@@ -1,6 +1,8 @@
 //! The liveness phase: faults stop, crashed slots are refilled, and the store clock moves past each expiry and
 //! deadline that still holds work back. Then the verdict: the four end conditions on the final snapshot.
 
+use std::fmt::Write as _;
+
 use tod_core::predicates::{ExpectedWork, RowKind};
 use tod_core::records::Timestamp;
 
@@ -32,10 +34,8 @@ fn times(count: usize, each: u32) -> u32 {
         .saturating_mul(each)
 }
 
-/// `bound` doubles the base port-call budget for the liveness phase. For a nonempty `expected.tasks`, the base is
-/// `PER_TASK` per task, `PER_WAIT_ROW` per wait row, and `PER_EFFECT_ROW` per effect row. For an empty
-/// `expected.tasks`, the base is `PER_ARRIVAL` times the greater of `arrivals` and
-/// `MIN_ARRIVALS.saturating_mul(sources.max(1))`.
+/// Calculates the planned liveness budget. Taskless runs use the greater of this budget and the cost of
+/// draining arrivals that remain unacknowledged at the phase boundary or become ready during liveness.
 #[must_use]
 pub fn bound(expected: &ExpectedWork, arrivals: usize, sources: usize) -> u32 {
     let sum = if expected.tasks.is_empty() {
@@ -54,20 +54,32 @@ pub fn bound(expected: &ExpectedWork, arrivals: usize, sources: usize) -> u32 {
     sum.saturating_mul(2)
 }
 
-/// `next_move` targets one millisecond past the earliest supplied instant at or after `now`, or `u64::MAX` for
-/// an instant at `u64::MAX`. It returns `None` when all instants precede `now` or the target is not past `now`.
-fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
-    let nearest = instants.iter().filter(|at| **at >= now).min()?;
-    let target = nearest.as_millis().saturating_add(1);
-    (target > now.as_millis()).then_some(target)
+#[derive(Default)]
+pub(crate) struct IntakeCost(u32);
+
+impl IntakeCost {
+    /// A batch of one costs up to eight calls per delivery. Each wave can also end with a six-call empty chunk.
+    pub(crate) fn add(&mut self, arrivals: usize, starts_wave: bool) {
+        self.0 = self.0.saturating_add(times(arrivals, 8));
+        if starts_wave {
+            self.0 = self.0.saturating_add(6);
+        }
+    }
+
+    pub(crate) fn bound(&self, planned: u32) -> u32 {
+        // Reaching the bound fails the run, so the last call needs one unit of headroom.
+        planned.max(self.0.saturating_add(1))
+    }
 }
 
-/// The liveness phase and the verdict. A round takes each slot in slot order and runs its role steps until it
-/// has nothing enabled. A round that applied a commit starts another round. After one that applied none, the
-/// engine pushes each held arrival whose condition holds, and a push made at any point of the round, this
-/// closing sweep included, starts another round. Where none was made and a task that is neither `Done` nor
-/// `Cancelled` stores a lease expiry, or an `Open` wait a deadline, that the store's time has not passed, the
-/// store clock moves one millisecond past the nearest, which also starts another round; else the phase ends.
+/// `next_move` targets one millisecond past the earliest supplied instant at or after `now`, and returns `None`
+/// where every instant precedes `now` or the nearest is `u64::MAX`. The liveness phase supplies the instants that
+/// `reachable_past` accepts, so the store clock can move past each.
+fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
+    let nearest = instants.iter().filter(|at| **at >= now).min()?;
+    nearest.as_millis().checked_add(1)
+}
+
 /// A round in which `engine.probed_failures()` moved starts another round ahead of the push sweep, because a pump's hold may wait on that probe.
 /// `fail_at_bound` checks the phase's spend against its bound at every port call that reaches the engine and
 /// after every step. A phase that ends at quiescence with a planned arrival unpushed fails as `arrival-held`
@@ -78,20 +90,20 @@ fn next_move(now: Timestamp, instants: &[Timestamp]) -> Option<u64> {
 /// fails the run as `not-live`, ahead of the verdict. Else, with the oracle on, the end conditions run once on
 /// the final snapshot.
 pub(crate) fn run(engine: &Run) {
-    if engine.failed() {
+    if engine.fail_at_bound() {
         return;
     }
     engine.stop_faults();
     let mut last = None;
     loop {
-        let (applied, pushed) = (engine.applied(), engine.world().pushed());
+        let pushed = engine.world().pushed();
         let probed = engine.probed_failures();
-        engine.begin_round(applied, last);
+        engine.begin_round(last);
         for at in 0..engine.slots() {
             loop {
                 engine.push_ready();
                 let did = engine.step(slot_id(at));
-                if fail_at_bound(engine) {
+                if engine.fail_at_bound() {
                     return;
                 }
                 if did == Did::Idle {
@@ -99,7 +111,7 @@ pub(crate) fn run(engine: &Run) {
                 }
             }
         }
-        let changed = engine.applied() != applied;
+        let (changed, _) = engine.round();
         last = Some(changed);
         if changed || engine.probed_failures() != probed {
             continue;
@@ -109,7 +121,16 @@ pub(crate) fn run(engine: &Run) {
             continue;
         }
         let now = engine.world().store_time();
-        let Some(next) = next_move(now, &engine.instants(Phase::Liveness)) else {
+        let (instants, refused) = engine.instants(Phase::Liveness, now);
+        let Some(next) = next_move(now, &instants) else {
+            if let Some(at) = refused {
+                let detail = format!(
+                    "the store clock cannot move past an open wait's deadline at {} ms",
+                    at.as_millis()
+                );
+                conclude(engine, FailureId::NotLive, detail);
+                return;
+            }
             break;
         };
         engine.record(KIND_LIVENESS_CLOCK, next);
@@ -142,50 +163,21 @@ fn yes(changed: bool) -> &'static str {
     if changed { "yes" } else { "no" }
 }
 
-/// A run whose port calls reach `RUN_BOUND`, in either phase, fails with `liveness-bound` ahead of the next
-/// call's adapter; in the liveness phase, each port call and each role step that acts with no port call costs
-/// one unit of the phase's bound.
-pub(crate) fn fail_at_bound(engine: &Run) -> bool {
-    if engine.failed() {
-        return true;
-    }
-    if engine.calls() >= RUN_BOUND {
-        let detail = format!(
-            "the run reached its cap of {RUN_BOUND} port calls across both phases (decision 14), where a verb \
-             kept calling a port"
-        );
-        conclude(engine, FailureId::LivenessBound, detail);
-        return true;
-    }
-    if !engine.in_liveness() {
-        return false;
-    }
-    let bound = engine.liveness_bound();
-    if engine.spent() < bound {
-        return false;
-    }
-    let (applied, last) = engine.round();
-    let last = last.map_or("none", yes);
-    let detail = format!(
-        "the liveness phase reached its bound of {bound} port calls, where a role step that acted with no port \
-         call counts one; the round in progress changed a record version: {}; the last completed round changed \
-         a record version: {last}",
-        yes(engine.applied() != applied)
-    );
-    conclude(engine, FailureId::LivenessBound, detail);
-    true
-}
-
 /// When clock and entropy calls together reach `LOCAL_BOUND`, the run preserves an existing failure or records
 /// `liveness-bound`.
 pub(crate) fn fail_local(engine: &Run) {
-    if engine.failed() {
-        return;
-    }
     let detail = format!(
         "the run reached its bound of {LOCAL_BOUND} clock and entropy calls, counted apart from its port calls \
          (decision 14's figure), where a verb kept calling the clock or the entropy port"
     );
+    conclude_bound(engine, detail);
+}
+
+pub(crate) fn conclude_bound(engine: &Run, mut detail: String) {
+    if engine.in_liveness() {
+        let (changed, last) = engine.round();
+        write!(detail, "; the round in progress changed a record version: {}; the last completed round changed a record version: {}", yes(changed), last.map_or("none", yes)).expect("writing to a String succeeds");
+    }
     conclude(engine, FailureId::LivenessBound, detail);
 }
 
@@ -266,8 +258,8 @@ mod tests {
         assert_eq!(next_move(at(301), &[at(100), at(300)]), None);
         assert_eq!(
             next_move(at(0), &[at(u64::MAX)]),
-            Some(u64::MAX),
-            "a deadline at the end of the range is reached on itself"
+            None,
+            "no millisecond follows the end of the range, and `reachable_past` refuses such an instant"
         );
         assert_eq!(next_move(at(u64::MAX), &[at(u64::MAX)]), None);
         assert_eq!(next_move(at(0), &[]), None);

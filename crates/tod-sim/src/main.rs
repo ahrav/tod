@@ -7,7 +7,7 @@ use std::io::Write as _;
 use tod_sim::cli::{REFUSED, USAGE};
 
 fn main() {
-    let mut out = std::io::stdout().lock();
+    let mut out = std::io::stdout();
     let args: Result<Vec<String>, _> = std::env::args_os()
         .skip(1)
         .map(|arg| arg.into_string())

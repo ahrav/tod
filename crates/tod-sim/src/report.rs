@@ -99,7 +99,8 @@ pub enum FailureId {
         clauses: Vec<String>,
     },
     LivenessBound,
-    /// At the run's end, a slot retains an attempt whose last answer was `Contended`.
+    /// At the run's end a slot retains an attempt whose last answer was `Contended`, or the liveness phase ends
+    /// with an `Open` wait whose deadline lies at or after the store's time.
     NotLive,
     /// At the liveness phase's quiescent end, a planned arrival whose condition never held stands unpushed.
     ArrivalHeld,

@@ -427,13 +427,11 @@ mod tests {
         let probe = scenario.slots[2].pop().expect("the probe role");
         scenario.slots[2].push(Box::new(LivenessProbe(probe)));
         let failed = AtomicBool::new(false);
-        let hooks = Hooks {
-            forced: Some(Box::new(move |_, call| {
-                (call.method == Method::Read && !failed.swap(true, Ordering::Relaxed))
-                    .then_some(Grant::FailBefore)
-            })),
-            ..Hooks::default()
-        };
+        let mut hooks = Hooks::default();
+        hooks.forced = Some(Box::new(move |_, call| {
+            (call.method == Method::Read && !failed.swap(true, Ordering::Relaxed))
+                .then_some(Grant::FailBefore)
+        }));
         let (run, _) = execute(scenario, I5, 0, Oracle::On, hooks);
         let live = &run.trace.records()[first(run.trace.records(), KIND_STOP)..];
         assert!(live.iter().any(|decision| decision.kind == PROBE));
@@ -461,14 +459,11 @@ mod tests {
         let run = |seed: u64, fail: bool| {
             let plan = burst(&stream(I5, seed, Stream::Params), Shape::Stopped, false);
             let failed = AtomicBool::new(!fail);
-            let hooks = Hooks {
-                forced: Some(Box::new(move |_, call: &Call| {
-                    let first =
-                        call.method == Method::Read && !failed.swap(true, Ordering::Relaxed);
-                    first.then_some(Grant::FailBefore)
-                })),
-                ..Hooks::default()
-            };
+            let mut hooks = Hooks::default();
+            hooks.forced = Some(Box::new(move |_, call: &Call| {
+                let first = call.method == Method::Read && !failed.swap(true, Ordering::Relaxed);
+                first.then_some(Grant::FailBefore)
+            }));
             let scenario = super::scenario(plan, I5_PROFILE);
             let (report, _) = execute(scenario, I5, seed, Oracle::On, hooks);
             assert!(report.failure.is_none(), "{:?}", report.failure_text());

@@ -44,15 +44,10 @@ impl Role for Pump {
         if (self.hold)(ctx) {
             return Ok(Did::Idle);
         }
-        let snapshot = ctx.world().snapshot();
         let mut candidates = Vec::new();
         for (ordinal, plan) in ctx.world().fixture().sources.iter().enumerate() {
             let key = Attempt("pump", ordinal, 0);
-            let log = &snapshot.sources()[&plan.source];
-            let cursor = snapshot.cursor(plan.source.clone());
-            let failed = cursor.is_some_and(|cursor| cursor.last_failure.is_some());
-            let enabled = log.pushed.len() > log.stored || log.acked < log.stored || failed;
-            if enabled && !ctx.tried(key) {
+            if ctx.world().needs_pump(&plan.source) && !ctx.tried(key) {
                 candidates.push((ordinal, (key, plan.source.clone())));
             }
         }
