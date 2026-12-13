@@ -43,6 +43,10 @@ use tod_core::records::{Operation, Receipt};
 /// line `deliver` returns the receipt whatever the release answers. A failed `lookup` is `Unavailable`; the
 /// adapter answers no other kind.
 ///
+/// A failed release also drops the handle's descriptor, which closes it and gives up any lock it held, and
+/// retires the handle: every later call on it answers `Unavailable` ahead of any file access, and further
+/// access to the file takes a new handle.
+///
 /// The contract asks this of its callers: every handle opens the same file, which stays in place, untruncated
 /// and unrewritten while it serves as the store; every other writer takes the same file lock across its check and
 /// its append and follows the same line and key rule; the file's maker makes the file's directory entry durable;
@@ -58,7 +62,7 @@ use tod_core::records::{Operation, Receipt};
 /// until the file is repaired; a `lookup` of any other key answers `None`.
 #[derive(Debug)]
 pub struct FileDestination {
-    file: Mutex<File>,
+    file: Mutex<Option<File>>,
 }
 
 /// The reason `open` gives no destination.
@@ -111,13 +115,39 @@ impl FileDestination {
         let file = file.map_err(OpenError::Io)?;
         regular(file.metadata().map_err(OpenError::Io)?)?;
         Ok(Self {
-            file: Mutex::new(file),
+            file: Mutex::new(Some(file)),
         })
     }
 
-    fn handle(&self) -> MutexGuard<'_, File> {
+    /// The handle's descriptor under its mutex, or `None` once a failed release retired the handle.
+    fn handle(&self) -> MutexGuard<'_, Option<File>> {
         self.file.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn retired() -> PortError {
+    let detail = "the destination file's handle is retired after a failed unlock";
+    PortError::new(PortErrorKind::Unavailable, detail)
+}
+
+/// `settle` drops the descriptor in `handle` when `released` is `Err`: the drop closes the descriptor and gives up
+/// any lock the descriptor held, and the handle stays retired. `settle` returns the call's own error first, then
+/// an answer satisfying `stands` regardless of `released`, then `Unavailable` for a failed release.
+fn settle<T>(
+    handle: &mut Option<File>,
+    released: io::Result<()>,
+    answer: Result<T, PortError>,
+    stands: impl FnOnce(&T) -> bool,
+) -> Result<T, PortError> {
+    let released = released.map_err(|error| {
+        *handle = None;
+        failed(PortErrorKind::Unavailable, "unlock", &error)
+    });
+    let answer = answer?;
+    if stands(&answer) {
+        return Ok(answer);
+    }
+    released.map(|()| answer)
 }
 
 fn failed(kind: PortErrorKind, step: &str, error: &io::Error) -> PortError {
@@ -266,30 +296,28 @@ fn append_once(
 impl Destination for FileDestination {
     fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
         let key = key_prefix(operation);
-        let file = self.handle();
+        let mut handle = self.handle();
+        let file = handle.as_ref().ok_or_else(retired)?;
         file.lock()
             .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
-        let delivered = append_once(&file, operation, &key, payload);
+        let delivered = append_once(file, operation, &key, payload);
         let released = file.unlock();
         // A line this call appended and synced stands whatever the release answers.
-        match (delivered?, released) {
-            (Delivery::Appended(receipt), _) | (Delivery::Held(receipt), Ok(())) => Ok(receipt),
-            (Delivery::Held(_), Err(error)) => {
-                Err(failed(PortErrorKind::Unavailable, "unlock", &error))
-            }
+        let appended = |delivery: &Delivery| matches!(delivery, Delivery::Appended(_));
+        match settle(&mut handle, released, delivered, appended)? {
+            Delivery::Held(receipt) | Delivery::Appended(receipt) => Ok(receipt),
         }
     }
 
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
         let key = key_prefix(operation);
-        let file = self.handle();
+        let mut handle = self.handle();
+        let file = handle.as_ref().ok_or_else(retired)?;
         file.lock_shared()
             .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
-        let found = find(&file, key.as_bytes());
+        let found = find(file, key.as_bytes());
         let released = file.unlock();
-        let found = found?;
-        released.map_err(|error| failed(PortErrorKind::Unavailable, "unlock", &error))?;
-        match found {
+        match settle(&mut handle, released, found, |_| false)? {
             Found::Held(receipt) => Ok(Some(receipt)),
             Found::TornUnderKey => Err(partial_line()),
             Found::Absent { .. } | Found::Torn => Ok(None),
@@ -300,11 +328,23 @@ impl Destination for FileDestination {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::fs::{self, File, TryLockError};
     use std::io::{self, ErrorKind, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    use tod_core::port_error::PortErrorKind;
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::destination::Destination;
+    use tod_core::records::{
+        CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId, Receipt,
+        ScopeId, Serves, TaskId, Timestamp,
+    };
 
-    use super::{append_all, append_synced};
+    use super::{
+        Delivery, FileDestination, Found, append_all, append_once, append_synced, find, key_prefix,
+        receipt, settle,
+    };
 
     /// A writer that answers each call with the next scripted answer: a count of accepted bytes or an error.
     struct Scripted {
@@ -380,5 +420,178 @@ mod tests {
             (Err(PortErrorKind::OutcomeUnknown), line.clone())
         );
         assert_eq!(synced(Ok(())), (Ok(()), line));
+    }
+
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+
+    /// A new directory under the system's temporary directory with one empty file in it. `finish` removes
+    /// both by name.
+    struct Scratch {
+        dir: PathBuf,
+        file: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(case: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("a time after the epoch")
+                .as_nanos();
+            let (pid, count) = (std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+            let name = format!("tod-destination-file-unit-{case}-{pid}-{count}-{nanos}");
+            let dir = std::env::temp_dir().join(name);
+            fs::create_dir(&dir).expect("make the case's new directory");
+            let file = dir.join("destination.jsonl");
+            File::create_new(&file).expect("make the case's new file");
+            Self { dir, file }
+        }
+
+        fn open(&self) -> FileDestination {
+            FileDestination::open(&self.file).expect("open the destination file")
+        }
+
+        fn finish(self) {
+            fs::remove_file(&self.file).expect("remove the case's file");
+            fs::remove_dir(&self.dir).expect("remove the case's directory");
+        }
+    }
+
+    fn operation(kind: &str, payload: &[u8]) -> Operation {
+        let at = Timestamp::from_millis(0);
+        let mint = "time 0 lies inside the id range";
+        let scope = ScopeId::mint(at, 1).expect(mint);
+        let compartment = CompartmentId::of(scope);
+        let task = TaskId::mint(at, 2).expect(mint);
+        let kind = EffectKind::new(kind).expect("a valid label");
+        let file = DestinationId::new("file").expect("a valid destination");
+        let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &file);
+        let hash = ContentHash::of(payload);
+        Operation::new(id, task, hash, file, scope, compartment, at)
+    }
+
+    fn failed_release() -> io::Result<()> {
+        Err(io::Error::other("the release failed"))
+    }
+
+    /// The probe uses an open of its own, so a lock that a destination's descriptor holds refuses the probe.
+    fn lock_is_free(path: &Path) -> bool {
+        let probe = File::open(path).expect("open the file for the probe");
+        match probe.try_lock() {
+            Ok(()) => probe.unlock().is_ok(),
+            Err(TryLockError::WouldBlock) => false,
+            Err(TryLockError::Error(error)) => panic!("the probe's lock failed: {error}"),
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Verb {
+        Deliver,
+        Lookup,
+    }
+
+    /// `settle` receives the simulated release error while the descriptor still holds the file lock.
+    fn settle_a_failed_release(
+        destination: &FileDestination,
+        verb: Verb,
+        operation: &Operation,
+        payload: &[u8],
+    ) -> Result<Option<Receipt>, PortErrorKind> {
+        let key = key_prefix(operation);
+        let mut handle = destination.handle();
+        let file = handle.as_ref().expect("a handle in service");
+        let answer = match verb {
+            Verb::Deliver => {
+                file.lock().expect("take the exclusive lock");
+                let delivered = append_once(file, operation, &key, payload);
+                let appended = |delivery: &Delivery| matches!(delivery, Delivery::Appended(_));
+                settle(&mut handle, failed_release(), delivered, appended).map(|delivery| {
+                    match delivery {
+                        Delivery::Held(receipt) | Delivery::Appended(receipt) => Some(receipt),
+                    }
+                })
+            }
+            Verb::Lookup => {
+                file.lock_shared().expect("take the shared lock");
+                let found = find(file, key.as_bytes());
+                settle(&mut handle, failed_release(), found, |_| false).map(|found| match found {
+                    Found::Held(receipt) => Some(receipt),
+                    Found::Absent { .. } | Found::Torn | Found::TornUnderKey => None,
+                })
+            }
+        };
+        assert!(handle.is_none(), "a failed release retires the handle");
+        answer.map_err(|error| error.kind())
+    }
+
+    fn assert_retired(answer: Result<Option<Receipt>, PortError>) {
+        let error = answer.expect_err("a retired handle answers an error");
+        assert_eq!(error.kind(), PortErrorKind::Unavailable);
+        assert!(error.detail().contains("handle is retired"), "{error:?}");
+    }
+
+    #[test]
+    fn a_failed_release_retires_the_handle_and_keeps_a_synced_receipt() {
+        let scratch = Scratch::new("retire");
+        let (first, second) = (operation("first", b"one"), operation("second", b"two"));
+
+        let retired = scratch.open();
+        let kept = settle_a_failed_release(&retired, Verb::Deliver, &first, b"one");
+        assert_eq!(kept, Ok(Some(receipt(1))));
+        assert!(
+            lock_is_free(&scratch.file),
+            "the lock is free while the retired handle lives"
+        );
+        let held = fs::read(&scratch.file).expect("read the file");
+
+        let holder = File::open(&scratch.file).expect("open the file for the holder");
+        holder.try_lock().expect("take the file's exclusive lock");
+        assert_retired(retired.deliver(&second, b"two").map(Some));
+        assert_retired(retired.lookup(&first));
+        holder.unlock().expect("release the holder's lock");
+        assert_eq!(fs::read(&scratch.file).expect("read the file"), held);
+
+        let fresh = scratch.open();
+        assert_eq!(fresh.lookup(&first), Ok(Some(receipt(1))));
+        assert_eq!(fresh.deliver(&second, b"two"), Ok(receipt(2)));
+        assert_eq!(fresh.lookup(&second), Ok(Some(receipt(2))));
+        assert_retired(retired.lookup(&second));
+        scratch.finish();
+    }
+
+    #[test]
+    fn a_failed_release_retires_the_handle_under_each_lock_and_answer() {
+        use PortErrorKind::{OutcomeUnknown, Unavailable};
+        let scratch = Scratch::new("answers");
+        let first = operation("first", b"one");
+        assert_eq!(scratch.open().deliver(&first, b"one"), Ok(receipt(1)));
+
+        for verb in [Verb::Deliver, Verb::Lookup] {
+            let retired = scratch.open();
+            let answer = settle_a_failed_release(&retired, verb, &first, b"one");
+            assert_eq!(answer, Err(Unavailable));
+            assert!(lock_is_free(&scratch.file));
+            assert_retired(retired.lookup(&first));
+        }
+
+        let retired = scratch.open();
+        let mut handle = retired.handle();
+        let file = handle.as_ref().expect("a handle in service");
+        file.lock().expect("take the exclusive lock");
+        let own = Err::<(), _>(PortError::new(OutcomeUnknown, "the call's own error"));
+        let answer = settle(&mut handle, failed_release(), own.clone(), |()| true);
+        assert_eq!(answer, own);
+        assert!(handle.is_none(), "a failed release retires the handle");
+        drop(handle);
+        assert!(lock_is_free(&scratch.file));
+
+        let served = scratch.open();
+        let mut handle = served.handle();
+        assert_eq!(settle(&mut handle, Ok(()), Ok(7), |_| false), Ok(7));
+        assert!(handle.is_some(), "a release that succeeds keeps the handle");
+        drop(handle);
+        assert_eq!(served.lookup(&first), Ok(Some(receipt(1))));
+        let text = fs::read_to_string(&scratch.file).expect("read the file");
+        assert_eq!(text.lines().count(), 1, "the held key takes one line");
+        scratch.finish();
     }
 }

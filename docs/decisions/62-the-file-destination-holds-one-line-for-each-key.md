@@ -41,10 +41,14 @@ A failure before the first byte of the line is accepted (the lock, the read, the
 that accepts no byte) is `Unavailable`. The append writes the line by repeated writes, writing again after an
 interrupted one, so it knows when a byte is accepted; a failure from then on, or of the append's sync, is
 `OutcomeUnknown`. A failed release answers `Unavailable` after a found line; after an appended and synced line,
-`deliver` returns its receipt whatever the release answers. The adapter never answers `Refused`, and a failed
-`lookup` is `Unavailable`. A unit test drives the append over a scripted writer for the byte boundary; the other
-steps' classes are checked by reading the code, since a test of them needs an I/O seam inside the adapter larger
-than the code it tests.
+`deliver` returns its receipt whatever the release answers. A failed release in either verb also drops the
+handle's descriptor under the handle's mutex, which closes it and gives up a lock the release left in place, and
+retires the handle: every later call on it answers `Unavailable` ahead of any file access and further access
+takes a new `open`, so a later caller or a successor on another open waits on no lock of an idle descriptor, and
+a unit test passes a failed release to `settle`, the one function that handles the release's result. The adapter
+never answers `Refused`, and a failed `lookup` is `Unavailable`. A unit test drives the append over a scripted
+writer for the byte boundary; the other steps' classes are checked by reading the code, since a test of them
+needs an I/O seam inside the adapter larger than the code it tests.
 
 The contract covers an empty file and a file of complete lines of the form above whose last byte is a line end. A
 file that holds a complete line of another form is outside the contract: the adapter counts that line among the
