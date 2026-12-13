@@ -60,63 +60,12 @@ pub fn drain_after_stop(
     advance: &dyn Fn(u64),
     push: &dyn Fn(&SourceId, Arrival),
 ) -> Result<Drained, String> {
-    let first = worker();
-    let first_id = worker_id(&first)?;
-    let kernel = Kernel::new(first.clone(), first_id);
-    let source = SourceId::new("recovery").map_err(failed("name the source"))?;
-    put_scope(&first, &source)?;
-    let kind = EventKind::new("recovery.item").map_err(failed("name the kind"))?;
-    for n in 0..TASKS {
-        let key = DeliveryKey::new(&format!("item-{n}")).map_err(failed("name a delivery"))?;
-        let payload = n.to_le_bytes().to_vec();
-        push(
-            &source,
-            Arrival::new(key, kind.clone(), Vec::new(), payload),
-        );
-    }
-    let taken = kernel.intake(&source, TASKS).map_err(failed("intake"))?;
-    if taken.stored.len() != TASKS {
-        return Err(format!(
-            "intake stored {} events of {TASKS}",
-            taken.stored.len()
-        ));
-    }
-    let mut tasks = Vec::with_capacity(TASKS);
-    let mut event_of = BTreeMap::new();
-    for &event in &taken.stored {
-        let task = kernel.bind(event).map_err(failed("bind"))?;
-        let task = task.ok_or_else(|| format!("bind made no task for {event:?}"))?;
-        if event_of.insert(task, event).is_some() {
-            return Err(format!("bind gave {task:?} to two events"));
-        }
-        tasks.push(task);
-    }
-    let mut handled = BTreeSet::new();
-    let mut expiry = Timestamp::from_millis(0);
-    for (n, &task) in (0..).zip(&tasks[..CLAIMED]) {
-        let lease = kernel
-            .claim(task)
-            .map_err(failed("the first worker's claim"))?;
-        expiry = expiry.max(lease.expires_at);
-        if n < PARKED as u64 {
-            park(&kernel, &first, &lease, event_of[&task], n)?;
-            handled.insert(event_of[&task]);
-        }
-    }
-    stopped(&first, &tasks, &event_of, first_id)?;
-    let now = store_now(&first)?;
-    advance(expiry.as_millis() - now.as_millis() + 1);
-    if store_now(&first)?.as_millis() != expiry.as_millis() + 1 {
-        return Err(
-            "the store's clock stands elsewhere than one millisecond past the leases".into(),
-        );
-    }
-    drop(kernel);
-    drop(first);
+    let mut stop = stop_first(worker, advance, push)?;
 
     let started = Instant::now();
     let ports = worker();
-    let successor = Kernel::new(ports.clone(), worker_id(&ports)?);
+    let successor_id = worker_id(&ports)?;
+    let successor = Kernel::new(ports.clone(), successor_id);
     let mut drained = Drained::default();
     let limit = PageLimit::new(PAGE).ok_or("a page limit of PAGE")?;
     while drained.items < ITEMS {
@@ -138,18 +87,13 @@ pub fn drain_after_stop(
             let [event] = context.pending_events[..] else {
                 return Err(format!("{task:?} woke with {:?}", context.pending_events));
             };
-            if event_of.get(&task) != Some(&event) || !handled.insert(event) {
+            if stop.event_of.get(&task) != Some(&event) || !stop.handled.insert(event) {
                 return Err(format!(
                     "{task:?} woke with {event:?}, an event of another task or a handled one"
                 ));
             }
-            park(
-                &successor,
-                &ports,
-                &lease,
-                event,
-                PARKED as u64 + drained.items,
-            )?;
+            let ordinal = PARKED as u64 + drained.items;
+            park(&successor, &ports, &lease, event, ordinal)?;
             drained.steps += 1;
             drained.items += 1;
         }
@@ -162,48 +106,109 @@ pub fn drain_after_stop(
             drained.items
         ));
     }
-    let each = [drained.claims, drained.contexts, drained.steps] == [ITEMS; 3];
-    if !each || drained.polls > drained.claims {
-        return Err(format!("the successor's counts: {drained:?}"));
+    if successor_id == stop.first {
+        return Err("the successor minted the first worker's id".into());
     }
-    for (n, event) in (0..).zip(&taken.stored) {
-        let Record::Event(stored) = load(&ports, Key::Event(*event))? else {
-            return Err(format!("event {n} holds another record"));
-        };
-        if stored.status != EventStatus::Handled {
-            return Err(format!(
-                "event {n} stands {:?} after the drain",
-                stored.status
-            ));
-        }
-    }
+    rows(&ports, &stop, "after the drain", |n| {
+        let holder = if n < PARKED { stop.first } else { successor_id };
+        (TaskState::Waiting, EventStatus::Handled, Some(holder))
+    })?;
     Ok(drained)
 }
 
-/// The first worker stops with its first `PARKED` tasks `Waiting` and their events handled, the rest of its
-/// claims `Running` under its lease with their events pending, and the remaining tasks `Pending`.
-fn stopped(
+/// `Stopped` preserves task bind order and maps each task to its bound event for successor checks.
+struct Stopped {
+    tasks: Vec<TaskId>,
+    event_of: BTreeMap<TaskId, EventId>,
+    handled: BTreeSet<EventId>,
+    first: WorkerId,
+}
+
+/// `stop_first` leaves the first worker's leases expired so the successor can claim those tasks.
+fn stop_first(
+    worker: &dyn Fn() -> Ports,
+    advance: &dyn Fn(u64),
+    push: &dyn Fn(&SourceId, Arrival),
+) -> Result<Stopped, String> {
+    let ports = worker();
+    let first = worker_id(&ports)?;
+    let kernel = Kernel::new(ports.clone(), first);
+    let source = SourceId::new("recovery").map_err(failed("name the source"))?;
+    put_scope(&ports, &source)?;
+    let kind = EventKind::new("recovery.item").map_err(failed("name the kind"))?;
+    for n in 0..TASKS {
+        let key = DeliveryKey::new(&format!("item-{n}")).map_err(failed("name a delivery"))?;
+        let payload = n.to_le_bytes().to_vec();
+        push(
+            &source,
+            Arrival::new(key, kind.clone(), Vec::new(), payload),
+        );
+    }
+    let taken = kernel.intake(&source, TASKS).map_err(failed("intake"))?;
+    if taken.stored.len() != TASKS {
+        return Err(format!(
+            "intake stored {} events of {TASKS}",
+            taken.stored.len()
+        ));
+    }
+    let mut stop = Stopped {
+        tasks: Vec::with_capacity(TASKS),
+        event_of: BTreeMap::new(),
+        handled: BTreeSet::new(),
+        first,
+    };
+    for &event in &taken.stored {
+        let task = kernel.bind(event).map_err(failed("bind"))?;
+        let task = task.ok_or_else(|| format!("bind made no task for {event:?}"))?;
+        if stop.event_of.insert(task, event).is_some() {
+            return Err(format!("bind gave {task:?} to two events"));
+        }
+        stop.tasks.push(task);
+    }
+    let mut expiry = Timestamp::from_millis(0);
+    for (n, &task) in (0..).zip(&stop.tasks[..CLAIMED]) {
+        let lease = kernel
+            .claim(task)
+            .map_err(failed("the first worker's claim"))?;
+        expiry = expiry.max(lease.expires_at);
+        if n < PARKED as u64 {
+            let event = stop.event_of[&task];
+            park(&kernel, &ports, &lease, event, n)?;
+            stop.handled.insert(event);
+        }
+    }
+    rows(&ports, &stop, "after the stop", |n| match n {
+        n if n < PARKED => (TaskState::Waiting, EventStatus::Handled, Some(first)),
+        n if n < CLAIMED => (TaskState::Running, EventStatus::Pending, Some(first)),
+        _ => (TaskState::Pending, EventStatus::Pending, None),
+    })?;
+    let now = store_now(&ports)?;
+    advance(expiry.as_millis() - now.as_millis() + 1);
+    if store_now(&ports)?.as_millis() != expiry.as_millis() + 1 {
+        return Err(
+            "the store's clock stands elsewhere than one millisecond past the leases".into(),
+        );
+    }
+    Ok(stop)
+}
+
+/// Requires task `n` of bind order, its event and its lease holder to stand as `expect(n)` gives them.
+fn rows(
     ports: &Ports,
-    tasks: &[TaskId],
-    event_of: &BTreeMap<TaskId, EventId>,
-    holder: WorkerId,
+    stop: &Stopped,
+    when: &str,
+    expect: impl Fn(usize) -> (TaskState, EventStatus, Option<WorkerId>),
 ) -> Result<(), String> {
-    for (n, task) in tasks.iter().enumerate() {
+    for (n, task) in stop.tasks.iter().enumerate() {
         let Record::Task(stored) = load(ports, Key::Task(*task))? else {
             return Err(format!("task {n} holds another record"));
         };
-        let Record::Event(event) = load(ports, Key::Event(event_of[task]))? else {
+        let Record::Event(event) = load(ports, Key::Event(stop.event_of[task]))? else {
             return Err(format!("the event of task {n} holds another record"));
         };
-        let (state, status) = match n {
-            n if n < PARKED => (TaskState::Waiting, EventStatus::Handled),
-            n if n < CLAIMED => (TaskState::Running, EventStatus::Pending),
-            _ => (TaskState::Pending, EventStatus::Pending),
-        };
-        let held = n >= CLAIMED || stored.lease_holder == Some(holder);
-        if stored.state != state || event.status != status || !held {
-            let found = (stored.state, event.status, stored.lease_holder);
-            return Err(format!("task {n} stands at {found:?} after the stop"));
+        let found = (stored.state, event.status, stored.lease_holder);
+        if found != expect(n) {
+            return Err(format!("task {n} stands at {found:?} {when}"));
         }
     }
     Ok(())

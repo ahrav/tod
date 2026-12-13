@@ -157,6 +157,9 @@ mod tests {
         let mut max = drained;
         max.polls = 384;
         assert!(drained_line(&max).is_some(), "one poll for each claim");
+        let mut one = drained;
+        one.polls = 1;
+        assert!(drained_line(&one).is_some(), "one page");
     }
 
     /// `autobenches = false` makes the manifest's `[[bench]]` tables the whole set of bench targets.

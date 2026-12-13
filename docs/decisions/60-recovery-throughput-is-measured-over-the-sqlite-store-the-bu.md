@@ -26,10 +26,12 @@ The bench target `recovery_throughput` now runs the recovery driver, the public 
    For each listed task it calls `claim`, `wake_context` (again on `Contended`, at most eight times, counting no
    item for a `Contended` answer) and one parking step that handles the context's one pending event and stores
    one wait. It ends at 384 items.
-7. The checks: 384 items drained, with one claim, one answered context and one step for each, after at least one
-   page and no more pages than claims; each context held exactly its task's own pending event, handled by no
-   earlier step; every one of the 512 events stands `Handled`. No `settle_wait`, reconcile or `dispatch` runs,
-   and `next_work` offers no due wait.
+7. The checks: 384 items drained, each claimed after a `next_work` page and given one answered context and one
+   step; each context held exactly its task's own pending event, handled by no earlier step; the successor's id
+   differs from the first worker's; and every one of the 512 tasks stands `Waiting` with its event `Handled`,
+   the first 128 under the first worker's lease and the other 384 under the successor's. No `settle_wait`,
+   reconcile or `dispatch` runs, and `next_work` offers no due wait. `drained_line` checks the counts again: 384
+   claims, contexts, steps and items, and from one page to one page for each claim.
 
 **One item** is one pending event handled in the commit that stores its wait, with no dispatch. The value is 384
 over the elapsed host time of the drain. The timed span starts at the successor's call for its ports and ends
@@ -43,7 +45,8 @@ the process id, through the adapter's own `create`, which fails where the name e
 comes from the adapter's `open` on that directory before the driver runs. The store's clock is a host-clock
 function over a counter that the bench target starts at a fixed time and moves only by the driver's `advance`.
 After the run the bench target removes the store file, the engine's three files beside it and the directory, each
-by name, with no walk; it removes nothing before the run. It reads no environment variable at run time. Where the
+by name, with no walk, and does the same after a `create` that failed with any error but `PathExists`; it
+removes nothing before the run, and nothing where the name stood before it. It reads no environment variable at run time. Where the
 driver returns an error, the removal fails or `drained_line` returns `None`, it prints no `tod-measure` line and
 exits with a failure. The target takes `required-features = ["store-sqlite"]`, since the blob store, the intake
 and the destination stay in memory.
