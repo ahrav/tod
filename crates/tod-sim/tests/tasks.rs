@@ -44,6 +44,13 @@ mod sim {
     mod i2 {
         graded!(one_action_one_write_across_workers);
     }
+    mod i3 {
+        graded!(waits_settle_once_under_racing_settlers);
+    }
+    mod i6 {
+        graded!(two_workers_crash_one_other_finishes);
+        graded!(stale_holder_is_fenced_inside_a_verb);
+    }
 }
 
 use tod_sim::replay_cases::{ALL_WORDS, ALL_WORDS_SHAPE};
@@ -57,15 +64,24 @@ mod plan {
     use tod_core::records::DestinationId;
     use tod_sim::faults::COHORTS;
     use tod_sim::plan_tasks::{RowPlan, Shape, TaskPlan, delivery, destination};
+    use tod_sim::plan_waits::{Class, DEADLINES_MS, Rows, correlation};
     use tod_sim::report::{Oracle, Word};
     use tod_sim::roles::tasks::witness;
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
+    use tod_sim::scenarios::waits;
     use tod_sim::seed::cohort;
 
     /// Literal bounds keep the test's size limits independent of the planner's constants.
     #[test]
     fn each_plan_keeps_its_sizes() {
-        for (shape, case) in [(I2_SHAPE, I2), (crate::ALL_WORDS_SHAPE, crate::ALL_WORDS)] {
+        let shapes = [
+            (I2_SHAPE, I2),
+            (crate::ALL_WORDS_SHAPE, crate::ALL_WORDS),
+            (waits::I3_SHAPE, waits::I3),
+            (waits::I6_CRASH_SHAPE, waits::I6_CRASH),
+            (waits::I6_STALE_SHAPE, waits::I6_STALE),
+        ];
+        for (shape, case) in shapes {
             for seed in 0..64 {
                 let plan = TaskPlan::new(&shape, case, seed);
                 let at = format!("{case} seed {seed}");
@@ -76,35 +92,115 @@ mod plan {
                 let bound = tod_sim::liveness::bound(&plan.expected, plan.arrivals().len(), 1);
                 assert!(bound <= 600, "{at}: the liveness bound {bound}");
                 assert_eq!(plan.expected.tasks.len(), tasks, "{at}");
+                assert_eq!(plan.ahead, shape.waits.ahead, "{at}");
+                let mut kinds = BTreeSet::new();
                 for (ordinal, task) in plan.tasks.iter().enumerate() {
                     assert!((1..=3).contains(&task.rows.len()), "{at}");
-                    let to: Vec<usize> = task
-                        .rows
-                        .iter()
-                        .map(|row| match row {
-                            RowPlan::Effect(to) => *to,
-                        })
-                        .collect();
-                    assert!(to.len() <= 2, "{at}: two effect rows at most");
                     let expected = &plan.expected.tasks[ordinal];
                     assert_eq!(expected.cancelled, task.cancelled, "{at}");
-                    assert_eq!(expected.rows.len(), to.len(), "{at}");
-                    for (row, (planned, &to)) in expected.rows.iter().zip(&to).enumerate() {
+                    assert_eq!(expected.rows.len(), task.rows.len(), "{at}");
+                    let mut to = Vec::new();
+                    for (row, (planned, kind)) in expected.rows.iter().zip(&task.rows).enumerate() {
                         assert_eq!(planned.delivery, delivery(ordinal, row), "{at}");
-                        assert_eq!(planned.kind, RowKind::Effect(destination(to)), "{at}");
-                        let named = ["mail", "tracker"].map(|name| DestinationId::new(name).ok());
-                        assert!(named.contains(&Some(destination(to))), "{at}");
+                        let named = match *kind {
+                            RowPlan::Effect(at) => {
+                                to.push(destination(at));
+                                kinds.insert("effect");
+                                RowKind::Effect(destination(at))
+                            }
+                            RowPlan::Wait(wait) => {
+                                kinds.insert("wait");
+                                assert_eq!(wait.correlation, correlation(ordinal, row), "{at}");
+                                assert!(DEADLINES_MS.contains(&wait.deadline_ms), "{at}");
+                                assert!(wait.ahead || !shape.waits.ahead, "{at}");
+                                RowKind::Wait(wait.correlation)
+                            }
+                        };
+                        assert_eq!(planned.kind, named, "{at}");
                     }
-                    let ids: BTreeSet<DestinationId> =
-                        to.iter().map(|&to| destination(to)).collect();
-                    assert_eq!(ids.len(), task.rows.len(), "{at}: distinct destinations");
+                    let named = ["mail", "tracker"].map(|name| DestinationId::new(name).ok());
+                    assert!(
+                        to.iter().all(|to| named.contains(&Some(to.clone()))),
+                        "{at}"
+                    );
+                    let ids: BTreeSet<&DestinationId> = to.iter().collect();
+                    assert!(
+                        to.len() <= 2 && ids.len() == to.len(),
+                        "{at}: distinct destinations"
+                    );
+                    if task.cancelled {
+                        assert!(!to.is_empty(), "{at}: a cancelled task has an effect row");
+                    }
+                }
+                let expected_kinds: BTreeSet<&str> = match shape.waits.rows {
+                    Rows::Effects => ["effect"].into(),
+                    Rows::Waits => ["wait"].into(),
+                    Rows::Mixed => ["effect", "wait"].into(),
+                };
+                assert_eq!(kinds, expected_kinds, "{at}");
+                if shape.waits.early_first {
+                    let first = plan.tasks.iter().find(|task| task.finding == Some(0));
+                    let row = first.and_then(|task| task.rows.first()).copied();
+                    let early =
+                        matches!(row, Some(RowPlan::Wait(w)) if w.class == Class::Early && w.ahead);
+                    assert!(early, "{at}: the first wait row is early and ahead");
                 }
                 let findings: Vec<_> = plan.tasks.iter().filter_map(|task| task.finding).collect();
                 assert_eq!(findings, (0..plan.findings).collect::<Vec<_>>(), "{at}");
                 let goals = plan.tasks.iter().filter(|task| task.finding.is_none());
-                assert!(goals.clone().count() == 2 && goals.clone().all(|task| !task.cancelled));
+                assert_eq!(
+                    goals.clone().count(),
+                    if shape.goal_pair { 2 } else { 0 },
+                    "{at}"
+                );
+                assert!(goals.clone().all(|task| !task.cancelled), "{at}");
                 let cancelled = plan.tasks.iter().filter(|task| task.cancelled).count();
-                assert_eq!(cancelled, 1, "{at}");
+                assert_eq!(cancelled, usize::from(shape.cancel), "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_wait_rows_draw_each_class_and_deadline_and_the_trace_holds_the_plan() {
+        use tod_sim::plan_waits::{KIND_PLAN, KIND_PLAN_DEADLINE};
+        let (mut classes, mut deadlines) = (BTreeSet::new(), BTreeSet::new());
+        for seed in 0..64 {
+            let plan = TaskPlan::new(&waits::I3_SHAPE, waits::I3, seed);
+            for row in plan.tasks.iter().flat_map(|task| &task.rows) {
+                if let RowPlan::Wait(wait) = row {
+                    classes.insert(wait.class);
+                    deadlines.insert(wait.deadline_ms);
+                }
+            }
+            let report = run_shape(&waits::I3_SHAPE, waits::I3, seed, Oracle::Off);
+            let plans =
+                |d: &&tod_sim::report::Decision| (KIND_PLAN..=KIND_PLAN_DEADLINE).contains(&d.kind);
+            let recorded: Vec<(u16, u64)> = report
+                .trace
+                .records()
+                .iter()
+                .filter(plans)
+                .map(|d| (d.kind, d.value))
+                .collect();
+            assert_eq!(recorded, plan.decisions(), "seed {seed}");
+        }
+        assert_eq!(classes.len(), 4, "{classes:?}");
+        assert_eq!(deadlines.into_iter().collect::<Vec<_>>(), DEADLINES_MS);
+    }
+
+    #[test]
+    fn each_sim_i6_case_runs_exactly_two_slots() {
+        for (shape, case) in [
+            (waits::I6_CRASH_SHAPE, waits::I6_CRASH),
+            (waits::I6_STALE_SHAPE, waits::I6_STALE),
+        ] {
+            assert!(!shape.probe, "{case}");
+            for seed in 0..64 {
+                assert_eq!(
+                    TaskPlan::new(&shape, case, seed).slots,
+                    2,
+                    "{case} seed {seed}"
+                );
             }
         }
     }
@@ -247,19 +343,29 @@ mod witness {
     use tod_sim::plan_tasks::Shape;
     use tod_sim::report::{Case, Decision, Oracle, sweep};
     use tod_sim::roles::tasks::witness as roles;
+    use tod_sim::roles::waits::witness as waits;
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 19] = [
+    const WITNESSES: [(&str, Option<&str>); 28] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
         (roles::ROW_4_RECORD_RECEIPT, Some("sim::i2::")),
         (roles::ROW_4_RECONCILE, Some("sim::i2::")),
+        (waits::ROW_5_EARLY, None),
+        (waits::ROW_5_NO_WAIT, None),
+        (waits::ROW_5_REGISTER, None),
+        (waits::ROW_6, None),
         (engine::ROW_9, None),
         (engine::ROW_10, None),
         (engine::ROW_11, Some("sim::i2::")),
-        (engine::ROW_14, None),
+        (waits::ROW_12_STORE, Some("sim::i3::")),
+        (waits::ROW_12_SLOT_CLOCK, Some("sim::i3::")),
+        (engine::ROW_13_REGISTER_WAIT, Some("sim::i6::")),
+        (engine::ROW_13_REQUEST_EFFECT, Some("sim::i6::")),
+        (engine::ROW_13_DISPATCH, Some("sim::i6::")),
+        (engine::ROW_14, Some("sim::i6::")),
         (engine::EPISODE_3, None),
         (engine::EPISODE_4, Some("sim::i2::")),
         (roles::GOAL_PAIR, None),
@@ -272,13 +378,15 @@ mod witness {
         (roles::NAMED_STORED, None),
     ];
 
-    const ORACLE_SEED: u64 = 15;
+    /// The sweep uses `ORACLE_SEED` to compare `Oracle::On` with `Oracle::Off` and check the expected premises.
+    const ORACLE_SEED: u64 = 0;
+    const FAULT_SEED: u64 = 15;
 
     /// The names of the cases whose run at the oracle seed with the oracle off holds a premise or an accepted
     /// count. A run with the oracle off judges nothing, so both maps of its report are empty.
-    fn judged_with_the_oracle_off(cases: &[Case]) -> Vec<&'static str> {
+    fn judged_with_the_oracle_off(cases: &[Case], seed: u64) -> Vec<&'static str> {
         let judged = |case: &&Case| {
-            let off = (case.run)(ORACLE_SEED, Oracle::Off);
+            let off = (case.run)(seed, Oracle::Off);
             !(off.premises.is_empty() && off.accepted.is_empty())
         };
         cases.iter().filter(judged).map(|case| case.name).collect()
@@ -286,24 +394,47 @@ mod witness {
 
     #[test]
     fn dev_seeds_reach_every_witness() {
-        let premises = [("end_work", "sim::i2::")];
+        let premises = [("end_work", "sim::i2::"), ("i6_c", "sim::i6::")];
         let found = sweep(&crate::cases(), ORACLE_SEED, &WITNESSES, &premises);
         assert!(found.is_empty(), "{}", found.join("\n"));
-        let judged = judged_with_the_oracle_off(&crate::cases());
-        assert!(judged.is_empty(), "judged with the oracle off: {judged:?}");
-        for case in crate::cases() {
-            let report = (case.run)(ORACLE_SEED, Oracle::On);
-            let inside = [
-                engine::NESTED_COMMIT,
-                engine::APPLIED_UNAVAILABLE,
-                engine::CRASH_AFTER_COMMIT,
-                engine::FAILED_STORE_READ,
-                engine::FAILED_ACK,
-            ];
-            let count = |name: &&str| report.witnesses.get(*name).copied().unwrap_or(0);
+        for seed in [ORACLE_SEED, FAULT_SEED] {
+            let judged = judged_with_the_oracle_off(&crate::cases(), seed);
             assert!(
-                inside.iter().any(|name| count(name) > 0),
-                "{}: no fault inside a verb",
+                judged.is_empty(),
+                "seed {seed}: judged with the oracle off: {judged:?}"
+            );
+        }
+        let inside = [
+            engine::NESTED_COMMIT,
+            engine::APPLIED_UNAVAILABLE,
+            engine::CRASH_AFTER_COMMIT,
+            engine::FAILED_STORE_READ,
+            engine::FAILED_ACK,
+        ];
+        for case in crate::cases() {
+            let mut faulted = Vec::new();
+            for seed in (FAULT_SEED..64).step_by(8) {
+                let report = (case.run)(seed, Oracle::On);
+                let off = (case.run)(seed, Oracle::Off);
+                assert_eq!(
+                    report.digest(),
+                    off.digest(),
+                    "{} at seed {seed}",
+                    case.name
+                );
+                assert_eq!(
+                    report.witnesses, off.witnesses,
+                    "{} at seed {seed}",
+                    case.name
+                );
+                let count = |name: &&str| report.witnesses.get(*name).copied().unwrap_or(0);
+                if inside.iter().any(|name| count(name) > 0) {
+                    faulted.push(seed);
+                }
+            }
+            assert!(
+                !faulted.is_empty(),
+                "{}: no fault inside a verb at the seeds of cohort 7",
                 case.name
             );
         }
@@ -316,7 +447,7 @@ mod witness {
             invariant: 2,
             run: |seed, _| run_shape(&I2_SHAPE, I2, seed, Oracle::On),
         };
-        assert_eq!(judged_with_the_oracle_off(&[always_on]), [I2]);
+        assert_eq!(judged_with_the_oracle_off(&[always_on], ORACLE_SEED), [I2]);
     }
 
     /// `episode4` counts episode 4 firings. The episodes 1 and 3 profile isolates drawn lost answers, which

@@ -12,6 +12,7 @@ use tod_core::records::{
 use tod_core::verbs::EffectRequest;
 
 use crate::faults::Profile;
+use crate::plan_waits::{self, Rows, WaitRow, Waits};
 use crate::scenarios::{Push, View};
 use crate::seed::{Stream, below, cohort, stream};
 
@@ -27,6 +28,7 @@ pub const EFFECT_ROWS: u64 = 2;
 pub enum RowPlan {
     /// An effect row at the destination of this fixture ordinal.
     Effect(usize),
+    Wait(WaitRow),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +57,7 @@ pub struct Shape {
     pub goal_pair: bool,
     pub cancel: bool,
     pub probe: bool,
+    pub waits: Waits,
     pub profile: Profile,
 }
 
@@ -65,6 +68,7 @@ pub struct TaskPlan {
     pub closing: Closing,
     pub findings: usize,
     pub expected: ExpectedWork,
+    pub ahead: bool,
 }
 
 fn draw_in(params: &InMemoryEntropy, name: &str, range: (u64, u64), max: (u64, u64)) -> u64 {
@@ -145,16 +149,23 @@ impl TaskPlan {
                 .expect("a shape fits in MAX_ROWS rows");
             let room = u64::try_from(room).expect("a small count");
             let size = (1 + below(&params, MAX_TASK_ROWS)).min(room + 1);
+            let rows = match shape.waits.rows {
+                Rows::Effects => rows_of(&params, size.min(EFFECT_ROWS)),
+                _ => plan_waits::rows(&params, &shape.waits, tasks.len(), size, finding == 0),
+            };
             tasks.push(PlanTask {
                 finding: Some(finding),
-                rows: rows_of(&params, size.min(EFFECT_ROWS)),
+                rows,
                 cancelled: shape.cancel && finding == 0,
             });
         }
         let planned = tasks.iter().enumerate().map(|(at, task)| {
             let rows = task.rows.iter().enumerate().map(|(row, kind)| {
-                let RowPlan::Effect(to) = kind;
-                Row::new(delivery(at, row), RowKind::Effect(destination(*to)))
+                let kind = match kind {
+                    RowPlan::Effect(to) => RowKind::Effect(destination(*to)),
+                    RowPlan::Wait(wait) => RowKind::Wait(wait.correlation),
+                };
+                Row::new(delivery(at, row), kind)
             });
             PlannedTask::new(rows.collect(), task.cancelled)
         });
@@ -165,6 +176,7 @@ impl TaskPlan {
             expected: ExpectedWork::new(planned.collect()),
             tasks,
             closing,
+            ahead: shape.waits.ahead,
         }
     }
 
@@ -194,6 +206,7 @@ impl TaskPlan {
                     }),
                 });
             }
+            pushes.extend(plan_waits::completions(task, &planned.rows));
         }
         pushes
     }

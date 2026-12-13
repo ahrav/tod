@@ -26,6 +26,7 @@ line of this file that opens with `- ` is an area:
 - Measures
 - Formal evidence
 - Simulation rig
+- Tasks scenario
 - Benchmarks
 - File destination
 

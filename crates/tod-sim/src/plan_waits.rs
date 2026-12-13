@@ -1,1 +1,216 @@
 //! The wait rows of the task plan: their correlation ids, deadlines and the completions around registration.
+//! `rows` draws a task's rows from the params stream, and `completions` releases each completion by its
+//! arrival class.
+
+use tod_core::ports::entropy::InMemoryEntropy;
+use tod_core::ports::intake::Arrival;
+use tod_core::records::{
+    CorrelationId, DeliveryId, DeliveryKey, EventKind, Key, TaskState, Timestamp,
+};
+
+use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, source, stored_task};
+use crate::ports::Verb;
+use crate::scenarios::{Push, View};
+use crate::seed::below;
+
+/// A `KIND_PLAN` record encodes the plan's slot count in the high 32 bits and its closing verb in the low 32
+/// bits (1 for `reconcile`).
+pub const KIND_PLAN: u16 = 0x0520;
+/// A `KIND_PLAN_TASK` record encodes one planned task: its finding's ordinal plus one (0 for a goal-serving
+/// task) in the high 32 bits, 1 in bit 16 where the plan cancels it, and its row count in the low 16 bits.
+pub const KIND_PLAN_TASK: u16 = 0x0521;
+/// A `KIND_PLAN_ROW` record encodes one row: the task's ordinal in bits 40 to 47 and the row in bits 32 to 39.
+/// An effect row holds its destination's ordinal in the low bits; a wait row holds 1 in bit 31, its class in
+/// bits 8 to 15 and 1 in bit 0 where it is registered ahead of its step.
+pub const KIND_PLAN_ROW: u16 = 0x0522;
+/// A `KIND_PLAN_DEADLINE` record holds one wait row's planned deadline, in milliseconds after the store's time
+/// at the request.
+pub const KIND_PLAN_DEADLINE: u16 = 0x0523;
+
+/// The run step adds the drawn duration to the store's time when it builds the wait request. A wait of 0 is
+/// due at once; one of 1 stands one millisecond before its deadline until the store clock moves.
+pub const DEADLINES_MS: [u64; 4] = [0, 1, 20_000, 50_000];
+
+/// `Class` sets when the plan releases a wait row's completion relative to the wait's registration: `Early`
+/// once the task is stored, with the registration held back until the completion is stored; `Racing` while
+/// wait registration is in flight; `Late` once the wait is stored. A `Never` wait times out at its deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Class {
+    Early,
+    Racing,
+    Late,
+    Never,
+}
+
+pub const CLASSES: [Class; 4] = [Class::Early, Class::Racing, Class::Late, Class::Never];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitRow {
+    pub correlation: CorrelationId,
+    pub class: Class,
+    pub deadline_ms: u64,
+    /// The run step registers the wait with `register_wait` ahead of the row's step.
+    pub ahead: bool,
+}
+
+/// `Mixed` draws each row's kind, with two effect rows at most a task; the first finding-serving task holds a
+/// wait row first and an effect row second, so the plan holds both kinds and a cancelled first task has an
+/// effect row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rows {
+    Effects,
+    Waits,
+    Mixed,
+}
+
+/// When `ahead` is true, the run step registers each wait and requests each intent before the row's step.
+/// When `early_first` is true, the plan's first wait row is early and registered ahead, so each run makes a
+/// `register_wait` that starts with its completion pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waits {
+    pub rows: Rows,
+    pub ahead: bool,
+    pub early_first: bool,
+}
+
+pub const EFFECTS_ONLY: Waits = Waits {
+    rows: Rows::Effects,
+    ahead: false,
+    early_first: false,
+};
+
+#[must_use]
+pub fn correlation(task: usize, row: usize) -> CorrelationId {
+    let ordinal = u128::try_from(task * MAX_ROWS + row).expect("a small ordinal");
+    CorrelationId::mint(Timestamp::from_millis(1), ordinal).expect("an id inside the range")
+}
+
+#[must_use]
+pub fn completion(task: usize, row: usize) -> DeliveryId {
+    let key = DeliveryKey::new(&format!("t{task}r{row}c")).expect("a valid delivery key");
+    DeliveryId::new(source(), key)
+}
+
+fn draw_index(params: &InMemoryEntropy, len: usize) -> usize {
+    let len = u64::try_from(len).expect("a small count");
+    usize::try_from(below(params, len)).expect("below a small count")
+}
+
+fn wide(value: usize) -> u64 {
+    u64::try_from(value).expect("a small value")
+}
+
+/// When `waits.rows == Rows::Mixed` and `first` holds, `rows` produces at least two rows: a wait followed by
+/// an effect.
+pub(crate) fn rows(
+    params: &InMemoryEntropy,
+    waits: &Waits,
+    task: usize,
+    size: u64,
+    first: bool,
+) -> Vec<RowPlan> {
+    let mixed = waits.rows == Rows::Mixed;
+    let size = usize::try_from(if mixed && first { size.max(2) } else { size }).expect("small");
+    let start = draw_index(params, 2);
+    let mut effects = 0;
+    let mut rows = Vec::with_capacity(size);
+    for row in 0..size {
+        let drawn = mixed && draw_index(params, 2) == 1;
+        let effect = if mixed && first && row < 2 {
+            row == 1
+        } else {
+            drawn && effects < 2
+        };
+        if effect {
+            rows.push(RowPlan::Effect((start + effects) % 2));
+            effects += 1;
+            continue;
+        }
+        let class = CLASSES[draw_index(params, CLASSES.len())];
+        let deadline_ms = DEADLINES_MS[draw_index(params, DEADLINES_MS.len())];
+        let early = waits.early_first && first && row == 0;
+        rows.push(RowPlan::Wait(WaitRow {
+            correlation: correlation(task, row),
+            class: if early { Class::Early } else { class },
+            deadline_ms,
+            ahead: waits.ahead || early,
+        }));
+    }
+    rows
+}
+
+/// Every class requires a stored task. For `Class::Racing` and `Class::Late`, cancellation satisfies the
+/// registration condition.
+fn released(view: &View<'_>, task: usize, wait: WaitRow) -> bool {
+    let Some(id) = stored_task(view, task) else {
+        return false;
+    };
+    let stored = view.world.read(&Key::Wait(wait.correlation)).is_some();
+    let cancelled = view
+        .world
+        .task(id)
+        .is_some_and(|held| held.state == TaskState::Cancelled);
+    let registering = view.in_flight.iter().any(|mark| match &mark.verb {
+        Verb::RegisterWait(at) => *at == wait.correlation,
+        Verb::CommitStep { waits, .. } => waits.contains(&wait.correlation),
+        _ => false,
+    });
+    match wait.class {
+        Class::Early => true,
+        Class::Racing => registering || stored || cancelled,
+        Class::Late => stored || cancelled,
+        Class::Never => false,
+    }
+}
+
+pub(crate) fn completions(task: usize, rows: &[RowPlan]) -> Vec<Push> {
+    let mut pushes = Vec::new();
+    for (row, kind) in rows.iter().enumerate() {
+        let RowPlan::Wait(wait) = *kind else { continue };
+        if wait.class == Class::Never {
+            continue;
+        }
+        pushes.push(Push {
+            source: 0,
+            ready: Box::new(move |view| released(view, task, wait)),
+            content: Box::new(move |view| {
+                let id = stored_task(view, task).expect("the task is stored");
+                let kind = EventKind::new("completion").expect("a valid label");
+                let key = completion(task, row).key().clone();
+                let arrival = Arrival::new(key, kind, Vec::new(), b"done".to_vec());
+                arrival.with_correlation_id(wait.correlation).with_task(id)
+            }),
+        });
+    }
+    pushes
+}
+
+impl TaskPlan {
+    #[must_use]
+    pub fn decisions(&self) -> Vec<(u16, u64)> {
+        let closing = u64::from(self.closing == Closing::Reconcile);
+        let mut decisions = vec![(KIND_PLAN, (wide(self.slots) << 32) | closing)];
+        for (at, task) in self.tasks.iter().enumerate() {
+            let finding = task.finding.map_or(0, |finding| wide(finding) + 1);
+            let cancelled = u64::from(task.cancelled) << 16;
+            decisions.push((
+                KIND_PLAN_TASK,
+                (finding << 32) | cancelled | wide(task.rows.len()),
+            ));
+            for (row, kind) in task.rows.iter().enumerate() {
+                let place = (wide(at) << 40) | (wide(row) << 32);
+                match *kind {
+                    RowPlan::Effect(to) => decisions.push((KIND_PLAN_ROW, place | wide(to))),
+                    RowPlan::Wait(wait) => {
+                        let class =
+                            wide(CLASSES.iter().position(|c| *c == wait.class).unwrap_or(0));
+                        let value = place | (1 << 31) | (class << 8) | u64::from(wait.ahead);
+                        decisions.push((KIND_PLAN_ROW, value));
+                        decisions.push((KIND_PLAN_DEADLINE, wait.deadline_ms));
+                    }
+                }
+            }
+        }
+        decisions
+    }
+}

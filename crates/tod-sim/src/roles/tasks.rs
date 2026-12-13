@@ -20,6 +20,7 @@ use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destinat
 use crate::ports::{Verb, hold};
 use crate::report::{Failure, Word};
 use crate::roles::intake::Pump;
+use crate::roles::waits;
 use crate::roles::{
     Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb, task_of,
 };
@@ -153,7 +154,7 @@ pub(crate) fn changed_again(ctx: &mut SlotContext, again: bool, key: &Key, befor
 }
 
 /// `moved` reads the store after the call only for `IllegalTransition`.
-fn class_after(
+pub(crate) fn class_after(
     ctx: &SlotContext,
     error: &KernelError,
     moved: impl FnOnce(&Snapshot) -> bool,
@@ -162,7 +163,7 @@ fn class_after(
     classify(error, illegal && moved(&ctx.world().snapshot())).map(Some)
 }
 
-fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
+pub(crate) fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
     move |snapshot| matches!(snapshot.task(task), Some(held) if held.state != Running)
 }
 
@@ -304,7 +305,7 @@ impl Host {
         for (at, task) in tasks.iter().enumerate() {
             let Some((task, state)) = *task else { continue };
             for (row, kind) in self.plan.tasks[at].rows.iter().enumerate() {
-                let RowPlan::Effect(to) = *kind;
+                let RowPlan::Effect(to) = *kind else { continue };
                 let found = operation_at(&snapshot, task, to);
                 let found = found.and_then(|held| Some((held, receipt_of(&snapshot, held)?)));
                 let Some((held, receipt)) = found else {
@@ -401,7 +402,7 @@ impl Host {
 
 impl Role for Host {
     fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
-        let actions: [Action<Self>; 3] = [Self::bind, Self::receipt, Self::cancel];
+        let actions: [Action<Self>; 4] = [Self::bind, Self::receipt, Self::cancel, waits::settle];
         first_enabled(self, ctx, KIND_HOST_ORDER, &actions)
     }
 }
@@ -452,10 +453,10 @@ pub(crate) type Sending = Arc<Mutex<BTreeSet<OperationId>>>;
 const SENDING: &str = "the dispatches in flight";
 
 /// The lease's task with its plan ordinal, where the slot holds a lease value on a planned task.
-struct Held {
-    lease: Lease,
-    at: usize,
-    view: Snapshot,
+pub(crate) struct Held {
+    pub(crate) lease: Lease,
+    pub(crate) at: usize,
+    pub(crate) view: Snapshot,
 }
 
 impl Run {
@@ -491,7 +492,7 @@ impl Run {
         };
         let rows = &self.plan.tasks[held.at].rows;
         let Some(row) = (0..rows.len()).find(|&row| !Self::handled(&held, row)) else {
-            return Ok(Did::Idle);
+            return waits::park(ctx, &held, rows);
         };
         let event = event_at(&held.view, &delivery(held.at, row));
         let Some(event) = event.filter(|event| {
@@ -499,9 +500,13 @@ impl Run {
         }) else {
             return Ok(Did::Idle);
         };
-        let RowPlan::Effect(to) = rows[row];
+        let to = match rows[row] {
+            RowPlan::Effect(to) => to,
+            RowPlan::Wait(wait) => return waits::step_row(ctx, &held, row, wait, event.id),
+        };
         let stored = operation_at(&held.view, held.lease.task, to).is_some();
-        let step = (!ctx.tried(Attempt("step", held.at, row))).then_some((0, Some(event.id)));
+        let step = !ctx.tried(Attempt("step", held.at, row)) && (stored || !self.plan.ahead);
+        let step = step.then_some((0, Some(event.id)));
         let ahead = (!stored && !ctx.tried(Attempt("request", held.at, row))).then_some((1, None));
         let Some(step) = ctx.pick(KIND_AHEAD, step.into_iter().chain(ahead).collect()) else {
             return Ok(Did::Idle);
@@ -585,7 +590,7 @@ impl Run {
         let planned = &self.plan.tasks[held.at];
         let mut candidates = Vec::new();
         for (row, kind) in planned.rows.iter().enumerate() {
-            let RowPlan::Effect(to) = *kind;
+            let RowPlan::Effect(to) = *kind else { continue };
             let Some(operation) = operation_at(&held.view, held.lease.task, to) else {
                 continue;
             };
@@ -625,17 +630,30 @@ impl Run {
         };
         let mut candidates = Vec::new();
         for (row, kind) in self.plan.tasks[held.at].rows.iter().enumerate() {
-            let RowPlan::Effect(to) = *kind;
-            let stored = operation_at(&held.view, held.lease.task, to).is_some();
-            let open = !ctx.tried(Attempt("request", held.at, row));
+            let (stored, open) = match *kind {
+                RowPlan::Effect(to) => {
+                    let stored = operation_at(&held.view, held.lease.task, to).is_some();
+                    (stored, !ctx.tried(Attempt("request", held.at, row)))
+                }
+                RowPlan::Wait(wait) => {
+                    let stored = held.view.wait(wait.correlation);
+                    let stored = stored.is_some_and(|stored| stored.task == held.lease.task);
+                    (stored, !ctx.tried(Attempt("register", held.at, row)))
+                }
+            };
             if stored && open && !self.again.contains(&(held.at, row)) {
-                candidates.push((row, (row, to)));
+                candidates.push((row, (row, *kind)));
             }
         }
-        let Some((row, to)) = ctx.pick(KIND_AGAIN, candidates) else {
+        let Some((row, kind)) = ctx.pick(KIND_AGAIN, candidates) else {
             return Ok(Did::Idle);
         };
-        self.request(ctx, &held, row, to, None)
+        match kind {
+            RowPlan::Effect(to) => self.request(ctx, &held, row, to, None),
+            RowPlan::Wait(wait) => {
+                waits::register(ctx, &held, row, wait, None, Some(&mut self.again))
+            }
+        }
     }
 
     fn finish(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
@@ -706,6 +724,7 @@ mod tests {
             expected,
             slots: 2,
             findings: 0,
+            ahead: false,
         })
     }
 
