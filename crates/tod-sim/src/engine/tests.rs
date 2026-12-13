@@ -1156,7 +1156,36 @@ fn episode_2_nests_the_claim_inside_the_holders_commit_and_refuses_that_commit()
 
 #[test]
 fn a_refused_step_meets_the_fence_and_is_not_judged() {
-    let (report, seen) = watched(mismarked(true, 0, false), 0);
+    let (mut hooks, cell) = run_handle();
+    let world = move || {
+        let run = hold(&cell, "the run's handle").upgrade();
+        run.expect("the run stands at its port call")
+            .world()
+            .snapshot()
+    };
+    let ahead = Arc::new(Mutex::new(None));
+    let (held, read) = (Arc::clone(&ahead), world.clone());
+    hooks.forced = Some(Box::new(move |_, call: &Call| {
+        if call.method == Method::Commit {
+            *hold(&held, "the store ahead of a commit") = Some(read());
+        }
+        None
+    }));
+    let seen: Seen = Arc::default();
+    let refusals = Arc::new(Mutex::new(Vec::new()));
+    let (sink, fenced) = (Arc::clone(&seen), Arc::clone(&refusals));
+    hooks.watch = Some(Box::new(
+        move |slot, call: &Call, outcome: &Outcome, stack: &[SlotId]| {
+            let keys = call.keys.clone();
+            hold(&sink, "seen").push((slot, call.method, outcome.clone(), stack.to_vec(), keys));
+            if matches!(outcome, Outcome::Refused(CommitError::Fenced(_))) {
+                let before = hold(&ahead, "the store ahead of a commit").take();
+                hold(&fenced, "the refusals").push((before, world()));
+            }
+        },
+    ));
+    let (report, _) = execute(mismarked(true, 0, false), CASE, 0, Oracle::On, hooks);
+    let seen = hold(&seen, "seen").clone();
     passed(&report);
     let fenced = seen.iter().any(|(_, method, outcome, ..)| {
         *method == Method::Commit && matches!(outcome, Outcome::Refused(CommitError::Fenced(_)))
@@ -1167,6 +1196,20 @@ fn a_refused_step_meets_the_fence_and_is_not_judged() {
         report.witnesses.get(witness::ROW_10),
         Some(&1),
         "a stale lease's commit meets the fence"
+    );
+    let refusals = hold(&refusals, "the refusals");
+    let [(Some(before), after)] = refusals.as_slice() else {
+        panic!("one commit is answered Fenced: {}", refusals.len());
+    };
+    let moved = tod_core::predicates::RecordDiff::between(before, after);
+    assert_eq!(
+        moved.keys(),
+        [],
+        "the refused commit leaves every record at its version"
+    );
+    assert!(
+        before == after,
+        "the refused commit leaves the sources and the destinations as they were"
     );
 }
 
