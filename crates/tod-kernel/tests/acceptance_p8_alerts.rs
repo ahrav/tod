@@ -18,7 +18,7 @@ use tod_core::records::{
     Timestamp, WaitState, WorkerId,
 };
 use tod_core::trace::{TraceContext, TraceLabel, TracePayload};
-use tod_core::verbs::{EffectRequest, HealthState, Lease, Settlement, Step, StepEnd};
+use tod_core::verbs::{EffectRequest, HealthState, IntakeHealth, Lease, Settlement, Step, StepEnd};
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
 mod support;
@@ -2638,7 +2638,24 @@ mod acceptance {
                     world.now().as_millis() - base > STALE_AFTER_MS,
                     "the outage passes the bound"
                 );
-                let state = || world.kernel().intake_health(&source).unwrap().state;
+                let cursor = world.cursor(&source);
+                let failure = cursor.last_failure.clone().expect("a stored failure");
+                assert_eq!(failure.at(), world.now(), "the last failed read's time");
+                let state = || {
+                    let attempts = world.store.commit_attempts().len();
+                    let read = || world.kernel().intake_health(&source);
+                    let health = world.unwritten("intake_health", read).unwrap();
+                    let tried = world.store.commit_attempts().len();
+                    assert_eq!(tried, attempts, "{checked}: the read tries no commit");
+                    let mut told = IntakeHealth::new(health.state, cursor.position, 0);
+                    told.checked_at = cursor.checked_at;
+                    told.last_failure = Some(failure.clone());
+                    assert_eq!(
+                        health, told,
+                        "{checked}: the answer holds the cursor's position, check and last failure"
+                    );
+                    health.state
+                };
                 assert_eq!(state(), HealthState::Unreadable, "{checked}");
                 let stale = world.stale_id(base + STALE_AFTER_MS);
                 assert_eq!(
