@@ -944,6 +944,17 @@ mod acceptance {
                     "a note over a foreign row",
                     world.note_in(project, own, vec![foreign]),
                 ),
+                (
+                    "a spend row stored in another compartment than its key derives",
+                    {
+                        rig.put(Record::Spend(Spend::new(project, shared, rig.at())));
+                        Key::Spend(project)
+                    },
+                ),
+                (
+                    "a home note over a spend row of another compartment",
+                    world.note_in(project, own, vec![Key::Spend(project)]),
+                ),
             ];
             world.stream.borrow_mut().shuffle(&mut privates);
             for (what, key) in privates {

@@ -8,6 +8,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::Lease;
 
+use crate::gate::is_canonical_store;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
 
 const DENIED: KernelError = KernelError::Denied(DenialKind::Budget);
@@ -35,13 +36,17 @@ impl Kernel {
             if held.0.state == TaskState::Cancelled {
                 return Err(KernelError::TaskCancelled);
             }
-            let (task, _) = self.fenced(lease, held)?;
+            let (task, vt) = self.fenced(lease, held)?;
             if task.state != TaskState::Running {
                 return Err(KernelError::IllegalTransition);
             }
             let scope_key = Key::Scope(task.scope);
             let (scope, vs) = self.fetch::<Scope>(scope_key.clone())?;
-            if !scope.is_well_formed() {
+            let placed = match task.scope {
+                ScopeId::STORE => is_canonical_store(&scope),
+                _ => scope.is_well_formed(),
+            };
+            if !placed {
                 return Err(KernelError::Unavailable);
             }
             let stored = self.load::<Spend>(&Key::Spend(task.scope))?;
@@ -56,11 +61,15 @@ impl Kernel {
             let fenced = Transaction::new()
                 .fence(lease.task, lease.token)
                 .check(scope_key.clone(), Expect::Version(vs));
-            match row.admit(scope.budget.cap(), Hold::new(correlation, amount, now)) {
-                Admit::Held => Err(KernelError::IllegalTransition),
+            let read = [
+                (Key::Task(lease.task), Some(vt)),
+                (scope_key.clone(), Some(vs)),
+            ];
+            let refusal = match row.admit(scope.budget.cap(), Hold::new(correlation, amount, now)) {
+                Admit::Held => KernelError::IllegalTransition,
                 Admit::Admitted(grown) => {
                     let put = fenced.put(Record::Spend(grown), expect);
-                    Ok(Plan::Commit(put, Ok(())))
+                    return Ok(Plan::Commit(put, Ok(())));
                 }
                 Admit::OverCap => {
                     let alert = Alert::Budget {
@@ -68,23 +77,26 @@ impl Kernel {
                         onset: scope.created_at,
                         version: vs,
                     };
-                    let refusal = match alert.note(scope.scope, scope.compartment, now) {
+                    match alert.note(scope.scope, scope.compartment, now) {
                         None => KernelError::OutOfRange,
                         Some(note) if self.load::<Note>(&Key::Note(note.id))?.is_some() => DENIED,
                         Some(note) => {
                             let text = alert.text().as_bytes();
-                            let blob = self.ports.blob_store.put(scope.compartment, text);
-                            blob.map_err(unavailable)?;
-                            let put = fenced.put(Record::Note(note), Expect::Absent);
-                            return Ok(Plan::Commit(put, Err(DENIED)));
+                            match self.ports.blob_store.put(scope.compartment, text) {
+                                Err(error) => unavailable(error),
+                                Ok(_) => {
+                                    let put = fenced.put(Record::Note(note), Expect::Absent);
+                                    return Ok(Plan::Commit(put, Err(DENIED)));
+                                }
+                            }
                         }
-                    };
-                    if self.unchanged(&[(scope_key, Some(vs))])? {
-                        Err(refusal)
-                    } else {
-                        Ok(Plan::Retry)
                     }
                 }
+            };
+            if self.unchanged(&read)? {
+                Err(refusal)
+            } else {
+                Ok(Plan::Retry)
             }
         })?
     }

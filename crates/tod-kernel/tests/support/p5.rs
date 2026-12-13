@@ -11,17 +11,19 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
-    Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EventId, Key, NoteId,
-    Scope, ScopeId, Serves, SourceId, Spend, Task, TaskId, Timestamp, WorkerId,
+    AlertKind, Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EventId,
+    FencingToken, Key, NoteId, Scope, ScopeId, Serves, SourceId, Spend, Task, TaskId, Timestamp,
+    WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
 
-use super::support::{Hooked, Rig, Scripted, locked};
+use super::support::{Hooked, Rig, locked};
 
 pub struct Logged<S> {
     inner: Arc<S>,
     gets: Mutex<Vec<(Key, Option<u64>)>>,
+    lose: Mutex<bool>,
 }
 
 impl<S: RecordStore> Logged<S> {
@@ -29,6 +31,7 @@ impl<S: RecordStore> Logged<S> {
         Arc::new(Self {
             inner,
             gets: Mutex::new(Vec::new()),
+            lose: Mutex::new(false),
         })
     }
 
@@ -42,6 +45,10 @@ impl<S: RecordStore> Logged<S> {
             .filter(|(read, _)| read == key)
             .map(|(_, version)| *version)
             .collect()
+    }
+
+    pub fn lose_next_reply(&self) {
+        *locked(&self.lose) = true;
     }
 
     pub fn clear(&self) {
@@ -115,14 +122,22 @@ impl<S: RecordStore> RecordStore for Logged<S> {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-        self.inner.commit(transaction)
+        let answer = self.inner.commit(transaction);
+        let lost = std::mem::take(&mut *locked(&self.lose));
+        match answer {
+            Ok(()) if lost => Err(CommitError::Unavailable),
+            other => other,
+        }
     }
 }
+
+type Fence = (TaskId, FencingToken);
 
 #[derive(Default)]
 struct Seen {
     caps: BTreeMap<(ScopeId, u64), Cost>,
-    last: BTreeMap<ScopeId, (Spend, Expect)>,
+    last: BTreeMap<ScopeId, (Spend, Expect, Option<Fence>)>,
+    notes: usize,
     runs: usize,
 }
 
@@ -143,66 +158,89 @@ impl Observer {
         locked(&self.0).runs
     }
 
+    pub fn notes(&self) -> usize {
+        locked(&self.0).notes
+    }
+
     pub fn last_expect(&self, scope: ScopeId) -> Option<Expect> {
-        locked(&self.0).last.get(&scope).map(|(_, expect)| *expect)
+        locked(&self.0)
+            .last
+            .get(&scope)
+            .map(|(_, expect, _)| *expect)
+    }
+
+    pub fn last_fence(&self, scope: ScopeId) -> Option<Fence> {
+        locked(&self.0)
+            .last
+            .get(&scope)
+            .and_then(|(_, _, fence)| *fence)
     }
 }
 
-fn checked_scope(transaction: &Transaction, scope: ScopeId) -> u64 {
-    let guards = transaction.guards();
-    let fences = guards
-        .iter()
-        .filter(|guard| matches!(guard, Guard::Fence(..)))
-        .count();
-    let checked: Vec<u64> = guards
-        .iter()
-        .filter_map(|guard| match guard {
-            Guard::Check(Key::Scope(id), Expect::Version(version)) if *id == scope => {
-                Some(*version)
-            }
-            _ => None,
-        })
-        .collect();
-    let rule = "a put that adds a hold holds one fence and one check of its scope row alone";
-    assert_eq!(
-        (guards.len(), fences, checked.len()),
-        (2, 1, 1),
-        "{rule}: {transaction:?}"
-    );
-    checked[0]
+fn guarded(transaction: &Transaction, scope: ScopeId) -> (TaskId, FencingToken, u64) {
+    match transaction.guards() {
+        [
+            Guard::Fence(task, token),
+            Guard::Check(Key::Scope(id), Expect::Version(version)),
+        ]
+        | [
+            Guard::Check(Key::Scope(id), Expect::Version(version)),
+            Guard::Fence(task, token),
+        ] if *id == scope => (*task, *token, *version),
+        _ => panic!(
+            "a guarded spend put holds one fence and one check of its scope row: {transaction:?}"
+        ),
+    }
 }
 
 fn judge(seen: &mut Seen, transaction: &Transaction) {
     for put in transaction.puts() {
+        if let Record::Note(note) = put.record()
+            && note.body == ContentHash::of(AlertKind::Budget.text().as_bytes())
+        {
+            let rule = "a budget note commits alone under Absent";
+            assert_eq!(transaction.puts().len(), 1, "{rule}: {transaction:?}");
+            assert_eq!(put.expect(), Expect::Absent, "{rule}");
+            guarded(transaction, note.scope);
+            seen.notes += 1;
+        }
         let Record::Spend(row) = put.record() else {
             continue;
         };
         let rule = "a transaction that puts a Spend row puts nothing else";
         assert_eq!(transaction.puts().len(), 1, "{rule}: {transaction:?}");
         let empty = Spend::new(row.scope, row.compartment, row.created_at);
-        let last = seen.last.get(&row.scope).map(|(spend, _)| spend.clone());
+        let last = seen.last.get(&row.scope).map(|(spend, _, _)| spend.clone());
         let before = last.unwrap_or(empty);
-        if row.holds.len() == before.holds.len() + 1 {
-            judge_reserve(seen, transaction, &before, row);
+        let fence = if row.holds.len() == before.holds.len() + 1 {
+            Some(judge_reserve(seen, transaction, &before, row))
         } else {
             let rule = "a settle carries no guard";
             assert!(transaction.guards().is_empty(), "{rule}: {transaction:?}");
             judge_settle(&before, row);
-        }
-        seen.last.insert(row.scope, (row.clone(), put.expect()));
+            None
+        };
+        seen.last
+            .insert(row.scope, (row.clone(), put.expect(), fence));
         seen.runs += 1;
     }
 }
 
-fn judge_reserve(seen: &Seen, transaction: &Transaction, before: &Spend, row: &Spend) {
+fn judge_reserve(
+    seen: &Seen,
+    transaction: &Transaction,
+    before: &Spend,
+    row: &Spend,
+) -> (TaskId, FencingToken) {
     let rule = "a hold is appended last";
     assert_eq!(row.holds[..before.holds.len()], before.holds, "{rule}");
     assert_eq!(row.settled, before.settled, "a reservation settles nothing");
-    let version = checked_scope(transaction, row.scope);
+    let (task, token, version) = guarded(transaction, row.scope);
     let cap = seen.caps.get(&(row.scope, version));
     let cap = *cap.unwrap_or_else(|| panic!("the fixture stored a cap at version {version}"));
     let sum = row.sum().expect("a stored sum inside the range of Cost");
     assert!(sum <= cap, "the sum {sum:?} stands at most the cap {cap:?}");
+    (task, token)
 }
 
 fn judge_settle(before: &Spend, row: &Spend) {
@@ -227,7 +265,6 @@ fn judge_settle(before: &Spend, row: &Spend) {
 
 pub struct Worker {
     pub ports: InMemoryPorts,
-    pub destination: Arc<Scripted>,
     pub store: Arc<Logged<Hooked>>,
     pub kernel: Arc<Kernel>,
 }
@@ -248,13 +285,11 @@ impl Worker {
         let mut wired = ports.ports();
         wired.record_store = store.clone();
         wired.blob_store = blobs(wired.blob_store);
-        let destination = rig.destination.sharing("worker", vec![]);
-        wired.destination = destination.clone();
+        wired.destination = rig.destination.sharing("worker", vec![]);
         let id = WorkerId::mint(rig.at(), rig.draw()).unwrap();
         let kernel = Arc::new(Kernel::new(wired, id));
         Self {
             ports,
-            destination,
             store,
             kernel,
         }
