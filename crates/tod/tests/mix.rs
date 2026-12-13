@@ -567,11 +567,14 @@ mod mix {
             let reads_anyway = File::open(&parent).is_ok();
             let refused = stores::create(&root).err();
             fs::set_permissions(&parent, Permissions::from_mode(0o700)).expect("the mode is set");
-            if !reads_anyway {
+            if reads_anyway {
+                case.remove_stores(&root, &[])
+                    .expect("the probed stores are removed by name");
+            } else {
                 assert_eq!(
                     refused,
                     Some(Error::Root(ErrorKind::PermissionDenied)),
-                    "create stops at the sync of the root's parent"
+                    "create stops at the open of the root's parent, ahead of its sync"
                 );
                 assert!(empty(&root), "no store precedes the parent's sync");
             }
