@@ -1,6 +1,5 @@
-//! The host and run role steps of the `tasks` scenario, with their task and effect-row actions. Each step draws the order in which it tries its actions from the
-//! slot's workload stream and does the first enabled one, so neither the pump nor the host starves the run
-//! step under some plans.
+//! The host and run role steps of the `tasks` scenario. Each step draws the order of its own actions from the
+//! slot's workload stream.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -10,7 +9,7 @@ use TaskState::Running;
 use tod_core::predicates::Snapshot;
 use tod_core::records::{
     DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId, OperationState, Receipt,
-    Serves, TaskId, TaskState,
+    Serves, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::KernelError;
@@ -124,15 +123,15 @@ fn receipt_of(snapshot: &Snapshot, operation: &Operation) -> Option<Receipt> {
     write.map(|write| write.receipt.clone())
 }
 
-/// The stored payload's first 16 bytes identify the worker that built the operation. `succeeds` returns `true`
-/// when that id differs from the slot's worker id.
-fn succeeds(ctx: &SlotContext, stored: Option<&Operation>) -> bool {
-    let Some(held) = stored else { return false };
+fn payload(ctx: &SlotContext, held: &Operation) -> Option<Vec<u8>> {
     let blobs = ctx.world().host().ports().blob_store;
     let payload = blobs.get(held.compartment, &held.payload_hash);
-    let id = ctx.worker().to_bytes();
-    let other = |bytes: Vec<u8>| bytes.get(..id.len()).is_some_and(|named| named != id);
-    payload.ok().flatten().is_some_and(other)
+    payload.ok().flatten()
+}
+
+fn succeeds(payload: &[u8], ours: &[Vec<u8>; 2]) -> bool {
+    let named = |own: &Vec<u8>| payload.len() == own.len() && payload[16..] == own[16..];
+    ours.iter().any(named) && payload[..16] != ours[0][..16]
 }
 
 /// The store version of the record under `key`, read through the host handle.
@@ -159,7 +158,7 @@ fn class_after(
 }
 
 fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
-    move |snapshot| snapshot.task(task).is_none_or(|held| held.state != Running)
+    move |snapshot| matches!(snapshot.task(task), Some(held) if held.state != Running)
 }
 
 /// The host step: `bind`; `reconcile` or `record_receipt` for a held write, and `record_receipt` once more after
@@ -313,9 +312,9 @@ impl Host {
             let Err(error) = ctx.call(verb, None, |kernel| kernel.cancel_task(task)) else {
                 return Ok(None);
             };
+            let done = |held: &Task| held.state == TaskState::Done;
             class_after(ctx, &error, |snapshot| {
-                let state = snapshot.task(task).map(|held| held.state);
-                matches!(state, Some(TaskState::Done | TaskState::Cancelled))
+                snapshot.task(task).is_some_and(done)
             })
         })
     }
@@ -368,13 +367,6 @@ impl Run {
         })
     }
 
-    /// The worker id, plan ordinal and row identify the intent in its bytes. The `a` suffix distinguishes a
-    /// repeated request for the same row.
-    fn bytes(ctx: &SlotContext, at: usize, row: usize, again: bool) -> Vec<u8> {
-        let text = format!("t{at}r{row}{}", if again { "a" } else { "" });
-        [&ctx.worker().to_bytes()[..], text.as_bytes()].concat()
-    }
-
     /// The step for the first row whose event is not handled, once that event reads as bound to the lease's
     /// task. Its intent is named in the step also where it was stored ahead of it.
     fn step_row(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
@@ -411,15 +403,22 @@ impl Run {
         step: Option<EventId>,
     ) -> Result<Did, Failure> {
         let stored = operation_at(&held.view, held.lease.task, to);
-        let successor = succeeds(ctx, stored);
+        let payload = stored.and_then(|held| payload(ctx, held));
+        let id = ctx.worker().to_bytes();
+        let own = |mark: &str| [&id[..], format!("t{}r{row}{mark}", held.at).as_bytes()].concat();
+        let ours = [own(""), own("a")];
         let again = stored.is_some() && step.is_none();
         let named = stored.is_some() && step.is_some();
-        let marked = again || self.again.contains(&(held.at, row));
-        let effect = request(to, Self::bytes(ctx, held.at, row, marked));
-        let (task, target) = (held.lease.task, stored.map(|held| Key::Operation(held.id)));
+        let bytes = match payload.as_ref() {
+            Some(bytes) if again => ours[usize::from(*bytes == ours[0])].clone(),
+            Some(bytes) if ours.contains(bytes) => bytes.clone(),
+            _ => ours[0].clone(),
+        };
+        let successor = payload.as_ref().is_some_and(|bytes| succeeds(bytes, &ours));
+        let effect = request(to, bytes);
+        let (task, before) = (held.lease.task, stored.map(|held| held.payload_hash));
         let name = if step.is_some() { "step" } else { "request" };
         attempt(ctx, Attempt(name, held.at, row), |ctx| {
-            let before = target.as_ref().and_then(|key| version(ctx, key));
             let answer = match step {
                 Some(event) => {
                     let step = Step::new(vec![event], Vec::new(), vec![effect], StepEnd::Continue);
@@ -436,9 +435,13 @@ impl Run {
             };
             match answer {
                 Some(Ok(())) => {
-                    if let Some(key) = target.as_ref().filter(|_| again) {
+                    if again {
                         self.again.insert((held.at, row));
-                        changed_again(ctx, again, key, before);
+                        let now = ctx.world().snapshot();
+                        let after = operation_at(&now, task, to).map(|held| &held.payload_hash);
+                        if after != before.as_ref() {
+                            ctx.changed(Word::Duplicate);
+                        }
                     }
                     let counters = [
                         (again, witness::ROW_3_AGAIN),
@@ -456,6 +459,7 @@ impl Run {
         })
     }
 
+    /// While the write is held, `dispatch` skips the operation if the plan cancels its task.
     fn dispatch(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
         let Some(held) = self.held(ctx) else {
             return Ok(Did::Idle);

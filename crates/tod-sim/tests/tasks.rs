@@ -24,13 +24,10 @@ fn path(full: &'static str) -> &'static str {
 
 /// Runs the case of `cases` named by the test's own path with the seed that `TOD_SEED` gives.
 fn graded(cases: &[Case], path: &'static str) -> Report {
-    let ran = run_case(cases, path, read_seed(), &mut io::stderr());
-    assert!(
-        ran.is_ok(),
-        "{}",
-        ran.as_ref().err().cloned().unwrap_or_default()
-    );
-    ran.unwrap_or_default()
+    match run_case(cases, path, read_seed(), &mut io::stderr()) {
+        Ok(report) => report,
+        Err(text) => panic!("{text}"),
+    }
 }
 
 macro_rules! graded {
@@ -49,7 +46,8 @@ mod sim {
     }
 }
 
-/// `ALL_WORDS_SHAPE` keeps `I2_SHAPE`'s sizes and enables all four episodes and all five words in every cohort.
+const ALL_WORDS: &str = "acceptance::p10::every_word_at_once_passes_the_whole_oracle";
+
 const ALL_WORDS_SHAPE: Shape = Shape {
     profile: Profile {
         episodes: &[1, 2, 3, 4],
@@ -64,6 +62,7 @@ mod plan {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use tod_core::predicates::RowKind;
+    use tod_core::records::DestinationId;
     use tod_sim::faults::COHORTS;
     use tod_sim::plan_tasks::{RowPlan, Shape, TaskPlan, delivery, destination};
     use tod_sim::report::{Oracle, Word};
@@ -74,7 +73,7 @@ mod plan {
     /// Literal bounds keep the test's size limits independent of the planner's constants.
     #[test]
     fn each_plan_keeps_its_sizes() {
-        for (shape, case) in [(I2_SHAPE, I2), (crate::ALL_WORDS_SHAPE, "all words")] {
+        for (shape, case) in [(I2_SHAPE, I2), (crate::ALL_WORDS_SHAPE, crate::ALL_WORDS)] {
             for seed in 0..64 {
                 let plan = TaskPlan::new(&shape, case, seed);
                 let at = format!("{case} seed {seed}");
@@ -94,12 +93,15 @@ mod plan {
                             RowPlan::Effect(to) => *to,
                         })
                         .collect();
+                    assert!(to.len() <= 2, "{at}: two effect rows at most");
                     let expected = &plan.expected.tasks[ordinal];
                     assert_eq!(expected.cancelled, task.cancelled, "{at}");
                     assert_eq!(expected.rows.len(), to.len(), "{at}");
                     for (row, (planned, &to)) in expected.rows.iter().zip(&to).enumerate() {
                         assert_eq!(planned.delivery, delivery(ordinal, row), "{at}");
                         assert_eq!(planned.kind, RowKind::Effect(destination(to)), "{at}");
+                        let named = ["mail", "tracker"].map(|name| DestinationId::new(name).ok());
+                        assert!(named.contains(&Some(destination(to))), "{at}");
                     }
                     to.sort_unstable();
                     to.dedup();
@@ -123,28 +125,28 @@ mod plan {
                     slots: (3, 2),
                     ..I2_SHAPE
                 },
-                "3..=2 in 2..=3",
+                "shape.slots 3..=2 outside 2..=3",
             ),
             (
                 Shape {
                     slots: (2, 65_536),
                     ..I2_SHAPE
                 },
-                "2..=65536 in 2..=3",
+                "shape.slots 2..=65536 outside 2..=3",
             ),
             (
                 Shape {
                     slots: (0, u64::MAX),
                     ..I2_SHAPE
                 },
-                "0..=18446744073709551615 in 2..=3",
+                "shape.slots 0..=18446744073709551615 outside 2..=3",
             ),
             (
                 Shape {
                     tasks: (1, 3),
                     ..I2_SHAPE
                 },
-                "1..=3 in 1..=2",
+                "shape.tasks 1..=3 outside 1..=2",
             ),
             (
                 Shape {
@@ -153,7 +155,7 @@ mod plan {
                     cancel: false,
                     ..I2_SHAPE
                 },
-                "0..=1 in 1..=4",
+                "shape.tasks 0..=1 outside 1..=4",
             ),
         ];
         for (shape, message) in shapes {
@@ -167,6 +169,32 @@ mod plan {
                 "{shape:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_shape_at_the_edge_of_the_sizes_is_planned() {
+        let pair = Shape {
+            tasks: (0, 0),
+            cancel: false,
+            ..I2_SHAPE
+        };
+        let plan = TaskPlan::new(&pair, I2, 0);
+        assert_eq!((plan.tasks.len(), plan.findings), (2, 0));
+        let four = Shape {
+            tasks: (4, 4),
+            goal_pair: false,
+            cancel: false,
+            ..I2_SHAPE
+        };
+        let rows = (0..64).map(|seed| {
+            let plan = TaskPlan::new(&four, I2, seed);
+            assert!(
+                plan.tasks.iter().all(|task| !task.rows.is_empty()),
+                "seed {seed}"
+            );
+            plan.tasks.iter().map(|task| task.rows.len()).sum::<usize>()
+        });
+        assert_eq!(rows.max(), Some(8));
     }
 
     #[test]
@@ -200,6 +228,7 @@ mod plan {
             }
             assert_eq!(orders.len(), usize::try_from(total).expect("small"));
         }
+        assert_eq!(tod_sim::roles::tasks::lehmer(1, 3), [1, 0, 2]);
     }
 
     /// The liveness phase once ended with the store clock on a stored lease expiry, and `end_operations`
@@ -251,11 +280,24 @@ mod witness {
 
     #[test]
     fn dev_seeds_reach_every_witness() {
-        let found = sweep(&crate::cases(), ORACLE_SEED, &WITNESSES, &[]);
+        let premises = [("end_work", "sim::i2::")];
+        let found = sweep(&crate::cases(), ORACLE_SEED, &WITNESSES, &premises);
         assert!(found.is_empty(), "{}", found.join("\n"));
         for case in crate::cases() {
             let report = (case.run)(ORACLE_SEED, Oracle::On);
-            assert!(!report.words.is_empty(), "{}: no word landed", case.name);
+            let inside = [
+                engine::NESTED_COMMIT,
+                engine::APPLIED_UNAVAILABLE,
+                engine::CRASH_AFTER_COMMIT,
+                engine::FAILED_STORE_READ,
+                engine::FAILED_ACK,
+            ];
+            let count = |name: &&str| report.witnesses.get(*name).copied().unwrap_or(0);
+            assert!(
+                inside.iter().any(|name| count(name) > 0),
+                "{}: no fault inside a verb",
+                case.name
+            );
         }
     }
 }
@@ -282,16 +324,14 @@ mod acceptance {
         use tod_sim::slot::Mark;
         use tod_sim::world::{Fixture, FixtureSource, World};
 
-        const ALL_WORDS: &str = "acceptance::p10::every_word_at_once_passes_the_whole_oracle";
-
         fn all_words(seed: u64, oracle: Oracle) -> Report {
-            run_shape(&crate::ALL_WORDS_SHAPE, ALL_WORDS, seed, oracle)
+            run_shape(&crate::ALL_WORDS_SHAPE, crate::ALL_WORDS, seed, oracle)
         }
 
         #[test]
         fn every_word_at_once_passes_the_whole_oracle() {
             let case = Case {
-                name: ALL_WORDS,
+                name: crate::ALL_WORDS,
                 invariant: 0,
                 run: all_words,
             };
@@ -633,13 +673,16 @@ mod acceptance {
                 let bare = clause
                     .split_once('(')
                     .map_or(*clause, |(_, rest)| rest.trim_end_matches(')'));
-                let lines: Vec<&str> = text
+                let rows = usize::from(clause.starts_with("end_intake")) + 1;
+                let label = |line: &&str| {
+                    let (_, rest) = line.trim_start().split_once(' ')?;
+                    Some(rest.split_once(": ")?.0 == bare)
+                };
+                let lines = text
                     .lines()
-                    .filter(|line| line.starts_with("  ") && !line.starts_with("  #"))
-                    .collect();
-                let (named, others): (Vec<&str>, Vec<&str>) = lines
-                    .iter()
-                    .partition(|line| line.contains(&format!(" {bare}: ")));
+                    .filter(|line| line.starts_with("  ") && !line.starts_with("  #"));
+                let (named, others): (Vec<&str>, Vec<&str>) =
+                    lines.partition(|line| label(line) == Some(true));
                 let replays = [
                     format!("replay: TOD_SEED={seed} cargo test -p tod-sim -- {path} --exact"),
                     format!(
@@ -648,12 +691,13 @@ mod acceptance {
                 ];
                 let holds = text.contains(&format!("failed at seed {seed}"))
                     && text.contains(&format!("failure: {clause}: "))
-                    && !named.is_empty()
+                    && named.len() == rows
                     && text.contains("words: crash,delay")
                     && replays.iter().all(|replay| text.contains(replay));
                 if id.as_deref() != Some(*clause) || !others.is_empty() || !holds {
                     found.push(format!(
-                        "{clause}: id {id:?}, other lines {others:?}\n{text}"
+                        "{clause}: id {id:?}, {} of {rows} lines, other lines {others:?}\n{text}",
+                        named.len()
                     ));
                 }
             }
