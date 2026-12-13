@@ -436,6 +436,17 @@ mod tests {
     }
 
     #[test]
+    fn the_call_codes_stand_apart_from_the_alert_codes() {
+        use crate::records::AlertKind;
+        let alerts = [AlertKind::StaleIntake, AlertKind::OldWork, AlertKind::Pause];
+        for call in [CallKind::Tool, CallKind::Question] {
+            for alert in alerts {
+                assert_ne!(call.code(), alert.code(), "{call:?} and {alert:?}");
+            }
+        }
+    }
+
+    #[test]
     fn the_bounds_hold_the_specified_values() {
         assert_eq!(
             LEASE_TERM_MS, 30_000,

@@ -138,7 +138,9 @@ impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotBuilt => f.write_str("the verb is not built"),
-            Self::Refused => f.write_str("the sandbox refused the call"),
+            Self::Refused => {
+                f.write_str("the sandbox refused the call or would refuse its command")
+            }
             Self::Denied(DenialKind::Read) => f.write_str("read denied"),
             Self::Denied(DenialKind::Publish) => f.write_str("publish denied"),
             Self::Denied(DenialKind::Oversight) => f.write_str("the change needs the owner"),

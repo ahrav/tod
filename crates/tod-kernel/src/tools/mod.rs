@@ -2,7 +2,7 @@ use tod_core::machines;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::compute::LiveInstance;
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
-use tod_core::ports::sandbox::{COMMAND_V1, ResourceHandle};
+use tod_core::ports::sandbox::{COMMAND_V1, ResourceHandle, Submitted};
 use tod_core::records::{
     CancelRule, ContentHash, CorrelationId, Key, Note, NoteId, Task, TaskId, TaskState, Timestamp,
     Trigger, Wait, WaitState,
@@ -112,17 +112,19 @@ impl Kernel {
             .ports
             .sandbox
             .submit(instance.instance, correlation, &request.input);
-        match submitted {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    PortErrorKind::Unavailable | PortErrorKind::Refused
-                ) =>
-            {
-                self.cancel_call(lease, correlation)?;
-                Err(sandbox_error(&error))
+        match submitted.map_err(|error| error.kind()) {
+            Ok(Submitted::New | Submitted::Duplicate) | Err(PortErrorKind::OutcomeUnknown) => {
+                Ok(correlation)
             }
-            _ => Ok(correlation),
+            Err(PortErrorKind::Unavailable) => {
+                self.cancel_call(lease, correlation)?;
+                Err(KernelError::Unavailable)
+            }
+            Err(PortErrorKind::Refused) => {
+                self.cancel_call(lease, correlation)?;
+                Err(KernelError::Refused)
+            }
+            Err(_) => Ok(correlation),
         }
     }
 
