@@ -1,0 +1,24 @@
+# What counts as liveness progress
+Area: Simulation rig
+
+This replaces the progress and clock rules in `28-the-two-phases-their-loop-and-the-four-constants-of-the-live.md`.
+A successful commit with at least one put changes a record version. A successful guard-only commit still spends
+a port call and counts as an applied commit, but does not start another liveness round. When a bound interrupts
+liveness, the report names the bound and says whether this round and the last completed round changed a record
+version. This applies to the phase budget, the run-wide port budget and the clock-and-entropy budget.
+
+During the fault phase the engine reserves room for the largest possible clock skew because a refill may draw
+a new offset. After the final refill it uses the actual slot offsets. It moves past reachable lease expiries
+and wait deadlines before deciding whether work remains. An open wait with an unreachable deadline fails as
+`not-live`; an unreachable lease expiry alone does not. A valid deadline near the upper limit of an identifier's
+timestamp can therefore release work on a run whose slots have no skew.
+
+For taskless runs, the planned bound remains a floor. The engine budgets eight calls per unacknowledged arrival
+at the phase boundary or later push, plus six calls for each time a source starts with or returns to a nonempty
+backlog. A separate wave can require a separate empty read before the pump returns. The engine takes the greater
+of the planned bound and this intake cost plus one: reaching the bound exactly stops the run. The run-wide cap
+still applies. Two deliveries on one source in separate waves can therefore use their full 28 calls.
+
+The first failure closes admission to both fallible and infallible port adapters. The clock and entropy wrappers
+share one atomic counter: each admitted call consumes one unit, and a recorded failure closes the counter.
+This keeps a resumed outer verb from consuming another entropy draw after a nested failure.

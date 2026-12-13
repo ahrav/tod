@@ -432,6 +432,7 @@ mod plan {
             lease: None,
         };
         let step = |waits| Verb::CommitStep {
+            then: tod_core::verbs::StepEnd::Continue,
             handled: Vec::new(),
             waits,
             destinations: Vec::new(),
@@ -937,6 +938,7 @@ mod acceptance {
                 lease: Some(lease.clone()),
             };
             let step = mark(Verb::CommitStep {
+                then: tod_core::verbs::StepEnd::Continue,
                 handled: vec![first_id],
                 waits: Vec::new(),
                 destinations: Vec::new(),

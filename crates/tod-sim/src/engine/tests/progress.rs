@@ -1,0 +1,189 @@
+use super::*;
+use crate::engine::STORE_START;
+use tod_core::ports::record_store::{Expect, Transaction};
+use tod_core::records::Key;
+
+fn wait_at(deadline: u64) -> Scenario {
+    scenario(
+        vec![vec![pump(), keeper(deadline - STORE_START.as_millis())]],
+        one_arrival(),
+    )
+}
+
+#[test]
+fn aligned_liveness_clock_reaches_the_last_mintable_millisecond() {
+    let deadline = (1 << 48) - 2;
+    let report = run(wait_at(deadline), CASE, 0, Oracle::Off);
+    passed(&report);
+    assert_eq!(clock_moves(&report).last(), Some(&(deadline + 1)));
+}
+
+#[test]
+fn unreachable_open_wait_fails_with_its_deadline() {
+    for oracle in [Oracle::On, Oracle::Off] {
+        let report = run(wait_at(u64::MAX), CASE, 0, oracle);
+        let failure = report
+            .failure
+            .expect("an unreachable open wait held work back");
+        assert_eq!(failure.id, FailureId::NotLive);
+        assert!(failure.detail.contains(&format!("{} ms", u64::MAX)));
+        assert_eq!(failure.detail.contains("end_waits"), oracle == Oracle::On);
+    }
+}
+
+/// The role leaves one wait `Open` at the deadline `u64::MAX`, which the store clock cannot pass.
+fn keeper_at_the_end_of_time(registered: Arc<Mutex<Option<bool>>>) -> Box<dyn Role> {
+    holder(move |ctx, _, lease| {
+        if hold(&registered, "registered").is_some() {
+            return None;
+        }
+        let mut request = wait_request(ctx);
+        request.deadline = tod_core::records::Timestamp::from_millis(u64::MAX);
+        let verb = Verb::RegisterWait(correlation());
+        let result = ctx.call(verb, Some(&lease), |kernel| {
+            kernel.register_wait(&lease, request)
+        });
+        *hold(&registered, "registered") = Some(result.is_ok());
+        Some(taken(result.map(|_| ())))
+    })
+}
+
+fn alone(role: Box<dyn Role>) -> Scenario {
+    Scenario {
+        profile: Profile {
+            drawn_crashes: false,
+            ..profile(&[])
+        },
+        ..scenario(vec![vec![pump(), role]], one_arrival())
+    }
+}
+
+/// An `Open` wait at `u64::MAX` ends the liveness phase with `not-live` and its deadline, with the oracle off
+/// and on. With `Oracle::On`, the failure detail also includes `end_waits`.
+#[test]
+fn a_wait_whose_deadline_no_clock_can_reach_ends_the_liveness_phase_as_not_live() {
+    for oracle in [Oracle::Off, Oracle::On] {
+        let registered = Arc::new(Mutex::new(None));
+        let role = keeper_at_the_end_of_time(Arc::clone(&registered));
+        let report = run(alone(role), CASE, 0, oracle);
+        assert_eq!(
+            *hold(&registered, "registered"),
+            Some(true),
+            "{oracle:?}: the kernel stores the wait"
+        );
+        let at = format!("{oracle:?}: {}", report.line());
+        let failure = report.failure.as_ref().expect(&at);
+        assert_eq!(failure.id, FailureId::NotLive, "{at}: {}", failure.detail);
+        assert!(
+            failure.detail.contains(&format!("{} ms", u64::MAX)),
+            "{at}: {}",
+            failure.detail
+        );
+        let expiry = STORE_START.as_millis() + tod_core::verbs::LEASE_TERM_MS;
+        assert_eq!(clock_moves(&report), [expiry + 1], "{at}");
+        if oracle == Oracle::On {
+            assert!(
+                failure.detail.contains("end_waits"),
+                "{at}: {}",
+                failure.detail
+            );
+        }
+    }
+}
+
+fn stretcher_to_the_end_of_time(stretched: Arc<Mutex<bool>>) -> Box<dyn Role> {
+    holder(move |ctx, _, lease| {
+        if *hold(&stretched, "stretched") {
+            return None;
+        }
+        let store = ctx.world().host().record_store();
+        let row = store.get(&Key::Task(lease.task)).expect("a read");
+        let row = row.expect("the claimed task");
+        let tod_core::ports::record_store::Record::Task(task) = row.record() else {
+            panic!("a task record: {:?}", row.record());
+        };
+        let far = tod_core::records::Task {
+            lease_expires_at: Some(tod_core::records::Timestamp::from_millis(u64::MAX)),
+            ..task.clone()
+        };
+        let put = Transaction::new().put(
+            tod_core::ports::record_store::Record::Task(far),
+            Expect::Version(row.version()),
+        );
+        store.commit(put).expect("the host handle's put applies");
+        *hold(&stretched, "stretched") = true;
+        None
+    })
+}
+
+/// In both oracle modes, the liveness phase treats a lone `u64::MAX` lease expiry as quiet: the clock makes no
+/// move and the run passes.
+#[test]
+fn a_lease_expiry_that_no_clock_can_reach_alone_ends_the_liveness_phase_as_quiet() {
+    for oracle in [Oracle::Off, Oracle::On] {
+        let stretched = Arc::new(Mutex::new(false));
+        let role = stretcher_to_the_end_of_time(Arc::clone(&stretched));
+        let report = run(alone(role), CASE, 0, oracle);
+        assert!(
+            *hold(&stretched, "stretched"),
+            "{oracle:?}: the store holds the far expiry"
+        );
+        passed(&report);
+        assert_eq!(
+            clock_moves(&report),
+            Vec::<u64>::new(),
+            "{oracle:?}: {}",
+            report.line()
+        );
+    }
+}
+
+fn guard_only_rounds(did: Did) -> Report {
+    let (hooks, cell) = run_handle();
+    let role = script(move |ctx| {
+        if ctx.phase() == Phase::Fault {
+            return Ok(Did::Idle);
+        }
+        let key = Key::SourceCursor(source(0));
+        let row = ctx
+            .world()
+            .host()
+            .record_store()
+            .get(&key)
+            .unwrap()
+            .unwrap();
+        let txn = Transaction::new().check(key, Expect::Version(row.version()));
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        ports.record_store.commit(txn).unwrap();
+        Ok(did)
+    });
+    execute(
+        scenario(vec![vec![role]], vec![]),
+        CASE,
+        0,
+        Oracle::Off,
+        hooks,
+    )
+    .0
+}
+
+#[test]
+fn successful_guard_only_commit_does_not_start_another_round() {
+    let report = guard_only_rounds(Did::Idle);
+    passed(&report);
+    assert_eq!(report.liveness_calls, 1);
+}
+
+#[test]
+fn successful_guard_only_commits_do_not_report_version_progress_at_bound() {
+    let report = guard_only_rounds(Did::Acted);
+    let failure = report.failure.expect("the role never idles");
+    assert_eq!(failure.id, FailureId::LivenessBound);
+    assert!(
+        failure
+            .detail
+            .contains("round in progress changed a record version: no"),
+        "{}",
+        failure.detail
+    );
+}

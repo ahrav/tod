@@ -7,7 +7,7 @@ at the run's end. The engine's counters stand in `engine::witness`:
 
 | Counter | Counted where |
 |---|---|
-| `row1.stored` | a commit that applied and moved a source's stored cursor position |
+| `row1.stored` | a commit that applied and moved a source's stored cursor position to a position at or before the source's last push |
 | `row1.acked` | an acknowledgement that applied and moved the source's acknowledged position |
 | `row2` | the first applied commit of a `commit_step` whose puts hold a wait its mark names, or an operation where its mark names a destination; a mark alone shows what the step asked, the puts show what the commit carried |
 | `row7` | an applied commit of an `intake` that puts events while the store holds no task |

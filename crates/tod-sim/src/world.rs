@@ -5,13 +5,15 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
-    Expect, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
+    Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
+    Versioned,
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DeliveryKey, DestinationId, Position, Scope, ScopeId,
-    SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Timestamp, WorkerId,
+    Authority, Budget, CompartmentId, Cost, DeliveryId, DeliveryKey, DestinationId, Event, Key,
+    Position, Scope, ScopeId, SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Task,
+    TaskId, Timestamp, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
@@ -96,6 +98,8 @@ impl Engine for Watch {
 const NAMES: &str = "the world's names";
 
 pub struct World {
+    #[cfg(test)]
+    pub(crate) snapshot_builds: Option<Arc<std::sync::atomic::AtomicU64>>,
     host: InMemoryPorts,
     fixture: Fixture,
     subjects: Vec<SubjectId>,
@@ -179,6 +183,8 @@ impl World {
             destinations: fixture.destinations.iter().cloned().collect(),
         };
         Self {
+            #[cfg(test)]
+            snapshot_builds: None,
             host,
             fixture,
             subjects,
@@ -196,6 +202,63 @@ impl World {
 
     pub const fn fixture(&self) -> &Fixture {
         &self.fixture
+    }
+
+    pub(crate) fn read(&self, key: &Key) -> Option<Record> {
+        stored(self.host.record_store().get(key)).map(Versioned::into_record)
+    }
+
+    pub(crate) fn task(&self, id: TaskId) -> Option<Task> {
+        match self.read(&Key::Task(id))? {
+            Record::Task(task) => Some(task),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn unique_event(&self, delivery: &DeliveryId) -> Option<Event> {
+        let entry = IndexEntry::Delivery(delivery.clone());
+        let two = PageLimit::new(2).expect("two fits in one page");
+        let mut matches = stored(self.host.record_store().records_with(&entry, None, two));
+        if matches.len() != 1 {
+            return None;
+        }
+        match matches.pop()?.into_record() {
+            Record::Event(event) if event.correlation_id.is_none() => Some(event),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn task_operations(&self, task: TaskId) -> Vec<tod_core::records::Operation> {
+        let entry = IndexEntry::OperationTask(task);
+        let mut operations = Vec::new();
+        let mut after = None;
+        loop {
+            let page = stored(self.host.record_store().records_with(
+                &entry,
+                after.as_ref(),
+                PageLimit::MAX,
+            ));
+            let last_page = page.len() < PageLimit::MAX.get();
+            after = page.last().map(|row| row.record().key());
+            operations.extend(page.into_iter().filter_map(|row| match row.into_record() {
+                Record::Operation(operation) => Some(operation),
+                _ => None,
+            }));
+            if last_page {
+                return operations;
+            }
+        }
+    }
+
+    pub(crate) fn holds_write(&self, operation: &tod_core::records::Operation) -> bool {
+        let to = &operation.destination;
+        hold(&self.names, NAMES).destinations.contains(to)
+            && self
+                .host
+                .destination()
+                .writes(to)
+                .iter()
+                .any(|write| write.operation_id() == operation.id)
     }
 
     /// The subject that the fixture minted at `ordinal`, counting from 0.
@@ -225,6 +288,22 @@ impl World {
     pub fn pushed(&self) -> usize {
         let pushes = hold(&self.pushes, "the world's pushes");
         pushes.values().map(Vec::len).sum()
+    }
+
+    pub(crate) fn pushed_on(&self, source: &SourceId) -> usize {
+        hold(&self.pushes, "the world's pushes")
+            .get(source)
+            .map_or(0, Vec::len)
+    }
+
+    pub(crate) fn needs_pump(&self, source: &SourceId) -> bool {
+        let position = match self.read(&Key::SourceCursor(source.clone())) {
+            Some(Record::SourceCursor(cursor)) if cursor.last_failure.is_some() => return true,
+            Some(Record::SourceCursor(cursor)) => cursor.position,
+            _ => Position::START,
+        };
+        self.pushed_on(source) > length(source, position)
+            || self.host.intake().acked(source) < position
     }
 
     /// Fills `slot` with a fresh worker whose clock stands `offset` milliseconds from the store clock, and whose
@@ -305,6 +384,10 @@ impl World {
     /// `snapshot` panics if a cursor's position or the intake's `acked` value exceeds `usize::MAX`, which is
     /// `u32::MAX` on a 32-bit target, naming the source and the ordinal.
     pub fn snapshot(&self) -> Snapshot {
+        #[cfg(test)]
+        if let Some(builds) = &self.snapshot_builds {
+            builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let store = self.host.record_store();
         let at = self.store_time();
         let kinds = RecordKind::ALL.into_iter();
@@ -1078,6 +1161,7 @@ mod tests {
         let lease =
             tod_core::verbs::Lease::new(task, tod_core::records::FencingToken::INITIAL, START);
         let step = Verb::CommitStep {
+            then: tod_core::verbs::StepEnd::Continue,
             handled: Vec::new(),
             waits: Vec::new(),
             destinations: vec![to(0)],

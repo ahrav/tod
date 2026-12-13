@@ -10,7 +10,7 @@ use tod_core::verbs::{HealthState, IntakeHealth};
 
 use super::{
     CASE, Hooks, KIND_PUSH, Point, arrival, arrivals, clock_moves, correlation, evaluate, execute,
-    fixture, holder, one_arrival, panicking, passed, profile, pump, pumps, registering, run,
+    fixture, holder, nesting, one_arrival, passed, profile, pump, pumps, registering, run,
     scenario, script, source, taken, to, violation, witness,
 };
 use crate::faults::Profile;
@@ -19,6 +19,18 @@ use crate::report::{Failure, FailureId, Oracle, Report, Word};
 use crate::roles::{Did, Role};
 use crate::scenarios::{Push, Scenario};
 use crate::slot::Phase;
+
+fn panicking() -> Scenario {
+    nesting(
+        |inside| {
+            if inside {
+                std::panic::panic_any(String::from("the nested step's own panic"));
+            }
+            Ok(Did::Idle)
+        },
+        || {},
+    )
+}
 
 fn calm(scenario: Scenario) -> Scenario {
     Scenario {
@@ -38,7 +50,7 @@ fn the_fixture_and_each_applied_commit_and_acknowledgement_take_one_snapshot_eac
         let changes = Arc::new(AtomicU64::new(0));
         let count = Arc::clone(&changes);
         let hooks = Hooks {
-            built: Some(Arc::clone(&built)),
+            judged: Some(Arc::clone(&built)),
             watch: Some(Box::new(move |_, call: &Call, outcome, _| {
                 let done = *outcome == Outcome::Done;
                 let change = match call.method {
