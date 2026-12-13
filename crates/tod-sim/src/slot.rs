@@ -125,9 +125,16 @@ impl SlotContext {
         use Verb as V;
         let fenced = match verb {
             V::IntakeHealth(_) => panic!("intake_health goes through probe"),
-            V::CommitStep { .. } | V::RegisterWait(_) => true,
-            V::Dispatch(_) | V::RequestEffect(_) => true,
-            _ => false,
+            V::CommitStep { .. } | V::RegisterWait(_) | V::RequestEffect(_) | V::Dispatch(_) => {
+                true
+            }
+            V::Intake(_)
+            | V::Bind(_)
+            | V::Claim(_)
+            | V::SettleWait(..)
+            | V::RecordReceipt(_)
+            | V::Reconcile(_)
+            | V::CancelTask(_) => false,
         };
         assert!(fenced == lease.is_some(), "a lease marks a fenced verb");
         let engine = &self.shared.engine;

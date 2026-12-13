@@ -263,20 +263,20 @@ mod tests {
     /// The slot's stream gives the pick's draw, then the batch's draw below the range's length.
     #[test]
     fn the_batch_is_the_range_start_plus_one_draw_below_the_range_length() {
+        let mut draws = Vec::new();
         for (batch, length) in [(1..=2, 2), (2..=4, 3), (1..=1000, 1000)] {
             let reference = InMemoryEntropy::new(u64::from(A.0));
             let _ = below(&reference, 1);
-            let drawn = *batch.start() + usize::try_from(below(&reference, length)).expect("fits");
+            let draw = below(&reference, length);
+            draws.push(draw);
+            let drawn = *batch.start() + usize::try_from(draw).expect("fits");
             let (stored, values) = stored_after_one_step(batch);
             assert_eq!(stored, drawn.min(5), "five deliveries stand at the source");
             assert_eq!(values, [1 << 32, u64::try_from(drawn).expect("fits")]);
         }
-        let reference = InMemoryEntropy::new(u64::from(A.0));
-        let _ = below(&reference, 1);
-        let ends: Vec<u64> = [2, 3].map(|length| below(&reference, length)).to_vec();
         assert!(
-            ends.iter().any(|&draw| draw > 0),
-            "the cases above tell the range's end from its start: {ends:?}"
+            draws[..2].iter().any(|&draw| draw > 0),
+            "the draws the first two cases used tell the range's end from its start: {draws:?}"
         );
     }
 

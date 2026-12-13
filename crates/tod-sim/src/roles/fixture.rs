@@ -55,22 +55,37 @@ pub(crate) fn another(
     (PlannedTask::new(vec![row], false), task)
 }
 
-pub(crate) fn step_and_dispatch(rig: &Rig, slot: &mut SlotContext, task: TaskId) -> OperationState {
-    step_and_dispatch_to(rig, slot, task, 0)
+pub(crate) fn step_and_dispatch(
+    rig: &Rig,
+    slot: &mut SlotContext,
+    task: TaskId,
+    delivery: &DeliveryId,
+) -> OperationState {
+    step_and_dispatch_to(rig, slot, task, delivery, 0)
 }
 
+/// Steps `task` over the one pending event of the planned row's `delivery` bound to it, with one intent at
+/// destination `ordinal`, and returns the intent's operation id.
 pub(crate) fn step_to(
     rig: &Rig,
     slot: &mut SlotContext,
     task: TaskId,
+    delivery: &DeliveryId,
     ordinal: usize,
 ) -> OperationId {
     let snapshot = rig.shared.world.snapshot();
-    let mut events = snapshot.events();
     let unhandled = |event: &&tod_core::records::Event| {
-        event.task == Some(task) && event.status == tod_core::records::EventStatus::Pending
+        event.delivery_id == *delivery
+            && event.task == Some(task)
+            && event.status == tod_core::records::EventStatus::Pending
     };
-    let event = events.find(unhandled).expect("an event").id;
+    let matches: Vec<_> = snapshot.events().filter(unhandled).collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "one pending event of the row's delivery is bound to the task"
+    );
+    let event = matches[0].id;
     let request = EffectRequest::new(
         EffectKind::new("send").expect("a label"),
         to(ordinal),
@@ -92,9 +107,10 @@ pub(crate) fn step_and_dispatch_to(
     rig: &Rig,
     slot: &mut SlotContext,
     task: TaskId,
+    delivery: &DeliveryId,
     ordinal: usize,
 ) -> OperationState {
-    let operation = step_to(rig, slot, task, ordinal);
+    let operation = step_to(rig, slot, task, delivery, ordinal);
     let sent = fenced(slot, Verb::Dispatch(operation), |kernel, lease| {
         kernel.dispatch(lease, operation)
     });
@@ -143,4 +159,24 @@ pub(crate) fn before_calls(rig: &Rig, slot: crate::ports::SlotId) -> u32 {
 pub(crate) fn marks(seen: &[Seen]) -> Vec<Seen> {
     let mark = |entry: &&Seen| matches!(entry, Seen::Start(..) | Seen::End(..));
     seen.iter().filter(mark).cloned().collect()
+}
+
+/// The operation of `task` at destination `ordinal`, with whether that destination holds its write and how
+/// many of the destination's sends carry its id.
+pub(crate) fn held_and_sent(
+    snapshot: &tod_core::predicates::Snapshot,
+    task: TaskId,
+    ordinal: usize,
+) -> (OperationId, bool, usize) {
+    let mine =
+        |held: &&tod_core::records::Operation| held.task == task && held.destination == to(ordinal);
+    let id = snapshot
+        .operations()
+        .find(mine)
+        .expect("the task's operation")
+        .id;
+    let log = &snapshot.destinations()[&to(ordinal)];
+    let written = log.writes.iter().any(|write| write.operation == id);
+    let sent = log.sends.iter().filter(|sent| **sent == id).count();
+    (id, written, sent)
 }

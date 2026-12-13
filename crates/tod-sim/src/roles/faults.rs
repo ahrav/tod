@@ -12,8 +12,8 @@ use tod_kernel::KernelError;
 use crate::ports::scripted::Seen;
 use crate::ports::{Grant, Method, Verb};
 use crate::roles::fixture::{
-    always, another, before_calls, claims, marks, past, planned, send_request, starts,
-    step_and_dispatch, step_and_dispatch_to,
+    always, another, before_calls, claims, held_and_sent, marks, past, planned, send_request,
+    starts, step_and_dispatch, step_and_dispatch_to,
 };
 use crate::roles::intake::PUMP;
 use crate::roles::{CLAIM, Did, Role, RowState, claim, fenced, finish, rows};
@@ -26,7 +26,7 @@ pub(crate) fn grant_delivery(target: &Rig, grant: Grant) {
     assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
     let start = reference.engine.seen().len();
     assert_eq!(
-        step_and_dispatch(&reference, &mut slot, task),
+        step_and_dispatch(&reference, &mut slot, task, &work.tasks[0].rows[0].delivery),
         OperationState::Confirmed
     );
     let seen = reference.engine.seen();
@@ -50,7 +50,7 @@ pub(crate) fn grant_delivery(target: &Rig, grant: Grant) {
 }
 
 #[test]
-fn a_task_whose_only_open_row_is_unknown_with_no_write_is_not_claimed() {
+fn a_task_whose_only_open_row_is_unknown_with_no_write_is_not_claimed_until_a_write_lands() {
     let rig = rig();
     let mut slot = rig.slot(A, 0);
     let (work, _) = planned(&rig, &mut slot);
@@ -59,14 +59,14 @@ fn a_task_whose_only_open_row_is_unknown_with_no_write_is_not_claimed() {
     let expiry = slot.lease().expect("a lease").expires_at;
     grant_delivery(&rig, Grant::FailBefore);
     assert_eq!(
-        step_and_dispatch(&rig, &mut slot, task),
+        step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0].delivery),
         OperationState::Unknown
     );
     let snapshot = rig.shared.world.snapshot();
-    let log = &snapshot.destinations()[&to(0)];
+    let (_, written, sent) = held_and_sent(&snapshot, task, 0);
     assert!(
-        log.writes.is_empty() && log.sends.len() == 1,
-        "a dropped request"
+        !written && sent == 1,
+        "a dropped request: one send of the operation and no write"
     );
     assert_eq!(
         finish(&mut slot, &work),
@@ -91,6 +91,31 @@ fn a_task_whose_only_open_row_is_unknown_with_no_write_is_not_claimed() {
     let finishes =
         |verb: &Verb| matches!(verb, Verb::CommitStep { handled, .. } if handled.is_empty());
     assert_eq!(starts(&rig, A, finishes), 0);
+    let (id, ..) = held_and_sent(&snapshot, task, 0);
+    let operation = snapshot.operation(id).expect("the operation").clone();
+    let destination = rig.shared.world.host().destination();
+    tod_core::ports::destination::Destination::deliver(destination, &operation, b"x")
+        .expect("a held write lands at the destination");
+    assert_eq!(
+        claim(&mut other, &work),
+        Ok(Did::Acted),
+        "a held write makes the set-aside task a candidate again"
+    );
+    assert_eq!(other.lease().map(|lease| lease.task), Some(task));
+    let confirmed = other.call(Verb::Reconcile(id), None, |kernel| kernel.reconcile(id));
+    assert_eq!(
+        confirmed,
+        Ok(OperationState::Confirmed),
+        "a lookup finds the held write"
+    );
+    assert_eq!(finish(&mut other, &work), Ok(Did::Acted));
+    let done = rig
+        .shared
+        .world
+        .snapshot()
+        .task(task)
+        .map(|held| held.state);
+    assert_eq!(done, Some(TaskState::Done));
 }
 
 #[test]
@@ -113,7 +138,7 @@ fn a_slot_that_set_a_blocked_task_aside_claims_other_work() {
     assert_eq!(rig.decisions(), [(A, CLAIM, 1 << 32)]);
     grant_delivery(&rig, Grant::FailBefore);
     assert_eq!(
-        step_and_dispatch(&rig, &mut slot, blocked),
+        step_and_dispatch(&rig, &mut slot, blocked, &first.tasks[0].rows[0].delivery),
         OperationState::Unknown
     );
     assert_eq!(finish(&mut slot, &work), Ok(Did::Acted));
@@ -135,16 +160,15 @@ fn an_unknown_operation_with_a_write_held_leaves_its_task_claimable() {
     claim(&mut slot, &work).expect("a claim");
     grant_delivery(&rig, Grant::ApplyAndFail);
     assert_eq!(
-        step_and_dispatch(&rig, &mut slot, task),
+        step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0].delivery),
         OperationState::Unknown
     );
     let snapshot = rig.shared.world.snapshot();
-    assert_eq!(
-        snapshot.destinations()[&to(0)].writes.len(),
-        1,
-        "a lost answer"
+    let (operation, written, sent) = held_and_sent(&snapshot, task, 0);
+    assert!(
+        written && sent == 1,
+        "a lost answer: the operation's write is held"
     );
-    let operation = snapshot.operations().next().expect("the operation").id;
     let again = fenced(&mut slot, Verb::Dispatch(operation), |kernel, lease| {
         kernel.dispatch(lease, operation)
     });
@@ -185,6 +209,88 @@ fn an_unavailable_answer_keeps_the_lease_value() {
     assert!(slot.lease().is_some());
 }
 
+/// The offset, among slot `A`'s port calls behind the entry of the reference rig's record that `run` returns,
+/// of the first commit; `run` sets up the reference rig and runs the verb.
+fn commit_offset(run: impl FnOnce(&Rig, &mut crate::slot::SlotContext) -> usize) -> u32 {
+    let reference = rig();
+    let mut slot = reference.slot(A, 0);
+    let start = run(&reference, &mut slot);
+    let seen = reference.engine.seen();
+    let calls = seen[start..].iter().filter_map(|entry| match entry {
+        Seen::Before(A, call) => Some(call.method),
+        _ => None,
+    });
+    let offset = calls
+        .collect::<Vec<_>>()
+        .iter()
+        .position(|method| *method == Method::Commit);
+    u32::try_from(offset.expect("the verb commits")).expect("a small count")
+}
+
+/// A claim's commit and an intake's commit each apply under an apply-and-fail grant and answer `Unavailable`.
+/// The slot keeps no lease value from the claim, the store holds the claim's lease and the intake's events,
+/// and since the applied commits moved the state, neither attempt is held in the memory.
+#[test]
+fn a_claim_and_an_intake_whose_commits_applied_answer_unavailable() {
+    let rig = rig();
+    let mut slot = rig.slot(A, 0);
+    let (work, task) = planned(&rig, &mut slot);
+    let claim_at = commit_offset(|reference, slot| {
+        let (work, _) = planned(reference, slot);
+        let start = reference.engine.seen().len();
+        claim(slot, &work).expect("a claim");
+        start
+    });
+    rig.engine
+        .grant(A, before_calls(&rig, A) + claim_at, Grant::ApplyAndFail);
+    assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
+    assert!(
+        slot.lease().is_none(),
+        "an Unavailable claim gives no lease value"
+    );
+    let held = rig
+        .shared
+        .world
+        .snapshot()
+        .task(task)
+        .cloned()
+        .expect("the task");
+    assert_eq!(
+        held.lease_holder,
+        Some(slot.worker()),
+        "the claim's commit applied"
+    );
+    assert!(
+        !slot.tried(crate::slot::Attempt("claim", 0, 0)),
+        "the applied commit moved the state"
+    );
+    let intake_at = commit_offset(|reference, slot| {
+        reference.shared.world.push(0, arrival("k9"));
+        let start = reference.engine.seen().len();
+        let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        taken.expect("an intake");
+        start
+    });
+    rig.shared.world.push(0, arrival("k9"));
+    rig.engine
+        .grant(A, before_calls(&rig, A) + intake_at, Grant::ApplyAndFail);
+    let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+        kernel.intake(&source(0), 1)
+    });
+    assert_eq!(taken.map(|_| ()), Err(KernelError::Unavailable));
+    let stored = rig.shared.world.snapshot();
+    let keys = stored
+        .events()
+        .map(|event| event.delivery_id.key().as_str().to_owned());
+    assert!(
+        keys.collect::<Vec<_>>().contains(&"k9".to_owned()),
+        "the intake's commit applied"
+    );
+    assert!(rig.engine.unused().is_empty(), "both grants were used");
+}
+
 #[test]
 fn a_task_with_a_passed_row_and_an_open_row_stays_claimable_by_its_first_row() {
     let rig = rig();
@@ -197,7 +303,7 @@ fn a_task_with_a_passed_row_and_an_open_row_stays_claimable_by_its_first_row() {
     claim(&mut first, &work).expect("a claim");
     grant_delivery(&rig, Grant::FailBefore);
     assert_eq!(
-        step_and_dispatch(&rig, &mut first, task),
+        step_and_dispatch(&rig, &mut first, task, &one.tasks[0].rows[0].delivery),
         OperationState::Unknown
     );
     let snapshot = rig.shared.world.snapshot();
@@ -237,7 +343,7 @@ fn a_two_row_task_whose_open_row_is_passed_is_set_aside_and_not_claimed() {
     claim(&mut first, &work).expect("a claim");
     let expiry = first.lease().expect("a lease").expires_at;
     assert_eq!(
-        step_and_dispatch(&rig, &mut first, task),
+        step_and_dispatch(&rig, &mut first, task, &one.tasks[0].rows[0].delivery),
         OperationState::Confirmed
     );
     let snapshot = rig.shared.world.snapshot();
@@ -254,7 +360,7 @@ fn a_two_row_task_whose_open_row_is_passed_is_set_aside_and_not_claimed() {
     assert!(first.lease().is_some());
     grant_delivery(&rig, Grant::FailBefore);
     assert_eq!(
-        step_and_dispatch_to(&rig, &mut first, task, 1),
+        step_and_dispatch_to(&rig, &mut first, task, &work.tasks[0].rows[1].delivery, 1),
         OperationState::Unknown
     );
     let snapshot = rig.shared.world.snapshot();
@@ -287,12 +393,24 @@ fn a_row_reads_the_held_write_of_its_own_destination() {
     claim(&mut slot, &work).expect("a claim");
     grant_delivery(&rig, Grant::ApplyAndFail);
     assert_eq!(
-        step_and_dispatch_to(&rig, &mut slot, task, 1),
+        step_and_dispatch_to(&rig, &mut slot, task, &work.tasks[0].rows[0].delivery, 1),
         OperationState::Unknown
     );
     let snapshot = rig.shared.world.snapshot();
-    let writes = [0, 1].map(|ordinal| snapshot.destinations()[&to(ordinal)].writes.len());
-    assert_eq!(writes, [0, 1], "the second destination holds the write");
+    let (operation, written, sent) = held_and_sent(&snapshot, task, 1);
+    assert!(
+        written && sent == 1,
+        "the second destination holds the operation's write"
+    );
+    let first = &snapshot.destinations()[&to(0)];
+    let elsewhere = first
+        .writes
+        .iter()
+        .any(|write| write.operation == operation);
+    assert!(
+        !elsewhere && !first.sends.contains(&operation),
+        "the first destination holds none"
+    );
     let held = snapshot.task(task).expect("the task");
     assert_eq!(rows(&snapshot, held, &work.tasks[0]), [RowState::Open]);
 }
@@ -305,7 +423,7 @@ fn a_finish_answered_unavailable_is_held_until_the_state_moves() {
     let (work, task) = planned(&rig, &mut slot);
     claim(&mut slot, &work).expect("a claim");
     assert_eq!(
-        step_and_dispatch(&rig, &mut slot, task),
+        step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0].delivery),
         OperationState::Confirmed
     );
     rig.engine
@@ -340,7 +458,7 @@ fn a_finish_that_applied_and_answered_unavailable_is_set_aside_at_the_next_step(
         let (work, task) = planned(&rig, &mut slot);
         claim(&mut slot, &work).expect("a claim");
         assert_eq!(
-            step_and_dispatch(&rig, &mut slot, task),
+            step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0].delivery),
             OperationState::Confirmed
         );
         (rig, slot, work, task)

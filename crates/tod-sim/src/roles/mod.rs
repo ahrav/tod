@@ -207,6 +207,12 @@ fn claimable(ctx: &SlotContext, snapshot: &Snapshot, task: &Task, planned: &Plan
     work && !(live && task.lease_holder == Some(ctx.worker()))
 }
 
+/// The claim's caller reads the state moved where the stored task is `Done` or `Cancelled`, the two states
+/// from which the reference kernel's claim refuses; an absent task and every other state read as not moved.
+pub const fn moved(state: Option<TaskState>) -> bool {
+    matches!(state, Some(TaskState::Done | TaskState::Cancelled))
+}
+
 /// A slot with no lease value claims one planned task, drawn among the candidates in plan order. It accepts
 /// every classified result of the claim.
 ///
@@ -237,11 +243,11 @@ pub fn claim(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure>
                 ctx.keep_lease(lease);
                 Ok(None)
             }
-            Err(error) => {
+            Err(error @ KernelError::IllegalTransition) => {
                 let state = ctx.world().snapshot().task(task).map(|held| held.state);
-                let moved = matches!(state, Some(TaskState::Done | TaskState::Cancelled));
-                classify(&error, moved).map(Some)
+                classify(&error, moved(state)).map(Some)
             }
+            Err(error) => classify(&error, false).map(Some),
         }
     })
 }
@@ -323,6 +329,66 @@ mod tests {
     use crate::world::testing::{A, B, Rig, START, arrival, put_again, rig, source, to};
 
     #[test]
+    fn a_claim_reads_its_task_moved_where_it_is_done_or_cancelled() {
+        use TaskState::{Cancelled, Done, Pending, Running, Waiting};
+        let table = [
+            (None, false),
+            (Some(Pending), false),
+            (Some(Running), false),
+            (Some(Waiting), false),
+            (Some(Done), true),
+            (Some(Cancelled), true),
+        ];
+        for (state, moved) in table {
+            assert_eq!(super::moved(state), moved, "{state:?}");
+        }
+    }
+
+    /// The claim's decision record stands ahead of its verb's start mark, with no port call between, and names
+    /// the chosen task's plan ordinal: the plan lists the tasks against the order of their keys, so a record
+    /// that read the key order would name the other task.
+    #[test]
+    fn a_claim_s_decision_stands_ahead_of_its_start_mark_and_names_the_plan_ordinal() {
+        let rig = rig();
+        let mut binder = rig.slot(A, 0);
+        let (first, one) = another(&rig, &mut binder, "k1", 0);
+        let (second, two) = another(&rig, &mut binder, "k2", 1);
+        let (plan, ids) = if one > two {
+            (vec![first, second], [one, two])
+        } else {
+            (vec![second, first], [two, one])
+        };
+        assert!(ids[0] > ids[1], "the plan order runs against the key order");
+        let work = ExpectedWork::new(plan);
+        let stamps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (sink, engine) = (
+            std::sync::Arc::clone(&stamps),
+            std::sync::Arc::clone(&rig.engine),
+        );
+        let mut shared = rig.shared.clone();
+        shared.decide = std::sync::Arc::new(move |slot, kind, value| {
+            let at = engine.seen().len();
+            crate::ports::hold(&sink, "stamps").push((slot, kind, value, at));
+        });
+        let mut claimer = SlotContext::new(B, shared, InMemoryEntropy::new(3), 0);
+        assert_eq!(claim(&mut claimer, &work), Ok(Did::Acted));
+        let stamped = crate::ports::hold(&stamps, "stamps").clone();
+        let [(slot, kind, value, at)] = stamped.as_slice() else {
+            panic!("one decision: {stamped:?}");
+        };
+        assert_eq!((*slot, *kind, *value >> 32), (B, super::CLAIM, 2));
+        let ordinal = usize::try_from(*value & 0xffff_ffff).expect("a small ordinal");
+        let task = ids[ordinal];
+        assert_eq!(claimer.lease().map(|lease| lease.task), Some(task));
+        let seen = rig.engine.seen();
+        assert!(
+            matches!(&seen[*at], Seen::Start(B, Verb::Claim(claimed), None) if *claimed == task),
+            "the next entry behind the decision is the claim's start mark: {:?}",
+            seen[*at]
+        );
+    }
+
+    #[test]
     fn a_task_with_only_an_unknown_unwritten_operation_is_set_aside() {
         use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
 
@@ -331,7 +397,7 @@ mod tests {
         let (work, task) = planned(&rig, &mut slot);
         assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
         let expiry = slot.lease().expect("a claimed task").expires_at;
-        let id = super::fixture::step_to(&rig, &mut slot, task, 0);
+        let id = super::fixture::step_to(&rig, &mut slot, task, &work.tasks[0].rows[0].delivery, 0);
         let snapshot = rig.shared.world.snapshot();
         let mut operation = snapshot.operation(id).expect("the intent").clone();
         operation.state = OperationState::Unknown;
@@ -415,7 +481,7 @@ mod tests {
         claim(&mut slot, &work).expect("a claim");
         assert_eq!(finish(&mut slot, &work), Ok(Did::Idle), "the row is open");
         assert_eq!(
-            step_and_dispatch(&rig, &mut slot, task),
+            step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0].delivery),
             OperationState::Confirmed
         );
         let held = slot.lease().cloned().expect("the claim's lease");
@@ -632,7 +698,7 @@ mod tests {
             let seen = engine.upgrade().expect("the rig is running").seen();
             assert!(
                 matches!(seen.last(), Some(Seen::Before(at, call)) if *at == slot && call.method == method),
-                "the step runs ahead of the claim's {method:?}"
+                "the step runs ahead of the call's {method:?}"
             );
             step();
         });
@@ -687,10 +753,26 @@ mod tests {
                 usize::from(method != Method::Get),
                 "{method:?}: a park behind the claim's read conflicts with the claim's first commit"
             );
-            assert!(matches!(
-                conflicted,
-                [] | [Outcome::Refused(CommitError::Conflict(_))]
-            ));
+            let on_task = Outcome::Refused(CommitError::Conflict(Key::Task(task)));
+            assert!(
+                conflicted.iter().all(|outcome| *outcome == on_task),
+                "{method:?}: the claim's first commit meets Conflict on the task's key: {conflicted:?}"
+            );
+            let plans = 1 + conflicted.len();
+            let sequence: Vec<Method> = rig
+                .engine
+                .seen()
+                .iter()
+                .filter_map(|entry| match entry {
+                    Seen::Before(at, call) if *at == B => Some(call.method),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                sequence,
+                CLAIM_CALLS.repeat(plans),
+                "{method:?}: the contender's calls, one read, clock and commit for each plan"
+            );
             let snapshot = rig.shared.world.snapshot();
             let held = snapshot.task(task).expect("the claimed task");
             assert_eq!(held.state, TaskState::Running);
@@ -726,14 +808,20 @@ mod tests {
             claim(&mut holder, &work).expect("the first claim");
             let lease = holder.lease().cloned().expect("a lease");
             grant_delivery(&rig, Grant::FailBefore);
-            let operation = step_to(&rig, &mut holder, task, 0);
+            let operation = step_to(&rig, &mut holder, task, &work.tasks[0].rows[0].delivery, 0);
             let now = past(lease.expires_at);
             rig.shared.world.move_store(now);
             nest_at(&rig, B, nth, method, move || {
                 let sent = fenced(&mut holder, Verb::Dispatch(operation), |kernel, lease| {
                     kernel.dispatch(lease, operation)
                 });
-                assert_eq!(sent, Some(Ok(OperationState::Unknown)));
+                assert!(
+                    matches!(
+                        sent,
+                        Some(Ok(OperationState::Unknown) | Err(KernelError::OutcomeUnknown))
+                    ),
+                    "an unknown outcome answers Unknown or OutcomeUnknown: {sent:?}"
+                );
             });
             let selected = rig.shared.world.snapshot();
             assert_eq!(claim(&mut contender, &work), Ok(Did::Acted), "{method:?}");
@@ -755,6 +843,11 @@ mod tests {
             assert_eq!(held.state, TaskState::Running);
             assert_eq!(held.fencing_token, token);
             assert_eq!(held.lease_holder, Some(contender.worker()));
+            assert_eq!(
+                held.lease_expires_at,
+                Some(expires_at),
+                "the claim stores its expiry"
+            );
             let stored = claimed.operation(operation).expect("the operation");
             assert_eq!(stored.state, OperationState::Unknown);
             let log = &claimed.destinations()[&to(0)];
@@ -787,12 +880,17 @@ mod tests {
             );
             assert_eq!(before_calls(&rig, B), calls, "and makes no port call");
             assert_eq!(finish(&mut contender, &work), Ok(Did::Idle));
-            assert_eq!(
-                claim(&mut contender, &work),
-                Ok(Did::Idle),
-                "the blocked task is no candidate"
-            );
+            rig.shared.world.move_store(past(expires_at));
+            let mut third = rig.slot(SlotId(2), 0);
+            for slot in [&mut contender, &mut third] {
+                assert_eq!(
+                    claim(slot, &work),
+                    Ok(Did::Idle),
+                    "past the contender's expiry the blocked task is no candidate"
+                );
+            }
             assert_eq!(starts(&rig, B, claims), 1);
+            assert_eq!(starts(&rig, SlotId(2), claims), 0);
         }
     }
 
@@ -891,6 +989,110 @@ mod tests {
         rig.engine.release();
     }
 
+    /// A cancel nested behind the finish's read of its task, ahead of its index read: the finish's commit meets
+    /// the raised token, the refusal is classified, the lease value is dropped, and the task stays `Cancelled`.
+    #[test]
+    fn a_finish_behind_a_nested_cancel_is_refused_and_drops_its_lease_value() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (work, task) = planned(&rig, &mut slot);
+        claim(&mut slot, &work).expect("a claim");
+        let delivery = &work.tasks[0].rows[0].delivery;
+        assert_eq!(
+            step_and_dispatch(&rig, &mut slot, task, delivery),
+            OperationState::Confirmed
+        );
+        let world = std::sync::Arc::clone(&rig.shared.world);
+        nest_at(&rig, A, 1, Method::RecordsWith, move || {
+            host_kernel(&world).cancel_task(task).expect("a cancel");
+        });
+        assert_eq!(finish(&mut slot, &work), Ok(Did::Acted));
+        assert!(rig.engine.unused().is_empty(), "the nested cancel ran");
+        assert!(slot.lease().is_none(), "the refusal drops the lease value");
+        let snapshot = rig.shared.world.snapshot();
+        assert_eq!(
+            snapshot.task(task).map(|held| held.state),
+            Some(TaskState::Cancelled)
+        );
+        let refused = commits(&rig, A).last().cloned();
+        assert!(
+            matches!(refused, Some(Outcome::Refused(_))),
+            "the finish's commit is refused: {refused:?}"
+        );
+        rig.engine.release();
+    }
+
+    /// A park registers the row's wait and leaves the task `Waiting`; the wait's timeout settles it and wakes the
+    /// task to `Pending`. The holder's `finish` reads a task that is not `Running` and sets its lease value aside;
+    /// a later claim takes the task up again, since every row is closed, and finishes it.
+    #[test]
+    fn finish_sets_aside_the_lease_of_a_task_that_a_settled_wait_woke_to_pending() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (mut work, task) = planned(&rig, &mut slot);
+        let id = CorrelationId::mint(START, 9).expect("an id");
+        work.tasks[0].rows[0].kind = RowKind::Wait(id);
+        claim(&mut slot, &work).expect("a claim");
+        let event = rig
+            .shared
+            .world
+            .snapshot()
+            .events()
+            .next()
+            .expect("an event")
+            .id;
+        let deadline = Timestamp::from_millis(START.as_millis() + 600_000);
+        let wait = WaitRequest::new(id, Trigger::CompletionEvent, deadline, CancelRule::WithTask);
+        let step = Step::new(vec![event], vec![wait], vec![], StepEnd::Park);
+        let parked = fenced(&mut slot, step_verb(&step), |kernel, lease| {
+            kernel.commit_step(lease, step)
+        });
+        assert_eq!(parked, Some(Ok(())));
+        rig.shared.world.move_store(past(deadline));
+        let timeout = tod_core::verbs::Settlement::Timeout;
+        host_kernel(&rig.shared.world)
+            .settle_wait(id, timeout)
+            .expect("a due timeout");
+        let snapshot = rig.shared.world.snapshot();
+        assert_eq!(
+            snapshot.task(task).map(|held| held.state),
+            Some(TaskState::Pending)
+        );
+        assert_eq!(
+            snapshot.wait(id).map(|wait| wait.state),
+            Some(WaitState::TimedOut)
+        );
+        assert!(
+            slot.lease().is_some(),
+            "the holder still keeps its lease value"
+        );
+        let calls = before_calls(&rig, A);
+        assert_eq!(
+            finish(&mut slot, &work),
+            Ok(Did::Acted),
+            "the set-aside is an action"
+        );
+        assert!(slot.lease().is_none());
+        assert_eq!(
+            before_calls(&rig, A),
+            calls,
+            "the set-aside makes no port call"
+        );
+        assert_eq!(
+            claim(&mut slot, &work),
+            Ok(Did::Acted),
+            "every row closed: a candidate"
+        );
+        assert_eq!(finish(&mut slot, &work), Ok(Did::Acted));
+        let done = rig
+            .shared
+            .world
+            .snapshot()
+            .task(task)
+            .map(|held| held.state);
+        assert_eq!(done, Some(TaskState::Done));
+    }
+
     #[test]
     fn finish_sets_aside_a_done_or_cancelled_task_as_an_action() {
         for cancel in [false, true] {
@@ -906,7 +1108,7 @@ mod tests {
             } else {
                 rig.shared.world.move_store(past(expiry));
                 claim(&mut second, &work).expect("a claim past the expiry");
-                step_and_dispatch(&rig, &mut second, task);
+                step_and_dispatch(&rig, &mut second, task, &work.tasks[0].rows[0].delivery);
                 assert_eq!(finish(&mut second, &work), Ok(Did::Acted));
             }
             let state = rig
@@ -966,7 +1168,7 @@ mod tests {
         let mut slot = rig.slot(A, 0);
         let (work, task) = planned(&rig, &mut slot);
         claim(&mut slot, &work).expect("a claim");
-        step_and_dispatch(&rig, &mut slot, task);
+        step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0].delivery);
         let other = EffectRequest::new(
             EffectKind::new("send").expect("a label"),
             to(1),
@@ -1067,7 +1269,7 @@ mod tests {
         let (work, task) = planned(&rig, &mut first);
         claim(&mut first, &work).expect("a claim");
         assert_eq!(
-            step_and_dispatch(&rig, &mut first, task),
+            step_and_dispatch(&rig, &mut first, task, &work.tasks[0].rows[0].delivery),
             OperationState::Confirmed
         );
         let expiry = first.lease().expect("a lease").expires_at;
@@ -1115,7 +1317,7 @@ mod tests {
         let (work, task) = planned(&rig, &mut first);
         claim(&mut first, &work).expect("a claim");
         assert_eq!(
-            step_and_dispatch(&rig, &mut first, task),
+            step_and_dispatch(&rig, &mut first, task, &work.tasks[0].rows[0].delivery),
             OperationState::Confirmed
         );
         let expiry = first.lease().expect("a lease").expires_at;
@@ -1145,7 +1347,7 @@ mod tests {
         let (work, task) = planned(&rig, &mut second);
         claim(&mut second, &work).expect("a claim");
         assert_eq!(
-            step_and_dispatch(&rig, &mut second, task),
+            step_and_dispatch(&rig, &mut second, task, &work.tasks[0].rows[0].delivery),
             OperationState::Confirmed
         );
         let plan = work.clone();
@@ -1180,7 +1382,7 @@ mod tests {
         assert_eq!(claim(&mut slot, &alone), Ok(Did::Acted));
         assert_eq!(slot.lease().map(|lease| lease.task), Some(task));
         assert_eq!(
-            step_and_dispatch_to(&rig, &mut slot, task, 1),
+            step_and_dispatch_to(&rig, &mut slot, task, &work.tasks[1].rows[0].delivery, 1),
             OperationState::Confirmed
         );
         let unplanned = ExpectedWork::new(vec![one.tasks[0].clone()]);
@@ -1235,7 +1437,7 @@ mod tests {
         let (work, task) = planned(&rig, &mut slot);
         claim(&mut slot, &work).expect("a claim");
         assert_eq!(
-            step_and_dispatch(&rig, &mut slot, task),
+            step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0].delivery),
             OperationState::Confirmed
         );
         let base = rig.shared.world.snapshot();
@@ -1316,6 +1518,7 @@ mod tests {
         );
         twice.pop();
         again.delivery_id = event.delivery_id.clone();
+        again.payload_hash = tod_core::records::ContentHash::of(b"another payload");
         twice.push(Record::Event(again));
         let doubled = with_records(&base, twice, true);
         let held = doubled.task(task).expect("the task");
@@ -1344,6 +1547,71 @@ mod tests {
             [RowState::Open],
             "two operations of the task at the row's destination"
         );
+        let mut beside = records(&base);
+        let stranger = TaskId::mint(START, 79).expect("an id");
+        let mut foreign = operation.clone();
+        foreign.task = stranger;
+        foreign.state = OperationState::Intended;
+        foreign.id = OperationId::derive(
+            operation.compartment,
+            stranger,
+            tod_core::records::Serves::Goal,
+            &kind,
+            &to(0),
+        );
+        beside.push(Record::Operation(foreign));
+        let shared = with_records(&base, beside, true);
+        let held = shared.task(task).expect("the task");
+        assert_eq!(
+            rows(&shared, held, planned),
+            [RowState::Closed],
+            "another task's operation at the row's destination is not the row's"
+        );
+    }
+
+    /// The store holds two events of the first row's delivery that differ in their payload hash and their
+    /// status. The row resolves to neither, so the plan finds no task: no slot claims it, and a slot that holds
+    /// its lease value finds no planned task to finish.
+    #[test]
+    fn claim_and_finish_pass_over_a_delivery_with_two_differing_events() {
+        use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+
+        let rig = rig();
+        let (mut first, mut second) = (rig.slot(A, 0), rig.slot(B, 0));
+        let (work, task) = planned(&rig, &mut first);
+        claim(&mut first, &work).expect("a claim");
+        let event = rig
+            .shared
+            .world
+            .snapshot()
+            .events()
+            .next()
+            .expect("an event")
+            .clone();
+        let mut again = event.clone();
+        again.id = EventId::mint(START, 78).expect("an id");
+        again.payload_hash = tod_core::records::ContentHash::of(b"another payload");
+        again.status = tod_core::records::EventStatus::Handled;
+        assert_ne!(again, event);
+        let put = Transaction::new().put(Record::Event(again), Expect::Absent);
+        let store = rig.shared.world.host().record_store();
+        store.commit(put).expect("a second event of the delivery");
+        let calls = (before_calls(&rig, A), before_calls(&rig, B));
+        assert_eq!(
+            finish(&mut first, &work),
+            Ok(Did::Idle),
+            "no planned task to finish"
+        );
+        assert_eq!(first.lease().map(|lease| lease.task), Some(task));
+        let expiry = first.lease().expect("a lease").expires_at;
+        rig.shared.world.move_store(past(expiry));
+        assert_eq!(claim(&mut second, &work), Ok(Did::Idle), "no task to claim");
+        assert_eq!(
+            (before_calls(&rig, A), before_calls(&rig, B)),
+            calls,
+            "neither makes a port call"
+        );
+        assert_eq!(starts(&rig, B, claims), 0);
     }
 
     #[test]
