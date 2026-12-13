@@ -21,11 +21,19 @@ an adapter's error or the wiring's refusal. Each resolves `root` to an absolute 
 every step, so a change of the working directory during the call pairs no handles of two roots. The record store
 stands in `records` and the blob store in `blobs` under the root. Both refuse a root that is a link, another file
 or a directory with a group or other write bit (`Root`); the check covers the root's own mode, and the caller
-answers for its owner and its ancestors. `create` makes the root with mode 0700 where it is absent, setting the
-mode through a handle on the directory it made, refuses a root that holds one store with `OneOfTwo` and a root
-that holds both with `Records(PathExists)`, and then syncs the directory that holds the root, opened as the root's
-`..`, before it makes either store. On a filesystem and a device that honor directory syncs, that makes the root's
-own entry durable; the caller keeps every higher directory durable. `create` makes the blob store with `Full` and
+answers for its owner and its ancestors. `create` makes the root with mode 0700 where it is absent; then it reads
+the name with no link followed, requires a directory, sets mode 0700 by path, whatever the process's umask, and
+reads the name again for the same device and inode and a directory. That the directory it finds at the name is
+the one it made rests on the caller's duty below, which keeps the root's parent in place and writable by its owner
+alone; where the first read finds a regular file or a link, `create` returns `Root(NotADirectory)` and sets no
+mode. It refuses a root that holds one store with `OneOfTwo` and a root that holds both with `Records(PathExists)`,
+and then syncs the directory that holds the root, opened as the root's `..`, before it makes either store. On a
+filesystem and a device that honor directory syncs, that makes the root's
+own entry durable; the caller keeps every higher directory durable. The sync goes through a function that `create`
+passes as `File::sync_all`, so the unit case `create_stops_at_a_failed_sync_of_the_roots_parent` passes one that
+records its handle and fails: it requires `Root(PermissionDenied)`, no store under the root, and the handle of the
+directory that holds the root, read before either store, for a plain root and for a root spelled `anchor/..`. The
+case holds the barrier's target, order and error, which no reading of the disk shows. `create` makes the blob store with `Full` and
 passes the record store the system clock that its crate exports. A root that holds exactly one of the two stores
 is refused by both functions with `OneOfTwo`, so the wiring never starts one store empty beside the other's data.
 `open` creates neither store, runs no sync of its own and refuses a blob store whose marker names a mode other
