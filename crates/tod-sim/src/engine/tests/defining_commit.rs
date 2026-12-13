@@ -1,10 +1,13 @@
-//! A verb's defining commit is the one whose puts hold the record the verb names: the operation of a `dispatch`
-//! and the task of a `claim`.
+//! A verb's defining commit is the one that makes the verb's change to the record the verb names: the put that
+//! proposes `Dispatched` for the operation of a `dispatch`, and the put that raises the token of a `claim`'s task
+//! under the slot's worker.
 
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
-    FencingToken, Key, OperationId, OperationState, TaskId, TaskState, WaitState, WorkerId,
+    EffectKind, FencingToken, Key, OperationId, OperationState, TaskId, TaskState, WaitState,
+    WorkerId,
 };
+use tod_core::verbs::EffectRequest;
 
 use super::*;
 use crate::roles::step_verb;
@@ -45,14 +48,17 @@ type Ahead = (TaskId, OperationId, Result<(), CommitError>, bool);
 #[derive(Default)]
 struct Sends {
     ahead: Option<Ahead>,
+    /// The stored state of the operation and the count of `row13.dispatch` after the commit ahead of the send.
+    early: Option<(Option<OperationState>, Option<u64>)>,
     successor: Option<Result<OperationState, KernelError>>,
 }
 
 /// Slot 0 binds and claims the first event's task, stores one intent in a step and dispatches it in a later
-/// step. Inside the `Dispatch` mark, before the kernel's call, it commits source 0's stored cursor through the
-/// slot's wrapped record store. The cursor row is that commit's only put. Slot 1 pumps and dispatches the
-/// intent when slot 1 holds the task's lease and the operation is `Intended`.
-fn sends_behind_a_commit() -> (Scenario, Hooks, Arc<Mutex<Sends>>, Commits) {
+/// step. Inside the `Dispatch` mark, before the kernel's call, it makes one commit through the slot's wrapped
+/// record store whose only put is a stored row at its version: source 0's cursor, or with `rewrites` the
+/// `Intended` operation under the lease's fence. Slot 1 pumps and dispatches the intent when slot 1 holds the
+/// task's lease and the operation is `Intended`.
+fn sends_behind_a_commit(rewrites: bool) -> (Scenario, Hooks, Arc<Mutex<Sends>>, Commits) {
     let (mut hooks, cell) = run_handle();
     let sends: Arc<Mutex<Sends>> = Arc::default();
     let (recorded, later) = (Arc::clone(&sends), Arc::clone(&sends));
@@ -77,15 +83,36 @@ fn sends_behind_a_commit() -> (Scenario, Hooks, Arc<Mutex<Sends>>, Commits) {
         }
         let ports = wrappers(&cell, ctx, SlotId(0));
         let run = hold(&cell, "run").upgrade().unwrap();
-        let key = Key::SourceCursor(source(0));
+        let key = if rewrites {
+            Key::Operation(intent.id)
+        } else {
+            Key::SourceCursor(source(0))
+        };
         let dispatched = ctx.call(Verb::Dispatch(intent.id), Some(&lease), |kernel| {
             let store = run.world.host().record_store();
-            let row = store.get(&key).expect("a read").expect("the cursor");
-            let put = Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+            let row = store.get(&key).expect("a read").expect("the row");
+            let mut put =
+                Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+            if rewrites {
+                put = put.fence(lease.task, lease.token);
+            }
             let answer = ports.record_store.commit(put);
             let token = run.world.task(lease.task).map(|held| held.fencing_token);
             let held = token == Some(lease.token);
-            hold(&recorded, "sends").ahead = Some((lease.task, intent.id, answer, held));
+            let state = match run.world.read(&Key::Operation(intent.id)) {
+                Some(Record::Operation(stored)) => Some(stored.state),
+                _ => None,
+            };
+            let counted = run
+                .core()
+                .report
+                .witnesses
+                .get(witness::ROW_13_DISPATCH)
+                .copied();
+            let mut sends = hold(&recorded, "sends");
+            sends.early = Some((state, counted));
+            sends.ahead = Some((lease.task, intent.id, answer, held));
+            drop(sends);
             kernel.dispatch(&lease, intent.id)
         });
         Some(taken(dispatched.map(|_| ())))
@@ -124,7 +151,7 @@ fn episode_2_passes_a_commit_without_the_operation_and_fires_at_the_send_mark() 
         (1, 4)
     );
     for oracle in [Oracle::On, Oracle::Off] {
-        let (scenario, hooks, sends, commits) = sends_behind_a_commit();
+        let (scenario, hooks, sends, commits) = sends_behind_a_commit(false);
         let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
         let commits = hold(&commits, "commits").clone();
         let ahead = hold(&sends, "sends").ahead.clone();
@@ -180,9 +207,88 @@ fn episode_2_passes_a_commit_without_the_operation_and_fires_at_the_send_mark() 
     }
 }
 
-/// `Claims` records the engine's first-claim entry for the task after the cursor commit and after the claim,
-/// with the lease's token and the slot's worker.
+/// The commit ahead of the send puts the marked operation again as `Intended` under the lease's fence. Episode 2
+/// passes it: the other slot's claim nests at the kernel's send mark, and `row13.dispatch` counts once, behind
+/// that mark's refusal.
+#[test]
+fn episode_2_passes_a_fenced_put_that_leaves_the_operation_intended() {
+    let seed = 33;
+    assert_eq!(
+        (crate::seed::cohort(seed), crate::seed::episode_digit(seed)),
+        (1, 4)
+    );
+    for oracle in [Oracle::On, Oracle::Off] {
+        let (scenario, hooks, sends, commits) = sends_behind_a_commit(true);
+        let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
+        let commits = hold(&commits, "commits").clone();
+        let ahead = hold(&sends, "sends").ahead.clone();
+        let (task, operation, answer, held) = ahead.expect("the dispatching step ran");
+        let rewritten = vec![Key::Operation(operation)];
+        assert_eq!(
+            commits.first(),
+            Some(&(SlotId(0), Outcome::Done, vec![SlotId(0)], rewritten)),
+            "{oracle:?}: the put that leaves the operation Intended comes first: {commits:?}"
+        );
+        assert_eq!(
+            (answer, held),
+            (Ok(()), true),
+            "{oracle:?}: it applies under the holder's lease, ahead of any claim"
+        );
+        assert_eq!(
+            hold(&sends, "sends").early,
+            Some((Some(OperationState::Intended), None)),
+            "{oracle:?}: it leaves the operation Intended and earns no count"
+        );
+        let [_, claim, send, ..] = commits.as_slice() else {
+            panic!("{oracle:?}: three commits inside the mark: {commits:?}");
+        };
+        let (slot, outcome, stack, puts) = claim;
+        assert_eq!(
+            (*slot, outcome, stack.as_slice()),
+            (SlotId(1), &Outcome::Done, [SlotId(0), SlotId(1)].as_slice()),
+            "{oracle:?}: the other slot's claim applies in a nested frame: {commits:?}"
+        );
+        assert!(puts.contains(&Key::Task(task)), "{oracle:?}: {commits:?}");
+        let (slot, outcome, stack, puts) = send;
+        assert_eq!(
+            (*slot, stack.as_slice()),
+            (SlotId(0), [SlotId(0)].as_slice()),
+            "{oracle:?}: {commits:?}"
+        );
+        assert!(
+            puts.contains(&Key::Operation(operation)),
+            "{oracle:?}: the claim nests at the send mark: {commits:?}"
+        );
+        let refused = matches!(
+            outcome,
+            Outcome::Refused(CommitError::Conflict(Key::Task(id)) | CommitError::Fenced(id)) if *id == task
+        );
+        assert!(refused, "{oracle:?}: the send mark is refused: {commits:?}");
+        let fenced = Outcome::Refused(CommitError::Fenced(task));
+        let refusals = commits.iter().filter(|commit| commit.1 == fenced).count();
+        assert_eq!(
+            refusals, 1,
+            "{oracle:?}: one commit meets the fence: {commits:?}"
+        );
+        assert_eq!(
+            hold(&sends, "sends").successor,
+            Some(Ok(OperationState::Confirmed)),
+            "{oracle:?}: the successor sends the intent"
+        );
+        passed(&report);
+        assert_eq!(
+            report.witnesses.get(witness::ROW_13_DISPATCH),
+            Some(&1),
+            "{oracle:?}: {}",
+            report.line()
+        );
+    }
+}
+
+/// `Claims` records the engine's first-claim entry for the task after the cursor commit, after the commit that
+/// puts the stored task again unchanged, and after the claim, with the lease's token and the slot's worker.
 type Claims = (
+    Option<(FencingToken, WorkerId)>,
     Option<(FencingToken, WorkerId)>,
     Option<(FencingToken, WorkerId)>,
     FencingToken,
@@ -208,20 +314,26 @@ fn a_claim_s_first_token_is_read_at_the_commit_that_puts_the_task() {
             let task = bound.expect("a bind").expect("a new task");
             let ports = wrappers(&cell, ctx, SlotId(0));
             let run = hold(&cell, "run").upgrade().unwrap();
-            let key = Key::SourceCursor(source(0));
-            let mut early = None;
+            let (mut early, mut unchanged) = (None, None);
             let claimed = ctx.call(Verb::Claim(task), None, |kernel| {
                 let store = run.world.host().record_store();
-                let row = store.get(&key).expect("a read").expect("the cursor");
-                let put =
-                    Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
-                ports.record_store.commit(put).expect("the cursor commit");
-                early = run.core().first_claims.get(&task).copied();
+                let again = |key: Key| {
+                    let row = store.get(&key).expect("a read").expect("the row");
+                    let put = Transaction::new()
+                        .put(row.record().clone(), Expect::Version(row.version()));
+                    ports.record_store.commit(put).expect("the commit applies");
+                    run.core().first_claims.get(&task).copied()
+                };
+                early = again(Key::SourceCursor(source(0)));
+                unchanged = again(Key::Task(task));
+                let held = run.world.task(task).expect("the stored task");
+                assert_eq!(held.lease_holder, None, "the put leaves the task unleased");
                 kernel.claim(task)
             });
             let lease = claimed.expect("a claim");
             let first = run.core().first_claims.get(&task).copied();
-            *hold(&recorded, "claims") = Some((early, first, lease.token, ctx.worker()));
+            let claims = (early, unchanged, first, lease.token, ctx.worker());
+            *hold(&recorded, "claims") = Some(claims);
             Ok(Did::Acted)
         });
         let (report, _) = execute(
@@ -233,8 +345,12 @@ fn a_claim_s_first_token_is_read_at_the_commit_that_puts_the_task() {
         );
         passed(&report);
         let claims = hold(&claims, "claims").take();
-        let (early, first, token, worker) = claims.expect("the claiming step ran");
+        let (early, unchanged, first, token, worker) = claims.expect("the claiming step ran");
         assert_eq!(early, None, "{oracle:?}: the cursor commit is no claim");
+        assert_eq!(
+            unchanged, None,
+            "{oracle:?}: a put that leaves the task's token and holder as stored is no claim"
+        );
         assert_eq!(first, Some((token, worker)), "{oracle:?}");
     }
 }
@@ -376,23 +492,28 @@ fn row_14_counts_the_kernel_s_cancel_of_a_stored_task() {
     }
 }
 
-/// With `stored_ahead`, slot 0 stores the intent through `request_effect` before the step that requests the
-/// same effect, so the step's commit puts a stored operation again.
-fn steps_over_an_intent(stored_ahead: bool) -> (Scenario, Hooks, Commits) {
+/// With `ahead`, slot 0 stores that request's intent through `request_effect` before the step, which requests
+/// `send_request()`. The last value holds the id of the operation stored ahead, as the stepping call reads it.
+fn steps_over_an_intent(
+    ahead: Option<EffectRequest>,
+) -> (Scenario, Hooks, Commits, Arc<Mutex<Option<OperationId>>>) {
     let (mut hooks, cell) = run_handle();
     let stepping = |verb: &Verb| matches!(verb, Verb::CommitStep { .. });
     let (watch, commits) = commits_during(&cell, stepping);
     hooks.watch = Some(watch);
-    let (mut stepped, mut sent) = (false, false);
+    let stored: Arc<Mutex<Option<OperationId>>> = Arc::default();
+    let seen = Arc::clone(&stored);
+    let mut stepped = false;
     let role = holder(move |ctx, event, lease| {
-        let intent = ctx.world().task_operations(lease.task).pop();
-        if stored_ahead && intent.is_none() {
+        let held = ctx.world().task_operations(lease.task);
+        if let Some(request) = ahead.clone().filter(|_| held.is_empty()) {
             let requested = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
-                kernel.request_effect(&lease, send_request())
+                kernel.request_effect(&lease, request)
             });
             return Some(taken(requested.map(|_| ())));
         }
         if !std::mem::replace(&mut stepped, true) {
+            *hold(&seen, "stored") = held.first().map(|intent| intent.id);
             let step = Step::new(
                 vec![event],
                 Vec::new(),
@@ -404,10 +525,8 @@ fn steps_over_an_intent(stored_ahead: bool) -> (Scenario, Hooks, Commits) {
             });
             return Some(taken(result));
         }
-        let intent = intent.filter(|held| held.state == OperationState::Intended)?;
-        if std::mem::replace(&mut sent, true) {
-            return None;
-        }
+        let intended = |held: &tod_core::records::Operation| held.state == OperationState::Intended;
+        let intent = held.into_iter().find(intended)?;
         let dispatched = ctx.call(Verb::Dispatch(intent.id), Some(&lease), |kernel| {
             kernel.dispatch(&lease, intent.id)
         });
@@ -415,26 +534,49 @@ fn steps_over_an_intent(stored_ahead: bool) -> (Scenario, Hooks, Commits) {
     });
     let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
     scenario.profile.drawn_crashes = false;
-    (scenario, hooks, commits)
+    (scenario, hooks, commits, stored)
 }
 
+/// Row 2 reads a destination: a step counts where its intent lands at a marked destination at which the lease's
+/// task held no operation before the commit. The second row puts again the intent stored ahead, and the third
+/// puts a new operation where the task already holds one of another effect kind.
 #[test]
 fn row_2_counts_a_step_whose_intent_the_store_first_holds_after_its_commit() {
-    for (stored_ahead, count) in [(false, Some(&1)), (true, None)] {
+    let other_kind = EffectRequest::new(
+        EffectKind::new("note").expect("a label"),
+        to(0),
+        b"y".to_vec(),
+    );
+    for (ahead, count) in [
+        (None, Some(&1)),
+        (Some(send_request()), None),
+        (Some(other_kind), None),
+    ] {
         for oracle in [Oracle::On, Oracle::Off] {
-            let (scenario, hooks, commits) = steps_over_an_intent(stored_ahead);
+            let row = format!("{:?} {oracle:?}", ahead.as_ref().map(|held| &held.kind));
+            let (scenario, hooks, commits, stored) = steps_over_an_intent(ahead.clone());
             let (report, _) = execute(scenario, CASE, 0, oracle, hooks);
             passed(&report);
             let commits = hold(&commits, "commits").clone();
             let [(SlotId(0), Outcome::Done, _, puts)] = commits.as_slice() else {
-                panic!("{stored_ahead} {oracle:?}: the step's one commit applies: {commits:?}");
+                panic!("{row}: the step's one commit applies: {commits:?}");
             };
-            let puts_intent = puts.iter().any(|key| matches!(key, Key::Operation(_)));
-            assert!(puts_intent, "{stored_ahead} {oracle:?}: {puts:?}");
+            let put: Vec<&Key> = puts
+                .iter()
+                .filter(|key| matches!(key, Key::Operation(_)))
+                .collect();
+            assert_eq!(put.len(), 1, "{row}: the step puts one intent: {puts:?}");
+            let stored = hold(&stored, "stored").map(Key::Operation);
+            assert_eq!(stored.is_some(), ahead.is_some(), "{row}");
+            let again = stored.as_ref() == Some(put[0]);
+            let same_kind = ahead
+                .as_ref()
+                .is_some_and(|held| held.kind == send_request().kind);
+            assert_eq!(again, same_kind, "{row}: {stored:?} {puts:?}");
             assert_eq!(
                 report.witnesses.get(witness::ROW_2),
                 count,
-                "{stored_ahead} {oracle:?}: {}",
+                "{row}: {}",
                 report.line()
             );
         }

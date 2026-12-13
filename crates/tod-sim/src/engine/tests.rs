@@ -799,7 +799,8 @@ fn a_step_whose_first_applied_commit_leaves_its_wait_unstored_fails_the_call_rul
 }
 
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.
-/// Slot 1 can run `inner` during slot 0's `intake` call only in the fault phase.
+/// Slot 1 can run `inner` during slot 0's `intake` call only in the fault phase. In the liveness phase slot 0
+/// runs `intake` while source 0 holds a delivery to read or to acknowledge, and idles once it holds none.
 fn nesting(
     inner: impl FnMut(bool) -> Stepped + Send + 'static,
     after: impl Fn() + Send + 'static,
@@ -807,7 +808,7 @@ fn nesting(
     let inside = Arc::new(AtomicBool::new(false));
     let (flag, mark) = (Arc::clone(&inside), inside);
     let outer = script(move |ctx| {
-        if ctx.phase() == Phase::Liveness {
+        if ctx.phase() == Phase::Liveness && !ctx.world().needs_pump(&source(0)) {
             return Ok(Did::Idle);
         }
         mark.store(true, Ordering::Relaxed);
@@ -827,16 +828,48 @@ fn nesting(
     scenario(vec![vec![outer], vec![nested]], arrivals(4))
 }
 
+/// Runs `case` once at the seed `TOD_SEED` names. Where the test binary is asked for the fixture by its name,
+/// as the libtest line of its failure text asks, a failed run fails the fixture with that text. In a run of
+/// more tests the fixture's expectation follows the seed: the run passes, or it fails with the id `panic` and
+/// the payload text `detail`.
+fn panic_fixture(case: crate::report::Case, detail: &str) {
+    let seed = crate::seed::read_seed();
+    let run = crate::report::run_case(&[case], case.name, seed, &mut std::io::stdout());
+    let Err(text) = run else { return };
+    let named = std::env::args().any(|arg| arg == case.name);
+    let planned = text.contains(&format!("\nfailure: panic: {detail}\n"));
+    assert!(!named && planned, "{text}");
+}
+
 #[test]
 fn nested_panic_fixture() {
-    let case = nested::NESTED_PANIC;
-    if let Err(text) = crate::report::run_case(
-        &[case],
-        case.name,
-        crate::seed::read_seed(),
-        &mut std::io::stdout(),
-    ) {
-        panic!("{text}");
+    panic_fixture(nested::NESTED_PANIC, "the nested step's own panic");
+}
+
+/// A run of both fixtures beside each other, as a run of the crate's tests holds them, passes at each seed from
+/// 0 to 63, and some of those seeds nest each fixture's panicking step.
+#[test]
+fn the_panic_fixtures_hold_at_every_seed_in_a_run_of_more_tests() {
+    let filters = ["tests::nested_panic_fixtur", "tests::opaque_panic_fixtur"];
+    for case in [nested::NESTED_PANIC, OPAQUE_PANIC] {
+        let panics = |seed: &u64| {
+            let failure = (case.run)(*seed, Oracle::On).failure;
+            failure.is_some_and(|failure| failure.id == FailureId::Panic)
+        };
+        assert!((0..64).any(|seed| panics(&seed)), "{}", case.name);
+    }
+    for seed in 0..64_u64 {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(filters)
+            .env("TOD_SEED", seed.to_string())
+            .output()
+            .unwrap();
+        let output = String::from_utf8(run.stdout).unwrap();
+        assert!(run.status.success(), "seed {seed}: {output}");
+        assert!(
+            output.contains("test result: ok. 2 passed; 0 failed"),
+            "seed {seed}: the filters select the two fixtures: {output}"
+        );
     }
 }
 
@@ -1231,14 +1264,7 @@ const OPAQUE_PANIC: crate::report::Case = crate::report::Case {
 /// Runs `OPAQUE_PANIC` once at the seed `TOD_SEED` names, so the libtest line of its failure text reruns it.
 #[test]
 fn opaque_panic_fixture() {
-    if let Err(text) = crate::report::run_case(
-        &[OPAQUE_PANIC],
-        OPAQUE_PANIC.name,
-        crate::seed::read_seed(),
-        &mut std::io::stdout(),
-    ) {
-        panic!("{text}");
-    }
+    panic_fixture(OPAQUE_PANIC, "a panic payload that is not text");
 }
 
 #[test]

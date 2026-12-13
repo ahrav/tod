@@ -21,11 +21,17 @@ invalid scenario rejected before the catch are outside the report guarantee.
 The exact test name `engine::tests::nested_panic_fixture` names a test fixture, the nested-panic diagnostic
 case. The unit test of that name runs it at the seed that `TOD_SEED` gives, and `crates/tod-sim/tests/replay.rs`
 runs it in process through the library function `cli::run` with a case list that holds it, at the seed that
-`--seed` gives. Both use the case runner's report line, digest and failure text; the unit test fails and
-`cli::run` returns status 1 when the nested role panics. The failure text prints both replay lines, and the
-test's line is the one that replays the fixture: the binary resolves `--case` against `cases::all()` alone and
-answers the fixture's name as an unknown case. The diagnostic stays out of the graded case list so ordinary
-sweeps do not run it.
+`--seed` gives. Both use the case runner's report line, digest and failure text; `cli::run` returns status 1
+when the nested role panics, and the unit test fails there where the test binary is asked for it by its name.
+The failure text prints both replay lines, and the test's line is the one that replays the fixture: the binary
+resolves `--case` against `cases::all()` alone and answers the fixture's name as an unknown case. The
+diagnostic stays out of the graded case list so ordinary sweeps do not run it.
+
+The two panic fixtures read the seed of the whole test run, and the nested step panics at 36 of the seeds 0 to
+63. In a run of more tests each fixture's expectation therefore follows the seed: its run passes, or it fails
+with the id `panic` and the fixture's payload text, and any other failure fails the test. Asked for by its
+exact name, as the failure text's libtest line and the replaying tests ask, a fixture fails with the failure
+text. A runner that asks for every test by its name runs the fixtures in that second form.
 
 The exact test name `engine::tests::opaque_panic_fixture` selects the opaque-payload panic, whose payload's own
 destructor panics, in the unit tests alone: its payload type stands in the test build, so the binary refuses the
