@@ -379,6 +379,17 @@ mod tests {
     };
     use crate::records::{CorrelationId, NoteId, Position, Timestamp};
 
+    /// Every variant of `$enum`, listed through a match with no wildcard, so a new variant fails to compile
+    /// until the list names it.
+    macro_rules! every {
+        ($enum:ident: $($kind:ident),+) => {{
+            let listed = |kind: $enum| match kind {
+                $($enum::$kind)|+ => kind,
+            };
+            [$(listed($enum::$kind)),+]
+        }};
+    }
+
     const CREATED: Timestamp = Timestamp::from_millis(1_700_000_000_000);
 
     fn known_wait() -> CorrelationId {
@@ -413,7 +424,7 @@ mod tests {
     #[test]
     fn a_call_note_id_changes_with_each_input_alone() {
         let wait = known_wait();
-        for kind in [CallKind::Tool, CallKind::Question] {
+        for kind in every!(CallKind: Tool, Question) {
             let id = call_note_id(kind, wait, CREATED);
             let other = CorrelationId::mint(CREATED, 0x0102_0304_0506_0708_090b).unwrap();
             assert_ne!(call_note_id(kind, other, CREATED), id, "a changed id");
@@ -438,16 +449,14 @@ mod tests {
     #[test]
     fn the_call_codes_stand_apart_from_the_alert_codes() {
         use crate::records::AlertKind;
-        macro_rules! every_alert {
-            ($($kind:ident),+) => {{
-                let listed = |kind: AlertKind| match kind {
-                    $(AlertKind::$kind)|+ => kind,
-                };
-                [$(listed(AlertKind::$kind)),+]
-            }};
+        let alerts = every!(AlertKind: StaleIntake, OldWork, Pause);
+        let calls = every!(CallKind: Tool, Question);
+        for (index, call) in calls.iter().enumerate() {
+            for other in &calls[index + 1..] {
+                assert_ne!(call.code(), other.code(), "{call:?} and {other:?}");
+            }
         }
-        let alerts = every_alert!(StaleIntake, OldWork, Pause);
-        for call in [CallKind::Tool, CallKind::Question] {
+        for call in calls {
             for alert in alerts {
                 assert_ne!(call.code(), alert.code(), "{call:?} and {alert:?}");
             }

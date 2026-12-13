@@ -1574,8 +1574,17 @@ mod acceptance {
                 let kinds = transaction.puts().iter().map(|put| put.record().kind());
                 kept.lock().unwrap().extend(kinds);
             });
-            let answers = every_verb(&world, world.clean_task());
+            let swept = world.clean_task();
+            let answers = every_verb(&world, swept);
             let (rig, kernel) = (&world.rig, world.kernel());
+            let lease = kernel.claim(swept).unwrap();
+            let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+            assert_eq!(
+                kernel.commit_step(&lease, finish),
+                Ok(()),
+                "the swept task finishes"
+            );
+            assert_eq!(rig.task(swept).0.state, TaskState::Done);
             let parker = kernel.claim(world.clean_task()).unwrap();
             let correlation = rig.correlation();
             let waits = vec![wait_on(correlation, rig.at().as_millis() + 50_000)];

@@ -1,7 +1,10 @@
 # `run_tool` is a third writer of `exposed`
 Area: Tasks, ledger and gate
 
-Decision 13 of the tasks, ledger and gate specification and its record G-1 name two writers of `Task.exposed`:
+Decision 13 of the tasks, ledger and gate specification and its record G-1, and "Two facts on a task record what
+it took in and read, and `read` commits them"
+(`docs/decisions/63-two-facts-on-a-task-record-what-it-took-in-and-read-and-read.md`), name two writers of
+`Task.exposed`:
 `bind` on the task it creates from an event, and `read` where its served record owes the fact. `run_tool` is the
 third. Its one fenced commit puts the task row as it read it with `exposed` true, under the version it read, also
 where `exposed` was already true, beside the call's `Open` wait and its call note. So `exposed` is stored when

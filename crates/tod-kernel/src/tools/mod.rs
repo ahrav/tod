@@ -124,7 +124,8 @@ impl Kernel {
             .submit(instance.instance, correlation, &request.input);
         match submitted.map_err(|error| error.kind()) {
             Err(kind @ (PortErrorKind::Unavailable | PortErrorKind::Refused)) => {
-                self.cancel_call(lease, correlation)?;
+                let cancelled = self.cancel_call(lease, correlation);
+                self.after_contention(lease, cancelled)?;
                 Err(sandbox_error(kind))
             }
             Ok(Submitted::New | Submitted::Duplicate) | Err(_) => Ok(correlation),
@@ -161,14 +162,14 @@ impl Kernel {
             let Some((mut wait, version)) = self.load::<Wait>(&Key::Wait(correlation))? else {
                 return Ok(Plan::Done(()));
             };
-            if wait.state != WaitState::Open {
-                return Ok(Plan::Done(()));
-            }
             if wait.task != lease.task {
                 return Err(KernelError::WrongTask);
             }
+            if wait.state != WaitState::Open {
+                return Ok(Plan::Done(()));
+            }
             let (task, task_version) = self.lease_held(lease)?;
-            if task.state != TaskState::Running {
+            if task.state == TaskState::Waiting {
                 return Ok(Plan::Done(()));
             }
             wait.state = machines::wait(wait.state, WaitState::Cancelled)?;

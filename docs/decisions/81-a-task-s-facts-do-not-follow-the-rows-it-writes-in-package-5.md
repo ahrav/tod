@@ -20,8 +20,9 @@ conditions that this entry binds:
   decision panel's ruling on the join of a task's facts across the rows it writes, and for a bound on a task's
   restarts. That ruling also takes the state answers. Since the staged finish of
   `docs/decisions/58-the-staged-finish-a-completion-beside-its-settled-wait-and-a.md`, `register_wait` refuses
-  another task's correlation id with `WrongTask`, which shows that the wait exists and not its state; a step's
-  completion rule and `settle_wait`'s `AlreadySettled` answer still state another task's wait state.
+  another task's correlation id with `WrongTask`, which shows that the wait exists and not its state. A step's
+  completion check still tells another task's settled wait from one that is absent or `Open`, and `settle_wait`'s
+  `AlreadySettled` answer returns its exact settled state.
 
 `run_tool` and `ask_person` follow this entry: the wait and the note they store carry no fact of their task, and
 `jobs` reads a task's waits and notes with no fact of its own.
