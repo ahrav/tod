@@ -18,9 +18,9 @@ held under the rule's name. The engine applies them.
   step; a mark of another verb is not judged, and a step whose commit the store refused reaches no rule. `SlotContext::call` panics on a fenced verb marked
   with no lease, so the slot builds no such mark. A `commit_step` mark with no lease that a caller builds by hand
   is still judged: each event it marks handled fails I1.f, since the rule requires an event bound to a task, its
-  waits are judged by their keys, and its intents, which name no task, add nothing. A wait is judged by its key
-  alone because `after` alone cannot tell a wait this step wrote from one an earlier registration kept; telling
-  them apart needs the snapshot before the commit, which decision 7 does not pass (request `27-review-rulings`).
+  waits are judged by their keys, and its intents, which name no task, add nothing. Telling a wait this step wrote from one an earlier
+  registration kept needs the snapshot before the commit, which decision 7 does not pass (request
+  `27-review-rulings`).
 - **`registration(mark, start, after)`** (I3.b). The mark gives the correlation id of its `register_wait` and the
   registering lease; a mark of another verb or with no lease is not judged. `start` is the last snapshot taken before the slot's start
   mark, and `after` the snapshot after the call's own commit. The engine applies the rule to the call's own commit, the one whose

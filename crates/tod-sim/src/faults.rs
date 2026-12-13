@@ -482,10 +482,11 @@ impl FaultPlan {
     }
 
     /// The refills and clock moves due before the loop's next step, given which slots have nothing enabled
-    /// (index `n` for slot `n`; a missing entry, and the entry of a slot this call refills, read as not idle). The engine calls it once between two steps of the loop, and each call counts one step
-    /// of every drawn refill delay: a delay of `n` refills the slot at the `n`-th call. Timed refills come first,
-    /// in slot order. Episode 3 then refills its slot and moves the store clock one millisecond past the stored
-    /// expiry, once every other live slot idles.
+    /// (index `n` for slot `n`; a missing entry, and the entry of a slot this call refills, read as not idle).
+    /// The engine calls it once between two steps of the loop, and each call counts one step of every drawn
+    /// refill delay: a delay of `n` refills the slot at the `n`-th call. Timed refills come first, in slot order.
+    /// Episode 3 then refills its slot and moves the store clock one millisecond past the stored expiry, once
+    /// every other live slot idles.
     pub fn between_steps(&mut self, now: Timestamp, idle: &[bool]) -> Vec<Between> {
         let mut acts = Vec::new();
         self.quiet = None;
@@ -955,10 +956,7 @@ mod tests {
         fn new(slot: u16, method: Method, verb: Option<Verb>) -> Self {
             Self {
                 slot: SlotId(slot),
-                call: Call {
-                    method,
-                    keys: Keys::None,
-                },
+                call: Call::plain(method),
                 verb,
                 lease: None,
                 stored_token: None,

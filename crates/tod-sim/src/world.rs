@@ -116,7 +116,7 @@ fn stored<T>(read: Result<T, tod_core::port_error::PortError>) -> T {
 impl World {
     /// # Panics
     ///
-    /// Where `start` lies outside the time range of an id.
+    /// Where `start` lies outside the time range of an id, and where the fixture lists a source twice.
     pub fn new(seed: u64, start: Timestamp, fixture: Fixture) -> Self {
         let host = InMemoryPorts::new(seed).worker();
         host.record_store().set(start);
@@ -231,7 +231,8 @@ impl World {
         let at = shifted(self.store_time(), offset);
         adapters.clock().set(at);
         let draw = self.host.ports().entropy.next_u128();
-        let worker = checked(WorkerId::mint(at, draw));
+        let worker = WorkerId::mint(at, draw);
+        let worker = worker.expect("the slot's clock lies inside the time range of an id");
         let names = Arc::clone(&self.names);
         let engine = Arc::new(Watch { engine, names });
         let (ports, gate) = slot_ports(slot, Arc::clone(&adapters), engine);

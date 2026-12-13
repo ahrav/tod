@@ -12,13 +12,13 @@ use tod_core::ports::destination::Destination;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::intake::{Batch, Intake};
 use tod_core::ports::record_store::{
-    CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Put, RecordKind, RecordStore,
-    Transaction, Versioned,
+    CommitError, DueIndex, Guard, IndexEntry, PageLimit, PendingSummary, Put, RecordKind,
+    RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryId, DestinationId, EventId, Key, Operation,
-    OperationId, Position, Receipt, SourceId, TaskId, Timestamp,
+    CompartmentId, ContentHash, CorrelationId, DeliveryId, DestinationId, EventId, FencingToken,
+    Key, Operation, OperationId, Position, Receipt, SourceId, TaskId, Timestamp,
 };
 use tod_core::verbs::{IntakeHealth, Lease, Settlement};
 
@@ -138,10 +138,13 @@ pub enum Keys {
     Source(SourceId),
 }
 
+/// `fences` holds a commit's fence guards in the transaction's order, so the engine reads which lease's task and
+/// token the forwarded transaction carries; every other call holds none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
     pub method: Method,
     pub keys: Keys,
+    pub fences: Vec<(TaskId, FencingToken)>,
 }
 
 impl Call {
@@ -150,21 +153,45 @@ impl Call {
         self.method.port()
     }
 
-    const fn plain(method: Method) -> Self {
+    /// A call of `method` that names no key.
+    #[must_use]
+    pub const fn plain(method: Method) -> Self {
         Self {
             method,
             keys: Keys::None,
+            fences: Vec::new(),
+        }
+    }
+
+    /// The commit of `transaction`: its put keys and its fences, each in the transaction's order.
+    #[must_use]
+    pub fn commit(transaction: &Transaction) -> Self {
+        let fences = transaction.guards().iter().filter_map(|guard| match guard {
+            Guard::Fence(task, token) => Some((*task, *token)),
+            Guard::Check(..) => None,
+        });
+        Self {
+            method: Method::Commit,
+            keys: Keys::Puts(transaction.puts().iter().map(Put::key).collect()),
+            fences: fences.collect(),
         }
     }
 
     fn operation(method: Method, operation: &Operation) -> Self {
         let keys = Keys::Operation(operation.id, operation.destination.clone());
-        Self { method, keys }
+        Self::keyed(method, keys)
     }
 
     fn source(method: Method, source: &SourceId) -> Self {
-        let keys = Keys::Source(source.clone());
-        Self { method, keys }
+        Self::keyed(method, Keys::Source(source.clone()))
+    }
+
+    const fn keyed(method: Method, keys: Keys) -> Self {
+        Self {
+            method,
+            keys,
+            fences: Vec::new(),
+        }
     }
 }
 
@@ -388,11 +415,7 @@ impl RecordStore for Wrapper<dyn RecordStore> {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-        let puts = transaction.puts().iter().map(Put::key).collect();
-        let call = Call {
-            method: Method::Commit,
-            keys: Keys::Puts(puts),
-        };
+        let call = Call::commit(&transaction);
         let Some(grant) = self.gate.admit(&call) else {
             return Err(CommitError::Unavailable);
         };
@@ -832,31 +855,19 @@ mod tests {
     }
 
     const fn plain(method: Method) -> Call {
-        Call {
-            method,
-            keys: Keys::None,
-        }
+        Call::plain(method)
     }
 
     fn source_call(method: Method) -> Call {
-        Call {
-            method,
-            keys: Keys::Source(source()),
-        }
+        Call::keyed(method, Keys::Source(source()))
     }
 
     fn operation_call(method: Method, operation: &Operation) -> Call {
-        Call {
-            method,
-            keys: Keys::Operation(operation.id, to()),
-        }
+        Call::keyed(method, Keys::Operation(operation.id, to()))
     }
 
     fn commit_call(task: &Task) -> Call {
-        Call {
-            method: Method::Commit,
-            keys: Keys::Puts(vec![Key::Task(task.id)]),
-        }
+        Call::commit(&put(task))
     }
 
     fn failed<T>(result: Result<T, PortError>) -> Option<PortErrorKind> {
@@ -1092,6 +1103,7 @@ mod tests {
         };
         let payloads: [&[u8]; 2] = [b"first", b"second"];
         destination::conformance(rig.a.destination.as_ref(), &to(), payloads, &observe, 1);
+        shared_destination(&payloads);
         let halted = Arc::new(rig.adapters.worker());
         halted.record_store().kill_after(0);
         let (stopped, gate_c) = slot_ports(SlotId(2), halted, rig.engine.clone());
@@ -1107,6 +1119,38 @@ mod tests {
             "both slots stay live"
         );
         assert_eq!(rig.engine.unused(), []);
+    }
+
+    /// An engine that grants `Proceed` and takes no lock, for a suite that calls the wrappers from threads.
+    struct Passing;
+
+    impl super::Engine for Passing {
+        fn before(&self, _: SlotId, _: &Call) -> Grant {
+            Grant::Proceed
+        }
+
+        fn after(&self, _: SlotId, _: &Call, _: &Outcome) {}
+
+        fn start(&self, _: SlotId, _: &Verb, _: Option<&Lease>) {}
+
+        fn end(&self, _: SlotId, _: &Verb, _: Option<&Probe>) {}
+    }
+
+    /// The shared destination suite races two threads on each handle, which the scripted engine's locks
+    /// refuse. The rig's two handles of one destination, wired as `rig` wires them, run it under `Passing`.
+    fn shared_destination(payloads: &[&[u8]; 2]) {
+        let first = InMemoryPorts::new(5);
+        let peer = Arc::new(first.worker());
+        let adapters = Arc::new(first);
+        let (a, _) = slot_ports(A, Arc::clone(&adapters), Arc::new(Passing));
+        let (b, _) = slot_ports(B, peer, Arc::new(Passing));
+        let observe = |id: OperationId| -> Vec<Vec<u8>> {
+            let writes = adapters.destination().writes(&to());
+            let writes = writes.iter().filter(|write| write.operation_id() == id);
+            writes.map(|write| write.payload().to_vec()).collect()
+        };
+        let (a, b) = (a.destination.as_ref(), b.destination.as_ref());
+        destination::conformance_shared(a, b, &to(), *payloads, &observe, 3);
     }
 
     const NONE: [(SlotId, u32); 0] = [];
@@ -1195,10 +1239,7 @@ mod tests {
             let seen = tasks.each_ref().map(|task| stored(&watched, task));
             assert_eq!(seen, expected_rows, "`after` sees both applied rows");
         });
-        let call = Call {
-            method: Method::Commit,
-            keys: Keys::Puts(vec![Key::Task(first.id), Key::Task(second.id)]),
-        };
+        let call = Call::commit(&both());
         rig.engine.grant(A, 0, Grant::ApplyAndFail);
         rig.engine.grant(A, 1, Grant::ApplyAndFail);
         assert_eq!(
@@ -2194,12 +2235,12 @@ mod tests {
             for (transaction, puts, refusal) in refusals.clone() {
                 let rig = rig();
                 rig.engine.grant(A, 0, grant);
+                let call = Call {
+                    keys: Keys::Puts(puts),
+                    ..Call::commit(&transaction)
+                };
                 let result = rig.a.record_store.commit(transaction);
                 assert_eq!(result, Err(refusal.clone()), "{grant:?}");
-                let call = Call {
-                    method: Method::Commit,
-                    keys: Keys::Puts(puts),
-                };
                 let seen = before_after(A, &call, Outcome::Refused(refusal));
                 assert_eq!(rig.engine.seen(), seen, "{grant:?}");
                 assert_eq!(stored(&rig.adapters, &task), None, "{grant:?}");

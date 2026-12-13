@@ -110,8 +110,9 @@ impl SlotContext {
     ///
     /// # Panics
     ///
-    /// On `Verb::IntakeHealth`, whose form is `probe`, and where `lease` is present for a verb that is not
-    /// fenced (`CommitStep`, `RegisterWait`, `RequestEffect`, `Dispatch`) or absent for one that is.
+    /// On `Verb::IntakeHealth`, whose form is `probe`; where `lease` is present for a verb that is not fenced;
+    /// and where `lease` is absent for a fenced verb (`CommitStep`, `RegisterWait`, `RequestEffect`,
+    /// `Dispatch`).
     pub fn call<T>(
         &mut self,
         verb: Verb,

@@ -288,6 +288,8 @@ pub fn finish(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure
 }
 
 #[cfg(test)]
+pub(crate) mod faults;
+#[cfg(test)]
 pub(crate) mod fixture;
 
 #[cfg(test)]
@@ -313,7 +315,7 @@ mod tests {
     use crate::ports::scripted::Seen;
     use crate::ports::{Grant, Method, Outcome, SlotId, Verb};
     use crate::report::FailureId;
-    use crate::role_faults::grant_delivery;
+    use crate::roles::faults::grant_delivery;
     use crate::seed::below;
     use crate::slot::{Attempt, Phase, SlotContext};
     use crate::world::testing::{A, B, Rig, START, arrival, put_again, rig, source, to};
