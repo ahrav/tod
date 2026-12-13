@@ -451,6 +451,9 @@ fn the_launcher_answers_0_for_a_pass_alone_and_1_for_a_fail_alone_of_its_rows_la
             "formal: kani-i3 kani [all 16 pairs] : pass",
             "formal: kani-i3x kani [y] z: pass",
             "formal:kani-i3 kani [y] z: pass",
+            "formal: kani-i3    [b] kani 0.68: pass",
+            "formal: kani-i3 \t [b] kani 0.68: pass",
+            "formal: kani-i3 x] [b]  : pass",
         ] {
             let (code, shown) = run(i3, line, 0);
             assert_eq!(code, Some(2), "a line out of form: {shown}");
@@ -463,6 +466,20 @@ fn the_launcher_answers_0_for_a_pass_alone_and_1_for_a_fail_alone_of_its_rows_la
                 let line = line.replace("kani 0.68.0 cbmc 6.11.0", field);
                 let (code, shown) = run(i3, &line, status);
                 assert_eq!(code, Some(2), "a blank versions field: {shown}");
+            }
+        }
+        let versions = "kani 0.68.0 cbmc 6.11.0";
+        for (label, field) in [
+            ("   ", versions),
+            ("\t", versions),
+            ("x]", " "),
+            ("x]", versions),
+        ] {
+            for (line, status) in [(PASS, 0), (FAIL, 1)] {
+                let line = line.replace("kani exhaustive-within-bounds", label);
+                let line = line.replace(versions, field);
+                let (code, shown) = run(i3, &line, status);
+                assert_eq!(code, Some(2), "a blank label or a bracket in it: {shown}");
             }
         }
         let i2_pass = PASS.replace("kani-i3", "kani-i2");

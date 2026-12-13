@@ -9,12 +9,12 @@ i3-wait-settles-once) lane=kani-i3 ;; i6-fencing) lane=kani-i6 ;; model-i2 | mod
 *) lane= ;; esac
 launcher_dir=$(dirname -- "$0") || exit 2
 CDPATH= cd -P -- "$launcher_dir/../.." >/dev/null || exit 2
-status=0
-line=$(cargo xtask formal --row "$1" || status=$?; printf _; exit "$status") || status=$?
+status=0; line=$(cargo xtask formal --row "$1" || status=$?; printf _; exit "$status") || status=$?
 line=${line%_}; lf=$(printf '\n_'); line=${line%"${lf%_}"}
 [ -z "$line" ] || printf '%s\n' "$line" || exit 2
 case "${lane:+$line}" in *'
 '*) exit 2 ;; "formal: $lane "?*' ['*'] '?*': '*) ;; *) exit 2 ;; esac
-verdict=${line#*'] '}
+label=${line#"formal: $lane "}; label=${label%%' ['*}; verdict=${line#*'] '}
+case $label in *']'*) exit 2 ;; *[![:space:]]*) ;; *) exit 2 ;; esac
 case ${verdict%%': '*} in *[![:space:]]*) ;; *) exit 2 ;; esac
 case "$status ${verdict#*': '}" in '0 pass') exit 0 ;; '1 FAIL' | '1 FAIL '*) exit 1 ;; *) exit 2 ;; esac
