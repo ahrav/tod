@@ -33,8 +33,9 @@ impl Worker {
                     .map(|s| s.count().div_ceil(page.get())),
             };
             let entry = IndexEntry::PendingSource(source.clone());
+            let listed = |row: &Record| index_entries(row).contains(&entry).then(|| row.key());
             let rows = match store.records_with(&entry, after, page) {
-                Ok(rows) if in_contract(&rows, &entry, after, page) => rows,
+                Ok(rows) if in_contract(&rows, after, page, listed) => rows,
                 _ => continue,
             };
             *scan = match rows.last() {
@@ -65,9 +66,17 @@ impl Worker {
         let page = self.limits.page;
         let store = &self.kernel.ports.record_store;
         let index = DueIndex::OpenWaitDeadline;
+        let through = self.kernel.now()?;
         let rows = store
-            .records_due(index, self.kernel.now()?, self.due_after.as_ref(), page)
+            .records_due(index, through, self.due_after.as_ref(), page)
             .map_err(crate::unavailable)?;
+        let due = |row: &Record| {
+            let at = index.time_of(row).filter(|at| *at <= through)?;
+            Some((at, row.key()))
+        };
+        if !in_contract(&rows, self.due_after.as_ref(), page, due) {
+            return Err(Unavailable);
+        }
         let last = rows.len() < page.get();
         for row in rows {
             let (wait, _) = unpack::<Wait>(row)?;
@@ -107,21 +116,23 @@ impl Worker {
     }
 }
 
-/// Take-in skips the entire `records_with` page and preserves the cursor if the page violates the store
-/// contract.
-fn in_contract(
+/// Take-in treats a page as a failed read unless it contains at most `page` rows and `place` yields strictly
+/// increasing positions beyond `after` (when set).
+fn in_contract<T: Ord>(
     rows: &[Versioned],
-    entry: &IndexEntry,
-    after: Option<&Key>,
+    after: Option<&T>,
     page: PageLimit,
+    place: impl Fn(&Record) -> Option<T>,
 ) -> bool {
-    let mut last = after.cloned();
+    let mut last = None;
     rows.len() <= page.get()
         && rows.iter().all(|row| {
-            let key = row.record().key();
-            let rises = crate::advances(last.as_ref(), &key).is_ok();
-            last = Some(key);
-            rises && index_entries(row.record()).contains(entry)
+            let next = place(row.record());
+            let rises = next
+                .as_ref()
+                .is_some_and(|next| crate::advances(last.as_ref().or(after), next).is_ok());
+            last = next;
+            rises
         })
 }
 

@@ -204,13 +204,21 @@ impl RecordStore for BentPages {
 enum DueBend {
     Clock,
     Fails,
+    Behind,
+    Reversed,
+    Long,
+    Early,
+    Settled,
+    Foreign,
 }
 
-/// `cursors` holds the `after` of each `OpenWaitDeadline` read, in call order.
+/// `cursors` holds the `after` of each `OpenWaitDeadline` read, in call order. `correlated` is the answer of the
+/// next `pending_events_by_correlation` read.
 struct BentDue {
     store: Arc<dyn RecordStore>,
     bend: Mutex<Option<DueBend>>,
     cursors: Mutex<Vec<Option<(Timestamp, Key)>>>,
+    correlated: Mutex<Option<Vec<Versioned>>>,
 }
 
 impl RecordStore for BentDue {
@@ -236,12 +244,59 @@ impl RecordStore for BentDue {
         }
         locked(&self.cursors).push(after.cloned());
         let bent = |bend: &mut DueBend| !matches!(bend, DueBend::Clock);
-        match locked(&self.bend).take_if(bent) {
-            Some(_) => Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "due page unavailable",
-            )),
-            None => self.store.records_due(index, through, after, limit),
+        let Some(bend) = locked(&self.bend).take_if(bent) else {
+            return self.store.records_due(index, through, after, limit);
+        };
+        let (after, len) = match bend {
+            DueBend::Fails => {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "due page unavailable",
+                ));
+            }
+            DueBend::Behind => (None, limit.get()),
+            DueBend::Long => (after, limit.get() + 1),
+            _ => (after, limit.get()),
+        };
+        let len = PageLimit::new(len).expect("a bent page within the port's bound");
+        let mut page = self.store.records_due(index, through, after, len)?;
+        let last = page.last().expect("a bent page holds a row").clone();
+        let Record::Wait(mut wait) = last.record().clone() else {
+            panic!("a due page holds waits")
+        };
+        let shown = match bend {
+            DueBend::Early => {
+                wait.deadline = Timestamp::from_millis(through.as_millis() + 1);
+                Some(Record::Wait(wait))
+            }
+            DueBend::Settled => {
+                wait.state = WaitState::TimedOut;
+                Some(Record::Wait(wait))
+            }
+            DueBend::Foreign => {
+                let task = self.store.get(&Key::Task(wait.task))?;
+                Some(task.expect("the wait's task").into_record())
+            }
+            _ => None,
+        };
+        if let Some(shown) = shown {
+            let at = page.len() - 1;
+            page[at] = Versioned::new(shown, last.version());
+        }
+        if matches!(bend, DueBend::Reversed) {
+            page.reverse();
+        }
+        Ok(page)
+    }
+    fn pending_events_by_correlation(
+        &self,
+        id: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        match locked(&self.correlated).take() {
+            Some(page) => Ok(page),
+            None => self.store.pending_events_by_correlation(id, after, limit),
         }
     }
     forward! {
@@ -249,7 +304,6 @@ impl RecordStore for BentDue {
         fn scan(kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
         fn event_by_delivery(delivery: &DeliveryId) -> Result<Option<Versioned>, PortError>;
         fn pending_event_summary(source: &SourceId) -> Result<PendingSummary, PortError>;
-        fn pending_events_by_correlation(id: CorrelationId, after: Option<EventId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
         fn open_waits_of_task(task: TaskId, after: Option<CorrelationId>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
         fn records_with(index: &IndexEntry, after: Option<&Key>, limit: PageLimit) -> Result<Vec<Versioned>, PortError>;
         fn commit(tx: Transaction) -> Result<(), CommitError>;
@@ -682,6 +736,7 @@ fn a_failed_due_walk_keeps_the_observed_completion() {
             store: hooked.clone(),
             bend: Mutex::default(),
             cursors: Mutex::default(),
+            correlated: Mutex::default(),
         });
         let mut ports = rig.ports.worker().ports();
         ports.record_store = store.clone();
@@ -774,4 +829,150 @@ fn a_deferred_wait_releases_the_due_slot_while_its_offer_keeps_failing() {
         WaitState::TimedOut,
         "the third walk reads past the deferred wait and times out the wait behind it"
     );
+}
+
+fn bent_due(ports: &mut Ports) -> Arc<BentDue> {
+    let store = Arc::new(BentDue {
+        store: ports.record_store.clone(),
+        bend: Mutex::default(),
+        cursors: Mutex::default(),
+        correlated: Mutex::default(),
+    });
+    ports.record_store = store.clone();
+    store
+}
+
+#[test]
+fn a_due_page_outside_the_ports_contract_settles_nothing_and_keeps_the_cursor() {
+    let bends = [
+        DueBend::Behind,
+        DueBend::Reversed,
+        DueBend::Long,
+        DueBend::Early,
+        DueBend::Settled,
+        DueBend::Foreign,
+    ];
+    for bend in bends {
+        let rig = Rig::new();
+        let lease = rig.leased_task("waiting");
+        let wait_until = |deadline: u64| {
+            let id = rig.correlation();
+            rig.kernel
+                .register_wait(&lease, wait_on(id, deadline))
+                .unwrap();
+            id
+        };
+        let waits: Vec<CorrelationId> = (1..=5).map(|n| wait_until(START + n)).collect();
+        rig.ports
+            .record_store()
+            .set(Timestamp::from_millis(START + 5));
+        let mut ports = rig.worker_ports().0;
+        let store = bent_due(&mut ports);
+        let limits = RunLimits::new(200, 600_000, PageLimit::new(2).unwrap());
+        let runner = Arc::new(InMemoryRunner::default());
+        let mut worker = Worker::new(ports, runner, vec![], limits).unwrap();
+        assert_eq!(
+            worker.take_in().settled,
+            2,
+            "{bend:?}: the first page times out"
+        );
+        let behind = wait_until(START);
+        *locked(&store.bend) = Some(bend);
+        let rows = || rig.observer().scan(RecordKind::Wait).unwrap();
+        let before = rows();
+        assert_eq!(
+            worker.take_in(),
+            TakeIn::default(),
+            "{bend:?}: the take-in acts on no row of the page"
+        );
+        assert!(locked(&store.bend).is_none(), "{bend:?}: the page was read");
+        assert_eq!(rows(), before, "{bend:?}: every wait stands as it was");
+        assert_eq!(
+            worker.take_in().settled,
+            2,
+            "{bend:?}: the page is read again"
+        );
+        let cursor = Some((Timestamp::from_millis(START + 2), Key::Wait(waits[1])));
+        assert_eq!(
+            *locked(&store.cursors),
+            [None, cursor.clone(), cursor],
+            "{bend:?}: the refused page advances no cursor"
+        );
+        let states = waits.iter().chain([&behind]).map(|&id| rig.wait(id).state);
+        let timed_out = [WaitState::TimedOut; 4];
+        assert_eq!(
+            states.collect::<Vec<_>>(),
+            [&timed_out[..], &[WaitState::Open; 2]].concat(),
+            "{bend:?}: the two pages time out, and the waits outside them stay open"
+        );
+    }
+}
+
+#[test]
+fn a_correlation_page_outside_the_ports_contract_offers_nothing() {
+    for handled in [false, true] {
+        let rig = Rig::new();
+        let lease = rig.leased_task("waiting");
+        let id = rig.correlation();
+        rig.kernel
+            .register_wait(&lease, wait_on(id, START))
+            .unwrap();
+        let foreign = rig.take_in(arrival("foreign").with_correlation_id(rig.correlation()));
+        rig.ports.clock().set(Timestamp::from_millis(START + 1));
+        let completion = rig.take_in(arrival("completion").with_correlation_id(id));
+        let (foreign, stored) = (
+            rig.row(&Key::Event(foreign)),
+            rig.row(&Key::Event(completion)),
+        );
+        let page = if handled {
+            let Record::Event(mut event) = stored.record().clone() else {
+                panic!("an event under an event key")
+            };
+            event.status = EventStatus::Handled;
+            vec![Versioned::new(Record::Event(event), stored.version())]
+        } else {
+            vec![foreign.clone(), stored]
+        };
+        let mut ports = rig.worker_ports().0;
+        let store = bent_due(&mut ports);
+        let mut worker = worker(ports, vec![]);
+        *locked(&store.correlated) = Some(page);
+        let rows = || {
+            let kinds = [RecordKind::Event, RecordKind::Wait];
+            kinds.map(|kind| rig.observer().scan(kind).unwrap())
+        };
+        let before = rows();
+        assert_eq!(
+            worker.take_in(),
+            TakeIn::default(),
+            "{handled}: the take-in offers no row of the page and times out no wait"
+        );
+        assert!(
+            locked(&store.correlated).is_none(),
+            "{handled}: the page was read"
+        );
+        assert_eq!(
+            rows(),
+            before,
+            "{handled}: every event and wait stands as it was"
+        );
+        assert_eq!(
+            worker.take_in(),
+            TakeIn::default(),
+            "{handled}: the due walk ends"
+        );
+        let took = worker.take_in();
+        assert_eq!((took.offered, took.settled), (1, 1), "{handled}");
+        assert_eq!(rig.wait(id).state, WaitState::Completed, "{handled}");
+        assert_eq!(
+            rig.event(completion).status,
+            EventStatus::Handled,
+            "{handled}"
+        );
+        assert_eq!(
+            rig.row(&foreign.record().key()),
+            foreign,
+            "{handled}: the other correlation's event stands pending"
+        );
+    }
 }

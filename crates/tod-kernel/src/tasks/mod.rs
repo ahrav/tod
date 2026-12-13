@@ -474,6 +474,11 @@ impl Kernel {
                 for row in page {
                     let (event, version) = unpack::<Event>(row)?;
                     advances(after.as_ref(), &event.id)?;
+                    if event.correlation_id != Some(wait.correlation_id)
+                        || event.status != EventStatus::Pending
+                    {
+                        return Err(KernelError::Unavailable);
+                    }
                     after = Some(event.id);
                     if found.is_none() && completes(&event, wait).is_ok() {
                         found = Some((event, version));

@@ -30,3 +30,30 @@ reads are truthful: a pending event of another source behind a row of the worker
 row more than the limit, a page in descending key order and a page that starts at the cursor's own key. For each, the
 take-in counts nothing, every event and task row stands as it was, and the next read carries the same cursor and binds
 the page's events.
+
+The due walk and the completion search take the same rule (finding C5 of the third review round on pull request
+151). `settle_due_page` reads the store's clock once, passes that time to `records_due` as `through`, and judges the
+whole page with `in_contract` before it takes the saved correlation position or acts on a row. The page holds at most
+the page limit of rows. Each row is an `Open` wait, by `DueIndex::time_of`, whose deadline is at or before `through`.
+Each pair of deadline and key sorts strictly after the pair before it, and the first after the due cursor. A page
+that fails one of these counts as a failed due read: the due cursor and the saved correlation position stay as the
+walk found them, no wait of the page is searched, offered or timed out, and the next take-in reads the page again.
+
+`completion_of` in `crates/tod-kernel/src/tasks/mod.rs` ends with `Unavailable` on a row whose correlation id differs
+from the wait's or whose status is not `Pending`. It judges every row of every page, also behind its first match, so
+`next_work`, the registration of a new wait and the due walk take no event outside
+`IndexEntry::PendingCorrelation` of the wait's id as a candidate. Before, a pending event of another correlation id
+that stood first in a page came back as the completion, `settle_wait` refused it `NotCorrelated`, and the due walk
+then committed the timeout while the wait's own completion stood pending. The due walk passes a wait whose search
+fails and reaches it again after the walk wraps. A correlation page's length is not judged: each of its rows is, and
+the search goes on from its last key.
+
+The case `a_due_page_outside_the_ports_contract_settles_nothing_and_keeps_the_cursor` of
+`crates/tod-kernel/tests/worker_inbox.rs` bends one due page six ways through a store wrapper whose point reads are
+truthful: a page that starts before the cursor, a page in descending order, one row more than the limit, a wait shown
+with a deadline past `through`, a wait shown `TimedOut` and a task row. Each page opens with a wait the walk could
+time out. For each, the take-in counts nothing, every wait row stands as it was, and the next read carries the same
+cursor and times out the page's waits. `a_correlation_page_outside_the_ports_contract_offers_nothing` answers one
+correlation read with another correlation's pending event ahead of the wait's completion, and one with the
+completion shown `Handled`: the take-in counts nothing and changes no event and no wait, and a later walk completes
+the wait by its own completion.
