@@ -22,8 +22,11 @@ decides from typed requests and stored rows; it decodes no byte that a run suppl
 `#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]`. A lost lease, a cancel and
 an `Unavailable` final step end the run with no answer. At every end the host calls `stop` once, where a `submit`
 was made under the run's id, and commits nothing: a committed `Park` or `Finish` leaves the task `Waiting` or
-`Done`, and every other end leaves it `Running`, listed one millisecond past its expiry. A failed `answer` ends the
-run as `AnswerFailed`: the verb's commit stands, no verb runs again and no reply is kept.
+`Done`, a cancel leaves it `Cancelled`, a takeover leaves it with its new holder, an `Unavailable` final step leaves
+it as the record holds it, and every other end leaves it `Running`, listed one millisecond past its expiry. A failed
+`answer` ends the run as `AnswerFailed`: the verb's commit stands, no verb runs again and no reply is kept.
+`Turn::refused` holds the kernel's error wherever the error of a kernel call went to the map, the kernel's own
+read of a stored operation among them, and none where the relay refused before any call or replied a state.
 
 An effect request is `request_effect`, then the kernel's own read of the stored operation, beside #52's decision 10.
 A stored `Confirmed`, `Failed` or `Unknown` is replied as that state with no `dispatch`; an `Intended` or

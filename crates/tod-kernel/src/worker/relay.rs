@@ -15,7 +15,11 @@ use crate::{Kernel, KernelError};
 )]
 pub(super) enum Relayed {
     /// A successful `Park` or `Finish` commit ends the run after the reply.
-    Answer(RunReply, Turn, Option<EndCause>),
+    Answer {
+        reply: RunReply,
+        turn: Turn,
+        then: Option<EndCause>,
+    },
     /// The run ends unanswered.
     End(EndCause),
 }
@@ -71,15 +75,23 @@ pub(super) fn relay(kernel: &Kernel, lease: &Lease, request: RunRequest) -> Rela
         }
     };
     match answered {
-        Ok(reply) => Relayed::Answer(reply, turn, then),
-        Err(Refused::ByRelay(refusal)) => Relayed::Answer(RunReply::Refused(refusal), turn, None),
+        Ok(reply) => Relayed::Answer { reply, turn, then },
+        Err(Refused::ByRelay(refusal)) => refused(refusal, turn),
         Err(Refused::ByVerb(error)) => match map(&error, settling) {
             Mapped::End(cause) => Relayed::End(cause),
             Mapped::Refuse(refusal) => {
                 turn.refused = Some(error);
-                Relayed::Answer(RunReply::Refused(refusal), turn, None)
+                refused(refusal, turn)
             }
         },
+    }
+}
+
+const fn refused(refusal: RunRefusal, turn: Turn) -> Relayed {
+    Relayed::Answer {
+        reply: RunReply::Refused(refusal),
+        turn,
+        then: None,
     }
 }
 
@@ -158,7 +170,7 @@ fn effect_request(
                 Err(KernelError::OutcomeUnknown) => {
                     Ok(RunReply::Effect(id, OperationState::Unknown))
                 }
-                Err(error) => Err(Refused::ByVerb(error)),
+                Err(error) => verb(Err(error)),
             }
         }
     }
