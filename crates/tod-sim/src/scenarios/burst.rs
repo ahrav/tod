@@ -160,9 +160,9 @@ fn push(planned: Planned) -> Push {
 #[cfg(test)]
 mod tests {
     use super::{DIGEST, DIGEST_PROFILE, I1, I5, I5_PROFILE, cases};
-    use crate::engine::KIND_PUSH;
     use crate::engine::witness::ROW_1_STORED;
-    use crate::plan::{Shape, burst};
+    use crate::engine::{KIND_PICK, KIND_PUSH};
+    use crate::plan::{Hold, Shape, burst};
     use crate::report::{Decision, Oracle, Report, Word};
     use crate::roles::intake::{PROBE, PUMP};
     use crate::seed::{Stream, stream};
@@ -216,6 +216,26 @@ mod tests {
         assert_eq!(head, plan.decisions, "the plan leads the trace");
         let pump = first(records, PUMP);
         assert!(first(records, PROBE) < first(records, KIND_PUSH));
+        let probe = first(records, PROBE);
+        let next = records[probe..]
+            .iter()
+            .position(|record| record.kind == KIND_PICK);
+        let next = &records[probe + next.expect("a pick after the probe's")];
+        let inside = records[probe..]
+            .iter()
+            .take_while(|record| record.kind != KIND_PICK);
+        let inside: Vec<&Decision> = inside.filter(|record| record.kind == KIND_PUSH).collect();
+        assert_eq!(
+            inside.len(),
+            plan.rest,
+            "the whole burst inside the probe's step"
+        );
+        for push in inside {
+            assert!(
+                push.call < next.call,
+                "push {push:?} lands before the probe's last port call"
+            );
+        }
         let pushed = records[..pump]
             .iter()
             .filter(|record| record.kind == KIND_PUSH);
@@ -250,6 +270,18 @@ mod tests {
                 .iter()
                 .any(|record| record.kind == KIND_PUSH)
         );
+        let late = records[pump..]
+            .iter()
+            .filter(|record| record.kind == KIND_PUSH);
+        for push in late {
+            let ordinal = usize::try_from(push.value).expect("an ordinal");
+            let hold = plan.arrivals[ordinal].hold;
+            assert_ne!(
+                hold,
+                Hold::Free,
+                "arrival {ordinal} pushed after the first pump's pick"
+            );
+        }
     }
 
     /// Case I5 over seeds 0 to 63: the probe slot picks each of the two sources in every run, also in the plans
