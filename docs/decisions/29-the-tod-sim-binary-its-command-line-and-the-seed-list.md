@@ -12,9 +12,7 @@ standard output. Every seed and case runs, also after a failure. The statuses:
   writes the case, the seed, `failure: panic:` with its payload, a line that says the panic ended the run ahead
   of its report, and both replay commands of `report::replay`, the text a failed report prints too. The command
   line, like the engine's catch, reads the payload's text and then drops a text payload and leaks any other,
-  whose destructor could panic outside the catch. The line `tod-sim: case <case> seed <seed>` that each run
-  writes to standard error ahead of its first step stands inside the engine's catch, by ticket 28's engine: a
-  standard error that refuses it ends the run as a failed report with `panic`, so the binary exits with 1.
+  whose destructor could panic outside the catch.
 - 2: the arguments do not parse (an unknown flag, a flag with no value, `--seed` and `--seeds` together or
   twice, `--case` twice, neither seed flag, a seed that is not a decimal `u64`, an argument that is not
   Unicode), the seed file cannot be read, holds more than the 64 KiB of `cli::SEED_FILE_BOUND`
@@ -27,7 +25,9 @@ standard output. Every seed and case runs, also after a failure. The statuses:
 
 The binary reads no environment variable, and `main` alone ends the process, with `std::process::exit` after
 it flushes standard output. Its manifest entry sets `test = false`; the integration test `tests/intake.rs`
-runs the built binary.
+runs the built binary. Each run writes the line `tod-sim: case <case> seed <seed>` to standard error ahead of
+its first step, by ticket 28's engine, which drops that write's error outside unit tests: a standard error
+that refuses writes changes neither a run's verdict nor the binary's exit status.
 
 **The seed list.** `sim/seeds.txt` holds one decimal seed a line, then `#` and what the seed found. Blank lines
 and lines that start with `#`, after leading white space, are skipped. For a failed seed the comment names its
