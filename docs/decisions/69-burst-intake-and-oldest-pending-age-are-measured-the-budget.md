@@ -154,8 +154,9 @@ deletes the listed names under the `Scratch`'s directory whoever made them, so a
 after a failed `burst::on_disk`, as the bench does. The caller of `burst::on_disk` keeps the run directory and
 every directory above it in place and writable by the owner alone until `burst::remove` returns.
 
-The bench's own failures (an unknown measure, a failed creation of its directory, a reading with no figure, a
-failed write) stand in a private type of its runner; `Error::Run` names a refused run directory and
+The bench's own failures (an unknown measure, a refused scratch root, a failed creation of its directory, a run
+directory whose owner differs from the scratch root's, a reading with no figure, a failed write) stand in a private
+type of its runner, each with a text of its own; `Error::Run` names a refused run directory and
 `Error::Cleanup` a failed removal. No error text holds a path, a key, a payload byte or an engine text: the text of
 `Error::Cleanup` prints the place's label in the `Debug` form of `stores::Place` beside the error's kind, as in
 `removing the run's files at Named(5): not a directory`, and a label names a role or an index of a list. The

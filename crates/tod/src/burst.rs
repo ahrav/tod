@@ -600,7 +600,9 @@ mod disk {
     enum Failure {
         Burst(Error),
         Measure,
+        Root(ErrorKind),
         Dir(ErrorKind),
+        Owner,
         Figure,
         Output(ErrorKind),
     }
@@ -616,7 +618,15 @@ mod disk {
             match self {
                 Self::Burst(error) => error.fmt(f),
                 Self::Measure => f.write_str("the measure is none of the burst's"),
+                Self::Root(kind) => write!(
+                    f,
+                    "checking the scratch root, which must be a directory no group or other user can write: \
+                     {kind}"
+                ),
                 Self::Dir(kind) => write!(f, "making the run's directory: {kind}"),
+                Self::Owner => {
+                    f.write_str("the run's directory and the scratch root have different owners")
+                }
                 Self::Figure => f.write_str("the reading gives no figure for the measure"),
                 Self::Output(kind) => write!(f, "writing the line: {kind}"),
             }
@@ -645,17 +655,18 @@ mod disk {
         if !MEASURES.contains(&measure) {
             return Err(Failure::Measure);
         }
-        let failure = |error: io::Error| Failure::Dir(error.kind());
-        let scratch = stores::resolve(scratch).map_err(failure)?;
-        let root = stores::check_private_root(&scratch).map_err(failure)?;
+        let refused = |error: io::Error| Failure::Root(error.kind());
+        let scratch = stores::resolve(scratch).map_err(refused)?;
+        let root = stores::check_private_root(&scratch).map_err(refused)?;
         let workload = Workload::new(SEED)?;
+        let failure = |error: io::Error| Failure::Dir(error.kind());
         let dir = Scratch::new(&scratch, &format!("{measure}-{SEED}")).map_err(failure)?;
         if stores::check_private_root(dir.path())
             .map_err(failure)?
             .uid()
             != root.uid()
         {
-            return Err(Failure::Dir(ErrorKind::PermissionDenied));
+            return Err(Failure::Owner);
         }
         let reading = on_disk(dir.path(), &workload);
         finish(measure, reading, out, || remove(&dir, &workload))
@@ -678,10 +689,12 @@ mod disk {
     #[cfg(test)]
     mod tests {
         use std::cell::{Cell, RefCell};
+        use std::fs::{self, DirBuilder, Permissions};
         use std::io::{self, ErrorKind, Write};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
         use super::{Error, Failure, Reading, finish};
-        use crate::stores::{Place, Unremoved};
+        use crate::stores::{Place, Scratch, Unremoved};
 
         fn refused(kind: ErrorKind) -> Error {
             Error::Cleanup(Unremoved(Place::Run, kind))
@@ -818,6 +831,51 @@ mod disk {
                     format!("removing the run's files at {label}: {kind}")
                 );
             }
+        }
+
+        #[test]
+        fn a_refused_scratch_root_prints_its_own_text() {
+            let binary = std::env::current_exe().expect("the test binary");
+            let parent = binary.parent().expect("the test binary's directory");
+            let case = Scratch::new(parent, "burst-root").expect("a new scratch directory");
+            let shared = case.path().join("shared");
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&shared)
+                .expect("the directory is new");
+            fs::set_permissions(&shared, Permissions::from_mode(0o770)).expect("the mode is set");
+            let file = case.path().join("file");
+            fs::write(&file, b"sentinel").expect("the file is written");
+            let refusals = [
+                (&shared, ErrorKind::PermissionDenied),
+                (&file, ErrorKind::NotADirectory),
+            ];
+            for (root, kind) in refusals {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let result = super::run("burst_intake", root, &mut out);
+                assert_eq!(super::report(result, &mut err), super::ExitCode::FAILURE);
+                assert!(out.is_empty(), "a refused scratch root writes no line");
+                assert_eq!(
+                    String::from_utf8(err).expect("the line is text"),
+                    format!(
+                        "the burst bench failed: checking the scratch root, which must be a directory no group or \
+                         other user can write: {kind}\n"
+                    )
+                );
+            }
+            let entries = fs::read_dir(&shared).expect("the directory lists");
+            assert_eq!(entries.count(), 0, "the refused root holds no run");
+            assert_eq!(fs::read(&file).ok(), Some(b"sentinel".to_vec()));
+            let mut err = Vec::new();
+            let exit = super::report(Err(Failure::Owner), &mut err);
+            assert_eq!(exit, super::ExitCode::FAILURE);
+            assert_eq!(
+                String::from_utf8(err).expect("the line is text"),
+                "the burst bench failed: the run's directory and the scratch root have different owners\n"
+            );
+            fs::set_permissions(&shared, Permissions::from_mode(0o700)).expect("the mode is set");
+            case.remove(&[file], &[shared, case.path().to_path_buf()])
+                .expect("the case's names are removed");
         }
     }
 }
