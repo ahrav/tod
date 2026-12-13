@@ -154,6 +154,15 @@ Both stay within 2 percent, so each bench takes the burst in once. A single run 
 474.943 here, and 384.080 at 71749d7, the commit before, whose timed code matches 0ffee94; that set's other
 readings stand in no record this entry holds, and the median of five absorbs one such run.
 
+After the review's two rounds the check ran again, five runs twice for each bench at f920473 on the same host,
+with no run repeated, readings to three decimals; the code from `h0` to `h2`, the kernel and the adapters stand as
+at 0ffee94:
+
+- `burst_intake`, first five: 533.544, 532.798, 533.490, 532.117, 533.236 (median 533.236); second five: 533.041,
+  532.663, 534.944, 532.162, 531.280 (median 532.663). The medians differ by 0.107 percent of the first.
+- `oldest_pending_age`, first five: 3.539, 3.539, 3.542, 3.542, 3.535 (median 3.539); second five: 3.545, 3.538,
+  3.541, 3.539, 3.538 (median 3.539). The medians differ by 0 percent of the first.
+
 ## The review of the hash's build mode
 
 #1 left a review of the `blake3` build mode for the first measurement of `burst_intake`. A standalone sweep that
