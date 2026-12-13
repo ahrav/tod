@@ -1,4 +1,5 @@
-//! The host and run role steps of the `tasks` scenario, with their task and effect-row actions. Each step draws the order in which it tries its actions from the
+//! The host and run role steps of the `tasks` scenario, with their task and effect-row actions; the wait-row
+//! actions of both stand in `roles::waits`. Each step draws the order in which it tries its actions from the
 //! slot's workload stream and does the first enabled one, so neither the pump nor the host starves the run
 //! step under some plans.
 
@@ -21,7 +22,7 @@ use crate::plan_tasks::{
 use crate::ports::Verb;
 use crate::report::{Failure, Word};
 use crate::roles::{
-    Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb, task_of,
+    Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb, task_of, waits,
 };
 use crate::slot::{Attempt, SlotContext};
 
@@ -131,7 +132,8 @@ fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
     move |snapshot| snapshot.task(task).is_none_or(|held| held.state != Running)
 }
 
-/// The host step: `bind`; `reconcile` or `record_receipt` for a held write, and `record_receipt` once more after
+/// The host step: `bind`; `settle_wait` with a completion or a timeout; `reconcile` or `record_receipt` for a
+/// held write, and `record_receipt` once more after
 /// `Confirmed`; the planned `cancel_task`, and the plan's closing verb for each operation of the cancelled task
 /// with a held write.
 pub struct Host {
@@ -195,7 +197,7 @@ impl Host {
         for (at, task) in tasks.iter().enumerate() {
             let Some((task, state)) = *task else { continue };
             for (row, kind) in self.plan.tasks[at].rows.iter().enumerate() {
-                let RowPlan::Effect(to) = *kind;
+                let RowPlan::Effect(to) = *kind else { continue };
                 let found = operation_at(&snapshot, task, to);
                 let found = found.and_then(|held| Some((held, receipt_of(&snapshot, held)?)));
                 let Some((held, receipt)) = found else {
@@ -305,19 +307,25 @@ fn close(
 
 impl Role for Host {
     fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
-        let actions: [Action<Self>; 3] = [Self::bind, Self::receipt, Self::cancel];
+        let actions: [Action<Self>; 5] = [
+            Self::bind,
+            |host, ctx| waits::settle_completion(ctx, &host.plan),
+            |host, ctx| waits::settle_timeout(ctx, &host.plan),
+            Self::receipt,
+            Self::cancel,
+        ];
         first_enabled(self, ctx, KIND_HOST_ORDER, &actions)
     }
 }
 
-/// The run step: `claim`; the step for the next open row, with the row's intent carried inside it or requested
-/// ahead of it; `dispatch`; finish; and, where the run enables `duplicate`, a request made again with new bytes
-/// for a row that already has an operation.
+/// The run step: `claim`; the step for the next open row, with the row's wait or intent carried inside it or
+/// registered or requested ahead of it; `dispatch`; park; finish; and, where the run enables `duplicate`, a
+/// request made again with new bytes for a row that already has an operation, or a registration made again.
 pub struct Run {
     pub plan: Arc<TaskPlan>,
     /// The count of intents this slot built, which gives each its own bytes.
     sent: u64,
-    /// The rows, by plan ordinal and row, that this slot requested again.
+    /// The rows, by plan ordinal and row, that this slot requested or registered again.
     again: BTreeSet<(usize, usize)>,
 }
 
@@ -358,15 +366,15 @@ impl Run {
         format!("t{at}r{row}n{}", self.sent).into_bytes()
     }
 
-    /// Whether the row's intent goes ahead of its step, by a draw.
+    /// Whether the row's continuation goes ahead of its step: always where the plan says so, else by a draw.
     fn ahead(&self, ctx: &mut SlotContext) -> bool {
-        let ahead = ctx.draw(2) == 0;
+        let ahead = self.plan.ahead || ctx.draw(2) == 0;
         ctx.decide(KIND_AHEAD, u64::from(ahead));
         ahead
     }
 
     /// The step for the first row whose event is not handled, once that event reads as bound to the lease's
-    /// task. Its intent is named in the step also where it was stored ahead of it.
+    /// task. Its wait or intent is named in the step also where it was stored ahead of it.
     fn step_row(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
         let Some(held) = self.held(ctx) else {
             return Ok(Did::Idle);
@@ -382,7 +390,17 @@ impl Run {
             return Ok(Did::Idle);
         };
         let event = event.id;
-        let RowPlan::Effect(to) = rows[row];
+        let to = match rows[row] {
+            RowPlan::Effect(to) => to,
+            RowPlan::Wait(wait) if waits::held_back(&held.view, (held.at, row), &wait) => {
+                return Ok(Did::Idle);
+            }
+            RowPlan::Wait(wait) => {
+                let ahead = held.view.wait(wait.correlation).is_none() && self.ahead(ctx);
+                let row = (held.at, row);
+                return waits::step(ctx, &held.view, &held.lease, row, wait, event, ahead);
+            }
+        };
         let ahead = operation_at(&held.view, held.lease.task, to).is_none() && self.ahead(ctx);
         let step = (!ahead).then_some(event);
         self.request(ctx, &held, row, to, step)
@@ -447,7 +465,7 @@ impl Run {
         let planned = &self.plan.tasks[held.at];
         let mut candidates = Vec::new();
         for (row, kind) in planned.rows.iter().enumerate() {
-            let RowPlan::Effect(to) = *kind;
+            let RowPlan::Effect(to) = *kind else { continue };
             let Some(operation) = operation_at(&held.view, held.lease.task, to) else {
                 continue;
             };
@@ -481,7 +499,7 @@ impl Run {
         })
     }
 
-    /// A request made again, once for each row, where the run enables `duplicate`.
+    /// A request or a registration made again, once for each row, where the run enables `duplicate`.
     fn again(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
         if !ctx.enabled(Word::Duplicate) {
             return Ok(Did::Idle);
@@ -491,17 +509,27 @@ impl Run {
         };
         let mut candidates = Vec::new();
         for (row, kind) in self.plan.tasks[held.at].rows.iter().enumerate() {
-            let RowPlan::Effect(to) = *kind;
-            let stored = operation_at(&held.view, held.lease.task, to).is_some();
+            let stored = match kind {
+                RowPlan::Effect(to) => operation_at(&held.view, held.lease.task, *to).is_some(),
+                RowPlan::Wait(wait) => held
+                    .view
+                    .wait(wait.correlation)
+                    .is_some_and(|stored| stored.task == held.lease.task),
+            };
             if stored && !self.again.contains(&(held.at, row)) {
-                candidates.push((row, (row, to)));
+                candidates.push((row, (row, *kind)));
             }
         }
-        let Some((row, to)) = ctx.pick(KIND_AGAIN, candidates) else {
+        let Some((row, kind)) = ctx.pick(KIND_AGAIN, candidates) else {
             return Ok(Did::Idle);
         };
         self.again.insert((held.at, row));
-        self.request(ctx, &held, row, to, None)
+        match kind {
+            RowPlan::Effect(to) => self.request(ctx, &held, row, to, None),
+            RowPlan::Wait(wait) => {
+                waits::register(ctx, &held.view, &held.lease, (held.at, row), wait, true)
+            }
+        }
     }
 
     fn finish(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
@@ -530,10 +558,11 @@ impl Run {
 
 impl Role for Run {
     fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
-        let actions: [Action<Self>; 5] = [
+        let actions: [Action<Self>; 6] = [
             |run, ctx| claim(ctx, &run.plan.expected),
             Self::step_row,
             Self::dispatch,
+            |run, ctx| waits::park(ctx, &run.plan),
             Self::finish,
             Self::again,
         ];

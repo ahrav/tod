@@ -11,7 +11,9 @@ use tod_core::records::{
 };
 use tod_core::verbs::EffectRequest;
 
+use crate::engine::STORE_START;
 use crate::faults::Profile;
+use crate::plan_waits::WaitRow;
 use crate::scenarios::{Push, View};
 use crate::seed::{Stream, below, cohort, stream};
 
@@ -28,6 +30,15 @@ pub const EFFECT_ROWS: u64 = 2;
 pub enum RowPlan {
     /// An effect row at the destination of this fixture ordinal.
     Effect(usize),
+    Wait(WaitRow),
+}
+
+/// The kinds of rows a plan draws: effect rows alone, wait rows alone, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rows {
+    Effects,
+    Waits,
+    Mixed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,14 +57,19 @@ pub enum Closing {
 }
 
 /// A case's sizes and rules for its plan. `tasks` bounds the count of finding-serving tasks, beside the pair of
-/// goal-serving tasks where `goal_pair` holds. With `cancel` the first finding-serving task is the cancel set
-/// of one.
+/// goal-serving tasks where `goal_pair` holds. With `cancel` a finding-serving task of effect rows alone is the
+/// cancel set of one: the first, or with `both` the second, since `both` gives the first one wait row and one
+/// effect row at least.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
     pub slots: (u64, u64),
     pub tasks: (u64, u64),
+    pub rows: Rows,
     pub goal_pair: bool,
     pub cancel: bool,
+    pub both: bool,
+    /// The run step registers or requests every row's continuation ahead of its step.
+    pub ahead: bool,
     pub profile: Profile,
 }
 
@@ -62,6 +78,7 @@ pub struct TaskPlan {
     pub slots: usize,
     pub tasks: Vec<PlanTask>,
     pub closing: Closing,
+    pub ahead: bool,
     pub findings: usize,
     pub expected: ExpectedWork,
 }
@@ -90,6 +107,12 @@ pub fn delivery(task: usize, row: usize) -> DeliveryId {
     DeliveryId::new(source(), key(&format!("t{task}r{row}")))
 }
 
+/// The delivery of the completion of wait row `row` in task `task`.
+#[must_use]
+pub fn completion(task: usize, row: usize) -> DeliveryId {
+    DeliveryId::new(source(), key(&format!("t{task}r{row}c")))
+}
+
 /// The task that the first row's event of planned task `task` is bound to, read through the host handle.
 #[must_use]
 pub fn stored_task(view: &View<'_>, task: usize) -> Option<TaskId> {
@@ -108,12 +131,30 @@ fn arrival(task: usize, row: usize, subjects: Vec<tod_core::records::SubjectId>)
     Arrival::new(key, kind, subjects, b"payload".to_vec())
 }
 
-/// A task's effect rows, at the two destinations in drawn order.
-fn rows_of(params: &InMemoryEntropy, count: u64) -> Vec<RowPlan> {
+/// A task's rows: effect rows at the two destinations in drawn order, one at most at each, and wait rows; with
+/// `both` one wait row and one effect row at least, in drawn order.
+fn rows_of(params: &InMemoryEntropy, rows: Rows, count: u64, both: bool) -> Vec<RowPlan> {
     let first = usize::try_from(below(params, 2)).expect("0 or 1");
-    let count = usize::try_from(count).expect("a small count");
-    let at = |row: usize| RowPlan::Effect((first + row) % DESTINATIONS.len());
-    (0..count).map(at).collect()
+    let mut kinds = Vec::new();
+    for at in 0..count {
+        let effects = kinds
+            .iter()
+            .filter(|kind| matches!(kind, RowPlan::Effect(_)))
+            .count();
+        let effect = match rows {
+            Rows::Effects => true,
+            Rows::Waits => false,
+            Rows::Mixed if both && at < 2 => (at == 0) == (first == 0),
+            Rows::Mixed => below(params, 2) == 0,
+        };
+        let room = effects < DESTINATIONS.len();
+        kinds.push(if effect && room {
+            RowPlan::Effect((first + effects) % DESTINATIONS.len())
+        } else {
+            RowPlan::Wait(WaitRow::draw(params, STORE_START))
+        });
+    }
+    kinds
 }
 
 impl TaskPlan {
@@ -131,21 +172,33 @@ impl TaskPlan {
         };
         let mut tasks: Vec<PlanTask> = (0..2).filter(|_| shape.goal_pair).map(goal).collect();
         let count = usize::try_from(draw_in(&params, shape.tasks)).expect("a small count");
+        let cancelled = usize::from(shape.both);
         for finding in 0..count {
             let used: usize = tasks.iter().map(|task| task.rows.len()).sum();
             let later = count - finding - 1;
             let room = u64::try_from(MAX_ROWS - used - later).expect("a small count");
             let size = draw_in(&params, (1, MAX_TASK_ROWS)).min(room);
+            let cancel = shape.cancel && finding == cancelled;
+            let both = shape.both && finding == 0;
+            let kinds = if cancel { Rows::Effects } else { shape.rows };
+            let size = match kinds {
+                Rows::Effects => size.min(EFFECT_ROWS),
+                Rows::Mixed if both => size.max(2),
+                Rows::Waits | Rows::Mixed => size,
+            };
             tasks.push(PlanTask {
                 finding: Some(finding),
-                rows: rows_of(&params, size.min(EFFECT_ROWS)),
-                cancelled: shape.cancel && finding == 0,
+                rows: rows_of(&params, kinds, size, both),
+                cancelled: cancel,
             });
         }
         let planned = tasks.iter().enumerate().map(|(at, task)| {
             let rows = task.rows.iter().enumerate().map(|(row, kind)| {
-                let RowPlan::Effect(to) = kind;
-                Row::new(delivery(at, row), RowKind::Effect(destination(*to)))
+                let kind = match kind {
+                    RowPlan::Effect(to) => RowKind::Effect(destination(*to)),
+                    RowPlan::Wait(wait) => RowKind::Wait(wait.correlation),
+                };
+                Row::new(delivery(at, row), kind)
             });
             PlannedTask::new(rows.collect(), task.cancelled)
         });
@@ -156,10 +209,11 @@ impl TaskPlan {
             expected: ExpectedWork::new(planned.collect()),
             tasks,
             closing,
+            ahead: shape.ahead,
         }
     }
 
-    /// Each row's own arrival. A first row's arrival names its task's finding
+    /// Each row's own arrival, and each wait row's completion. A first row's arrival names its task's finding
     /// by fixture ordinal, or no subject for a goal-serving task; a later row's names its task and waits until
     /// the task is stored.
     #[must_use]
@@ -175,15 +229,20 @@ impl TaskPlan {
                     arrival(task, 0, subjects.collect())
                 }),
             });
-            for row in 1..planned.rows.len() {
-                pushes.push(Push {
-                    source: 0,
-                    ready: Box::new(move |view| stored_task(view, task).is_some()),
-                    content: Box::new(move |view| {
-                        let id = stored_task(view, task).expect("the task is stored");
-                        arrival(task, row, Vec::new()).with_task(id)
-                    }),
-                });
+            for (row, kind) in planned.rows.iter().enumerate() {
+                if row > 0 {
+                    pushes.push(Push {
+                        source: 0,
+                        ready: Box::new(move |view| stored_task(view, task).is_some()),
+                        content: Box::new(move |view| {
+                            let id = stored_task(view, task).expect("the task is stored");
+                            arrival(task, row, Vec::new()).with_task(id)
+                        }),
+                    });
+                }
+                if let RowPlan::Wait(wait) = kind {
+                    pushes.extend(wait.completion(&completion(task, row)));
+                }
             }
         }
         pushes

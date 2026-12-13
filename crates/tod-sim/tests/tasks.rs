@@ -1,4 +1,5 @@
-//! The graded cases of the `tasks` scenario, printed as `sim::i2::` and `acceptance::p10::`, and the sweep of this file's witnesses. Each case reads its seed through
+//! The graded cases of the `tasks` scenario, printed as `sim::i2::`, `sim::i3::`, `sim::i6::` and
+//! `acceptance::p10::`, and the sweep of this file's witnesses. Each case reads its seed through
 //! `tod_sim::seed::read_seed` and fails by its own assertion with the text that `run_case` returns. A failure
 //! replays with `TOD_SEED=<seed> cargo test -p tod-sim -- <case> --exact`.
 
@@ -41,27 +42,46 @@ mod sim {
     mod i2 {
         graded!(one_action_one_write_across_workers);
     }
+
+    mod i3 {
+        graded!(waits_settle_once_under_racing_settlers);
+    }
+
+    mod i6 {
+        graded!(two_workers_crash_one_other_finishes);
+        graded!(stale_holder_is_fenced_inside_a_verb);
+    }
 }
 
 mod witness {
     use tod_sim::engine::witness as engine;
     use tod_sim::report::sweep;
     use tod_sim::roles::tasks::witness as roles;
+    use tod_sim::roles::waits::witness as waits;
 
-    /// The witnesses that the effect rows reach: rows 2 to 4, 9 to 11 and 14 of the specification's
-    /// wrong-kernel table, episodes 1, 3 and 4, the pair of goal-serving tasks and the five fault kinds, each
-    /// with the prefix whose cases must reach it. Rows 11 and 4 stand for episodes 1 and 4; episode 3 has a
-    /// counter of its own. A receipt recorded a second time is the destination that answers twice or late.
-    const WITNESSES: [(&str, Option<&str>); 17] = [
+    /// Rows 2 to 6 and 9 to 14 of the specification's wrong-kernel table, the four episodes, the pair of
+    /// goal-serving tasks and the five fault kinds, each with the prefix whose cases must reach it. Rows 11, 13
+    /// and 4 stand for episodes 1, 2 and 4; episode 3 has a counter of its own. A receipt recorded a second
+    /// time is the destination that answers twice or late.
+    const WITNESSES: [(&str, Option<&str>); 26] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
         (roles::ROW_4_RECORD_RECEIPT, Some("sim::i2::")),
         (roles::ROW_4_RECONCILE, Some("sim::i2::")),
+        (waits::ROW_5_EARLY, None),
+        (waits::ROW_5_UNREGISTERED, None),
+        (waits::ROW_5_REGISTRATION, None),
+        (waits::ROW_6, None),
         (engine::ROW_9, None),
         (engine::ROW_10, None),
         (engine::ROW_11, Some("sim::i2::")),
-        (engine::ROW_14, None),
+        (waits::ROW_12_STORE, Some("sim::i3::")),
+        (waits::ROW_12_CLOCK, Some("sim::i3::")),
+        (engine::ROW_13_REGISTER_WAIT, Some("sim::i6::")),
+        (engine::ROW_13_REQUEST_EFFECT, Some("sim::i6::")),
+        (engine::ROW_13_DISPATCH, Some("sim::i6::")),
+        (engine::ROW_14, Some("sim::i6::")),
         (engine::EPISODE_3, None),
         (roles::GOAL_PAIR, None),
         (engine::NESTED_COMMIT, None),
@@ -72,9 +92,12 @@ mod witness {
         (roles::RECEIPT_AGAIN, None),
     ];
 
+    /// `i6_c` must count a premise in each `sim::i6::` case with the oracle on.
+    const PREMISES: [(&str, &str); 1] = [("i6_c", "sim::i6::")];
+
     #[test]
     fn dev_seeds_reach_every_witness() {
-        let found = sweep(&crate::cases(), 0, &WITNESSES, &[]);
+        let found = sweep(&crate::cases(), 0, &WITNESSES, &PREMISES);
         assert!(found.is_empty(), "{}", found.join("\n"));
     }
 }
@@ -94,7 +117,7 @@ mod acceptance {
         use tod_kernel::Kernel;
         use tod_sim::engine::{Point, STORE_START, evaluate};
         use tod_sim::faults::Profile;
-        use tod_sim::plan_tasks::{Shape, delivery, destination, request, source};
+        use tod_sim::plan_tasks::{Rows, Shape, delivery, destination, request, source};
         use tod_sim::ports::{SlotId, Verb};
         use tod_sim::report::{Case, Oracle, Report, Word};
         use tod_sim::scenarios::tasks::run_shape;
@@ -104,13 +127,16 @@ mod acceptance {
 
         const ALL_WORDS: &str = "acceptance::p10::every_word_at_once_passes_the_whole_oracle";
 
-        /// Effect rows with the pair of goal-serving tasks, a cancel set of one and all four episodes, with all
+        /// Mixed rows with the pair of goal-serving tasks, a cancel set of one and all four episodes, with all
         /// five words enabled whatever the cohort.
         const ALL_WORDS_SHAPE: Shape = Shape {
             slots: (2, 3),
             tasks: (1, 2),
+            rows: Rows::Mixed,
             goal_pair: true,
             cancel: true,
+            both: false,
+            ahead: false,
             profile: Profile {
                 episodes: &[1, 2, 3, 4],
                 drawn_crashes: true,

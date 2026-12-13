@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::engine::run;
 use crate::faults::Profile;
-use crate::plan_tasks::{DESTINATIONS, Shape, TaskPlan, destination, source};
+use crate::plan_tasks::{DESTINATIONS, Rows, Shape, TaskPlan, destination, source};
 use crate::report::{Case, Oracle, Report};
 use crate::roles::Role;
 use crate::roles::intake::Pump;
@@ -22,8 +22,11 @@ pub const I2: &str = "sim::i2::one_action_one_write_across_workers";
 pub const I2_SHAPE: Shape = Shape {
     slots: (2, 3),
     tasks: (1, 2),
+    rows: Rows::Effects,
     goal_pair: true,
     cancel: true,
+    both: false,
+    ahead: false,
     profile: Profile {
         episodes: &[1, 3, 4],
         drawn_crashes: true,
