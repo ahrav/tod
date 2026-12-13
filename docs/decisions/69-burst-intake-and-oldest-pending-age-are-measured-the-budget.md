@@ -112,13 +112,13 @@ appends and the stores' creation leave them.
 
 ## Wiring and the feature
 
-The workload, the driver, the reading and `line` need no adapter and stand ungated. `burst::on_disk`,
-`burst::remove`, `burst::bench`, `burst::bench_into`, the two bench targets and the tests over the real adapters
-stand behind the feature `intake-spool`, which is on by default, makes `tod-intake-spool` a dependency and turns
-on `store-sqlite` and `blob-fs`. `burst::bench` passes the process's standard output to
-`burst::bench_into(measure, scratch, out)`, which takes it as a parameter: a test reads the line and, at the write
-of the line, the run directory's name, its mode and the blob store's compartment files. A test of the package's
-library pins the text of both bench mains, one call of `burst::bench` each.
+The workload, the driver, the reading and `line` need no adapter and stand ungated. `burst::on_disk`, the type
+`burst::Filled` of its value, `burst::remove`, `burst::bench`, `burst::bench_into`, the two bench targets and the
+tests over the real adapters stand behind the feature `intake-spool`, which is on by default, makes
+`tod-intake-spool` a dependency and turns on `store-sqlite` and `blob-fs`. `burst::bench` passes the process's
+standard output to `burst::bench_into(measure, scratch, out)`, which takes it as a parameter: a test reads the
+line and, at the write of the line, the run directory's name, its mode and the blob store's compartment files. A
+test of the package's library pins the text of both bench mains, one call of `burst::bench` each.
 The kernel crate becomes a dependency of the package. A bench makes its run directory with
 `stores::Scratch::new(scratch, "<measure>-0")` under `CARGO_TARGET_TMPDIR`: the directory named `<measure>-0`
 followed by the process id, the time in nanoseconds since the epoch and a count, made with mode 0700 by a call
@@ -128,15 +128,18 @@ through a run. In the run directory stand the spool at `spool`, created with the
 through `stores::create` at `stores`, at their production sync levels; the core's in-memory clock, entropy and
 destination. `burst::on_disk` resolves the run directory once, refuses (`Error::Run`) one that is a link, another
 file or a directory a group or other user can write, read at inspection time, and makes the spool and the stores
-under that resolved path. Once the driver's checks pass and `line` gives the line, the bench writes the line and
-flushes standard output, then calls `burst::remove`; a failed check leaves the directory in place, a failed write
-still removes the run's files and then exits non-zero, and a failed removal prints its error on standard error
-after the line and exits non-zero.
+under that resolved path. Where the driver's checks pass, `burst::on_disk` returns beside the reading a
+`burst::Filled`, a value that names the resolved run directory and the workload's four compartments. The type has
+no public constructor and no public field, so a caller holds a `Filled` of a run directory only from a successful
+`burst::on_disk` of that directory; a failed call returns its error and no value. Once `line` gives the line, the
+bench writes the line and flushes standard output, then calls `burst::remove` with the value of its own
+`burst::on_disk`; a failed check leaves the directory in place, a failed write still removes the run's files and
+then exits non-zero, and a failed removal prints its error on standard error after the line and exits non-zero.
 
-`burst::remove(scratch, workload)` takes the `Scratch` whose path its caller gave `burst::on_disk`, and the same
-workload, and removes by name through that `Scratch` in three calls: `Scratch::remove` with the spool's file and
-its three engine names, the record store's file `stores/records/store.db`, the blob store's marker
-`stores/blobs/LAYOUT` and the directory `spool`; then `Scratch::remove_stores` on `stores` with the workload's four
+`burst::remove(scratch, filled)` takes the `Scratch` whose path its caller gave `burst::on_disk` and the `Filled`
+that the call returned, and removes by name through that `Scratch` in three calls: `Scratch::remove` with the
+spool's file and its three engine names, the record store's file `stores/records/store.db`, the blob store's marker
+`stores/blobs/LAYOUT` and the directory `spool`; then `Scratch::remove_stores` on `stores` with the value's four
 compartments; then `Scratch::remove` with the run directory. Before its first unlink, each call reads each directory
 from a listed path's parent up to the scratch root (a directory and no link, writable by no group and no other,
 owned by the run's user); where one fails, the call removes nothing and `burst::remove` returns `Error::Cleanup`
@@ -150,9 +153,11 @@ directory, at `spool`, at `stores`, at `stores/records` or at `stores/blobs` sto
 The second call lists the marker again and finds it absent. A listed name that is absent is no error. The removal
 walks no tree, follows no link, changes no mode and calls no recursive removal; what is left is the limit that ticket
 40's entry states: a process of the same user can change a path between the read and an unlink. `burst::remove`
-deletes the listed names under the `Scratch`'s directory whoever made them, so a caller leaves a directory in place
-after a failed `burst::on_disk`, as the bench does. The caller of `burst::on_disk` keeps the run directory and
-every directory above it in place and writable by the owner alone until `burst::remove` returns.
+deletes the listed names under the directory that its `Filled` names, whoever made them, and only where that
+directory is the `Scratch`'s: for a value that names another directory it removes nothing and returns
+`Error::Cleanup` with the label `Run` and `InvalidInput`. A caller whose `burst::on_disk` failed holds no value of
+that run, so it leaves the directory in place, as the bench does. The caller of `burst::on_disk` keeps the run
+directory and every directory above it in place and writable by the owner alone until `burst::remove` returns.
 
 The bench's own failures (an unknown measure, a refused scratch root, a failed creation of its directory, a run
 directory whose owner differs from the scratch root's, a reading with no figure, a failed write) stand in a private

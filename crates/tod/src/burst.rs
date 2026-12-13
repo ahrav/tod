@@ -535,14 +535,14 @@ pub fn line(measure: &str, reading: &Reading) -> Option<String> {
 }
 
 #[cfg(feature = "intake-spool")]
-pub use disk::{bench, bench_into, on_disk, remove};
+pub use disk::{Filled, bench, bench_into, on_disk, remove};
 
 #[cfg(feature = "intake-spool")]
 mod disk {
     use std::fmt;
     use std::io::{self, ErrorKind, Write};
     use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::ExitCode;
     use std::sync::Arc;
     use std::time::Instant;
@@ -555,13 +555,20 @@ mod disk {
     use tod_intake_spool::IntakeSpool;
     use tod_store_sqlite::system_clock;
 
-    use super::{Error, MEASURES, Reading, SEED, Workload, drive, line};
-    use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, RECORDS, Scratch};
+    use super::{COMPARTMENTS, Error, MEASURES, Reading, SEED, Workload, drive, line};
+    use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, Place, RECORDS, Scratch, Unremoved};
 
     const SPOOL: &str = "spool";
     const STORES: &str = "stores";
 
-    pub fn on_disk(dir: &Path, workload: &Workload) -> Result<Reading, Error> {
+    /// `Filled` names the run directory that a successful `on_disk` filled and its workload's compartments.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Filled {
+        dir: PathBuf,
+        compartments: [CompartmentId; COMPARTMENTS],
+    }
+
+    pub fn on_disk(dir: &Path, workload: &Workload) -> Result<(Reading, Filled), Error> {
         let run = |error: io::Error| Error::Run(error.kind());
         let dir = stores::resolve(dir).map_err(run)?;
         stores::check_private_root(&dir).map_err(run)?;
@@ -579,21 +586,26 @@ mod disk {
         };
         let origin = Instant::now();
         let push = |source: &_, arrival: &_| spool.append(source, arrival);
-        drive(&ports, workload, &push, &|| origin.elapsed())
+        let reading = drive(&ports, workload, &push, &|| origin.elapsed())?;
+        let compartments = workload.scopes.map(CompartmentId::of);
+        Ok((reading, Filled { dir, compartments }))
     }
 
-    pub fn remove(scratch: &Scratch, workload: &Workload) -> Result<(), Error> {
+    pub fn remove(scratch: &Scratch, filled: &Filled) -> Result<(), Error> {
         let run = scratch.path();
+        if filled.dir != run {
+            let other = Unremoved(Place::Run, ErrorKind::InvalidInput);
+            return Err(Error::Cleanup(other));
+        }
         let (spool, stores) = (run.join(SPOOL), run.join(STORES));
         let base = tod_intake_spool::FILE_NAME;
         let mut first = vec![spool.join(base)];
         first.extend(ENGINE_SUFFIXES.map(|suffix| spool.join(format!("{base}{suffix}"))));
         first.push(stores.join(RECORDS).join(tod_store_sqlite::FILE_NAME));
         first.push(stores.join(BLOBS).join("LAYOUT"));
-        let compartments = workload.scopes.map(CompartmentId::of);
         scratch
             .remove(&first, &[spool])
-            .and_then(|()| scratch.remove_stores(&stores, &compartments))
+            .and_then(|()| scratch.remove_stores(&stores, &filled.compartments))
             .and_then(|()| scratch.remove(&[], &[run.to_path_buf()]))
             .map_err(Error::Cleanup)
     }
@@ -669,20 +681,21 @@ mod disk {
         {
             return Err(Failure::Owner);
         }
-        let reading = on_disk(dir.path(), &workload);
-        finish(measure, reading, out, || remove(&dir, &workload))
+        let filled = on_disk(dir.path(), &workload);
+        finish(measure, filled, out, |filled| remove(&dir, filled))
     }
 
     /// `finish` writes the line, then calls `remove` whether or not the write succeeded.
     fn finish(
         measure: &str,
-        reading: Result<Reading, Error>,
+        filled: Result<(Reading, Filled), Error>,
         out: &mut dyn Write,
-        remove: impl FnOnce() -> Result<(), Error>,
+        remove: impl FnOnce(&Filled) -> Result<(), Error>,
     ) -> Result<(), Failure> {
-        let line = line(measure, &reading?).ok_or(Failure::Figure)?;
+        let (reading, filled) = filled?;
+        let line = line(measure, &reading).ok_or(Failure::Figure)?;
         let written = writeln!(out, "{line}").and_then(|()| out.flush());
-        let removed = remove();
+        let removed = remove(&filled);
         written.map_err(|error| Failure::Output(error.kind()))?;
         Ok(removed?)
     }
@@ -693,12 +706,23 @@ mod disk {
         use std::fs::{self, DirBuilder, Permissions};
         use std::io::{self, ErrorKind, Write};
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::path::PathBuf;
 
-        use super::{Error, Failure, Reading, finish};
+        use tod_core::records::{CompartmentId, ScopeId, Timestamp};
+
+        use super::{Error, Failure, Filled, Reading, finish};
         use crate::stores::{Place, Scratch, Unremoved};
 
         fn refused(kind: ErrorKind) -> Error {
             Error::Cleanup(Unremoved(Place::Run, kind))
+        }
+
+        fn filled() -> Filled {
+            let scope = ScopeId::mint(Timestamp::from_millis(1), 0).expect("a scope id mints");
+            Filled {
+                dir: PathBuf::from("run"),
+                compartments: [CompartmentId::of(scope); super::COMPARTMENTS],
+            }
         }
 
         struct Seen<'a> {
@@ -750,7 +774,8 @@ mod disk {
             });
             assert_eq!(reading, Err(Error::Push(refused)));
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let result = finish("burst_intake", reading, &mut out, || {
+            let reading = reading.map(|reading| (reading, filled()));
+            let result = finish("burst_intake", reading, &mut out, |_| {
                 panic!("the failed run stays")
             });
             assert_eq!(super::report(result, &mut err), super::ExitCode::FAILURE);
@@ -770,7 +795,8 @@ mod disk {
                 bytes: &bytes,
                 flushes: &flushes,
             };
-            let failed = finish("burst_intake", Ok(WHOLE), &mut out, || {
+            let failed = finish("burst_intake", Ok((WHOLE, filled())), &mut out, |run| {
+                assert_eq!(*run, filled(), "the removal takes the run's own value");
                 at_removal.set((bytes.borrow().len(), flushes.get()));
                 calls.set(calls.get() + 1);
                 Err(refused(ErrorKind::PermissionDenied))
@@ -798,7 +824,7 @@ mod disk {
                 stored: 64,
                 ..WHOLE
             };
-            let failed = finish("oldest_pending_age", Ok(part), &mut out, || {
+            let failed = finish("oldest_pending_age", Ok((part, filled())), &mut out, |_| {
                 calls.set(calls.get() + 1);
                 Ok(())
             });
@@ -809,7 +835,7 @@ mod disk {
         #[test]
         fn a_failed_write_still_removes_the_run() {
             let calls = Cell::new(0);
-            let failed = finish("burst_intake", Ok(WHOLE), &mut Refusing, || {
+            let failed = finish("burst_intake", Ok((WHOLE, filled())), &mut Refusing, |_| {
                 calls.set(calls.get() + 1);
                 Ok(())
             });

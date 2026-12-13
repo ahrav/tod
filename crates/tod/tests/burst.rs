@@ -862,12 +862,12 @@ mod burst {
         use std::path::{Path, PathBuf};
         use std::process::ExitCode;
 
-        use tod::burst::{self, Error};
+        use tod::burst::{self, Error, Filled, Workload};
         use tod::stores::{Place, Scratch, Unremoved};
         use tod_core::ports::blob_store::BlobStore;
         use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
         use tod_core::records::{CompartmentId, ContentHash};
-        use tod_intake_spool::IntakeSpool;
+        use tod_intake_spool::{IntakeSpool, OpenError};
 
         use super::{hex, workload};
 
@@ -878,6 +878,40 @@ mod burst {
 
         const PREFIX_STORED: usize = 54;
         const PREFIX_REPEATED: usize = 10;
+
+        fn prefix() -> Workload {
+            let mut prefix = workload();
+            prefix.deliveries.truncate(64);
+            prefix
+        }
+
+        /// `unfill` removes the spool and stores that `burst::on_disk` created under `run` for `workload`.
+        fn unfill(scratch: &Scratch, run: &Path, workload: &Workload) {
+            let spool = run.join("spool");
+            let base = tod_intake_spool::FILE_NAME;
+            let mut files = vec![spool.join(base)];
+            files
+                .extend(["-wal", "-shm", "-journal"].map(|end| spool.join(format!("{base}{end}"))));
+            scratch
+                .remove(&files, &[spool])
+                .expect("the spool's names are removed");
+            let compartments = workload.scopes.map(CompartmentId::of);
+            scratch
+                .remove_stores(&run.join("stores"), &compartments)
+                .expect("the stores' names are removed");
+        }
+
+        /// `emptied` returns the prefix's `Filled` with `run`'s directory empty.
+        fn emptied(run: &Scratch, prefix: &Workload) -> Filled {
+            let (_, filled) =
+                burst::on_disk(run.path(), prefix).expect("the prefix's take-in passes the checks");
+            unfill(run, run.path(), prefix);
+            assert!(
+                names(run.path()).is_empty(),
+                "the run's directory holds nothing"
+            );
+            filled
+        }
 
         fn private(dir: &Path) {
             DirBuilder::new()
@@ -1183,16 +1217,7 @@ mod burst {
                     );
                 }
             }
-            let spool = run.join("spool");
-            let base = tod_intake_spool::FILE_NAME;
-            let mut files = vec![spool.join(base)];
-            files
-                .extend(["-wal", "-shm", "-journal"].map(|end| spool.join(format!("{base}{end}"))));
-            case.remove(&files, &[spool])
-                .expect("the spool's names are removed");
-            let compartments = workload.scopes.map(CompartmentId::of);
-            case.remove_stores(&stores, &compartments)
-                .expect("the stores' names are removed");
+            unfill(&case, &run, &workload);
             case.remove(&[], &[run, root, outer])
                 .expect("the run's directory and the case's root are removed");
             close(&case);
@@ -1235,10 +1260,10 @@ mod burst {
 
         #[test]
         fn remove_takes_the_listed_names_and_leaves_any_other() {
-            let workload = workload();
             let run = scratch("burst-by-name");
+            let (_, filled) = burst::on_disk(run.path(), &prefix())
+                .expect("the prefix's take-in passes the checks");
             let spool = run.path().join("spool");
-            private(&spool);
             let main = spool.join(tod_intake_spool::FILE_NAME);
             let log = spool.join(format!("{}-wal", tod_intake_spool::FILE_NAME));
             let inner = spool.join("unlisted");
@@ -1250,7 +1275,7 @@ mod burst {
                 let unremoved = Unremoved(place, ErrorKind::DirectoryNotEmpty);
                 Err(Error::Cleanup(unremoved))
             };
-            assert_eq!(burst::remove(&run, &workload), refused(SPOOL_DIR));
+            assert_eq!(burst::remove(&run, &filled), refused(SPOOL_DIR));
             assert!(
                 !main.exists() && !log.exists(),
                 "the spool's file and its log are gone"
@@ -1258,19 +1283,63 @@ mod burst {
             assert!(planted(&inner) && planted(&outer));
             run.remove(&[inner], &[])
                 .expect("the spool's unlisted file is removed");
-            assert_eq!(burst::remove(&run, &workload), refused(Place::Run));
+            assert_eq!(burst::remove(&run, &filled), refused(Place::Run));
             assert!(!spool.exists(), "the empty spool directory is gone");
             assert!(planted(&outer));
             run.remove(&[outer], &[])
                 .expect("the run's unlisted file is removed");
-            assert_eq!(burst::remove(&run, &workload), Ok(()));
+            assert_eq!(burst::remove(&run, &filled), Ok(()));
             assert!(!run.path().exists(), "the run's directory is gone");
+        }
+
+        /// `holds` checks that each distinct key has exactly one stored event with the expected payload and
+        /// that the spool acknowledges all 64 appends.
+        fn holds(dir: &Path, prefix: &Workload) {
+            let stores = tod::stores::open(&dir.join("stores"))
+                .expect("the stores reopen with the blob store at Durability::Full");
+            let events = stores
+                .records
+                .scan(RecordKind::Event)
+                .expect("the events read");
+            let source = &prefix.sources[0];
+            let compartment = CompartmentId::of(prefix.scopes[0]);
+            let mut expected: BTreeMap<&str, &[u8]> = BTreeMap::new();
+            for delivery in prefix.deliveries.iter().filter(|d| d.repeats.is_none()) {
+                let arrival = &delivery.arrival;
+                expected.insert(arrival.key().as_str(), arrival.payload());
+            }
+            for row in events {
+                let Record::Event(event) = row.into_record() else {
+                    panic!("an event scan returns events");
+                };
+                assert_eq!(event.delivery_id.source(), source);
+                assert_eq!(event.compartment, compartment);
+                let key = event.delivery_id.key().as_str();
+                let payload = expected
+                    .remove(key)
+                    .expect("one event for each distinct key");
+                assert_eq!(event.payload_hash, ContentHash::of(payload));
+                let bytes = stores.blobs.get(compartment, &event.payload_hash);
+                let bytes = bytes.expect("the blob store reads");
+                assert_eq!(bytes.as_deref(), Some(payload));
+            }
+            assert!(expected.is_empty(), "each distinct key has its event");
+            let spool = IntakeSpool::open(&dir.join("spool")).expect("the spool reopens");
+            let base = spool
+                .last(&prefix.sources[1])
+                .expect("an untouched source reads");
+            let last = spool.last(source).expect("source 0's last position reads");
+            assert_eq!(last.get(), base.get() + 64, "the spool took 64 appends");
+            assert_eq!(
+                spool.acked(source),
+                Ok(last),
+                "the take-in acknowledged all 64"
+            );
         }
 
         #[test]
         fn a_prefix_over_the_three_real_adapters() {
-            let mut prefix = workload();
-            prefix.deliveries.truncate(64);
+            let prefix = prefix();
             assert!(
                 prefix
                     .deliveries
@@ -1279,7 +1348,7 @@ mod burst {
             );
             let run = scratch("burst-prefix");
             let dir = run.path();
-            let reading =
+            let (reading, filled) =
                 burst::on_disk(dir, &prefix).expect("the prefix's take-in passes the checks");
             assert_eq!(
                 (reading.stored, reading.duplicates),
@@ -1292,56 +1361,69 @@ mod burst {
                     "a prefix prints no {measure}"
                 );
             }
-            {
-                let stores = tod::stores::open(&dir.join("stores"))
-                    .expect("the stores reopen with the blob store at Durability::Full");
-                let events = stores
-                    .records
-                    .scan(RecordKind::Event)
-                    .expect("the events read");
-                let source = &prefix.sources[0];
-                let compartment = CompartmentId::of(prefix.scopes[0]);
-                let mut expected: BTreeMap<&str, &[u8]> = BTreeMap::new();
-                for delivery in prefix.deliveries.iter().filter(|d| d.repeats.is_none()) {
-                    let arrival = &delivery.arrival;
-                    expected.insert(arrival.key().as_str(), arrival.payload());
-                }
-                for row in events {
-                    let Record::Event(event) = row.into_record() else {
-                        panic!("an event scan returns events");
-                    };
-                    assert_eq!(event.delivery_id.source(), source);
-                    assert_eq!(event.compartment, compartment);
-                    let key = event.delivery_id.key().as_str();
-                    let payload = expected
-                        .remove(key)
-                        .expect("one event for each distinct key");
-                    assert_eq!(event.payload_hash, ContentHash::of(payload));
-                    let bytes = stores.blobs.get(compartment, &event.payload_hash);
-                    let bytes = bytes.expect("the blob store reads");
-                    assert_eq!(bytes.as_deref(), Some(payload));
-                }
-                assert!(expected.is_empty(), "each distinct key has its event");
-                let spool = IntakeSpool::open(&dir.join("spool")).expect("the spool reopens");
-                let base = spool
-                    .last(&prefix.sources[1])
-                    .expect("an untouched source reads");
-                let last = spool.last(source).expect("source 0's last position reads");
-                assert_eq!(last.get(), base.get() + 64, "the spool took 64 appends");
-                assert_eq!(
-                    spool.acked(source),
-                    Ok(last),
-                    "the take-in acknowledged all 64"
-                );
-            }
-            burst::remove(&run, &prefix).expect("the case's files are removed by name");
+            holds(dir, &prefix);
+            burst::remove(&run, &filled).expect("the case's files are removed by name");
             assert!(!dir.exists(), "the case's directory is gone");
         }
 
         #[test]
+        fn a_refused_on_disk_returns_no_value_and_keeps_the_run() {
+            let prefix = prefix();
+            let run = scratch("burst-twice");
+            let dir = run.path();
+            let (_, filled) =
+                burst::on_disk(dir, &prefix).expect("the prefix's take-in passes the checks");
+            let refused = Error::Spool(OpenError::PathExists);
+            assert_eq!(
+                burst::on_disk(dir, &prefix),
+                Err(refused),
+                "a spool stands at the run's name"
+            );
+            holds(dir, &prefix);
+            burst::remove(&run, &filled).expect("the first call's value removes the run");
+            assert!(!dir.exists(), "the run's directory is gone");
+        }
+
+        #[test]
+        fn a_value_removes_nothing_in_a_run_it_does_not_name() {
+            let prefix = prefix();
+            let run = scratch("burst-named");
+            let (_, filled) = burst::on_disk(run.path(), &prefix)
+                .expect("the prefix's take-in passes the checks");
+            let kept = scratch("burst-kept");
+            let mut empty = workload();
+            empty.deliveries.clear();
+            assert_eq!(
+                burst::on_disk(kept.path(), &empty),
+                Err(Error::Start),
+                "a drive that fails returns no value"
+            );
+            let stores = kept.path().join("stores");
+            let listed = [
+                kept.path().join("spool").join(tod_intake_spool::FILE_NAME),
+                stores.join("records").join(tod_store_sqlite::FILE_NAME),
+                stores.join("blobs").join("LAYOUT"),
+            ];
+            let read = || listed.each_ref().map(|file| fs::read(file).ok());
+            let before = read();
+            assert!(
+                before.iter().all(Option::is_some),
+                "the failed call left its spool and its stores"
+            );
+            let other = Error::Cleanup(Unremoved(Place::Run, ErrorKind::InvalidInput));
+            assert_eq!(burst::remove(&kept, &filled), Err(other));
+            assert_eq!(read(), before, "each listed file keeps its bytes");
+            tod::stores::open(&stores).expect("the kept run's stores reopen");
+            IntakeSpool::open(&kept.path().join("spool")).expect("the kept run's spool reopens");
+            burst::remove(&run, &filled).expect("the value removes the run it names");
+            assert!(!run.path().exists(), "the named run's directory is gone");
+            unfill(&kept, kept.path(), &empty);
+            close(&kept);
+        }
+
+        #[test]
         fn on_disk_refuses_a_linked_run_directory() {
-            let mut prefix = workload();
-            prefix.deliveries.truncate(64);
+            let prefix = prefix();
             let case = scratch("burst-linked-run");
             let target = case.path().join("target");
             private(&target);
@@ -1365,8 +1447,7 @@ mod burst {
 
         #[test]
         fn on_disk_refuses_a_shared_run_directory_or_a_file() {
-            let mut prefix = workload();
-            prefix.deliveries.truncate(64);
+            let prefix = prefix();
             let case = scratch("burst-shared-run");
             let mut dirs = Vec::new();
             for (name, mode) in [("group", 0o770), ("other", 0o702)] {
@@ -1424,7 +1505,6 @@ mod burst {
 
         #[test]
         fn remove_beneath_a_group_writable_directory_removes_nothing() {
-            let workload = workload();
             let case = scratch("burst-exposed");
             let open = case.path().join("open");
             private(&open);
@@ -1442,16 +1522,18 @@ mod burst {
                 names(&open).is_empty(),
                 "a refused scratch root holds a run"
             );
+            fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
             let run = Scratch::new(&open, "run").expect("a new run directory");
-            let spool = run.path().join("spool");
-            private(&spool);
-            let main = spool.join(tod_intake_spool::FILE_NAME);
+            let (_, filled) = burst::on_disk(run.path(), &prefix())
+                .expect("the prefix's take-in passes the checks");
+            fs::set_permissions(&open, Permissions::from_mode(0o770)).expect("the mode is set");
+            let main = run.path().join("spool").join(tod_intake_spool::FILE_NAME);
             plant(&main);
             let refused = Error::Cleanup(Unremoved(Place::Root, ErrorKind::PermissionDenied));
-            assert_eq!(burst::remove(&run, &workload), Err(refused));
+            assert_eq!(burst::remove(&run, &filled), Err(refused));
             assert!(planted(&main), "the spool's file keeps its bytes");
             fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
-            burst::remove(&run, &workload).expect("the run is removed by name");
+            burst::remove(&run, &filled).expect("the run is removed by name");
             assert!(!run.path().exists(), "the run's directory is gone");
             case.remove(&[], &[open])
                 .expect("the root of the run is removed");
@@ -1460,7 +1542,7 @@ mod burst {
 
         #[test]
         fn remove_refuses_a_linked_run_or_spool_directory() {
-            let workload = workload();
+            let prefix = prefix();
             let case = scratch("burst-links");
             let store = |run: &Path| run.join("stores").join("records");
             let blobs = |run: &Path| run.join("stores").join("blobs");
@@ -1479,8 +1561,12 @@ mod burst {
             plant(&spooled(&target));
             plant(&recorded(&target));
             plant(&blobs(&target).join("LAYOUT"));
-            let made = |name: &str| Scratch::new(case.path(), name).expect("a new run directory");
-            let blobbed = made("blobbed");
+            let made = |name: &str| {
+                let run = Scratch::new(case.path(), name).expect("a new run directory");
+                let filled = emptied(&run, &prefix);
+                (run, filled)
+            };
+            let (blobbed, of_blobbed) = made("blobbed");
             for dir in [
                 blobbed.path().join("spool"),
                 blobbed.path().join("stores"),
@@ -1491,19 +1577,19 @@ mod burst {
             plant(&spooled(blobbed.path()));
             plant(&recorded(blobbed.path()));
             symlink(blobs(&target), blobs(blobbed.path())).expect("the blobs link is made");
-            let run = made("run");
+            let (run, of_run) = made("run");
             for dir in [run.path().join("stores"), store(run.path())] {
                 private(&dir);
             }
             plant(&recorded(run.path()));
             symlink(target.join("spool"), run.path().join("spool"))
                 .expect("the spool link is made");
-            let other = made("other");
+            let (other, of_other) = made("other");
             private(&other.path().join("spool"));
             plant(&spooled(other.path()));
             symlink(target.join("stores"), other.path().join("stores"))
                 .expect("the store link is made");
-            let linked = made("linked");
+            let (linked, of_linked) = made("linked");
             fs::remove_dir(linked.path()).expect("the new run directory is removed");
             symlink(&target, linked.path()).expect("the run link is made at its name");
             let sentinels = [
@@ -1516,13 +1602,13 @@ mod burst {
                 spooled(other.path()),
             ];
             let refusals = [
-                (&blobbed, LAYOUT_FILE),
-                (&run, SPOOL_DIR),
-                (&other, RECORD_FILE),
-                (&linked, Place::Run),
+                (&blobbed, &of_blobbed, LAYOUT_FILE),
+                (&run, &of_run, SPOOL_DIR),
+                (&other, &of_other, RECORD_FILE),
+                (&linked, &of_linked, Place::Run),
             ];
-            for (dir, at) in refusals {
-                let removed = burst::remove(dir, &workload);
+            for (dir, filled, at) in refusals {
+                let removed = burst::remove(dir, filled);
                 for sentinel in &sentinels {
                     assert!(
                         planted(sentinel),
