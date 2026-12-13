@@ -75,10 +75,13 @@ impl Kernel {
     /// state, the step judges its waits, its handled events, the continuation of a `Continue` mark, and then
     /// the park's witness or the finish's wait check and stages, all before any payload is stored. A park whose
     /// new wait is born `Completed` lists that completion as handled. A wait this commit stores `Open` takes one
-    /// further look for its completion after the commit. A continuing or parking step plans each effect as
-    /// `request_effect` does, so an effect to `owner` returns `NotFound` with the key of the task's own scope
-    /// where that scope's row is absent, and `Unavailable` over a stored row that breaks the store's contract
-    /// for `owner`.
+    /// further look for its completion after the commit. A continuing or parking step and `request_effect`
+    /// share the checks in `plan_effect`. An effect whose stored operation is past `Intended` keeps the stored
+    /// operation. A replacement of an `Intended` operation returns `Unavailable` after the `OutOfRange` check
+    /// where exactly one of the effect and the stored operation names `owner`, or both name `owner` and the
+    /// stored compartment differs from the task's. A new or replacement intent to `owner` then reads the scope
+    /// row keyed by `task.scope`: the read returns `NotFound` with that key for an absent row, and a row whose
+    /// compartment differs from the task's returns `Unavailable`.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         let planned = self.attempt(|| self.plan_step(lease, &step));
         let opened = self.size_under(lease, planned)?;
