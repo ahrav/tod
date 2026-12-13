@@ -39,6 +39,9 @@ pub struct Shared {
     pub engine: Arc<dyn Engine>,
     pub applied: Arc<AtomicU64>,
     pub words: BTreeSet<Word>,
+    /// The sink of a slot's decision records, called with the slot, the decision's kind and the kind's value
+    /// ahead of the verb the decision chose. The engine's sink adds the slot's count of port calls and pushes
+    /// the record to the trace.
     pub decide: Arc<dyn Fn(SlotId, u16, u64) + Send + Sync>,
 }
 
@@ -465,6 +468,51 @@ mod tests {
         let rig = rig();
         let past = usize::try_from(u64::from(u32::MAX) + 1).expect("a 64-bit host");
         let _ = rig.slot(A, 0).pick(7, vec![(past, 'a')]);
+    }
+
+    /// `call` takes a lease for the four verbs whose kernel method takes one, and no lease for the seven others
+    /// apart from `IntakeHealth`; each verb on the other side panics.
+    #[test]
+    fn call_takes_a_lease_for_exactly_the_verbs_whose_kernel_method_takes_one() {
+        let fenced = |verb: &Verb| {
+            matches!(
+                verb,
+                Verb::CommitStep { .. }
+                    | Verb::RegisterWait(_)
+                    | Verb::RequestEffect(_)
+                    | Verb::Dispatch(_)
+            )
+        };
+        let lease =
+            tod_core::verbs::Lease::new(task_id(), tod_core::records::FencingToken::INITIAL, START);
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let verbs = crate::faults::tests::verbs();
+        let ordinary = verbs
+            .iter()
+            .filter(|verb| !matches!(verb, Verb::IntakeHealth(_)));
+        let mut counts = (0, 0);
+        for verb in ordinary {
+            let (right, wrong) = if fenced(verb) {
+                counts.0 += 1;
+                (Some(&lease), None)
+            } else {
+                counts.1 += 1;
+                (None, Some(&lease))
+            };
+            let answer = slot.call(verb.clone(), right, |_| Ok(()));
+            assert_eq!(answer, Ok(()), "{verb:?}");
+            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                slot.call(verb.clone(), wrong, |_| Ok(()))
+            }));
+            let message = refused.expect_err("the other side panics");
+            assert_eq!(
+                message.downcast_ref::<&str>(),
+                Some(&"a lease marks a fenced verb"),
+                "{verb:?}"
+            );
+        }
+        assert_eq!(counts, (4, 7), "four fenced verbs and seven others");
     }
 
     #[test]

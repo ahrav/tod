@@ -762,7 +762,7 @@ fn later(base: Timestamp, add: u64, now: Timestamp) -> Option<Timestamp> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
 
     use tod_core::records::{
@@ -909,7 +909,7 @@ mod tests {
     }
 
     /// One value of each verb, at the index `ordinal` gives it.
-    fn verbs() -> [Verb; 12] {
+    pub(crate) fn verbs() -> [Verb; 12] {
         let source = SourceId::new("ci").expect("a valid source id");
         let event = EventId::mint(at(1), 7).expect("a time inside the id range");
         let wait = CorrelationId::mint(at(1), 9).expect("a time inside the id range");

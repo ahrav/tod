@@ -44,9 +44,12 @@ struct Seat {
     offset: i64,
 }
 
-/// Beside the sources that stored cursors name, the snapshot reads the fixture's sources and destinations and
-/// each source or destination of a slot's call, added once the adapter returned. I1.b reads a source's
-/// acknowledgement there, I2.i a destination's held writes, and I2.m and the step rule its sends.
+/// Beside the sources that stored cursors name, the snapshot reads the fixture's sources and destinations, the
+/// source of each slot's intake `read` or `ack` and the destination of each slot's `deliver` or `lookup`, each
+/// added once the adapter returned, whatever it answered. I1.b reads a source's acknowledgement there; I2.i a
+/// destination's held writes; I2.m an `Unknown` operation's held write and, with none, its send; and the step
+/// rule `i6_c` the operation's send in the earlier snapshot, with the held write's receipt for a `Confirmed`
+/// answer and no held write for a `Failed` one.
 struct Names {
     sources: BTreeSet<SourceId>,
     destinations: BTreeSet<DestinationId>,
@@ -257,9 +260,7 @@ impl World {
         (ports, gate, worker)
     }
 
-    /// # Panics
-    ///
-    /// Where the in-memory store's clock read fails, which it never does.
+    /// The store clock, read through the host's in-memory record store.
     pub fn store_time(&self) -> Timestamp {
         stored(self.host.record_store().now())
     }
@@ -716,9 +717,10 @@ mod tests {
     /// id by its ordinal.
     #[test]
     fn the_fixture_gives_each_source_its_scope_and_cursor_and_grants_every_read_and_publish() {
+        let bounds = [60_000, 90_000];
         let mut fixed = fixture();
-        fixed.sources[1].stale_after_ms = 90_000;
-        let world = World::new(5, START, fixed.clone());
+        fixed.sources[1].stale_after_ms = bounds[1];
+        let world = World::new(5, START, fixed);
         let reference = InMemoryPorts::new(5).worker();
         let draw = || reference.ports().entropy.next_u128();
         let scope = || ScopeId::mint(START, draw()).expect("a time inside the id range");
@@ -769,22 +771,20 @@ mod tests {
             }
         }
         for (ordinal, &scope) in delegated.iter().enumerate() {
-            let bound = fixed.sources[ordinal].stale_after_ms;
             let compartment = CompartmentId::of(scope);
-            let cursor = SourceCursor::new(source(ordinal), bound, scope, compartment, START);
-            let stored = snapshot.cursor(source(ordinal));
-            assert_eq!(stored, Some(&cursor));
-            let stored = stored.map(|cursor| cursor.stale_after_ms);
+            let mut cursor = SourceCursor::new(source(ordinal), 0, scope, compartment, START);
+            cursor.stale_after_ms = bounds[ordinal];
             assert_eq!(
-                stored,
-                Some([60_000, 90_000][ordinal]),
-                "each source's own bound"
+                snapshot.cursor(source(ordinal)),
+                Some(&cursor),
+                "each source's cursor with its own bound"
             );
         }
     }
 
     /// A source enters the snapshot when a slot's acknowledgement of it reaches the adapter, ahead of the
-    /// engine's `after` for that call, and its log stays through a refill of the slot.
+    /// engine's `after` for that call, and its log stays through a refill of the slot. An acknowledgement or a
+    /// read that the rig fails ahead of its adapter adds no name.
     #[test]
     fn an_acknowledgement_of_a_source_outside_the_fixture_fails_i1_b() {
         let world = Arc::new(World::new(5, START, fixture()));
@@ -806,6 +806,17 @@ mod tests {
         let failed = ports.intake.ack(&stray, through);
         failed.expect_err("the rig fails the call before the adapter");
         assert_eq!(world.snapshot().sources().len(), 2, "no adapter call");
+        let unread = SourceId::new("delta").expect("a valid source");
+        engine.grant(A, 1, Grant::FailBefore);
+        let read = ports.intake.read(&unread, Position::START, 1);
+        read.expect_err("the rig fails the read before the adapter");
+        let declared = world.snapshot();
+        assert_eq!(
+            declared.sources().get(&unread),
+            None,
+            "a failed read adds no name"
+        );
+        assert_eq!(declared.sources().len(), 2);
         ports.intake.ack(&stray, through).expect("an ack");
         drop(world.wire(A, 0, engine.clone()));
 
@@ -898,88 +909,79 @@ mod tests {
 
     /// The stray destination's log holds the send of the dropped request, then the landed write, whose operation
     /// id `check_end` reports under I2.i. A lost answer at a second undeclared destination brings that
-    /// destination's log in with its kept write, and a source read that the rig fails ahead of its adapter adds
-    /// no name.
+    /// destination's log in with its send and its kept write. Each log stands in the snapshot taken inside the
+    /// engine's `after` for the delivery that brought it.
     #[test]
     fn a_write_at_a_destination_outside_the_fixture_fails_i2_i() {
-        let rig = rig();
-        let world = &rig.shared.world;
-        let (ports, ..) = world.wire(A, 0, rig.engine.clone());
+        let world = Arc::new(World::new(5, START, fixture()));
+        let engine = Arc::new(Scripted::default());
+        let inside = Arc::new(Mutex::new(Vec::new()));
+        let (observer, sink) = (world.clone(), inside.clone());
+        engine.watch(move |_, call, _| {
+            if call.method == Method::Deliver {
+                hold(&sink, "the deliveries' snapshots").push(observer.snapshot());
+            }
+        });
+        let (ports, ..) = world.wire(A, 0, engine.clone());
         let stray = DestinationId::new("pager").expect("a valid destination");
+        let second = DestinationId::new("beeper").expect("a valid destination");
         let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
         let compartment = CompartmentId::of(scope);
-        let operation = |draw: u128| {
+        let operation = |draw: u128, to: &DestinationId| {
             let task = TaskId::mint(START, draw).expect("a time inside the id range");
-            let id = OperationId::derive(compartment, task, Serves::Goal, &kind(), &stray);
+            let id = OperationId::derive(compartment, task, Serves::Goal, &kind(), to);
             let hash = ContentHash::of(b"x");
-            Operation::new(id, task, hash, stray.clone(), scope, compartment, START)
+            Operation::new(id, task, hash, to.clone(), scope, compartment, START)
         };
-        let (dropped, landed) = (operation(2), operation(3));
-        rig.engine.grant(A, 0, Grant::FailBefore);
+        let (dropped, landed, lost) = (
+            operation(2, &stray),
+            operation(3, &stray),
+            operation(4, &second),
+        );
+        engine.grant(A, 0, Grant::FailBefore);
         let unknown = ports.destination.deliver(&dropped, b"x");
         unknown.expect_err("the destination drops the request");
-        let between = world.snapshot();
+        let receipt = ports.destination.deliver(&landed, b"x").expect("a write");
+        engine.grant(A, 2, Grant::ApplyAndFail);
+        let answer = ports.destination.deliver(&lost, b"x");
+        answer.expect_err("the destination loses the answer");
+        engine.release();
+
+        let taken = std::mem::take(&mut *hold(&inside, "the deliveries' snapshots"));
+        let [between, landing, losing] = taken.as_slice() else {
+            panic!("three deliveries reached the adapter: {}", taken.len());
+        };
         let sent = DestinationLog::new(stray.clone(), Vec::new(), vec![dropped.id]);
         assert_eq!(
             between.destinations().get(&stray),
             Some(&sent),
-            "the dropped request's send"
+            "the dropped request's send, inside its after"
         );
-        assert!(check_end(&between, &ExpectedWork::default()).is_clean());
-        let receipt = ports.destination.deliver(&landed, b"x").expect("a write");
-
-        let snapshot = world.snapshot();
-        let orphan = Concern::Key(Key::Operation(landed.id));
-        let orphan = Violation::new("end_operations", "I2.i", orphan);
-        let end = check_end(&snapshot, &ExpectedWork::default());
-        assert_eq!(end.violations, [orphan]);
+        assert!(check_end(between, &ExpectedWork::default()).is_clean());
         let writes = vec![HeldWrite::new(landed.id, receipt)];
         let log = DestinationLog::new(stray.clone(), writes, vec![dropped.id, landed.id]);
-        assert_eq!(snapshot.destinations().get(&stray), Some(&log));
-        assert_eq!(snapshot.destinations().len(), 3);
-        assert!(check_state(&snapshot).is_clean());
-
-        let second = DestinationId::new("beeper").expect("a valid destination");
-        let task = TaskId::mint(START, 4).expect("a time inside the id range");
-        let id = OperationId::derive(compartment, task, Serves::Goal, &kind(), &second);
-        let lost = Operation::new(
-            id,
-            task,
-            ContentHash::of(b"x"),
-            second.clone(),
-            scope,
-            compartment,
-            START,
-        );
-        rig.engine.grant(A, 2, Grant::ApplyAndFail);
-        let answer = ports.destination.deliver(&lost, b"x");
-        answer.expect_err("the destination loses the answer");
-        let after_lost = world.snapshot();
-        let held = after_lost
+        assert_eq!(landing.destinations().get(&stray), Some(&log));
+        let orphan =
+            |id| Violation::new("end_operations", "I2.i", Concern::Key(Key::Operation(id)));
+        let end = check_end(landing, &ExpectedWork::default());
+        assert_eq!(end.violations, [orphan(landed.id)]);
+        assert_eq!(landing.destinations().len(), 3);
+        assert!(check_state(landing).is_clean());
+        let held = losing
             .destinations()
             .get(&second)
-            .expect("the second stray destination's log");
+            .expect("the second stray destination's log, inside its after");
         assert_eq!(held.sends, [lost.id], "the lost answer's send");
-        assert_eq!(held.writes.len(), 1, "the kept write of the lost answer");
-        let orphans = check_end(&after_lost, &ExpectedWork::default()).violations;
-        assert_eq!(
-            orphans.len(),
-            2,
-            "both writes stand with no operation: {orphans:?}"
-        );
-        assert_eq!(after_lost.destinations().len(), 4);
-
-        let unread = SourceId::new("delta").expect("a valid source");
-        rig.engine.grant(A, 3, Grant::FailBefore);
-        let read = ports.intake.read(&unread, Position::START, 1);
-        assert!(read.is_err(), "the rig fails the read ahead of its adapter");
-        let failed = world.snapshot();
-        assert_eq!(
-            failed.sources().get(&unread),
-            None,
-            "a failed read adds no name"
-        );
-        assert_eq!(failed.sources().len(), 2);
+        let kept: Vec<_> = held.writes.iter().map(|write| write.operation).collect();
+        assert_eq!(kept, [lost.id], "the kept write of the lost answer");
+        assert_eq!(losing.destinations().len(), 4);
+        let after = world.snapshot();
+        assert_eq!(&after, losing);
+        let orphans = check_end(&after, &ExpectedWork::default()).violations;
+        assert_eq!(orphans.len(), 2, "{orphans:?}");
+        for id in [landed.id, lost.id] {
+            assert!(orphans.contains(&orphan(id)), "I2.i on {id:?}: {orphans:?}");
+        }
     }
 
     #[test]

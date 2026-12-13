@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
+use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot};
 use tod_core::records::{
     DeliveryId, DeliveryKey, FencingToken, Key, OperationState, TaskId, TaskState, Timestamp,
 };
@@ -12,33 +12,55 @@ use tod_kernel::KernelError;
 use crate::ports::scripted::Seen;
 use crate::ports::{Grant, Method, Verb};
 use crate::roles::fixture::{
-    always, another, before_calls, claims, held_and_sent, marks, past, planned, send_request,
-    starts, step_and_dispatch, step_and_dispatch_to,
+    always, another, before_calls, claims, marks, operation_and_log, past, planned, send_request,
+    starts, step_and_dispatch, written,
 };
 use crate::roles::intake::PUMP;
 use crate::roles::{CLAIM, Did, Role, RowState, claim, fenced, finish, rows};
 use crate::world::testing::{A, B, Rig, START, arrival, put_again, rig, source, to};
 
-pub(crate) fn grant_delivery(target: &Rig, grant: Grant) {
+/// The zero-based offset of slot `A`'s first `method` call in a reference rig, counted among `A`'s port calls
+/// from the verb that `run` makes. `run` sets up the reference rig, takes `before_calls` of slot `A` just ahead
+/// of the verb, runs the verb and returns that count. A caller adds the judged rig's own `before_calls` to place
+/// a grant.
+///
+/// # Panics
+///
+/// Where the verb makes no `method` call.
+pub(crate) fn call_offset(
+    method: Method,
+    run: impl FnOnce(&Rig, &mut crate::slot::SlotContext) -> u32,
+) -> u32 {
     let reference = rig();
     let mut slot = reference.slot(A, 0);
-    let (work, task) = planned(&reference, &mut slot);
-    assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
-    let start = reference.engine.seen().len();
-    assert_eq!(
-        step_and_dispatch(&reference, &mut slot, task, &work.tasks[0].rows[0].delivery),
-        OperationState::Confirmed
-    );
-    let seen = reference.engine.seen();
-    let offset = seen[start..]
-        .iter()
-        .filter_map(|entry| match entry {
-            Seen::Before(A, call) => Some(call.method),
-            _ => None,
-        })
-        .position(|method| method == Method::Deliver)
-        .expect("the dispatch calls the destination");
-    let at = before_calls(target, A) + u32::try_from(offset).expect("a small count");
+    let first = run(&reference, &mut slot);
+    offset_in(&reference, first, method)
+}
+
+/// The zero-based offset of slot `A`'s first `method` call in `rig` among `A`'s port calls from its call
+/// ordinal `first` on.
+///
+/// # Panics
+///
+/// Where slot `A` makes no `method` call from `first` on.
+fn offset_in(rig: &Rig, first: u32, method: Method) -> u32 {
+    let offset = methods_since(rig, first).position(|called| called == method);
+    let offset = offset.unwrap_or_else(|| panic!("the verb makes a {method:?} call"));
+    u32::try_from(offset).expect("a small count")
+}
+
+pub(crate) fn grant_delivery(target: &Rig, grant: Grant) {
+    let offset = call_offset(Method::Deliver, |reference, slot| {
+        let (work, task) = planned(reference, slot);
+        assert_eq!(claim(slot, &work), Ok(Did::Acted));
+        let start = before_calls(reference, A);
+        assert_eq!(
+            step_and_dispatch(reference, slot, task, &work.tasks[0].rows[0]),
+            OperationState::Confirmed
+        );
+        start
+    });
+    let at = before_calls(target, A) + offset;
     let engine = Arc::downgrade(&target.engine);
     target.engine.nest(A, at, move || {
         let seen = engine.upgrade().expect("the rig is running").seen();
@@ -59,15 +81,17 @@ fn a_task_whose_only_open_row_is_unknown_with_no_write_is_not_claimed_until_a_wr
     let expiry = slot.lease().expect("a lease").expires_at;
     grant_delivery(&rig, Grant::FailBefore);
     assert_eq!(
-        step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0].delivery),
+        step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0]),
         OperationState::Unknown
     );
     let snapshot = rig.shared.world.snapshot();
-    let (_, written, sent) = held_and_sent(&snapshot, task, 0);
-    assert!(
-        !written && sent == 1,
-        "a dropped request: one send of the operation and no write"
+    let (id, log) = operation_and_log(&snapshot, task, 0);
+    assert_eq!(
+        log.sends,
+        [id],
+        "a dropped request: one send, of the operation"
     );
+    assert!(log.writes.is_empty(), "a dropped request holds no write");
     assert_eq!(
         finish(&mut slot, &work),
         Ok(Did::Acted),
@@ -91,10 +115,15 @@ fn a_task_whose_only_open_row_is_unknown_with_no_write_is_not_claimed_until_a_wr
     let finishes =
         |verb: &Verb| matches!(verb, Verb::CommitStep { handled, .. } if handled.is_empty());
     assert_eq!(starts(&rig, A, finishes), 0);
-    let (id, ..) = held_and_sent(&snapshot, task, 0);
-    let operation = snapshot.operation(id).expect("the operation").clone();
+    let payload = b"x";
+    let operation = snapshot.operation(id).expect("the operation");
+    assert_eq!(
+        operation.payload_hash,
+        tod_core::records::ContentHash::of(payload),
+        "the late write carries the stored payload"
+    );
     let destination = rig.shared.world.host().destination();
-    tod_core::ports::destination::Destination::deliver(destination, &operation, b"x")
+    tod_core::ports::destination::Destination::deliver(destination, operation, payload)
         .expect("a held write lands at the destination");
     assert_eq!(
         claim(&mut other, &work),
@@ -138,7 +167,7 @@ fn a_slot_that_set_a_blocked_task_aside_claims_other_work() {
     assert_eq!(rig.decisions(), [(A, CLAIM, 1 << 32)]);
     grant_delivery(&rig, Grant::FailBefore);
     assert_eq!(
-        step_and_dispatch(&rig, &mut slot, blocked, &first.tasks[0].rows[0].delivery),
+        step_and_dispatch(&rig, &mut slot, blocked, &first.tasks[0].rows[0]),
         OperationState::Unknown
     );
     assert_eq!(finish(&mut slot, &work), Ok(Did::Acted));
@@ -160,14 +189,20 @@ fn an_unknown_operation_with_a_write_held_leaves_its_task_claimable() {
     claim(&mut slot, &work).expect("a claim");
     grant_delivery(&rig, Grant::ApplyAndFail);
     assert_eq!(
-        step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0].delivery),
+        step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0]),
         OperationState::Unknown
     );
     let snapshot = rig.shared.world.snapshot();
-    let (operation, written, sent) = held_and_sent(&snapshot, task, 0);
-    assert!(
-        written && sent == 1,
-        "a lost answer: the operation's write is held"
+    let (operation, log) = operation_and_log(&snapshot, task, 0);
+    assert_eq!(
+        log.sends,
+        [operation],
+        "a lost answer: one send, of the operation"
+    );
+    assert_eq!(
+        written(log),
+        [operation],
+        "a lost answer: the operation's write alone is held"
     );
     let again = fenced(&mut slot, Verb::Dispatch(operation), |kernel, lease| {
         kernel.dispatch(lease, operation)
@@ -209,35 +244,18 @@ fn an_unavailable_answer_keeps_the_lease_value() {
     assert!(slot.lease().is_some());
 }
 
-/// The offset, among slot `A`'s port calls behind the entry of the reference rig's record that `run` returns,
-/// of the first commit; `run` sets up the reference rig and runs the verb.
-fn commit_offset(run: impl FnOnce(&Rig, &mut crate::slot::SlotContext) -> usize) -> u32 {
-    let reference = rig();
-    let mut slot = reference.slot(A, 0);
-    let start = run(&reference, &mut slot);
-    let seen = reference.engine.seen();
-    let calls = seen[start..].iter().filter_map(|entry| match entry {
-        Seen::Before(A, call) => Some(call.method),
-        _ => None,
-    });
-    let offset = calls
-        .collect::<Vec<_>>()
-        .iter()
-        .position(|method| *method == Method::Commit);
-    u32::try_from(offset.expect("the verb commits")).expect("a small count")
-}
-
 /// A claim's commit and an intake's commit each apply under an apply-and-fail grant and answer `Unavailable`.
-/// The slot keeps no lease value from the claim, the store holds the claim's lease and the intake's events,
-/// and since the applied commits moved the state, neither attempt is held in the memory.
+/// The slot keeps no lease value from the claim and the store holds the claim's lease, and since the applied
+/// commit moved the state, the claim's attempt is not held in the memory. The intake's applied commit stores
+/// the delivery once, and the reference kernel's intake leaves the acknowledgement behind, with no `Ack` call.
 #[test]
 fn a_claim_and_an_intake_whose_commits_applied_answer_unavailable() {
     let rig = rig();
     let mut slot = rig.slot(A, 0);
     let (work, task) = planned(&rig, &mut slot);
-    let claim_at = commit_offset(|reference, slot| {
+    let claim_at = call_offset(Method::Commit, |reference, slot| {
         let (work, _) = planned(reference, slot);
-        let start = reference.engine.seen().len();
+        let start = before_calls(reference, A);
         claim(slot, &work).expect("a claim");
         start
     });
@@ -264,9 +282,9 @@ fn a_claim_and_an_intake_whose_commits_applied_answer_unavailable() {
         !slot.tried(crate::slot::Attempt("claim", 0, 0)),
         "the applied commit moved the state"
     );
-    let intake_at = commit_offset(|reference, slot| {
+    let intake_at = call_offset(Method::Commit, |reference, slot| {
         reference.shared.world.push(0, arrival("k9"));
-        let start = reference.engine.seen().len();
+        let start = before_calls(reference, A);
         let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
             kernel.intake(&source(0), 1)
         });
@@ -274,21 +292,89 @@ fn a_claim_and_an_intake_whose_commits_applied_answer_unavailable() {
         start
     });
     rig.shared.world.push(0, arrival("k9"));
-    rig.engine
-        .grant(A, before_calls(&rig, A) + intake_at, Grant::ApplyAndFail);
+    let first = before_calls(&rig, A);
+    rig.engine.grant(A, first + intake_at, Grant::ApplyAndFail);
     let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
         kernel.intake(&source(0), 1)
     });
     assert_eq!(taken.map(|_| ()), Err(KernelError::Unavailable));
-    let stored = rig.shared.world.snapshot();
-    let keys = stored
-        .events()
-        .map(|event| event.delivery_id.key().as_str().to_owned());
-    assert!(
-        keys.collect::<Vec<_>>().contains(&"k9".to_owned()),
-        "the intake's commit applied"
-    );
     assert!(rig.engine.unused().is_empty(), "both grants were used");
+    let stored = rig.shared.world.snapshot();
+    let k9 = DeliveryId::new(source(0), DeliveryKey::new("k9").expect("a valid key"));
+    let count = stored
+        .events()
+        .filter(|event| event.delivery_id == k9)
+        .count();
+    assert_eq!(count, 1, "the intake's commit applied and stored k9 once");
+    let log = &stored.sources()[&source(0)];
+    assert_eq!(
+        (log.stored, log.acked),
+        (2, 1),
+        "the reference kernel's intake stops ahead of its acknowledgement"
+    );
+    let acks = methods_since(&rig, first)
+        .filter(|method| *method == Method::Ack)
+        .count();
+    assert_eq!(acks, 0, "the faulted intake makes no Ack call");
+}
+
+/// Slot `A`'s port calls from its call ordinal `first` on, in call order.
+fn methods_since(rig: &Rig, first: u32) -> impl Iterator<Item = Method> {
+    let skip = usize::try_from(first).expect("a small count");
+    let seen = rig.engine.seen();
+    let methods: Vec<Method> = seen
+        .iter()
+        .filter_map(|entry| match entry {
+            Seen::Before(A, call) => Some(call.method),
+            _ => None,
+        })
+        .collect();
+    methods.into_iter().skip(skip)
+}
+
+/// A pump step whose intake commit applies and answers `Unavailable` stores the delivery and leaves the
+/// acknowledgement behind. The applied commit moved the state, so the pump's attempt is not held, and the same
+/// slot's next step, with nothing between, acknowledges the stored position without storing the delivery again.
+#[test]
+fn a_pump_step_whose_intake_commit_applied_acknowledges_at_its_next_step() {
+    let intake_at = call_offset(Method::Commit, |reference, slot| {
+        reference.shared.world.push(0, arrival("k9"));
+        let start = before_calls(reference, A);
+        assert_eq!(always().step(slot), Ok(Did::Acted));
+        start
+    });
+    let rig = rig();
+    let mut slot = rig.slot(A, 0);
+    rig.shared.world.push(0, arrival("k9"));
+    let mut pump = always();
+    let first = before_calls(&rig, A);
+    rig.engine.grant(A, first + intake_at, Grant::ApplyAndFail);
+    assert_eq!(pump.step(&mut slot), Ok(Did::Acted));
+    assert!(rig.engine.unused().is_empty(), "the grant was used");
+    let log = |rig: &Rig| rig.shared.world.snapshot().sources()[&source(0)].clone();
+    assert_eq!(
+        (log(&rig).stored, log(&rig).acked),
+        (1, 0),
+        "the applied commit stored the delivery and the acknowledgement stayed behind"
+    );
+    assert!(
+        !slot.tried(crate::slot::Attempt("pump", 0, 0)),
+        "the applied commit moved the state"
+    );
+    let next = before_calls(&rig, A);
+    assert_eq!(pump.step(&mut slot), Ok(Did::Acted));
+    assert!(
+        methods_since(&rig, next).any(|method| method == Method::Ack),
+        "the next step acknowledges"
+    );
+    assert_eq!((log(&rig).stored, log(&rig).acked), (1, 1));
+    let k9 = DeliveryId::new(source(0), DeliveryKey::new("k9").expect("a valid key"));
+    let stored = rig.shared.world.snapshot();
+    let count = stored
+        .events()
+        .filter(|event| event.delivery_id == k9)
+        .count();
+    assert_eq!(count, 1, "one event of k9");
 }
 
 #[test]
@@ -303,7 +389,7 @@ fn a_task_with_a_passed_row_and_an_open_row_stays_claimable_by_its_first_row() {
     claim(&mut first, &work).expect("a claim");
     grant_delivery(&rig, Grant::FailBefore);
     assert_eq!(
-        step_and_dispatch(&rig, &mut first, task, &one.tasks[0].rows[0].delivery),
+        step_and_dispatch(&rig, &mut first, task, &one.tasks[0].rows[0]),
         OperationState::Unknown
     );
     let snapshot = rig.shared.world.snapshot();
@@ -343,7 +429,7 @@ fn a_two_row_task_whose_open_row_is_passed_is_set_aside_and_not_claimed() {
     claim(&mut first, &work).expect("a claim");
     let expiry = first.lease().expect("a lease").expires_at;
     assert_eq!(
-        step_and_dispatch(&rig, &mut first, task, &one.tasks[0].rows[0].delivery),
+        step_and_dispatch(&rig, &mut first, task, &one.tasks[0].rows[0]),
         OperationState::Confirmed
     );
     let snapshot = rig.shared.world.snapshot();
@@ -360,7 +446,7 @@ fn a_two_row_task_whose_open_row_is_passed_is_set_aside_and_not_claimed() {
     assert!(first.lease().is_some());
     grant_delivery(&rig, Grant::FailBefore);
     assert_eq!(
-        step_and_dispatch_to(&rig, &mut first, task, &work.tasks[0].rows[1].delivery, 1),
+        step_and_dispatch(&rig, &mut first, task, &work.tasks[0].rows[1]),
         OperationState::Unknown
     );
     let snapshot = rig.shared.world.snapshot();
@@ -393,26 +479,51 @@ fn a_row_reads_the_held_write_of_its_own_destination() {
     claim(&mut slot, &work).expect("a claim");
     grant_delivery(&rig, Grant::ApplyAndFail);
     assert_eq!(
-        step_and_dispatch_to(&rig, &mut slot, task, &work.tasks[0].rows[0].delivery, 1),
+        step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0]),
         OperationState::Unknown
     );
     let snapshot = rig.shared.world.snapshot();
-    let (operation, written, sent) = held_and_sent(&snapshot, task, 1);
-    assert!(
-        written && sent == 1,
-        "the second destination holds the operation's write"
+    let (operation, log) = operation_and_log(&snapshot, task, 1);
+    assert_eq!(log.sends, [operation], "one send, of the operation");
+    assert_eq!(
+        written(log),
+        [operation],
+        "the second destination holds the operation's write alone"
     );
     let first = &snapshot.destinations()[&to(0)];
-    let elsewhere = first
-        .writes
-        .iter()
-        .any(|write| write.operation == operation);
     assert!(
-        !elsewhere && !first.sends.contains(&operation),
-        "the first destination holds none"
+        first.writes.is_empty() && first.sends.is_empty(),
+        "the first destination holds no write and no send"
     );
     let held = snapshot.task(task).expect("the task");
     assert_eq!(rows(&snapshot, held, &work.tasks[0]), [RowState::Open]);
+    let moved = snapshot.destinations().values().map(|log| {
+        let mut log = log.clone();
+        if log.destination == to(0) {
+            log.writes
+                .clone_from(&snapshot.destinations()[&to(1)].writes);
+        } else if log.destination == to(1) {
+            log.writes.clear();
+        }
+        log
+    });
+    let elsewhere = Snapshot::new(
+        snapshot.at(),
+        snapshot.records().values().cloned(),
+        snapshot.sources().values().cloned(),
+        moved,
+    );
+    let stored = elsewhere.operation(operation).expect("the operation");
+    assert_eq!(
+        (&stored.destination, stored.state),
+        (&to(1), OperationState::Unknown)
+    );
+    let held = elsewhere.task(task).expect("the task");
+    assert_eq!(
+        rows(&elsewhere, held, &work.tasks[0]),
+        [RowState::Passed],
+        "a matching write at another destination is not the row's"
+    );
 }
 
 /// The finish's first port call fails before it takes effect, so the finish changed nothing.
@@ -423,7 +534,7 @@ fn a_finish_answered_unavailable_is_held_until_the_state_moves() {
     let (work, task) = planned(&rig, &mut slot);
     claim(&mut slot, &work).expect("a claim");
     assert_eq!(
-        step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0].delivery),
+        step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0]),
         OperationState::Confirmed
     );
     rig.engine
@@ -458,7 +569,7 @@ fn a_finish_that_applied_and_answered_unavailable_is_set_aside_at_the_next_step(
         let (work, task) = planned(&rig, &mut slot);
         claim(&mut slot, &work).expect("a claim");
         assert_eq!(
-            step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0].delivery),
+            step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0]),
             OperationState::Confirmed
         );
         (rig, slot, work, task)
@@ -467,14 +578,7 @@ fn a_finish_that_applied_and_answered_unavailable_is_set_aside_at_the_next_step(
         let (twin, mut slot, work, _) = ready();
         let first = before_calls(&twin, A);
         assert_eq!(finish(&mut slot, &work), Ok(Did::Acted));
-        let seen = twin.engine.seen();
-        let calls = seen.iter().filter_map(|entry| match entry {
-            Seen::Before(A, call) => Some(call.method),
-            _ => None,
-        });
-        let mut finish_calls = calls.skip(usize::try_from(first).expect("a small count"));
-        let at = finish_calls.position(|method| method == Method::Commit);
-        first + u32::try_from(at.expect("the finish commits")).expect("a small count")
+        first + offset_in(&twin, first, Method::Commit)
     };
     let (rig, mut slot, work, task) = ready();
     rig.engine.grant(A, commit, Grant::ApplyAndFail);
@@ -508,19 +612,12 @@ fn a_finish_that_applied_and_answered_unavailable_is_set_aside_at_the_next_step(
 /// answers `Contended` over a state that moved.
 #[test]
 fn a_contended_intake_is_held_on_the_state_it_ended_on() {
-    let plan_calls = {
-        let twin = rig();
-        let mut slot = twin.slot(A, 0);
+    let plan_calls = 1 + call_offset(Method::Commit, |twin, slot| {
         twin.shared.world.push(0, arrival("a1"));
-        assert_eq!(always().step(&mut slot), Ok(Did::Acted));
-        let seen = twin.engine.seen();
-        let commit =
-            |entry: &&Seen| matches!(entry, Seen::Before(A, call) if call.method == Method::Commit);
-        let before = |entry: &&Seen| matches!(entry, Seen::Before(A, _));
-        let calls = seen.iter().filter(before);
-        let to_commit = calls.take_while(|entry| !commit(entry)).count();
-        u32::try_from(to_commit).expect("a small count") + 1
-    };
+        let first = before_calls(twin, A);
+        assert_eq!(always().step(slot), Ok(Did::Acted));
+        first
+    });
     let rig = rig();
     let mut slot = rig.slot(A, 0);
     rig.shared.world.push(0, arrival("a1"));

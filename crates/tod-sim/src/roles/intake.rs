@@ -63,7 +63,8 @@ mod tests {
     use tod_core::records::{FencingToken, IntakeFailure, Key, Position, SourceCursor, TaskId};
     use tod_core::verbs::Lease;
 
-    use tod_core::ports::entropy::InMemoryEntropy;
+    use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
+    use tod_core::ports::intake::COMMIT_BOUND;
 
     use super::Pump;
     use crate::ports::Verb;
@@ -194,11 +195,17 @@ mod tests {
         assert_eq!(pump.step(&mut slot), Ok(Did::Idle));
     }
 
-    fn stored_after_one_step(batch: std::ops::RangeInclusive<usize>) -> (usize, Vec<u64>) {
+    /// One pump step over `arrivals` deliveries of source 0 with `batch`: the stored count and the recorded
+    /// values. The step draws twice from the slot's stream, the pick's draw and the batch's draw, whatever the
+    /// range.
+    fn stored_after_one_step(
+        batch: std::ops::RangeInclusive<usize>,
+        arrivals: usize,
+    ) -> (usize, Vec<u64>) {
         let rig = rig();
         let mut slot = rig.slot(A, 0);
-        for key in ["k1", "k2", "k3", "k4", "k5"] {
-            rig.shared.world.push(0, arrival(key));
+        for ordinal in 0..arrivals {
+            rig.shared.world.push(0, arrival(&format!("k{ordinal}")));
         }
         let mut pump = Pump {
             batch,
@@ -213,6 +220,15 @@ mod tests {
                 .map(|&(at, kind, _)| (at, kind))
                 .collect::<Vec<_>>(),
             [(A, super::PUMP), (A, super::BATCH)]
+        );
+        let reference = InMemoryEntropy::new(u64::from(A.0));
+        for _ in 0..2 {
+            let _ = reference.next_u128();
+        }
+        assert_eq!(
+            slot.draw(u64::MAX),
+            below(&reference, u64::MAX),
+            "the step takes the pick's draw and the batch's draw and no other"
         );
         (stored, values)
     }
@@ -253,9 +269,9 @@ mod tests {
 
     #[test]
     fn the_batch_is_at_least_one_and_at_most_the_range_end() {
-        assert_eq!(stored_after_one_step(0..=0), (1, vec![1 << 32, 1]));
-        assert_eq!(stored_after_one_step(3..=3), (3, vec![1 << 32, 3]));
-        let (stored, values) = stored_after_one_step(std::ops::RangeInclusive::new(4, 2));
+        assert_eq!(stored_after_one_step(0..=0, 5), (1, vec![1 << 32, 1]));
+        assert_eq!(stored_after_one_step(3..=3, 5), (3, vec![1 << 32, 3]));
+        let (stored, values) = stored_after_one_step(std::ops::RangeInclusive::new(4, 2), 5);
         assert_eq!(stored, 2, "an inverted range takes its end");
         assert_eq!(values, [1 << 32, 2]);
     }
@@ -270,7 +286,7 @@ mod tests {
             let draw = below(&reference, length);
             draws.push(draw);
             let drawn = *batch.start() + usize::try_from(draw).expect("fits");
-            let (stored, values) = stored_after_one_step(batch);
+            let (stored, values) = stored_after_one_step(batch, 5);
             assert_eq!(stored, drawn.min(5), "five deliveries stand at the source");
             assert_eq!(values, [1 << 32, u64::try_from(drawn).expect("fits")]);
         }
@@ -278,6 +294,16 @@ mod tests {
             draws[..2].iter().any(|&draw| draw > 0),
             "the draws the first two cases used tell the range's end from its start: {draws:?}"
         );
+    }
+
+    /// A batch one above the commit bound reaches the intake verb whole: one pump step stores it, in the
+    /// kernel's chunks, and records it under `BATCH`.
+    #[test]
+    fn a_batch_above_the_commit_bound_is_stored_by_one_step() {
+        let wide = COMMIT_BOUND + 1;
+        let (stored, values) = stored_after_one_step(wide..=wide, wide + 1);
+        assert_eq!(stored, wide, "the whole batch, not one commit's bound");
+        assert_eq!(values, [1 << 32, u64::try_from(wide).expect("fits")]);
     }
 
     #[test]
