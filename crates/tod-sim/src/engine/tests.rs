@@ -32,6 +32,9 @@ mod oracle_regressions;
 mod progress;
 mod waves;
 
+#[path = "../../tests/support/nested_panic.rs"]
+mod nested;
+
 type Stepped = Result<Did, crate::report::Failure>;
 
 /// A role step of a test's own.
@@ -828,7 +831,7 @@ fn nesting(
 
 #[test]
 fn nested_panic_fixture() {
-    let case = crate::cli::NESTED_PANIC;
+    let case = nested::NESTED_PANIC;
     if let Err(text) = crate::report::run_case(
         &[case],
         case.name,
@@ -841,9 +844,9 @@ fn nested_panic_fixture() {
 
 #[test]
 fn the_nested_panic_fixture_replays_its_seed_and_digest() {
-    let case = crate::cli::NESTED_PANIC;
+    let case = nested::NESTED_PANIC;
     let (report, weak) = execute(
-        crate::cli::nested_panic(),
+        nested::nested_panic(),
         case.name,
         1,
         Oracle::On,
@@ -1435,13 +1438,28 @@ fn silent_steps_rotate_their_roles_and_spend_the_fault_bound() {
 fn in_cohort_0_the_fault_phase_runs_until_every_arrival_is_stored_and_acknowledged() {
     let last = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&last);
-    let check: super::TestCheck = Box::new(move |_, after, _| {
-        *hold(&sink, "last") = after.sources().get(&source(0)).cloned();
-        Tally::default()
-    });
+    let hooks = Hooks {
+        judgment: Some(Box::new(move |run, point, _| {
+            if let Point::Change { after, .. } = point
+                && !run.in_liveness()
+            {
+                *hold(&sink, "last") = after.sources().get(&source(0)).cloned();
+            }
+        })),
+        ..Hooks::default()
+    };
     assert_eq!(crate::seed::cohort(0), 0);
-    passed(&checked(0, check, None));
-    let log = hold(&last, "last").clone().expect("a snapshot of source 0");
+    let (report, _) = execute(pumps(2), CASE, 0, Oracle::On, hooks);
+    passed(&report);
+    let stop = report
+        .trace
+        .records()
+        .iter()
+        .filter(|d| d.kind == KIND_STOP);
+    assert_eq!(stop.count(), 1, "the faults stop once");
+    let log = hold(&last, "last")
+        .clone()
+        .expect("a fault-phase snapshot of source 0");
     assert_eq!(
         (log.pushed.len(), log.stored, log.acked),
         (8, 8, 8),
@@ -1528,16 +1546,29 @@ fn a_settled_wait_edited_at_the_same_version_fails_i3_c() {
     );
 }
 
-/// Commits one step that handles the first event under the lease, marked with a lease whose token is one past
-/// the stored one, so the store applies the commit while the mark names a stale fence.
-fn misfenced() -> Scenario {
+/// When `stale` is true, the mark uses `lease.token.successor()`, but the store applies the commit under `lease`.
+/// On later invocations, the role can dispatch an `Intended` operation from any step for `lease.task`.
+fn sends_and_continues(stale: bool) -> Scenario {
     let mut done = false;
     let role = holder(move |ctx, event, lease| {
         if done {
-            return None;
+            let snapshot = ctx.world().snapshot();
+            let intended = tod_core::records::OperationState::Intended;
+            let mut held = snapshot.operations();
+            let operation = held
+                .find(|op| op.task == lease.task && op.state == intended)?
+                .id;
+            let sent = ctx.call(Verb::Dispatch(operation), Some(&lease), |kernel| {
+                kernel.dispatch(&lease, operation)
+            });
+            return Some(taken(sent.map(|_| ())));
         }
         done = true;
-        let token = lease.token.successor().expect("a later token");
+        let token = if stale {
+            lease.token.successor().expect("a later token")
+        } else {
+            lease.token
+        };
         let marked = Lease::new(lease.task, token, lease.expires_at);
         let step = Step::new(
             vec![event],
@@ -1563,7 +1594,7 @@ fn misfenced() -> Scenario {
 
 #[test]
 fn a_commit_applied_under_a_stale_fenced_mark_fails_i6_c() {
-    let report = run(misfenced(), CASE, 0, Oracle::On);
+    let report = run(sends_and_continues(true), CASE, 0, Oracle::On);
     let failure = report.failure.as_ref().expect("i6_c fails the run");
     assert_eq!(
         failure.id,
@@ -1572,6 +1603,18 @@ fn a_commit_applied_under_a_stale_fenced_mark_fails_i6_c() {
         failure.detail
     );
     assert!(report.premises["i6_c"] >= 1);
+}
+
+#[test]
+fn a_continuing_step_with_a_destination_and_no_wait_passes_i1_f() {
+    let report = run(sends_and_continues(false), CASE, 0, Oracle::On);
+    passed(&report);
+    assert_eq!(
+        report.premises.get("commit_step"),
+        Some(&1),
+        "{}",
+        report.line()
+    );
 }
 
 #[test]
@@ -2798,21 +2841,52 @@ fn the_store_clock_s_reach_ends_where_a_skewed_slot_clock_leaves_the_id_range() 
     assert!(!super::reachable_past(at(u64::MAX), skew));
 }
 
-/// A verb that keeps calling a port inside the fault phase reaches the run's cap of port calls: the run fails
-/// with `liveness-bound`, the cap's call reaches no adapter, and the report counts exactly the cap's calls.
+/// The run fails with `liveness-bound` after 1,200 fault-phase port calls. The kernel's intake loop commits
+/// source 1's cursor once per six port calls. Each direct call attempts a cursor commit through slot 0's wrapped
+/// store, including the first call past the cap. The cursor's version increases by one for each commit within
+/// the 1,200-call cap.
 #[test]
 fn a_verb_that_keeps_calling_a_port_ends_the_run_at_its_cap() {
-    for oracle in [Oracle::On, Oracle::Off] {
-        let calling = script(|ctx| {
+    use tod_core::ports::record_store::{Expect, Transaction};
+    use tod_core::records::Key;
+    for (direct, oracle) in [
+        (false, Oracle::On),
+        (false, Oracle::Off),
+        (true, Oracle::On),
+        (true, Oracle::Off),
+    ] {
+        let (hooks, cell) = run_handle();
+        let world = Arc::new(Mutex::new(None));
+        let kept = Arc::clone(&world);
+        let calling = script(move |ctx| {
+            let run = hold(&cell, "the run's handle").upgrade();
+            let run = run.expect("the run stands while its step runs");
+            *hold(&kept, "world") = Some(Arc::clone(&run.world));
+            drop(run);
+            let ports = direct.then(|| wrappers(&cell, ctx, SlotId(0)));
+            let key = Key::SourceCursor(source(1));
+            let store = ctx.world().host().record_store();
+            let row = store.get(&key).expect("a read").expect("the cursor");
+            let (cursor, mut at) = (row.record().clone(), row.version());
             let polled = ctx.call(Verb::Intake(source(1)), None, |kernel| {
+                let Some(ports) = ports else {
+                    for _ in 0..10_000 {
+                        let _ = kernel.intake(&source(1), 1);
+                    }
+                    return Ok(());
+                };
                 for _ in 0..10_000 {
-                    let _ = kernel.intake(&source(1), 1);
+                    let put = Transaction::new().put(cursor.clone(), Expect::Version(at));
+                    if ports.record_store.commit(put).is_ok() {
+                        at += 1;
+                    }
                 }
                 Ok(())
             });
             taken(polled).map(|_| Did::Acted)
         });
-        let report = run(scenario(vec![vec![calling]], arrivals(2)), CASE, 0, oracle);
+        let setup = scenario(vec![vec![calling]], arrivals(2));
+        let (report, _) = execute(setup, CASE, 0, oracle, hooks);
         let failure = report.failure.as_ref().expect("the cap fails the run");
         assert_eq!(failure.id, FailureId::LivenessBound, "{}", failure.detail);
         assert!(
@@ -2825,6 +2899,18 @@ fn a_verb_that_keeps_calling_a_port_ends_the_run_at_its_cap() {
         assert_eq!(
             report.liveness_calls, 0,
             "the cap ends the fault phase's verb"
+        );
+        // The cursor starts at version 1.
+        let commits = if direct { calls } else { calls / 6 };
+        let world = hold(&world, "world").take().expect("the verb ran");
+        let row = world
+            .host()
+            .record_store()
+            .get(&Key::SourceCursor(source(1)));
+        assert_eq!(
+            row.expect("a read").map(|row| row.version()),
+            Some(u64::from(commits) + 1),
+            "direct {direct}, {oracle:?}: the store applied the commits of the calls under the cap"
         );
     }
 }

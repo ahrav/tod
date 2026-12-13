@@ -18,6 +18,10 @@
 
 #![forbid(unsafe_code)]
 
+// The fixture files under `tests/support/` name this crate `tod_sim` in its unit tests too.
+#[cfg(test)]
+extern crate self as tod_sim;
+
 pub mod cases;
 pub mod cli;
 pub mod engine;
