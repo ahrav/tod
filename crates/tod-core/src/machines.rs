@@ -59,8 +59,9 @@ pub fn operation(
     judged(legal, from, to)
 }
 
-/// `open_wait` says whether the task holds an open wait once the move lands; only a park into `Waiting` reads
-/// it. A claim moves a parked task into `Running` as well, so a successor takes it over.
+/// `open_wait` says whether the task holds an open wait once the move lands: a park into `Waiting` needs one,
+/// and a finish into `Done` needs none. A claim moves a parked task into `Running` as well, so a successor takes
+/// it over.
 pub fn task(
     from: TaskState,
     to: TaskState,
@@ -69,7 +70,11 @@ pub fn task(
     use TaskState::{Cancelled, Done, Pending, Running, Waiting};
     let legal = match from {
         Pending => matches!(to, Running | Cancelled),
-        Running => matches!(to, Running | Done | Cancelled) || (to == Waiting && open_wait),
+        Running => {
+            matches!(to, Running | Cancelled)
+                || (to == Waiting && open_wait)
+                || (to == Done && !open_wait)
+        }
         Waiting => matches!(to, Running | Pending | Cancelled),
         Done | Cancelled => false,
     };
@@ -157,13 +162,13 @@ mod tests {
             (Pending, Running),
             (Running, Running),
             (Waiting, Running),
-            (Running, Done),
             (Waiting, Pending),
             (Pending, Cancelled),
             (Running, Cancelled),
             (Waiting, Cancelled),
         ];
-        judge_every_pair(&TASKS, &always, |from, to| task(from, to, false));
+        let with_no_open_wait = [always.as_slice(), &[(Running, Done)]].concat();
+        judge_every_pair(&TASKS, &with_no_open_wait, |from, to| task(from, to, false));
         let with_open_wait = [always.as_slice(), &[(Running, Waiting)]].concat();
         judge_every_pair(&TASKS, &with_open_wait, |from, to| task(from, to, true));
     }

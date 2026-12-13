@@ -1,7 +1,7 @@
 //! `quarantines_failed_writer`: three faults, each on a store with a model of committed records, each reached
 //! through `from_connection`: a commit the commit hook refuses, a store filled under a page limit, and a damaged
-//! page. After each one the handle refuses its later commits with no engine operation, and other handles and
-//! another process commit.
+//! page. `is_autocommit` produces zero progress callbacks, so identifying every SQLite call requires
+//! inspecting the commit path.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -79,12 +79,12 @@ impl Mint {
     }
 }
 
-/// A connection the case opens with its probes installed before `from_connection`: a commit hook that refuses
-/// while armed, a progress handler of period 1 that counts the engine's operations, and an authorizer that
-/// counts the `ROLLBACK` statements the connection prepares.
+/// The case installs three probes on the connection before calling `from_connection`: a commit hook that refuses
+/// one commit while armed, a progress handler of period 1 whose callbacks `progress` counts, and an authorizer
+/// that counts the `ROLLBACK` statements the connection prepares.
 struct Probe {
     armed: Arc<AtomicBool>,
-    operations: Arc<AtomicU64>,
+    progress: Arc<AtomicU64>,
     rollbacks: Arc<AtomicU64>,
 }
 
@@ -97,7 +97,21 @@ impl Probe {
         connection
             .commit_hook(Some(move || hook.swap(false, Ordering::SeqCst)))
             .expect("install the commit hook");
-        let operations = harness::count_operations(&mut connection);
+        let progress = harness::count_operations(&mut connection);
+        let one: i64 = connection
+            .query_row("SELECT 1", [], |row| row.get(0))
+            .expect("the control query succeeds");
+        assert_eq!(one, 1);
+        assert!(
+            progress.swap(0, Ordering::Relaxed) > 0,
+            "SELECT fires the progress handler"
+        );
+        assert!(connection.is_autocommit());
+        assert_eq!(
+            progress.load(Ordering::Relaxed),
+            0,
+            "is_autocommit fires no progress callback"
+        );
         let rollbacks = Arc::new(AtomicU64::new(0));
         let counted = Arc::clone(&rollbacks);
         let count = move |context: AuthContext<'_>| {
@@ -114,7 +128,7 @@ impl Probe {
         let store = SqliteStore::from_connection(connection, clock()).expect("a handle");
         let probe = Self {
             armed,
-            operations,
+            progress,
             rollbacks,
         };
         (store, probe)
@@ -229,33 +243,32 @@ fn after_fault(
             "the failed commit leaves the file lengths unchanged"
         );
     }
-    for _ in 0..refusals {
-        probe.operations.store(0, Ordering::Relaxed);
+    let refuse = |model: &mut Model, rule: &str| {
+        probe.progress.store(0, Ordering::Relaxed);
         let later = model.fresh(2);
         let refused = store.commit(put_all(&later, Expect::Absent));
+        assert_eq!(refused, Err(CommitError::Unavailable), "{rule}");
         assert_eq!(
-            refused,
-            Err(CommitError::Unavailable),
-            "a quarantined handle refuses every commit"
-        );
-        assert_eq!(
-            probe.operations.load(Ordering::Relaxed),
+            probe.progress.load(Ordering::Relaxed),
             0,
-            "a refused commit runs no engine operation"
+            "a refused commit fires no progress callback: {rule}"
         );
+    };
+    for _ in 0..refusals {
+        refuse(model, "a quarantined handle refuses every commit");
     }
     assert_eq!(
         lengths(&model.dir),
         before,
         "the refused commits leave the file lengths unchanged"
     );
-    probe.operations.store(0, Ordering::Relaxed);
+    probe.progress.store(0, Ordering::Relaxed);
     model.reads(
         store,
         "a read off the damage through the quarantined handle equals the model",
     );
     assert!(
-        probe.operations.load(Ordering::Relaxed) > 0,
+        probe.progress.load(Ordering::Relaxed) > 0,
         "the progress handler counts the reads of the quarantined handle"
     );
     let other = SqliteStore::open(&model.dir, clock()).expect("a second handle");
@@ -307,6 +320,9 @@ fn after_fault(
             model.rows.get(&record.key()),
             "nothing of the failed transaction is visible"
         );
+    }
+    for _ in 0..refusals {
+        refuse(model, "the handle refuses a commit behind its reads");
     }
 }
 
@@ -719,8 +735,8 @@ fn undecodable_task(case: &Path, seed: u64) {
     read_damage(&reader, &probe, &moved, &mut model);
 }
 
-/// A read of a damaged row returns `Unavailable` and quarantines the handle that read it: its next commit
-/// runs no engine operation.
+/// A read of a damaged row returns `Unavailable` and quarantines the handle that read it. The quarantined handle
+/// refuses its next commit with zero progress callbacks. Its clock read triggers the progress handler.
 fn read_damage(store: &SqliteStore, probe: &Probe, key: &Key, model: &mut Model) {
     let read = store.get(key).map_err(|error| error.kind());
     assert_eq!(
@@ -733,7 +749,7 @@ fn read_damage(store: &SqliteStore, probe: &Probe, key: &Key, model: &mut Model)
         .expect("damage on the read path quarantines the handle");
     let found = (fault.phase(), fault.class(), fault.code());
     assert_eq!(found, (Phase::Read, ErrorClass::Corrupt, 0), "{fault}");
-    probe.operations.store(0, Ordering::Relaxed);
+    probe.progress.store(0, Ordering::Relaxed);
     let next = store.commit(put_all(&model.fresh(1), Expect::Absent));
     assert_eq!(
         next,
@@ -741,13 +757,13 @@ fn read_damage(store: &SqliteStore, probe: &Probe, key: &Key, model: &mut Model)
         "the reader's next commit is refused"
     );
     assert_eq!(
-        probe.operations.load(Ordering::Relaxed),
+        probe.progress.load(Ordering::Relaxed),
         0,
-        "with no engine operation"
+        "the refused commit fires no progress callback"
     );
     store.now().expect("the quarantined reader reads the clock");
     assert!(
-        probe.operations.load(Ordering::Relaxed) > 0,
+        probe.progress.load(Ordering::Relaxed) > 0,
         "the progress handler counts the reader's own clock read"
     );
 }

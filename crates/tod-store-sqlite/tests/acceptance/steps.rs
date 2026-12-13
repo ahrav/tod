@@ -32,8 +32,10 @@ const CASE: &str = "step_commits_with_resume_state";
 pub const TEST: &str = "acceptance::p1::step_commits_with_resume_state::kills_at_three_sites";
 /// The time every fixture record carries and every id is minted at.
 const AT: u64 = 1_700_000_000_000;
-/// Each child's host clock starts here, past every fixture time, and steps by one millisecond.
+/// A child that plans step `p` starts its host clock at the greater of `WRITER_CLOCK + 10_000 * p` and its floor.
 const WRITER_CLOCK: u64 = AT + 1_000_000;
+/// A restarted child's floor stands this far above the reading the parent confirmed as the stored mark.
+const RESTART_FLOOR: u64 = 2;
 /// The reading parent's host clock, below every reading of a writer.
 const READER_CLOCK: u64 = 1;
 const SITES: [u8; 3] = [1, 2, 3];
@@ -535,17 +537,24 @@ fn open_pass(dir: &Path, clock: &HostClock) -> Connection {
 /// A child: it commits the steps the store lacks up to `planned` without arming, arms the hook of `site` for
 /// the planned commit alone and is killed there. The hook counts every firing of the commit hook, armed or not,
 /// and the child sends the count with each acknowledgement.
+/// A fourth word in `role` specifies the lower bound for the child's host clock.
 fn child(role: &str, seed: u64) -> ! {
     let words: Vec<&str> = role.split(' ').collect();
-    let [_, site, planned] = words[..] else {
-        panic!("a step child's role names a site and a step: {role}");
+    let (site, planned, floor) = match words[..] {
+        ["step", site, planned] => (site, planned, "0"),
+        ["step", site, planned, floor] => (site, planned, floor),
+        _ => panic!("invalid step child role: {role}"),
     };
     let site: u8 = site.parse().expect("a site number");
     let planned: usize = planned.parse().expect("a step number");
+    let floor: u64 = floor.parse().expect("a clock floor");
     let plan = Plan::draw(seed);
     let dir = pass_dir(&harness::child_dir(), site);
     let start = WRITER_CLOCK + 10_000 * u64::try_from(planned).expect("a small step");
-    let clock = harness::stepped(start);
+    let next = Arc::new(AtomicU64::new(start.max(floor)));
+    let ticks = Arc::clone(&next);
+    let clock: HostClock =
+        Arc::new(move || Timestamp::from_millis(ticks.fetch_add(1, Ordering::SeqCst)));
     let mut connection = open_pass(&dir, &clock);
     let (armed, fired) = (Arc::new(AtomicU8::new(0)), Arc::new(AtomicU64::new(0)));
     let (hook_armed, hook_fired) = (Arc::clone(&armed), Arc::clone(&fired));
@@ -586,7 +595,15 @@ fn child(role: &str, seed: u64) -> ! {
         ));
     }
     for step in applied.map_or(0, |applied| applied + 1)..=planned {
+        let before = next.load(Ordering::SeqCst);
         let reading = store.now().expect("a reading").as_millis();
+        let after = next.load(Ordering::SeqCst);
+        assert!(after > before, "step {step}: now calls the host clock");
+        assert_eq!(
+            reading,
+            after - 1,
+            "step {step}: now is the host clock's last value"
+        );
         harness::report(&format!("reading {step} {reading}"));
         if step == planned {
             armed.store(site, Ordering::SeqCst);
@@ -706,7 +723,16 @@ pub fn case() {
         let dir = pass_dir(&case, site);
         let mut heard = Heard::default();
         for planned in 1..=steps {
-            let child = Child::spawn(TEST, &format!("step {site} {planned}"), seed, &case);
+            let role = match heard.acked {
+                None => format!("step {site} {planned}"),
+                Some(applied) => {
+                    let floor = heard.readings[&applied]
+                        .checked_add(RESTART_FLOOR)
+                        .expect("a later writer time");
+                    format!("step {site} {planned} {floor}")
+                }
+            };
+            let child = Child::spawn(TEST, &role, seed, &case);
             reached += heard.until_site(&child, site, planned, harness::SITE_DEADLINE);
             let name = format!("site {site} of step {planned}");
             killed += child.kill(&name);
