@@ -1417,7 +1417,7 @@ mod conformance {
                 .into_iter()
                 .map(|sent| sent.breakpoints)
                 .collect();
-            let shapes = [vec![], vec![0, 16], vec![15, 0], vec![16, 0]];
+            let shapes = [vec![], vec![1, 16], vec![15, 0], vec![16, 0]];
             assert_eq!(logged, shapes, "the suite sent each shape");
         }
 

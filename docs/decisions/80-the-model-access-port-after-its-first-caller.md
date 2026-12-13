@@ -31,7 +31,10 @@ lead's rulings for the port's first caller after the review of the port's pull r
    the fail-closed rule that the trait shows, since no caller observes the instruction role: it sends the
    caller's request with no breakpoint, with offsets that rise past the prompt, with offsets that fall inside a
    nonempty prompt, and with offsets that pass the prompt and fall, each under a fresh id it mints from `run` with
-   the draws from `0x8100` up, and each must be answered within its quote and refused by none. The case
+   the draws from `0x8100` up, and each must be answered within its quote and refused by none. The rising probe
+   is `[first, len + 1]`, where `first` is 1 for a nonempty prompt, a positive cut inside it, and 0 for an empty
+   one: an adapter that refuses a cut past the end only behind a nonempty instruction prefix meets it. An empty
+   prompt takes three shapes, since no offsets fall inside it. The case
    `conformance::model_access::in_memory_answers_offsets_out_of_shape_within_the_quote` runs it over the stand-in;
    it shows acceptance and pricing of those shapes, and the instruction role stays for the first adapter that
    encodes roles to test.
@@ -41,7 +44,8 @@ lead's rulings for the port's first caller after the review of the port's pull r
    calls by request, treats every id up to its highest or from its lowest spent id as spent, forgets an id after
    one `Invalid` or shares the ids of `submit` fails a single run. A further unit test runs `conformance_offsets`
    over four adapters that refuse a request with no breakpoint, with any offsets out of shape, with falling
-   offsets inside the prompt alone, or with rising offsets past the prompt alone, and each fails it at its shape.
+   offsets inside the prompt alone, or with a cut past the prompt behind a positive first cut inside it alone, and
+   each fails it at its shape; the last passes the suite over an empty prompt, whose rising probe starts at 0.
 
 The kernel's model path uses the shape control in the case `model_call_is_charged_to_its_task`, where the answer
 comes from another model than the policy asks, one answer is refused and each holds a cached count; the ticket's

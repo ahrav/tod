@@ -530,7 +530,8 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
 /// `conformance_offsets` panics at the first such request the adapter refuses or answers above its quote.
 pub fn conformance_offsets(model: &dyn ModelAccess, request: &ModelRequest<'_>, run: u64) {
     let len = request.prompt.len() as u64;
-    let (rising_past, falling, mixed) = ([0, len + 1], [len, 0], [len + 1, 0]);
+    let first = len.min(1);
+    let (rising_past, falling, mixed) = ([first, len + 1], [len, 0], [len + 1, 0]);
     let mut shapes: Vec<&[u64]> = vec![&[], &rising_past];
     if len > 0 {
         shapes.push(&falling);
@@ -1108,7 +1109,10 @@ mod tests {
                 Flaw::RefusesUnmarked => request.breakpoints.is_empty(),
                 Flaw::RefusesIrregular => !marked,
                 Flaw::RefusesFalling => !sorted && inside,
-                Flaw::RefusesPast => sorted && !inside,
+                Flaw::RefusesPast => {
+                    let first = request.breakpoints.first();
+                    sorted && !inside && first.is_some_and(|&first| 0 < first && first <= len)
+                }
                 _ => false,
             };
             if refused {
@@ -1202,9 +1206,9 @@ mod tests {
         conformance_offsets(&InMemoryModelAccess::default(), &request, 1);
         for (flaw, shape) in [
             (Flaw::RefusesUnmarked, "[]"),
-            (Flaw::RefusesIrregular, "[0, 6]"),
+            (Flaw::RefusesIrregular, "[1, 6]"),
             (Flaw::RefusesFalling, "[5, 0]"),
-            (Flaw::RefusesPast, "[0, 6]"),
+            (Flaw::RefusesPast, "[1, 6]"),
         ] {
             let adapter = flawed(flaw);
             let payload = catch_unwind(AssertUnwindSafe(|| {
@@ -1214,6 +1218,23 @@ mod tests {
             let message = payload.downcast::<String>().unwrap();
             assert!(message.contains(shape), "{flaw:?}: {message}");
         }
+        let empty = ModelRequest {
+            prompt: b"",
+            ..request
+        };
+        let stand_in = InMemoryModelAccess::default();
+        conformance_offsets(&stand_in, &empty, 1);
+        let logged: Vec<Vec<u64>> = stand_in
+            .calls()
+            .into_iter()
+            .map(|sent| sent.breakpoints)
+            .collect();
+        assert_eq!(
+            logged,
+            [vec![], vec![0, 1], vec![1, 0]],
+            "an empty prompt takes three shapes, the rising one from 0"
+        );
+        conformance_offsets(&flawed(Flaw::RefusesPast), &empty, 1);
     }
 
     #[test]
