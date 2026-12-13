@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot, Tally};
 use tod_core::records::{
-    DeliveryId, DeliveryKey, Event, EventId, EventStatus, Key, OperationState, Task, TaskId,
-    TaskState, Timestamp, WaitState,
+    DeliveryId, DeliveryKey, Event, EventId, EventStatus, Key, Operation, OperationState, Task,
+    TaskId, TaskState, Timestamp, WaitState,
 };
 use tod_core::verbs::{Settlement, Step, StepEnd};
 
@@ -999,5 +999,49 @@ fn the_fault_plan_gets_every_stored_expiry_each_open_deadline_and_every_stalenes
     assert!(
         behind_the_finish > 0,
         "some call asks the plan over a finished task's expiry beside a settled wait"
+    );
+}
+
+#[test]
+fn a_dispatch_that_starts_behind_its_send_mark_fires_no_episode_2() {
+    let marked = |ctx: &mut SlotContext| {
+        let snapshot = ctx.world().snapshot();
+        let intended = |held: &&Operation| held.state == OperationState::Intended;
+        let operation = snapshot.operations().find(intended)?.clone();
+        let key = Key::Operation(operation.id);
+        let version = snapshot.records()[&key].version();
+        let sent = Operation {
+            state: OperationState::Dispatched,
+            ..operation
+        };
+        host_put(ctx, Record::Operation(sent), Some(version));
+        None
+    };
+    let scenario = |edited: bool| {
+        let mut scenario = working(vec![IDLE, GIVEN], &[2], false);
+        let sends = worker(SENDS);
+        scenario.slots[0][1] = if edited { behind(marked, sends) } else { sends };
+        scenario
+    };
+    let fires = |lap: &u64| {
+        let (report, _) = ended(scenario(false), seed_of(4) + 64 * lap);
+        fired(&report) == Some(2)
+    };
+    let lap = (0..64)
+        .find(fires)
+        .expect("some lap fires the episode at the send mark");
+    let (report, states) = ended(scenario(true), seed_of(4) + 64 * lap);
+    passed(&report);
+    assert_eq!(states, [TaskState::Done]);
+    assert_eq!(
+        fired(&report),
+        None,
+        "no commit of the dispatch moves the operation from Intended"
+    );
+    assert_eq!(
+        count(&report, witness::ROW_13_DISPATCH),
+        0,
+        "{}",
+        report.line()
     );
 }
