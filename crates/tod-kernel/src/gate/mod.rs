@@ -144,7 +144,8 @@ impl Kernel {
     /// note, every cited record's compartment, with every citation path within `NOTE_CHAIN_DEPTH` citations.
     /// A claim with `untrusted_origin` set that is not `Verified` and stands in a scope other than the task's
     /// denies the read, as the requested row and as a cited one. A missing task, scope chain, requested row or
-    /// cited row denies the read. After a pass that admits or denies, `read` compares each recorded version
+    /// cited row denies the read. `read` returns `DENIED` if the task row fails `Task::is_well_formed`, before
+    /// it loads any other row. After a pass that admits or denies, `read` compares each recorded version
     /// with the store's current one, so the answer rests on rows that held their values at one instant; a
     /// mismatch starts a fresh pass.
     ///
@@ -192,7 +193,9 @@ impl Kernel {
         let task = self.load::<Task>(&task_key)?;
         pass.rows
             .push((task_key, task.as_ref().map(|(_, version)| *version)));
-        let (task, version) = task.ok_or(DENIED)?;
+        let (task, version) = task
+            .filter(|(task, _)| task.is_well_formed())
+            .ok_or(DENIED)?;
         let chain = self
             .scope_chain(task.scope, &mut pass.rows)?
             .ok_or(DENIED)?;

@@ -428,6 +428,73 @@ fn publish_is_judged_by_the_current_scopes_before_any_send() {
     assert_eq!(rig.ports.destination().sends(&tracker()), vec![operation]);
 }
 
+struct ReadLog {
+    inner: Arc<dyn BlobStore>,
+    gets: Mutex<Vec<(CompartmentId, ContentHash)>>,
+}
+
+impl BlobStore for ReadLog {
+    fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        self.inner.put(compartment, bytes)
+    }
+
+    fn get(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        locked(&self.gets).push((compartment, *hash));
+        self.inner.get(compartment, hash)
+    }
+}
+
+#[test]
+fn a_dispatch_refuses_an_operation_of_another_compartment_before_a_lookup_or_a_payload_read() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let blobs = Arc::new(ReadLog {
+        inner: rig.ports.ports().blob_store,
+        gets: Mutex::default(),
+    });
+    let (mut ports, store) = rig.worker_ports();
+    ports.blob_store = blobs.clone();
+    ports.destination = rig.destination.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    let elsewhere = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
+    let hash = blobs
+        .put(elsewhere, b"bytes of another compartment")
+        .unwrap();
+    let kind = EffectKind::new("comment").unwrap();
+    let id = OperationId::derive(elsewhere, lease.task, Serves::Goal, &kind, &tracker());
+    let (scope, at) = (rig.scope, rig.at());
+    let mut operation = Operation::new(id, lease.task, hash, tracker(), scope, elsewhere, at);
+    for state in [OperationState::Intended, OperationState::Dispatched] {
+        operation.state = state;
+        rig.put(Record::Operation(operation.clone()));
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            KernelError::WrongTask,
+            || kernel.dispatch(&lease, id),
+        );
+        assert_eq!(
+            rig.destination.log(),
+            vec![],
+            "{state:?}: no lookup or send"
+        );
+        assert_eq!(*locked(&blobs.gets), vec![], "{state:?}: no payload read");
+    }
+    let effect = EffectRequest::new(kind, tracker(), b"body".to_vec());
+    let own = kernel.request_effect(&lease, effect).unwrap();
+    let stored = rig.operation(own);
+    assert_eq!(kernel.dispatch(&lease, own), Ok(OperationState::Confirmed));
+    let home = CompartmentId::of(rig.scope);
+    assert_eq!(*locked(&blobs.gets), vec![(home, stored.payload_hash)]);
+    let sent = vec![("deliver", own, b"body".to_vec())];
+    assert_eq!(rig.destination.calls(), sent);
+}
+
 #[test]
 fn an_unreached_destination_keeps_the_mark_and_a_refusal_stores_failed() {
     let rig = Rig::new();
@@ -3013,6 +3080,65 @@ fn a_park_whose_witness_wait_it_also_puts_plans_again() {
     assert_eq!(rig.event_status(early), EventStatus::Pending);
 }
 
+/// The park lists a completion and writes the wait with the same correlation ID. After the step reads the wait
+/// key as absent, a peer commits an `Open` wait for the same task. The step's commit conflicts on
+/// `Key::Wait(correlation)`, and the next plan refuses the park while the stored wait is `Open`.
+#[test]
+fn a_park_that_lists_the_completion_of_a_witness_wait_it_also_puts_plans_again() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let correlation = rig.correlation();
+    let early = arrival("early")
+        .with_task(lease.task)
+        .with_correlation_id(correlation);
+    let early = rig.take_in(early);
+    let store = Hooked::over(rig.worker_store());
+    let kernel = kernel_on(&rig, store.clone());
+    let deadline = Timestamp::from_millis(START + 50);
+    let compartment = CompartmentId::of(rig.scope);
+    let open = Wait::new(
+        correlation,
+        lease.task,
+        Trigger::CompletionEvent,
+        deadline,
+        CancelRule::WithTask,
+        rig.scope,
+        compartment,
+        rig.at(),
+    );
+    let (handoff, observer) = (Handoff::new(), rig.worker_store());
+    let put = peer_put(&rig, Record::Wait(open));
+    let handed = handoff.clone();
+    store.after_get(Key::Wait(correlation), move || {
+        put();
+        handed.hand(&observer);
+    });
+    let park = Step::new(
+        vec![early],
+        vec![wait_on(correlation, START + 50)],
+        vec![],
+        StepEnd::Park,
+    );
+    let commit = || kernel.commit_step(&lease, park);
+    assert_refused_after_hook(
+        rig.observer(),
+        store.records(),
+        &rig.destination,
+        &handoff,
+        KernelError::IllegalTransition,
+        commit,
+    );
+    assert_eq!(store.ran().after_get, 1, "the peer's commit ran");
+    assert_eq!(
+        store.commit_attempts(),
+        vec![Err(CommitError::Conflict(Key::Wait(correlation)))],
+        "the first plan's commit conflicts on the wait it puts"
+    );
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Running);
+    assert_eq!(rig.wait(correlation).state, WaitState::Open);
+    assert_eq!(rig.event_status(early), EventStatus::Pending);
+}
+
 #[test]
 fn an_ill_formed_scope_or_lease_grants_nothing() {
     let rig = Rig::new();
@@ -3038,6 +3164,55 @@ fn an_ill_formed_scope_or_lease_grants_nothing() {
     assert_eq!(
         rig.kernel.commit_step(&lease, step),
         Err(KernelError::NotLeased)
+    );
+}
+
+#[test]
+fn a_read_by_an_actor_whose_lease_fields_are_half_set_is_denied_and_writes_nothing() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let at = rig.at();
+    let other = ScopeId::mint(at, rig.draw()).unwrap();
+    rig.put(Record::Scope(rig.scope_record(other, None, &[other])));
+    let reads_both = rig.scope_record(rig.scope, None, &[rig.scope, other]);
+    rig.put(Record::Scope(reads_both));
+    let target = Key::Scope(other);
+    let actor = TaskId::mint(at, rig.draw()).unwrap();
+    let task = Task::new(
+        actor,
+        Serves::Goal,
+        rig.scope,
+        CompartmentId::of(rig.scope),
+        at,
+    );
+    let holder = WorkerId::mint(at, rig.draw()).unwrap();
+    let expiry = Timestamp::from_millis(START + LEASE_TERM_MS);
+    let mut holder_alone = task.clone();
+    holder_alone.lease_holder = Some(holder);
+    let mut expiry_alone = task.clone();
+    expiry_alone.lease_expires_at = Some(expiry);
+    for half in [holder_alone, expiry_alone] {
+        let form = (half.lease_holder, half.lease_expires_at);
+        rig.put(Record::Task(half));
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            DENIED,
+            || rig.kernel.read(actor, &target),
+        );
+        assert_eq!(store.reads(&target), 0, "{form:?}: the target stays unread");
+    }
+    let mut leased = task;
+    (leased.lease_holder, leased.lease_expires_at) = (Some(holder), Some(expiry));
+    rig.put(Record::Task(leased));
+    assert!(matches!(
+        rig.kernel.read(actor, &target),
+        Ok(Record::Scope(_))
+    ));
+    assert_ne!(store.reads(&target), 0, "the served read loads the target");
+    assert!(
+        rig.task(actor).0.read_private,
+        "the served read commits its fact"
     );
 }
 
