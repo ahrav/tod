@@ -3013,6 +3013,65 @@ fn a_park_whose_witness_wait_it_also_puts_plans_again() {
     assert_eq!(rig.event_status(early), EventStatus::Pending);
 }
 
+/// The park lists a completion and writes the wait with the same correlation ID. After the step reads the wait
+/// key as absent, a peer commits an `Open` wait for the same task. The step's commit conflicts on
+/// `Key::Wait(correlation)`, and the next plan refuses the park while the stored wait is `Open`.
+#[test]
+fn a_park_that_lists_the_completion_of_a_witness_wait_it_also_puts_plans_again() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let correlation = rig.correlation();
+    let early = arrival("early")
+        .with_task(lease.task)
+        .with_correlation_id(correlation);
+    let early = rig.take_in(early);
+    let store = Hooked::over(rig.worker_store());
+    let kernel = kernel_on(&rig, store.clone());
+    let deadline = Timestamp::from_millis(START + 50);
+    let compartment = CompartmentId::of(rig.scope);
+    let open = Wait::new(
+        correlation,
+        lease.task,
+        Trigger::CompletionEvent,
+        deadline,
+        CancelRule::WithTask,
+        rig.scope,
+        compartment,
+        rig.at(),
+    );
+    let (handoff, observer) = (Handoff::new(), rig.worker_store());
+    let put = peer_put(&rig, Record::Wait(open));
+    let handed = handoff.clone();
+    store.after_get(Key::Wait(correlation), move || {
+        put();
+        handed.hand(&observer);
+    });
+    let park = Step::new(
+        vec![early],
+        vec![wait_on(correlation, START + 50)],
+        vec![],
+        StepEnd::Park,
+    );
+    let commit = || kernel.commit_step(&lease, park);
+    assert_refused_after_hook(
+        rig.observer(),
+        store.records(),
+        &rig.destination,
+        &handoff,
+        KernelError::IllegalTransition,
+        commit,
+    );
+    assert_eq!(store.ran().after_get, 1, "the peer's commit ran");
+    assert_eq!(
+        store.commit_attempts(),
+        vec![Err(CommitError::Conflict(Key::Wait(correlation)))],
+        "the first plan's commit conflicts on the wait it puts"
+    );
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Running);
+    assert_eq!(rig.wait(correlation).state, WaitState::Open);
+    assert_eq!(rig.event_status(early), EventStatus::Pending);
+}
+
 #[test]
 fn an_ill_formed_scope_or_lease_grants_nothing() {
     let rig = Rig::new();
