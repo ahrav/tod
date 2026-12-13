@@ -6,8 +6,8 @@ use tod_core::port_error::PortErrorKind;
 use tod_core::ports::intake::Intake;
 use tod_core::records::{SourceId, Timestamp};
 
-use super::{BASE, NOW, arrival, at, case, other, source, spool, stored_rows};
-use crate::{EXHAUSTED, IntakeSpool, OpenError, absent};
+use super::{BASE, NOW, arrival, at, case, other, source, spool, stored_rows, unavailable};
+use crate::{EXHAUSTED, FILE_NAME, IntakeSpool, OpenError, absent, sidecar};
 
 const CEILING: u64 = BASE + (1 << 20);
 
@@ -34,6 +34,12 @@ fn stored_base(dir: &Path) -> Vec<(i64, i64)> {
     rows.collect::<Result<_, _>>().expect("read the base")
 }
 
+/// The bytes of the spool's main file and of its log.
+fn stored_bytes(dir: &Path) -> [Vec<u8>; 2] {
+    let file = dir.join(FILE_NAME);
+    ["", "-wal"].map(|suffix| std::fs::read(sidecar(&file, suffix)).expect("read the spool's file"))
+}
+
 #[test]
 fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path() {
     let mut case = case("replacement-floor");
@@ -41,7 +47,10 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
     let name = source("producer");
     old.append(&name, &arrival("a")).expect("append");
     let before = (stored_rows(&dir), stored_base(&dir));
+    let bytes = stored_bytes(&dir);
     let free = case.path().join("free");
+    let lost = case.path().join("absent");
+    let orphan = lost.join("spool");
     let not_later = OpenError::NowNotLater {
         earlier: Timestamp::from_millis(NOW),
     };
@@ -54,10 +63,11 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
         (NOW + 1, not_later),
     ];
     for (millis, refusal) in refusals {
-        for path in [&free, &dir] {
+        for path in [&free, &dir, &orphan] {
             let answer = old.replacement(path, Timestamp::from_millis(millis));
             assert_eq!(answer.expect_err("refused"), refusal, "at {millis} ms");
             assert!(absent(&free), "no entry at the free path");
+            assert!(absent(&lost), "no entry for the absent parent");
         }
     }
     let next = old
@@ -77,6 +87,10 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
     );
     let after = (stored_rows(&dir), stored_base(&dir));
     assert_eq!(after, before, "the old spool's rows and base stand");
+    assert!(
+        stored_bytes(&dir) == bytes,
+        "the old spool's file and log keep their bytes"
+    );
     let kept = old.read(&name, at(BASE), 4).expect("read the old spool");
     assert_eq!(kept.arrivals(), [arrival("a")], "the old delivery stands");
     let later = next
@@ -256,5 +270,49 @@ fn the_reading_gives_a_sources_distance_at_the_start_near_the_end_and_at_the_end
         "the last millisecond's base"
     );
     drop((handle, peer, late, second, third, last));
+    case.remove();
+}
+
+#[test]
+fn a_failed_handle_answers_the_reading_as_last_does_and_makes_the_replacement() {
+    let mut case = case("replacement-failed");
+    let (dir, old) = spool(&mut case);
+    let (name, fresh) = (source("producer"), source("fresh"));
+    seed(&dir, &name, 0);
+    assert_eq!(old.left(&name), Ok(0), "the row at the ceiling reads");
+    other(&dir, Duration::ZERO)
+        .execute("UPDATE source SET last = last + 1, acked = acked + 1", [])
+        .expect("store the row one past the ceiling");
+    let peer = IntakeSpool::open(&dir).expect("open a second handle");
+    assert!(unavailable(peer.last(&name)), "last answers damage");
+    assert!(unavailable(old.left(&name)), "left answers damage");
+    assert!(old.lock().is_none(), "the damage closes the handle");
+    assert!(unavailable(old.left(&fresh)), "left on the failed handle");
+    assert!(unavailable(old.last(&fresh)), "last on the failed handle");
+    let free = case.path().join("free");
+    let refusals = [
+        (0, OpenError::NowOutOfRange),
+        (
+            NOW + 1,
+            OpenError::NowNotLater {
+                earlier: Timestamp::from_millis(NOW),
+            },
+        ),
+    ];
+    for (millis, refusal) in refusals {
+        let answer = old.replacement(&free, Timestamp::from_millis(millis));
+        assert_eq!(
+            answer.err(),
+            Some(refusal),
+            "the failed handle at {millis} ms"
+        );
+        assert!(absent(&free), "no entry at the free path");
+    }
+    let next = old
+        .replacement(&case.spool("next"), Timestamp::from_millis(NOW + 2))
+        .expect("the failed handle makes the replacement");
+    let first = next.append(&fresh, &arrival("a")).expect("append");
+    assert_eq!(first, at(((NOW + 2) << 20) + 1), "above the old ceiling");
+    drop((old, peer, next));
     case.remove();
 }
