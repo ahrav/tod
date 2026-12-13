@@ -9,9 +9,9 @@ mod burst {
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::failure_bundles::{BundleKey, FAILURE_BUNDLE_KIND, FailureBundle};
     use tod_core::ports::intake::{Arrival, COMMIT_BOUND};
-    use tod_core::ports::record_store::{RecordKind, RecordStore};
+    use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
     use tod_core::ports::wiring::InMemoryPorts;
-    use tod_core::records::{ContentHash, Key, Position, SourceId};
+    use tod_core::records::{ContentHash, Key, Locator, Position, SourceId};
 
     fn workload() -> Workload {
         Workload::new(burst::SEED).expect("the workload builds at seed 0")
@@ -31,6 +31,11 @@ mod burst {
         let workload = workload();
         assert_eq!(workload.deliveries.len(), SOURCES * SLOTS);
         assert_eq!((workload.distinct(), workload.duplicates()), (1_920, 640));
+        assert_eq!(
+            BTreeSet::from(INVARIANTS).len(),
+            6,
+            "six distinct invariant labels"
+        );
         let scopes: BTreeSet<_> = workload.scopes.iter().collect();
         assert_eq!(scopes.len(), 4, "four distinct scopes");
         let mut keys = BTreeSet::new();
@@ -57,6 +62,17 @@ mod burst {
                     assert_eq!(fields.build.len(), 40);
                     assert!(lower_hex(&fields.build), "{:?}", fields.build);
                     assert!(INVARIANTS.contains(&fields.invariant));
+                    let artifacts = fields
+                        .artifacts
+                        .iter()
+                        .map(|text| Locator::new(text).expect("a locator"));
+                    let built = FailureBundle::new(
+                        BundleKey::new(&fields.key),
+                        fields.build.clone(),
+                        fields.seed,
+                        fields.invariant.to_owned(),
+                        artifacts.collect(),
+                    );
                     assert!((2..=5).contains(&fields.artifacts.len()));
                     for artifact in &fields.artifacts {
                         assert!((60..=120).contains(&artifact.len()), "{artifact:?}");
@@ -67,7 +83,7 @@ mod burst {
                     assert_eq!(arrival.key().as_str(), fields.key);
                     assert_eq!(arrival.kind().as_str(), FAILURE_BUNDLE_KIND);
                     let key = BundleKey::new(&fields.key);
-                    assert_eq!(FailureBundle::decode(key, arrival.payload()), Ok(bundle));
+                    assert_eq!(FailureBundle::decode(key, arrival.payload()), Ok(built));
                     assert!(keys.insert(fields.key.clone()), "a distinct key repeats");
                     assert!(
                         payloads.insert(arrival.payload().to_vec()),
@@ -88,7 +104,8 @@ mod burst {
                 }
             }
             assert_eq!(own + later, DUPLICATES, "source {source}");
-            assert_eq!(slots.len() - DUPLICATES, DISTINCT);
+            let distinct = slots.iter().filter(|d| d.repeats.is_none()).count();
+            assert_eq!(distinct, DISTINCT, "source {source}");
             assert!(
                 own > 0 && later > 0,
                 "source {source}: {own} in the original's chunk, {later} later"
@@ -131,13 +148,14 @@ mod burst {
     fn driver_over_the_in_memory_ports() {
         let workload = workload();
         let memory = InMemoryPorts::new(burst::SEED);
-        let calls = Cell::new(0_u64);
+        let (calls, pushed) = (Cell::new(0_u64), Cell::new(0_u64));
         let host = || {
             calls.set(calls.get() + 1);
             memory.record_store().advance(15);
-            Duration::from_millis(10 * calls.get())
+            Duration::from_millis(10 * calls.get() + pushed.get())
         };
         let push = |source: &SourceId, arrival: &Arrival| {
+            pushed.set(pushed.get() + 1);
             Ok(memory.intake().push(source, arrival.clone()))
         };
         let reading = burst::drive(&memory.ports(), &workload, &push, &host);
@@ -160,9 +178,7 @@ mod burst {
             let cursor = store
                 .get(&Key::SourceCursor(id.clone()))
                 .expect("the cursor reads");
-            let Some(tod_core::ports::record_store::Record::SourceCursor(cursor)) =
-                cursor.map(|row| row.into_record())
-            else {
+            let Some(Record::SourceCursor(cursor)) = cursor.map(|row| row.into_record()) else {
                 panic!("source {source} has a cursor");
             };
             assert_eq!(cursor.scope, workload.scopes[source / 2]);
@@ -190,12 +206,13 @@ mod burst {
         let reading = burst::drive(&memory.ports(), &workload, &push, &Duration::default);
         assert_eq!(reading, Err(Error::Push(refused.clone())));
         assert_eq!(pushes.get(), 1_000, "the run ends at the failed push");
-        for measure in burst::MEASURES {
-            let line = reading
-                .as_ref()
-                .ok()
-                .and_then(|reading| burst::line(measure, reading));
-            assert_eq!(line, None, "{measure}");
+        let store = memory.record_store();
+        for kind in [RecordKind::Event, RecordKind::SourceCursor] {
+            let rows = store.scan(kind).expect("the store reads");
+            assert!(
+                rows.is_empty(),
+                "the run wrote no {kind:?} after the failed push"
+            );
         }
     }
 
@@ -216,16 +233,6 @@ mod burst {
             Some(r#"tod-measure {"measure": "oldest_pending_age", "value": 3.541}"#)
         );
         assert_eq!(burst::line("hot_bytes", &whole), None);
-        let part = [
-            Reading {
-                stored: 1_919,
-                ..whole
-            },
-            Reading {
-                duplicates: 639,
-                ..whole
-            },
-        ];
         for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             let readings = [
                 Reading {
@@ -241,6 +248,16 @@ mod burst {
                 assert_eq!(burst::line(measure, &reading), None, "{measure} at {value}");
             }
         }
+        let part = [
+            Reading {
+                stored: 1_919,
+                ..whole
+            },
+            Reading {
+                duplicates: 639,
+                ..whole
+            },
+        ];
         for reading in part {
             for measure in burst::MEASURES {
                 assert_eq!(
@@ -264,7 +281,8 @@ mod burst {
         use std::path::Path;
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        let prefix = workload().prefix(64);
+        let mut prefix = workload();
+        prefix.deliveries.truncate(64);
         assert!(
             prefix
                 .deliveries

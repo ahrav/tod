@@ -12,7 +12,7 @@ use tod_core::records::{
 };
 use tod_kernel::{Kernel, KernelError};
 
-use crate::mix::Stream;
+use crate::mix::{self, Stream};
 
 pub const SEED: u64 = 0;
 /// Source `s` is `burst-source-<s>` and lies in compartment `s / 2`.
@@ -43,6 +43,7 @@ const SCOPE_TAG: u64 = 0x6275_7273_7473_636F;
 const SLOT_TAG: u64 = 0x6275_7273_7473_6C6F;
 const BUNDLE_TAG: u64 = 0x6275_7273_7462_6E64;
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Mint,
@@ -70,24 +71,12 @@ pub enum Error {
     NoPending,
     Age,
     Figure,
-    #[cfg(all(
-        feature = "intake-spool",
-        feature = "store-sqlite",
-        feature = "blob-fs"
-    ))]
+    #[cfg(feature = "intake-spool")]
     Spool(tod_intake_spool::OpenError),
-    #[cfg(all(
-        feature = "intake-spool",
-        feature = "store-sqlite",
-        feature = "blob-fs"
-    ))]
+    #[cfg(feature = "intake-spool")]
     Stores(crate::stores::Error),
-    #[cfg(all(
-        feature = "intake-spool",
-        feature = "store-sqlite",
-        feature = "blob-fs"
-    ))]
     Dir(std::io::ErrorKind),
+    Measure,
 }
 
 impl fmt::Display for Error {
@@ -108,8 +97,11 @@ impl fmt::Display for Error {
                 };
                 write!(f, "the commit of the cursors met {kind}")
             }
-            Self::Intake(error) => write!(f, "an intake call failed: {}", KernelText(error)),
-            Self::Health(error) => write!(f, "a health call failed: {}", KernelText(error)),
+            Self::Intake(KernelError::NotFound(_)) | Self::Health(KernelError::NotFound(_)) => {
+                f.write_str("a source's cursor is absent")
+            }
+            Self::Intake(error) => write!(f, "an intake call failed: {error}"),
+            Self::Health(error) => write!(f, "a health call failed: {error}"),
             Self::Read(error) => write!(f, "the read of an acknowledgement failed: {error}"),
             Self::Counts { stored, duplicates } => write!(
                 f,
@@ -131,40 +123,17 @@ impl fmt::Display for Error {
             Self::NoPending => f.write_str("the health answers name no oldest pending time"),
             Self::Age => f.write_str("the age lies outside the bounds of the host's clock"),
             Self::Figure => f.write_str("the reading gives no figure for the measure"),
-            #[cfg(all(
-                feature = "intake-spool",
-                feature = "store-sqlite",
-                feature = "blob-fs"
-            ))]
+            #[cfg(feature = "intake-spool")]
             Self::Spool(error) => write!(f, "the spool: {error}"),
-            #[cfg(all(
-                feature = "intake-spool",
-                feature = "store-sqlite",
-                feature = "blob-fs"
-            ))]
+            #[cfg(feature = "intake-spool")]
             Self::Stores(error) => write!(f, "the stores: {error}"),
-            #[cfg(all(
-                feature = "intake-spool",
-                feature = "store-sqlite",
-                feature = "blob-fs"
-            ))]
             Self::Dir(kind) => write!(f, "a directory of the run: {kind}"),
+            Self::Measure => f.write_str("the measure is none of the burst's"),
         }
     }
 }
 
 impl std::error::Error for Error {}
-
-struct KernelText<'a>(&'a KernelError);
-
-impl fmt::Display for KernelText<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            KernelError::NotFound(_) => f.write_str("a source's cursor is absent"),
-            error => write!(f, "{error}"),
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fields {
@@ -178,15 +147,7 @@ pub struct Fields {
 impl Fields {
     fn draw(seed: u64, source: usize, slot: usize) -> Self {
         let mut draws = Stream::keyed(seed, BUNDLE_TAG, (source * SLOTS + slot) as u64);
-        let digits = format!("{:016x}{:016x}", draws.draw(), draws.draw());
-        let parts = [
-            &digits[..8],
-            &digits[8..12],
-            &digits[12..16],
-            &digits[16..20],
-            &digits[20..],
-        ];
-        let key = parts.join("-");
+        let key = mix::delivery_key(draws.draw(), draws.draw());
         let build = format!(
             "{:016x}{:016x}{:08x}",
             draws.draw(),
@@ -264,7 +225,8 @@ impl Workload {
                 let repeat = slot > 0 && picks.draw() % ((SLOTS - slot) as u64) < (left as u64);
                 if repeat {
                     left -= 1;
-                    let at = original(&mut picks, &distinct, slot, DUPLICATES - left);
+                    let nth = DUPLICATES - left;
+                    let at = original(&mut picks, &distinct, slot, nth);
                     let delivery = Delivery {
                         repeats: Some(at),
                         ..deliveries[first + at].clone()
@@ -291,12 +253,6 @@ impl Workload {
     }
 
     #[must_use]
-    pub fn prefix(mut self, len: usize) -> Self {
-        self.deliveries.truncate(len);
-        self
-    }
-
-    #[must_use]
     pub fn distinct(&self) -> usize {
         self.deliveries
             .iter()
@@ -308,11 +264,6 @@ impl Workload {
     pub fn duplicates(&self) -> usize {
         self.deliveries.len() - self.distinct()
     }
-
-    #[must_use]
-    pub fn compartments(&self) -> [CompartmentId; COMPARTMENTS] {
-        self.scopes.map(CompartmentId::of)
-    }
 }
 
 /// The `nth` duplicate of a source, at `slot`, repeats a distinct slot of its own chunk of `COMMIT_BOUND` for an
@@ -321,10 +272,15 @@ impl Workload {
 fn original(picks: &mut Stream, distinct: &[usize], slot: usize, nth: usize) -> usize {
     let split = distinct.partition_point(|&at| at < slot - slot % COMMIT_BOUND);
     let (earlier, own) = distinct.split_at(split);
-    let pool = if (nth % 2 == 1 && !own.is_empty()) || earlier.is_empty() {
-        own
+    let (preferred, other) = if nth % 2 == 1 {
+        (own, earlier)
     } else {
-        earlier
+        (earlier, own)
+    };
+    let pool = if preferred.is_empty() {
+        other
+    } else {
+        preferred
     };
     pool[(picks.draw() % pool.len() as u64) as usize]
 }
@@ -393,8 +349,10 @@ pub fn drive(
         pending.push(health.oldest_pending_at);
     }
 
-    let stored = first.stored.len() + outcomes.iter().map(|o| o.stored.len()).sum::<usize>();
-    let duplicates = first.duplicates + outcomes.iter().map(|o| o.duplicates).sum::<usize>();
+    outcomes[0].stored.splice(0..0, first.stored);
+    outcomes[0].duplicates += first.duplicates;
+    let stored = outcomes.iter().map(|o| o.stored.len()).sum::<usize>();
+    let duplicates = outcomes.iter().map(|o| o.duplicates).sum::<usize>();
     if (stored, duplicates) != (workload.distinct(), workload.duplicates()) {
         return Err(Error::Counts { stored, duplicates });
     }
@@ -412,11 +370,7 @@ pub fn drive(
                 return Err(Error::Unacknowledged { source });
             }
         } else {
-            let firsts = if source == 0 { Some(&first) } else { None };
-            let took = [Some(outcome), firsts]
-                .into_iter()
-                .flatten()
-                .any(|outcome| !outcome.stored.is_empty() || outcome.duplicates > 0);
+            let took = !outcome.stored.is_empty() || outcome.duplicates > 0;
             if took || !read.arrivals().is_empty() {
                 return Err(Error::Undelivered { source });
             }
@@ -458,21 +412,13 @@ pub fn line(measure: &str, reading: &Reading) -> Option<String> {
         .then(|| format!(r#"tod-measure {{"measure": "{measure}", "value": {value}}}"#))
 }
 
-#[cfg(all(
-    feature = "intake-spool",
-    feature = "store-sqlite",
-    feature = "blob-fs"
-))]
-pub use disk::{SPOOL, STORES, bench, on_disk, remove};
+#[cfg(feature = "intake-spool")]
+pub use disk::{bench, on_disk, remove};
 
-#[cfg(all(
-    feature = "intake-spool",
-    feature = "store-sqlite",
-    feature = "blob-fs"
-))]
+#[cfg(feature = "intake-spool")]
 mod disk {
     use std::fs::{self, DirBuilder};
-    use std::io::{self, ErrorKind};
+    use std::io;
     use std::os::unix::fs::DirBuilderExt;
     use std::path::Path;
     use std::process::ExitCode;
@@ -483,14 +429,14 @@ mod disk {
     use tod_core::ports::destination::InMemoryDestination;
     use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::ports::wiring::Ports;
-    use tod_core::records::Timestamp;
+    use tod_core::records::{CompartmentId, Timestamp};
     use tod_intake_spool::IntakeSpool;
 
     use super::{Error, MEASURES, Reading, SEED, Workload, drive, line};
-    use crate::stores;
+    use crate::stores::{self, absent_is_removed};
 
-    pub const SPOOL: &str = "spool";
-    pub const STORES: &str = "stores";
+    const SPOOL: &str = "spool";
+    const STORES: &str = "stores";
 
     fn host_millis() -> u64 {
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -516,23 +462,18 @@ mod disk {
     }
 
     pub fn remove(dir: &Path, workload: &Workload) -> Result<(), Error> {
-        let spool = dir.join(SPOOL);
-        for suffix in ["", "-wal", "-shm"] {
-            let name = format!("{}{suffix}", tod_intake_spool::FILE_NAME);
-            absent_is_removed(fs::remove_file(spool.join(name)))?;
-        }
-        absent_is_removed(fs::remove_dir(&spool))?;
-        let compartments = workload.compartments();
-        let removed = stores::remove(&dir.join(STORES), &compartments);
-        removed.map_err(|error| Error::Dir(error.kind()))?;
-        absent_is_removed(fs::remove_dir(dir))
-    }
-
-    fn absent_is_removed(result: io::Result<()>) -> Result<(), Error> {
-        match result {
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(Error::Dir(error.kind())),
-            _ => Ok(()),
-        }
+        let removed = || -> io::Result<()> {
+            let spool = dir.join(SPOOL);
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let name = format!("{}{suffix}", tod_intake_spool::FILE_NAME);
+                absent_is_removed(fs::remove_file(spool.join(name)))?;
+            }
+            absent_is_removed(fs::remove_dir(&spool))?;
+            let compartments = workload.scopes.map(CompartmentId::of);
+            stores::remove(&dir.join(STORES), &compartments)?;
+            absent_is_removed(fs::remove_dir(dir))
+        };
+        removed().map_err(|error| Error::Dir(error.kind()))
     }
 
     pub fn bench(measure: &str, scratch: &Path) -> ExitCode {
@@ -550,7 +491,7 @@ mod disk {
 
     fn run(measure: &str, scratch: &Path) -> Result<String, Error> {
         if !MEASURES.contains(&measure) {
-            return Err(Error::Figure);
+            return Err(Error::Measure);
         }
         let workload = Workload::new(SEED)?;
         let name = format!("{measure}-{}-{}", std::process::id(), host_millis());

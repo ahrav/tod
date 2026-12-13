@@ -193,7 +193,7 @@ fn engine_files(dir: &Path, base: &str) -> [PathBuf; 4] {
     ["", "-wal", "-shm", "-journal"].map(|suffix| dir.join(format!("{base}{suffix}")))
 }
 
-fn absent_is_removed(result: io::Result<()>) -> io::Result<()> {
+pub(crate) fn absent_is_removed(result: io::Result<()>) -> io::Result<()> {
     match result {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         other => other,
