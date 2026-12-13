@@ -187,6 +187,7 @@ fn one_of_two(root: &Path) -> Result<bool, Error> {
 /// `Place` identifies where a `Scratch` removal stopped by filesystem role or argument index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
+    /// The scratch root or a directory above it.
     Root,
     Run,
     /// The record store's directory or one of its files.
@@ -300,16 +301,20 @@ impl Scratch {
         if !confined.is_ok_and(|below| below.iter().all(|part| part != "..")) {
             return Err((path, ErrorKind::InvalidInput));
         }
-        let above = path.ancestors().skip(1);
-        for dir in above.take_while(|dir| dir.starts_with(&self.root)) {
-            match check_private_root(dir) {
-                Ok(found) if found.uid() != self.uid => {
-                    return Err((dir, ErrorKind::PermissionDenied));
-                }
-                Err(error) if error.kind() != ErrorKind::NotFound => {
-                    return Err((dir, error.kind()));
-                }
-                _ => {}
+        for dir in path.ancestors().skip(1) {
+            let above = !dir.starts_with(&self.root);
+            let absent = |kind| kind == ErrorKind::NotFound && !above && dir != self.root;
+            let found = match fs::symlink_metadata(dir) {
+                Err(error) if absent(error.kind()) => continue,
+                found => found.map_err(|error| (dir, error.kind()))?,
+            };
+            let owned = found.uid() == self.uid || (above && found.uid() == 0);
+            let closed = found.mode() & 0o022 == 0 || (above && found.mode() & 0o1000 != 0);
+            if !found.is_dir() {
+                return Err((dir, ErrorKind::NotADirectory));
+            }
+            if !(owned && closed) {
+                return Err((dir, ErrorKind::PermissionDenied));
             }
         }
         Ok(())

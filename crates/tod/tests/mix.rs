@@ -1427,6 +1427,142 @@ mod mix {
             close(case);
         }
 
+        fn run_under_a_private_root(case: &Scratch) -> (PathBuf, Scratch, Vec<(String, Vec<u8>)>) {
+            let above = case.path().join("above");
+            private_dir(&above);
+            private_dir(&above.join("root"));
+            let run = Scratch::new(&above.join("root"), "run")
+                .expect("a run's directory under the private root");
+            footprint::footprint(run.path(), 30).expect("one chunk goes in");
+            let held = pair_bytes(run.path());
+            assert!(
+                held.len() >= 6,
+                "both stores and the compartments' files: {held:?}"
+            );
+            (above, run, held)
+        }
+
+        #[test]
+        fn a_removal_fails_where_the_scratch_root_is_absent() {
+            let compartments = compartments();
+            let case = scratch("absent-root");
+            let (above, run, held) = run_under_a_private_root(&case);
+            let (root, moved) = (above.join("root"), case.path().join("moved"));
+            let name = run.path().file_name().expect("the run's name");
+            for (from, at) in [(&above, moved.join("root")), (&root, moved.clone())] {
+                fs::rename(from, &moved).expect("the directory is renamed");
+                assert_eq!(
+                    run.remove_stores(run.path(), &compartments),
+                    Err(Unremoved(Place::Root, ErrorKind::NotFound)),
+                    "{from:?}"
+                );
+                assert!(
+                    pair_bytes(&at.join(name)) == held,
+                    "{from:?}: every file of the run stands at the moved place with its bytes"
+                );
+                fs::rename(&moved, from).expect("the directory is renamed back");
+            }
+            run.remove_stores(run.path(), &compartments)
+                .expect("beneath the root in its place the removal runs");
+            assert!(names(&root).is_empty(), "the run's directory is gone");
+
+            let (mut left, mut held) = (PathBuf::new(), Vec::new());
+            let line = footprint::run("hot_bytes", &root, |dir| {
+                let taken = short(dir);
+                held = pair_bytes(dir);
+                left = moved
+                    .join("root")
+                    .join(dir.file_name().expect("the run's name"));
+                fs::rename(&above, &moved).expect("the directory above the root is renamed");
+                taken
+            })
+            .expect_err("a scratch root that is absent at the removal");
+            assert_eq!(
+                line,
+                "the bench failed to remove the run's directory after the run: \
+                 Unremoved(Root, NotFound)"
+            );
+            assert!(
+                held.len() >= 6 && pair_bytes(&left) == held,
+                "every file of the bench's run stands at the moved place with its bytes"
+            );
+            fs::rename(&moved, &above).expect("the directory is renamed back");
+            let left = root.join(left.file_name().expect("the run's name"));
+            case.remove_stores(&left, &compartments)
+                .expect("the bench's run is removed by name");
+            case.remove(&[], &[root, above])
+                .expect("the two directories are removed");
+            close(case);
+        }
+
+        #[test]
+        fn a_removal_beneath_a_directory_another_account_can_change_removes_nothing() {
+            let compartments = compartments();
+            let case = scratch("open-above");
+            let (above, run, held) = run_under_a_private_root(&case);
+            for mode in [0o770, 0o707] {
+                fs::set_permissions(&above, Permissions::from_mode(mode)).expect("the mode is set");
+                assert_eq!(
+                    run.remove_stores(run.path(), &compartments),
+                    Err(Unremoved(Place::Root, ErrorKind::PermissionDenied)),
+                    "{mode:o}"
+                );
+                assert!(
+                    run.path().is_dir() && pair_bytes(run.path()) == held,
+                    "{mode:o}: the run's directory stands with every file and every byte"
+                );
+            }
+            fs::set_permissions(&above, Permissions::from_mode(0o700)).expect("the mode is set");
+
+            let link = case.path().join("link");
+            symlink(&above, &link).expect("a link to the directory above the root");
+            let linked = Scratch::new(&link.join("root"), "linked")
+                .expect("a run's directory under the root spelled through the link");
+            let file = linked.path().join("file");
+            plant(&file, b"kept");
+            assert_eq!(
+                linked.remove(std::slice::from_ref(&file), &[linked.path().to_path_buf()]),
+                Err(Unremoved(Place::Root, ErrorKind::NotADirectory)),
+                "a link above the root"
+            );
+            let real = above
+                .join("root")
+                .join(linked.path().file_name().expect("the run's name"));
+            assert_eq!(fs::read(real.join("file")).ok(), Some(b"kept".to_vec()));
+
+            run.remove_stores(run.path(), &compartments)
+                .expect("beneath a private directory the removal runs");
+            case.remove(
+                &[link, real.join("file")],
+                &[real, above.join("root"), above],
+            )
+            .expect("the link, the file and the three directories are removed");
+            close(case);
+        }
+
+        #[test]
+        fn a_removal_beneath_a_sticky_directory_runs() {
+            let compartments = compartments();
+            let case = scratch("sticky-above");
+            let (above, run, _) = run_under_a_private_root(&case);
+            fs::set_permissions(&above, Permissions::from_mode(0o1777)).expect("the mode is set");
+            assert_eq!(
+                fs::metadata(&above).expect("the directory").mode() & 0o7777,
+                0o1777,
+                "the directory above the root holds the sticky bit"
+            );
+            run.remove_stores(run.path(), &compartments)
+                .expect("beneath a sticky directory the removal runs");
+            assert!(
+                names(&above.join("root")).is_empty(),
+                "the run's directory is gone"
+            );
+            fs::set_permissions(&above, Permissions::from_mode(0o700)).expect("the mode is set");
+            case.remove(&[], &[above.join("root"), above])
+                .expect("the two directories are removed");
+            close(case);
+        }
+
         const MASKED: &str = "mix-umask-child";
 
         #[test]

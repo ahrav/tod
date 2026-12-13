@@ -75,11 +75,21 @@ requires the take-in's line and every file of the stores with its bytes.
 `a_run_returns_the_line_of_a_whole_footprint` passes a step that returns a whole footprint and
 requires, for each name of `MEASURED`, the line `measured_line` gives and an empty scratch root.
 
-The removal runs only beneath a chain of directories that the run's user alone can change. Before its first
-deletion, `remove` reads, for each path it is given, each directory from the path's parent up to the scratch root,
-the root included, with `fs::symlink_metadata`: each one present is a directory and no link, writable by no group
-and no other (the check `stores::create` and `stores::open` hold for a store's root), and owned by the user that
-owns the run's directory, which `new` made, so the process's user. A path outside the run's directory, or whose
+The removal runs only beneath a chain of directories that no other account can change. Before its first
+deletion, `remove` reads, for each path it is given, each directory from the path's parent up to the filesystem
+root, with `fs::symlink_metadata`. Each one present from the path's parent up to the scratch root, the root
+included, is a directory and no link, writable by no group and no other (the check `stores::create` and
+`stores::open` hold for a store's root), and owned by the user that owns the run's directory, which `new` made,
+so the process's user. A scratch root that is absent at the read fails the removal with
+`Unremoved(Root, NotFound)`: with the root or a directory above it renamed behind the run, every read and every
+unlink meets an absent name, and the run's files stand at the moved place. A directory beneath a standing root
+that is absent holds nothing to remove. Each directory above the scratch root is a directory and no link, owned
+by that same user or by user 0, the system's root user, and writable by a group or by others only where its
+sticky bit is set, where an account renames and unlinks only the entries it owns. A directory above the root
+that another account can change fails the removal with `Unremoved(Root, PermissionDenied)`; a link or another
+file there fails it with `NotADirectory`, and a failed read with the read's kind. The directories above the root
+are the prefixes of the root's path as it is spelled, so for a root spelled with a `..` the read takes in the
+directory that the `..` passes through. A path outside the run's directory, or whose
 part below the run's directory holds a `..`, is refused with `InvalidInput`; the test reads that part alone, so a
 scratch root spelled with a `..` (a relative `CARGO_TARGET_DIR` such as `../t` gives one) keeps its removals, and
 the chain check reads each directory of the root's chain as the system resolves it. The case
@@ -87,7 +97,8 @@ the chain check reads each directory of the root's chain as the system resolves 
 chunk in there and removes the run's stores and its directory, with nothing left under the root, and a `..` below
 the run's directory is refused. Where a read fails, `remove` removes nothing and returns
 `Unremoved(Place, ErrorKind)`, a tuple struct whose first field is a label of the refused place, as constraint C7
-of issue 19 asks of every error value and log line: `Root` for the scratch root, `Run` for the run's directory,
+of issue 19 asks of every error value and log line: `Root` for the scratch root or a directory above it, `Run`
+for the run's directory,
 `Records` and `Blobs` for a store's directory or one of its files, `Compartment(i)` for a file of the compartment
 at index `i` of the list `remove_stores` takes, `Stores` for the directory `remove_stores` takes where it differs
 from the run's directory, `Named(i)` for the name at index `i` of the files and then the directories `remove`
@@ -102,13 +113,24 @@ the run's stores, the compartments' files among them, with the bytes its step re
 reads `Above`, with every file of the stores and every byte in place, from `remove_stores` on the run beneath that
 0770 directory, which stands between the case's directory and the run's, and from `remove` on a file beside the
 run, `Compartment(2)` for a directory planted at a compartment's log name and `Run` for a run's directory that
-holds an entry, each kind read from a failing probe on the same directory. A directory absent at the read holds
-nothing to remove.
+holds an entry, each kind read from a failing probe on the same directory. The case
+`a_removal_fails_where_the_scratch_root_is_absent` makes a run with one chunk taken in under `<case>/above/root`,
+renames `above` and then `root` ahead of `remove_stores`, and requires `Unremoved(Root, NotFound)` and every file
+of the run with its bytes at the moved place; with the directory back, the same call removes the run. It then
+runs the bench's call with a step that renames `above` behind the take-in and requires the line "the bench failed
+to remove the run's directory after the run: Unremoved(Root, NotFound)" and every file at the moved place.
+`a_removal_beneath_a_directory_another_account_can_change_removes_nothing` sets `above` to mode 0770 and to mode
+0707 and requires `Unremoved(Root, PermissionDenied)` with the run's directory, every file and every byte in
+place, and `Unremoved(Root, NotADirectory)` for a run under the root spelled through a link to `above`.
+`a_removal_beneath_a_sticky_directory_runs` sets `above` to mode 1777 and requires the removal to run and leave
+nothing under the root.
 
-What is left: a process of the same user can change a path between this read and an unlink, and such a process
-can unlink the files itself. The read covers each directory as it stands at the read, and each unlink resolves its
-path again. A failed create of either adapter stands outside what is left: the run then unlinks no file, keeps
-every byte beneath its directory, fails and leaves the path. No case reaches the owner comparison, since making a
+What is left: the read and the unlink resolve their paths apart. The read covers each directory as it stands at
+the read, and each unlink resolves its path again, so a change of a trusted directory behind the removal's read
+still passes: a process of the run's user, or of the root user, can change a path between this read and an
+unlink, and such a process can unlink the files itself. A failed create of either adapter stands outside what is
+left: the run then unlinks no file, keeps every byte beneath its directory, fails and leaves the path. No case
+holds a refusal by the owner comparison, since making a
 directory that another user owns takes a privilege the tests do not hold.
 
 A removal that cannot finish fails the run with the label of the place it could not remove, and leaves it. A failed or killed
@@ -132,4 +154,9 @@ too, and both carry the label. The step `40-failed-create-keeps` widened the kee
 second delta round of this ticket's pull request: until then, after a `Blobs(Failed)` on a blob directory of mode
 0300, the run removed by name a `LAYOUT` file and a compartment's file that it never made. The case
 `a_run_removes_its_stores_behind_another_adapter_error`, which required an empty scratch root behind
-`Records(NotRegularFile)` and `Blobs(NotDirectory)`, left with that rule.
+`Records(NotRegularFile)` and `Blobs(NotDirectory)`, left with that rule. The step `40-absent-root-2` added the
+refusal of an absent scratch root, behind the decision panel's ruling on a finding of ticket 69's benches: with a
+directory above the scratch root renamed behind the take-in, the removal answered `Ok` and the run's files stood
+at the moved place. The same step added the read of the directories above the scratch root, by the lead's ruling
+on finding 1 of the second review of this ticket's pull request: until then the chain check stopped at the
+scratch root, so an account that could rename a directory above it could turn the removal to another tree.
