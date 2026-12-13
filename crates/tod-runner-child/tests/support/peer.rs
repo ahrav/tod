@@ -175,17 +175,7 @@ impl Peer {
     }
 
     pub fn report_request(&self) -> RunRequest {
-        let report = Report {
-            pid: std::process::id(),
-            env: std::env::vars_os()
-                .map(|(key, value)| (key.into_vec(), value.into_vec()))
-                .collect(),
-            args: std::env::args_os().map(OsString::into_vec).collect(),
-            fds: self.fds.clone(),
-            cwd: working_directory(),
-            group: group(),
-        };
-        RunRequest::ModelCall(report.encode())
+        RunRequest::ModelCall(Report::now(self.fds.clone()).encode())
     }
 
     pub fn drain(&mut self) {
@@ -229,7 +219,7 @@ pub fn descriptors() -> Vec<(u32, Vec<u8>)> {
         .collect()
 }
 
-/// `Report` uses the `postcard` tuple order `(pid, env, args, fds, cwd, group)`.
+/// `Report` uses the `postcard` tuple order `(pid, env, args, fds, cwd, group, parent)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub pid: u32,
@@ -240,6 +230,8 @@ pub struct Report {
     pub cwd: Vec<u8>,
     /// The process group id from `/proc/self/stat`.
     pub group: u32,
+    /// `parent` stores the raw bytes of `/proc/<parent-pid>/cmdline`.
+    pub parent: Vec<u8>,
 }
 
 type ReportForm = (
@@ -249,18 +241,41 @@ type ReportForm = (
     Vec<(u32, Vec<u8>)>,
     Vec<u8>,
     u32,
+    Vec<u8>,
 );
 
 impl Report {
+    pub fn now(fds: Vec<(u32, Vec<u8>)>) -> Self {
+        let parent = std::os::unix::process::parent_id();
+        Self {
+            pid: std::process::id(),
+            env: std::env::vars_os()
+                .map(|(key, value)| (key.into_vec(), value.into_vec()))
+                .collect(),
+            args: std::env::args_os().map(OsString::into_vec).collect(),
+            fds,
+            cwd: working_directory(),
+            group: group(),
+            parent: fs::read(format!("/proc/{parent}/cmdline"))
+                .expect("the parent's command line reads"),
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let form = (
-            self.pid, &self.env, &self.args, &self.fds, &self.cwd, self.group,
+            self.pid,
+            &self.env,
+            &self.args,
+            &self.fds,
+            &self.cwd,
+            self.group,
+            &self.parent,
         );
         postcard::to_allocvec(&form).expect("a report encodes")
     }
 
     pub fn decode(bytes: &[u8]) -> Self {
-        let ((pid, env, args, fds, cwd, group), rest) =
+        let ((pid, env, args, fds, cwd, group, parent), rest) =
             postcard::take_from_bytes::<ReportForm>(bytes).expect("the report decodes");
         assert!(rest.is_empty(), "the report uses every byte");
         Self {
@@ -270,6 +285,7 @@ impl Report {
             fds,
             cwd,
             group,
+            parent,
         }
     }
 
