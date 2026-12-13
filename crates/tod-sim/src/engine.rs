@@ -1339,8 +1339,8 @@ impl Engine for Run {
                     .iter()
                     .find(|(seen, _)| *seen == source)
                     .map(|(_, then)| *then);
-                let done = matches!(outcome, Outcome::Done);
-                let moved = done && then.is_some_and(|then| then < now);
+                let succeeded = matches!(outcome, Outcome::Done);
+                let moved = succeeded && then.is_some_and(|then| then < now);
                 if call.method == Method::Ack {
                     let held = core.flights.get(&slot).and_then(|flight| flight.stored);
                     let again = core
