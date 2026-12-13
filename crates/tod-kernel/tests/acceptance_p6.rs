@@ -843,7 +843,10 @@ mod acceptance {
                 "no put of the held sweep lowers a fact an earlier put of its task set"
             );
             let swept = kinds.lock().unwrap().clone();
-            assert!(!swept.is_empty(), "the held sweep puts rows");
+            assert!(
+                swept.iter().any(|puts| !puts.is_empty()),
+                "the held sweep puts rows"
+            );
             let commits: u64 = answers.iter().map(|answer| answer.commits).sum();
             assert_eq!(
                 commits as usize,
@@ -923,11 +926,12 @@ mod acceptance {
             assert_eq!(world.kernel().cancel_task(held), Ok(()));
             assert_eq!(world.facts(held), (true, true), "a cancel keeps both facts");
             let parked = kinds.lock().unwrap().clone();
+            let parked: Vec<&RecordKind> = parked[swept.len()..].iter().flatten().collect();
             assert!(
-                parked.len() > swept.len(),
+                !parked.is_empty(),
                 "the held task's park, wake and cancel put rows"
             );
-            for kind in parked[swept.len()..].iter().flatten() {
+            for kind in parked {
                 assert!(
                     PUT_KINDS.contains(kind),
                     "the held task's park, wake or cancel puts a {kind:?}"
