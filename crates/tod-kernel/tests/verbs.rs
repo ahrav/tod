@@ -567,6 +567,68 @@ fn an_intent_over_a_stored_operation_of_another_compartment_is_refused_before_an
     }
 }
 
+/// The holder and finisher share the named effect's `OperationId` because they serve the same finding in `home`.
+/// The named-effect lookup finds the holder's operation by `OperationId`, and an empty finish reads the
+/// finisher's operations through its `OperationTask` index.
+#[test]
+fn a_finish_counts_a_confirmed_operation_of_its_own_compartment_alone() {
+    let (rig, store) = Rig::over(NoScan::over);
+    let home = CompartmentId::of(rig.scope);
+    let elsewhere = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
+    let kind = EffectKind::new("comment").unwrap();
+    let finish = |named: bool| {
+        let effect = EffectRequest::new(kind.clone(), tracker(), b"named".to_vec());
+        let effects = if named { vec![effect] } else { vec![] };
+        Step::new(vec![], vec![], effects, StepEnd::Finish)
+    };
+    for (own, named) in [(true, false), (true, true), (false, true)] {
+        let serves = Serves::Finding(SubjectId::mint(rig.at(), rig.draw()).unwrap());
+        let claimed = || {
+            let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+            let task = Task::new(id, serves, rig.scope, home, rig.at());
+            rig.put(Record::Task(task));
+            rig.kernel.claim(id).unwrap()
+        };
+        let (holder, finisher) = (claimed(), claimed());
+        let id = OperationId::derive(home, finisher.task, serves, &kind, &tracker());
+        let stored = |owner: TaskId, compartment: CompartmentId| {
+            let (hash, scope) = (ContentHash::of(b"sent"), rig.scope);
+            let mut operation =
+                Operation::new(id, owner, hash, tracker(), scope, compartment, rig.at());
+            operation.state = OperationState::Confirmed;
+            operation.receipt = Some(Receipt::new("receipt").unwrap());
+            rig.put(Record::Operation(operation));
+            let own = IndexEntry::OperationTask(finisher.task);
+            let indexed = rig.observer().records_with(&own, None, PageLimit::MAX);
+            indexed.unwrap().len()
+        };
+        let refused = |named: bool, row: &str| {
+            let commit = || rig.kernel.commit_step(&finisher, finish(named));
+            let unproven = KernelError::Unproven(CheckStage::Evidence);
+            assert_refused(
+                rig.observer(),
+                store.records(),
+                &rig.destination,
+                unproven,
+                commit,
+            );
+            let state = rig.task(finisher.task).0.state;
+            assert_eq!(state, TaskState::Running, "{row}");
+        };
+        assert_eq!(stored(holder.task, elsewhere), 0);
+        refused(true, "the holder's row of another compartment, named");
+        assert_eq!(stored(finisher.task, elsewhere), 1);
+        refused(false, "the finisher's row of another compartment, unnamed");
+        refused(true, "the finisher's row of another compartment, named");
+        let owner = if own { finisher.task } else { holder.task };
+        assert_eq!(stored(owner, home), usize::from(own));
+        let committed = rig.kernel.commit_step(&finisher, finish(named));
+        assert_eq!(committed, Ok(()), "own {own}, named {named}");
+        assert_eq!(rig.task(finisher.task).0.state, TaskState::Done);
+        assert_eq!(rig.operation(id).task, owner);
+    }
+}
+
 #[test]
 fn an_unreached_destination_keeps_the_mark_and_a_refusal_stores_failed() {
     let rig = Rig::new();
