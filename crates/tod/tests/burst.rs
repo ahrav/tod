@@ -809,13 +809,18 @@ mod burst {
         use std::process::ExitCode;
 
         use tod::burst::{self, Error};
-        use tod::stores::{Scratch, Unremoved};
+        use tod::stores::{Place, Scratch, Unremoved};
         use tod_core::ports::blob_store::BlobStore;
         use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
         use tod_core::records::{CompartmentId, ContentHash};
         use tod_intake_spool::IntakeSpool;
 
         use super::{hex, workload};
+
+        /// The record store's file and the `spool` directory in the list of the removal's first call, behind
+        /// the spool's file and its three engine names.
+        const RECORD_FILE: Place = Place::Named(4);
+        const SPOOL_DIR: Place = Place::Named(5);
 
         const PREFIX_STORED: usize = 54;
         const PREFIX_REPEATED: usize = 10;
@@ -1004,11 +1009,11 @@ mod burst {
             for file in [&main, &log, &inner, &outer] {
                 plant(file);
             }
-            let refused = |dir: &Path| {
-                let unremoved = Unremoved(dir.to_path_buf(), ErrorKind::DirectoryNotEmpty);
+            let refused = |place: Place| {
+                let unremoved = Unremoved(place, ErrorKind::DirectoryNotEmpty);
                 Err(Error::Cleanup(unremoved))
             };
-            assert_eq!(burst::remove(&run, &workload), refused(&spool));
+            assert_eq!(burst::remove(&run, &workload), refused(SPOOL_DIR));
             assert!(
                 !main.exists() && !log.exists(),
                 "the spool's file and its log are gone"
@@ -1016,7 +1021,7 @@ mod burst {
             assert!(planted(&inner) && planted(&outer));
             run.remove(&[inner], &[])
                 .expect("the spool's unlisted file is removed");
-            assert_eq!(burst::remove(&run, &workload), refused(run.path()));
+            assert_eq!(burst::remove(&run, &workload), refused(Place::Run));
             assert!(!spool.exists(), "the empty spool directory is gone");
             assert!(planted(&outer));
             run.remove(&[outer], &[])
@@ -1169,7 +1174,7 @@ mod burst {
             private(&spool);
             let main = spool.join(tod_intake_spool::FILE_NAME);
             plant(&main);
-            let refused = Error::Cleanup(Unremoved(open.clone(), ErrorKind::PermissionDenied));
+            let refused = Error::Cleanup(Unremoved(Place::Root, ErrorKind::PermissionDenied));
             assert_eq!(burst::remove(&run, &workload), Err(refused));
             assert!(planted(&main), "the spool's file keeps its bytes");
             fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
@@ -1221,9 +1226,9 @@ mod burst {
                 spooled(other.path()),
             ];
             let refusals = [
-                (&run, run.path().join("spool")),
-                (&other, other.path().join("stores")),
-                (&linked, linked.path().to_path_buf()),
+                (&run, SPOOL_DIR),
+                (&other, RECORD_FILE),
+                (&linked, Place::Run),
             ];
             for (dir, at) in refusals {
                 let refused = Error::Cleanup(Unremoved(at, ErrorKind::NotADirectory));

@@ -678,13 +678,12 @@ mod disk {
     mod tests {
         use std::cell::{Cell, RefCell};
         use std::io::{self, ErrorKind, Write};
-        use std::path::PathBuf;
 
         use super::{Error, Failure, Reading, finish};
-        use crate::stores::Unremoved;
+        use crate::stores::{Place, Unremoved};
 
         fn refused(kind: ErrorKind) -> Error {
-            Error::Cleanup(Unremoved(PathBuf::from("/scratch/run-0"), kind))
+            Error::Cleanup(Unremoved(Place::Run, kind))
         }
 
         struct Seen<'a> {

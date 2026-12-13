@@ -139,23 +139,25 @@ its three engine names, the record store's file `stores/records/store.db` and th
 `Scratch::remove_stores` on `stores` with the workload's four compartments; then `Scratch::remove` with the run
 directory. Before its first unlink, each call reads each directory from a listed path's parent up to the scratch
 root (a directory and no link, writable by no group and no other, owned by the run's user); where one fails, the
-call removes nothing and `burst::remove` returns `Error::Cleanup` with the `stores::Unremoved` value, that
-directory's path and the error's kind. The record store's file stands in the first call so that its read covers
-`stores` and `stores/records` beside `spool`: a link at the run directory, at `spool`, at `stores` or at
+call removes nothing and `burst::remove` returns `Error::Cleanup` with the `stores::Unremoved` value, the label of
+the refused place and the error's kind, as ticket 40's entry gives the labels: `Root` for the scratch root, `Run`
+for the run directory, and from the first call `Named(i)` for the name at index `i` of its list (the spool's file
+at 0, its engine names at 1 to 3, the record store's file at 4, the directory `spool` at 5), where a refused
+`stores` or `stores/records` reads `Named(4)`. The record store's file stands in the first call so that its read
+covers `stores` and `stores/records` beside `spool`: a link at the run directory, at `spool`, at `stores` or at
 `stores/records` stops the removal before any unlink. A link at `stores/blobs` stops it in the second call, after
-the spool's names and the record store's file are gone. A listed name that is absent is no error. The removal
-walks no tree, follows no link, changes no mode and calls no recursive removal; what is left is the limit that
-ticket 40's entry states: a process of the same user can change a path between the read and an unlink.
-`burst::remove` deletes the listed names under the `Scratch`'s directory whoever made them, so a caller leaves a
-directory in place after a failed `burst::on_disk`, as the bench does. The caller of `burst::on_disk` keeps the
-run directory and every directory above it in place and writable by the owner alone until `burst::remove`
-returns.
+the spool's names and the record store's file are gone. A listed name that is absent is no error. The removal walks
+no tree, follows no link, changes no mode and calls no recursive removal; what is left is the limit that ticket
+40's entry states: a process of the same user can change a path between the read and an unlink. `burst::remove`
+deletes the listed names under the `Scratch`'s directory whoever made them, so a caller leaves a directory in place
+after a failed `burst::on_disk`, as the bench does. The caller of `burst::on_disk` keeps the run directory and
+every directory above it in place and writable by the owner alone until `burst::remove` returns.
 
 The bench's own failures (an unknown measure, a failed creation of its directory, a reading with no figure, a
 failed write) stand in a private type of its runner; `Error::Run` names a refused run directory and
-`Error::Cleanup` a failed removal. No error text holds a path, a key, a payload byte or an engine text: the text
-of `Error::Cleanup` names the error's kind alone, and the path stands in the value. The bench's failure line names
-no measure.
+`Error::Cleanup` a failed removal. No error text holds a path, a key, a payload byte or an engine text: the text of
+`Error::Cleanup` names the error's kind alone, and its value holds the place's label. The bench's failure line
+names no measure.
 
 ## The same-commit check (OQ1)
 
