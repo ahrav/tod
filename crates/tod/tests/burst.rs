@@ -902,9 +902,10 @@ mod burst {
         }
 
         /// `emptied` returns the prefix's `Filled` with `run`'s directory empty.
-        fn emptied(run: &Scratch, prefix: &Workload) -> Filled {
+        fn emptied(run: Scratch, prefix: &Workload) -> Filled {
             let (_, filled) =
-                burst::on_disk(run.path(), prefix).expect("the prefix's take-in passes the checks");
+                burst::on_disk(run, prefix).expect("the prefix's take-in passes the checks");
+            let run = filled.scratch();
             unfill(run, run.path(), prefix);
             assert!(
                 names(run.path()).is_empty(),
@@ -924,6 +925,12 @@ mod burst {
         fn scratch(label: &str) -> Scratch {
             Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), label)
                 .expect("a new scratch directory")
+        }
+
+        fn run_in(case: &Scratch, name: &str) -> (Scratch, PathBuf) {
+            let run = Scratch::new(case.path(), name).expect("a new run directory");
+            let dir = run.path().to_path_buf();
+            (run, dir)
         }
 
         /// `close` removes the case's own directory after the case has removed its contents by name.
@@ -1261,8 +1268,9 @@ mod burst {
         #[test]
         fn remove_takes_the_listed_names_and_leaves_any_other() {
             let run = scratch("burst-by-name");
-            let (_, filled) = burst::on_disk(run.path(), &prefix())
-                .expect("the prefix's take-in passes the checks");
+            let (_, filled) =
+                burst::on_disk(run, &prefix()).expect("the prefix's take-in passes the checks");
+            let run = filled.scratch();
             let spool = run.path().join("spool");
             let main = spool.join(tod_intake_spool::FILE_NAME);
             let log = spool.join(format!("{}-wal", tod_intake_spool::FILE_NAME));
@@ -1275,7 +1283,7 @@ mod burst {
                 let unremoved = Unremoved(place, ErrorKind::DirectoryNotEmpty);
                 Err(Error::Cleanup(unremoved))
             };
-            assert_eq!(burst::remove(&run, &filled), refused(SPOOL_DIR));
+            assert_eq!(burst::remove(&filled), refused(SPOOL_DIR));
             assert!(
                 !main.exists() && !log.exists(),
                 "the spool's file and its log are gone"
@@ -1283,12 +1291,12 @@ mod burst {
             assert!(planted(&inner) && planted(&outer));
             run.remove(&[inner], &[])
                 .expect("the spool's unlisted file is removed");
-            assert_eq!(burst::remove(&run, &filled), refused(Place::Run));
+            assert_eq!(burst::remove(&filled), refused(Place::Run));
             assert!(!spool.exists(), "the empty spool directory is gone");
             assert!(planted(&outer));
             run.remove(&[outer], &[])
                 .expect("the run's unlisted file is removed");
-            assert_eq!(burst::remove(&run, &filled), Ok(()));
+            assert_eq!(burst::remove(&filled), Ok(()));
             assert!(!run.path().exists(), "the run's directory is gone");
         }
 
@@ -1347,9 +1355,9 @@ mod burst {
                     .all(|delivery| delivery.source == 0)
             );
             let run = scratch("burst-prefix");
-            let dir = run.path();
             let (reading, filled) =
-                burst::on_disk(dir, &prefix).expect("the prefix's take-in passes the checks");
+                burst::on_disk(run, &prefix).expect("the prefix's take-in passes the checks");
+            let dir = filled.scratch().path();
             assert_eq!(
                 (reading.stored, reading.duplicates),
                 (PREFIX_STORED, PREFIX_REPEATED)
@@ -1362,45 +1370,55 @@ mod burst {
                 );
             }
             holds(dir, &prefix);
-            burst::remove(&run, &filled).expect("the case's files are removed by name");
+            burst::remove(&filled).expect("the case's files are removed by name");
             assert!(!dir.exists(), "the case's directory is gone");
         }
 
         #[test]
         fn a_refused_on_disk_returns_no_value_and_keeps_the_run() {
             let prefix = prefix();
-            let run = scratch("burst-twice");
-            let dir = run.path();
-            let (_, filled) =
-                burst::on_disk(dir, &prefix).expect("the prefix's take-in passes the checks");
-            let refused = Error::Spool(OpenError::PathExists);
+            let case = scratch("burst-twice");
+            let (spooled, dir) = run_in(&case, "spooled");
+            let spool = dir.join("spool");
+            let made = IntakeSpool::create(&spool, tod_store_sqlite::system_clock());
+            drop(made.expect("a spool is made at the run's name"));
             assert_eq!(
-                burst::on_disk(dir, &prefix),
-                Err(refused),
+                burst::on_disk(spooled, &prefix).err(),
+                Some(Error::Spool(OpenError::PathExists)),
                 "a spool stands at the run's name"
             );
-            holds(dir, &prefix);
-            burst::remove(&run, &filled).expect("the first call's value removes the run");
-            assert!(!dir.exists(), "the run's directory is gone");
-        }
+            assert_eq!(names(&dir), ["spool"], "the refused call made no stores");
+            IntakeSpool::open(&spool).expect("the spool at the run's name reopens");
+            unfill(&case, &dir, &prefix);
+            case.remove(&[], &[dir])
+                .expect("the spooled run's directory is removed");
 
-        #[test]
-        fn a_value_removes_nothing_in_a_run_it_does_not_name() {
-            let prefix = prefix();
-            let run = scratch("burst-named");
-            let (_, filled) = burst::on_disk(run.path(), &prefix)
-                .expect("the prefix's take-in passes the checks");
-            let kept = scratch("burst-kept");
+            let (run, _) = run_in(&case, "run");
+            let (_, filled) =
+                burst::on_disk(run, &prefix).expect("the prefix's take-in passes the checks");
+            let run = filled.scratch();
+            holds(run.path(), &prefix);
+            let stray = run.path().join("stray");
+            plant(&stray);
+            let refused = Error::Cleanup(Unremoved(Place::Run, ErrorKind::DirectoryNotEmpty));
+            assert_eq!(burst::remove(&filled), Err(refused));
+            assert_eq!(
+                names(run.path()),
+                ["stray"],
+                "the refused removal took the spool and the stores"
+            );
+
+            let (kept, dir) = run_in(&case, "kept");
             let mut empty = workload();
             empty.deliveries.clear();
             assert_eq!(
-                burst::on_disk(kept.path(), &empty),
-                Err(Error::Start),
+                burst::on_disk(kept, &empty).err(),
+                Some(Error::Start),
                 "a drive that fails returns no value"
             );
-            let stores = kept.path().join("stores");
+            let stores = dir.join("stores");
             let listed = [
-                kept.path().join("spool").join(tod_intake_spool::FILE_NAME),
+                dir.join("spool").join(tod_intake_spool::FILE_NAME),
                 stores.join("records").join(tod_store_sqlite::FILE_NAME),
                 stores.join("blobs").join("LAYOUT"),
             ];
@@ -1410,15 +1428,23 @@ mod burst {
                 before.iter().all(Option::is_some),
                 "the failed call left its spool and its stores"
             );
-            let other = Error::Cleanup(Unremoved(Place::Run, ErrorKind::InvalidInput));
-            assert_eq!(burst::remove(&kept, &filled), Err(other));
+
+            assert!(planted(&stray), "the stray file keeps its bytes");
+            run.remove(&[stray], &[])
+                .expect("the stray file is removed");
+            assert_eq!(
+                burst::remove(&filled),
+                Ok(()),
+                "the same value removes its run"
+            );
+            assert!(!run.path().exists(), "the run's directory is gone");
             assert_eq!(read(), before, "each listed file keeps its bytes");
             tod::stores::open(&stores).expect("the kept run's stores reopen");
-            IntakeSpool::open(&kept.path().join("spool")).expect("the kept run's spool reopens");
-            burst::remove(&run, &filled).expect("the value removes the run it names");
-            assert!(!run.path().exists(), "the named run's directory is gone");
-            unfill(&kept, kept.path(), &empty);
-            close(&kept);
+            IntakeSpool::open(&dir.join("spool")).expect("the kept run's spool reopens");
+            unfill(&case, &dir, &empty);
+            case.remove(&[], &[dir])
+                .expect("the kept run's directory is removed");
+            close(&case);
         }
 
         #[test]
@@ -1427,13 +1453,11 @@ mod burst {
             let case = scratch("burst-linked-run");
             let target = case.path().join("target");
             private(&target);
-            let linked = case.path().join("linked");
-            symlink(&target, &linked).expect("the run link is made");
-            let trailing = PathBuf::from(format!("{}/", linked.display()));
-            for dir in [&linked, &trailing] {
-                let refused = Error::Run(ErrorKind::NotADirectory);
-                assert_eq!(burst::on_disk(dir, &prefix), Err(refused), "{dir:?}");
-            }
+            let (run, linked) = run_in(&case, "linked");
+            fs::remove_dir(&linked).expect("the new run directory is removed");
+            symlink(&target, &linked).expect("the run link is made at its name");
+            let refused = Error::Run(ErrorKind::NotADirectory);
+            assert_eq!(burst::on_disk(run, &prefix).err(), Some(refused));
             let entries = fs::read_dir(&target).expect("the target lists");
             assert_eq!(
                 entries.count(),
@@ -1451,11 +1475,14 @@ mod burst {
             let case = scratch("burst-shared-run");
             let mut dirs = Vec::new();
             for (name, mode) in [("group", 0o770), ("other", 0o702)] {
-                let dir = case.path().join(name);
-                private(&dir);
+                let (run, dir) = run_in(&case, name);
                 fs::set_permissions(&dir, Permissions::from_mode(mode)).expect("the mode is set");
                 let refused = Error::Run(ErrorKind::PermissionDenied);
-                assert_eq!(burst::on_disk(&dir, &prefix), Err(refused), "{mode:o}");
+                assert_eq!(
+                    burst::on_disk(run, &prefix).err(),
+                    Some(refused),
+                    "{mode:o}"
+                );
                 assert!(
                     names(&dir).is_empty(),
                     "{mode:o}: the directory holds no spool and no stores"
@@ -1463,18 +1490,17 @@ mod burst {
                 fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("the mode is set");
                 dirs.push(dir);
             }
-            let file = case.path().join("file");
+            let (run, file) = run_in(&case, "file");
+            fs::remove_dir(&file).expect("the new run directory is removed");
             plant(&file);
             let refused = Error::Run(ErrorKind::NotADirectory);
-            assert_eq!(burst::on_disk(&file, &prefix), Err(refused));
+            assert_eq!(burst::on_disk(run, &prefix).err(), Some(refused));
             assert!(planted(&file), "the file keeps its bytes");
-            let mut found = names(case.path());
+            let found = names(case.path());
+            let mut found: Vec<PathBuf> = found.iter().map(|name| case.path().join(name)).collect();
             found.sort();
-            assert_eq!(
-                found,
-                ["file", "group", "other"],
-                "nothing is made beside the file"
-            );
+            let made = [std::slice::from_ref(&file), &dirs[..]].concat();
+            assert_eq!(found, made, "nothing is made beside the file");
             case.remove(&[file], &dirs)
                 .expect("the file and the directories are removed");
             close(&case);
@@ -1524,16 +1550,17 @@ mod burst {
             );
             fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
             let run = Scratch::new(&open, "run").expect("a new run directory");
-            let (_, filled) = burst::on_disk(run.path(), &prefix())
-                .expect("the prefix's take-in passes the checks");
+            let (_, filled) =
+                burst::on_disk(run, &prefix()).expect("the prefix's take-in passes the checks");
+            let run = filled.scratch();
             fs::set_permissions(&open, Permissions::from_mode(0o770)).expect("the mode is set");
             let main = run.path().join("spool").join(tod_intake_spool::FILE_NAME);
             plant(&main);
             let refused = Error::Cleanup(Unremoved(Place::Root, ErrorKind::PermissionDenied));
-            assert_eq!(burst::remove(&run, &filled), Err(refused));
+            assert_eq!(burst::remove(&filled), Err(refused));
             assert!(planted(&main), "the spool's file keeps its bytes");
             fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
-            burst::remove(&run, &filled).expect("the run is removed by name");
+            burst::remove(&filled).expect("the run is removed by name");
             assert!(!run.path().exists(), "the run's directory is gone");
             case.remove(&[], &[open])
                 .expect("the root of the run is removed");
@@ -1561,12 +1588,9 @@ mod burst {
             plant(&spooled(&target));
             plant(&recorded(&target));
             plant(&blobs(&target).join("LAYOUT"));
-            let made = |name: &str| {
-                let run = Scratch::new(case.path(), name).expect("a new run directory");
-                let filled = emptied(&run, &prefix);
-                (run, filled)
-            };
-            let (blobbed, of_blobbed) = made("blobbed");
+            let made = |name: &str| emptied(run_in(&case, name).0, &prefix);
+            let of_blobbed = made("blobbed");
+            let blobbed = of_blobbed.scratch();
             for dir in [
                 blobbed.path().join("spool"),
                 blobbed.path().join("stores"),
@@ -1577,19 +1601,22 @@ mod burst {
             plant(&spooled(blobbed.path()));
             plant(&recorded(blobbed.path()));
             symlink(blobs(&target), blobs(blobbed.path())).expect("the blobs link is made");
-            let (run, of_run) = made("run");
+            let of_run = made("run");
+            let run = of_run.scratch();
             for dir in [run.path().join("stores"), store(run.path())] {
                 private(&dir);
             }
             plant(&recorded(run.path()));
             symlink(target.join("spool"), run.path().join("spool"))
                 .expect("the spool link is made");
-            let (other, of_other) = made("other");
+            let of_other = made("other");
+            let other = of_other.scratch();
             private(&other.path().join("spool"));
             plant(&spooled(other.path()));
             symlink(target.join("stores"), other.path().join("stores"))
                 .expect("the store link is made");
-            let (linked, of_linked) = made("linked");
+            let of_linked = made("linked");
+            let linked = of_linked.scratch();
             fs::remove_dir(linked.path()).expect("the new run directory is removed");
             symlink(&target, linked.path()).expect("the run link is made at its name");
             let sentinels = [
@@ -1602,22 +1629,22 @@ mod burst {
                 spooled(other.path()),
             ];
             let refusals = [
-                (&blobbed, &of_blobbed, LAYOUT_FILE),
-                (&run, &of_run, SPOOL_DIR),
-                (&other, &of_other, RECORD_FILE),
-                (&linked, &of_linked, Place::Run),
+                (&of_blobbed, LAYOUT_FILE),
+                (&of_run, SPOOL_DIR),
+                (&of_other, RECORD_FILE),
+                (&of_linked, Place::Run),
             ];
-            for (dir, filled, at) in refusals {
-                let removed = burst::remove(dir, filled);
+            for (filled, at) in refusals {
+                let dir = filled.scratch().path();
+                let removed = burst::remove(filled);
                 for sentinel in &sentinels {
                     assert!(
                         planted(sentinel),
-                        "{sentinel:?} keeps its bytes after {:?}",
-                        dir.path()
+                        "{sentinel:?} keeps its bytes after {dir:?}"
                     );
                 }
                 let refused = Error::Cleanup(Unremoved(at, ErrorKind::NotADirectory));
-                assert_eq!(removed, Err(refused), "{:?}", dir.path());
+                assert_eq!(removed, Err(refused), "{dir:?}");
             }
             let links = [
                 blobs(blobbed.path()),

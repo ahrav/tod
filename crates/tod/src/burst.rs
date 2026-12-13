@@ -542,7 +542,7 @@ mod disk {
     use std::fmt;
     use std::io::{self, ErrorKind, Write};
     use std::os::unix::fs::MetadataExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::ExitCode;
     use std::sync::Arc;
     use std::time::Instant;
@@ -556,22 +556,28 @@ mod disk {
     use tod_store_sqlite::system_clock;
 
     use super::{COMPARTMENTS, Error, MEASURES, Reading, SEED, Workload, drive, line};
-    use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, Place, RECORDS, Scratch, Unremoved};
+    use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, RECORDS, Scratch};
 
     const SPOOL: &str = "spool";
     const STORES: &str = "stores";
 
-    /// `Filled` names the run directory that a successful `on_disk` filled and its workload's compartments.
-    #[derive(Debug, PartialEq, Eq)]
+    /// `Filled` holds the `Scratch` that a successful `on_disk` filled and its workload's compartments.
+    #[derive(Debug)]
     pub struct Filled {
-        dir: PathBuf,
+        scratch: Scratch,
         compartments: [CompartmentId; COMPARTMENTS],
     }
 
-    pub fn on_disk(dir: &Path, workload: &Workload) -> Result<(Reading, Filled), Error> {
-        let run = |error: io::Error| Error::Run(error.kind());
-        let dir = stores::resolve(dir).map_err(run)?;
-        stores::check_private_root(&dir).map_err(run)?;
+    impl Filled {
+        #[must_use]
+        pub fn scratch(&self) -> &Scratch {
+            &self.scratch
+        }
+    }
+
+    pub fn on_disk(scratch: Scratch, workload: &Workload) -> Result<(Reading, Filled), Error> {
+        let dir = scratch.path();
+        stores::check_private_root(dir).map_err(|error| Error::Run(error.kind()))?;
         let now = system_clock();
         let spool = IntakeSpool::create(&dir.join(SPOOL), now).map_err(Error::Spool)?;
         let spool = Arc::new(spool);
@@ -587,16 +593,16 @@ mod disk {
         let origin = Instant::now();
         let push = |source: &_, arrival: &_| spool.append(source, arrival);
         let reading = drive(&ports, workload, &push, &|| origin.elapsed())?;
-        let compartments = workload.scopes.map(CompartmentId::of);
-        Ok((reading, Filled { dir, compartments }))
+        let filled = Filled {
+            scratch,
+            compartments: workload.scopes.map(CompartmentId::of),
+        };
+        Ok((reading, filled))
     }
 
-    pub fn remove(scratch: &Scratch, filled: &Filled) -> Result<(), Error> {
+    pub fn remove(filled: &Filled) -> Result<(), Error> {
+        let scratch = &filled.scratch;
         let run = scratch.path();
-        if filled.dir != run {
-            let other = Unremoved(Place::Run, ErrorKind::InvalidInput);
-            return Err(Error::Cleanup(other));
-        }
         let (spool, stores) = (run.join(SPOOL), run.join(STORES));
         let base = tod_intake_spool::FILE_NAME;
         let mut first = vec![spool.join(base)];
@@ -681,16 +687,15 @@ mod disk {
         {
             return Err(Failure::Owner);
         }
-        let filled = on_disk(dir.path(), &workload);
-        finish(measure, filled, out, |filled| remove(&dir, filled))
+        finish(measure, on_disk(dir, &workload), out, remove)
     }
 
     /// `finish` writes the line, then calls `remove` whether or not the write succeeded.
-    fn finish(
+    fn finish<T>(
         measure: &str,
-        filled: Result<(Reading, Filled), Error>,
+        filled: Result<(Reading, T), Error>,
         out: &mut dyn Write,
-        remove: impl FnOnce(&Filled) -> Result<(), Error>,
+        remove: impl FnOnce(&T) -> Result<(), Error>,
     ) -> Result<(), Failure> {
         let (reading, filled) = filled?;
         let line = line(measure, &reading).ok_or(Failure::Figure)?;
@@ -706,23 +711,16 @@ mod disk {
         use std::fs::{self, DirBuilder, Permissions};
         use std::io::{self, ErrorKind, Write};
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        use std::path::PathBuf;
 
-        use tod_core::records::{CompartmentId, ScopeId, Timestamp};
-
-        use super::{Error, Failure, Filled, Reading, finish};
+        use super::{Error, Failure, Reading, finish};
         use crate::stores::{Place, Scratch, Unremoved};
 
         fn refused(kind: ErrorKind) -> Error {
             Error::Cleanup(Unremoved(Place::Run, kind))
         }
 
-        fn filled() -> Filled {
-            let scope = ScopeId::mint(Timestamp::from_millis(1), 0).expect("a scope id mints");
-            Filled {
-                dir: PathBuf::from("run"),
-                compartments: [CompartmentId::of(scope); super::COMPARTMENTS],
-            }
+        fn filled() -> &'static str {
+            "the run's own value"
         }
 
         struct Seen<'a> {
