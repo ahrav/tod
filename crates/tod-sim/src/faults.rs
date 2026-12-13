@@ -1,10 +1,9 @@
 //! The fault plan of a run as a pure value: the cohort, the fault rate, the clock instants and the aimed episodes.
 //!
-//! At each port call of a live slot the engine passes a `CallContext` to `FaultPlan::at_call` and applies the
-//! `Answer` in its fixed order: the clock move, the nested step, the grant. At the top frame, between two steps
-//! of the loop, it applies `FaultPlan::between_steps`, and at each fill the slot's clock takes
-//! `FaultPlan::fill_offset`. The plan reads no store: each value it reads stands in its context, and each of its
-//! decisions stands in a `Choice` that the engine writes to the trace.
+//! The engine applies the clock move, runs the nested step, then uses the grant. A nested failure ends this
+//! sequence before the wrapper receives the selected grant. Between steps, `FaultPlan::between_steps` supplies
+//! refills and clock moves. Each fill takes its clock offset from `FaultPlan::fill_offset`. The plan reads its
+//! inputs from `CallContext` and records its decisions as `Choice` values for the trace.
 
 use std::collections::BTreeSet;
 
@@ -421,6 +420,12 @@ impl FaultPlan {
     ///
     /// Where the calling slot is outside the plan or dead, or the stack does not end with it.
     pub fn at_call(&mut self, ctx: &CallContext<'_>) -> Answer {
+        let answer = self.choose(ctx);
+        self.use_grant(ctx.slot, ctx.call.method, answer.grant);
+        answer
+    }
+
+    pub(crate) fn choose(&mut self, ctx: &CallContext<'_>) -> Answer {
         let live = self.slots.get(usize::from(ctx.slot.0)) == Some(&Life::Live);
         assert!(
             live && ctx.stack.last() == Some(&ctx.slot),
@@ -451,22 +456,25 @@ impl FaultPlan {
         let (order, order_value) = self.drawn_order(ctx, order_draw);
         let (grant, grant_value) = self.drawn_grant(ctx, grant_draw);
         self.record_call(slot, [clock_value, order_value, grant_value], clock);
-        match grant {
-            Grant::Crash => {
-                let steps = below(&self.fault, REFILL_STEPS).saturating_add(1);
-                self.kill(ctx.slot, Some(steps));
-            }
-            Grant::FailBefore => self.land(Word::Delay),
-            Grant::ApplyAndFail if ctx.call.method == Method::Commit => {
-                self.pending[usize::from(ctx.slot.0)] = true;
-            }
-            Grant::ApplyAndFail => self.land(Word::Duplicate),
-            Grant::Proceed => {}
+        if grant == Grant::Crash {
+            let steps = below(&self.fault, REFILL_STEPS).saturating_add(1);
+            self.kill(ctx.slot, Some(steps));
         }
         Answer {
             clock,
             order,
             grant,
+        }
+    }
+
+    pub(crate) fn use_grant(&mut self, slot: SlotId, method: Method, grant: Grant) {
+        match grant {
+            Grant::FailBefore => self.land(Word::Delay),
+            Grant::ApplyAndFail if method == Method::Commit => {
+                self.pending[usize::from(slot.0)] = true
+            }
+            Grant::ApplyAndFail => self.land(Word::Duplicate),
+            Grant::Crash | Grant::Proceed => {}
         }
     }
 
@@ -619,7 +627,6 @@ impl FaultPlan {
                 if method != Method::Deliver || !dispatch || !ctx.cancel_planned {
                     return None;
                 }
-                self.land(Word::Duplicate);
                 answer.grant = Grant::ApplyAndFail;
             }
         }
@@ -883,6 +890,7 @@ pub(crate) mod tests {
 
     fn commit_step() -> Verb {
         Verb::CommitStep {
+            then: tod_core::verbs::StepEnd::Continue,
             handled: Vec::new(),
             waits: Vec::new(),
             destinations: Vec::new(),

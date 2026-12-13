@@ -350,7 +350,7 @@ fn counted(scenario: Scenario, seed: u64) -> (Report, u64, u64, u64) {
     let (built, changes, delivers) = (cell(), cell(), cell());
     let (count, sent) = (Arc::clone(&changes), Arc::clone(&delivers));
     let hooks = Hooks {
-        built: Some(Arc::clone(&built)),
+        judged: Some(Arc::clone(&built)),
         watch: Some(Box::new(move |_, call: &Call, outcome, _| {
             let done = *outcome == Outcome::Done;
             let deliver = call.method == Method::Deliver;

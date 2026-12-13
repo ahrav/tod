@@ -1,7 +1,8 @@
+use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore};
 use tod_core::predicates::{DestinationLog, ExpectedWork, PlannedTask, Row, RowKind, Snapshot};
 use tod_core::records::{
-    CancelRule, DeliveryId, DeliveryKey, DestinationId, EffectKind, EventId, EventStatus,
-    OperationId, OperationState, TaskId, Timestamp, Trigger,
+    CancelRule, DeliveryId, DeliveryKey, DestinationId, EffectKind, EventId, EventStatus, Key,
+    Operation, OperationId, OperationState, TaskId, Timestamp, Trigger,
 };
 use tod_core::verbs::{EffectRequest, Step, StepEnd, WaitRequest};
 use tod_kernel::KernelError;
@@ -78,9 +79,15 @@ pub(crate) fn operation_at(
     task: TaskId,
     destination: &DestinationId,
 ) -> OperationId {
-    let mut mine = snapshot
-        .operations()
-        .filter(|held| held.task == task && held.destination == *destination);
+    one_operation(snapshot.operations(), task, destination)
+}
+
+fn one_operation<'a>(
+    operations: impl Iterator<Item = &'a Operation>,
+    task: TaskId,
+    destination: &DestinationId,
+) -> OperationId {
+    let mut mine = operations.filter(|held| held.task == task && held.destination == *destination);
     let id = mine
         .next()
         .expect("the task's operation at the destination")
@@ -99,10 +106,17 @@ pub(crate) fn operation_at(
 ///
 /// Where the store holds other than one event of the row's full delivery id, counted before any other test, or
 /// where that event carries a correlation id, is bound to another task or is not `Pending`.
-pub(crate) fn row_event(snapshot: &Snapshot, task: TaskId, row: &Row) -> EventId {
-    let of_delivery: Vec<_> = snapshot
-        .events()
-        .filter(|event| event.delivery_id == row.delivery)
+pub(crate) fn row_event(rig: &Rig, task: TaskId, row: &Row) -> EventId {
+    let store = rig.shared.world.host().record_store();
+    let entry = IndexEntry::Delivery(row.delivery.clone());
+    let two = PageLimit::new(2).expect("two fits in one page");
+    let rows = store.records_with(&entry, None, two).expect("a read");
+    let of_delivery: Vec<_> = rows
+        .into_iter()
+        .filter_map(|held| match held.into_record() {
+            Record::Event(event) => Some(event),
+            _ => None,
+        })
         .collect();
     let [event] = of_delivery.as_slice() else {
         panic!("one event of the row's delivery: {of_delivery:?}");
@@ -125,7 +139,7 @@ pub(crate) fn row_event(snapshot: &Snapshot, task: TaskId, row: &Row) -> EventId
 /// event carries a correlation id, is bound to another task or is not `Pending`, and where the step fails.
 pub(crate) fn step_to(rig: &Rig, slot: &mut SlotContext, task: TaskId, row: &Row) -> OperationId {
     let destination = destination_of(row).clone();
-    let event = row_event(&rig.shared.world.snapshot(), task, row);
+    let event = row_event(rig, task, row);
     let request = EffectRequest::new(
         EffectKind::new("send").expect("a label"),
         destination.clone(),
@@ -135,7 +149,8 @@ pub(crate) fn step_to(rig: &Rig, slot: &mut SlotContext, task: TaskId, row: &Row
     let verb = step_verb(&step);
     let stepped = fenced(slot, verb, |kernel, lease| kernel.commit_step(lease, step));
     assert_eq!(stepped, Some(Ok(())));
-    operation_at(&rig.shared.world.snapshot(), task, &destination)
+    let operations = rig.shared.world.task_operations(task);
+    one_operation(operations.iter(), task, &destination)
 }
 
 /// Steps `task` over the effect row `row` as `step_to` does, dispatches the intent and returns the stored
@@ -150,17 +165,18 @@ pub(crate) fn step_and_dispatch(
     let sent = fenced(slot, Verb::Dispatch(operation), |kernel, lease| {
         kernel.dispatch(lease, operation)
     });
-    let snapshot = rig.shared.world.snapshot();
-    let state = snapshot
-        .operation(operation)
-        .expect("the stored operation")
-        .state;
-    let held = &snapshot.destinations()[destination_of(row)].writes;
-    let written = held.iter().any(|write| write.operation == operation);
+    let Some(Record::Operation(stored)) = rig.shared.world.read(&Key::Operation(operation)) else {
+        panic!("the stored operation")
+    };
+    let state = stored.state;
+    assert_eq!(&stored.destination, destination_of(row));
     match state {
         OperationState::Confirmed => {
             assert_eq!(sent, Some(Ok(OperationState::Confirmed)));
-            assert!(written, "a confirmed send holds its write");
+            assert!(
+                rig.shared.world.holds_write(&stored),
+                "a confirmed send holds its write"
+            );
         }
         OperationState::Unknown => assert!(
             matches!(
@@ -247,7 +263,7 @@ pub(crate) fn park_step(rig: &Rig, task: TaskId, row: &Row, deadline: Timestamp)
     let RowKind::Wait(id) = row.kind else {
         panic!("a wait row: {row:?}");
     };
-    let event = row_event(&rig.shared.world.snapshot(), task, row);
+    let event = row_event(rig, task, row);
     let wait = WaitRequest::new(id, Trigger::CompletionEvent, deadline, CancelRule::WithTask);
     Step::new(vec![event], vec![wait], Vec::new(), StepEnd::Park)
 }

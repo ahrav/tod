@@ -1,16 +1,16 @@
 //! The slot context: one simulated worker's kernel handle over its wrapped ports, and the marks around each verb.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{EventStatus, Key, SourceId, Timestamp, WaitState, WorkerId};
-use tod_core::verbs::{IntakeHealth, Lease};
+use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
 
-use crate::ports::{Engine, Probe, SlotId, Verb};
+use crate::ports::{Engine, Probe, SlotId, Verb, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, World};
@@ -45,14 +45,20 @@ pub struct Shared {
     pub decide: Arc<dyn Fn(SlotId, u16, u64) + Send + Sync>,
 }
 
+#[derive(Default)]
+pub(crate) struct Evidence {
+    pub(crate) changed: BTreeSet<Word>,
+    pub(crate) counters: Counts,
+}
+
 pub struct SlotContext {
     slot: SlotId,
     shared: Shared,
     filled: Filled,
     stream: InMemoryEntropy,
     phase: Phase,
-    changed: BTreeSet<Word>,
-    counters: Counts,
+    pub(crate) evidence: Arc<Mutex<Evidence>>,
+    pending_words: bool,
     /// Per attempt, the stamp it is held on and whether its last answer was `Contended`.
     memory: BTreeMap<Attempt, (Stamp, bool)>,
     lease: Option<Lease>,
@@ -71,8 +77,8 @@ impl SlotContext {
             filled,
             stream,
             phase: Phase::Fault,
-            changed: BTreeSet::new(),
-            counters: Counts::new(),
+            evidence: Arc::default(),
+            pending_words: false,
             memory: BTreeMap::new(),
             lease: None,
         }
@@ -209,20 +215,28 @@ impl SlotContext {
 
     /// Reports a word whose role action changed an event.
     pub fn changed(&mut self, word: Word) {
-        self.changed.insert(word);
+        hold(&self.evidence, "the slot's evidence")
+            .changed
+            .insert(word);
+        self.pending_words = true;
     }
 
     pub fn take_changed(&mut self) -> BTreeSet<Word> {
-        std::mem::take(&mut self.changed)
+        if !std::mem::take(&mut self.pending_words) {
+            return BTreeSet::new();
+        }
+        std::mem::take(&mut hold(&self.evidence, "the slot's evidence").changed)
     }
 
     pub fn count(&mut self, name: &'static str) {
-        let count = self.counters.entry(name).or_insert(0);
+        let mut evidence = hold(&self.evidence, "the slot's evidence");
+        let count = evidence.counters.entry(name).or_insert(0);
         *count = count.saturating_add(1);
     }
 
-    pub const fn counters(&self) -> &Counts {
-        &self.counters
+    /// Returns an owned snapshot so the caller can read the counts after the evidence lock is released.
+    pub fn counters(&self) -> Counts {
+        hold(&self.evidence, "the slot's evidence").counters.clone()
     }
 
     pub fn applied(&self) -> u64 {
@@ -309,9 +323,11 @@ fn fail(tally: &mut Tally, function: &'static str, clause: &'static str, key: Ke
 /// destination to hold an operation of the lease's task; a mark with no lease judges no destination. `after` is
 /// the snapshot after the first commit that the marked slot's own port call applies inside the verb. Only
 /// `CommitStep` marks count toward the premise.
+/// A wait satisfies the continuation requirement only when it belongs to the lease's task.
 pub fn commit_step(mark: &Mark, after: &Snapshot) -> Tally {
     const NAME: &str = "commit_step";
     let Verb::CommitStep {
+        then,
         handled,
         waits,
         destinations,
@@ -321,9 +337,18 @@ pub fn commit_step(mark: &Mark, after: &Snapshot) -> Tally {
     };
     let task = mark.lease.as_ref().map(|lease| lease.task);
     let mut tally = rule(NAME, true);
+    let missing_continuation = *then == StepEnd::Continue
+        && !handled.is_empty()
+        && destinations.is_empty()
+        && !waits
+            .iter()
+            .any(|&id| after.wait(id).is_some_and(|wait| Some(wait.task) == task));
     for &id in handled {
         let event = after.event(id).filter(|event| event.task.is_some());
-        if !event.is_some_and(|event| event.status == EventStatus::Handled && event.task == task) {
+        if missing_continuation
+            || !event
+                .is_some_and(|event| event.status == EventStatus::Handled && event.task == task)
+        {
             fail(&mut tally, NAME, "I1.f", Key::Event(id));
         }
     }
@@ -590,6 +615,7 @@ mod tests {
         let lease = slot.call(claim.clone(), None, |kernel| kernel.claim(task));
         let lease = lease.expect("a claim");
         let verb = Verb::CommitStep {
+            then: StepEnd::Finish,
             handled: Vec::new(),
             waits: Vec::new(),
             destinations: Vec::new(),
@@ -972,6 +998,7 @@ mod tests {
 
         fn step_mark(handled: &[EventId]) -> Mark {
             let verb = Verb::CommitStep {
+                then: super::StepEnd::Continue,
                 handled: handled.to_vec(),
                 waits: vec![correlation()],
                 destinations: vec![to(0)],
@@ -989,6 +1016,53 @@ mod tests {
             found
                 .map(|violation| (violation.clause, violation.concern.clone()))
                 .collect()
+        }
+
+        #[test]
+        fn oracle_regressions_continuing_handled_event_needs_its_own_continuation() {
+            use tod_core::verbs::{Step, StepEnd, WaitRequest};
+            let mut event = event(4, "k1");
+            event.status = EventStatus::Handled;
+            let other = TaskId::mint(START, 7).unwrap();
+            for (end, owner, valid) in [
+                (StepEnd::Finish, None, true),
+                (StepEnd::Continue, None, false),
+                (StepEnd::Continue, Some(other), false),
+                (StepEnd::Continue, Some(task()), true),
+            ] {
+                let mut stored = wait(WaitState::Open);
+                stored.task = owner.unwrap_or(task());
+                let waits = owner
+                    .map(|_| {
+                        WaitRequest::new(
+                            correlation(),
+                            stored.trigger,
+                            stored.deadline,
+                            stored.cancel_rule,
+                        )
+                    })
+                    .into_iter()
+                    .collect();
+                let step = Step::new(vec![event.id], waits, vec![], end);
+                let mark = Mark {
+                    verb: crate::roles::step_verb(&step),
+                    ..step_mark(&[])
+                };
+                let records = vec![
+                    Record::Event(event.clone()),
+                    Record::Wait(stored),
+                    Record::Operation(operation()),
+                ];
+                let tally = commit_step(&mark, &snapshot(records));
+                if valid {
+                    assert!(tally.is_clean());
+                } else {
+                    assert_eq!(
+                        concerns(&tally),
+                        [("I1.f", Concern::Key(Key::Event(event.id)))]
+                    );
+                }
+            }
         }
 
         #[test]
@@ -1071,6 +1145,7 @@ mod tests {
             unbound.task = None;
             let lone = Mark {
                 verb: Verb::CommitStep {
+                    then: super::StepEnd::Finish,
                     handled: vec![first.id],
                     waits: Vec::new(),
                     destinations: Vec::new(),
@@ -1138,6 +1213,7 @@ mod tests {
             };
             let mut mark = step_mark(&[]);
             mark.verb = Verb::CommitStep {
+                then: super::StepEnd::Continue,
                 handled: Vec::new(),
                 waits: vec![correlation(), second],
                 destinations: vec![to(0), to(1)],
