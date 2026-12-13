@@ -2750,21 +2750,52 @@ fn the_liveness_clock_skips_a_cancelled_task_s_expiry() {
     assert_eq!(clock_moves(&report), Vec::<u64>::new(), "{}", report.line());
 }
 
-/// A verb that keeps calling a port inside the fault phase reaches the run's cap of port calls: the run fails
-/// with `liveness-bound`, the cap's call reaches no adapter, and the report counts exactly the cap's calls.
+/// The run fails with `liveness-bound` after 1,200 fault-phase port calls. The kernel's intake loop commits
+/// source 1's cursor once per six port calls. Each direct call attempts a cursor commit through slot 0's wrapped
+/// store, including the first call past the cap. The cursor's version increases by one for each commit within
+/// the 1,200-call cap.
 #[test]
 fn a_verb_that_keeps_calling_a_port_ends_the_run_at_its_cap() {
-    for oracle in [Oracle::On, Oracle::Off] {
-        let calling = script(|ctx| {
+    use tod_core::ports::record_store::{Expect, Transaction};
+    use tod_core::records::Key;
+    for (direct, oracle) in [
+        (false, Oracle::On),
+        (false, Oracle::Off),
+        (true, Oracle::On),
+        (true, Oracle::Off),
+    ] {
+        let (hooks, cell) = run_handle();
+        let world = Arc::new(Mutex::new(None));
+        let kept = Arc::clone(&world);
+        let calling = script(move |ctx| {
+            let run = hold(&cell, "the run's handle").upgrade();
+            let run = run.expect("the run stands while its step runs");
+            *hold(&kept, "world") = Some(Arc::clone(&run.world));
+            drop(run);
+            let ports = direct.then(|| wrappers(&cell, ctx, SlotId(0)));
+            let key = Key::SourceCursor(source(1));
+            let store = ctx.world().host().record_store();
+            let row = store.get(&key).expect("a read").expect("the cursor");
+            let (cursor, mut at) = (row.record().clone(), row.version());
             let polled = ctx.call(Verb::Intake(source(1)), None, |kernel| {
+                let Some(ports) = ports else {
+                    for _ in 0..10_000 {
+                        let _ = kernel.intake(&source(1), 1);
+                    }
+                    return Ok(());
+                };
                 for _ in 0..10_000 {
-                    let _ = kernel.intake(&source(1), 1);
+                    let put = Transaction::new().put(cursor.clone(), Expect::Version(at));
+                    if ports.record_store.commit(put).is_ok() {
+                        at += 1;
+                    }
                 }
                 Ok(())
             });
             taken(polled).map(|_| Did::Acted)
         });
-        let report = run(scenario(vec![vec![calling]], arrivals(2)), CASE, 0, oracle);
+        let setup = scenario(vec![vec![calling]], arrivals(2));
+        let (report, _) = execute(setup, CASE, 0, oracle, hooks);
         let failure = report.failure.as_ref().expect("the cap fails the run");
         assert_eq!(failure.id, FailureId::LivenessBound, "{}", failure.detail);
         assert!(
@@ -2777,6 +2808,18 @@ fn a_verb_that_keeps_calling_a_port_ends_the_run_at_its_cap() {
         assert_eq!(
             report.liveness_calls, 0,
             "the cap ends the fault phase's verb"
+        );
+        // The cursor starts at version 1.
+        let commits = if direct { calls } else { calls / 6 };
+        let world = hold(&world, "world").take().expect("the verb ran");
+        let row = world
+            .host()
+            .record_store()
+            .get(&Key::SourceCursor(source(1)));
+        assert_eq!(
+            row.expect("a read").map(|row| row.version()),
+            Some(u64::from(commits) + 1),
+            "direct {direct}, {oracle:?}: the store applied the commits of the calls under the cap"
         );
     }
 }
