@@ -2886,12 +2886,16 @@ mod directory_sync {
             "a socket answers the system's own error"
         );
         remove(&dir);
-        for (failing, step) in [(0, PARENT_SYNC), (1, DIR_SYNC)] {
+        for parent in [true, false] {
             let dir = fresh("failed-create-open");
-            let calls = RefCell::new(0);
+            let failing = if parent {
+                dir.parent().expect("a parent")
+            } else {
+                &dir
+            };
+            let step = if parent { PARENT_SYNC } else { DIR_SYNC };
             let open = |path: &Path| {
-                *calls.borrow_mut() += 1;
-                if *calls.borrow() == failing + 1 {
+                if path == failing {
                     return Err(Error::from_raw_os_error(13));
                 }
                 File::open(path)
