@@ -313,39 +313,6 @@ mod tests {
         fs::remove_dir(&case).expect("the runs left their case's directory empty");
     }
 
-    /// `measured` checks the driver's `recovery_throughput` record against the expected wire format.
-    fn measured(line: &str) -> Option<f64> {
-        let start = format!(r#"tod-measure {{"measure": "{MEASURE}", "value": "#);
-        let number = line.strip_prefix(&start)?.strip_suffix('}')?;
-        json_number(number).then(|| number.parse().ok())?
-    }
-
-    fn json_number(text: &str) -> bool {
-        let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
-        let rest = text.strip_prefix('-').unwrap_or(text);
-        let whole = digits(rest);
-        if whole == 0 || (whole > 1 && rest.starts_with('0')) {
-            return false;
-        }
-        let mut rest = &rest[whole..];
-        if let Some(fraction) = rest.strip_prefix('.') {
-            let places = digits(fraction);
-            if places == 0 {
-                return false;
-            }
-            rest = &fraction[places..];
-        }
-        if let Some(exponent) = rest.strip_prefix(['e', 'E']) {
-            let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
-            let places = digits(exponent);
-            if places == 0 {
-                return false;
-            }
-            rest = &exponent[places..];
-        }
-        rest.is_empty()
-    }
-
     #[test]
     fn the_bench_prints_the_value_its_drain_measured() {
         let case = scratch("measure");
@@ -362,13 +329,12 @@ mod tests {
         let out = String::from_utf8(out).expect("the line in UTF-8");
         let line = out.strip_suffix('\n').filter(|line| !line.contains('\n'));
         let line = line.expect(&out);
-        let value = measured(line).expect(line);
         let drained = seen.expect("the drain passed its checks");
-        let own = drained.items as f64 / drained.elapsed.as_secs_f64();
+        let value = drained.items as f64 / drained.elapsed.as_secs_f64();
         assert_eq!(
-            value.to_bits(),
-            own.to_bits(),
-            "{line} against {} items in {:?}",
+            line,
+            format!(r#"tod-measure {{"measure": "{MEASURE}", "value": {value}}}"#),
+            "the line of {} items in {:?}",
             drained.items,
             drained.elapsed
         );
