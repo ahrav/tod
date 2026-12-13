@@ -1430,13 +1430,28 @@ fn silent_steps_rotate_their_roles_and_spend_the_fault_bound() {
 fn in_cohort_0_the_fault_phase_runs_until_every_arrival_is_stored_and_acknowledged() {
     let last = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&last);
-    let check: super::TestCheck = Box::new(move |_, after, _| {
-        *hold(&sink, "last") = after.sources().get(&source(0)).cloned();
-        Tally::default()
-    });
+    let hooks = Hooks {
+        judgment: Some(Box::new(move |run, point, _| {
+            if let Point::Change { after, .. } = point
+                && !run.in_liveness()
+            {
+                *hold(&sink, "last") = after.sources().get(&source(0)).cloned();
+            }
+        })),
+        ..Hooks::default()
+    };
     assert_eq!(crate::seed::cohort(0), 0);
-    passed(&checked(0, check, None));
-    let log = hold(&last, "last").clone().expect("a snapshot of source 0");
+    let (report, _) = execute(pumps(2), CASE, 0, Oracle::On, hooks);
+    passed(&report);
+    let stop = report
+        .trace
+        .records()
+        .iter()
+        .filter(|d| d.kind == KIND_STOP);
+    assert_eq!(stop.count(), 1, "the faults stop once");
+    let log = hold(&last, "last")
+        .clone()
+        .expect("a fault-phase snapshot of source 0");
     assert_eq!(
         (log.pushed.len(), log.stored, log.acked),
         (8, 8, 8),
