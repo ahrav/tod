@@ -1,0 +1,14 @@
+# `tod-runner-child` joins the workspace; eight crates
+Area: Workspace
+
+This entry replaces "`tod-intake-spool` joins the workspace; six crates"
+(`67-tod-intake-spool-joins-the-workspace-six-crates.md`) on the crate count alone: the workspace holds eight
+crates, `tod`, `tod-blob-fs`, `tod-core`, `tod-intake-spool`, `tod-kernel`, `tod-runner-child`, `tod-sim` and
+`tod-store-sqlite`. `crates/tod-runner-child` joins the table of "Four crates, each with its layer" with layer
+`adapter`, `publish = false`, and the role "the child-process runner: each run's peer is a child process that
+exchanges frames with the host over two pipes, behind the `Runner` port". It depends on `tod-core` and
+`postcard` alone, with no feature and no dev-dependency. No crate depends on it, and the binary gains no feature
+and no manifest line for it, so no command of the binary starts a run (C3 of issue #72). The lock file gains
+the crate's own entry and no external crate. Its `src/` holds one port implementation, `impl Runner for
+ChildRunner`, forbids unsafe code, uses std threads and blocking pipes, holds no listener and reads no variable
+of its own environment. Every other line of the replaced entry stands.
