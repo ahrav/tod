@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
-    PendingSummary, Record, RecordKind, RecordStore, Transaction, Versioned,
+    PendingSummary, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
 };
 use tod_core::ports::runner::{
     FailedCall, InMemoryRunner, PeerMove, RunEnd, RunEvent, RunPoll, Runner, ScriptedPeer,
@@ -41,6 +42,7 @@ struct Fixture {
     clocked: Arc<Clocked>,
     runner: Arc<InMemoryRunner>,
     logged: Arc<Logged>,
+    blobs: Arc<PutLog>,
     destination: Arc<Scripted>,
     own: InMemoryPorts,
     worker: Worker,
@@ -80,6 +82,11 @@ impl Fixture {
         let mut ports = own.ports();
         ports.record_store = clocked.clone();
         ports.destination = destination.clone();
+        let blobs = Arc::new(PutLog {
+            inner: ports.blob_store.clone(),
+            puts: Mutex::new(vec![]),
+        });
+        ports.blob_store = blobs.clone();
         let runner = Arc::new(InMemoryRunner::default());
         let logged = Arc::new(Logged {
             inner: runner.clone(),
@@ -99,6 +106,7 @@ impl Fixture {
             clocked,
             runner,
             logged,
+            blobs,
             destination,
             own,
             worker,
@@ -262,6 +270,27 @@ impl Runner for Logged {
             "an armed stop panic"
         );
         self.inner.stop(run)
+    }
+}
+
+/// `puts` records attempted writes, including those that return `Err`.
+struct PutLog {
+    inner: Arc<dyn BlobStore>,
+    puts: Mutex<Vec<Vec<u8>>>,
+}
+
+impl BlobStore for PutLog {
+    fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        locked(&self.puts).push(bytes.to_vec());
+        self.inner.put(compartment, bytes)
+    }
+
+    fn get(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        self.inner.get(compartment, hash)
     }
 }
 
@@ -3222,6 +3251,64 @@ mod acceptance {
                     [],
                     "the worker stops no run: {dropped}"
                 );
+            }
+        }
+
+        #[test]
+        fn step_past_the_transaction_bound_stores_no_payload() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "step_past_the_transaction_bound_stores_no_payload");
+            let page = stream.between(4, 16);
+            // A continuing step of new effects alone commits its fence, one operation an effect and its task.
+            for count in [TRANSACTION_BOUND - 2, TRANSACTION_BOUND - 1] {
+                let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                let task = fx.task("many-effects");
+                let payloads: Vec<Vec<u8>> = (0..count)
+                    .map(|place| script::payload(seed, place))
+                    .collect();
+                let effects = payloads.iter().enumerate().map(|(place, payload)| {
+                    let kind = EffectKind::new(&format!("send-{place}")).unwrap();
+                    EffectRequest::new(kind, tracker(), payload.clone())
+                });
+                let step = tod_core::verbs::Step::new(
+                    vec![],
+                    vec![],
+                    effects.collect(),
+                    StepEnd::Continue,
+                );
+                let steps = vec![Step::Ask(RunRequest::CommitStep(step)), Step::Hang];
+                fx.play(seed, move |_| Role::once(steps.clone()));
+                fx.start();
+                let before = snapshot(fx.rig.observer());
+                assert_eq!(locked(&fx.blobs.puts).len(), 0, "a wake puts no payload");
+                let relayed = turn(fx.did(), RequestKind::CommitStep);
+                let blobs = fx.rig.ports.ports().blob_store;
+                let compartment = CompartmentId::of(fx.rig.scope);
+                let stored = payloads.iter().filter(|payload| {
+                    let held = blobs.get(compartment, &ContentHash::of(payload));
+                    held.unwrap().is_some()
+                });
+                let stored = stored.count();
+                let entry = IndexEntry::OperationTask(task);
+                let store = fx.rig.observer();
+                let operations = store.records_with(&entry, None, PageLimit::MAX);
+                let operations = operations.unwrap().len();
+                let puts = locked(&fx.blobs.puts).len();
+                if count + 2 > TRANSACTION_BOUND {
+                    assert_eq!(relayed.refused, Some(KernelError::TooLarge));
+                    assert_eq!(fx.reply(1), RunReply::Refused(RunRefusal::Invalid));
+                    assert_eq!(
+                        snapshot(fx.rig.observer()),
+                        before,
+                        "the refused step writes no record"
+                    );
+                    assert_eq!(puts, 0, "the refused step puts no payload");
+                    assert_eq!(stored, 0, "the blob store holds no payload of the step");
+                } else {
+                    assert_eq!(relayed.refused, None);
+                    assert_eq!(fx.reply(1), RunReply::Stepped);
+                    assert_eq!((puts, stored, operations), (count, count, count));
+                }
             }
         }
     }

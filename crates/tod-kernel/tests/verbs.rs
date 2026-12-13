@@ -5074,6 +5074,52 @@ fn a_payload_replacement_that_leaves_a_send_three_versions_is_sent() {
     }
 }
 
+/// `commit_step` validates all effects before storing any payload.
+#[test]
+fn a_step_whose_later_effect_is_refused_stores_no_payload_of_an_earlier_one() {
+    for below in [3, 4] {
+        let rig = Rig::new();
+        let lease = rig.leased_task("start");
+        let effect = |kind: &str, body: &[u8]| {
+            EffectRequest::new(EffectKind::new(kind).unwrap(), tracker(), body.to_vec())
+        };
+        let mut intents = ["comment", "label"].map(|kind| {
+            let intent = rig.kernel.request_effect(&lease, effect(kind, b"x"));
+            (intent.unwrap(), kind)
+        });
+        // A step's plan walks its effects in the order of their operation ids.
+        intents.sort_unstable();
+        let [(first, earlier), (last, later)] = intents;
+        let (store, _, kernel) = near_the_top(&rig, last, u64::MAX - below);
+        let (one, two) = (b"an earlier rewording", b"a later rewording");
+        let effects = vec![effect(later, two), effect(earlier, one)];
+        let step = Step::new(vec![], vec![], effects, StepEnd::Continue);
+        let before = snapshot(rig.observer());
+        let stepped = kernel.commit_step(&lease, step);
+        let blobs = rig.ports.ports().blob_store;
+        let stored = |body: &[u8]| {
+            let held = blobs.get(CompartmentId::of(rig.scope), &ContentHash::of(body));
+            held.unwrap().is_some()
+        };
+        if below == 3 {
+            assert_eq!(stepped, Err(KernelError::OutOfRange));
+            assert_eq!(
+                snapshot(rig.observer()),
+                before,
+                "the refused step writes no record"
+            );
+            assert!(!stored(one), "the earlier effect's payload stays unstored");
+            assert!(!stored(two), "the refused effect's payload stays unstored");
+        } else {
+            assert_eq!(stepped, Ok(()));
+            assert_eq!(rig.operation(first).payload_hash, ContentHash::of(one));
+            assert_eq!(rig.operation(last).payload_hash, ContentHash::of(two));
+            assert_eq!(store.version(), u64::MAX - 3);
+            assert!(stored(one) && stored(two), "a step that fits stores both");
+        }
+    }
+}
+
 #[test]
 fn a_state_only_answer_and_a_held_write_need_no_send_budget() {
     // A state-only answer writes nothing and stands at the largest version.
