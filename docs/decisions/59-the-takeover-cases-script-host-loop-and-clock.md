@@ -41,6 +41,21 @@ points that the tasks, ledger and gate specification (#52) and its unit U4 leave
   ruling on ticket 59 asks, and it settles a due wait by timeout where the listed completion is refused, as
   the ticket's host loop names. In these single-threaded runs neither answer has a cause, so each case counts
   both and asserts that no worker met either.
+- A holder whose lease a takeover claim replaced asks again for its effects, as the plan's entry for this
+  ticket asks. The killed worker's store handle refuses every commit, so the replaced holder is a fresh kernel
+  handle over the same records that carries the replaced lease: the fence judges the token, and a handle keeps
+  no fact between calls. Right after each takeover claim it calls `request_effect` under the replaced lease
+  for each effect whose operation is past `Intended`; each call is refused `LeaseLost` through the refusal
+  helper, and the same request under the claim's lease answers the derived id and writes nothing. Every sweep
+  whose script holds an effect reaches a `Dispatched` and a `Confirmed` operation this way, and the rows of
+  unsettled work reach a `Failed` and an `Unknown` one.
+- The cases also assert what the host loop rests on at each wake: `next_work` commits nothing through the
+  worker's handle; a timeout offered one millisecond before the deadline is refused `NotDue`; after a
+  reconcile that returned, no operation with a held write stays `Dispatched` or `Unknown`; a wake context
+  holds the goal version of the task's scope and gives its operations and waits in the order of decision 3;
+  `register_wait` answers the stored state of a wait it finds; and each held write carries the requested
+  payload and the receipt its operation stores. The reason: with a kernel planted wrong in any one of these
+  points, all three cases passed before the assertion stood.
 - No case of this file changes a task's goal. The base admits no change request: `propose_change` answers
   `NotBuilt`. A case that changes the goal in the middle of a step needs a path that admits such a change,
   which no unit of this increment builds.
