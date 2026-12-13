@@ -875,7 +875,25 @@ fn crowd(mint: &mut Mint, owner: TaskId, matches: usize) -> Vec<Record> {
     records
 }
 
-fn deep_cursors(records: &[Record], owner: TaskId, matches: usize) -> Vec<(IndexEntry, Key)> {
+fn keys_under(store: &dyn RecordStore, entry: &IndexEntry) -> Vec<Key> {
+    let mut keys: Vec<Key> = Vec::new();
+    loop {
+        let page = store
+            .records_with(entry, keys.last(), PageLimit::MAX)
+            .expect("a page answers");
+        if page.is_empty() {
+            return keys;
+        }
+        keys.extend(page.iter().map(|row| row.record().key()));
+    }
+}
+
+fn deep_cursors(
+    store: &dyn RecordStore,
+    records: &[Record],
+    owner: TaskId,
+    matches: usize,
+) -> Vec<(IndexEntry, Key)> {
     let entries = [
         IndexEntry::OperationTask(owner),
         IndexEntry::WaitTask(owner),
@@ -891,6 +909,13 @@ fn deep_cursors(records: &[Record], owner: TaskId, matches: usize) -> Vec<(Index
             .collect();
         keys.sort_unstable();
         assert_eq!(keys.len(), matches, "matching records for {entry:?}");
+        let walked = keys_under(store, &entry);
+        assert_eq!(
+            walked.len(),
+            matches,
+            "{entry:?} holds every crowded record"
+        );
+        assert_eq!(walked, keys, "the walk of {entry:?} holds each match once");
         let cursor = keys[keys.len() - TAIL - 1].clone();
         (entry, cursor)
     };
@@ -959,7 +984,7 @@ fn a_page_costs_alike_after_ten_times_the_matching_rows() {
             }
         }
         drop(store);
-        let entries = deep_cursors(&records, owner, matches);
+        let entries = deep_cursors(&memory, &records, owner, matches);
         let expected = crowded_reads(&memory, &entries, || {});
         assert_eq!(expected.len(), 14, "two pages of seven reads");
         assert!(
