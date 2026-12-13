@@ -2273,8 +2273,8 @@ mod directory_sync {
     /// descriptor the open returned.
     type Opened = (PathBuf, bool, bool, i32);
 
-    /// A descriptor that `create` synced, and whether `LAYOUT` and `.new-LAYOUT` stood then.
-    type Synced = (i32, bool, bool);
+    /// A descriptor that `create` synced, and whether the root, `LAYOUT` and `.new-LAYOUT` stood then.
+    type Synced = (i32, bool, bool, bool);
 
     /// Each path that `create` opened at `root`, with whether the root and the marker stood then and the
     /// descriptor the open returned, the marker standing under either name; each descriptor that `create`
@@ -2293,7 +2293,7 @@ mod directory_sync {
             let [public, private] = [MARKER, PRIVATE_MARKER].map(|name| root.join(name).exists());
             synced
                 .borrow_mut()
-                .push((handle.as_raw_fd(), public, private));
+                .push((handle.as_raw_fd(), root.is_dir(), public, private));
             handle.sync_all()
         };
         let store = FsBlobStore::make(root, Durability::Full, &open, &sync).expect("create");
@@ -2331,9 +2331,10 @@ mod directory_sync {
             );
             assert_eq!(
                 synced,
-                [(fds[0], false, false), (fds[1], true, false)],
-                "each sync takes its own open's descriptor: the parent's before any marker name stands, the \
-                 root's once the marker is published under LAYOUT and its private name is gone"
+                [(fds[0], true, false, false), (fds[1], true, true, false)],
+                "each sync takes its own open's descriptor: the parent's once the root stands and before any \
+                 marker name does, the root's once the marker is published under LAYOUT and its private name \
+                 is gone"
             );
             assert_eq!(kept, fds[1], "the store keeps the root's handle");
             dir.finish();
