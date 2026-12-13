@@ -220,8 +220,6 @@ mod tests {
         RunRefusal::Recover(ModelRecovery::Stop),
     ];
 
-    const PRESENCES: [Presence; 3] = [Presence::Unknown, Presence::Gone, Presence::Live];
-
     /// One reply of each kind but `Refused`, which the refusal loop wraps around each refusal.
     fn replies() -> Vec<RunReply> {
         let task = task();
@@ -375,7 +373,10 @@ mod tests {
             (ModelRecovery::Stop, 3),
         ] {
             pinned(&RunRefusal::Recover(recovery), &[7, number]);
-            pinned(&RunReply::Refused(RunRefusal::Recover(recovery)), &[8, 7, number]);
+            pinned(
+                &RunReply::Refused(RunRefusal::Recover(recovery)),
+                &[8, 7, number],
+            );
         }
         assert_eq!(
             variant_count::<RunReply>(),

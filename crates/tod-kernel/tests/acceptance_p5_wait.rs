@@ -545,7 +545,10 @@ mod acceptance {
             let fault = ModelError::new(ModelFault::Server, "an armed fault");
             world.rig.ports.model_access().fail_next(fault);
             let turn = world.relayed();
-            assert_eq!(turn.refused, None, "{route:?}: the fault is the call's outcome");
+            assert_eq!(
+                turn.refused, None,
+                "{route:?}: the fault is the call's outcome"
+            );
             let retry = RunRefusal::Recover(ModelRecovery::Retry);
             assert_eq!(world.reply(), RunReply::Refused(retry), "{route:?}");
             world
@@ -569,7 +572,11 @@ mod acceptance {
             assert_eq!(world.settled(), q1, "{route:?}: the fault charged its hold");
             world.quiet(&format!("{route:?}: an effect behind the faulted call"));
             world.quiet(&format!("{route:?}: the second call passes the rest"));
-            assert_eq!(world.rig.ports.model_access().calls().len(), 1, "one call sent");
+            assert_eq!(
+                world.rig.ports.model_access().calls().len(),
+                1,
+                "one call sent"
+            );
         }
 
         /// A reservation that the scope's cap refuses under the open wait starts read and plan.
@@ -580,14 +587,19 @@ mod acceptance {
             let effect = RunRequest::RequestEffect(world.effect("send"));
             world.start(vec![store, call, effect]);
             world.stored(route, named);
-            let mut scope = world.rig.scope_record(world.rig.scope, None, &[world.rig.scope]);
+            let mut scope = world
+                .rig
+                .scope_record(world.rig.scope, None, &[world.rig.scope]);
             scope.budget = Budget::capped_at(cost(0));
             world.rig.put(Record::Scope(scope));
             let turn = world.relayed();
             let refused = Some(KernelError::Denied(DenialKind::Budget));
             assert_eq!(turn.refused, refused, "{route:?}: the cap refuses the hold");
             assert_eq!(world.reply(), RunReply::Refused(RunRefusal::Denied));
-            assert!(world.rig.ports.model_access().calls().is_empty(), "no call sent");
+            assert!(
+                world.rig.ports.model_access().calls().is_empty(),
+                "no call sent"
+            );
             world.quiet(&format!("{route:?}: an effect behind the refused hold"));
         }
 

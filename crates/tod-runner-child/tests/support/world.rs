@@ -453,9 +453,9 @@ impl World {
         row.map(Versioned::into_record)
     }
 
-    /// The rows of `kind`, read through the observer handle.
     /// The lines of a checkpoint entry with each line's id left out: the kind word and the state name, in the
-    /// checkpoint's order, so two worlds that minted different ids compare equal.
+    /// checkpoint's order. Each contiguous run of closed wait lines sorts lexicographically; all other lines
+    /// retain their checkpoint positions. Checkpoints that differ only in line ids produce the same text.
     fn checkpoint_lines(&self, entry: &tod_core::records::TraceEntry) -> String {
         let tod_core::records::PayloadRef::Stored(hash) = entry.payload_ref else {
             return "a checkpoint held outside the blob store".to_owned();
@@ -473,7 +473,15 @@ impl World {
                 words.last().unwrap_or(&"")
             )
         });
-        lines.collect::<Vec<_>>().join("; ")
+        let mut lines: Vec<String> = lines.collect();
+        let closed = |line: &String| line.starts_with("wait ") && line != "wait Open";
+        let mut at = 0;
+        while at < lines.len() {
+            let end = at + lines[at..].iter().take_while(|line| closed(line)).count();
+            lines[at..end].sort_unstable();
+            at = end.max(at + 1);
+        }
+        lines.join("; ")
     }
 
     pub fn rows(&self, kind: RecordKind) -> Vec<Record> {
@@ -517,8 +525,8 @@ impl World {
     /// Pushes the arrival that each open wait of a `Waiting` task needs, once a wait: the tool's result through
     /// the sandbox's `finish`, and the question's answer under the wait's correlation id. The store's clock first
     /// moves `GAP_MS`, then past the lease expiry that each `Waiting` task keeps, so the task is claimable once
-    /// its waits settle. Returns the count of arrivals pushed.
-    pub fn deliver(&mut self) -> usize {
+    /// the task's waits settle.
+    pub fn deliver(&mut self) {
         let mut arrivals = Vec::new();
         for (_, task) in &self.tasks {
             if self.task(*task).state != TaskState::Waiting {
@@ -542,7 +550,7 @@ impl World {
             }
         }
         if arrivals.is_empty() {
-            return 0;
+            return;
         }
         self.observer().advance(GAP_MS);
         for (_, task) in &self.tasks {
@@ -552,12 +560,10 @@ impl World {
                     .set(Timestamp::from_millis(expiry.as_millis() + 1));
             }
         }
-        let pushed = arrivals.len();
         for (id, arrival) in arrivals {
             self.ports.intake().push(&self.source, arrival);
             self.delivered.insert(id);
         }
-        pushed
     }
 
     /// Moves the store's clock 1 ms past the lease expiry of `task`.
@@ -793,7 +799,7 @@ pub struct Wired {
     pub tally: Tally,
     /// The task of the latest claim, found by the fencing token the claim moved.
     pub current: Option<TaskId>,
-    tokens: BTreeMap<TaskId, String>,
+    tokens: BTreeMap<TaskId, tod_core::records::FencingToken>,
     /// The count of runs the runner accepted.
     pub starts: u64,
 }
@@ -827,7 +833,7 @@ impl Wired {
         let tokens = world
             .tasks
             .iter()
-            .map(|(_, task)| (*task, format!("{:?}", world.task(*task).fencing_token)))
+            .map(|(_, task)| (*task, world.task(*task).fencing_token))
             .collect();
         Self {
             world,
@@ -884,10 +890,10 @@ impl Wired {
     fn claimed(&mut self) -> Option<TaskId> {
         let mut moved = None;
         for (_, task) in &self.world.tasks {
-            let token = format!("{:?}", self.world.task(*task).fencing_token);
+            let token = self.world.task(*task).fencing_token;
             if self
                 .tokens
-                .insert(*task, token.clone())
+                .insert(*task, token)
                 .is_some_and(|old| old != token)
             {
                 moved = Some(*task);
@@ -932,6 +938,7 @@ impl Wired {
                     let task = wired.current.expect("a claimed task");
                     wired.world.expire(task);
                 }
+                PassKind::Ended(other) => panic!("a wrapped run ended {other:?}"),
                 _ => {}
             }
             wired.world.all_done()

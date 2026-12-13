@@ -8,6 +8,7 @@ mod world;
 
 mod acceptance {
     mod p5 {
+        use std::panic::AssertUnwindSafe;
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         use std::sync::{Arc, Mutex};
 
@@ -107,10 +108,11 @@ mod acceptance {
                                 wired.world.deliver();
                             }
                             EndCause::Finished => wired.world.mark_done(),
-                            _ => {
+                            EndCause::PeerGone | EndCause::AnswerFailed => {
                                 let task = wired.current.expect("a claimed task");
                                 wired.world.expire(task);
                             }
+                            other => panic!("a run of the sweep ended {other:?}"),
                         }
                     }
                     PassKind::Idle | PassKind::Quiet => {}
@@ -165,7 +167,9 @@ mod acceptance {
                 for site in 0..=unarmed_run.answers() {
                     let mut wired = Wired::new(World::new(seed, &labels), plain.clone());
                     let armed = launch(SWEEP, &world::kill_role(site), seed);
-                    let seen = play(&mut wired, Some((at, armed)), &plain);
+                    let played = AssertUnwindSafe(|| play(&mut wired, Some((at, armed)), &plain));
+                    let seen = std::panic::catch_unwind(played)
+                        .unwrap_or_else(|_| panic!("run {at} site {site} did not finish"));
                     starts += wired.starts;
                     most = most.max(wired.starts);
                     assert_eq!(

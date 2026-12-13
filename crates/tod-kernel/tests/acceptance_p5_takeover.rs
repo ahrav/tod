@@ -17,8 +17,8 @@ use tod_core::ports::runner::{FailedCall, InMemoryRunner, PeerMove, RunEvent, Sc
 use tod_core::ports::sandbox::{COMMAND_V1, Presence, Submission, Submitted};
 use tod_core::records::{
     Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EffectKind, EventId,
-    InstructionVersion, Key, ModelVersion, PayloadRef, ScopeId, Serves, SourceId, Spend, Task, TaskId,
-    TaskState, Timestamp, Wait, WaitState, WorkerId,
+    InstructionVersion, Key, ModelVersion, PayloadRef, ScopeId, Serves, SourceId, Spend, Task,
+    TaskId, TaskState, Timestamp, Wait, WaitState, WorkerId,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::trace::TraceLabel;
@@ -771,14 +771,20 @@ fn model_refused_leg(seed: u64, delivery_fails: bool) {
     assert_eq!(hand.did(), PassKind::Ended(ended));
     assert_eq!(stand_in.calls().len(), 1, "the refused call was sent once");
     let outputs = outputs(&world, task);
-    assert_eq!(outputs.len(), 1, "the refused answer is stored as the turn's output");
+    assert_eq!(
+        outputs.len(),
+        1,
+        "the refused answer is stored as the turn's output"
+    );
     if delivery_fails {
         assert_eq!(hand.reply(1), None, "the failed delivery left no answer");
     } else {
         let reply = Some(RunReply::Model(outputs[0].clone()));
         assert_eq!(hand.reply(1), reply, "the runner had the stored output");
         let log = hand.log();
-        let answered = log.iter().position(|e| matches!(e, RunEvent::Answered(1, _)));
+        let answered = log
+            .iter()
+            .position(|e| matches!(e, RunEvent::Answered(1, _)));
         let stopped = log.iter().position(|e| *e == RunEvent::Stopped);
         assert!(answered < stopped, "the answer precedes the stop");
     }
@@ -820,7 +826,11 @@ fn lost_outputs_leg(seed: u64) {
     assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
     let answer = hand.answered(u64::from(faults) + 1);
     assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
-    assert_eq!(stand_in.calls().len(), faults as usize + 1, "every call was sent");
+    assert_eq!(
+        stand_in.calls().len(),
+        faults as usize + 1,
+        "every call was sent"
+    );
 }
 
 /// The payloads of the task's stored model outputs.
@@ -835,7 +845,12 @@ fn outputs(world: &World, task: TaskId) -> Vec<Vec<u8>> {
                 let PayloadRef::Stored(hash) = entry.payload_ref else {
                     panic!("an output is stored");
                 };
-                Some(blobs.get(entry.compartment, &hash).unwrap().expect("its payload"))
+                Some(
+                    blobs
+                        .get(entry.compartment, &hash)
+                        .unwrap()
+                        .expect("its payload"),
+                )
             }
             _ => None,
         })
@@ -1065,7 +1080,11 @@ mod acceptance {
             }
             asks.extend([read(none, 0), read(none, max)]);
             asks.push(Ask::Fixed(RunRequest::RunTool(input.clone())));
-            asks.extend([Ask::Own { from: 0, max: 0 }, read(none, 0), Ask::Own { from, max }]);
+            asks.extend([
+                Ask::Own { from: 0, max: 0 },
+                read(none, 0),
+                Ask::Own { from, max },
+            ]);
             asks.extend([Ask::Own { from: 0, max: 0 }, Ask::Own { from, max }]);
             let mut hand = world.plain(64);
             hand.play_with(move |_| {
@@ -1110,7 +1129,11 @@ mod acceptance {
             let listed = turn(hand.did(), RequestKind::JobRead).refused;
             assert_eq!(listed, Some(KernelError::NotFound(Key::Wait(none))));
             let invalid = RunReply::Refused(RunRefusal::Invalid);
-            assert_eq!(hand.answered(seq), invalid, "an unlisted id beside a listed job");
+            assert_eq!(
+                hand.answered(seq),
+                invalid,
+                "an unlisted id beside a listed job"
+            );
             seq += 1;
             assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
             let start = usize::try_from(from).unwrap();
