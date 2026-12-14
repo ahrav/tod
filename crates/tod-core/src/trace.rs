@@ -22,16 +22,15 @@ pub const MANIFEST_FORMAT: u64 = 1;
 /// [`MANIFEST_FORMAT`] in the same commit, and a reader of the earlier format refuses the new manifests as newer.
 pub const MAX_MANIFEST_LEN: usize = 1 << 20;
 
-/// The five kind labels the kernel names. Of them the trace methods act on `request` alone: a rebuild reads only
-/// an entry of that kind, and `Kernel::record_model_request` writes it. `Kernel::record_trace` takes any valid
-/// `TraceKind`, and an entry of any kind can be a part of a request. A run's model path writes its entries under
-/// these labels at the ids [`run_entry_id`] derives.
+/// Each label has a stable string representation in the digest computed by [`run_entry_id`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceLabel {
     /// A model request, whose payload is a manifest.
     Request,
     /// A model's output.
     Output,
+    /// A model output whose successor input committed first.
+    LateOutput,
     /// A checkpoint. The step's checkpoint entry carries this label through the fenced step commit; a host can
     /// also record a checkpoint of its own through `Kernel::record_trace`, and `Kernel::begin_run` records a
     /// run's checkpoint at position 0.
@@ -48,6 +47,7 @@ impl TraceLabel {
         match self {
             Self::Request => "request",
             Self::Output => "output",
+            Self::LateOutput => "late-output",
             Self::Checkpoint => "checkpoint",
             Self::Input => "input",
             Self::Fault => "fault",
@@ -78,17 +78,17 @@ const RUN_ENTRY_ENCODING: u8 = 1;
 /// Never: six bytes of milliseconds lie inside the 48-bit time range of an id.
 #[must_use]
 pub fn run_entry_id(run: RunId, label: TraceLabel, position: u64) -> TraceId {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&[RUN_ENTRY_ENCODING]);
-    let mut field = |bytes: &[u8]| {
-        hasher.update(&(bytes.len() as u64).to_le_bytes());
-        hasher.update(bytes);
-    };
     let run = run.to_bytes();
-    field(label.as_str().as_bytes());
-    field(&run);
-    field(&position.to_le_bytes());
-    let digest = hasher.finalize();
+    let mut frame = [0; 1 + 3 * 8 + TraceKind::MAX_LEN + 16 + 8];
+    frame[0] = RUN_ENTRY_ENCODING;
+    let mut end = 1;
+    for field in [label.as_str().as_bytes(), &run, &position.to_le_bytes()] {
+        frame[end..end + 8].copy_from_slice(&(field.len() as u64).to_le_bytes());
+        end += 8;
+        frame[end..end + field.len()].copy_from_slice(field);
+        end += field.len();
+    }
+    let digest = blake3::hash(&frame[..end]);
     let mut head = [0; 16];
     head.copy_from_slice(&digest.as_bytes()[..16]);
     let mut millis = [0; 8];

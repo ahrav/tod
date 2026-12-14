@@ -21,8 +21,8 @@ use tod_core::records::{
     WorkerId,
 };
 use tod_core::verbs::{
-    ChangeRequest, EffectRequest, LEASE_TERM_MS, Lease, ModelPolicy, Question, SettleOutcome,
-    Settlement, Step, StepEnd, ToolRequest,
+    ChangeRequest, EffectRequest, LEASE_TERM_MS, Lease, ModelOutcome, ModelPolicy, Question,
+    SettleOutcome, Settlement, Step, StepEnd, ToolRequest,
 };
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
@@ -318,9 +318,15 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
     let rules = InstructionVersion::new("rules-1").unwrap();
     let policy = ModelPolicy::new(model, rules, b"the host's rules".to_vec(), 8);
     let no_limit = Cost::from_billionths(u64::MAX);
-    let _ = sweep.run("model_call", || {
+    let sends = rig.ports.model_access().calls().len();
+    let outcome = sweep.run("model_call", || {
         kernel.model_call(&lease, run, &policy, b"a turn", no_limit)
     });
+    assert!(
+        matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(rig.ports.model_access().calls().len(), sends + 1);
     let correlation = rig.correlation();
     let wait = wait_on(correlation, rig.at().as_millis() + 50_000);
     let _ = sweep.run("register_wait", || kernel.register_wait(&lease, wait));

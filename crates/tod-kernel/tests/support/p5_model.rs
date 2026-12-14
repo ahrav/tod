@@ -110,16 +110,31 @@ pub type Quote = (ModelVersion, u64, u32, Cost);
 pub struct Quotes {
     inner: Arc<dyn ModelAccess>,
     seen: Mutex<Vec<Quote>>,
+    answer: Mutex<Option<ModelAnswer>>,
+    next_cost: Mutex<Option<Cost>>,
 }
 
 impl Quotes {
     pub fn over(inner: Arc<dyn ModelAccess>) -> Arc<Self> {
         let seen = Mutex::new(Vec::new());
-        Arc::new(Self { inner, seen })
+        Arc::new(Self {
+            inner,
+            seen,
+            answer: Mutex::default(),
+            next_cost: Mutex::default(),
+        })
     }
 
     pub fn seen(&self) -> Vec<Quote> {
         locked(&self.seen).clone()
+    }
+
+    pub fn last_answer(&self) -> ModelAnswer {
+        locked(&self.answer).clone().expect("the adapter answered")
+    }
+
+    pub fn price_next_answer(&self, cost: Cost) {
+        *locked(&self.next_cost) = Some(cost);
     }
 }
 
@@ -139,7 +154,15 @@ impl ModelAccess for Quotes {
         correlation: CorrelationId,
         request: &ModelRequest<'_>,
     ) -> Result<ModelAnswer, ModelError> {
-        self.inner.call(correlation, request)
+        let result = self.inner.call(correlation, request).map(|mut answer| {
+            if let Some(cost) = locked(&self.next_cost).take() {
+                assert!(cost <= answer.cost);
+                answer.cost = cost;
+            }
+            answer
+        });
+        *locked(&self.answer) = result.as_ref().ok().cloned();
+        result
     }
 }
 
@@ -175,6 +198,7 @@ pub struct LostReply<S> {
     armed: Mutex<bool>,
     lost: Mutex<usize>,
     get_fault: Mutex<Option<(Key, PortError)>>,
+    applied: Mutex<Option<Vec<Transaction>>>,
 }
 
 impl<S: RecordStore> LostReply<S> {
@@ -186,11 +210,20 @@ impl<S: RecordStore> LostReply<S> {
             armed,
             lost,
             get_fault,
+            applied: Mutex::default(),
         })
     }
 
     pub fn lose_next(&self) {
         *locked(&self.armed) = true;
+    }
+
+    pub fn record_applied(&self) {
+        *locked(&self.applied) = Some(Vec::new());
+    }
+
+    pub fn take_applied(&self) -> Vec<Transaction> {
+        locked(&self.applied).take().expect("recording is enabled")
     }
 
     pub fn refuse_get_of(&self, key: Key, error: PortError) {
@@ -274,7 +307,11 @@ impl<S: RecordStore> RecordStore for LostReply<S> {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        let copy = locked(&self.applied).is_some().then(|| transaction.clone());
         self.inner.commit(transaction)?;
+        if let Some(copy) = copy {
+            locked(&self.applied).as_mut().unwrap().push(copy);
+        }
         if std::mem::take(&mut *locked(&self.armed)) {
             *locked(&self.lost) += 1;
             return Err(CommitError::Unavailable);

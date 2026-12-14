@@ -59,6 +59,7 @@ mod trace {
             let labels = [
                 TraceLabel::Request,
                 TraceLabel::Output,
+                TraceLabel::LateOutput,
                 TraceLabel::Checkpoint,
                 TraceLabel::Input,
                 TraceLabel::Fault,
@@ -71,8 +72,8 @@ mod trace {
             ids.dedup();
             assert_eq!(
                 ids.len(),
-                20,
-                "five labels at four positions give twenty ids"
+                labels.len() * 4,
+                "each label and position has its own id"
             );
         }
     }

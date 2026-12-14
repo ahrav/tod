@@ -1,0 +1,15 @@
+# Store late answers outside prompt history
+Area: Kernel verbs
+
+This replaces the late-output refusal in `80-model-call-is-the-one-path-to-a-model-reserved-before-and-se.md`
+and extends the labels in `80-two-run-labels-and-a-run-s-derived-entry-id.md`. Once the next input commits,
+adding the preceding answer to history would change a prefix the next turn already chose. Refusing that answer
+also loses the trace of what the model returned, even though the turn settles its cost.
+
+When the next input wins the output guard, the kernel records the answer under `late-output` at the original
+turn's position. The write requires both the ordinary output and the late-output key to be absent. The entry
+holds the answer bytes, cost and serving model in the same context as an ordinary output. A reader can recover
+it by derived id. Ordinary history still looks up only `output` for preceding answers and performs no extra reads.
+
+A successful late write returns the answer. A taken output key or a failed write still returns a trace error.
+The turn sends once and attempts settlement once, including when the late write fails.

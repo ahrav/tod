@@ -10,7 +10,7 @@ use tod_core::ports::model_access::{
     StopReason,
 };
 use tod_core::ports::record_store::{
-    CommitError, Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction,
+    CommitError, Expect, InMemoryRecordStore, Record, RecordStore, Transaction,
 };
 use tod_core::ports::sandbox::Presence;
 use tod_core::ports::secrets::{InMemorySecrets, Secret, Secrets};
@@ -668,7 +668,9 @@ mod acceptance {
                     } => {
                         assert_ne!(at, fault_at, "the placed fault fired at its turn");
                         let stored = output.expect("the output entry stands");
-                        assert_eq!(case.payload(&stored), answer);
+                        let adapter = handle.quotes.last_answer();
+                        assert_eq!(answer, adapter.output);
+                        assert_eq!(case.payload(&stored), adapter.output);
                         // The stand-in's answer holds 32 bytes, and a lower output limit cuts it.
                         let want = if case.policy.max_output < 32 {
                             StopReason::OutputLimit
@@ -677,7 +679,7 @@ mod acceptance {
                         };
                         assert_eq!(stop, want, "turn {at} returns the port's stop reason");
                         assert_eq!(faulted, None);
-                        prefix.extend_from_slice(&answer);
+                        prefix.extend_from_slice(&adapter.output);
                     }
                     ModelOutcome::Faulted { recovery, .. } => {
                         assert_eq!((at, recovery), (fault_at, fault.recovery()));
@@ -852,10 +854,17 @@ mod acceptance {
             assert_eq!(quoted(0), over, "the over-limit turn's quote");
             let seen = Arc::new(Mutex::new(Vec::new()));
             let (kept, store) = (seen.clone(), rig.worker_store());
+            let reader = case.handle();
+            let reader = Arc::downgrade(&reader.worker.kernel);
             let stand_in = Arc::downgrade(case.stand_in());
             let scope = case.scope;
             case.stand_in().on_call(Box::new(move || {
                 let sent = stand_in.upgrade().unwrap().calls().pop().unwrap();
+                let position = kept.lock().unwrap().len() as u64;
+                let request = run_entry_id(run, TraceLabel::Request, position);
+                let prompt = reader.upgrade().unwrap().rebuild_prompt(request).unwrap();
+                assert_eq!(prompt.bytes(), sent.prompt);
+                assert_eq!(prompt.breakpoint_offsets(), sent.breakpoints);
                 let row = store.get(&tod_core::records::Key::Spend(scope)).unwrap();
                 let Some(Record::Spend(spend)) = row.map(|row| row.into_record()) else {
                     panic!("the spend row stands inside the call")
@@ -871,6 +880,10 @@ mod acceptance {
                     cached: Some(cached),
                 };
                 case.stand_in().shape_next(shape);
+                let discounted = Cost::from_billionths(1);
+                if at == refused_at {
+                    handle.quotes.price_next_answer(discounted);
+                }
                 let version = spend_of(rig, case.scope).map_or(0, |(_, version)| version);
                 let limit = if at == 0 { first } else { NO_LIMIT };
                 let (put, minted) = (handle.blobs.puts().len(), handle.draws.drawn());
@@ -885,7 +898,9 @@ mod acceptance {
                     "turn {at} mints one id, its hold's"
                 );
                 let ModelOutcome::Answered {
-                    stop: got, charge, ..
+                    output: returned,
+                    stop: got,
+                    charge,
                 } = outcome
                 else {
                     panic!("turn {at} is answered: {outcome:?}")
@@ -921,16 +936,22 @@ mod acceptance {
                     "turn {at} puts no copy of its whole request"
                 );
                 let output = case.payload(&case.entry(TraceLabel::Output, position).unwrap());
-                assert_eq!(
-                    charge,
-                    price(sent.prompt.len(), output.len()),
-                    "turn {at} charges the answer's cost"
-                );
+                let adapter = handle.quotes.last_answer();
+                assert_eq!(returned, adapter.output);
+                assert_eq!(output, adapter.output);
+                let byte_price = price(sent.prompt.len(), adapter.output.len());
+                if at == refused_at {
+                    assert_ne!(discounted, byte_price);
+                    assert_eq!(adapter.cost, discounted);
+                } else {
+                    assert_eq!(adapter.cost, byte_price);
+                }
+                assert_eq!(charge, adapter.cost, "turn {at} charges the adapter price");
                 assert!(
                     charge < case.quote(sent.prompt.len()),
                     "the answer's cost is below its hold"
                 );
-                settled += charge.billionths();
+                settled += adapter.cost.billionths();
                 let spend = case.spend();
                 assert_eq!(
                     (spend.holds.len(), spend.settled.billionths()),
@@ -978,14 +999,19 @@ mod acceptance {
             let racer = case.handle();
             let (kernel, raced_lease) = (racer.worker.kernel.clone(), lease.clone());
             let (run, raced_policy, append) = (case.run, case.policy.clone(), winner.clone());
+            let winner_store = rig.worker_store();
+            let output_key = Key::TraceEntry(run_entry_id(run, TraceLabel::Output, position));
+            let raced_key = output_key.clone();
             let raced = Arc::new(Mutex::new(Vec::new()));
             let ran = raced.clone();
             before_commit(&handle.worker.store, INPUT_COMMIT, move || {
                 let outcome =
                     kernel.model_call(&raced_lease, run, &raced_policy, &append, NO_LIMIT);
-                let charge = outcome.as_ref().map(charge_of);
-                assert!(charge.is_ok(), "the racing turn is answered: {outcome:?}");
-                ran.lock().unwrap().extend(charge);
+                let Ok(ModelOutcome::Answered { charge, output, .. }) = outcome else {
+                    panic!("the racing turn is answered: {outcome:?}")
+                };
+                let row = winner_store.get(&raced_key).unwrap().unwrap();
+                ran.lock().unwrap().push((charge, output, row));
             });
             let (row, version) = spend_of(rig, case.scope).unwrap();
             let logged = case.stand_in().calls().len();
@@ -1006,7 +1032,8 @@ mod acceptance {
                 logged + 1,
                 "the lost turn sent nothing"
             );
-            let settled = row.settled.billionths() + raced[0].billionths();
+            let (charge, output, winner_row) = &raced[0];
+            let settled = row.settled.billionths() + charge.billionths();
             let rule = "settled rose by the racing turn's charge alone";
             assert_eq!(case.spend().settled.billionths(), settled, "{rule}");
             let (spend, now) = spend_of(rig, case.scope).unwrap();
@@ -1033,7 +1060,12 @@ mod acceptance {
             );
             case.stores(position, &[]);
             assert!(bytes.ends_with(&winner) && !bytes.ends_with(&lost));
-            assert!(case.entry(TraceLabel::Output, position).is_some());
+            assert_eq!(&rig.row(&output_key), winner_row);
+            assert_eq!(output, &racer.quotes.last_answer().output);
+            assert_eq!(
+                case.payload(&case.entry(TraceLabel::Output, position).unwrap()),
+                *output
+            );
             assert_eq!(case.entry(TraceLabel::Input, position + 1), None);
 
             // An output limit below the stand-in's 32-byte answer cuts it.
@@ -1176,37 +1208,109 @@ mod acceptance {
 
             let revoked = Case::new(case.policy.clone(), ROOMY);
             let rig = &revoked.rig;
+            let parent = new_scope(rig, &revoked.observer, ROOMY);
+            let (mut ancestor, _) = p5::scope_of(rig, parent);
+            ancestor.authority = ancestor.authority.with_read(revoked.compartment());
+            rig.put(Record::Scope(ancestor.clone()));
+            let (mut child, version) = p5::scope_of(rig, revoked.scope);
+            child.parent = Some(parent);
+            let roomy = child.budget.cap();
+            rig.put(Record::Scope(child.clone()));
+            revoked.observer.cap(revoked.scope, version + 1, roomy);
             let handle = revoked.handle();
             let lease = handle.worker.lease(rig, revoked.scope);
             handle.kernel().begin_run(&lease, revoked.run, &[]).unwrap();
+            handle.replies.record_applied();
             handle.call(&revoked, &lease, &appends[0]).unwrap();
-            let (granted, version) = p5::scope_of(rig, revoked.scope);
-            let mut bare = granted.clone();
-            bare.authority = tod_core::records::Authority::empty();
-            rig.put(Record::Scope(bare));
-            let roomy = Cost::from_billionths(ROOMY);
-            revoked.observer.cap(revoked.scope, version + 1, roomy);
-            let (kernel, caller) = (handle.kernel(), handle.records());
-            let destination = &handle.worker.destination;
-            let denied = KernelError::Denied(DenialKind::Read);
-            let policy = &revoked.policy;
-            let minted = handle.draws.drawn();
-            assert_refused(rig.observer(), caller, destination, denied.clone(), || {
-                kernel.model_call(&lease, revoked.run, policy, &appends[0], NO_LIMIT)
-            });
-            assert_refused(rig.observer(), caller, destination, denied, || {
-                kernel.begin_run(&lease, revoked.run, &[])
-            });
-            assert_eq!(handle.draws.drawn(), minted, "a denied read mints no id");
-            assert_eq!(
-                revoked.stand_in().calls().len(),
-                1,
-                "a revoked read sends nothing"
+            let applied = handle.replies.take_applied();
+            assert_eq!(applied.len(), 5);
+            for (commit, label) in [
+                (INPUT_COMMIT, TraceLabel::Input),
+                (REQUEST_COMMIT, TraceLabel::Request),
+            ] {
+                use tod_core::ports::record_store::Guard;
+                let tx = &applied[commit - 1];
+                assert_eq!(
+                    tx.puts()[0].key(),
+                    Key::TraceEntry(run_entry_id(revoked.run, label, 0))
+                );
+                assert!(
+                    tx.guards().contains(&Guard::Fence(lease.task, lease.token)),
+                    "{label:?} admission needs the lease fence"
+                );
+                for key in [
+                    Key::Task(lease.task),
+                    Key::Scope(revoked.scope),
+                    Key::Scope(parent),
+                ] {
+                    let version = rig.row(&key).version();
+                    assert!(
+                        tx.guards()
+                            .contains(&Guard::Check(key, Expect::Version(version)))
+                    );
+                }
+            }
+            // A new version with identical authority still invalidates the collected snapshot.
+            handle.worker.hooked().after_get(
+                Key::Scope(revoked.scope),
+                peer_put(rig, Record::Scope(child.clone())),
             );
-            rig.put(Record::Scope(granted));
+            let quotes = handle.quotes.seen().len();
+            assert_eq!(
+                handle
+                    .kernel()
+                    .model_call(&lease, revoked.run, &revoked.policy, b"", NOTHING),
+                Err(KernelError::Contended),
+            );
+            assert_eq!(handle.quotes.seen().len(), quotes);
             revoked.observer.cap(revoked.scope, version + 2, roomy);
+            for granted in [&ancestor, &child] {
+                let mut bare = granted.clone();
+                bare.authority = tod_core::records::Authority::empty();
+                rig.put(Record::Scope(bare));
+                let (kernel, caller) = (handle.kernel(), handle.records());
+                let destination = &handle.worker.destination;
+                let denied = KernelError::Denied(DenialKind::Read);
+                let policy = &revoked.policy;
+                let minted = handle.draws.drawn();
+                let puts = handle.blobs.puts().len();
+                assert_refused(rig.observer(), caller, destination, denied.clone(), || {
+                    kernel.model_call(&lease, revoked.run, policy, &appends[0], NO_LIMIT)
+                });
+                assert_refused(rig.observer(), caller, destination, denied, || {
+                    kernel.begin_run(&lease, revoked.run, &[])
+                });
+                assert_eq!(handle.draws.drawn(), minted, "a denied read mints no id");
+                assert_eq!(handle.blobs.puts().len(), puts);
+                assert_eq!(handle.quotes.seen().len(), quotes);
+                assert_eq!(
+                    revoked.stand_in().calls().len(),
+                    1,
+                    "a revoked read sends nothing"
+                );
+                rig.put(Record::Scope(granted.clone()));
+            }
+            revoked.observer.cap(revoked.scope, version + 4, roomy);
+            for commit in [INPUT_COMMIT, REQUEST_COMMIT] {
+                before_commit(
+                    &handle.worker.store,
+                    commit,
+                    peer_put(rig, Record::Scope(ancestor.clone())),
+                );
+                assert_eq!(
+                    handle.call(&revoked, &lease, b""),
+                    Err(KernelError::Contended)
+                );
+                assert!(revoked.spend().holds.is_empty());
+                assert!(revoked.entry(TraceLabel::Request, 1).is_none());
+                assert_eq!(
+                    revoked.entry(TraceLabel::Input, 1).is_some(),
+                    commit == REQUEST_COMMIT
+                );
+                assert_eq!(revoked.stand_in().calls().len(), 1);
+            }
             handle.call(&revoked, &lease, &appends[0]).unwrap();
-            let (bytes, _) = revoked.rebuilt(1);
+            let (bytes, _) = revoked.rebuilt(2);
             assert!(
                 bytes.starts_with(&revoked.rebuilt(0).0),
                 "the run goes on with its prefix"
@@ -1363,8 +1467,8 @@ mod acceptance {
             );
             assert_eq!(
                 hooked.reads(&key),
-                reads + 3,
-                "the verb and each of the two plans read the task"
+                reads + 4,
+                "the authority snapshot reads the task twice and each reservation plan reads it once"
             );
             assert!(
                 spend_of(rig, retried.scope).is_none(),
@@ -1559,6 +1663,7 @@ mod acceptance {
                 let (logged, puts) = (case.stand_in().calls().len(), first.blobs.puts().len());
                 rig.observer().advance(1 + kill);
                 let reserved_at = rig.observer().now().unwrap();
+                let before = (kill == 1).then(|| snapshot(rig.observer()));
                 first
                     .records()
                     .kill_after(first.records().commits() + kill - 1);
@@ -1566,13 +1671,27 @@ mod acceptance {
                 assert!(first.records().killed(), "kill {kill} refused a commit");
                 let unknown = kind_alone(PortErrorKind::OutcomeUnknown);
                 match kill {
-                    1 => assert_eq!(answer, Err(KernelError::Unavailable)),
+                    1 => {
+                        assert_eq!(answer, Err(KernelError::Unavailable));
+                        assert_eq!(snapshot(rig.observer()), before.unwrap());
+                        assert_eq!(first.blobs.puts().len(), puts);
+                    }
                     2..=4 => assert_eq!(answer, Err(unknown), "kill {kill}"),
-                    _ => assert_eq!(
-                        answer.as_ref().map(charge_of),
-                        Ok(hold),
-                        "kill 5 charges the hold"
-                    ),
+                    _ => {
+                        let adapter = first.quotes.last_answer();
+                        assert_eq!(
+                            case.payload(&case.entry(TraceLabel::Output, p).unwrap()),
+                            adapter.output
+                        );
+                        assert_eq!(
+                            answer,
+                            Ok(ModelOutcome::Answered {
+                                output: adapter.output,
+                                stop: adapter.stop,
+                                charge: hold,
+                            })
+                        );
+                    }
                 }
                 let holds = spend_of(rig, case.scope).map_or_else(Vec::new, |(row, _)| row.holds);
                 let stood =
@@ -1700,6 +1819,11 @@ mod acceptance {
             let (first, second) = (late.handle(), late.handle());
             let lease = first.worker.lease(&late.rig, late.scope);
             first.kernel().begin_run(&lease, late.run, &[]).unwrap();
+            let served = ModelVersion::new("late-server").unwrap();
+            late.stand_in().shape_next(AnswerShape {
+                served_by: Some(served.clone()),
+                ..Default::default()
+            });
             let (racer, raced_lease, run) = (second.worker.kernel.clone(), lease.clone(), late.run);
             let (raced_policy, successor) = (late.policy.clone(), plans_successor.clone());
             before_commit(&first.worker.store, 4, move || {
@@ -1708,13 +1832,14 @@ mod acceptance {
                 assert!(outcome.is_ok(), "the next turn is served: {outcome:?}");
             });
             let answer = first.call(&late, &lease, &plans_killed);
-            let refused = kind_alone(PortErrorKind::Refused);
-            assert_eq!(answer, Err(refused), "the late output meets the next input");
+            let Ok(ModelOutcome::Answered { output, charge, .. }) = answer else {
+                panic!("the late answer remains available: {answer:?}")
+            };
             assert_eq!(late.stand_in().calls().len(), 2, "each turn sent once");
             assert_eq!(
                 late.entry(TraceLabel::Output, 0),
                 None,
-                "the late output stands nowhere"
+                "the late output stays outside the prefix"
             );
             assert!(
                 late.spend().holds.is_empty(),
@@ -1730,6 +1855,11 @@ mod acceptance {
             let calls = late.stand_in().calls();
             let most = late.policy.max_output.min(32) as usize;
             let costs = [0, 1].map(|at| price(calls[at].prompt.len(), most).billionths());
+            assert_eq!(charge.billionths(), costs[0]);
+            assert_eq!(output.len(), most);
+            late.holds(TraceLabel::LateOutput, 0, lease.task, charge, &served);
+            let recorded = late.entry(TraceLabel::LateOutput, 0).unwrap();
+            assert_eq!(late.payload(&recorded), output);
             let spend = late.spend();
             assert_eq!(
                 (spend.holds.len(), spend.settled.billionths()),
@@ -1863,13 +1993,20 @@ mod acceptance {
                 own.spend().holds.is_empty(),
                 "the sent turn settled by its outcome"
             );
+        }
 
-            for row in ["operation", "wait"] {
+        #[test]
+        fn checkpoint_rejects_rows_from_another_compartment() {
+            let policy = policy(&mut stream(
+                "checkpoint_rejects_rows_from_another_compartment",
+            ));
+            for row in ["operation", "wait", "pending event"] {
                 let mixed = Case::new(policy.clone(), ROOMY);
                 let handle = mixed.handle();
                 let lease = handle.worker.lease(&mixed.rig, mixed.scope);
                 let elsewhere = CompartmentId::of(new_scope(&mixed.rig, &mixed.observer, ROOMY));
                 let at = mixed.rig.at();
+                let mut event_key = None;
                 if row == "operation" {
                     let (kind, to) = (EffectKind::new("elsewhere").unwrap(), tracker());
                     let id = OperationId::derive(elsewhere, lease.task, Serves::Goal, &kind, &to);
@@ -1877,7 +2014,7 @@ mod acceptance {
                     let operation =
                         Operation::new(id, lease.task, hash, to, mixed.scope, elsewhere, at);
                     mixed.rig.put(Record::Operation(operation));
-                } else {
+                } else if row == "wait" {
                     let correlation = mixed.rig.correlation();
                     let request = wait_on(correlation, at.as_millis() + 60_000);
                     let wait = Wait::new(
@@ -1891,7 +2028,17 @@ mod acceptance {
                         at,
                     );
                     mixed.rig.put(Record::Wait(wait));
+                } else {
+                    let id = mixed.pending_event(lease.task, "compartment check");
+                    let key = Key::Event(id);
+                    let Record::Event(mut event) = mixed.rig.row(&key).into_record() else {
+                        unreachable!("an event under an event key")
+                    };
+                    event.compartment = elsewhere;
+                    mixed.rig.put(Record::Event(event));
+                    event_key = Some(key);
                 }
+                let puts = handle.blobs.puts().len();
                 let begun = handle.kernel().begin_run(&lease, mixed.run, &[]);
                 assert_eq!(
                     begun,
@@ -1899,6 +2046,10 @@ mod acceptance {
                     "the task's {row} of another compartment"
                 );
                 assert_eq!(mixed.entry(TraceLabel::Checkpoint, 0), None);
+                assert_eq!(handle.blobs.puts().len(), puts);
+                if let Some(key) = event_key {
+                    assert_eq!(handle.worker.hooked().reads(&key), 0);
+                }
             }
         }
 
@@ -2326,9 +2477,15 @@ mod acceptance {
             let caller = handle.records();
             let destination = &handle.worker.destination;
             let denied = KernelError::Denied(DenialKind::Budget);
+            let puts = handle.blobs.puts().len();
             assert_refused(rig.observer(), caller, destination, denied, || {
                 handle.call(&case, &lease, &second_append)
             });
+            assert_eq!(
+                handle.blobs.puts().len(),
+                puts,
+                "the repeat denial puts no blob"
+            );
             assert!(
                 case.stand_in().calls().is_empty(),
                 "the second refusal sends nothing"
@@ -2380,6 +2537,7 @@ mod acceptance {
                 "the canary is set"
             );
             let handle = case.handle();
+            handle.replies.record_applied();
             let lease = handle.worker.lease(rig, case.scope);
             handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
             for (at, append) in appends.iter().enumerate() {
@@ -2410,18 +2568,25 @@ mod acceptance {
             for bytes in handle.blobs.puts() {
                 assert!(!found(&bytes), "a put blob holds the canary");
             }
-            for kind in RecordKind::ALL {
-                for row in rig.observer().scan(kind).unwrap() {
-                    let record = row.into_record();
-                    assert!(
-                        !found(&encode(&record).unwrap()),
-                        "a stored body holds the canary"
-                    );
-                    assert!(
-                        !found(format!("{record:?}").as_bytes()),
-                        "a record's text holds the canary"
-                    );
+            let check = |record: &Record| {
+                assert!(
+                    !found(&encode(record).unwrap()),
+                    "a stored body holds the canary"
+                );
+                assert!(
+                    !found(format!("{record:?}").as_bytes()),
+                    "a record's text holds the canary"
+                );
+            };
+            let applied = handle.replies.take_applied();
+            assert_eq!(applied.len(), handle.records().commits() as usize);
+            for transaction in applied {
+                for put in transaction.puts() {
+                    check(put.record());
                 }
+            }
+            for row in snapshot(rig.observer()) {
+                check(row.record());
             }
             for position in 0..turns as u64 {
                 assert!(

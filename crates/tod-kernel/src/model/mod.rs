@@ -3,6 +3,7 @@
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelRequest};
+use tod_core::ports::record_store::{Expect, Transaction};
 use tod_core::records::{
     ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Key, PayloadRef, RunId, ScopeId,
     Task, TraceEntry, TraceId,
@@ -31,11 +32,24 @@ fn grown(len: u64, more: usize) -> Result<u64, KernelError> {
 }
 
 impl Kernel {
-    pub(crate) fn reads_own(&self, task: &Task) -> Result<(), KernelError> {
-        match self.scope_chain(task.scope, &mut Vec::new())? {
-            Some(chain) if chain_reads(&chain, task.compartment) => Ok(()),
-            _ => Err(KernelError::Denied(DenialKind::Read)),
+    /// The final scope read defines the snapshot. Each earlier row must still have its observed
+    /// version after that read, so the task and grants held together at that instant.
+    pub(crate) fn reads_own(&self, task: &Task, version: u64) -> Result<Transaction, KernelError> {
+        let mut rows = vec![(Key::Task(task.id), Some(version))];
+        let chain = self.scope_chain(task.scope, &mut rows)?;
+        let chain = chain
+            .filter(|chain| chain_reads(chain, task.compartment))
+            .ok_or(KernelError::Denied(DenialKind::Read))?;
+        rows.pop();
+        if !self.unchanged(&rows)? {
+            return Err(KernelError::Contended);
         }
+        let guarded = Transaction::new()
+            .fence(task.id, task.fencing_token)
+            .check(Key::Task(task.id), Expect::Version(version));
+        Ok(chain.into_iter().fold(guarded, |tx, (scope, version)| {
+            tx.check(Key::Scope(scope.id), Expect::Version(version))
+        }))
     }
 
     pub(crate) fn run_entry(
@@ -120,8 +134,8 @@ impl Kernel {
         append: &[u8],
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
-        let (task, _) = self.running(lease)?;
-        self.reads_own(&task)?;
+        let (task, version) = self.running(lease)?;
+        let admission = self.reads_own(&task, version)?;
         let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
         let Some(checkpoint) = self.run_entry(id, &task, run, TraceLabel::Checkpoint)? else {
             return Err(KernelError::NotFound(Key::TraceEntry(id)));
@@ -157,6 +171,7 @@ impl Kernel {
             correlation,
             scope,
             hold,
+            admission,
         };
         match turn.send(history, append, len, hash) {
             Ok(sent) => turn.settle(sent),
@@ -179,6 +194,7 @@ struct Turn<'a> {
     correlation: CorrelationId,
     scope: ScopeId,
     hold: Cost,
+    admission: Transaction,
 }
 
 impl Turn<'_> {
@@ -209,7 +225,13 @@ impl Turn<'_> {
             .map_err(|error| kind_only(TraceError::Port(error)))?;
         let (input, context) = (self.id(TraceLabel::Input), self.context(NOTHING));
         let kind = TraceLabel::Input.kind();
-        taken(kernel.write_entry_at(input, &context, kind, append, &history.absent))?;
+        let guarded = history
+            .absent
+            .into_iter()
+            .fold(self.admission.clone(), |tx, id| {
+                tx.check(Key::TraceEntry(id), Expect::Absent)
+            });
+        taken(kernel.write_guarded_entry(input, &context, kind, append, &guarded))?;
         let mut parts = history.parts;
         parts.insert(0, EvidenceRef::Blob(instructions));
         parts.push(EvidenceRef::Trace(input));
@@ -218,7 +240,7 @@ impl Turn<'_> {
             .map_err(|error| KernelError::Trace(TraceError::MalformedManifest(error)))?;
         let request = self.id(TraceLabel::Request);
         let (written, stored) = kernel
-            .record_request_at(request, &context, &manifest)
+            .record_request_at(request, &context, &manifest, &self.admission)
             .map_err(kind_only)?;
         taken(Ok(written))?;
         let entry = kernel.trace_entry(request).map_err(kind_only)?;
@@ -271,7 +293,17 @@ impl Turn<'_> {
             }
         };
         let asked = context.cost;
-        let wrote = kernel.write_entry_at(self.id(label), &context, label.kind(), payload, absent);
+        let id = self.id(label);
+        let wrote = match kernel.write_entry_at(id, &context, label.kind(), payload, absent) {
+            Ok(Written::Guarded) if label == TraceLabel::Output => kernel.write_entry_at(
+                self.id(TraceLabel::LateOutput),
+                &context,
+                TraceLabel::LateOutput.kind(),
+                payload,
+                &[id],
+            ),
+            result => result,
+        };
         // `settle` attempts to charge the hold for the outcome before returning a trace-write error.
         let settled = kernel.settle_applied(self.scope, self.correlation, asked);
         match wrote.map_err(kind_only)? {

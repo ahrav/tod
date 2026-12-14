@@ -22,18 +22,19 @@ impl Kernel {
         run: RunId,
         jobs: &[(CorrelationId, Presence)],
     ) -> Result<TraceId, KernelError> {
-        let (task, _) = self.running(lease)?;
+        let (task, version) = self.running(lease)?;
         let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
         if self
             .run_entry(id, &task, run, TraceLabel::Checkpoint)?
             .is_some()
         {
-            self.reads_own(&task)?;
+            self.reads_own(&task, version)?;
             return Ok(id);
         }
-        let wake = self.wake_context(lease.task)?;
+        let (wake, foreign_event) = self.wake_context_with_event_check(lease.task)?;
         let home = wake.task.compartment;
-        let foreign = wake.operations.iter().any(|row| row.compartment != home)
+        let foreign = foreign_event
+            || wake.operations.iter().any(|row| row.compartment != home)
             || wake.waits.iter().any(|row| row.compartment != home);
         if foreign {
             return Err(KernelError::WrongTask);
