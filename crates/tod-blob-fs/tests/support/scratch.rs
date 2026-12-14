@@ -146,8 +146,6 @@ impl Scratch {
     }
 
     /// `planted` records whether `path` names a link or a regular file, and panics where it names neither.
-    /// It removes descendants of `path` from `dirs` and `files`, and replaces any directory record at `path`
-    /// with a file record.
     pub fn planted(&self, path: impl Into<PathBuf>) -> PathBuf {
         let path = self.inside(path.into());
         let kind = fs::symlink_metadata(&path)
@@ -163,7 +161,9 @@ impl Scratch {
         let mut files = self.files.borrow_mut();
         files.retain(|file| !file.starts_with(&path));
         files.insert(path.clone());
-        self.planted.borrow_mut().insert(path.clone(), kind);
+        let mut planted = self.planted.borrow_mut();
+        planted.retain(|entry, _| !entry.starts_with(&path));
+        planted.insert(path.clone(), kind);
         path
     }
 

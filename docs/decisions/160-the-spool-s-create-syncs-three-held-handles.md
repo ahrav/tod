@@ -48,10 +48,9 @@ spool directory's parent are the caller's to make durable. The unit cases pass r
 the private bodies, or a socket as a handle: they check the order of the calls and the answers, and are no
 evidence of a power loss.
 
-`enter`'s body stands in a private function, `enter_then`, that takes one more function: the loop calls it behind
-each failed check whose answer it keeps, behind the release of the directory's lock and ahead of the check of the
-busy timeout and the sleep. `enter` passes a function that does nothing, so `open` runs as before. The case
-`beside_a_shared_holder_a_failed_check_reads_again_until_the_busy_timeout` passes a function that writes the torn
-page back in place between two checks of one `open`. Before, a thread slept and then rewrote the whole file, which
-truncated it, so a check that read the file's length inside that gap answered `ApplicationId { found: 0 }`, and the
-case's pass rested on the thread's schedule.
+`enter_then` calls its retry function with the start time and the saved error after releasing any lock it acquired
+for the attempt. `open` checks the five-second deadline there and sleeps ten milliseconds before retrying.
+`beside_a_shared_holder_a_failed_check_reads_again_until_the_busy_timeout` checks that another descriptor can
+lock the directory after a failed check. It then calls `open` against the still-torn page and checks the timeout
+and error code. The fixture repairs the page in place and permits exactly one retry of the outer call. This keeps
+the real timeout under test without making a successful read of the repaired page depend on scheduling.

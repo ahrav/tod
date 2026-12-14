@@ -192,15 +192,14 @@ impl IntakeSpool {
     /// After a failed directory sync the caller removes what the call left only where that call made it and the
     /// caller has had exclusive access since, and creates again; the layout can already stand.
     pub fn create(dir: &Path, now: Timestamp) -> Result<Self, OpenError> {
-        Self::make(dir, now, |parent: &Path| File::open(parent))
+        Self::make(dir, now, |path| File::open(path))
     }
 
-    /// `make` runs `create` with the function that opens the handle on `dir`'s parent as an argument, so the
-    /// unit tests reach that handle's sync.
+    /// `open_dir` lets tests observe when `make` opens the parent and spool directories.
     fn make(
         dir: &Path,
         now: Timestamp,
-        above: impl FnOnce(&Path) -> std::io::Result<File>,
+        open_dir: impl Fn(&Path) -> std::io::Result<File>,
     ) -> Result<Self, OpenError> {
         let millis = now.as_millis();
         if millis == 0 || millis >= NOW_LIMIT {
@@ -211,7 +210,7 @@ impl IntakeSpool {
         // its error waits for the directory's making, which answers an existing path first.
         let parent = dir.parent().unwrap_or(dir);
         let above = match fs::symlink_metadata(parent) {
-            Ok(found) if found.is_dir() => above(parent),
+            Ok(found) if found.is_dir() => open_dir(parent),
             Ok(_) => Err(ErrorKind::NotADirectory.into()),
             Err(error) => Err(error),
         };
@@ -225,7 +224,7 @@ impl IntakeSpool {
         let above = above.map_err(OpenError::io("open the spool directory's parent"))?;
         fs::set_permissions(dir, Permissions::from_mode(OWNER_DIR))
             .map_err(OpenError::io("set the spool directory's mode"))?;
-        let live = File::open(dir).map_err(OpenError::io("open the spool directory"))?;
+        let live = open_dir(dir).map_err(OpenError::io("open the spool directory"))?;
         live.try_lock()
             .map_err(|error| OpenError::io(LIVE)(error.into()))?;
         let path = dir.join(FILE_NAME);
@@ -347,17 +346,22 @@ impl IntakeSpool {
         hold: impl FnOnce(&Path) -> std::io::Result<File>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
     ) -> Result<Self, OpenError> {
-        Self::enter_then(dir, connect, hold, sync, &|| {})
+        Self::enter_then(dir, connect, hold, sync, |started, _| {
+            if started.elapsed() >= BUSY_TIMEOUT {
+                return false;
+            }
+            std::thread::sleep(RETRY);
+            true
+        })
     }
 
-    /// `enter_then` runs `enter` and calls `refused` behind each failed check whose answer the loop keeps,
-    /// behind the release of the directory's lock and ahead of the loop's sleep.
+    /// `retry` receives the loop's start time and the error to return if it declines another attempt.
     fn enter_then(
         dir: &Path,
         connect: impl Fn(&Path) -> Result<Connection, OpenError>,
         hold: impl FnOnce(&Path) -> std::io::Result<File>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
-        refused: &dyn Fn(),
+        mut retry: impl FnMut(std::time::Instant, &OpenError) -> bool,
     ) -> Result<Self, OpenError> {
         let dir = &resolve(dir).map_err(|error| match error.kind() {
             ErrorKind::NotFound | ErrorKind::NotADirectory => OpenError::NoSpoolFile,
@@ -413,15 +417,13 @@ impl IntakeSpool {
                     {
                         answer = OpenError::Failed { step: CHECK, code };
                         live.unlock().map_err(OpenError::io(LIVE))?;
-                        refused();
                     }
                     Err(error) => return Err(error),
                 }
             }
-            if started.elapsed() >= BUSY_TIMEOUT {
+            if !retry(started, &answer) {
                 return Err(answer);
             }
-            std::thread::sleep(RETRY);
         }
     }
 

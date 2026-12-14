@@ -1123,10 +1123,27 @@ fn a_teardown_that_meets_an_entry_it_did_not_record_fails_and_leaves_it() {
 }
 
 #[test]
+fn a_teardown_forgets_a_planted_child_when_its_parent_is_planted() {
+    let dir = fresh("a_teardown_forgets_a_planted_child");
+    let parent = dir.owner_dir(dir.join("parent"));
+    let child = parent.join("child");
+    fs::File::create_new(&child).expect("make the child file");
+    dir.planted(&child);
+    fs::remove_file(&child).expect("remove the child file");
+    fs::remove_dir(&parent).expect("remove the empty parent directory");
+    fs::File::create_new(&parent).expect("make a file at the parent's name");
+    dir.planted(&parent);
+
+    let case = dir.to_path_buf();
+    dir.finish();
+    assert!(!case.exists(), "the teardown removed the case's directory");
+}
+
+#[test]
 fn a_teardown_refuses_a_planted_entry_that_left_its_name_or_changed_its_type() {
     for (link_recorded, replaced) in [(true, true), (false, true), (true, false)] {
         let dir = fresh("a_teardown_refuses_a_changed_planted_entry");
-        let kept = dir.made_file(dir.join("a-kept"));
+        let kept = dir.join("a-kept");
         fs::File::create_new(&kept).expect("make a recorded file");
         let (planted, other) = (dir.join("planted"), dir.join("other"));
         let (link, file) = if link_recorded {
@@ -1137,6 +1154,7 @@ fn a_teardown_refuses_a_planted_entry_that_left_its_name_or_changed_its_type() {
         std::os::unix::fs::symlink(&kept, link).expect("make a link");
         fs::File::create_new(file).expect("make a regular file");
         dir.planted(&planted);
+        dir.planted(&kept);
         let (from, stands) = if replaced {
             (&other, &planted)
         } else {
