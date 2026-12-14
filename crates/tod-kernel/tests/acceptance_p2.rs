@@ -1993,10 +1993,20 @@ mod acceptance {
                     Ok(vec![]),
                     "nothing pending"
                 );
-                world.push_keys(&ci, &keys);
+                let last = *world.push_keys(&ci, &keys).last().unwrap();
                 let taken = world.kernel.intake(&ci, keys.len()).unwrap();
                 assert_eq!(taken.stored.len(), keys.len());
                 let stored = world.source_ids(&ci);
+                assert_eq!(
+                    sorted(taken),
+                    IntakeOutcome::new(stored.clone(), 0, last),
+                    "the intake names each stored event once"
+                );
+                assert_eq!(
+                    world.ids(&ci, &keys),
+                    stored,
+                    "one stored event for each pushed key"
+                );
                 assert!(early < stored[0] && stored[keys.len() - 1] < late);
                 world.advance(gap);
 
