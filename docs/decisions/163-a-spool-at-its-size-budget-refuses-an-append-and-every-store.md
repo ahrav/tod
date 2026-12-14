@@ -95,11 +95,24 @@ three, so where the page count passes 255,852,544 the acknowledgement checks the
 before its `UPDATE`. It counts the delivery rows that its `DELETE` covers, at most one more than the positions it
 acknowledges by `LIMIT`, and answers damage, closing the handle and moving no position, where they pass those
 positions: the cap needs the count of deleted rows, and a file without the unique index can hold more. It reads
-`PRAGMA auto_vacuum` and `PRAGMA secure_delete`, and charges the page count and 8,192 frames where auto-vacuum is
-on, whose commit relocates pages and writes pointer-map pages, or where secure delete is full, which writes every
-freed page; such a file then drains as the earlier charge allowed, below 268,394,462 pages. At or below
+`PRAGMA auto_vacuum` and, for a plain file, `PRAGMA secure_delete`. Full secure delete on a plain file retains the
+page-count charge because SQLite writes every freed page. Auto-vacuum retains that charge through 268,394,462
+pages. Above that size even an empty log cannot fit the page-count charge, so the acknowledgement also computes
+a bound on the pages its delete and the engine's vacuum can change. At or below
 255,852,544 pages the charge is the page count and 8,192, which bounds every write, and the acknowledgement runs
 no added statement.
+
+**Auto-vacuum above the page-count cutoff.** Charge every pointer-map page in the largest SQLite database:
+at 480 usable bytes each map holds at least 96 five-byte entries. For non-map pages charge 8,192 per covered
+delivery plus 8,192 for the source update. This bounds the delivery and index overflow, the tree balances and
+the freelist changes counted above even if each freed page is written. Full vacuum at commit can also move one
+live page for each available free slot, including slots already free before the delete. Incremental vacuum does
+not move pages at commit. Count eight non-map pages for each charged page or pre-existing full-vacuum free slot:
+this covers the original change, the relocated page, its parent's pointer and freelist trunk changes. Child
+back-pointers are in the separately charged maps. Keep the result between the plain-file cap and the file's page
+count and add the ordinary commit margin. A large full-vacuum freelist or a large single acknowledgement can
+still require more than the frame bound; the check continues to refuse those writes. The sparse regression
+checks a single readable delivery, both vacuum modes and the durable cursor. It does not measure the worst case.
 
 **The drain's promise.** So, on a handle the crate makes over a plain file with one row a position, no write
 answers `LOG_FULL` for want of room beside an empty log, and each stored delivery that is read can be acknowledged
@@ -132,21 +145,10 @@ built again: it was built as `7b45293` and reverted as `52d4629`, since a refuse
 unreadable; a file that opened before that commit kept its deliveries readable, and after it no reader could take
 them in.
 
-**The rustdoc.** The rustdoc of `LOG_FULL` loses its clause on a page count that alone leaves an append no room,
-since that append now answers `FILE_FULL`, and `LOG_FULL` now lasts only while a reader's snapshot or another
-writer holds the truncating checkpoint back; an append's second try that meets the budget answers it once more,
-and the next append answers `FILE_FULL`. The truncating checkpoint runs where the first try finds no room, and
-the second try runs only where that checkpoint completes; a held checkpoint answers `LOG_FULL` at once. An append
-reserves the page count and 16,384 frames beside the log, and an advancing acknowledgement 8,192 frames and the
-lesser of the page count and 255,852,544; `ack`'s rustdoc names its reserve by the constants `GROWTH` and
-`DRAIN`. The handle's rustdoc adds `FILE_FULL` to the
-answers after which the same handle goes on. Step (1) of the host's order in `replacement`'s rustdoc names
-`FILE_FULL` where it named a persistent, size-based refusal of `append`. `FILE_FULL`, `DRAIN` and the room check
-carry no doc comment, and `append`'s "# Errors" keeps its wording: this file states for them that `FILE_FULL`
-answers from an append's first try, writes nothing and keeps the handle; that cause (a) ends once acknowledgements
-free pages and cause (b) lasts after a drain; that the producer keeps the arrival and appends it again under the
-same key, and the host makes the later spool through `IntakeSpool::replacement` where every source it feeds is
-drained and `append` still answers `FILE_FULL`; and that `ack` never answers it.
+**The public errors.** The truncating checkpoint runs when the first try finds no log room. Only a completed
+checkpoint permits a second try; a held checkpoint answers `LOG_FULL` immediately. If an append's second try
+meets the file budget, it answers `LOG_FULL` once and a fresh append then answers `FILE_FULL`. `FILE_FULL`
+documents the producer's retry and replacement rules. Only `append` returns that detail.
 
 **Cases.** `a_spool_at_its_budget_refuses_an_append_and_runs_no_checkpoint` plants 4,194,303 used pages by the main
 file's header beside a sparse length: an append that allocates one page passes with one `BEGIN`, no checkpoint

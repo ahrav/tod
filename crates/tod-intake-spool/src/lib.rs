@@ -39,12 +39,11 @@ pub const MAX_SUBJECTS: usize = 65_280;
 /// source's position range is full. The producer retains the arrival for the spool that
 /// [`IntakeSpool::replacement`] creates.
 pub const EXHAUSTED: &str = "the source has exhausted its position range";
-/// `append` and an advancing `ack` return `Unavailable` with detail `LOG_FULL` when the projected log exceeds the
-/// frame limit that `open` admits. The call runs a truncating checkpoint and retries the write once. The call
-/// leaves deliveries and positions unchanged. The handle remains usable; the producer retains the arrival and
-/// retries `append` under the same key. `LOG_FULL` persists while a reader's snapshot or another writer blocks the
-/// checkpoint.
 pub const LOG_FULL: &str = "the spool's log has no room for another write";
+/// `append` returns this detail before writing or checkpointing when the file reaches its size budget.
+/// The producer keeps the arrival and its key. Draining deliveries can free enough pages to retry on the
+/// same handle. If all fed sources are drained and the refusal persists, the host redirects producers to
+/// the spool created by [`IntakeSpool::replacement`].
 pub const FILE_FULL: &str = "the spool's file has reached its size budget";
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
@@ -790,6 +789,10 @@ impl IntakeSpool {
                 code: 11,
             })
         };
+        let free_pages = || {
+            let free = i32::try_from(number("PRAGMA freelist_count")?).map_err(|_| damaged())?;
+            Ok(u64::from(free.cast_unsigned()))
+        };
         let pages = count("PRAGMA page_count")?;
         let more = match kind {
             WriteKind::Append => {
@@ -798,8 +801,7 @@ impl IntakeSpool {
                     return Err(Fault::FileFull);
                 }
                 if pages >= self.budget {
-                    let free = i32::try_from(number("PRAGMA freelist_count")?);
-                    let free = u64::from(free.map_err(|_| damaged())?.cast_unsigned());
+                    let free = free_pages()?;
                     if free.saturating_add(LAYOUT_PAGES) > pages {
                         return Err(damaged());
                     }
@@ -825,9 +827,20 @@ impl IntakeSpool {
                 if covered > through - acked {
                     return Err(Fault::Damage);
                 }
-                let plain =
-                    count("PRAGMA auto_vacuum")? == 0 && count("PRAGMA secure_delete")? != 1;
-                if plain { DRAIN } else { pages }.saturating_add(GROWTH)
+                let vacuum = count("PRAGMA auto_vacuum")?;
+                let reserve = if vacuum == 0 && count("PRAGMA secure_delete")? != 1 {
+                    DRAIN
+                } else if vacuum != 0 && pages > MAX_FRAMES - GROWTH {
+                    // Each pointer map covers at least 96 other pages. Full vacuum also relocates
+                    // live pages into free slots, including slots already free before the delete.
+                    let free = if vacuum == 1 { free_pages()? } else { 0 };
+                    let touched = (covered.unsigned_abs() + 1) * GROWTH;
+                    let bound = MAX_PAGES.div_ceil(96) + 8 * (free + touched);
+                    bound.clamp(DRAIN, pages)
+                } else {
+                    pages
+                };
+                reserve.saturating_add(GROWTH)
             }
             WriteKind::Ack { .. } => pages.saturating_add(GROWTH),
         };
@@ -935,13 +948,10 @@ impl Intake for IntakeSpool {
         })
     }
 
-    /// `ack` reads the acknowledged position without a transaction and returns at once where `through` stands
-    /// at or below it, so a repeat takes no write lock. Otherwise one write transaction reads the positions
-    /// again, refuses a `through` past the last position, and sets the acknowledged position and deletes the
-    /// deliveries at or below it. Where the log has no room for the write's reserve of `GROWTH` and the lesser of
-    /// the page count and `DRAIN`, both before and after a completed truncating checkpoint, or where a reader holds
-    /// that checkpoint back, `ack` returns `Unavailable` with detail [`LOG_FULL`], preserves both positions and keeps
-    /// the handle; a failed read of the log's metadata or header answers `Unavailable` and fails the handle.
+    /// Repeated acknowledgements return before taking the write lock.
+    /// An advancing acknowledgement updates the cursor and deletes the covered deliveries in one transaction.
+    /// If the reserve exceeds the available log space, `ack` attempts a truncating checkpoint.
+    /// A completed checkpoint permits one retry. A blocked checkpoint leaves the cursor and deliveries unchanged.
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
         const SET: &str = "set the acknowledged position";
         const UNDO: &str = "roll the acknowledgement back";

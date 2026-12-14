@@ -4803,6 +4803,70 @@ fn the_capped_charge_holds_on_a_plain_file_with_one_row_a_position() {
 }
 
 #[test]
+fn a_large_auto_vacuum_file_acknowledges_its_next_delivery() {
+    for mode in ["FULL", "INCREMENTAL"] {
+        let mut case = case("vacuum-drain");
+        let dir = unlaid(&mut case);
+        let path = dir.join(FILE_NAME);
+        let db = connect(&path).expect("connect");
+        db.execute_batch(&format!(
+            "PRAGMA page_size = 512; PRAGMA auto_vacuum = {mode}"
+        ))
+        .expect("set the file format");
+        let handle = IntakeSpool::lay(
+            db,
+            &dir,
+            BASE.try_into().unwrap(),
+            &File::sync_all,
+            None,
+            None,
+        )
+        .expect("lay");
+        let name = source("producer");
+        let delivery = arrival("a");
+        let position = handle.append(&name, &delivery).expect("append");
+        drop(handle);
+        let sparse = grow(&path, ACK_CUTOFF + 1);
+        let mut handle = IntakeSpool::open(&dir).expect("open");
+        assert_eq!(
+            pragma(&handle, "auto_vacuum"),
+            if mode == "FULL" { 1 } else { 2 }
+        );
+        assert_eq!(pragma(&handle, "page_count"), u64::from(ACK_CUTOFF + 1));
+        assert_eq!(log_frames(&path, 512).unwrap_or(0), 0);
+        assert_eq!(
+            handle.read(&name, Position::START, 1).unwrap().arrivals(),
+            [delivery]
+        );
+        let frames = handle.frames;
+        handle.frames = 255_852_544 + 8_192 - 1;
+        assert_eq!(
+            handle.ack(&name, position).unwrap_err().detail(),
+            super::LOG_FULL
+        );
+        assert_eq!(handle.acked(&name), Ok(at(BASE)));
+        handle.frames = frames;
+        assert_eq!(
+            handle.ack(&name, position),
+            Ok(()),
+            "{mode}: drain one delivery"
+        );
+        drop(handle);
+        let handle = IntakeSpool::open(&dir).expect("reopen");
+        assert_eq!(handle.acked(&name), Ok(position));
+        assert!(
+            handle
+                .read(&name, Position::START, 1)
+                .unwrap()
+                .arrivals()
+                .is_empty()
+        );
+        drop((handle, sparse));
+        case.remove();
+    }
+}
+
+#[test]
 fn an_acknowledgement_runs_its_added_statements_only_above_the_constant() {
     let rows = [
         (255_852_544, vec!["BEGIN", "page_count"]),
