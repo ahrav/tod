@@ -700,6 +700,10 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     let rule = "the store's first row, paused, stored behind the read's sample of the absent key";
     let want = Ok(pause_of(ScopeId::STORE));
     row.assert_read_across(rule, moves, lease.task, &asked, want);
+    row.assert_denied(&lease, id);
+    let rule = "the store's first stored version, paused, names its scope for every destination";
+    row.assert_read(rule, lease.task, &asked, pause_of(ScopeId::STORE));
+    row.assert_read(rule, lease.task, &never, pause_of(ScopeId::STORE));
     placement(ScopeId::STORE);
     let rule = "with the store's row stored, one read gets the task, the store's scope and each chain scope, \
                 then each again";
