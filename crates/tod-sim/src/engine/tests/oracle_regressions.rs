@@ -334,3 +334,154 @@ fn a_guard_only_commit_ahead_of_the_wait_keeps_the_registration_rule_on_the_crea
         0
     );
 }
+
+/// What a run of `step_wait` hands back: its report and each mark the engine handed the registration rule.
+type StepWait = (Report, Vec<crate::slot::Mark>);
+
+/// A scratch `commit_step` of slot 0 names one wait and stores it `Open` under its lease's task in one commit
+/// under the lease's fence, through the slot's wrapped record store: in the task's compartment, or with
+/// `elsewhere` in another one. The role settles the wait by its timeout once the store's time reaches the
+/// deadline. The test's rule reads the registration rule's input and fails a wait that the mark names, that
+/// the start snapshot holds absent and that the new snapshot holds under the lease's task in a compartment
+/// other than that of the task's row.
+fn step_wait(elsewhere: bool, oracle: Oracle) -> StepWait {
+    use tod_core::records::{CompartmentId, Key, ScopeId};
+    let (mut hooks, cell) = run_handle();
+    let handed = Arc::new(Mutex::new(Vec::new()));
+    let marks = Arc::clone(&handed);
+    hooks.rule = Some(Box::new(move |mark, start, after| {
+        hold(&marks, "the handed marks").push(mark.clone());
+        let mut tally = Tally::default();
+        let (Verb::CommitStep { waits, .. }, Some(lease)) = (&mark.verb, &mark.lease) else {
+            return tally;
+        };
+        let row = after.task(lease.task).map(|task| task.compartment);
+        for &id in waits {
+            let stored = after.wait(id).filter(|wait| wait.task == lease.task);
+            if start.wait(id).is_none() && stored.is_some_and(|wait| Some(wait.compartment) != row)
+            {
+                let concern = Concern::Key(Key::Wait(id));
+                let found = Violation::new("registration", "registration", concern);
+                tally.violations.push(found);
+            }
+        }
+        tally
+    }));
+    let mut attempted = false;
+    let role = holder(move |ctx, _, lease| {
+        if attempted {
+            let Some(Record::Wait(wait)) = ctx.world().read(&Key::Wait(correlation())) else {
+                return None;
+            };
+            if wait.state != WaitState::Open || ctx.world().store_time() < wait.deadline {
+                return None;
+            }
+            let settle = tod_core::verbs::Settlement::Timeout;
+            let verb = Verb::SettleWait(correlation(), settle);
+            let result = ctx.call(verb, None, |kernel| {
+                kernel.settle_wait(correlation(), settle)
+            });
+            return Some(taken(result.map(|_| ())));
+        }
+        attempted = true;
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let run = hold(&cell, "run").upgrade().unwrap();
+        let request = wait_request(ctx);
+        let step = Step::new(vec![], vec![request.clone()], vec![], StepEnd::Continue);
+        let result = ctx.call(step_verb(&step), Some(&lease), |_| {
+            let task = run.world.task(lease.task).unwrap();
+            let compartment = if elsewhere {
+                let scope = ScopeId::mint(run.world.store_time(), 2).expect("an id");
+                CompartmentId::of(scope)
+            } else {
+                task.compartment
+            };
+            assert_eq!(compartment != task.compartment, elsewhere);
+            let wait = Wait::new(
+                correlation(),
+                task.id,
+                request.trigger,
+                request.deadline,
+                request.cancel_rule,
+                task.scope,
+                compartment,
+                run.world.store_time(),
+            );
+            let put = Transaction::new()
+                .fence(lease.task, lease.token)
+                .put(Record::Wait(wait), Expect::Absent);
+            ports
+                .record_store
+                .commit(put)
+                .map_err(|_| KernelError::Unavailable)
+                .map(|_| ())
+        });
+        Some(taken(result))
+    });
+    let mut setup = scenario(vec![vec![pump(), role], vec![pump()]], one_arrival());
+    setup.profile.drawn_crashes = false;
+    assert_eq!(crate::seed::cohort(0), 0, "seed 0 draws no fault");
+    let (report, _) = execute(setup, CASE, 0, oracle, hooks);
+    let handed = hold(&handed, "the handed marks").clone();
+    (report, handed)
+}
+
+/// The engine hands the registration rule the `commit_step` mark at the applied commit that creates a wait the
+/// step names, with the snapshot at the mark's start: a step's wait in a compartment other than its task's
+/// fails the run under the rule at the wait's key, and a step's wait in the task's compartment passes. The
+/// step form counts no premise, the step rule still judges the first applied commit, and the oracle switch
+/// moves neither the digest nor the witness counts.
+#[test]
+fn a_step_that_stores_its_wait_is_handed_to_the_registration_rule() {
+    let (report, handed) = step_wait(true, Oracle::On);
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("the wait outside the task's compartment fails the run");
+    assert_eq!(
+        failure.id,
+        FailureId::Clause("registration".to_owned()),
+        "{}",
+        failure.detail
+    );
+    assert!(
+        failure.detail.starts_with("1 violation(s)")
+            && failure.detail.contains("\n  registration registration: ")
+            && failure.detail.contains(&format!("{:?}", correlation())),
+        "the failure's state is the wait under its key: {}",
+        failure.detail
+    );
+    let step = |handed: &[crate::slot::Mark]| {
+        let [mark] = handed else {
+            panic!("one mark is handed: {handed:?}");
+        };
+        let Verb::CommitStep { waits, .. } = &mark.verb else {
+            panic!("the mark of a step: {mark:?}");
+        };
+        assert_eq!(waits, &[correlation()]);
+        assert_eq!(mark.slot, SlotId(0));
+    };
+    step(&handed);
+    assert_eq!(report.premises["commit_step"], 1, "{}", report.line());
+    assert_eq!(report.witnesses[witness::ROW_2], 1, "{}", report.line());
+
+    let (control, handed) = step_wait(false, Oracle::On);
+    passed(&control);
+    step(&handed);
+    assert_eq!(control.premises["commit_step"], 1, "{}", control.line());
+    assert_eq!(
+        control.premises.get("registration").copied().unwrap_or(0),
+        0,
+        "the step form counts no premise: {}",
+        control.line()
+    );
+    assert_eq!(control.witnesses[witness::ROW_2], 1, "{}", control.line());
+
+    for elsewhere in [false, true] {
+        let (off, handed) = step_wait(elsewhere, Oracle::Off);
+        passed(&off);
+        assert_eq!(handed, [], "the oracle off judges nothing");
+        assert_eq!(off.digest(), control.digest(), "elsewhere: {elsewhere}");
+        assert_eq!(off.witnesses, control.witnesses, "elsewhere: {elsewhere}");
+    }
+}

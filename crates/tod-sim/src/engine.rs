@@ -165,6 +165,9 @@ impl Core {
 #[cfg(test)]
 pub(crate) type TestCheck = Box<dyn Fn(Option<&Snapshot>, &Snapshot, u64) -> Tally + Send + Sync>;
 
+#[cfg(test)]
+pub(crate) type TestRule = Box<dyn Fn(&Mark, &Snapshot, &Snapshot) -> Tally + Send + Sync>;
+
 /// A unit test's view of each `after`, ahead of its snapshot: the slot, the call, the outcome and the stack.
 #[cfg(test)]
 pub(crate) type TestWatch = Box<dyn Fn(SlotId, &Call, &Outcome, &[SlotId]) + Send + Sync>;
@@ -178,6 +181,8 @@ pub(crate) struct Hooks {
     judgment: Option<TestJudgment>,
     #[cfg(test)]
     pub(crate) check: Option<TestCheck>,
+    #[cfg(test)]
+    pub(crate) rule: Option<TestRule>,
     #[cfg(test)]
     pub(crate) watch: Option<TestWatch>,
     #[cfg(test)]
@@ -919,18 +924,22 @@ impl Run {
             core.snapshots = core.snapshots.wrapping_add(1);
             (core.last.replace(Arc::clone(&after)), core.snapshots)
         };
-        // The registration rule judges the applied commit that creates the marked wait.
+        // The registration rule judges the applied commit that creates a wait the mark names.
+        let absent = |id: CorrelationId| before.as_deref().is_none_or(|b| b.wait(id).is_none());
         let registration = rules
             .registration
             .as_ref()
             .filter(|(mark, _)| match &mark.verb {
-                Verb::RegisterWait(id) => before.as_deref().is_none_or(|b| b.wait(*id).is_none()),
+                Verb::RegisterWait(id) => absent(*id),
+                Verb::CommitStep { waits, .. } => waits
+                    .iter()
+                    .any(|&id| absent(id) && after.wait(id).is_some()),
                 _ => false,
             });
-        let creation = rules
-            .step
-            .as_ref()
-            .or_else(|| registration.map(|(mark, _)| mark));
+        let creation = rules.step.as_ref().or_else(|| {
+            let mark = registration.map(|(mark, _)| mark);
+            mark.filter(|mark| matches!(mark.verb, Verb::RegisterWait(_)))
+        });
         if let (Some(mark), Some(before), Some(lease)) =
             (creation, before.as_deref(), fence.as_ref())
         {
@@ -985,6 +994,11 @@ impl Run {
                 check(before.as_deref(), &after, ordinal),
                 None,
             );
+        }
+        #[cfg(test)]
+        if let (Some(rule), Some((mark, start))) = (&self.hooks.rule, registration) {
+            let tally = rule(mark, start, &after);
+            fold(&mut scratch, ordinal, &after, tally, None);
         }
         self.merge(scratch);
     }
@@ -1104,9 +1118,10 @@ impl Run {
     }
 }
 
-/// The call rules a change carries: the `commit_step` mark whose first applied commit it is, and the
-/// `register_wait` mark whose applied commit puts the marked wait, with the run's last snapshot at that mark.
-/// The registration rule applies to the commit that creates the marked wait.
+/// The call rules a change carries: the `commit_step` mark whose first applied commit it is, and the mark whose
+/// applied commit puts a wait the mark names, with the run's last snapshot at that mark. That mark is a
+/// `register_wait` with its marked wait or a `commit_step` with a wait of its step. The registration rule
+/// applies to the commit that creates such a wait.
 #[derive(Default)]
 struct Rules {
     step: Option<Mark>,
@@ -1380,11 +1395,16 @@ impl Engine for Run {
                 rules.opened.clone_from(&flight.opened);
             }
             match &mark.verb {
-                Verb::CommitStep { .. } if first => {
-                    if shown.step_work {
-                        core.count(witness::ROW_2);
+                Verb::CommitStep { waits, .. } => {
+                    if first {
+                        if shown.step_work {
+                            core.count(witness::ROW_2);
+                        }
+                        rules.step = Some(mark.clone());
                     }
-                    rules.step = Some(mark.clone());
+                    if applied && waits.iter().any(|id| puts.contains(&Key::Wait(*id))) {
+                        rules.registration = start.map(|start| (mark.clone(), start));
+                    }
                 }
                 Verb::RegisterWait(correlation)
                     if applied && puts.contains(&Key::Wait(*correlation)) =>
@@ -1523,8 +1543,8 @@ pub enum Point<'a> {
         fence: Option<(TaskId, FencingToken)>,
         /// The `commit_step` mark whose first applied commit made the change.
         step: Option<&'a Mark>,
-        /// The `register_wait` mark whose applied commit created the marked wait in this change, with the run's
-        /// last snapshot at the mark.
+        /// The `register_wait` or `commit_step` mark whose applied commit created a wait the mark names in this
+        /// change, with the run's last snapshot at the mark.
         registration: Option<(&'a Mark, &'a Snapshot)>,
     },
     Probe {
