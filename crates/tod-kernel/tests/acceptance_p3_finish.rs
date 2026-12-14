@@ -2,7 +2,7 @@
 //! the first check it fails (W-5), a completion leaves `Pending` only beside its settled wait (W-6), and a
 //! `Continue` step that marks an event handled names the wait or the effect that continues it (W-7). Every
 //! kernel handle runs over a store whose `scan` panics; stored state is read through the observer handle.
-//! If a further look attempts a commit under a lost lease, the store returns `Fenced` on the first attempt.
+//! For a valid transaction on an available store, a look's first commit attempt after lease loss returns `Fenced`.
 //! The kernel maps `Fenced` to `LeaseLost` and stops retrying.
 
 mod support;

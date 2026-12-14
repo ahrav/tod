@@ -31,8 +31,9 @@ judges the guards in list order and returns the first failure, so the first comm
 its lease is lost meets `Fenced`, which the kernel maps to `LeaseLost` and which ends the attempts at once. A
 store that answers `Unavailable`, which takes precedence over every judged result, ends the attempts as well.
 A look therefore makes at most one commit attempt after its lease is lost, and no further plan, and that attempt
-writes nothing; a `Conflict` the look meets while its token still holds, as behind a renewal that moved the task
-row, plans again before any loss, and a look that needs no commit makes none.
+writes nothing. A `Conflict` the look meets while its token still holds, as behind a renewal that moved the task
+row, starts a further plan; where the lease is lost before that plan commits, its attempt is the one the bound
+counts. A look that needs no commit makes none.
 The look adds no read: it makes the reads it made before, and each of its commits holds one guard more.
 
 **The answers (rows C17 and C18).** Where the fence refuses the look's commit, the verb answers from its own
