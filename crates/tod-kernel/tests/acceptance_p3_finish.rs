@@ -2,7 +2,8 @@
 //! the first check it fails (W-5), a completion leaves `Pending` only beside its settled wait (W-6), and a
 //! `Continue` step that marks an event handled names the wait or the effect that continues it (W-7). The size
 //! cases hold that a step over `TRANSACTION_BOUND` entries answers `TooLarge` only where every row its commit
-//! names stands as its plan read it, and plans again where one moved, and that a registration whose commit holds
+//! names stands as its plan read it and a second lookup returns each new wait's planned completion, and plans
+//! again otherwise, and that a registration whose commit holds
 //! a body past `MAX_BODY_LEN` answers `TooLarge` from the store's refusal. Every kernel handle runs over a store
 //! whose `scan` panics; stored state is read through the observer handle.
 

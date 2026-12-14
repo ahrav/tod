@@ -62,7 +62,9 @@ lists, such as an uncounted result on a counted link's copy that turns `Disputed
 results, or index membership that moves across the pages of two equal walks, stand as that entry states them,
 until the revision of the finding that Q10 of the specification defers. This narrows the sentence of decision 7 of
 #156 "The verdict is then true of one committed state after the finish's walks and no later than its first point
-read" to the counted rows, the scopes and the task row.
+read" to the counted rows, the scopes and the task row. The case
+`acceptance::p3::a_finish_commits_beside_an_uncounted_result_disputed_behind_its_walk` pins the answer for a row
+the verdict read and did not count: `Ok(())`, with `Done` stored beside the disputed result.
 
 **The order rule.** A counted row past the room that the commit does not also check, and that moves after its last
 point read, is ordered after the finish, as decision 6 of #52 already orders a link or a result first committed
@@ -72,7 +74,9 @@ while no writer of links or results decides from a row the finish puts, and no k
 an `Ok` the store can hold `Done` beside such a row. The rule orders the finish against the writer of that row
 alone: a third commit that reads the moved row, and the task as `Running` before the finish commits, sees a
 history that no serial order of the three gives; this narrows decision 7's "the order is sound while no writer of
-links or results decides from a row the finish puts" to the writer of the moved row. The first ticket that writes owner links or results decides the
+links or results decides from a row the finish puts" to the writer of the moved row. The case
+`acceptance::p3::a_finish_commits_beside_a_third_commit_that_read_a_moved_row` pins the answer beside such a third
+commit: `Ok(())`, with `Done` stored beside the disputed result. The first ticket that writes owner links or results decides the
 finding's revision and the cap on owner links of one finding (Q10 of the specification); that revision closes the
 case of the third commit as well, and until then the rule holds by its condition.
 
