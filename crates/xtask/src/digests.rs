@@ -57,48 +57,48 @@ pub fn render(entries: &[Entry]) -> String {
 }
 
 /// The stale lines of a record against the rendering, none where the bytes are equal; an absent record holds
-/// no entry. Each line is read without a trailing comma as a rendered line, as a line of the entry's form with
-/// another value or key, or as a line that stales the file; a lane whose claim differs gets one line alone.
+/// no entry. Each line of the record, read without a trailing comma, is a rendered line, an entry whose lane and
+/// key the rendering lacks, a rendered key with another value, or a line that stales the file.
 pub fn stale(rendered: &[Entry], record: Option<&str>) -> Vec<String> {
     if record == Some(render(rendered).as_str()) {
         return Vec::new();
     }
     let ours: Vec<String> = rendered.iter().map(line).collect();
+    let known = |lane: &str, key: &str| rendered.iter().any(|(l, k, _)| l == lane && k == key);
     let body: Vec<&str> = record.map_or(Vec::new(), |text| text.lines().collect());
-    let (mut held, mut other, mut odd) = (Vec::new(), Vec::new(), false);
+    let (mut held, mut extra, mut odd) = (Vec::new(), Vec::new(), false);
     for (n, raw) in body.iter().enumerate() {
+        let bracket = (n == 0 && *raw == "[") || (n + 1 == body.len() && *raw == "]");
         let entry = raw.strip_suffix(',').unwrap_or(raw);
         if let Some(at) = ours.iter().position(|ours| ours == entry) {
             held.push((rendered[at].0.as_str(), rendered[at].1.as_str()));
-        } else if let Some(key) = parse(entry) {
-            other.push(key);
+        } else if let Some((lane, key)) = parse(entry) {
+            if !known(&lane, &key) {
+                extra.push((lane, key));
+            }
         } else {
-            odd |= !(n == 0 && *raw == "[" || n + 1 == body.len() && *raw == "]");
+            odd |= !bracket;
         }
     }
+    // A lane whose claim differs or is missing gets its one line, and no path line; the others get a line for
+    // each rendered path whose entry the record lacks or holds with another digest, in the rendering's order.
+    let claimed = |lane: &str| held.contains(&(lane, "claim"));
     let mut lines = Vec::new();
-    for lane in LANES {
-        if !held.contains(&(lane.name, "claim")) {
-            lines.push(format!("formal: digest stale: {}", lane.name));
-            continue;
+    for (lane, key, _) in rendered {
+        if key == "claim" && !claimed(lane) {
+            lines.push(format!("formal: digest stale: {lane}"));
+        } else if key != "claim" && claimed(lane) && !held.contains(&(lane.as_str(), key.as_str()))
+        {
+            lines.push(format!("formal: digest stale: {lane}: {key}"));
         }
-        let paths = lane
-            .files()
-            .into_iter()
-            .filter(|p| !held.contains(&(lane.name, p)));
-        lines.extend(paths.map(|path| format!("formal: digest stale: {}: {path}", lane.name)));
     }
-    let open = |lane: &str| held.contains(&(lane, "claim")) || LANES.iter().all(|l| l.name != lane);
-    let new = |(lane, key): &&(String, String)| {
-        open(lane) && !rendered.iter().any(|(l, k, _)| l == lane && k == key)
-    };
-    lines.extend(
-        other
-            .iter()
-            .filter(new)
-            .map(|(l, k)| format!("formal: digest stale: {l}: {k}")),
-    );
-    if odd || (lines.is_empty() && record.is_some()) {
+    // The record's entries that the rendering lacks, in the record's order, beside a lane that is no stale one.
+    let rendered_lane = |lane: &str| rendered.iter().any(|(l, _, _)| l == lane);
+    let shown = extra
+        .iter()
+        .filter(|(lane, _)| claimed(lane) || !rendered_lane(lane));
+    lines.extend(shown.map(|(lane, key)| format!("formal: digest stale: {lane}: {key}")));
+    if odd || lines.is_empty() {
         lines.push(format!("formal: digest stale: {RECORD}"));
     }
     lines
@@ -131,42 +131,58 @@ pub fn write_cause(
     }
 }
 
-/// The lines behind a full run's lane lines and whether one reads stale: the subject list's stale lines, then
-/// the digest record's comparison, or with `record` the write that `write_cause` admits and its line.
+/// What the record's lines left: the lines themselves, whether one reads stale (status 1), and whether
+/// `--record` admitted a write that failed (status 2 where nothing gives 1).
+pub struct Records {
+    pub lines: Vec<String>,
+    pub stale: bool,
+    pub unwritten: bool,
+}
+
+/// The lines behind a full run's lane lines: the subject list's stale lines, then the digest record's
+/// comparison, or with `record` the write that `write_cause` admits and its line.
 pub fn lines(
     record: bool,
     root: &Path,
     verdicts: &[Verdict],
     before: &[Entry],
     pins: &[(&str, &str)],
-) -> (Vec<String>, bool) {
+) -> Records {
     let read =
         |path| Some(String::from_utf8_lossy(&std::fs::read(root.join(path)).ok()?).into_owned());
     let mut lines = subjects_stale(read(SUBJECTS).as_deref());
-    let mut stale = !lines.is_empty();
+    let subjects_stale = !lines.is_empty();
     if !record {
-        let digests = self::stale(before, read(RECORD).as_deref());
-        stale |= !digests.is_empty();
-        lines.extend(
-            digests
-                .is_empty()
-                .then(|| "formal: digests current".to_string()),
-        );
-        return (lines.into_iter().chain(digests).collect(), stale);
+        let digests = stale(before, read(RECORD).as_deref());
+        let stale = subjects_stale || !digests.is_empty();
+        if digests.is_empty() {
+            lines.push("formal: digests current".to_string());
+        }
+        lines.extend(digests);
+        return Records {
+            lines,
+            stale,
+            unwritten: false,
+        };
     }
     let cause = write_cause(verdicts, before, &entries(pins, root));
-    stale |= cause == Some(CHANGED);
-    let written = match cause {
-        Some(cause) => Err(cause.to_string()),
-        None => {
-            std::fs::write(root.join(RECORD), render(before)).map_err(|e| format!("{RECORD}: {e}"))
-        }
-    };
-    lines.push(match written {
-        Ok(()) => "formal: digests recorded".to_string(),
-        Err(cause) => format!("formal: digests not recorded: {cause}"),
+    let stale = subjects_stale || cause == Some(CHANGED);
+    let mut unwritten = false;
+    lines.push(match cause {
+        Some(cause) => format!("formal: digests not recorded: {cause}"),
+        None => match std::fs::write(root.join(RECORD), render(before)) {
+            Ok(()) => "formal: digests recorded".to_string(),
+            Err(error) => {
+                unwritten = true;
+                format!("formal: digests not recorded: {RECORD}: {error}")
+            }
+        },
     });
-    (lines, stale)
+    Records {
+        lines,
+        stale,
+        unwritten,
+    }
 }
 
 /// The subject list's text: the constant first line, one line a harness of the Kani lanes in table order with
@@ -187,9 +203,7 @@ fn subject_lines() -> Vec<(&'static str, String)> {
         Tool::Model { .. } => None,
     });
     let line = |(harness, subjects): (&'static str, &[&str])| {
-        let mut paths = subjects.to_vec();
-        paths.sort_unstable();
-        (harness, format!("{harness:?}: {paths:?}"))
+        (harness, format!("{harness:?}: {subjects:?}"))
     };
     kani.map(line).collect()
 }
@@ -443,5 +457,125 @@ mod tests {
             Some(CHANGED)
         );
         assert_eq!(write_cause(&[unrun, pass], &before, &after), not_passed);
+    }
+
+    /// A new root under the system's temporary directory with the subject list's file, `subjects` its text where
+    /// given, and the digest record `record` where given.
+    fn tree(name: &str, subjects: Option<&str>, record: Option<&str>) -> std::path::PathBuf {
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("digests-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(root.join("verification/kani")).unwrap();
+        if let Some(text) = subjects {
+            std::fs::write(root.join(SUBJECTS), text).unwrap();
+        }
+        if let Some(text) = record {
+            std::fs::write(root.join(RECORD), text).unwrap();
+        }
+        root
+    }
+
+    const BASE_SUBJECTS: &str = include_str!("../../../verification/kani/subjects.json");
+
+    #[test]
+    fn record_writes_the_rendering_only_behind_every_pass_over_an_unchanged_tree() {
+        let pass = [Verdict::Pass, Verdict::Pass];
+        let root = tree("written", Some(BASE_SUBJECTS), Some("old\n"));
+        let before = entries(PINS, &root);
+        let records = lines(true, &root, &pass, &before, PINS);
+        assert_eq!(records.lines, ["formal: digests recorded"]);
+        assert!(!records.stale && !records.unwritten);
+        assert_eq!(
+            std::fs::read_to_string(root.join(RECORD)).unwrap(),
+            render(&before)
+        );
+        let unrun = [Verdict::Pass, Verdict::Unrun("quint absent".into())];
+        std::fs::write(root.join(RECORD), "old\n").unwrap();
+        let records = lines(true, &root, &unrun, &before, PINS);
+        assert_eq!(
+            records.lines,
+            ["formal: digests not recorded: a lane did not pass"]
+        );
+        assert!(!records.stale && !records.unwritten);
+        assert_eq!(std::fs::read_to_string(root.join(RECORD)).unwrap(), "old\n");
+        let mut changed = before.clone();
+        changed[1].2 = hex(b"another tree");
+        let records = lines(true, &root, &pass, &changed, PINS);
+        assert_eq!(
+            records.lines,
+            [format!("formal: digests not recorded: {CHANGED}")]
+        );
+        assert!(records.stale && !records.unwritten);
+        assert_eq!(std::fs::read_to_string(root.join(RECORD)).unwrap(), "old\n");
+        std::fs::write(root.join(SUBJECTS), BASE_SUBJECTS.replace("}}}", "}} }")).unwrap();
+        let records = lines(true, &root, &pass, &before, PINS);
+        let both = [
+            format!("formal: subjects stale: {SUBJECTS}"),
+            "formal: digests recorded".into(),
+        ];
+        assert_eq!(records.lines, both);
+        assert!(records.stale && !records.unwritten);
+        assert_eq!(
+            std::fs::read_to_string(root.join(RECORD)).unwrap(),
+            render(&before)
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_write_that_fails_names_its_cause_and_reads_unwritten() {
+        let root = tree("unwritable", Some(BASE_SUBJECTS), None);
+        std::fs::create_dir(root.join(RECORD)).unwrap();
+        let before = entries(PINS, &root);
+        let records = lines(true, &root, &[Verdict::Pass], &before, PINS);
+        let [line] = &records.lines[..] else {
+            panic!("{:?}", records.lines)
+        };
+        assert!(
+            line.starts_with(&format!("formal: digests not recorded: {RECORD}: ")),
+            "{line}"
+        );
+        assert!(records.unwritten && !records.stale);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_full_run_puts_the_subject_lines_ahead_of_the_digest_lines() {
+        let root = tree("full", Some(BASE_SUBJECTS), None);
+        let before = entries(PINS, &root);
+        std::fs::write(root.join(RECORD), render(&before)).unwrap();
+        let records = lines(false, &root, &[Verdict::Pass], &before, PINS);
+        assert_eq!(records.lines, ["formal: digests current"]);
+        assert!(!records.stale);
+        std::fs::remove_file(root.join(SUBJECTS)).unwrap();
+        std::fs::remove_file(root.join(RECORD)).unwrap();
+        let records = lines(false, &root, &[Verdict::Pass], &before, PINS);
+        let mut wanted = vec![format!("formal: subjects stale: {SUBJECTS}")];
+        wanted.extend(
+            LANES
+                .iter()
+                .map(|l| format!("formal: digest stale: {}", l.name)),
+        );
+        assert_eq!(records.lines, wanted);
+        assert!(records.stale && !records.unwritten);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_records_extra_entries_stand_in_the_records_order_and_each_table_subject_list_is_sorted()
+    {
+        let mut extra = rendered();
+        extra.insert(0, entry("link", "claim", "formal: link"));
+        extra.insert(4, entry("kani-i2", "crates/tod-core/src/lib.rs", "absent"));
+        let lines = [
+            "formal: digest stale: link: claim",
+            "formal: digest stale: kani-i2: crates/tod-core/src/lib.rs",
+        ];
+        assert_eq!(stale_of(&render(&extra)), &lines[..]);
+        for lane in LANES {
+            if let Tool::Kani { subjects, .. } = lane.tool {
+                assert!(subjects.is_sorted(), "{}", lane.name);
+            }
+        }
     }
 }

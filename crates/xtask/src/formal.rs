@@ -46,8 +46,8 @@ pub enum Mode {
 }
 
 /// Runs the lanes that the arguments select and returns the status: 1 where a lane is `FAIL`, a stale line was
-/// printed or `--record` found a lane's file changed, else 2 where a lane is `UNRUN` or the command line or the
-/// scratch directory is refused, else 0.
+/// printed or `--record` found a lane's file changed, else 2 where a lane is `UNRUN`, the command line or the
+/// scratch directory is refused or the record's write failed, else 0.
 pub fn main(args: &[String]) -> u8 {
     let (lanes, mode, root) = match root().and_then(|dir| select(args).map(|(l, m)| (l, m, dir))) {
         Ok(selected) => selected,
@@ -91,11 +91,14 @@ pub fn main(args: &[String]) -> u8 {
     let Some(before) = before else {
         return status(&verdicts, false);
     };
-    let (lines, stale) = digests::lines(mode == Mode::Record, root, &verdicts, &before, &pins);
-    for line in &lines {
+    let records = digests::lines(mode == Mode::Record, root, &verdicts, &before, &pins);
+    for line in &records.lines {
         let _ = writeln!(std::io::stdout(), "{line}");
     }
-    status(&verdicts, stale)
+    match status(&verdicts, records.stale) {
+        0 if records.unwritten => 2,
+        status => status,
+    }
 }
 
 /// The lanes and the mode a command line selects, or the one line of its refusal.

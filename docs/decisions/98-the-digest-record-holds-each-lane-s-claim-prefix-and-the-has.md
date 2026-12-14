@@ -40,7 +40,8 @@ lines read without a trailing comma:
   entries in another order or one entry twice.
 
 The lines stand in table order: a lane's own line, then its paths sorted, then the record's entries that the
-rendering lacks in the record's order, then the line of the file. A stale line gives status 1 (the half of
+rendering lacks in the record's order, then the line of the file. A full run compares the rendering made before its first lane,
+so a file changed during a full run is judged as it stood then; `--record` alone renders twice. A stale line gives status 1 (the half of
 `P-RUN-STATUS` that a stale record gives 1), and the lanes still run. `--row` renders and compares nothing (the
 half of `P-RUN-ROW` that a row run compares no digest), since a mutant's copy always holds a stale record.
 
@@ -50,7 +51,8 @@ equal those rendered after the last, a pure function of the verdicts and the two
 `formal: digests recorded`. Otherwise it writes nothing and prints `formal: digests not recorded: a lane did not
 pass`, with the status the lanes give, or `formal: digests not recorded: a lane's file changed during the run`,
 with status 1: the record on disk is stale against that tree. A write that fails prints `formal: digests not
-recorded: verification/digests.json: <the system's error>`. `formal: digests recorded` can stand beside status 1
+recorded: verification/digests.json: <the system's error>` and gives status 2 where nothing gives 1: no verdict
+stands for the record, and the file may be cut. `formal: digests recorded` can stand beside status 1
 from a stale subject list, since decision 10 names two conditions for the write and no third. No other path of
 the program writes the file, and no program reads it but the comparison: `reach.py` reads a record by its path.
 
@@ -62,6 +64,7 @@ and a hand edit of the record that keeps it current, are observed by no check: r
 `--record` with `--row` is refused with the usage line, now `usage: cargo xtask formal [--row <ledger row id> |
 --record]`, and status 2. This entry changes the usage line and the status rule of "One runner, `cargo xtask
 formal`": the status is 1 where a lane is `FAIL`, a stale line was printed or `--record` found a lane's file
-changed; else 2 where a lane is `UNRUN` or the command line or the scratch directory is refused; else 0. It
+changed; else 2 where a lane is `UNRUN`, the command line or the scratch directory is refused, or the record's
+write failed; else 0. It
 changes the last sentence of "No JSON or YAML reader enters the script crate": the crate keeps one dependency,
 the core.

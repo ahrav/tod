@@ -502,7 +502,9 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
 
 /// A full run's standard output holds the lane lines `lanes`, then the digest record's lines. These compare the
 /// checkout's own record, so they read current or stale by the tree, and the status follows them: `lane_status`
-/// beside `formal: digests current`, 1 beside stale lines.
+/// beside `formal: digests current`, 1 beside stale lines. This is a smoke check of a full run's shape: the
+/// ordinary tests take no part in the record's currency, and the unit tests of `digests::lines` hold the record
+/// lines, their order and their status over a temporary tree.
 fn assert_full_run(output: &Output, lanes: &str, lane_status: i32) {
     let out = String::from_utf8_lossy(&output.stdout);
     let rest = out.strip_prefix(lanes).unwrap_or_else(|| panic!("{out}"));
