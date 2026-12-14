@@ -234,10 +234,6 @@ impl Run {
     }
 }
 
-fn no_run() -> PortError {
-    PortError::new(PortErrorKind::Refused, "no run of this task under this id")
-}
-
 /// A free id and an id whose run another task owns get the same refusal.
 fn run_of(
     runs: &mut BTreeMap<CorrelationId, Run>,
@@ -246,7 +242,7 @@ fn run_of(
 ) -> Result<&mut Run, PortError> {
     runs.get_mut(&correlation)
         .filter(|run| run.task == task)
-        .ok_or_else(no_run)
+        .ok_or_else(|| PortError::new(PortErrorKind::Refused, "no run of this task under this id"))
 }
 
 impl InMemoryRunner {
@@ -360,8 +356,7 @@ impl Runner for InMemoryRunner {
                 ));
             }
             if state.runs.contains_key(&correlation) {
-                run_of(&mut state.runs, correlation, task)?;
-                return Ok(Submitted::Duplicate);
+                return run_of(&mut state.runs, correlation, task).map(|_| Submitted::Duplicate);
             }
             let applied = state.armed.of(FailedCall::SubmitApplied).take();
             let make = state.make.clone();
@@ -872,7 +867,8 @@ pub fn conformance_polls(
                 "submit" => port.submit(owned, another).map(drop),
                 "poll" => port.poll(owned, another).map(drop),
                 "answer" => port.answer(owned, another, seq, reply(other)),
-                _ => port.stop(owned, another),
+                "stop" => port.stop(owned, another),
+                _ => unreachable!("step 7 makes four calls"),
             };
             assert_refused(made, &format!("`{call}` for another task than the run's"));
             assert_eq!(
@@ -915,6 +911,7 @@ pub fn conformance_polls(
     );
 }
 
+/// `AsTask` names `task` in `poll`, `answer` and `stop`.
 struct AsTask<'a> {
     port: &'a dyn Runner,
     task: TaskId,

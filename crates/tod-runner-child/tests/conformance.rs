@@ -184,13 +184,13 @@ mod conformance {
                     if let Some(children) = children {
                         assert_eq!(
                             behind, children,
-                            "a duplicate or refused submission beside no other starts no process: the host's children stand as before it, zombies counted"
+                            "a duplicate or refused submission beside no other starts no process: the host's children stand as before it, zombies counted: {submitted:?}"
                         );
                     }
                     assert_eq!(
                         peer::waited_child_minor_faults(),
                         before,
-                        "a duplicate or refused submission must not start and reap a peer"
+                        "a duplicate or refused submission must not start and reap a peer: {submitted:?}"
                     );
                 }
                 submitted

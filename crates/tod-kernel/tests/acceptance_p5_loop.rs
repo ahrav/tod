@@ -3739,7 +3739,7 @@ mod acceptance {
             };
             assert_eq!(
                 context.task.id, owner,
-                "the first task's run reads the first task's context"
+                "request 2 is answered with the first task's wake context"
             );
         }
 

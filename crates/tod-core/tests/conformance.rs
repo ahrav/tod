@@ -2367,16 +2367,22 @@ mod conformance {
                 "the second value accepts its own five runs"
             );
 
+            let made = Arc::new(AtomicU32::new(0));
+            let arm_counted = |script| {
+                let counter = Arc::clone(&made);
+                runner.on_submit(Box::new(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    peer(script)
+                }));
+            };
             for run in [3, 4] {
-                conformance_polls(
-                    &runner,
-                    &|script| arm(&runner, script),
-                    &|| {},
-                    1,
-                    tasks,
-                    run,
-                );
+                conformance_polls(&runner, &arm_counted, &|| {}, 1, tasks, run);
             }
+            assert_eq!(
+                made.load(Ordering::SeqCst),
+                10,
+                "each fresh submit of the poll suite makes one peer, and a refused or repeated one makes none"
+            );
 
             submit_dropped_accepts_nothing();
             submit_applied_accepts_the_run_once();
@@ -2591,6 +2597,11 @@ mod conformance {
                     let end = RunPoll::Ended(cause);
                     assert_eq!(runner.poll(ended), Ok(end.clone()), "the run ended");
                     assert_eq!(
+                        runner.submit(ended, task(2)).map_err(|error| error.kind()),
+                        Err(PortErrorKind::Refused),
+                        "a submit for another task of a run that ended as {cause:?} is Refused"
+                    );
+                    assert_eq!(
                         runner.submit(ended, task(1)),
                         Ok(Submitted::Duplicate),
                         "a repeated submit of an ended run is Duplicate"
@@ -2731,6 +2742,14 @@ mod conformance {
                     "the peer asks request 2"
                 );
                 runner.fail_next(FailedCall::Answer, PortErrorKind::Unavailable);
+                assert_eq!(
+                    runner
+                        .0
+                        .answer(run, task(2), 2, other.clone())
+                        .map_err(|error| error.kind()),
+                    Err(PortErrorKind::Refused),
+                    "an answer for another task than the run's leaves the failure armed"
+                );
                 assert_eq!(
                     runner.answer(run, 1, other.clone()),
                     Ok(()),
