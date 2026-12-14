@@ -67,4 +67,7 @@ completion shown `Handled`: the take-in counts nothing and changes no event and 
 the wait by its own completion. `a_correlation_page_longer_than_its_limit_is_refused` answers one correlation read
 with 65 rows, 64 pending events of the id bound to another task and the wait's completion last: `next_work` answers
 `Unavailable`, the take-in counts nothing, every event, wait and task row stands as it was, and later walks complete
-the wait by its completion.
+the wait by its completion. `a_correlation_page_longer_than_its_limit_stores_no_wait` answers the same 65 rows to
+the search for a wait that is not stored yet, once under `register_wait` and once under a `commit_step` that creates
+the wait: each call answers `Unavailable`, no wait row is stored, every event and task row keeps its version, and
+over pages within the limit the same call stores the wait `Completed`.
