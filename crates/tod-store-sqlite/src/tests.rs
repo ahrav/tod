@@ -3473,6 +3473,54 @@ mod one_path {
         inner.connection.as_ref()?.path().map(PathBuf::from)
     }
 
+    const MKFIFO: [&str; 2] = ["/usr/bin/mkfifo", "/bin/mkfifo"];
+
+    fn mkfifo(path: &Path) {
+        let program = MKFIFO.map(Path::new).into_iter().find(|at| at.is_file());
+        let program = program.expect("mkfifo stands at a fixed system path");
+        let made = std::process::Command::new(program).arg(path).status();
+        assert!(made.expect("run mkfifo").success(), "mkfifo makes the FIFO");
+    }
+
+    #[test]
+    fn the_comparison_admits_one_directory_and_refuses_two_directories_or_none() {
+        let (mut case, [checked_above, checked, _, other, _]) = fixture("one-path-identity");
+        let link = case.path().join("link");
+        symlink(&checked_above, &link).expect("link to the directory above the checked store");
+        case.planted("link");
+        let refused = Err(OpenError::NotRegularFile);
+        owner_only(&other, 0o300);
+        let directories = [
+            crate::same_directory(&checked, &checked),
+            crate::same_directory(&link.join("store"), &checked),
+            crate::same_directory(&checked, &other),
+            crate::same_directory(&other, &checked),
+        ];
+        owner_only(&other, 0o700);
+        assert_eq!(
+            directories,
+            [Ok(()), Ok(()), refused.clone(), refused.clone()],
+            "one directory by its path and through a link, then two directories, one of mode 0300"
+        );
+        let file = checked.join(FILE_NAME);
+        let pipe = case.made_dir(Scratch::CASE, "pipe");
+        let pipe = case.dir_path(pipe);
+        mkfifo(&pipe);
+        let others = [
+            crate::same_directory(&checked, &checked.join("absent")),
+            crate::same_directory(&checked, &file),
+            crate::same_directory(&file, &file),
+            crate::same_directory(&checked, &pipe),
+        ];
+        fs::remove_file(&pipe).expect("remove the FIFO");
+        assert_eq!(
+            others,
+            [(); 4].map(|()| refused.clone()),
+            "no entry, a regular file, a regular file beside itself, and a FIFO with no writer"
+        );
+        case.remove();
+    }
+
     /// The hook runs between the checks and the engine's open and points the link above the store at the
     /// other directory.
     #[test]
