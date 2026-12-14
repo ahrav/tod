@@ -1047,3 +1047,135 @@ fn episode_2_passes_a_send_mark_whose_operation_another_task_owns() {
         );
     }
 }
+
+/// The stored holder and token of the claimed task ahead of the put that the watch of `taken_over` makes and
+/// behind it, with the worker of slot 0.
+type Forged = ([(Option<WorkerId>, FencingToken); 2], Option<WorkerId>);
+
+/// `registering(&[2])` with a watch that records every commit from the first read of slot 1's nested claim
+/// on. With `forged`, the watch makes one commit through slot 1's wrapped record store behind that read, inside
+/// the claim's mark: the stored task again with its token raised, its expiry one lease term past the store's
+/// time and its holder as stored. The kernel's claim behind it meets the changed version and then a live lease
+/// of the stored holder.
+fn taken_over(forged: bool) -> (Scenario, Hooks, Commits, Arc<Mutex<Option<Forged>>>) {
+    use std::sync::atomic::AtomicBool;
+    use tod_core::records::Timestamp;
+    let (mut hooks, cell) = run_handle();
+    let commits: Commits = Arc::default();
+    let stored: Arc<Mutex<Option<Forged>>> = Arc::default();
+    let (sink, seen) = (Arc::clone(&commits), Arc::clone(&stored));
+    let entered = AtomicBool::new(false);
+    hooks.watch = Some(Box::new(move |slot, call, outcome, stack| {
+        let run = hold(&cell, "run").upgrade().unwrap();
+        let claiming = match run.core().flights.get(&slot).map(|f| &f.mark.verb) {
+            Some(Verb::Claim(task)) if slot == SlotId(1) && stack.len() == 2 => Some(*task),
+            _ => None,
+        };
+        let read = claiming.filter(|_| call.method == Method::Get);
+        let first = read.filter(|_| !entered.swap(true, Ordering::Relaxed));
+        if let Keys::Puts(puts) = &call.keys
+            && entered.load(Ordering::Relaxed)
+        {
+            let commit = (slot, outcome.clone(), stack.to_vec(), puts.clone());
+            hold(&sink, "commits").push(commit);
+        }
+        let Some(task) = first.filter(|_| forged) else {
+            return;
+        };
+        let store = run.world.host().record_store();
+        let row = store.get(&Key::Task(task)).expect("a read");
+        let row = row.expect("the task");
+        let Record::Task(mut held) = row.record().clone() else {
+            panic!("a task under the task's key");
+        };
+        let before = (held.lease_holder, held.fencing_token);
+        held.fencing_token = held.fencing_token.successor().expect("a later token");
+        let term = run.world.store_time().as_millis() + tod_core::verbs::LEASE_TERM_MS;
+        held.lease_expires_at = Some(Timestamp::from_millis(term));
+        let put = Transaction::new().put(Record::Task(held), Expect::Version(row.version()));
+        let engine: Arc<dyn crate::ports::Engine> = Arc::<super::super::Run>::clone(&run);
+        let adapters = Arc::new(run.world.host().worker());
+        let ports = crate::ports::slot_ports(slot, adapters, engine).0;
+        ports.record_store.commit(put).expect("the put applies");
+        let held = run.world.task(task).expect("the task");
+        let after = (held.lease_holder, held.fencing_token);
+        let holder = run.core().workers[0];
+        *hold(&seen, "stored") = Some(([before, after], holder));
+    }));
+    (registering(&[2]), hooks, commits, stored)
+}
+
+/// The watch of row 13 starts at the observed grant. A commit inside episode 2's nested claim that raises the
+/// task's token and leaves the first holder in place applies, and the holder's verb then meets the conflict and
+/// the fence on that task; `row13.register_wait` counts nothing, since no claim was granted to the other slot.
+/// The kernel's own takeover, in the same scenario and at the same seed, counts once.
+#[test]
+fn row_13_counts_no_fence_behind_a_nested_put_that_grants_the_other_slot_nothing() {
+    let seed = 17;
+    assert_eq!(
+        (crate::seed::cohort(seed), crate::seed::episode_digit(seed)),
+        (1, 2)
+    );
+    for (forged, counted) in [(true, None), (false, Some(&1))] {
+        for oracle in [Oracle::On, Oracle::Off] {
+            let row = format!("forged {forged}, {oracle:?}");
+            let (scenario, hooks, commits, stored) = taken_over(forged);
+            let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
+            let commits = hold(&commits, "commits").clone();
+            let nested = |commit: &&Commit| commit.2.as_slice() == [SlotId(0), SlotId(1)];
+            let inside: Vec<&Commit> = commits.iter().take_while(nested).collect();
+            let (first, rest) = inside
+                .split_first()
+                .expect("a commit inside the nested claim");
+            let task = first.3.iter().find_map(|key| match key {
+                Key::Task(task) => Some(*task),
+                _ => None,
+            });
+            let task =
+                task.unwrap_or_else(|| panic!("{row}: the first puts the task: {commits:?}"));
+            assert_eq!(first.1, Outcome::Done, "{row}: {commits:?}");
+            let conflict = Outcome::Refused(CommitError::Conflict(Key::Task(task)));
+            let fenced = Outcome::Refused(CommitError::Fenced(task));
+            if forged {
+                let stored = hold(&stored, "stored").take();
+                let ([before, after], holder) = stored.expect("the watch's put");
+                assert!(holder.is_some(), "{row}");
+                assert_eq!(
+                    (before.0, after.0),
+                    (holder, holder),
+                    "{row}: the put leaves the first holder in place"
+                );
+                assert!(after.1 > before.1, "{row}: the put raises the token");
+                let outcomes: Vec<&Outcome> = rest.iter().map(|commit| &commit.1).collect();
+                assert_eq!(
+                    outcomes,
+                    [&conflict],
+                    "{row}: the kernel's claim meets the changed version and grants nothing: {commits:?}"
+                );
+            } else {
+                assert!(
+                    rest.is_empty(),
+                    "{row}: the kernel's claim is one commit: {commits:?}"
+                );
+            }
+            let outer: Vec<&Outcome> = commits[inside.len()..]
+                .iter()
+                .filter(|commit| commit.0 == SlotId(0))
+                .map(|commit| &commit.1)
+                .take(2)
+                .collect();
+            assert_eq!(
+                outer,
+                [&conflict, &fenced],
+                "{row}: the holder's verb meets the conflict and then the fence: {commits:?}"
+            );
+            passed(&report);
+            assert_eq!(
+                report.witnesses.get(witness::ROW_13_REGISTER_WAIT),
+                counted,
+                "{row}: {}",
+                report.line()
+            );
+        }
+    }
+}

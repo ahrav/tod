@@ -47,7 +47,10 @@ put keys, the id, the task, the proposed state and the destination of each opera
    then names the claiming slot's worker under a token above the one read before. Both reads stand outside the
    engine's lock, with the oracle on and off alike. The task's first claim is recorded behind that commit, so
    row 9 and episode 3's first holder follow it, and a put that leaves the task's token and holder as stored
-   records no first claim.
+   records no first claim. The row 13 watch is armed by that read as well: episode 2 starts it behind its
+   nested claim only where a commit of that claim was taken as the claim of the marked task by the other slot.
+   A commit inside the nested claim that raises the token and leaves the holder as stored, or that puts
+   another record, starts no watch, and the fence the first holder then meets counts nothing.
 3. Row 2 credits a destination the task held no operation at, as the table states.
 
 One limit stands. A fenced put of the lease's task's own stored intent, unchanged, inside a `request_effect`

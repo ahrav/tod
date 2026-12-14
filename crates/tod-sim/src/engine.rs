@@ -133,6 +133,10 @@ struct Core {
     crashed: BTreeSet<WorkerId>,
     taken_over: BTreeSet<TaskId>,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
+    /// The slot and task of the last observed grant: an applied commit of `claim` behind which the stored task
+    /// names the claiming slot's worker under a token above the one read before it. Episode 2 clears it ahead
+    /// of its nested claim and takes it behind that claim.
+    granted: Option<(SlotId, TaskId)>,
     stale: Option<StaleWatch>,
     last: Option<Arc<Snapshot>>,
     snapshots: u64,
@@ -341,6 +345,7 @@ pub(crate) fn execute(
         crashed: BTreeSet::new(),
         taken_over: BTreeSet::new(),
         lost_send: None,
+        granted: None,
         stale: None,
         last: None,
         snapshots: 0,
@@ -404,10 +409,6 @@ impl Run {
 
     pub(crate) fn failed(&self) -> bool {
         self.core().report.failure.is_some()
-    }
-
-    pub(crate) fn applied(&self) -> u64 {
-        self.applied.load(Ordering::Relaxed)
     }
 
     pub(crate) fn fail(&self, failure: Failure) {
@@ -741,11 +742,16 @@ impl Run {
         }
     }
 
-    /// In episode 2, the engine runs the claim in `other`'s stack frame.
+    /// In episode 2, the engine runs the claim in `other`'s stack frame. The watch of row 13 starts where the
+    /// engine observed the grant: a commit of that claim behind which the stored task names `other`'s worker
+    /// under a raised token.
     fn claim_for(&self, holder: SlotId, mark: Option<&Mark>, other: SlotId, task: TaskId) {
-        let before = self.applied();
         let mut seat = self.take(other);
-        self.core().stack.push(other);
+        {
+            let mut core = self.core();
+            core.granted = None;
+            core.stack.push(other);
+        }
         let claimed = seat
             .ctx
             .call(Verb::Claim(task), None, |kernel| kernel.claim(task));
@@ -761,7 +767,7 @@ impl Run {
             }
         }
         self.put(other, seat);
-        if self.applied() == before {
+        if self.core().granted.take() != Some((other, task)) {
             return;
         }
         let Some(mark) = mark else {
@@ -1275,6 +1281,7 @@ impl Engine for Run {
                 core.count(witness::ROW_7);
             }
             if let Some((task, claimant, predecessor)) = &claimed {
+                core.granted = Some((slot, task.id));
                 let first = (task.fencing_token, *claimant);
                 let (_, first_worker) = *core.first_claims.entry(task.id).or_insert(first);
                 let crashed = core.crashed.contains(&first_worker);
