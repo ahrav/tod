@@ -785,8 +785,6 @@ mod tests {
         );
     }
 
-    /// A write at a given id answers by the key its commit met: `Taken` for the entry's own key, `Guarded` for
-    /// an id of `absent`, and the refusal of `record_trace` for every other key.
     #[test]
     fn a_write_at_an_id_names_the_key_its_commit_met() {
         let memory = InMemoryPorts::new(3);

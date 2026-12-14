@@ -67,9 +67,11 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
   absent.
   Of an output whose commit landed late and the next turn's input, the first to commit stands: an input that meets
   a left-out output settles at nothing, sends nothing and returns `Contended`, so a new call rebuilds with the
-  output; an output that meets the next input, or its own id taken, settles by the outcome and returns the refused
-  kind with an empty detail, so `Contended` always means that nothing was sent, and that output never enters a
-  later prefix. A fault entry is no part.
+  output; an output that meets the next input goes to the late write, which stores it at the late-output id, and
+  the turn settles by the outcome and returns the answer (`80-store-late-answers-outside-prompt-history.md`); an
+  output that finds its own id taken settles by the outcome and returns the refused kind with an empty detail. So
+  `Contended` always means that nothing was sent, and neither output enters a later prefix. A fault entry is no
+  part.
 - **A position holds an output or a fault.** By the decision panel's ruling on this pull request, history refuses
   a position that holds both. Derived ids and minted ids share one id space, so a row written outside the turn
   can stand at a faulted turn's output id with no row rewritten, while the kernel's own turn writes one of the
