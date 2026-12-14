@@ -125,6 +125,12 @@ mod plan {
     use tod_sim::scenarios::waits;
     use tod_sim::seed::cohort;
 
+    fn registered(name: &str) -> tod_sim::report::Case {
+        let mut cases = waits::cases().into_iter();
+        let case = cases.find(|case| case.name == name);
+        case.unwrap_or_else(|| panic!("{name} is registered"))
+    }
+
     /// Literal bounds keep the test's size limits independent of the planner's constants.
     #[test]
     fn each_plan_keeps_its_sizes() {
@@ -347,6 +353,7 @@ mod plan {
 
     #[test]
     fn each_wait_case_records_its_plan_and_runs_its_profile() {
+        use tod_sim::faults::KIND_EPISODE;
         use tod_sim::plan_tasks::Closing;
         use tod_sim::plan_waits::{KIND_PLAN, KIND_PLAN_DEADLINE, KIND_PLAN_ROW, KIND_PLAN_TASK};
         let codes = [Class::Early, Class::Racing, Class::Late, Class::Never];
@@ -357,9 +364,34 @@ mod plan {
             assert_eq!(shape.profile.episodes, episodes, "{name}");
             assert_eq!(shape.profile.drawn_crashes, crashes, "{name}");
             let (mut slot_counts, mut task_counts) = (BTreeSet::new(), BTreeSet::new());
+            let (mut selected, mut drawn) = (BTreeSet::new(), false);
             for seed in 0..64 {
                 let at = format!("{name} seed {seed}");
                 let report = (case.run)(seed, Oracle::Off);
+                let digit = (seed / 8) % 8;
+                let number: u8 = match digit {
+                    1 => 1,
+                    2..=4 => 2,
+                    5 => 3,
+                    6 => 4,
+                    _ => 0,
+                };
+                let aimed = seed % 8 != 0 && episodes.contains(&number);
+                let mut plan_records = report.trace.records().iter();
+                let episode = plan_records.find(|d| d.kind == KIND_EPISODE);
+                assert_eq!(
+                    episode.map(|d| d.value),
+                    Some(if aimed { digit } else { 0 }),
+                    "{at}: the episode the registered case selects"
+                );
+                let crashed = report.words.contains(&Word::Crash);
+                if aimed {
+                    selected.insert(number);
+                }
+                if !(aimed && matches!(number, 1 | 3)) {
+                    assert!(crashes || !crashed, "{at}: a drawn crash");
+                    drawn |= crashed;
+                }
                 let plan = TaskPlan::new(&shape, name, seed);
                 assert!((slots.0..=slots.1).contains(&plan.slots), "{at}");
                 slot_counts.insert(plan.slots);
@@ -428,6 +460,15 @@ mod plan {
             }
             assert_eq!(slot_counts, (slots.0..=slots.1).collect(), "{name}: slots");
             assert_eq!(task_counts, (1..=4).collect(), "{name}: tasks");
+            assert_eq!(
+                selected,
+                episodes.iter().copied().collect(),
+                "{name}: each listed episode is selected at some seed"
+            );
+            assert_eq!(
+                drawn, crashes,
+                "{name}: a crash at some seed whose episode crashes no slot"
+            );
         }
     }
 
@@ -615,15 +656,11 @@ mod plan {
             };
             assert_eq!(count(other), 0, "seed {seed}");
         }
-        let wait_cases = [
-            (waits::I3_SHAPE, waits::I3),
-            (waits::I6_CRASH_SHAPE, waits::I6_CRASH),
-            (waits::I6_STALE_SHAPE, waits::I6_STALE),
-        ];
-        for (shape, case) in wait_cases {
+        for case in [waits::I3, waits::I6_CRASH, waits::I6_STALE] {
+            let run = registered(case).run;
             let mut repeated = false;
             for seed in 0..64 {
-                let report = run_shape(&shape, case, seed, Oracle::Off);
+                let report = run(seed, Oracle::Off);
                 let again = report.witnesses.get(WAIT_AGAIN).copied().unwrap_or(0);
                 let enabled = COHORTS[usize::from(cohort(seed))].contains(&Word::Duplicate);
                 assert!(enabled || again == 0, "{case} seed {seed}: {again}");
@@ -635,13 +672,11 @@ mod plan {
 
     #[test]
     fn a_run_without_reorder_reports_no_reorder() {
-        for (shape, case) in [
-            (waits::I3_SHAPE, waits::I3),
-            (waits::I6_CRASH_SHAPE, waits::I6_CRASH),
-        ] {
+        for case in [waits::I3, waits::I6_CRASH] {
+            let run = registered(case).run;
             let mut reported = false;
             for seed in 0..64 {
-                let report = run_shape(&shape, case, seed, Oracle::Off);
+                let report = run(seed, Oracle::Off);
                 let enabled = COHORTS[usize::from(cohort(seed))].contains(&Word::Reorder);
                 let words = report.words.contains(&Word::Reorder);
                 assert!(enabled || !words, "{case} seed {seed}: {:?}", report.words);
