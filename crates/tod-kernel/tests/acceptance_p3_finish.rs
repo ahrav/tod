@@ -2254,7 +2254,13 @@ mod acceptance {
             let lease = fx.task(Serves::Goal);
             let (kernel, hooked) = fx.hooked();
             let taken = Arc::new(Mutex::new(vec![]));
-            let woken = watch_commits(&fx, &hooked, &taken);
+            let (mut watch, woken) = commit_watch(&fx, &taken);
+            let applied = Arc::new(Mutex::new(vec![]));
+            let kept = applied.clone();
+            hooked.record_commits(move |transaction| {
+                watch(transaction);
+                kept.lock().unwrap().push(transaction.guards().to_vec());
+            });
             let check = |calls: usize, requested: &[CorrelationId], woke: TaskState| {
                 assert_eq!(
                     hooked.ran().before_commit,
@@ -2297,6 +2303,22 @@ mod acceptance {
                         "call {calls}: the task after the completing commit"
                     );
                 }
+                // The verb's own commit applies first in each call, so the looks' commits start at index 1.
+                let fence = Guard::Fence(lease.task, lease.token);
+                let look = if woke == TaskState::Running {
+                    let (_, version) = fx.rig.task(lease.task);
+                    let task_check = Guard::Check(Key::Task(lease.task), Expect::Version(version));
+                    vec![fence, task_check]
+                } else {
+                    vec![fence]
+                };
+                let looks = vec![look; requested.len()];
+                let commits = std::mem::take(&mut *applied.lock().unwrap());
+                assert_eq!(
+                    commits.get(1..),
+                    Some(&looks[..]),
+                    "call {calls}: a look's guards are the fence, then the check of a running task's row: {commits:?}"
+                );
             };
             let registered = fx.rig.correlation();
             completions_in_between(&fx, &hooked, &[registered], "registered", &taken);
