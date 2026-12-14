@@ -92,7 +92,13 @@ slot's role order drawn. The sweep's list holds the rows of decision 12 named in
 the effect-row entry and `step.named_stored`, a witness of this part beyond that table; rows 4 and 11 must
 occur under `sim::i2::` and the rest in any case of the file.
 
-**Left for the lead.** The task plan's draws reach the trace only through the decisions they shape; recording
-the plan itself as run-wide decisions needs a field of the engine's `Scenario` and a change of `engine.rs`,
-which are files of ticket 28 that the `burst` scenario's unit shares, and the request `30-plan-draws-in-the-trace` asks the lead
-for that change.
+**The plan's draws.** The task plan's draws reach the trace only through the decisions they shape. The engine's
+`Scenario` holds a `decisions` field since the merge of the `burst` scenario's branch, and the `tasks` scenario
+passes an empty list there. By the lead's answer to the request `30-role-draw-and-probe`, the plan records its
+draws in that field with the wait rows of the ticket's second part, in ticket 164, so that the scenario's
+digests move once.
+
+**Row 11's report.** Under a kernel that leaves a `Dispatched` operation whose write is absent as it is, a
+run of `sim::i2::` fails by name at the liveness bound, as decision 9 of the specification orders, and its
+failure text states `end_operations(I2.m)` as the end conditions' finding, the function and clause that
+decision 12 names for row 11, so the report follows decision 9.

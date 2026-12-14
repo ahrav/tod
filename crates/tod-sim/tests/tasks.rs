@@ -116,7 +116,7 @@ mod plan {
     use tod_core::predicates::RowKind;
     use tod_core::records::DestinationId;
     use tod_sim::faults::COHORTS;
-    use tod_sim::plan_tasks::{RowPlan, Shape, TaskPlan, delivery, destination};
+    use tod_sim::plan_tasks::{Closing, RowPlan, Shape, TaskPlan, delivery, destination};
     use tod_sim::plan_waits::{Class, DEADLINES_MS, Rows, WaitRow, Waits, correlation};
     use tod_sim::report::{Decision, Oracle, Word};
     use tod_sim::roles::tasks::witness;
@@ -401,6 +401,46 @@ mod plan {
             }
             assert_eq!(slot_counts, (slots.0..=slots.1).collect(), "{name}: slots");
             assert_eq!(task_counts, (1..=4).collect(), "{name}: tasks");
+        }
+    }
+
+    #[test]
+    fn the_plans_of_the_seeds_reach_the_sizes_of_their_shape() {
+        let shapes = [
+            (I2_SHAPE, I2, 2),
+            (crate::ALL_WORDS_SHAPE, crate::ALL_WORDS, 3),
+        ];
+        for (shape, case, most) in shapes {
+            let plans: Vec<TaskPlan> = (0..64)
+                .map(|seed| TaskPlan::new(&shape, case, seed))
+                .collect();
+            let slots: BTreeSet<usize> = plans.iter().map(|plan| plan.slots).collect();
+            assert_eq!(slots, BTreeSet::from([2, 3]), "{case}: slots");
+            let tasks: BTreeSet<usize> = plans.iter().map(|plan| plan.tasks.len()).collect();
+            assert_eq!(tasks, BTreeSet::from([3, 4]), "{case}: tasks");
+            let findings = || {
+                let tasks = plans.iter().flat_map(|plan| &plan.tasks);
+                tasks.filter(|task| task.finding.is_some())
+            };
+            let rows: BTreeSet<usize> = findings().map(|task| task.rows.len()).collect();
+            assert_eq!(rows, (1..=most).collect(), "{case}: rows of a task");
+            let first = findings().filter_map(|task| {
+                task.rows.iter().find_map(|row| match row {
+                    RowPlan::Effect(to) => Some(*to),
+                    RowPlan::Wait(_) => None,
+                })
+            });
+            let first: BTreeSet<usize> = first.collect();
+            assert_eq!(
+                first,
+                BTreeSet::from([0, 1]),
+                "{case}: the first effect row's destination"
+            );
+            let closing = |verb| plans.iter().any(|plan| plan.closing == verb);
+            assert!(
+                closing(Closing::RecordReceipt) && closing(Closing::Reconcile),
+                "{case}: the closing verbs"
+            );
         }
     }
 

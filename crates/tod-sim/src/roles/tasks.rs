@@ -201,9 +201,19 @@ pub struct Slot {
 }
 
 impl Slot {
+    /// All `Run` instances for a scenario share one `Sending` set.
     #[must_use]
-    pub(crate) const fn new(pump: Pump, host: Host, run: Run) -> Self {
-        Self { pump, host, run }
+    pub(crate) fn all(plan: &Arc<TaskPlan>) -> Vec<Self> {
+        let sending = Sending::default();
+        let slot = |_| Self {
+            pump: Pump {
+                batch: 1..=3,
+                hold: Box::new(|_| false),
+            },
+            host: Host::new(Arc::clone(plan)),
+            run: Run::new(Arc::clone(plan), Arc::clone(&sending)),
+        };
+        (0..plan.slots).map(slot).collect()
     }
 }
 
@@ -714,13 +724,16 @@ mod tests {
     use crate::report::FailureId;
     use crate::roles::faults::grant_delivery;
     use crate::roles::fixture::{
-        another, before_calls, past, planned, row_event, step_and_dispatch, step_to,
+        another, before_calls, methods_since, past, planned, row_event, starts, step_and_dispatch,
+        step_to,
     };
+    use crate::scenarios::tasks::{I2, I2_SHAPE};
     use crate::world::World;
-    use crate::world::testing::{A, B, Rig, START, rig};
+    use crate::world::testing::{A, B, Rig, START, arrival, put_again, rig, source};
+    use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
-    use tod_core::predicates::ExpectedWork;
-    use tod_core::records::WorkerId;
+    use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
+    use tod_core::records::{DeliveryKey, WorkerId};
     use tod_kernel::Kernel;
 
     /// A plan of one goal-serving task with one effect row at the first destination. With `closing` the plan
@@ -773,6 +786,11 @@ mod tests {
         (method, Box::new(grant))
     }
 
+    fn refuse(slot: SlotId, method: Method) -> Ahead {
+        let grant = move |engine: &Scripted, nth| engine.grant(slot, nth, Grant::FailBefore);
+        (method, Box::new(grant))
+    }
+
     fn stored(world: &World, id: OperationId) -> Operation {
         let Some(Record::Operation(held)) = world.read(&Key::Operation(id)) else {
             panic!("the stored operation");
@@ -784,49 +802,79 @@ mod tests {
     /// `Unavailable`, so the operation stands `Dispatched` with no write. Ahead of the destination lookup of
     /// its second `dispatch`, the other slot takes the task over and takes its run step's `dispatch`, whose
     /// first delivery loses its answer.
+    fn nested_takeover(closing: Option<Closing>) -> Nested {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut outer = rig.slot(A, 0);
+        let (planned, task) = another(&rig, &mut outer, "t0r0", 0);
+        let expected = ExpectedWork::new(vec![planned]);
+        let plan = plan(expected.clone(), closing);
+        let mut runs = Slot::all(&plan).into_iter().map(|slot| slot.run);
+        let mut first = runs.next().expect("the first slot's run step");
+        let second = runs.next().expect("the second slot's run step");
+        assert_eq!(claim(&mut outer, &expected), Ok(Did::Acted));
+        let expiry = outer.lease().expect("a lease").expires_at;
+        let id = step_to(&rig, &mut outer, task, &expected.tasks[0].rows[0]);
+        let nested = Arc::new(Mutex::new((rig.slot(B, 0), second, None)));
+        let (inner, clock, work) = (Arc::clone(&nested), Arc::clone(&world), expected);
+        let takeover = move |_: &Scripted, _| {
+            let mut inner = hold(&inner, "the nested slot");
+            let (slot, run, did) = &mut *inner;
+            clock.move_store(past(expiry));
+            assert_eq!(claim(slot, &work), Ok(Did::Acted));
+            assert_eq!(slot.lease().map(|lease| lease.task), Some(task));
+            *did = Some(run.dispatch(slot));
+        };
+        script(
+            &rig,
+            A,
+            vec![
+                lose(A, Method::Commit),
+                (Method::Lookup, Box::new(takeover)),
+            ],
+        );
+        script(&rig, B, vec![lose(B, Method::Deliver)]);
+        assert_eq!(first.dispatch(&mut outer), Ok(Did::Acted));
+        let marked = stored(&world, id);
+        assert_eq!(marked.state, Dispatched, "{closing:?}: the mark applied");
+        assert!(!world.holds_write(&marked), "{closing:?}: no send yet");
+        assert_eq!(first.dispatch(&mut outer), Ok(Did::Acted));
+        Nested {
+            rig,
+            plan,
+            task,
+            id,
+            inner: nested,
+        }
+    }
+
+    /// After the outer holder's second `dispatch`, `inner` holds the takeover slot, its `Run`, and its nested
+    /// `dispatch` result.
+    struct Nested {
+        rig: Rig,
+        plan: Arc<TaskPlan>,
+        task: TaskId,
+        id: OperationId,
+        inner: Arc<Mutex<Taken>>,
+    }
+
+    type Taken = (SlotContext, Run, Option<Result<Did, Failure>>);
+
     #[test]
     fn a_nested_dispatch_leaves_a_planned_cancel_write_to_the_closing_verb() {
         for (closing, counter) in [
             (Closing::RecordReceipt, witness::ROW_4_RECORD_RECEIPT),
             (Closing::Reconcile, witness::ROW_4_RECONCILE),
         ] {
-            let rig = rig();
+            let Nested {
+                rig,
+                plan,
+                task,
+                id,
+                inner,
+            } = nested_takeover(Some(closing));
             let world = Arc::clone(&rig.shared.world);
-            let mut outer = rig.slot(A, 0);
-            let (planned, task) = another(&rig, &mut outer, "t0r0", 0);
-            let expected = ExpectedWork::new(vec![planned]);
-            let plan = plan(expected.clone(), Some(closing));
-            let sending = Sending::default();
-            let mut first = Run::new(Arc::clone(&plan), Arc::clone(&sending));
-            let second = Run::new(Arc::clone(&plan), sending);
-            assert_eq!(claim(&mut outer, &expected), Ok(Did::Acted));
-            let expiry = outer.lease().expect("a lease").expires_at;
-            let id = step_to(&rig, &mut outer, task, &expected.tasks[0].rows[0]);
-            let nested = Arc::new(Mutex::new((rig.slot(B, 0), second, None)));
-            let (inner, clock, work) = (Arc::clone(&nested), Arc::clone(&world), expected);
-            let takeover = move |_: &Scripted, _| {
-                let mut inner = hold(&inner, "the nested slot");
-                let (slot, run, did) = &mut *inner;
-                clock.move_store(past(expiry));
-                assert_eq!(claim(slot, &work), Ok(Did::Acted));
-                assert_eq!(slot.lease().map(|lease| lease.task), Some(task));
-                *did = Some(run.dispatch(slot));
-            };
-            script(
-                &rig,
-                A,
-                vec![
-                    lose(A, Method::Commit),
-                    (Method::Lookup, Box::new(takeover)),
-                ],
-            );
-            script(&rig, B, vec![lose(B, Method::Deliver)]);
-            assert_eq!(first.dispatch(&mut outer), Ok(Did::Acted));
-            let marked = stored(&world, id);
-            assert_eq!(marked.state, Dispatched, "{closing:?}: the mark applied");
-            assert!(!world.holds_write(&marked), "{closing:?}: no send yet");
-            assert_eq!(first.dispatch(&mut outer), Ok(Did::Acted));
-            let mut inner = hold(&nested, "the nested slot");
+            let mut inner = hold(&inner, "the nested slot");
             let (slot, run, did) = &mut *inner;
             assert_ne!(
                 stored(&world, id).state,
@@ -850,6 +898,48 @@ mod tests {
             assert_eq!(slot.counters().get(counter), Some(&1), "{closing:?}");
             rig.engine.release();
         }
+    }
+
+    /// For a task that the plan leaves running, the nested `dispatch` enters the verb and its delivery writes
+    /// at the destination. Slot B's write precedes slot A's destination lookup.
+    #[test]
+    fn a_nested_dispatch_outside_the_cancel_set_enters_the_verb() {
+        let Nested { rig, id, inner, .. } = nested_takeover(None);
+        let world = Arc::clone(&rig.shared.world);
+        let inner = hold(&inner, "the nested slot");
+        assert_eq!(inner.2, Some(Ok(Did::Acted)), "the nested dispatch");
+        let delivered = |seen: &Seen| match seen {
+            Seen::Before(slot, call) => *slot == B && call.method == Method::Deliver,
+            _ => false,
+        };
+        assert!(rig.engine.seen().iter().any(delivered), "a nested delivery");
+        let held = stored(&world, id);
+        assert!(world.holds_write(&held), "a held write");
+        let receipt = receipt_of(&world.snapshot(), &held);
+        assert!(receipt.is_some());
+        assert_eq!((held.state, &held.receipt), (Confirmed, &receipt));
+        rig.engine.release();
+    }
+
+    #[test]
+    fn the_run_steps_of_one_scenario_share_one_sending_set() {
+        let mut counts = BTreeSet::new();
+        for seed in 0..64 {
+            let plan = Arc::new(TaskPlan::new(&I2_SHAPE, I2, seed));
+            let slots = Slot::all(&plan);
+            assert_eq!(slots.len(), plan.slots, "seed {seed}");
+            counts.insert(slots.len());
+            let shared = &slots[0].run.sending;
+            for slot in &slots {
+                assert!(Arc::ptr_eq(&slot.run.sending, shared), "seed {seed}");
+                assert!(Arc::ptr_eq(&slot.run.plan, &plan), "seed {seed}");
+                assert!(Arc::ptr_eq(&slot.host.plan, &plan), "seed {seed}");
+            }
+            let other = Slot::all(&plan);
+            let apart = !Arc::ptr_eq(&other[0].run.sending, shared);
+            assert!(apart, "seed {seed}: one set for each scenario");
+        }
+        assert_eq!(counts, BTreeSet::from([2, 3]), "the slot counts drawn");
     }
 
     #[test]
@@ -1072,6 +1162,310 @@ mod tests {
                     "{closing:?}, {state:?}, exact={exact}"
                 );
             }
+        }
+    }
+
+    fn lost_answer(rig: &Rig, slot: &mut SlotContext) -> (ExpectedWork, TaskId, OperationId) {
+        let (expected, task) = planned(rig, slot);
+        assert_eq!(claim(slot, &expected), Ok(Did::Acted));
+        grant_delivery(rig, Grant::ApplyAndFail);
+        let state = step_and_dispatch(rig, slot, task, &expected.tasks[0].rows[0]);
+        assert_eq!(state, OperationState::Unknown);
+        let id = rig.shared.world.task_operations(task)[0].id;
+        (expected, task, id)
+    }
+
+    #[test]
+    fn a_planned_cancel_write_takes_its_receipt_behind_the_cancel() {
+        for (closing, counter) in [
+            (Closing::RecordReceipt, witness::ROW_4_RECORD_RECEIPT),
+            (Closing::Reconcile, witness::ROW_4_RECONCILE),
+        ] {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (expected, task, id) = lost_answer(&rig, &mut slot);
+            let mut host = Host::new(plan(expected, Some(closing)));
+            let calls = before_calls(&rig, A);
+            assert_eq!(host.receipt(&mut slot), Ok(Did::Idle), "{closing:?}");
+            assert_eq!(before_calls(&rig, A), calls, "{closing:?}: a port call");
+            assert_eq!(stored(&world, id).state, OperationState::Unknown);
+            assert_eq!(host.cancel(&mut slot), Ok(Did::Acted), "{closing:?}");
+            let state = world.task(task).map(|held| held.state);
+            assert_eq!(state, Some(TaskState::Cancelled), "{closing:?}");
+            assert_eq!(host.receipt(&mut slot), Ok(Did::Acted), "{closing:?}");
+            assert_eq!(stored(&world, id).state, Confirmed, "{closing:?}");
+            assert_eq!(slot.counters().get(counter), Some(&1), "{closing:?}");
+            rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn a_late_receipt_is_reconcile_or_record_receipt_by_the_slot_s_draw() {
+        let mut verbs = BTreeSet::new();
+        for stream in 0..8 {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = SlotContext::new(A, rig.shared.clone(), InMemoryEntropy::new(stream), 0);
+            let (expected, _, id) = lost_answer(&rig, &mut slot);
+            let receipt = receipt_of(&world.snapshot(), &stored(&world, id));
+            assert!(receipt.is_some(), "stream {stream}: a held write");
+            let mut host = Host::new(plan(expected, None));
+            let first = before_calls(&rig, A);
+            assert_eq!(host.receipt(&mut slot), Ok(Did::Acted), "stream {stream}");
+            let looked = methods_since(&rig, A, first).any(|method| method == Method::Lookup);
+            let drawn = (A, KIND_RECEIPT_VERB, u64::from(looked));
+            assert!(
+                rig.decisions().contains(&drawn),
+                "stream {stream}: {drawn:?}"
+            );
+            let held = stored(&world, id);
+            assert_eq!((held.state, &held.receipt), (Confirmed, &receipt));
+            assert!(slot.counters().is_empty(), "stream {stream}");
+            verbs.insert(looked);
+            rig.engine.release();
+        }
+        assert_eq!(verbs, BTreeSet::from([false, true]), "the verbs drawn");
+    }
+
+    #[test]
+    fn a_dispatched_operation_with_a_held_write_is_the_closing_verb_s_in_the_cancel_set() {
+        for closing in [None, Some(Closing::RecordReceipt), Some(Closing::Reconcile)] {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+            let expected = ExpectedWork::new(vec![planned]);
+            let plan = plan(expected.clone(), closing);
+            let mut run = Run::new(Arc::clone(&plan), Sending::default());
+            assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+            let id = step_to(&rig, &mut slot, task, &expected.tasks[0].rows[0]);
+            let mark: Ahead = (Method::Commit, Box::new(|_, _| ()));
+            script(&rig, A, vec![mark, refuse(A, Method::Commit)]);
+            assert_eq!(run.dispatch(&mut slot), Ok(Did::Acted), "{closing:?}");
+            let held = stored(&world, id);
+            assert_eq!(held.state, Dispatched, "{closing:?}: the outcome commit");
+            assert!(world.holds_write(&held), "{closing:?}: a held write");
+            let Some(closing) = closing else {
+                assert_eq!(run.dispatch(&mut slot), Ok(Did::Acted));
+                assert_eq!(stored(&world, id).state, Confirmed);
+                rig.engine.release();
+                continue;
+            };
+            assert_eq!(run.dispatch(&mut slot), Ok(Did::Idle), "{closing:?}");
+            assert_eq!(stored(&world, id).state, Dispatched, "{closing:?}");
+            let mut host = Host::new(plan);
+            assert_eq!(host.cancel(&mut slot), Ok(Did::Acted), "{closing:?}");
+            assert_eq!(host.receipt(&mut slot), Ok(Did::Acted), "{closing:?}");
+            assert_eq!(stored(&world, id).state, Confirmed, "{closing:?}");
+            let counter = match closing {
+                Closing::RecordReceipt => witness::ROW_4_RECORD_RECEIPT,
+                Closing::Reconcile => witness::ROW_4_RECONCILE,
+            };
+            assert_eq!(slot.counters().get(counter), Some(&1), "{closing:?}");
+            rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn a_row_s_operation_is_dispatched_behind_its_step_in_both_forms() {
+        for ahead in [true, false] {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+            let expected = ExpectedWork::new(vec![planned]);
+            let mut run = Run::new(plan(expected.clone(), None), Sending::default());
+            assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+            let event = row_event(&rig, task, &expected.tasks[0].rows[0]);
+            if ahead {
+                assert_eq!(ask(&mut run, &mut slot, None), Ok(Did::Acted));
+            }
+            let states = |world: &World| -> Vec<OperationState> {
+                let held = world.task_operations(task);
+                held.iter().map(|held| held.state).collect()
+            };
+            let requested = if ahead { vec![Intended] } else { Vec::new() };
+            assert_eq!(states(&world), requested, "ahead={ahead}");
+            assert_eq!(run.dispatch(&mut slot), Ok(Did::Idle), "ahead={ahead}");
+            assert_eq!(states(&world), requested, "ahead={ahead}: no dispatch");
+            assert_eq!(ask(&mut run, &mut slot, Some(event)), Ok(Did::Acted));
+            let named = slot.counters().get(witness::NAMED_STORED).copied();
+            assert_eq!(named.unwrap_or(0), u64::from(ahead), "ahead={ahead}");
+            assert_eq!(states(&world), [Intended], "ahead={ahead}: the step");
+            assert_eq!(run.dispatch(&mut slot), Ok(Did::Acted), "ahead={ahead}");
+            assert_eq!(states(&world), [Confirmed], "ahead={ahead}");
+            rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn the_host_binds_a_first_row_s_event_that_is_not_bound() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let row = Row::new(delivery(0, 0), RowKind::Effect(destination(0)));
+        let expected = ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]);
+        let mut host = Host::new(plan(expected, None));
+        let binds = |rig: &Rig| starts(rig, A, |verb| matches!(verb, Verb::Bind(_)));
+        assert_eq!(host.bind(&mut slot), Ok(Did::Idle), "no event stored");
+        world.push(0, arrival("t0r0"));
+        let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        assert_eq!(taken.map(|taken| taken.stored.len()), Ok(1));
+        let bound = |world: &World| {
+            let snapshot = world.snapshot();
+            event_at(&snapshot, &delivery(0, 0)).and_then(|event| event.task)
+        };
+        assert_eq!(bound(&world), None);
+        assert_eq!(host.bind(&mut slot), Ok(Did::Acted));
+        let task = bound(&world);
+        assert!(task.is_some_and(|task| world.task(task).is_some()));
+        assert_eq!(binds(&rig), 1);
+        assert_eq!(host.bind(&mut slot), Ok(Did::Idle), "the event is bound");
+        assert_eq!((binds(&rig), bound(&world)), (1, task));
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_receipt_recorded_again_reports_duplicate_where_the_operation_moved() {
+        for moved in [false, true] {
+            let mut rig = rig();
+            rig.shared.words.insert(Word::Duplicate);
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (expected, task) = planned(&rig, &mut slot);
+            assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+            let row = &expected.tasks[0].rows[0];
+            assert_eq!(step_and_dispatch(&rig, &mut slot, task, row), Confirmed);
+            let id = world.task_operations(task)[0].id;
+            if moved {
+                let host = Arc::clone(&world);
+                rig.engine.nest(A, before_calls(&rig, A), move || {
+                    put_again(&host, &Key::Operation(id));
+                });
+            }
+            let before = stored(&world, id);
+            let mut host = Host::new(plan(expected, None));
+            assert_eq!(host.receipt(&mut slot), Ok(Did::Acted), "moved={moved}");
+            assert!(
+                rig.engine.unused().is_empty(),
+                "moved={moved}: the nested put"
+            );
+            assert_eq!(stored(&world, id), before, "moved={moved}");
+            let again = slot.counters().get(witness::RECEIPT_AGAIN).copied();
+            assert_eq!(again, Some(1), "moved={moved}");
+            let words = if moved {
+                vec![Word::Duplicate]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                slot.take_changed(),
+                words.into_iter().collect(),
+                "moved={moved}"
+            );
+            world.push(0, arrival("k2"));
+            let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+                kernel.intake(&source(0), 1)
+            });
+            assert_eq!(taken.map(|taken| taken.stored.len()), Ok(1));
+            assert_eq!(host.receipt(&mut slot), Ok(Did::Idle), "moved={moved}");
+            let again = slot.counters().get(witness::RECEIPT_AGAIN).copied();
+            assert_eq!(again, Some(1), "moved={moved}: once for each operation");
+            rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn a_request_is_made_again_once_for_a_row_that_has_an_operation() {
+        for enabled in [true, false] {
+            let mut rig = rig();
+            if enabled {
+                rig.shared.words.insert(Word::Duplicate);
+            }
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+            let expected = ExpectedWork::new(vec![planned]);
+            let mut run = Run::new(plan(expected.clone(), None), Sending::default());
+            assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+            let repeats = |slot: &SlotContext| {
+                let counted = slot.counters().get(witness::ROW_3_AGAIN).copied();
+                counted.unwrap_or(0)
+            };
+            assert_eq!(run.again(&mut slot), Ok(Did::Idle), "enabled={enabled}");
+            assert!(world.task_operations(task).is_empty(), "enabled={enabled}");
+            assert_eq!(ask(&mut run, &mut slot, None), Ok(Did::Acted));
+            let payload = |world: &World| world.task_operations(task)[0].payload_hash;
+            let first = payload(&world);
+            let did = run.again(&mut slot);
+            if !enabled {
+                assert_eq!(
+                    (did, repeats(&slot), payload(&world)),
+                    (Ok(Did::Idle), 0, first)
+                );
+                rig.engine.release();
+                continue;
+            }
+            assert_eq!((did, repeats(&slot)), (Ok(Did::Acted), 1));
+            let second = payload(&world);
+            assert_ne!(second, first, "new bytes");
+            assert_eq!(slot.take_changed(), [Word::Duplicate].into());
+            assert_eq!(run.again(&mut slot), Ok(Did::Idle), "once for each row");
+            assert_eq!((repeats(&slot), payload(&world)), (1, second));
+            rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn the_goal_pair_counts_where_both_tasks_are_done_in_one_compartment() {
+        for (other, counted) in [(0, 1), (1, 0)] {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (first, one) = another(&rig, &mut slot, "t0r0", 0);
+            world.push(other, arrival("t1r0"));
+            let taken = slot.call(Verb::Intake(source(other)), None, |kernel| {
+                kernel.intake(&source(other), 1)
+            });
+            let event = taken.expect("an intake").stored[0];
+            let bound = slot.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+            let two = bound.expect("a bind").expect("a new task");
+            let key = DeliveryKey::new("t1r0").expect("a valid key");
+            let row = Row::new(
+                DeliveryId::new(source(other), key),
+                RowKind::Effect(destination(0)),
+            );
+            let expected = ExpectedWork::new(vec![first, PlannedTask::new(vec![row], false)]);
+            let goal = || PlanTask {
+                finding: None,
+                rows: vec![RowPlan::Effect(0)],
+                cancelled: false,
+            };
+            let plan = Arc::new(TaskPlan {
+                tasks: vec![goal(), goal()],
+                closing: Closing::Reconcile,
+                expected: expected.clone(),
+                slots: 2,
+                findings: 0,
+                ahead: false,
+            });
+            let mut run = Run::new(plan, Sending::default());
+            for (at, task) in [one, two].into_iter().enumerate() {
+                let lease = slot.call(Verb::Claim(task), None, |kernel| kernel.claim(task));
+                slot.keep_lease(lease.expect("a claim"));
+                let row = &expected.tasks[at].rows[0];
+                assert_eq!(step_and_dispatch(&rig, &mut slot, task, row), Confirmed);
+                assert_eq!(run.finish(&mut slot), Ok(Did::Acted), "source {other}");
+                let state = world.task(task).map(|held| held.state);
+                assert_eq!(state, Some(TaskState::Done), "source {other}, task {at}");
+                let pairs = slot.counters().get(witness::GOAL_PAIR).copied();
+                let both = if at == 1 { counted } else { 0 };
+                assert_eq!(pairs.unwrap_or(0), both, "source {other}, task {at}");
+            }
+            rig.engine.release();
         }
     }
 

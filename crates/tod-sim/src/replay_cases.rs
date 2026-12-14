@@ -54,7 +54,13 @@ pub const CASES: [Case; 2] = [
 ];
 
 fn all_words(seed: u64, oracle: Oracle) -> Report {
-    let mut report = run_shape(&ALL_WORDS_SHAPE, ALL_WORDS, seed, oracle);
+    covered(&ALL_WORDS_SHAPE, seed, oracle)
+}
+
+/// `covered` checks coverage when `run_shape` passes with `Oracle::On`. A failed check sets the report's
+/// failure ID to `acceptance.coverage`.
+fn covered(shape: &Shape, seed: u64, oracle: Oracle) -> Report {
+    let mut report = run_shape(shape, ALL_WORDS, seed, oracle);
     if report.failure.is_none() && oracle == Oracle::On {
         check_coverage(&mut report);
     }
@@ -219,7 +225,8 @@ fn edited_values(seed: u64, _: Oracle) -> Report {
 
 /// Runs the edited-value case's body with `evaluate` as its evaluation entry, under the engine's panic
 /// capture. A panic in the setup, in an edit or in an evaluation returns a failed report of this case at
-/// `seed` with the failure id `panic` and the payload's text.
+/// `seed` with the failure id `panic` and the payload's text. The case returns on the first `check_edit`
+/// failure, with the id `acceptance.edit` and an empty word set.
 fn judged(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> bool) -> Report {
     let payload = match capture_panic(|| judge_edits(seed, evaluate)) {
         Ok(report) => return report,
@@ -450,6 +457,7 @@ fn judge_edits(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> boo
         evaluate(&mut report, 1, point);
         check_edit(&mut report, function, clause);
         if report.failure.is_some() {
+            report.words.clear();
             return report;
         }
         *control.witnesses.entry("edits.rejected").or_default() += 1;
@@ -532,6 +540,39 @@ mod tests {
             check_failure(&report, name);
             assert_eq!(report.trace, clean.trace);
         }
+        let covered = |name: &'static str, count: Option<u64>| {
+            let mut report = clean.clone();
+            match count {
+                Some(count) => report.premises.insert(name, count),
+                None => report.premises.remove(name),
+            };
+            check_coverage(&mut report);
+            report.failure_text()
+        };
+        let held = [
+            "i1_a",
+            "i1_b",
+            "i6_c",
+            "i2_a",
+            "i5_e",
+            "commit_step",
+            "end_intake",
+            "end_operations",
+            "end_work",
+        ];
+        for name in held {
+            for count in [Some(0), None] {
+                let text = covered(name, count).unwrap_or_default();
+                let missing = format!("acceptance.coverage: no premise: [\"{name}\"];");
+                assert!(text.contains(&missing), "{name}, {count:?}: {text}");
+            }
+        }
+        for name in ["i3_a", "i3_c", "i3_d", "i6_h", "end_waits"] {
+            let text = covered(name, None).unwrap_or_default();
+            let unjudged = format!("no premise: []; never evaluated: [\"{name}\"];");
+            assert!(text.contains(&unjudged), "{name}: {text}");
+            assert_eq!(covered(name, Some(0)), None, "{name}: evaluated");
+        }
     }
 
     #[test]
@@ -557,6 +598,55 @@ mod tests {
         let mut report = Report::new(EDITED, 19);
         check_edit(&mut report, "commit_step", "I1.f");
         check_failure(&report, "I1.f");
+    }
+
+    fn failure_id(report: &Report) -> Option<String> {
+        let failure = report.failure.as_ref();
+        failure.map(|failure| failure.id.to_string())
+    }
+
+    #[test]
+    fn an_entry_that_rejects_nothing_fails_the_case_at_its_first_edit() {
+        let report = judged(19, |_, _, _| false);
+        assert_eq!((report.case, report.seed), (EDITED, 19));
+        assert_eq!(failure_id(&report).as_deref(), Some("acceptance.edit"));
+        check_failure(&report, "failure: acceptance.edit: expected I1.a: got None");
+        assert!(!report.witnesses.contains_key("edits.rejected"));
+    }
+
+    /// Returning `false` at `Point::Probe` makes `I5.e` the first edit to fail.
+    #[test]
+    fn a_failed_edit_report_holds_no_fault_word() {
+        let report = judged(19, |report, ordinal, point| {
+            !matches!(point, Point::Probe { .. }) && evaluate(report, ordinal, point)
+        });
+        assert_eq!(failure_id(&report).as_deref(), Some("acceptance.edit"));
+        check_failure(&report, "failure: acceptance.edit: expected I5.e: got None");
+        assert!(report.words.is_empty(), "{:?}", report.words);
+        let line = report.line();
+        assert!(
+            line.contains(" words=none verdict=fail:acceptance.edit "),
+            "{line}"
+        );
+        let text = report.failure_text().expect("a failed edit");
+        assert!(text.contains("\nwords: none\n"), "{text}");
+        assert_eq!(judged(19, evaluate).failure, None);
+    }
+
+    #[test]
+    fn a_run_short_of_the_coverage_fails_through_the_case_body() {
+        let plain = run_shape(&I2_SHAPE, ALL_WORDS, 19, Oracle::On);
+        assert_eq!(plain.failure, None, "{}", plain.line());
+        let report = covered(&I2_SHAPE, 19, Oracle::On);
+        assert_eq!(failure_id(&report).as_deref(), Some("acceptance.coverage"));
+        check_failure(
+            &report,
+            "failure: acceptance.coverage: no premise: [\"i5_e\", \"registration\"];",
+        );
+        assert_eq!(report.digest(), plain.digest());
+        assert_eq!(covered(&I2_SHAPE, 19, Oracle::Off).failure, None);
+        let whole = covered(&ALL_WORDS_SHAPE, 19, Oracle::On);
+        assert_eq!(whole.failure, None, "{}", whole.line());
     }
 
     /// Whether `check_edit` passes a report of the case whose failure `id` lists `rows` as its violation rows.
