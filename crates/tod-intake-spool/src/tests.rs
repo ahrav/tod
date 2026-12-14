@@ -5110,7 +5110,127 @@ fn a_large_auto_vacuum_file_acknowledges_its_next_delivery() {
         );
         drop((handle, sparse));
         case.remove();
+        if mode == "FULL" {
+            full_vacuum_relocation();
+        }
     }
+}
+
+/// Under full auto-vacuum, committing one acknowledgement relocates live pages into the prepared free slots.
+/// The spool frees the slots under incremental vacuum. After dropping `handle`, the test sets the header's
+/// mode word to full through `sparse.0`.
+fn full_vacuum_relocation() {
+    use std::os::unix::fs::FileExt;
+    let mut case = case("vacuum-relocation");
+    let dir = unlaid(&mut case);
+    let path = dir.join(FILE_NAME);
+    let db = connect(&path).expect("connect");
+    db.execute_batch("PRAGMA page_size = 512; PRAGMA auto_vacuum = INCREMENTAL")
+        .expect("set the file format");
+    let handle = IntakeSpool::lay(
+        db,
+        &dir,
+        BASE.try_into().unwrap(),
+        &File::sync_all,
+        None,
+        None,
+    )
+    .expect("lay");
+    let (name, filler) = (source("producer"), source("filler"));
+    let position = handle.append(&name, &arrival("a")).expect("append");
+    drop(handle);
+    let sparse = grow(&path, ACK_CUTOFF + 1);
+    let mut handle = IntakeSpool::open(&dir).expect("open");
+    // Raising `budget` and `frames` admits both deliveries after `grow` takes the page count above
+    // `ACK_CUTOFF`. The second delivery keeps live pages beyond the slots freed by acknowledging the first.
+    (handle.budget, handle.frames) = (u64::MAX, u64::MAX);
+    let large = |key: &str| {
+        let key = DeliveryKey::new(key).expect("a valid key");
+        let kind = EventKind::new("failure-bundle").expect("a valid kind");
+        Arrival::new(key, kind, Vec::new(), vec![7; 60_000])
+    };
+    let freed = handle.append(&filler, &large("x")).expect("append");
+    handle.append(&filler, &large("y")).expect("append");
+    assert_eq!(
+        handle.ack(&filler, freed),
+        Ok(()),
+        "release the first large delivery under incremental vacuum"
+    );
+    let free = pragma(&handle, "freelist_count");
+    assert!(free >= 100, "the release left {free} free pages at rest");
+    drop(handle);
+    sparse
+        .0
+        .write_all_at(&[0; 4], 64)
+        .expect("set the header's vacuum mode to full");
+    let mut handle = IntakeSpool::open(&dir).expect("open");
+    let pages = pragma(&handle, "page_count");
+    assert_eq!(
+        (
+            pragma(&handle, "auto_vacuum"),
+            pragma(&handle, "freelist_count")
+        ),
+        (1, free),
+        "full vacuum beside the free pages at rest"
+    );
+    assert!(
+        pages > u64::from(ACK_CUTOFF) + free,
+        "the file stands past the cutoff by more than its free pages: {pages}"
+    );
+    assert_eq!(log_frames(&path, 512).unwrap_or(0), 0);
+    let frames = handle.frames;
+    handle.frames = 255_852_544 + 8_192 - 1;
+    assert_eq!(
+        handle.ack(&name, position).unwrap_err().detail(),
+        super::LOG_FULL
+    );
+    assert_eq!(
+        (handle.acked(&name), pragma(&handle, "freelist_count")),
+        (Ok(at(BASE)), free),
+        "the refused acknowledgement moved no position and no page"
+    );
+    handle.frames = 255_852_544 + 8_192;
+    assert_eq!(
+        handle.ack(&name, position),
+        Ok(()),
+        "drain one delivery beside {free} free pages at rest"
+    );
+    handle.frames = frames;
+    let written = log_frames(&path, 512).expect("the log stands");
+    assert_eq!(
+        pragma(&handle, "freelist_count"),
+        0,
+        "the commit emptied the free list"
+    );
+    assert!(
+        pragma(&handle, "page_count") <= pages - free,
+        "the commit cut the file by its {free} free pages or more"
+    );
+    assert!(
+        written > free,
+        "the commit wrote a live page into each free slot: {written} frames beside {free} free pages"
+    );
+    assert!(
+        written <= 8 * free,
+        "the commit left {written} frames in the log; the charge counts 8 frames for each of the {free} free pages"
+    );
+    drop(handle);
+    let handle = IntakeSpool::open(&dir).expect("reopen");
+    assert_eq!(handle.acked(&name), Ok(position));
+    assert!(
+        handle
+            .read(&name, Position::START, 1)
+            .unwrap()
+            .arrivals()
+            .is_empty()
+    );
+    assert_eq!(
+        handle.read(&filler, Position::START, 4).unwrap().arrivals(),
+        [large("y")],
+        "the moved delivery reads back"
+    );
+    drop((handle, sparse));
+    case.remove();
 }
 
 #[test]
