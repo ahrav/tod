@@ -257,6 +257,10 @@ impl<S: RecordStore> LostReply<S> {
 }
 
 impl<S: RecordStore> RecordStore for LostReply<S> {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.inner.now()
     }

@@ -1648,12 +1648,12 @@ mod conformance {
         use tod_core::ports::record_store::{
             CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
             PendingSummary, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
-            Versioned, conformance, conformance_indexed,
+            Versioned, conformance, conformance_indexed, conformance_max_version,
         };
         use tod_core::records::{
             Alias, CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
-            Event, EventId, EventKind, EventStatus, FencingToken, SchemaVersion, ScopeId, SourceId,
-            Subject, SubjectId, SubjectKind, TaskId, Timestamp, Trigger, Wait, WaitState,
+            Event, EventId, EventKind, EventStatus, FencingToken, Key, SchemaVersion, ScopeId,
+            SourceId, Subject, SubjectId, SubjectKind, TaskId, Timestamp, Trigger, Wait, WaitState,
         };
 
         #[test]
@@ -1710,6 +1710,11 @@ mod conformance {
                 assert!(stopped.killed(), "{rule}");
                 conformance_indexed(&store, &other, &stopped, run);
             }
+            let plant = |key: &Key, version| {
+                let rule = "the fixture route finds the row the suite stored";
+                assert!(store.set_version(key, version), "{rule}");
+            };
+            conformance_max_version(&store, &plant, 5);
             assert_eq!(
                 store.now(),
                 Ok(start),

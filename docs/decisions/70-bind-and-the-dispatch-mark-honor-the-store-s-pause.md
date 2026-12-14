@@ -17,11 +17,15 @@ it did before this change. `bind` judges from the rows it read with no second pa
 the walk can read as paused once; the event then stays unbound.
 
 The dispatch mark reads the store's scope before the chain through the same helper, onto the rows that its check of
-unchanged rows covers, and the gate's admission takes the pause as one more input that blocks. So the mark
-attempt that reads a paused chain answers `Denied(Publish)` before any lookup, commit or destination call, for a
-first send and a send again, with the operation unchanged. A dispatch that ends in `Denied(Publish)` delivers
-nothing; an earlier attempt of a send again may have made a lookup before a pause failed its mark. A mark that
-committed before a pause still makes its one delivery. Otherwise the mark's commit
+unchanged rows covers, and the mark hands a paused chain to the gate's admission as `None`, which blocks; admission
+reads no pause. So the mark attempt that reads a paused chain answers `Denied(Publish)` before any lookup, commit or
+destination call, for a first send and a send again, with the operation unchanged. A pause that fails a first send's mark plans the mark
+again, and the next attempt reads the pause and answers the denial. A send again whose mark a pause fails behind
+its lookup answers `Contended`, by "A send again raced behind its lookup answers `Contended`"
+(`63-a-send-again-raced-behind-its-lookup-answers-contended.md`): the call writes and sends nothing, and its one
+destination call is the lookup. The caller's next `dispatch` reads the pause and answers `Denied(Publish)` with no
+lookup, commit or destination call. So a dispatch that answers `Denied(Publish)` has made no lookup and delivers
+nothing. A mark that committed before a pause still makes its one delivery. Otherwise the mark's commit
 adds the check of the store's scope. The answers that come before the admission (a cancelled task, the fence, a
 settled operation) keep their order. This adds to "Allow, block and defer at `dispatch`" and to "The reference
 kernel's verb bodies".

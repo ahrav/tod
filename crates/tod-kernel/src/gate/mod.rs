@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use tod_core::message::is_owner_bound;
 use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
 use tod_core::records::{
-    ClaimState, CompartmentId, CorrelationId, DestinationId, Key, Note, Scope, ScopeId, Task,
-    TaskId, TaskState,
+    ClaimState, CompartmentId, ContentHash, CorrelationId, DestinationId, Key, Note, Operation,
+    Scope, ScopeId, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{ChangeRequest, Lease, NOTE_CHAIN_DEPTH};
 
@@ -28,6 +29,8 @@ struct Served {
     record: Record,
     task: Task,
     version: u64,
+    /// Each scope the pass judged, with the store version the pass read for it.
+    chain: Vec<(Scope, u64)>,
 }
 
 /// A scope chain as the pause reads it: `paused` holds where the store's scope or a scope of the resolved chain
@@ -42,23 +45,25 @@ pub(crate) fn expect_of(version: Option<u64>) -> Expect {
     version.map_or(Expect::Absent, Expect::Version)
 }
 
-/// The gate's answer to a send: `Allow` with the scope chain the mark guards, `Block` where the chain is paused,
-/// a scope of the chain lacks the destination or the chain cannot be resolved, and `Defer` where the task row
-/// holds both facts.
+/// `Allow` carries the scope versions the dispatch mark must guard.
 pub(crate) enum Admission {
     Allow(Vec<(Scope, u64)>),
     Block,
     Defer,
 }
 
-/// The admission of a send to `to` by `task`, whose scope chain is `judged`. A block is judged first, so an
-/// answer that is both reads as a block.
-pub(crate) fn admission(judged: Judged, task: &Task, to: &DestinationId) -> Admission {
-    let granted = judged.chain.filter(|chain| {
-        !judged.paused
-            && chain
-                .iter()
-                .all(|(scope, _)| scope.authority.can_publish(to))
+/// The admission of a send to `to` by `task`, whose scope chain is `chain`, `None` for a chain that cannot be
+/// resolved. A block is judged first, so an answer that is both reads as a block.
+/// The caller must pass `None` for a paused scope chain.
+pub(crate) fn admission(
+    chain: Option<Vec<(Scope, u64)>>,
+    task: &Task,
+    to: &DestinationId,
+) -> Admission {
+    let granted = chain.filter(|chain| {
+        chain
+            .iter()
+            .all(|(scope, _)| scope.authority.can_publish(to))
     });
     match granted {
         None => Admission::Block,
@@ -72,6 +77,13 @@ pub(crate) fn chain_reads(chain: &[(Scope, u64)], compartment: CompartmentId) ->
     chain
         .iter()
         .all(|(scope, _)| scope.authority.can_read(compartment))
+}
+
+pub(crate) fn run_view(mut operation: Operation) -> Operation {
+    if is_owner_bound(&operation.destination) {
+        operation.payload_hash = ContentHash::of(&[]);
+    }
+    operation
 }
 
 /// `true` for a claim with `untrusted_origin` set that is not `Verified` and stands in a scope other than
@@ -169,6 +181,10 @@ impl Kernel {
     /// lease stops no fact commit. A conflict of that put starts a fresh pass, and after `ATTEMPTS` passes that
     /// meet a moved row or a conflict `read` returns `Contended`; any other failure of the put returns
     /// `Unavailable` and serves nothing.
+    /// The fact commit conflicts if any judged scope's version differs from the version the pass read.
+    ///
+    /// For an operation to `owner`, the returned row's `payload_hash` is `ContentHash::of(&[])`, and the stored
+    /// row keeps its own.
     pub fn read(&self, actor: TaskId, key: &Key) -> Result<Record, KernelError> {
         let served = self.attempt(|| {
             let mut pass = Pass::default();
@@ -181,7 +197,12 @@ impl Kernel {
                 record,
                 mut task,
                 version,
+                chain,
             } = judged?;
+            let record = match record {
+                Record::Operation(operation) => Record::Operation(run_view(operation)),
+                record => record,
+            };
             let facts = (
                 task.exposed || pass.exposed,
                 task.read_private || pass.read_private,
@@ -190,11 +211,13 @@ impl Kernel {
                 return Ok(Plan::Done(record));
             }
             (task.exposed, task.read_private) = facts;
-            let put = Transaction::new().put(Record::Task(task), Expect::Version(version));
+            let mut commit = Transaction::new();
+            for (scope, scope_version) in chain {
+                commit = commit.check(Key::Scope(scope.id), Expect::Version(scope_version));
+            }
+            let put = commit.put(Record::Task(task), Expect::Version(version));
             Ok(Plan::Commit(put, record))
         });
-        // The fact commit is the one commit of `read`, a single unfenced put, so a refusal of it other than a
-        // conflict is a failed store.
         match served {
             Err(KernelError::TooLarge) => Err(KernelError::Unavailable),
             other => other,
@@ -225,6 +248,7 @@ impl Kernel {
             record,
             task,
             version,
+            chain,
         })
     }
 
@@ -358,5 +382,123 @@ impl Kernel {
             return Err(KernelError::IllegalTransition);
         }
         Err(KernelError::Denied(DenialKind::Oversight))
+    }
+}
+
+use tod_core::verbs::Denial;
+
+impl Kernel {
+    /// The rule of the gate that denies a send of `task` to `to` on the rows as they stand, or `None` where the
+    /// chain resolves, every scope of it grants `to` and the task's row holds at most one of the two facts. A
+    /// task row that holds both `exposed` and `read_private` answers `Denial::Hold` ahead of any chain read; a
+    /// chain that `scope_chain` cannot resolve answers `Denial::Chain`; and a chain with a scope that lacks
+    /// `to` answers `Denial::Publish` with the first such scope from the task's own and the chain's effective
+    /// publish set. A task with no stored row answers `NotFound` with the task's key. The hold reads the same two
+    /// facts as the `Defer` arm of `admission`.
+    ///
+    /// The read is host-side: it takes no lease, judges no task state, commits nothing and calls no port but
+    /// the record store's `get`. An answer stands once the task row and every scope row the walk loaded still
+    /// hold the versions the pass read; a mismatch starts a fresh pass, and after `ATTEMPTS` passes the read
+    /// returns `Contended`.
+    ///
+    /// `Ok(None)` means the chain resolved, every scope granted `to`, and the task row held at most one of
+    /// `exposed` and `read_private` on the versions the pass confirmed. A later write can change the gate's
+    /// decision before dispatch.
+    pub fn publish_denial(
+        &self,
+        task: TaskId,
+        to: &DestinationId,
+    ) -> Result<Option<Denial>, KernelError> {
+        self.attempt(|| {
+            let key = Key::Task(task);
+            let (row, version) = self.fetch::<Task>(key.clone())?;
+            let mut rows = vec![(key, Some(version))];
+            let answer = if row.exposed && row.read_private {
+                Some(Denial::Hold)
+            } else {
+                match self.scope_chain(row.scope, &mut rows)? {
+                    None => Some(Denial::Chain),
+                    Some(chain) => publish_rule(&chain, to),
+                }
+            };
+            if !self.unchanged(&rows)? {
+                return Ok(Plan::Retry);
+            }
+            Ok(Plan::Done(answer))
+        })
+    }
+}
+
+/// The publish rule's answer over a resolved `chain`: the first scope that lacks `to`, with the destinations
+/// that every scope of the chain grants, or `None` where every scope grants `to`.
+fn publish_rule(chain: &[(Scope, u64)], to: &DestinationId) -> Option<Denial> {
+    let grants = |candidate: &DestinationId| {
+        chain
+            .iter()
+            .all(|(scope, _)| scope.authority.can_publish(candidate))
+    };
+    let (lacking, _) = chain
+        .iter()
+        .find(|(scope, _)| !scope.authority.can_publish(to))?;
+    let allowed = lacking
+        .authority
+        .publish_set()
+        .filter(|&candidate| grants(candidate));
+    Some(Denial::Publish {
+        scope: lacking.id,
+        allowed: allowed.cloned().collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::records::{
+        Authority, Budget, CompartmentId, Cost, DestinationId, Scope, ScopeId, Serves, Task,
+        TaskId, Timestamp,
+    };
+
+    use super::{Admission, admission};
+
+    type Judge = fn(Option<Vec<(Scope, u64)>>, &Task, &DestinationId) -> Admission;
+
+    #[test]
+    fn admission_judges_the_chain_it_is_handed() {
+        let judge: Judge = admission;
+        let at = Timestamp::from_millis(1);
+        let to = DestinationId::new("tracker").unwrap();
+        let id = ScopeId::mint(at, 3).unwrap();
+        let budget = Budget::capped_at(Cost::from_billionths(1));
+        let granted = Authority::empty().with_publish(to.clone());
+        let open = Scope::new(id, granted, budget, CompartmentId::of(id), at);
+        let closed = Scope::new(id, Authority::empty(), budget, CompartmentId::of(id), at);
+        let chain = |scope: &Scope| Some(vec![(scope.clone(), 4)]);
+        let mut task = Task::new(
+            TaskId::mint(at, 2).unwrap(),
+            Serves::Goal,
+            id,
+            CompartmentId::of(id),
+            at,
+        );
+        for both in [false, true] {
+            (task.exposed, task.read_private) = (both, both);
+            assert!(
+                matches!(judge(None, &task, &to), Admission::Block),
+                "{both}"
+            );
+            assert!(
+                matches!(judge(chain(&closed), &task, &to), Admission::Block),
+                "{both}"
+            );
+            let answer = judge(chain(&open), &task, &to);
+            match answer {
+                Admission::Allow(held) if !both => assert_eq!(held, vec![(open.clone(), 4)]),
+                Admission::Defer if both => {}
+                Admission::Allow(_) | Admission::Block | Admission::Defer => {
+                    panic!(
+                        "both facts {both}: a granted chain answers Allow without both facts and Defer with them"
+                    )
+                }
+            }
+        }
     }
 }

@@ -1,12 +1,12 @@
 use super::{
-    Alias, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId, CompartmentId,
-    ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
-    EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion, Hold,
-    InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note,
-    NoteId, Operation, OperationId, OperationState, Origin, PayloadRef, Position, Receipt, RunId,
-    SchemaVersion, Scope, ScopeId, Serves, SourceCursor, SourceId, Spend, Statement, Subject,
-    SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, TraceEntry, TraceId, TraceKind,
-    Trigger, Wait, WaitState, WorkerId,
+    Alias, AliasSet, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId,
+    CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId,
+    EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion,
+    Hold, InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion,
+    Note, NoteId, Operation, OperationId, OperationState, Origin, PayloadRef, Position, Purpose,
+    Receipt, RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves, SourceCursor,
+    SourceId, Spend, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState,
+    Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
 use crate::port_error::{PortError, PortErrorKind};
 
@@ -44,6 +44,10 @@ fn scope_builds_empty_and_full() {
         goal_version: GoalVersion::INITIAL,
         authority,
         budget,
+        name: ScopeName::of(id),
+        aliases: AliasSet::empty(),
+        purpose: None,
+        state: ScopeState::Active,
         paused_at: None,
         scope: id,
         compartment,
@@ -58,6 +62,55 @@ fn scope_builds_empty_and_full() {
     scope.parent = Some(parent);
     assert_eq!(scope.parent, Some(parent));
     assert!(scope.is_well_formed());
+}
+
+/// The four fields grant nothing: a scope with each set and `Archived` is well-formed.
+#[test]
+fn a_full_archived_scope_is_well_formed() {
+    let (other, compartment, created_at) = common();
+    let id = ScopeId::mint(at(1), 7).unwrap();
+    let budget = Budget::capped_at(Cost::from_billionths(5));
+    let built = Scope::new(id, Authority::empty(), budget, compartment, created_at);
+    let scope = Scope {
+        parent: Some(ScopeId::mint(at(0), 9).unwrap()),
+        name: ScopeName::new("builds").unwrap(),
+        aliases: AliasSet::new([Alias::new("CI").unwrap(), Alias::new("nightly").unwrap()])
+            .unwrap(),
+        purpose: Some(Purpose::new("Keep the build green.").unwrap()),
+        state: ScopeState::Archived,
+        ..built.clone()
+    };
+    assert!(scope.is_well_formed());
+    let default_name = ScopeName::of(id);
+    let named_twice = ["builds", default_name.as_str()].map(|text| Alias::new(text).unwrap());
+    for setting in 0..16u8 {
+        for parent in [None, Some(ScopeId::mint(at(0), 9).unwrap())] {
+            for (own, well_formed) in [(id, true), (other, false)] {
+                let mut scope = Scope {
+                    parent,
+                    scope: own,
+                    ..built.clone()
+                };
+                if setting & 1 != 0 {
+                    scope.name = ScopeName::new("builds").unwrap();
+                }
+                if setting & 2 != 0 {
+                    scope.aliases = AliasSet::new(named_twice.clone()).unwrap();
+                }
+                if setting & 4 != 0 {
+                    scope.purpose = Some(Purpose::new("Keep the build green.").unwrap());
+                }
+                if setting & 8 != 0 {
+                    scope.state = ScopeState::Archived;
+                }
+                assert_eq!(
+                    scope.is_well_formed(),
+                    well_formed,
+                    "setting {setting:#06b} under {parent:?} with scope {own:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

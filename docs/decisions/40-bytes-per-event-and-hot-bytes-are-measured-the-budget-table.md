@@ -7,7 +7,19 @@ budget": the budget table `BUDGETS` and its unit test shrink from six rows to fo
 budgets, and `bytes_per_event` and `hot_bytes` are measured. The constant `MEASURED` names the two measured
 targets, and the unit test `each_measure_has_a_bench_target` compares the manifest's bench targets with the four
 rows and the two measured names, requires the feature set `store-sqlite` and `blob-fs` on the measured targets
-and no required feature on the four others, and checks that the default features hold both.
+and no required feature on the four others, and checks that the default features hold both. The check reads the
+manifest line by line, so it refuses a manifest with a line that holds a backslash or opens a multi-line string,
+whose escape or extent a line reader cannot follow, and a `[[bench]]` table with a `path` key, so each target
+builds `benches/<name>.rs`; the unit tests `the_manifest_check_refuses_a_backslash`,
+`the_manifest_check_refuses_a_multi_line_string` and `the_manifest_check_refuses_a_bench_path` each change a
+fixture that `the_fixture_passes_the_manifest_check` passes at one place, and require that refusal. Cargo reads
+a bench target from a `[[bench]]` header with spaces or tabs inside the brackets or with the key in either quote
+character, and from an inline array under a `bench` key of the root table. The check counts a table under each
+of those header spellings and refuses a `bench` key of the root table, so a target that one of those forms
+declares stands in its count or fails it: `the_manifest_check_counts_a_bench_under_each_header_spelling` adds a
+seventh target under each of five spellings and requires the count to differ, and passes the fixture with one
+header respelled, and `the_manifest_check_refuses_a_bench_key_of_the_root_table` puts the inline array ahead of
+`[package]`.
 
 | Measure | Budget it replaces | First reading, twice, on the aarch64 build host | Split |
 |---|---|---|---|
