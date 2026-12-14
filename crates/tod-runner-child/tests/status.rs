@@ -106,14 +106,36 @@ fn main() {
     }
 }
 
-fn start(role: &str) -> Child {
-    Command::new(std::env::current_exe().expect("the test binary's path"))
+struct Kept(Option<Child>);
+
+impl Kept {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().expect("the case holds its child")
+    }
+
+    fn released(mut self) -> Child {
+        self.0.take().expect("the case holds its child")
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn start(role: &str) -> Kept {
+    let child = Command::new(std::env::current_exe().expect("the test binary's path"))
         .env(peer::ROLE, role)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("the role starts")
+        .expect("the role starts");
+    Kept(Some(child))
 }
 
 fn read(pid: u32) -> io::Result<State> {
@@ -148,8 +170,8 @@ fn collected(mut child: Child) -> ExitStatus {
 }
 
 fn a_child_that_exits_by_itself_reads_as_exited_and_stays_waitable() {
-    let child = start("exit");
-    let pid = child.id();
+    let mut kept = start("exit");
+    let pid = kept.child().id();
     assert_eq!(
         exit_of(pid),
         Exit::Code,
@@ -160,7 +182,7 @@ fn a_child_that_exits_by_itself_reads_as_exited_and_stays_waitable() {
         Some(State::Exited(Exit::Code)),
         "a second read reports the same exit: the first read left the child waitable"
     );
-    let status = collected(child);
+    let status = collected(kept.released());
     assert_eq!(
         (status.code(), status.signal()),
         (Some(EXIT_CODE), None),
@@ -169,8 +191,8 @@ fn a_child_that_exits_by_itself_reads_as_exited_and_stays_waitable() {
 }
 
 fn a_child_that_idles_through_a_grace_reads_as_running() {
-    let mut child = start("idle");
-    let pid = child.id();
+    let mut kept = start("idle");
+    let pid = kept.child().id();
     for _ in 0..GRACE_PACES {
         assert_eq!(
             read(pid).ok(),
@@ -179,19 +201,23 @@ fn a_child_that_idles_through_a_grace_reads_as_running() {
         );
         thread::sleep(PACE);
     }
-    child.kill().expect("the case kills the idle child");
+    kept.child().kill().expect("the case kills the idle child");
     assert_eq!(exit_of(pid), Exit::Killed, "a killed child reads as killed");
     assert_eq!(
-        collected(child).signal(),
+        collected(kept.released()).signal(),
         Some(9),
         "the wait behind the reads collects the kill's signal"
     );
 }
 
 fn a_traced_child_stopped_by_sigstop_reads_as_another_report() {
-    let mut child = start("traced");
-    let pid = child.id();
-    let mut output = child.stdout.take().expect("the role's output is piped");
+    let mut kept = start("traced");
+    let pid = kept.child().id();
+    let mut output = kept
+        .child()
+        .stdout
+        .take()
+        .expect("the role's output is piped");
     let traced = peer::guarded("the read of the role's line", move || {
         let mut line = [0; 7];
         output.read_exact(&mut line).map(|()| line)
@@ -220,22 +246,24 @@ fn a_traced_child_stopped_by_sigstop_reads_as_another_report() {
             "each read of a traced child that SIGSTOP stopped reports another event than an exit"
         );
     }
-    child.kill().expect("the case kills the stopped child");
+    kept.child()
+        .kill()
+        .expect("the case kills the stopped child");
     assert_eq!(
         exit_of(pid),
         Exit::Killed,
         "the kill ends the child that the reads left signalable"
     );
     assert_eq!(
-        collected(child).signal(),
+        collected(kept.released()).signal(),
         Some(9),
         "the wait behind the reads collects the kill's signal"
     );
 }
 
 fn a_leader_that_ended_reads_as_running_while_a_thread_runs_on() {
-    let mut child = start("leader-ends");
-    let pid = child.id();
+    let mut kept = start("leader-ends");
+    let pid = kept.child().id();
     let mut paces = 0;
     while !matches!(peer::stat(pid), Some(('Z', _, _))) {
         paces += 1;
@@ -253,13 +281,13 @@ fn a_leader_that_ended_reads_as_running_while_a_thread_runs_on() {
         );
         thread::sleep(PACE);
     }
-    drop(child.stdin.take());
+    drop(kept.child().stdin.take());
     assert_eq!(
         exit_of(pid),
         Exit::Code,
         "the child reads as exited once its last thread exits the process"
     );
-    let status = collected(child);
+    let status = collected(kept.released());
     assert_eq!(
         (status.code(), status.signal()),
         (Some(EXIT_CODE), None),
