@@ -1,0 +1,109 @@
+# Connection is the thirteenth record kind, with the code 13
+Area: Stored form
+
+`Connection`, in `crates/tod-core/src/records/connection.rs`, describes one installation or account of a connector.
+It is the third auxiliary record beside `SourceCursor` and `Note`, and it keeps the plain form of the other records:
+field lines alone in the struct body and, at level 1, the four common fields last. Its eleven fields, in order:
+
+- `id: ConnectionId`, the label the host gives, which keys the record; a renamed installation is another connection.
+- `connector: ConnectorName` and `connector_version: ConnectorVersion`, the connector's name and version.
+- `manifest: ContentHash`, the hash of the admitted manifest's bytes, which the writer of "A writer stores the two
+  connections and their manifests" (`192-a-writer-stores-the-two-connections-and-their-manifests.md`) puts in the
+  blob store under the record's compartment.
+- `definition: Option<ContentHash>`, the hash of what the connector reads from its system and the owner admits. On an
+  `Admitted` record, `None` says that the manifest holds every definition.
+- `credentials: Vec<CredentialRef>`, the names the host resolves in the record's scope, kept in their order and with
+  their repeats. Whoever builds a record puts no secret's bytes there.
+- `state: ConnectionState`.
+- `scope`, `compartment`, `created_at` and `schema_version`, the common fields; the scope and compartment bindings
+  are the record's own.
+
+`ConnectionState` holds `Proposed`, `Admitted`, `Suspended` and `Revoked`, stored as the numbers 0 to 3 in that order;
+a reader refuses 4 with `InvalidValue`, and a later state is appended. It derives `Debug`, `Clone`, `Copy`,
+`PartialEq`, `Eq` and `Hash`, as its siblings do, and it stands in a file of its own, so the file of the other state
+enums, which a Kani harness's subject list names, keeps every line. No code of this change reads the state, and the
+record has no well-formedness check: every state, with or without a definition and credentials, and every move
+between states under a version expectation, is storable. The state machine is the connector host's package's. Three
+labels join the label types, in the one label form of 1 to 64 bytes of the label alphabet: `ConnectorName`,
+`ConnectorVersion` and `CredentialRef`.
+
+`Connection::new(id, connector, connector_version, manifest, scope, compartment, created_at)` gives a `Proposed`
+record with no definition and no credential at level 1, and checks nothing, by the rule of "What a record's
+constructor takes" (`4-what-a-record-s-constructor-takes.md`): a state starts at its first value, and an option and a
+list start empty. Its two goldens are `connection_plain`, the record as `new` builds it, 93 bytes, and
+`connection_full`, `Admitted` with a definition and two credentials, 150 bytes; each state has a golden of its own.
+The 92 and 138 bytes of the specification's table C3 are a scratch build's readings for its own sample labels.
+
+## The kind and its key
+
+`Key::Connection(ConnectionId)`, `Record::Connection` and `RecordKind::Connection` are each the last variant, behind
+`Spend`, so the order of the existing kinds stays as it is, and `RecordKind::ALL` holds thirteen kinds.
+`RecordKind::code` gives `Connection` the code 13, the next unused code on this change's base. `Key::Connection` is
+`Key`'s thirteenth variant, whose serde variant index is 12 (`0c`). Its key bytes are the label's text, which sorts
+bytewise as `Key` sorts, and `Key::from_bytes` refuses with `NotAKey(Connection)` bytes that fail UTF-8 decoding or
+`ConnectionId::new`: an empty text, a text of 65 bytes and a byte outside the label alphabet, such as the upper-case
+letter of `Intake`. `index_entries` gives a connection no entry in any state, so no indexed read matches it, and the
+SQLite store's one table holds the kind under its code with no layout step.
+
+The kind's first shape is its level 1, and it joins with no raise of any level, under clause (c) of the end event in
+"Each record kind has its own stored-form level" (`190-each-record-kind-has-its-own-stored-form-level.md`): a new kind
+enters at level 1, and the store's form level stays 2. A binary built before the kind opens a store that holds
+connection rows and reads no row of the kind, since no kind of that binary has the code 13. `Key` is a stored type: a
+note's `sources` and a trace entry's `cause` and `inputs` hold keys, so the new variant widens what those fields
+accept, and a binary built before the kind reads a note or a trace entry that cites a connection as damage
+(`InvalidValue`). This entry records no deployment.
+
+The kernel's gate answers for a connection as for a scope: its compartment is its own `compartment` field, and it is
+neither untrusted nor flagged. By the gate's standing rule a read of a stored connection is then served to a run
+whose scope chain reads its compartment, and a read of the reader's home compartment commits no fact. Whether such a
+read marks the reader as exposed waits for the connector host's package. No kernel verb puts a connection.
+
+## Sentences that stand here alone
+
+The builders' comment check refused five wordings of each of these rustdoc sentences, so each stands here alone: that
+`Key` has thirteen variants, one for each record kind (`records/key.rs`); that the records module exports the
+thirteen record types and `Key`, each with public fields (`records/mod.rs`, whose paragraph that counted twelve is
+removed; the rules it named stand on `Scope::is_well_formed`, `Task::is_well_formed` and `Spend`); that
+`Key::to_bytes` gives a connection's key as the text of its `ConnectionId`; that `Key::from_bytes` returns `NotAKey`
+for connection bytes that fail UTF-8 decoding or `ConnectionId::new`; and that `FormError::NotAKey` covers such
+bytes. The meanings of the record's fields and of its states stand in the list above for the same reason.
+
+## The sentences this entry replaces
+
+Each sentence below stands as it reads on this change's base, and the rest of each entry stands.
+
+- "`RecordKind::code` gives the kinds the codes 1 to 11 in the order `Scope`, `Event`, `Task`, `Wait`, `Operation`,
+  `TraceEntry`, `Subject`, `Link`, `Claim`, `SourceCursor`, `Note`" (`34-kind-codes-key-bytes-and-delivery-bytes.md`),
+  to which "Spend is the twelfth record kind, with the code 12"
+  (`79-spend-is-the-twelfth-record-kind-with-the-code-12.md`) added `Spend` with 12: the codes are now 1 to 13, with
+  `Spend` at 12 and `Connection` at 13. In the same entry, "`Key::to_bytes` gives the identity's raw bytes, 16 for a
+  minted id, most significant byte first, 32 for an operation id and the text's bytes for a source": a connection's
+  key bytes are its label's text too.
+- "`Key`, in `records/key.rs`, has one variant for each of the eleven records, in the order of the nine and then the
+  two" (`4-two-auxiliary-records-and-key.md`): `Key` has one variant for each of the thirteen records, in the order
+  of the nine, the two, `Spend` and `Connection`.
+- "Each of the eleven records has `new`" and "so that all eleven take their fields the same way"
+  (`4-what-a-record-s-constructor-takes.md`): thirteen records, and the table gains the rows `Spend`: `scope`,
+  `compartment`, `created_at`; and `Connection`: `id`, `connector`, `connector_version`, `manifest`, `scope`,
+  `compartment`, `created_at`.
+- "Records cross the port as `Record`, one variant for each of the nine records and the two auxiliary ones, and
+  `RecordKind` names the eleven kinds in `Key`'s order"
+  (`5-the-record-store-has-four-methods-and-one-batch-commit.md`): one variant for each of the nine records, the
+  three auxiliary ones and `Spend`, and `RecordKind` names the thirteen kinds in `Key`'s order.
+- "The layout's first step makes one `record` table for all eleven kinds"
+  (`36-one-table-for-all-kinds-with-index-columns.md`): the table holds all thirteen kinds, the two later ones with no
+  layout step.
+- The sentence of "A stored body is a tag and the record's struct"
+  (`34-a-stored-body-is-a-tag-and-the-record-s-struct.md`) that the level "serves all eleven kinds" was replaced by
+  `190-each-record-kind-has-its-own-stored-form-level.md`. In that entry, "The lossy writer's cases hold seven lists
+  of the eleven kinds, `inputs` among them" now reads nine lists of the thirteen kinds: `Spend`'s `holds` and
+  `Connection`'s `credentials` join them. Its sentence "The count of kinds on this change's base is eleven" states its
+  own base and stands.
+- "`Key::Spend`, `Record::Spend` and `RecordKind::Spend` are each the last variant" and "`RecordKind::ALL` holds
+  twelve kinds" (`79-spend-is-the-twelfth-record-kind-with-the-code-12.md`): `Connection` stands behind `Spend`, and
+  `ALL` holds thirteen kinds. The golden table now holds 25 bodies: the 23 of its base and the two of `Connection`.
+- "The five kind labels (`EventKind`, `TraceKind`, `SubjectKind`, `LinkKind`, `EffectKind`) are open sets behind one
+  definition" (`3-labels-are-short-lowercase-names-text-types-are-opaque-bound.md`), to which
+  `136-scope-gains-four-fields-in-its-level-1-shape.md` added `ScopeName` as a sixth label and
+  `190-what-the-level-2-fields-of-event-and-traceentry-mean.md` four more: thirteen labels now stand behind the one
+  definition, `ConnectorName`, `ConnectorVersion` and `CredentialRef` the last three.

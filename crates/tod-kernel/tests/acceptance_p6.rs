@@ -803,6 +803,7 @@ fn compartment_of(record: &Record) -> CompartmentId {
         Record::SourceCursor(record) => record.compartment,
         Record::Note(record) => record.compartment,
         Record::Spend(record) => record.compartment,
+        Record::Connection(record) => record.compartment,
     }
 }
 
@@ -1264,6 +1265,7 @@ mod acceptance {
                     rig.put(Record::Spend(Spend::new(rig.scope, world.home(), at)));
                     Key::Spend(rig.scope)
                 },
+                rig.connection(),
             ];
             for key in &rows {
                 let stored = rig.row(key).into_record();
@@ -2321,6 +2323,7 @@ mod acceptance {
                     rig.put(Record::Spend(Spend::new(rig.scope, home, at)));
                     Key::Spend(rig.scope)
                 },
+                rig.connection(),
                 absent.clone(),
             ];
             for kind in RecordKind::ALL {

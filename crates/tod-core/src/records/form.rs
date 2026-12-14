@@ -8,8 +8,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::{
-    ClaimId, CorrelationId, DeliveryId, EventId, Key, LinkId, NoteId, OperationId, SchemaVersion,
-    ScopeId, SourceId, SubjectId, TaskId, TraceId,
+    ClaimId, ConnectionId, CorrelationId, DeliveryId, EventId, Key, LinkId, NoteId, OperationId,
+    SchemaVersion, ScopeId, SourceId, SubjectId, TaskId, TraceId,
 };
 use crate::ports::record_store::{Record, RecordKind};
 
@@ -242,6 +242,7 @@ fn serialize_body<F: Flavor>(record: &Record, output: F) -> Result<F::Output, Fo
         Record::SourceCursor(r) => body(RecordKind::SourceCursor, r.schema_version, r, output),
         Record::Note(r) => body(RecordKind::Note, r.schema_version, r, output),
         Record::Spend(r) => body(RecordKind::Spend, r.schema_version, r, output),
+        Record::Connection(r) => body(RecordKind::Connection, r.schema_version, r, output),
     }
 }
 
@@ -299,6 +300,7 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
         RecordKind::SourceCursor => Record::SourceCursor(whole(rest)?),
         RecordKind::Note => Record::Note(whole(rest)?),
         RecordKind::Spend => Record::Spend(whole(rest)?),
+        RecordKind::Connection => Record::Connection(whole(rest)?),
     };
     match encode(&record) {
         Ok(again) if again == bytes => Ok(record),
@@ -328,7 +330,8 @@ impl RecordKind {
             | Self::Claim
             | Self::SourceCursor
             | Self::Note
-            | Self::Spend => SchemaVersion::INITIAL,
+            | Self::Spend
+            | Self::Connection => SchemaVersion::INITIAL,
         }
     }
 
@@ -349,6 +352,7 @@ impl RecordKind {
             Self::SourceCursor => 10,
             Self::Note => 11,
             Self::Spend => 12,
+            Self::Connection => 13,
         }
     }
 }
@@ -371,6 +375,7 @@ impl Key {
             Self::SourceCursor(source) => source.as_str().as_bytes().to_vec(),
             Self::Note(id) => id.to_bytes().to_vec(),
             Self::Spend(id) => id.to_bytes().to_vec(),
+            Self::Connection(id) => id.as_str().as_bytes().to_vec(),
         }
     }
 
@@ -397,6 +402,10 @@ impl Key {
             }
             RecordKind::Note => Self::Note(NoteId::from_bytes(id()?)),
             RecordKind::Spend => Self::Spend(ScopeId::from_bytes(id()?)),
+            RecordKind::Connection => {
+                let text = std::str::from_utf8(bytes).map_err(|_| refused)?;
+                Self::Connection(ConnectionId::new(text).map_err(|_| refused)?)
+            }
         })
     }
 }

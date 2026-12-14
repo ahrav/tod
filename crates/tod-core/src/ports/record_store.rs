@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::port_error::{PortError, PortErrorKind};
 use crate::records::{
     Alias, AliasSet, Authority, Budget, CancelRule, Cause, Claim, ClaimId, ClaimState, CommitId,
-    CompartmentId, Component, ComponentName, ComponentVersion, ConnectionId, ContentHash,
-    CorrelationId, Cost, DeliveredBy, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
-    EventId, EventKind, EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, FormError,
+    CompartmentId, Component, ComponentName, ComponentVersion, Connection, ConnectionId,
+    ConnectionState, ConnectorName, ConnectorVersion, ContentHash, CorrelationId, Cost,
+    CredentialRef, DeliveredBy, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event, EventId,
+    EventKind, EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, FormError,
     GoalVersion, Hold, InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator,
     MAX_BODY_LEN, ModelVersion, Note, NoteId, Operation, OperationId, OperationState, Origin,
     Outcome, PayloadRef, Position, Purpose, Receipt, RunId, SchemaVersion, Scope, ScopeId,
@@ -141,6 +142,7 @@ pub enum Record {
     SourceCursor(SourceCursor),
     Note(Note),
     Spend(Spend),
+    Connection(Connection),
 }
 
 /// The kind of a record, in the order of [`Key`]'s variants.
@@ -158,11 +160,12 @@ pub enum RecordKind {
     SourceCursor,
     Note,
     Spend,
+    Connection,
 }
 
 impl RecordKind {
     /// `ALL` holds every kind in [`Key`] order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Scope,
         Self::Event,
         Self::Task,
@@ -175,6 +178,7 @@ impl RecordKind {
         Self::SourceCursor,
         Self::Note,
         Self::Spend,
+        Self::Connection,
     ];
 }
 
@@ -194,6 +198,7 @@ impl Record {
             Self::SourceCursor(record) => Key::SourceCursor(record.source.clone()),
             Self::Note(record) => Key::Note(record.id),
             Self::Spend(record) => Key::Spend(record.scope),
+            Self::Connection(record) => Key::Connection(record.id.clone()),
         }
     }
 
@@ -219,6 +224,7 @@ impl Key {
             Self::SourceCursor(_) => RecordKind::SourceCursor,
             Self::Note(_) => RecordKind::Note,
             Self::Spend(_) => RecordKind::Spend,
+            Self::Connection(_) => RecordKind::Connection,
         }
     }
 }
@@ -623,7 +629,8 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
         | Record::TraceEntry(_)
         | Record::Subject(_)
         | Record::Note(_)
-        | Record::Spend(_) => Vec::new(),
+        | Record::Spend(_)
+        | Record::Connection(_) => Vec::new(),
     }
 }
 
@@ -1351,6 +1358,36 @@ impl Mint {
                 }
                 Record::Spend(spend)
             }
+            RecordKind::Connection => {
+                let manifest = ContentHash::of(b"conformance");
+                let (id, connector, version) = if full {
+                    let head = format!("conformance-{:x}-{:x}-", at.as_millis(), self.draw());
+                    (
+                        Self::long(&head, ConnectionId::MAX_LEN, ConnectionId::new),
+                        Self::long("connector-", ConnectorName::MAX_LEN, ConnectorName::new),
+                        Self::long("version-", ConnectorVersion::MAX_LEN, ConnectorVersion::new),
+                    )
+                } else {
+                    let id = format!("conformance-{:x}-{:x}", at.as_millis(), self.draw());
+                    (
+                        Self::label(&id, ConnectionId::new),
+                        Self::label("conformance", ConnectorName::new),
+                        Self::label("1", ConnectorVersion::new),
+                    )
+                };
+                let mut connection =
+                    Connection::new(id, connector, version, manifest, scope, compartment, at);
+                if full {
+                    let (first, second) = (
+                        Self::long("credential-a-", CredentialRef::MAX_LEN, CredentialRef::new),
+                        Self::long("credential-b-", CredentialRef::MAX_LEN, CredentialRef::new),
+                    );
+                    connection.definition = Some(ContentHash::of(b"definition"));
+                    connection.credentials = vec![second.clone(), first, second];
+                    connection.state = ConnectionState::Admitted;
+                }
+                Record::Connection(connection)
+            }
         }
     }
 
@@ -1410,7 +1447,9 @@ impl Mint {
                     Record::Claim(record) => record.id = ClaimId::mint(ids, draw)?,
                     Record::Note(record) => record.id = NoteId::mint(ids, draw)?,
                     Record::Spend(record) => record.scope = ScopeId::mint(ids, draw)?,
-                    Record::Operation(_) | Record::SourceCursor(_) => return None,
+                    Record::Operation(_) | Record::SourceCursor(_) | Record::Connection(_) => {
+                        return None;
+                    }
                 }
                 Some(record)
             })
@@ -1457,6 +1496,7 @@ fn touched(record: &Record) -> Record {
         Record::SourceCursor(record) => &mut record.created_at,
         Record::Note(record) => &mut record.created_at,
         Record::Spend(record) => &mut record.created_at,
+        Record::Connection(record) => &mut record.created_at,
     };
     *created_at = Timestamp::from_millis(created_at.as_millis().wrapping_add(1));
     record
@@ -1509,6 +1549,14 @@ fn states_the_fixtures_leave_out(record: &Record) -> Vec<Record> {
             origin: Origin::Agent,
             ..link
         })],
+        Record::Connection(connection) => [ConnectionState::Suspended, ConnectionState::Revoked]
+            .map(|state| {
+                Record::Connection(Connection {
+                    state,
+                    ..connection.clone()
+                })
+            })
+            .to_vec(),
         _ => Vec::new(),
     }
 }
@@ -2693,6 +2741,7 @@ fn with_schema(record: &Record, version: SchemaVersion) -> Record {
         Record::SourceCursor(record) => &mut record.schema_version,
         Record::Note(record) => &mut record.schema_version,
         Record::Spend(record) => &mut record.schema_version,
+        Record::Connection(record) => &mut record.schema_version,
     };
     *schema_version = version;
     record
@@ -6304,6 +6353,7 @@ mod tests {
             (RecordKind::SourceCursor, vec![IndexEntry::Source]),
             (RecordKind::Note, Vec::new()),
             (RecordKind::Spend, Vec::new()),
+            (RecordKind::Connection, Vec::new()),
         ];
         for (kind, entries) in others {
             for full in [false, true] {
@@ -8460,7 +8510,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Version(2) conflicts on a Claim in any state")]
+    #[should_panic(expected = "Version(2) conflicts on a Connection in any state")]
     fn the_first_suite_catches_a_check_that_passes_the_version_before() {
         run_first_faulty(Fault::CheckPassesTheVersionBefore);
     }

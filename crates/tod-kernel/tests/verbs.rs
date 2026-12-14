@@ -3582,6 +3582,7 @@ fn bystanders(rig: &Rig, stranger: TaskId, shared: CorrelationId, count: usize) 
     let cursor = SourceCursor::new(elsewhere.clone(), STALE_AFTER_MS, scope, compartment, at);
     rig.put(Record::SourceCursor(cursor));
     rig.put(Record::Spend(Spend::new(scope, compartment, at)));
+    rig.connection();
     rig.put(Record::Task(Task::new(
         stranger,
         Serves::Goal,
