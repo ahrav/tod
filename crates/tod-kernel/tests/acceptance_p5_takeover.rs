@@ -16,12 +16,12 @@ use tod_core::ports::record_store::{
 use tod_core::ports::runner::{FailedCall, InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
 use tod_core::ports::sandbox::{COMMAND_V1, Presence, Submission, Submitted};
 use tod_core::records::{
-    Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EffectKind, EventId,
-    InstructionVersion, Key, ModelVersion, PayloadRef, ScopeId, Serves, SourceId, Spend, Task,
-    TaskId, TaskState, Timestamp, Wait, WaitState, WorkerId,
+    Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EffectKind,
+    EventId, InstructionVersion, Key, ModelVersion, PayloadRef, ScopeId, Serves, SourceId, Spend,
+    Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
 };
-use tod_core::run::{RunRefusal, RunReply, RunRequest, render_tool_result};
-use tod_core::trace::TraceLabel;
+use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest, render_tool_result};
+use tod_core::trace::{TraceLabel, run_entry_id};
 use tod_core::verbs::{ModelPolicy, Step as Committed, StepEnd, ToolRequest};
 use tod_kernel::{
     DenialKind, EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, Worker,
@@ -702,6 +702,59 @@ fn dead_hold_leg(seed: u64, measured: Option<(Cost, usize)>) -> (Cost, usize) {
     (hold, len)
 }
 
+/// If the `jobs` read fails or the store's kill rejects the `begin_run` commit, the worker ends the wake before
+/// starting a run, submitting work, or storing a checkpoint. A fresh worker then finishes the task.
+fn failed_wake_leg(seed: u64) {
+    let world = World::new();
+    let task = world.task("unwoken");
+    let mut hand = world.plain(64);
+    hand.play(seed, |_| finisher());
+    assert_eq!(hand.did(), PassKind::Claimed);
+    let entry = IndexEntry::OpenWaitTask(task);
+    let fault = PortErrorKind::Unavailable;
+    hand.store.fail_read_of(entry.clone(), fault);
+    assert_eq!(hand.did(), PassKind::Ended(EndCause::NotStarted));
+    assert_eq!(
+        hand.store.faults_at(),
+        [(entry, fault)],
+        "the jobs read failed"
+    );
+    assert!(
+        hand.runner.runs().is_empty(),
+        "a failed jobs read submits no run"
+    );
+    let checkpoints = payloads(&world, task, TraceLabel::Checkpoint);
+    assert!(
+        checkpoints.is_empty(),
+        "a failed jobs read stores no checkpoint"
+    );
+
+    world.at(world.expiry(task) + 1);
+    assert_eq!(hand.did(), PassKind::Claimed);
+    let store = hand.store.clone();
+    let records = store.records();
+    records.kill_after(records.commits());
+    assert_eq!(hand.did(), PassKind::Ended(EndCause::NotStarted));
+    assert!(records.killed(), "the kill refused the checkpoint's commit");
+    assert!(
+        hand.runner.runs().is_empty(),
+        "a refused begin_run submits no run"
+    );
+    let checkpoints = payloads(&world, task, TraceLabel::Checkpoint);
+    assert!(
+        checkpoints.is_empty(),
+        "a refused begin_run stores no checkpoint"
+    );
+
+    world.at(world.expiry(task) + 1);
+    let mut fresh = world.plain(64);
+    fresh.play(seed, |_| finisher());
+    fresh.start();
+    assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
+    assert_eq!(fresh.did(), PassKind::Ended(EndCause::Finished));
+    assert_eq!(world.rig.task(task).0.state, TaskState::Done);
+}
+
 /// The second leg of the tool loop: a model call whose fault's recovery is stop ends the run.
 fn model_stop_leg(seed: u64) {
     let mut draws = Stream::new(seed, "turn_cap_ends_a_loop_on_tool_calls/stop");
@@ -841,8 +894,66 @@ fn lost_outputs_leg(seed: u64) {
     );
 }
 
+/// A late output of the run's first turn and the input of its second, written by another handle, land between
+/// a call's read of that output and its read of that input. The call is answered busy and sends nothing, and
+/// the next call is sent.
+fn late_output_leg(seed: u64) {
+    let mut draws = Stream::new(seed, "turn_cap_ends_a_loop_on_tool_calls/late");
+    let policy = policy(&mut draws);
+    let bytes = drawn_bytes(&mut draws, 1, 8);
+    let world = World::new();
+    world.set_cap(ROOMY);
+    let task = world.task("late");
+    let mut hand = world.hand(64, Some(&policy), |store| store);
+    let mut steps = vec![Step::Ask(RunRequest::ModelCall(bytes)); 3];
+    steps.push(Step::Hang);
+    let asked = Role::once(steps);
+    hand.play(seed, move |_| asked.clone());
+    hand.start();
+    let stand_in = world.rig.ports.model_access();
+    stand_in.fail_next(ModelError::new(ModelFault::Throttled, "an armed fault"));
+    assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+    let rows = world.rig.observer().scan(RecordKind::TraceEntry).unwrap();
+    let inputs = rows.into_iter().filter_map(|row| match row.into_record() {
+        Record::TraceEntry(entry) if entry.kind == TraceLabel::Input.kind() => Some(entry),
+        _ => None,
+    });
+    let inputs: Vec<_> = inputs.filter(|entry| entry.task == task).collect();
+    let [input] = &inputs[..] else {
+        panic!("the faulted turn stored one input: {inputs:?}");
+    };
+    let run = input.run;
+    assert_eq!(input.id, run_entry_id(run, TraceLabel::Input, 0));
+    let mut output = input.clone();
+    output.id = run_entry_id(run, TraceLabel::Output, 0);
+    output.kind = TraceLabel::Output.kind();
+    let mut next = input.clone();
+    next.id = run_entry_id(run, TraceLabel::Input, 1);
+    let read = Key::TraceEntry(output.id);
+    let late = peer_put(&world.rig, Record::TraceEntry(output));
+    let following = peer_put(&world.rig, Record::TraceEntry(next));
+    hand.store.after_get(read, move || {
+        late();
+        following();
+    });
+    let raced = turn(hand.did(), RequestKind::ModelCall).refused;
+    let ran = hand.store.ran().after_get;
+    assert_eq!(
+        ran, 1,
+        "both rows landed behind the read of the absent output"
+    );
+    assert_eq!(raced, Some(KernelError::Contended));
+    assert_eq!(hand.answered(2), RunReply::Refused(RunRefusal::Busy));
+    let sent = stand_in.calls().len();
+    assert_eq!(sent, 1, "the call that met the late output sends nothing");
+    assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+    assert!(matches!(hand.answered(3), RunReply::Model(_)));
+    assert_eq!(stand_in.calls().len(), 2, "the next call is sent");
+}
+
 /// A model call after the scope's read grant of the task's compartment is revoked sends nothing and is denied,
-/// on the same lease, and a call after the grant returns is sent.
+/// on the same lease, and a call after the grant returns is sent. A call whose grant leaves between its first
+/// read of the scope and its send is answered busy, sends nothing and keeps no hold.
 fn revoked_read_leg(seed: u64) {
     let mut draws = Stream::new(seed, "turn_cap_ends_a_loop_on_tool_calls/revoked");
     let policy = policy(&mut draws);
@@ -851,19 +962,20 @@ fn revoked_read_leg(seed: u64) {
     world.set_cap(ROOMY);
     world.task("revoked");
     let mut hand = world.hand(64, Some(&policy), |store| store);
-    let mut steps = vec![Step::Ask(RunRequest::ModelCall(bytes)); 3];
+    let mut steps = vec![Step::Ask(RunRequest::ModelCall(bytes)); 4];
     steps.push(Step::Hang);
     let asked = Role::once(steps);
     hand.play(seed, move |_| asked.clone());
     hand.start();
     let stand_in = world.rig.ports.model_access();
     assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
-    let grant = |reads: &[ScopeId]| {
+    let granted = |reads: &[ScopeId]| {
         let rig = &world.rig;
         let mut scope = rig.scope_record(rig.scope, None, reads);
         scope.budget = Budget::capped_at(Cost::from_billionths(ROOMY));
-        rig.put(Record::Scope(scope));
+        Record::Scope(scope)
     };
+    let grant = |reads: &[ScopeId]| world.rig.put(granted(reads));
     grant(&[]);
     let before = world.spend();
     let denied = turn(hand.did(), RequestKind::ModelCall).refused;
@@ -879,6 +991,23 @@ fn revoked_read_leg(seed: u64) {
         2,
         "the restored grant sends the call"
     );
+    let before = world.spend();
+    let revoke = peer_put(&world.rig, granted(&[]));
+    hand.store.after_get(Key::Scope(world.rig.scope), revoke);
+    let raced = turn(hand.did(), RequestKind::ModelCall).refused;
+    let ran = hand.store.ran().after_get;
+    assert_eq!(
+        ran, 1,
+        "the grant left behind the call's first read of the scope"
+    );
+    assert_eq!(raced, Some(KernelError::Contended));
+    assert_eq!(hand.answered(4), RunReply::Refused(RunRefusal::Busy));
+    let sent = stand_in.calls().len();
+    assert_eq!(
+        sent, 2,
+        "the call whose grant left before its send sends nothing"
+    );
+    assert_eq!(world.spend(), before, "the raced call keeps no hold");
 }
 
 /// The payloads of the task's stored trace entries of `label`.
@@ -1009,9 +1138,105 @@ fn takeover_leg(seed: u64, verb: RequestKind) {
     assert_eq!(hand.stops(), 1, "one stop");
 }
 
+/// A settled wait of `task` whose stored body is `extra` bytes longer than that of a wait with `extra` 0: the
+/// deadline's stored number takes one more byte at each step, from 0 to 7.
+fn padded_wait(world: &World, task: &Task, extra: u32) -> Record {
+    let deadline = match extra {
+        0 => START + LONG,
+        more => 1 << (14 + 7 * more),
+    };
+    let mut wait = Wait::new(
+        world.rig.correlation(),
+        task.id,
+        Trigger::CompletionEvent,
+        Timestamp::from_millis(deadline),
+        CancelRule::WithTask,
+        task.scope,
+        task.compartment,
+        world.rig.at(),
+    );
+    wait.state = WaitState::Cancelled;
+    Record::Wait(wait)
+}
+
+fn stored_len(record: &Record) -> usize {
+    encode(record).expect("a row that the store takes").len()
+}
+
 mod acceptance {
     mod p5 {
         use super::super::*;
+
+        /// The relay sums the stored bodies of the context's task, operations and waits against the frame
+        /// bound. The case stores settled waits until that sum equals the bound, and the context is replied;
+        /// one more wait passes the bound, and the request is answered too large while a read is still served.
+        #[test]
+        fn wake_context_over_the_frame_bound_is_too_large() {
+            let mut draws =
+                Stream::new(tod_seed(), "wake_context_over_the_frame_bound_is_too_large");
+            let wide = usize::try_from(draws.between(0, 64)).unwrap();
+            let world = World::new();
+            let task = world.task("wide");
+            let mut hand = world.plain(64);
+            let context = Ask::Fixed(RunRequest::WakeContext);
+            let read = Ask::Fixed(RunRequest::Read(Key::Task(task)));
+            let asks = vec![context.clone(), context, read];
+            hand.play_with(move |_| {
+                Box::new(Reader {
+                    asks: asks.clone(),
+                    own: None,
+                    at: 0,
+                })
+            });
+            hand.start();
+            let (row, _) = world.rig.task(task);
+            let short = stored_len(&padded_wait(&world, &row, 0));
+            assert_eq!(stored_len(&padded_wait(&world, &row, 7)), short + 7);
+            let mut sum = stored_len(&Record::Task(row.clone()));
+            let room = MAX_FRAME_BODY_LEN - sum - wide * (short + 7);
+            let (count, mut rest) = (room / short, room % short);
+            assert!(rest <= 7 * count, "the padding fills the rest");
+            let mut paddings = vec![7; wide];
+            for _ in 0..count {
+                paddings.push(rest.min(7));
+                rest -= rest.min(7);
+            }
+            for extra in &paddings {
+                let wait = padded_wait(&world, &row, u32::try_from(*extra).unwrap());
+                sum += stored_len(&wait);
+                world.rig.put(wait);
+            }
+            let count = paddings.len();
+            assert_eq!(
+                sum, MAX_FRAME_BODY_LEN,
+                "the stored rows fill the frame bound"
+            );
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let RunReply::WakeContext(replied) = hand.answered(1) else {
+                panic!("a context at the bound is replied: {:?}", hand.answered(1));
+            };
+            assert_eq!(
+                replied.waits.len(),
+                count,
+                "every stored wait is in the context"
+            );
+            world.rig.put(padded_wait(&world, &row, 0));
+            let before = snapshot(world.rig.observer());
+            let over = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                over.refused, None,
+                "the relay refuses behind the verb's answer"
+            );
+            let large = RunReply::Refused(RunRefusal::TooLarge);
+            assert_eq!(hand.answered(2), large, "a context past the bound");
+            assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
+            assert_eq!(turn(hand.did(), RequestKind::Read).refused, None);
+            let served = hand.answered(3);
+            assert!(
+                matches!(served, RunReply::Record(Record::Task(_))),
+                "{served:?}"
+            );
+        }
 
         #[test]
         fn fresh_session_finishes_after_a_worker_kill() {
@@ -1019,6 +1244,7 @@ mod acceptance {
             tool_wait_leg(seed);
             let measured = dead_hold_leg(seed, None);
             assert_eq!(dead_hold_leg(seed, Some(measured)), measured);
+            failed_wake_leg(seed);
         }
 
         #[test]
@@ -1096,6 +1322,7 @@ mod acceptance {
             model_refused_leg(seed, false);
             model_refused_leg(seed, true);
             lost_outputs_leg(seed);
+            late_output_leg(seed);
             revoked_read_leg(seed);
         }
 
@@ -1128,9 +1355,12 @@ mod acceptance {
             asks.extend([read(none, 0), read(none, max)]);
             asks.push(Ask::Fixed(RunRequest::RunTool(input.clone())));
             asks.extend([
+                Ask::Own { from, max },
                 Ask::Own { from: 0, max: 0 },
                 read(none, 0),
                 Ask::Own { from, max },
+                Ask::Own { from, max: 1 },
+                Ask::Own { from: 0, max: 0 },
             ]);
             asks.extend([Ask::Own { from: 0, max: 0 }, Ask::Own { from, max }]);
             let mut hand = world.plain(64);
@@ -1170,6 +1400,15 @@ mod acceptance {
             };
             world.rig.ports.sandbox().append(own, &own_log);
             seq += 1;
+            let fault = PortErrorKind::Unavailable;
+            hand.store.fail_get_of(Key::Wait(own), fault);
+            let before = snapshot(world.rig.observer());
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            assert_eq!(hand.store.ran().read_faults, 1, "the wait's load failed");
+            let busy = RunReply::Refused(RunRefusal::Busy);
+            assert_eq!(hand.answered(seq), busy, "a failed ownership load");
+            assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
+            seq += 1;
             assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
             assert_eq!(hand.answered(seq), RunReply::Presence(Presence::Live));
             seq += 1;
@@ -1188,12 +1427,38 @@ mod acceptance {
             let next = end as u64;
             let result = log_reply(own, &own_log[start..end], next);
             assert_eq!(hand.answered(seq), result);
-            for event in hand.log() {
-                if let RunEvent::Answered(n, reply @ RunReply::JobLog { .. }) = event {
-                    assert_eq!(n, seq, "the run's own read alone carries log bytes");
-                    assert_eq!(reply, result);
-                }
-            }
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            let one = log_reply(own, &own_log[start..=start], from + 1);
+            assert_eq!(
+                hand.answered(seq),
+                one,
+                "a read whose max is 1 reads one byte"
+            );
+            let logs: Vec<_> = hand
+                .log()
+                .into_iter()
+                .filter_map(|event| match event {
+                    RunEvent::Answered(n, reply @ RunReply::JobLog { .. }) => Some((n, reply)),
+                    _ => None,
+                })
+                .collect();
+            let own_reads = [(seq - 1, result), (seq, one)];
+            assert_eq!(logs, own_reads, "the run's own reads alone carry log bytes");
+            world.push(world.rig.ports.sandbox().finish(own, b"the job's result"));
+            let done = hand.worker.take_in();
+            assert_eq!(
+                done.settled, 1,
+                "the take-in settles the job's wait: {done:?}"
+            );
+            assert_eq!(world.rig.wait(own).state, WaitState::Completed);
+            seq += 1;
+            let before = snapshot(world.rig.observer());
+            let settled = turn(hand.did(), RequestKind::JobRead).refused;
+            assert_eq!(settled, Some(KernelError::NotFound(Key::Wait(own))));
+            let invalid = RunReply::Refused(RunRefusal::Invalid);
+            assert_eq!(hand.answered(seq), invalid, "the presence of a settled job");
+            assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
             let rig = &world.rig;
             rig.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
             for _ in 0..2 {

@@ -141,9 +141,11 @@ mod acceptance {
                 _ => return false,
             };
             let writes = world.ports.destination().writes(&world::tracker());
+            let sends = world.ports.destination().sends(&world::tracker());
             let submitted = world.ports.sandbox().submitted();
             task.state == TaskState::Done
                 && operation.state == OperationState::Confirmed
+                && sends == [expected]
                 && writes.len() == 1
                 && writes[0].operation_id() == expected
                 && submitted.len() == 1

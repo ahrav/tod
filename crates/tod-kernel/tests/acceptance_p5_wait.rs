@@ -11,7 +11,7 @@ mod acceptance {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
-        use tod_core::port_error::PortError;
+        use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::blob_store::BlobStore;
 
         use tod_core::ports::model_access::{ModelAccess, ModelError, ModelFault, ModelRecovery};
@@ -20,16 +20,16 @@ mod acceptance {
         use tod_core::ports::sandbox::{COMMAND_V1, Submission};
         use tod_core::ports::wiring::InMemoryPorts;
         use tod_core::records::{
-            Budget, CompartmentId, ContentHash, CorrelationId, Cost, EffectKind,
-            InstructionVersion, Key, ModelVersion, Statement, TaskId, TaskState, Timestamp,
-            WaitState,
+            Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, EffectKind,
+            EventId, InstructionVersion, Key, ModelVersion, Statement, TaskId, TaskState,
+            Timestamp, Trigger, Wait, WaitState,
         };
         use tod_core::run::{RunRefusal, RunReply, RunRequest};
         use tod_core::verbs::{EffectRequest, ModelPolicy, Question, Step, StepEnd, ToolRequest};
         use tod_kernel::{DenialKind, EndCause, KernelError, PassKind, RunLimits, Turn, Worker};
 
         use crate::support::{
-            Call, NoScan, Rig, START, Stream, arrival, locked, snapshot, tod_seed, tracker, wait_on,
+            Call, Hooked, Rig, START, Stream, arrival, locked, snapshot, tod_seed, tracker, wait_on,
         };
 
         const LONG: u64 = 600_000;
@@ -64,11 +64,16 @@ mod acceptance {
             puts: usize,
         }
 
-        /// Counts the blob puts of the worker's kernel and forwards every call.
+        /// The wrapper counts the worker kernel's blob puts and forwards every call. While `lost` is armed, it
+        /// fails the first put that follows a later send of the model stand-in and disarms.
         struct Puts {
             inner: Arc<dyn BlobStore>,
             count: AtomicUsize,
+            lost: Mutex<Option<(Sent, usize)>>,
         }
+
+        /// The count of calls the model stand-in sent.
+        type Sent = Box<dyn Fn() -> usize + Send + Sync>;
 
         impl BlobStore for Puts {
             fn put(
@@ -77,6 +82,11 @@ mod acceptance {
                 bytes: &[u8],
             ) -> Result<ContentHash, PortError> {
                 self.count.fetch_add(1, Ordering::SeqCst);
+                let lost = locked(&self.lost).take_if(|(sent, armed)| sent() > *armed);
+                if lost.is_some() {
+                    let kind = PortErrorKind::Unavailable;
+                    return Err(PortError::new(kind, "an armed put failure"));
+                }
                 self.inner.put(compartment, bytes)
             }
 
@@ -96,6 +106,7 @@ mod acceptance {
             runner: Arc<InMemoryRunner>,
             peers: Arc<Mutex<VecDeque<Vec<RunRequest>>>>,
             worker: Worker,
+            store: Arc<Hooked>,
             puts: Arc<Puts>,
             policy: ModelPolicy,
             task: TaskId,
@@ -123,11 +134,13 @@ mod acceptance {
                 let own: InMemoryPorts = rig.ports.worker();
                 own.clock().set(rig.at());
                 let mut ports = own.ports();
-                ports.record_store = NoScan::over(rig.worker_store());
+                let store = Hooked::over(rig.worker_store());
+                ports.record_store = store.clone();
                 ports.destination = rig.destination.clone();
                 let puts = Arc::new(Puts {
                     inner: ports.blob_store.clone(),
                     count: AtomicUsize::new(0),
+                    lost: Mutex::new(None),
                 });
                 ports.blob_store = puts.clone();
                 let runner = Arc::new(InMemoryRunner::default());
@@ -147,6 +160,7 @@ mod acceptance {
                     runner,
                     peers,
                     worker,
+                    store,
                     puts,
                     policy,
                     task,
@@ -211,6 +225,55 @@ mod acceptance {
                     before,
                     "{what}: a quiet request changes nothing"
                 );
+            }
+
+            /// Relays one request that a failed load of the wait `id` refuses as busy, with everything in `Seen`
+            /// equal across it.
+            #[track_caller]
+            fn busy(&mut self, id: CorrelationId, what: &str) {
+                let fault = PortErrorKind::Unavailable;
+                self.store.fail_get_of(Key::Wait(id), fault);
+                let (before, faults) = (self.seen(), self.store.ran().read_faults);
+                let turn = self.relayed();
+                assert_eq!(
+                    self.store.ran().read_faults,
+                    faults + 1,
+                    "{what}: the load failed"
+                );
+                assert_eq!(
+                    turn.refused, None,
+                    "{what}: the relay refuses before any verb"
+                );
+                assert_eq!(self.reply(), RunReply::Refused(RunRefusal::Busy), "{what}");
+                assert_eq!(
+                    self.seen(),
+                    before,
+                    "{what}: a busy request changes nothing"
+                );
+            }
+
+            /// Relays one request whose verb refuses it with `error`, answered invalid, with everything in `Seen`
+            /// equal across it.
+            #[track_caller]
+            fn invalid(&mut self, error: KernelError, what: &str) {
+                let before = self.seen();
+                let turn = self.relayed();
+                assert_eq!(turn.refused, Some(error), "{what}");
+                assert_eq!(
+                    self.reply(),
+                    RunReply::Refused(RunRefusal::Invalid),
+                    "{what}"
+                );
+                assert_eq!(self.seen(), before, "{what}: the refusal changes nothing");
+            }
+
+            /// Arms the blob store: the first put behind the next send of the stand-in fails, which is the put
+            /// of that call's output.
+            fn lose_next_output(&self) {
+                let model = self.rig.ports.model_access().clone();
+                let sent = model.calls().len();
+                let count: Sent = Box::new(move || model.calls().len());
+                *locked(&self.puts.lost) = Some((count, sent));
             }
 
             /// Relays one request that passes, and returns its reply.
@@ -453,6 +516,7 @@ mod acceptance {
             );
             let plain = Step::new(vec![], vec![], vec![], StepEnd::Continue);
             let (second, later) = (world.rig.correlation(), world.rig.correlation());
+            let unlisted = world.rig.correlation();
             let last = world.model_call();
             let after = RunRequest::RequestEffect(world.effect("sent-later"));
             let held = vec![
@@ -464,6 +528,11 @@ mod acceptance {
             let tail = vec![
                 RunRequest::Read(Key::Task(world.task)),
                 RunRequest::WakeContext,
+                RunRequest::JobRead {
+                    job: unlisted,
+                    from: 0,
+                    max: 0,
+                },
                 RunRequest::CommitStep(plain),
                 RunRequest::RegisterWait(wait_on(second, START + LONG)),
                 third.clone(),
@@ -502,6 +571,8 @@ mod acceptance {
             );
             let context = world.passes("(iv): a wake context");
             assert!(matches!(context, RunReply::WakeContext(_)), "{context:?}");
+            let absent = KernelError::NotFound(Key::Wait(unlisted));
+            world.invalid(absent, "(iv): a job read reaches its verb");
             assert_eq!(
                 world.passes("(iv): a step with no effect"),
                 RunReply::Stepped
@@ -606,15 +677,165 @@ mod acceptance {
             world.quiet(&format!("{route:?}: an effect behind the refused hold"));
         }
 
+        /// The charged sum holds both charges. The budget is the larger of `c1 + q2` and `q3 + c2`, from the
+        /// twin: two calls pass under it, and the third fits the rest of the last charge alone and passes the rest
+        /// of both.
+        fn summed(seed: u64, route: Route) {
+            let (quotes, charges) = twin(seed, route);
+            let (&[_, q1, q2, q3], &[c1, c2]) = (&quotes[..], &charges[..]) else {
+                panic!("four quotes and two charges");
+            };
+            let budget = (c1 + q2).max(q3 + c2);
+            assert!(c1 > 0, "the first charge counts in the sum");
+            assert!(q1 <= budget && q2 <= budget - c1, "two calls fit");
+            assert!(
+                q3 <= budget - c2,
+                "the third call fits the rest of one charge"
+            );
+            assert!(
+                q3 > budget - c1 - c2,
+                "the third call passes the rest of both"
+            );
+            let mut world = World::new(seed, cost(budget));
+            let (opening, named) = opening(&mut world, route);
+            world.start(opening);
+            world.passes("the call before the wait");
+            world.stored(route, named);
+            for n in 1..=2 {
+                let answer = world.passes(&format!("{route:?}: call {n} under the budget"));
+                assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            }
+            world.quiet(&format!(
+                "{route:?}: the third call passes the rest of both charges"
+            ));
+        }
+
+        /// The run of a sent call under the open wait that returns an error, with `budget`: the request that
+        /// stores the wait, the call whose output's put fails behind the send, an effect, then a second call.
+        /// Returns the world after the failed call's pass.
+        fn error_run(seed: u64, route: Route, budget: Cost) -> World {
+            let mut world = World::new(seed, budget);
+            let (store, named) = world.store(route);
+            let calls = [world.model_call(), world.model_call()];
+            let effect = RunRequest::RequestEffect(world.effect("send"));
+            world.start(vec![store, calls[0].clone(), effect, calls[1].clone()]);
+            world.stored(route, named);
+            world.lose_next_output();
+            let turn = world.relayed();
+            let refused = turn.refused;
+            assert!(
+                matches!(refused, Some(KernelError::Trace(_))),
+                "{route:?}: the output's write failed: {refused:?}"
+            );
+            assert_eq!(world.reply(), RunReply::Refused(RunRefusal::Invalid));
+            assert!(locked(&world.puts.lost).is_none(), "the armed put failed");
+            let sent = world.rig.ports.model_access().calls().len();
+            assert_eq!(sent, 1, "{route:?}: the failed call was sent");
+            world
+        }
+
+        /// A sent call that returns an error under the open wait joins the charged sum with its charge and starts
+        /// read and plan. The budget `c1 + q2 - 1`, from a twin, admits the second call only where that charge did
+        /// not join the sum.
+        fn errored(seed: u64, route: Route) {
+            let mut twin = error_run(seed, route, cost(u64::MAX));
+            let c1 = twin.settled();
+            assert!(c1 > 0, "the sent call charged");
+            twin.quiet(&format!("{route:?}: an effect behind the failed call"));
+            let answer = twin.passes("the twin's second call");
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            let quotes = twin.quotes();
+            let [q1, q2] = quotes[..] else {
+                panic!("two quotes: {quotes:?}");
+            };
+            let (q1, q2) = (q1.billionths(), q2.billionths());
+            let budget = c1 + q2 - 1;
+            assert!(q1 <= budget, "the first call fits the budget");
+            let mut world = error_run(seed, route, cost(budget));
+            assert_eq!(world.settled(), c1, "{route:?}: the twin's charge");
+            world.quiet(&format!("{route:?}: an effect behind the failed call"));
+            world.quiet(&format!("{route:?}: the second call passes the rest"));
+            let sent = world.rig.ports.model_access().calls().len();
+            assert_eq!(sent, 1, "one call sent");
+        }
+
+        /// A failed load of the run's open wait refuses an effect and a model call as busy, with nothing called;
+        /// the same requests pass once the load answers.
+        fn failed_reload(seed: u64, route: Route) {
+            let mut world = World::new(seed, cost(u64::MAX));
+            let (store, named) = world.store(route);
+            let call = world.model_call();
+            let effect = RunRequest::RequestEffect(world.effect("send"));
+            let again = vec![effect.clone(), call.clone(), effect, call];
+            world.start([vec![store], again].concat());
+            let id = world.stored(route, named);
+            world.busy(id, &format!("{route:?}: an effect behind a failed reload"));
+            world.busy(
+                id,
+                &format!("{route:?}: a model call behind a failed reload"),
+            );
+            let sent = world.passes("the effect once the load answers");
+            assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
+            let answer = world.passes("the model call once the load answers");
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+        }
+
+        /// An id of the run's set that no row holds does not count, and neither does that id once another task
+        /// stores an open wait under it. With the budget zero a counted wait would turn each model call quiet.
+        fn uncounted(seed: u64) {
+            let mut world = World::new(seed, cost(0));
+            let id = world.rig.correlation();
+            let unknown = EventId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let wait = wait_on(id, START + LONG);
+            let step = Step::new(vec![unknown], vec![wait], vec![], StepEnd::Continue);
+            let calls = [world.model_call(), world.model_call()];
+            let effect = RunRequest::RequestEffect(world.effect("send"));
+            let [first, second] = calls;
+            world.start(vec![RunRequest::CommitStep(step), first, second, effect]);
+            let absent = KernelError::NotFound(Key::Event(unknown));
+            world.invalid(
+                absent,
+                "a step that names the wait and an event no row holds",
+            );
+            let row = world.rig.observer().get(&Key::Wait(id)).unwrap();
+            assert!(row.is_none(), "the failed step stored no wait");
+            let answer = world.passes("a model call beside an id that no row holds");
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+
+            let event = world.rig.take_in(arrival("another goal"));
+            let other = world.rig.kernel.bind(event).unwrap().expect("a new task");
+            let (task, _) = world.rig.task(other);
+            let foreign = Wait::new(
+                id,
+                other,
+                Trigger::CompletionEvent,
+                Timestamp::from_millis(START + LONG),
+                CancelRule::WithTask,
+                task.scope,
+                task.compartment,
+                world.rig.at(),
+            );
+            world.rig.put(Record::Wait(foreign));
+            assert_eq!(world.rig.wait(id).state, WaitState::Open);
+            let answer = world.passes("a model call beside another task's wait under the id");
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            let sent = world.passes("an effect behind both calls");
+            assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
+        }
+
         #[test]
         fn wait_budget_reads_and_plans_only() {
             let seed = tod_seed();
             for route in ROUTES {
                 zero_budget(seed, route);
                 budgeted(seed, route);
+                summed(seed, route);
                 faulted(seed, route);
+                errored(seed, route);
                 denied(seed, route);
+                failed_reload(seed, route);
             }
+            uncounted(seed);
         }
     }
 }
