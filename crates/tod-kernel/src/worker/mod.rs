@@ -96,7 +96,8 @@ pub enum EndCause {
     NotStarted,
     /// The poll answered the run's end, or `Refused`.
     PeerGone,
-    /// `answer` returned an error.
+    /// `answer` returned an error, or a refused model answer exceeded one frame and the worker answered the run with
+    /// `Invalid`.
     AnswerFailed,
     /// The peer handed over a request numbered above `RunLimits::turns`.
     TurnCap,
