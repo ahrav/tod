@@ -15,7 +15,10 @@ use tod_core::ports::record_store::{
     Transaction, Versioned,
 };
 use tod_core::ports::runner::{FailedCall, InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
-use tod_core::ports::sandbox::{COMMAND_V1, Presence, Submission, Submitted};
+use tod_core::ports::sandbox::{
+    COMMAND_V1, JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox, Submission,
+    Submitted,
+};
 use tod_core::records::{
     Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EffectKind,
     EventId, InstructionVersion, Key, ModelVersion, Operation, OperationId, OperationState,
@@ -48,6 +51,7 @@ const ROOMY: u64 = 1 << 50;
 struct World {
     rig: Rig,
     model: Arc<dyn ModelAccess>,
+    sandbox: Option<Arc<dyn Sandbox>>,
 }
 
 /// One worker over a hooked handle of the rig's records, with its own scripted runner and a put log in front
@@ -65,6 +69,7 @@ impl World {
         Self {
             model: rig.ports.model_access().clone(),
             rig,
+            sandbox: None,
         }
     }
 
@@ -79,6 +84,9 @@ impl World {
         own.clock().set(self.rig.observer().now().unwrap());
         let mut ports = own.ports();
         ports.model_access = self.model.clone();
+        if let Some(sandbox) = &self.sandbox {
+            ports.sandbox = sandbox.clone();
+        }
         ports.record_store = wrap(store.clone());
         let puts = Arc::new(PutLog {
             inner: ports.blob_store.clone(),
@@ -404,6 +412,61 @@ impl RecordStore for BeforeGet {
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         self.inner.commit(transaction)
+    }
+}
+
+/// A probe of the armed job runs the armed hook once, after the inner sandbox answers and before the wrapper
+/// returns that answer.
+struct ProbeHook {
+    inner: Arc<dyn Sandbox>,
+    armed: Mutex<Option<(CorrelationId, Hook)>>,
+    probes: Mutex<Vec<(ResourceHandle, Presence)>>,
+}
+
+impl ProbeHook {
+    fn over(inner: Arc<dyn Sandbox>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            armed: Mutex::new(None),
+            probes: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn arm(&self, job: CorrelationId, hook: impl FnOnce() + Send + 'static) {
+        *locked(&self.armed) = Some((job, Box::new(hook)));
+    }
+
+    fn probes(&self) -> Vec<(ResourceHandle, Presence)> {
+        locked(&self.probes).clone()
+    }
+}
+
+impl Sandbox for ProbeHook {
+    fn submit(
+        &self,
+        sandbox: tod_core::ports::compute::Instance,
+        correlation: CorrelationId,
+        command: &[u8],
+    ) -> Result<Submitted, PortError> {
+        self.inner.submit(sandbox, correlation, command)
+    }
+
+    fn log(&self, job: CorrelationId, from: u64, max: usize) -> Result<JobLog, PortError> {
+        self.inner.log(job, from, max)
+    }
+
+    fn recovery(&self, kind: ResourceKind) -> Recovery {
+        self.inner.recovery(kind)
+    }
+
+    fn probe(&self, handle: ResourceHandle) -> Presence {
+        let presence = self.inner.probe(handle);
+        locked(&self.probes).push((handle, presence));
+        let hook = locked(&self.armed).take_if(|(job, _)| ResourceHandle::Job(*job) == handle);
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+        presence
     }
 }
 
@@ -2746,6 +2809,71 @@ mod acceptance {
                 RunReply::Presence(Presence::Gone),
                 "the probe of a job whose instance ended"
             );
+        }
+
+        /// The sandbox wrapper revokes the scope's read grant inside the job read's own probe, and the read
+        /// returns `Denied(Read)`. The control leaves the hook unarmed and answers `Live`.
+        #[test]
+        fn job_presence_rechecks_its_rows_behind_the_probe() {
+            let seed = tod_seed();
+            let name = "job_presence_rechecks_its_rows_behind_the_probe";
+            let input = tool_input(&mut Stream::new(seed, name));
+            for hooked in [true, false] {
+                let mut world = World::new();
+                let sandbox = ProbeHook::over(world.rig.ports.ports().sandbox);
+                world.sandbox = Some(sandbox.clone());
+                let task = world.task("probed");
+                let own = Ask::Own { from: 0, max: 0 };
+                let call = Ask::Fixed(RunRequest::RunTool(input.clone()));
+                let mut hand = world.plain(64);
+                hand.play_with(reader(vec![call, own.clone(), own]));
+                hand.start();
+                assert_eq!(turn(hand.did(), RequestKind::RunTool).refused, None);
+                let RunReply::Correlation(job) = hand.answered(1) else {
+                    panic!("the run's call is answered: {:?}", hand.answered(1));
+                };
+                assert_eq!(world.rig.wait(job).state, WaitState::Open);
+                assert_eq!(world.rig.wait(job).task, task);
+                let rig = &world.rig;
+                let fired = Arc::new(AtomicBool::new(false));
+                if hooked {
+                    let revoked = Record::Scope(rig.scope_record(rig.scope, None, &[]));
+                    let (revoke, flag) = (peer_put(rig, revoked), fired.clone());
+                    sandbox.arm(job, move || {
+                        revoke();
+                        flag.store(true, Ordering::SeqCst);
+                    });
+                }
+                let probed = sandbox.probes().len();
+                let read = turn(hand.did(), RequestKind::JobRead);
+                let probes = sandbox.probes()[probed..].to_vec();
+                assert_eq!(
+                    probes,
+                    [(ResourceHandle::Job(job), Presence::Live)],
+                    "hooked {hooked}: the read probes its job once, and the sandbox answers live"
+                );
+                if !hooked {
+                    assert_eq!(read.refused, None, "the control's read");
+                    assert_eq!(hand.answered(2), RunReply::Presence(Presence::Live));
+                    continue;
+                }
+                assert!(
+                    fired.load(Ordering::SeqCst),
+                    "the grant left inside the read's own probe"
+                );
+                let denied = Some(KernelError::Denied(DenialKind::Read));
+                assert_eq!(read.refused, denied, "a grant that left inside the probe");
+                let reply = RunReply::Refused(RunRefusal::Denied);
+                assert_eq!(hand.answered(2), reply);
+                let again = turn(hand.did(), RequestKind::JobRead);
+                assert_eq!(again.refused, denied, "a read under the revoked grant");
+                assert_eq!(hand.answered(3), reply);
+                assert_eq!(
+                    sandbox.probes().len(),
+                    probed + 1,
+                    "a read under the revoked grant probes nothing"
+                );
+            }
         }
 
         #[test]
