@@ -26,30 +26,41 @@ with no fence and keeps every answer. A lost lease does not stop two other commi
 decision: `dispatch`'s outcome commit and a receipt, which are facts of the destination and carry no fence
 (`11-the-reference-kernel-s-verb-bodies.md`, `61-the-publisher-s-rules-one-write-across-holders-unknown-as-a.md`).
 
-**The fence is the first guard.** The record store's contract judges the guards in list order and returns the
-first failure, so a look under a lost lease meets `Fenced` at its first commit attempt, which the kernel maps to
-`LeaseLost` and which ends the attempts at once.
-A look under a lost lease therefore makes at most one commit attempt and no further plan, and writes nothing.
+**The fence is the first guard.** For a valid transaction on an available store, the record store's contract
+judges the guards in list order and returns the first failure, so the first commit attempt a look makes after
+its lease is lost meets `Fenced`, which the kernel maps to `LeaseLost` and which ends the attempts at once. A
+store that answers `Unavailable`, which takes precedence over every judged result, ends the attempts as well.
+A look therefore makes at most one commit attempt after its lease is lost, and no further plan, and that attempt
+writes nothing; a `Conflict` the look meets while its token still holds, as behind a renewal that moved the task
+row, plans again before any loss, and a look that needs no commit makes none.
 The look adds no read: it makes the reads it made before, and each of its commits holds one guard more.
 
 **The answers (rows C17 and C18).** Where the fence refuses the look's commit, the verb answers from its own
 commit: a step answers `Ok`, and a registration answers `Open`, the state its own commit stored, whatever the
 wait's stored state is by then. Behind another worker's claim the wait stays `Open` and its completion `Pending`
-and unbound, and a host's `settle_wait` with that completion answers `Settled` in a commit with no fence. Behind
-a cancel the wait keeps the cancel's row and the completion stays `Pending` and unbound until a host offers it;
-that offer answers `AlreadySettled(Cancelled)` and marks the completion `Handled` and bound to the wait's task.
+with the binding it held, unbound or bound to the wait's task, and a host's `settle_wait` with that completion
+answers `Settled` in a commit with no fence. Behind a cancel the wait keeps the cancel's row and the completion
+stays `Pending` with the binding it held until a host offers it; that offer answers `AlreadySettled(Cancelled)`
+and marks the completion `Handled` and bound to the wait's task. The graded cases take their completion in
+unbound.
 A look that finds the wait settled and its completion handled makes no commit and answers the stored state, as
 before, under a live or a lost lease.
 
 **What the repair gives up.** In the window between the verb's own commit and its look, a completion that
-lands behind a lost lease reaches its wait by a host's `settle_wait`, or the wait times out at its deadline;
-before this change the stale look settled it at once. A successor that repeats the registration finds the wait
-stored and takes no look, since a registration that finds its wait stored takes none.
+lands behind a lost lease reaches its wait only when a host offers it to `settle_wait`; before this change the
+stale look settled it at once. Behind a claim the wait stays `Open`, and once it is due `next_work` lists it with
+that completion as the settlement to offer, or with a timeout where no eligible completion stands in the first
+page of the id's pending events; the deadline itself changes no row, and a host applies the offer. Behind a
+cancel the wait is settled, `next_work` never lists it, and the completion stays `Pending` until a host offers
+its id to `settle_wait`. A successor that repeats the registration finds the wait stored and takes no look,
+since a registration that finds its wait stored takes none.
 
-**Nothing becomes unreachable.** The stored state behind a refused look is the state that a look whose read or
-commit fails leaves, which the kernel already answers `Open` for: the wait stays stored and its completion
-stays pending, and `settle_wait` settles the wait or handles the completion beside a wait another writer
-settled.
+**Nothing becomes unreachable.** A look whose commit the fence refuses writes nothing, and a look whose read
+fails leaves the same stored state, which the kernel already answers `Open` for: the wait stays stored and its
+completion stays pending, and `settle_wait` settles the wait or handles the completion beside a wait another
+writer settled. A look commit that answers `Unavailable` may still have applied, as
+`58-the-staged-finish-a-completion-beside-its-settled-wait-and-a.md` records, so the verb's `Open` reports its
+own commit and not a fresh read of the wait.
 
 **What decision 12 weighed.**
 
@@ -57,7 +68,7 @@ settled.
   so the read narrows the window and leaves it open.
 - The fence behind the task's version check. A claim moves the task row, so the check would answer a conflict,
   the look would plan again, and the fence would refuse the second plan; as the first guard it refuses the
-  first attempt.
+  first attempt the look makes after its lease is lost.
 - `register_wait`'s answer behind a refused look. `Open` is the state its own commit stored. Reading the wait
   again would cost a read that R19 of the specification does not list, and the caller's lease is lost in every
   schedule that reaches that answer.

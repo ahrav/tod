@@ -76,7 +76,9 @@ impl Kernel {
     /// the park's witness or the finish's wait check and stages, all before any payload is stored. A park whose
     /// new wait is born `Completed` lists that completion as handled. A wait this commit stores `Open` takes one
     /// further look for its completion after the commit.
-    /// `Ok(())` reports step success regardless of whether `look_again` finds a completion.
+    /// Each commit of that look requires the fencing token of `lease`.
+    /// The store refuses the look's commits after the lease is lost.
+    /// `commit_step` returns `Ok(())` when the step's own commit applies, even if the look's read or commit fails.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         let planned = self.attempt(|| self.plan_step(lease, &step));
         let opened = self.size_under(lease, planned)?;
@@ -276,7 +278,10 @@ impl Kernel {
     /// `Open` takes one further look for a completion after the commit, under the fence of `lease`.
     /// The call returns the state that look settles or finds, or `Open` where the look finds no completion or
     /// its read or commit fails.
-    /// After a restart, the lease's task recovers its wait's state by registering the same `correlation_id` again.
+    /// Under a lease that holds the task's current fencing token, a repeat by the lease's task returns the stored state.
+    /// Such a repeat ends at its read of the stored wait.
+    /// `register_wait` returns `WrongTask` if another task registered the same `correlation_id`.
+    /// A new wait needs a `Running` task.
     pub fn register_wait(
         &self,
         lease: &Lease,
@@ -448,6 +453,7 @@ impl Kernel {
     }
 
     /// With `Some(lease)`, `settle_under` adds the lease fence as the first guard of each transaction.
+    /// The fence judges the token of `lease.task` alone, so it guards the settlement of that task's waits.
     fn settle_under(
         &self,
         lease: Option<&Lease>,
@@ -461,6 +467,10 @@ impl Kernel {
             let settled = SettleOutcome::AlreadySettled(wait.state);
             let mut transaction = Transaction::new();
             if let Some(lease) = lease {
+                debug_assert_eq!(
+                    lease.task, wait.task,
+                    "a fenced settlement names a wait of the lease's task"
+                );
                 transaction = transaction.fence(lease.task, lease.token);
             }
             let to = match settlement {
