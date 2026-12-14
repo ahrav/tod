@@ -795,6 +795,13 @@ fn paused_row(row: &Row, stream: &mut Stream) {
         Some(Denial::Hold),
         &[Key::Task(held), Key::Task(held)],
     );
+    let running = row.task((true, true)).task;
+    let state = row.rig.task(running).0.state;
+    let rule = "a running task with both facts is held ahead of every pause, by its row's two gets";
+    let at = row.at();
+    assert_eq!(state, TaskState::Running, "{at}: {rule}: {running:?}");
+    let keys = [Key::Task(running), Key::Task(running)];
+    assert_gets(rule, running, Some(Denial::Hold), &keys);
     row.change_scope(root, |scope| scope.parent = Some(ScopeId::STORE));
     let rule = "the store's pause on a root whose parent is the store's scope";
     row.assert_read(rule, lease.task, &never, pause_of(ScopeId::STORE));
@@ -831,6 +838,28 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     pause(own);
     let rule = "a cancelled task's read names the pause";
     row.assert_read(rule, lease.task, &asked, pause_of(own));
+    let ones = [(true, false), (false, true)].map(|facts| {
+        let one = row.task(facts);
+        let send = row.intend(&one, &asked);
+        (one, send)
+    });
+    let named = |scope| {
+        for (one, send) in &ones {
+            row.assert_denied(one, *send);
+            let rule = "one fact alone: the read names the pause on which the mark denies the send";
+            row.assert_read(rule, one.task, &asked, pause_of(scope));
+        }
+    };
+    named(own);
+    pause(ScopeId::STORE);
+    named(ScopeId::STORE);
+    resume(ScopeId::STORE);
+    resume(own);
+    for (one, send) in &ones {
+        let rule = "one fact alone behind the resumes: the read answers nothing and the mark sends";
+        row.assert_read(rule, one.task, &asked, None);
+        row.assert_sent(rule, one, *send, &asked);
+    }
 }
 
 mod acceptance {
