@@ -5,8 +5,12 @@ The first half of decision 9 of the simulation rig's specification, as `engine.r
 the engine pushes the arrivals that are ready and applies the fault plan's acts between two steps
 (`FaultPlan::between_steps`) at the top frame: refills in list order and clock moves. The idle slice it passes
 marks a slot idle where its last step idled and nothing changed since the pick of that step: no commit,
-acknowledgement or delivery applied, no arrival was pushed, the store clock did not move and no slot was
-refilled, so a change inside an idle step leaves the mark stale and the slot steps again. After acts that refill
+acknowledgement or delivery applied, no arrival was pushed, the store clock did not move, no slot was
+refilled and no role step acted, so a change inside an idle step leaves the mark stale and the slot steps again.
+A step that acted counts whether it stood at the top frame or was nested, and whether it made a port call, a
+read alone or none: it may have enabled another slot through state the engine does not read, such as a flag
+two roles share. The phase's exit reads the same marks, so the phase ends, and the fault plan refills the slot
+that episode 3 holds, only once every other slot idled behind the last step that acted. After acts that refill
 a slot or move the clock, the engine pushes the arrivals that became ready before it picks. The phase ends at
 `engine::FAULT_BOUND`, 600 port calls, which fails nothing, or when every slot is live and idles on the current
 state after the pushes; a crashed slot keeps the phase going until its refill. A role step that acts with no

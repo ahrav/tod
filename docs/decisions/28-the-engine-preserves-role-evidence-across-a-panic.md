@@ -31,8 +31,11 @@ The two panic fixtures read the seed of the whole test run, and a nested step pa
 63: the nested-panic fixture's at 28 of them and the opaque-payload fixture's at 27. In a run of more tests
 each fixture's expectation therefore follows the seed: its run passes, or it fails with the id `panic` and the
 fixture's payload text, and any other failure fails the test. Asked for by its exact name, as the failure
-text's libtest line and the replaying tests ask, a fixture fails with the failure text. A runner that asks for
-every test by its name runs the fixtures in that second form.
+text's libtest line and the replaying tests ask, a fixture fails with the failure text. That replay form holds
+where the test binary's arguments hold `--exact` and one filter, the fixture's full name, and the process is
+none that nextest started. nextest starts one process for each test with those same arguments and sets the
+variable `NEXTEST` in it, so under nextest, as in a libtest run that is given both full names, each fixture's
+expectation follows the seed; the replaying tests start their child without that variable.
 
 The exact test name `engine::tests::opaque_panic_fixture` selects the opaque-payload panic, whose payload's own
 destructor panics, in the unit tests alone: its payload type stands in the test build, so the binary refuses the

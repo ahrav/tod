@@ -33,6 +33,7 @@ mod waves;
 mod nested;
 
 mod defining_commit;
+mod idle_marks;
 
 type Stepped = Result<Did, crate::report::Failure>;
 
@@ -828,17 +829,76 @@ fn nesting(
     scenario(vec![vec![outer], vec![nested]], arrivals(4))
 }
 
-/// Runs `case` once at the seed `TOD_SEED` names. Where the test binary is asked for the fixture by its name,
-/// as the libtest line of its failure text asks, a failed run fails the fixture with that text. In a run of
-/// more tests the fixture's expectation follows the seed: the run passes, or it fails with the id `panic` and
-/// the payload text `detail`.
+/// The variable that nextest sets in each process it starts for one test.
+const NEXTEST: &str = "NEXTEST";
+
+/// The libtest options that take their value as the next argument.
+const VALUED: [&str; 7] = [
+    "--skip",
+    "--test-threads",
+    "--logfile",
+    "--color",
+    "--format",
+    "--shuffle-seed",
+    "-Z",
+];
+
+/// Whether the arguments of a test binary ask for the one test `name` as the libtest line of a failure text
+/// does: `--exact` stands among them, and they hold one filter, which is `name`. `args` starts behind the
+/// binary's path. A process that nextest started is no replay, since nextest gives each test of a run these
+/// arguments.
+fn replays(name: &str, args: &[String], nextest: bool) -> bool {
+    let mut filters = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if VALUED.contains(&arg.as_str()) {
+            rest.next();
+        } else if !arg.starts_with('-') {
+            filters.push(arg.as_str());
+        }
+    }
+    !nextest && args.iter().any(|arg| arg == "--exact") && filters == [name]
+}
+
+/// Runs `case` once at the seed `TOD_SEED` names. Where `replays` holds, as the libtest line of the fixture's
+/// failure text asks, a failed run fails the fixture with that text. In every other run the fixture's
+/// expectation follows the seed: the run passes, or it fails with the id `panic` and the payload text `detail`.
 fn panic_fixture(case: crate::report::Case, detail: &str) {
     let seed = crate::seed::read_seed();
     let run = crate::report::run_case(&[case], case.name, seed, &mut std::io::stdout());
     let Err(text) = run else { return };
-    let named = std::env::args().any(|arg| arg == case.name);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let replayed = replays(case.name, &args, std::env::var_os(NEXTEST).is_some());
     let planned = text.contains(&format!("\nfailure: panic: {detail}\n"));
-    assert!(!named && planned, "{text}");
+    assert!(!replayed && planned, "{text}");
+}
+
+#[test]
+fn a_fixture_is_replayed_by_its_one_exact_name_outside_nextest() {
+    let name = nested::NESTED_PANIC.name;
+    let other = OPAQUE_PANIC.name;
+    let args =
+        |list: &[&str]| -> Vec<String> { list.iter().map(|arg| (*arg).to_owned()).collect() };
+    for (list, nextest, replay) in [
+        (vec![name, "--exact"], false, true),
+        (vec!["--exact", name, "--nocapture"], false, true),
+        (vec!["--skip", other, name, "--exact"], false, true),
+        (vec!["--test-threads", "1", "--exact", name], false, true),
+        (vec!["--exact", name, "--nocapture"], true, false),
+        (vec![name], false, false),
+        (vec![name, other, "--exact"], false, false),
+        (vec![other, "--exact"], false, false),
+        (vec!["--skip", name, "--exact"], false, false),
+        (vec!["tests::nested_panic_fixtur", "--exact"], false, false),
+        (vec!["--exact"], false, false),
+        (Vec::new(), false, false),
+    ] {
+        assert_eq!(
+            replays(name, &args(&list), nextest),
+            replay,
+            "{list:?}, nextest {nextest}"
+        );
+    }
 }
 
 #[test]
@@ -873,6 +933,47 @@ fn the_panic_fixtures_hold_at_every_seed_in_a_run_of_more_tests() {
     }
 }
 
+/// A runner that names each test leaves the fixtures in the form of a run of more tests: a libtest run that is
+/// given both full names, with and without `--exact`, and nextest's process for one test. Seed 1 nests both
+/// fixtures' panicking step.
+#[test]
+fn the_panic_fixtures_hold_under_a_runner_that_names_each_test() {
+    let seed = 1;
+    let names = [nested::NESTED_PANIC.name, OPAQUE_PANIC.name];
+    for case in [nested::NESTED_PANIC, OPAQUE_PANIC] {
+        let failure = (case.run)(seed, Oracle::On).failure;
+        let panics = failure.is_some_and(|failure| failure.id == FailureId::Panic);
+        assert!(panics, "{}: seed {seed} nests the panic", case.name);
+    }
+    let child = |args: &[&str], nextest: bool| {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(args).env("TOD_SEED", seed.to_string());
+        if nextest {
+            command.env(NEXTEST, "1");
+        } else {
+            command.env_remove(NEXTEST);
+        }
+        let run = command.output().unwrap();
+        (run.status.success(), String::from_utf8(run.stdout).unwrap())
+    };
+    for exact in [&[][..], &["--exact"][..]] {
+        let (passed, output) = child(&[&names[..], exact].concat(), false);
+        assert!(passed, "{exact:?}: {output}");
+        assert!(
+            output.contains("test result: ok. 2 passed; 0 failed"),
+            "{exact:?}: both fixtures ran: {output}"
+        );
+    }
+    for name in names {
+        let (passed, output) = child(&["--exact", name, "--nocapture"], true);
+        assert!(passed, "{name}: {output}");
+        assert!(
+            output.contains("test result: ok. 1 passed; 0 failed"),
+            "{name}: nextest's process runs the one fixture: {output}"
+        );
+    }
+}
+
 #[test]
 fn the_nested_panic_fixture_replays_its_seed_and_digest() {
     let case = nested::NESTED_PANIC;
@@ -892,6 +993,7 @@ fn the_nested_panic_fixture_replays_its_seed_and_digest() {
         let replay = std::process::Command::new(std::env::current_exe().unwrap())
             .args([case.name, "--exact", "--nocapture"])
             .env("TOD_SEED", seed.to_string())
+            .env_remove(NEXTEST)
             .output()
             .unwrap();
         assert_eq!(replay.status.success(), seed == 0);
@@ -1291,6 +1393,7 @@ fn a_panic_payload_whose_drop_panics_gives_a_report_and_frees_the_run() {
     let replay = std::process::Command::new(std::env::current_exe().unwrap())
         .args([OPAQUE_PANIC.name, "--exact", "--nocapture"])
         .env("TOD_SEED", seed.to_string())
+        .env_remove(NEXTEST)
         .output()
         .unwrap();
     let output = String::from_utf8(replay.stdout).unwrap();
