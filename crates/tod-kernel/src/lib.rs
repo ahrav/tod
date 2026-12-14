@@ -70,9 +70,19 @@ pub enum KernelError {
     TaskCancelled,
     OutcomeUnknown,
     SourceUnreadable,
-    /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown.
+    /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown. A
+    /// compartment or destination mismatch on the path to `owner` also returns it, on each call that reaches
+    /// the same check over the same rows. An operation id derives from its destination and its task's
+    /// compartment. Planning a replacement of an `Intended` operation, through `request_effect` or a continuing
+    /// or parking step, returns it after the `OutOfRange` check where exactly one of the request and the stored
+    /// operation names `owner`.
+    /// Planning a new or replacement intent to `owner` then returns it where the compartment of the task's own
+    /// scope row differs from the task's.
     Unavailable,
-    /// The record a call names is absent from the store.
+    /// The record a call names is absent from the store. Planning a new or replacement intent to `owner`,
+    /// through `request_effect` or a continuing or parking step, also returns it with the key of the leased
+    /// task's own scope where that scope's row is absent; planning an intent to another destination reads no
+    /// scope row.
     NotFound(Key),
     /// A timeout asked to settle a wait whose deadline the store's clock has yet to reach.
     NotDue,
@@ -100,6 +110,8 @@ pub enum KernelError {
     /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
     /// its state-only answers and its admission, which come first. A payload replacement of an `Intended`
     /// operation that would leave fewer than three is refused the same way.
+    /// For sends to `owner`, `dispatch` resolves state-only answers and admission before loading the payload,
+    /// then checks versions.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,
