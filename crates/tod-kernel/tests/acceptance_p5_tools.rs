@@ -2956,7 +2956,14 @@ fn logged(label: &str) -> (World, Lease, CorrelationId, Vec<u8>) {
 
 fn grant_legs(label: &str) {
     let denied = KernelError::Denied(DenialKind::Read);
-    for (leaf, root) in [(true, false), (false, true), (true, true)] {
+    let legs = [
+        (true, false, 8),
+        (true, false, 0),
+        (false, true, 8),
+        (false, true, 0),
+        (true, true, 8),
+    ];
+    for (leaf, root, max) in legs {
         let (world, lease, job, bytes) = logged(label);
         let rig = &world.rig;
         let parent = ScopeId::mint(rig.at(), rig.draw()).unwrap();
@@ -2964,7 +2971,7 @@ fn grant_legs(label: &str) {
         rig.put(Record::Scope(rig.scope_record(parent, None, &reads(root))));
         let child = rig.scope_record(rig.scope, Some(parent), &reads(leaf));
         rig.put(Record::Scope(child));
-        let read = || world.kernel.job_log(&lease, job, 0, 8);
+        let read = || world.kernel.job_log(&lease, job, 0, max);
         if leaf && root {
             let served = read().map(|log| log.bytes);
             assert_eq!(served, Ok(bytes[..8].to_vec()), "both scopes grant");
@@ -2974,7 +2981,7 @@ fn grant_legs(label: &str) {
         assert_eq!(
             world.sandbox.logs(),
             0,
-            "leaf {leaf}, root {root}: a denied read reaches no log"
+            "leaf {leaf}, root {root}, max {max}: a denied read reaches no log"
         );
     }
 
