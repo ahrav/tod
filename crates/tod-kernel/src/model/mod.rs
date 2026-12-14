@@ -487,3 +487,42 @@ impl Turn<'_> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tod_core::records::{ContentHash, EvidenceRef, Timestamp, TraceId};
+    use tod_core::trace::{MAX_MANIFEST_LEN, Manifest, ManifestError};
+
+    use super::MOST_PARTS;
+
+    /// The fixture models a turn's manifest.
+    fn encoded(traces: usize, len: u64) -> Result<usize, ManifestError> {
+        let hash = ContentHash::of(b"the instruction text");
+        let id = TraceId::mint(Timestamp::from_millis(1), 1).expect("a time inside the id range");
+        let mut parts = vec![EvidenceRef::Blob(hash)];
+        parts.resize(traces + 1, EvidenceRef::Trace(id));
+        let cuts = vec![1, parts.len() as u64];
+        let manifest = Manifest::new(parts, cuts, len, hash).expect("rising cuts within the parts");
+        manifest.to_bytes().map(|bytes| bytes.len())
+    }
+
+    #[test]
+    fn the_most_trace_parts_fill_the_manifest_bound_at_every_length() {
+        assert_eq!((MAX_MANIFEST_LEN, MOST_PARTS), (1 << 20, 61_676));
+        assert_eq!(
+            encoded(MOST_PARTS, u64::MAX),
+            Ok(MAX_MANIFEST_LEN),
+            "the most trace parts at the widest length fill the bound"
+        );
+        assert_eq!(
+            encoded(MOST_PARTS, 0),
+            Ok(MAX_MANIFEST_LEN - 9),
+            "the narrowest length leaves less than one trace part's 17 bytes"
+        );
+        assert_eq!(
+            encoded(MOST_PARTS + 1, 0),
+            Err(ManifestError::TooLong),
+            "one trace part more passes the bound at the narrowest length"
+        );
+    }
+}

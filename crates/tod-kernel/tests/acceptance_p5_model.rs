@@ -21,7 +21,9 @@ use tod_core::records::{
     SourceCursor, SourceId, Spend, TaskId, TaskState, TraceEntry, TraceId, Wait, WaitState,
     WorkerId, encode,
 };
-use tod_core::trace::{Manifest, TraceError, TraceLabel, run_entry_id};
+use tod_core::trace::{
+    MAX_MANIFEST_LEN, Manifest, ManifestError, TraceError, TraceLabel, run_entry_id,
+};
 use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelOutcome, ModelPolicy};
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
@@ -545,6 +547,40 @@ fn deepen(case: &Case, mut root: ScopeId, from: usize, depth: usize) -> ScopeId 
         root = parent;
     }
     root
+}
+
+fn put_history(case: &Case, task: TaskId, answered: u64, open: u64, bytes: &[u8]) {
+    let rig = &case.rig;
+    let stored = rig.ports.ports().blob_store.put(case.compartment(), bytes);
+    let stored = PayloadRef::Stored(stored.unwrap());
+    let row = |label: TraceLabel, position: u64| {
+        let id = run_entry_id(case.run, label, position);
+        let (kind, payload, scope) = (label.kind(), stored.clone(), case.scope);
+        let (compartment, at) = (case.compartment(), rig.at());
+        let entry = TraceEntry::new(
+            id,
+            task,
+            case.run,
+            kind,
+            payload,
+            NOTHING,
+            scope,
+            compartment,
+            at,
+        );
+        Record::TraceEntry(entry)
+    };
+    let mut batch = Transaction::new();
+    for position in 0..answered + open {
+        batch = batch.put(row(TraceLabel::Input, position), Expect::Absent);
+        if position < answered {
+            batch = batch.put(row(TraceLabel::Output, position), Expect::Absent);
+        }
+        if batch.len() + 2 > TRANSACTION_BOUND || position + 1 == answered + open {
+            let full = std::mem::take(&mut batch);
+            assert_eq!(rig.observer().commit(full), Ok(()), "the rows commit");
+        }
+    }
 }
 
 mod acceptance {
@@ -4076,6 +4112,119 @@ mod acceptance {
                 assert_eq!(case.entry(TraceLabel::Input, position), None, "{leg}");
                 assert_eq!(case.stand_in().calls().len(), sent, "{leg}");
             }
+        }
+
+        /// `Manifest::to_bytes` writes a turn's request of at most this many trace parts.
+        const MOST_TRACE_PARTS: u64 = 61_676;
+        const ANSWERED: u64 = (MOST_TRACE_PARTS - 2) / 2;
+
+        /// The checkpoint and the `ANSWERED` turns leave room for one trace part, the next turn's input. Each
+        /// open turn takes one part more.
+        fn long_run(policy: ModelPolicy, open: u64, stored: &[u8]) -> (Case, Handle, Lease) {
+            let case = Case::new(policy, ROOMY);
+            let handle = case.handle();
+            let lease = handle.worker.lease(&case.rig, case.scope);
+            handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+            put_history(&case, lease.task, ANSWERED, open, stored);
+            (case, handle, lease)
+        }
+
+        fn encoded(case: &Case, open: u64, len: u64) -> Result<usize, ManifestError> {
+            let outputless: Vec<u64> = (ANSWERED..ANSWERED + open).collect();
+            let parts = case.parts(ANSWERED + open, &outputless);
+            let count = parts.len() as u64;
+            assert_eq!(count, 1 + MOST_TRACE_PARTS + open);
+            let whole = Manifest::new(parts, vec![1, count], len, ContentHash::of(b""));
+            whole.unwrap().to_bytes().map(|bytes| bytes.len())
+        }
+
+        const TURN: [TraceLabel; 5] = [
+            TraceLabel::Input,
+            TraceLabel::Request,
+            TraceLabel::Output,
+            TraceLabel::Fault,
+            TraceLabel::LateOutput,
+        ];
+
+        #[test]
+        fn a_history_one_part_under_the_manifest_bound_is_answered() {
+            let mut draws = stream("a_history_one_part_under_the_manifest_bound_is_answered");
+            let policy = policy(&mut draws);
+            let stored = [b'a' + (draws.draw() % 26) as u8];
+            let append = text(&mut draws, "turn:");
+
+            let (case, handle, lease) = long_run(policy, 0, &stored);
+            let rule = "the next request encodes at the widest length";
+            assert_eq!(encoded(&case, 0, u64::MAX), Ok(MAX_MANIFEST_LEN), "{rule}");
+            let outcome = handle.call(&case, &lease, &append);
+            let Ok(ModelOutcome::Answered { output, charge, .. }) = outcome else {
+                panic!("one part under the bound the turn is answered: {outcome:?}")
+            };
+            assert_eq!(output, handle.quotes.last_answer().output);
+            let sent = case.stand_in().calls();
+            assert_eq!((sent.len(), handle.quotes.invoked()), (1, 1));
+            let history = stored.repeat(2 * ANSWERED as usize);
+            let prompt = [case.first_prefix(), history, append.clone()].concat();
+            assert!(
+                sent[0].prompt == prompt,
+                "the turn sends the instruction text, the checkpoint, each row's bytes and its input"
+            );
+            case.stores(ANSWERED, &[]);
+            let request = case.entry(TraceLabel::Request, ANSWERED).unwrap();
+            let room = MAX_MANIFEST_LEN - case.payload(&request).len();
+            assert!(
+                room < 17,
+                "the stored manifest leaves {room} bytes, less than a trace part's 17"
+            );
+            let rows = TURN.map(|label| case.entry(label, ANSWERED).is_some());
+            assert_eq!(rows, [true, true, true, false, false]);
+            let input = case.entry(TraceLabel::Input, ANSWERED).unwrap();
+            assert_eq!(case.payload(&input), append);
+            let answer = case.entry(TraceLabel::Output, ANSWERED).unwrap();
+            assert_eq!(case.payload(&answer), output);
+            let cost = price(prompt.len(), output.len());
+            let spend = case.spend();
+            assert_eq!(
+                (charge, spend.holds.len(), spend.settled),
+                (cost, 0, cost),
+                "the turn settled its answer's cost"
+            );
+        }
+
+        #[test]
+        fn a_history_at_the_manifest_bound_is_refused_ahead_of_the_hold() {
+            let mut draws = stream("a_history_at_the_manifest_bound_is_refused_ahead_of_the_hold");
+            let policy = policy(&mut draws);
+            let stored = [b'a' + (draws.draw() % 26) as u8];
+            let append = text(&mut draws, "turn:");
+
+            let (case, handle, lease) = long_run(policy, 1, &stored);
+            let rig = &case.rig;
+            let rule = "the next request encodes at no length";
+            assert_eq!(encoded(&case, 1, 0), Err(ManifestError::TooLong), "{rule}");
+            let seen = || {
+                (
+                    handle.draws.drawn(),
+                    handle.blobs.puts().len(),
+                    handle.quotes.seen().len(),
+                    handle.quotes.invoked(),
+                    case.stand_in().calls().len(),
+                    spend_of(rig, case.scope),
+                    TURN.map(|label| case.entry(label, ANSWERED + 1).is_some()),
+                )
+            };
+            let before = (seen(), snapshot(rig.observer()), handle.records().commits());
+            let answer = handle.call(&case, &lease, &append);
+            let too_long = TraceError::MalformedManifest(ManifestError::TooLong);
+            assert_eq!(answer, Err(KernelError::Trace(too_long)));
+            let rule = "mints no id, puts no blob, asks no quote, sends nothing, holds nothing and \
+                        leaves no row at its position";
+            assert_eq!(seen(), before.0, "the refused turn {rule}");
+            let after = (snapshot(rig.observer()), handle.records().commits());
+            assert!(
+                after == (before.1, before.2),
+                "the refused turn commits nothing and every row stands as it was"
+            );
         }
     }
 }
