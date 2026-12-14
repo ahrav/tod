@@ -22,8 +22,8 @@ use tod_core::ports::sandbox::{
 use tod_core::records::{
     Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EffectKind,
     EventId, InstructionVersion, Key, ModelVersion, Operation, OperationId, OperationState,
-    PayloadRef, ScopeId, Serves, SourceId, Spend, Task, TaskId, TaskState, Timestamp, Trigger,
-    Wait, WaitState, WorkerId, encode,
+    PayloadRef, Receipt, ScopeId, Serves, SourceId, Spend, Task, TaskId, TaskState, Timestamp,
+    Trigger, Wait, WaitState, WorkerId, encode,
 };
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest};
 use tod_core::trace::{TraceLabel, run_entry_id};
@@ -324,6 +324,7 @@ struct BeforeGet {
     inner: Arc<Hooked>,
     armed: Mutex<Option<(Key, Hook)>>,
     pages: Mutex<Vec<(IndexEntry, usize, usize)>>,
+    gets: Mutex<Vec<Key>>,
 }
 
 impl BeforeGet {
@@ -332,6 +333,7 @@ impl BeforeGet {
             inner,
             armed: Mutex::new(None),
             pages: Mutex::new(Vec::new()),
+            gets: Mutex::new(Vec::new()),
         })
     }
 
@@ -342,6 +344,11 @@ impl BeforeGet {
     /// The pages kept since the last call, in order.
     fn pages(&self) -> Vec<(IndexEntry, usize, usize)> {
         std::mem::take(&mut *locked(&self.pages))
+    }
+
+    /// `gets()` drains the recorded `get` keys in insertion order.
+    fn gets(&self) -> Vec<Key> {
+        std::mem::take(&mut *locked(&self.gets))
     }
 }
 
@@ -355,6 +362,7 @@ impl RecordStore for BeforeGet {
         if let Some((_, hook)) = hook {
             hook();
         }
+        locked(&self.gets).push(key.clone());
         self.inner.get(key)
     }
 
@@ -2094,6 +2102,7 @@ mod acceptance {
                 waits.len()
             );
             store.pages();
+            store.gets();
             let before = snapshot(world.rig.observer());
             let over = turn(hand.did(), RequestKind::WakeContext);
             assert_eq!(
@@ -2104,6 +2113,12 @@ mod acceptance {
             assert_eq!(hand.answered(grown + 2), large, "a context past the bound");
             assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
             let pages = store.pages();
+            let gets = store.gets();
+            assert!(
+                gets.iter()
+                    .all(|key| matches!(key, Key::Task(_) | Key::Scope(_))),
+                "the refused read gets the task's row and its scope's alone: {gets:?}"
+            );
             assert_eq!(
                 handed_out(&pages, &IndexEntry::OperationTask(task)) as u64,
                 effects,
@@ -2176,6 +2191,98 @@ mod acceptance {
                 store.pages(),
                 verb,
                 "a small context is read by one full-limit page for each part, as the verb reads it"
+            );
+        }
+
+        /// The task's operations alone pass the frame bound. The test expects `TooLarge` and operation pages
+        /// that end at the first row over the bound.
+        #[test]
+        fn wake_context_past_the_bound_in_its_operations_reads_no_row_behind_the_first_over() {
+            let seed = tod_seed();
+            let name =
+                "wake_context_past_the_bound_in_its_operations_reads_no_row_behind_the_first_over";
+            let mut draws = Stream::new(seed, name);
+            let behind = draws.between(65, 200);
+            let world = World::new();
+            let task = world.task("wide-operations");
+            let context = Ask::Fixed(RunRequest::WakeContext);
+            let (mut hand, store) = paged_hand(&world, 64);
+            hand.play_with(reader(vec![context.clone(), context]));
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let small = hand.answered(1);
+            assert!(matches!(small, RunReply::WakeContext(_)), "{small:?}");
+            let (row, _) = world.rig.task(task);
+            let bound = MAX_FRAME_BODY_LEN - stored_len(&Record::Task(row.clone()));
+            let mut rows = Vec::new();
+            let (mut sum, mut rest, mut n) = (0, behind, 0);
+            while rest > 0 {
+                let Record::Operation(mut operation) = confirmed_operation(&world, &row, n) else {
+                    unreachable!("a confirmed operation is an operation");
+                };
+                let len = usize::try_from(draws.between(600, Receipt::MAX_LEN as u64)).unwrap();
+                operation.receipt = Some(Receipt::new(&"r".repeat(len)).unwrap());
+                let operation = Record::Operation(operation);
+                let len = stored_len(&operation);
+                rows.push((operation.key(), len));
+                world.rig.put(operation);
+                if sum > bound {
+                    rest -= 1;
+                }
+                sum += len;
+                n += 1;
+            }
+            for _ in 0..3 {
+                world.rig.put(padded_wait(&world, &row, 0));
+            }
+            rows.sort_unstable();
+            let (mut room, mut handed) = (bound, 0);
+            for (_, len) in &rows {
+                handed += 1;
+                if *len > room {
+                    break;
+                }
+                room -= len;
+            }
+            assert!(
+                handed + 64 < rows.len(),
+                "more than a full page of operations stands behind the first one over the bound: \
+                 {handed} of {}",
+                rows.len()
+            );
+            store.pages();
+            store.gets();
+            let before = snapshot(world.rig.observer());
+            let over = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                over.refused, None,
+                "the relay refuses behind the read's answer"
+            );
+            let large = RunReply::Refused(RunRefusal::TooLarge);
+            assert_eq!(hand.answered(2), large, "a context past the bound");
+            assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
+            let pages = store.pages();
+            let operations = IndexEntry::OperationTask(task);
+            assert_eq!(
+                handed_out(&pages, &operations),
+                handed,
+                "the store hands out the operations up to the first row over the bound and none \
+                 behind it"
+            );
+            let read: Vec<_> = pages.iter().map(|(entry, _, _)| entry.clone()).collect();
+            assert!(
+                read.iter().all(|entry| *entry == operations),
+                "the refused read leaves the task's waits and its pending event unread: {read:?}"
+            );
+            let gets = store.gets();
+            assert!(
+                gets.iter()
+                    .all(|key| matches!(key, Key::Task(_) | Key::Scope(_))),
+                "the refused read gets the task's row and its scope's alone: {gets:?}"
+            );
+            assert!(
+                gets.contains(&Key::Task(task)),
+                "the wrapper saw the read's own gets: {gets:?}"
             );
         }
 
