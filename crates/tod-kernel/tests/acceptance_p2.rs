@@ -2371,20 +2371,35 @@ mod acceptance {
                 let taken = world.kernel.intake(&cd, COMMIT);
                 assert!(taken.is_ok(), "the stored arrival of cd: {taken:?}");
                 let first = Position::new(1).unwrap();
-                for (source, key) in [(&ci, &stale[0]), (&cd, &stale[1])] {
+                let one = |key: &String| {
                     let arrivals = vec![(first, oversized(key, world.now()))];
-                    let batch = Batch::new(Position::START, arrivals).unwrap();
+                    Batch::new(Position::START, arrivals).unwrap()
+                };
+                let empty = || Batch::new(Position::START, vec![]).unwrap();
+                let legs = [
+                    (&ci, one(&stale[0]), COMMIT),
+                    (&cd, one(&stale[1]), COMMIT),
+                    (&ci, empty(), COMMIT),
+                    (&cd, empty(), 0),
+                ];
+                for (source, batch, max) in legs {
+                    let (end, arrivals) = (batch.position(), batch.arrivals().len());
                     world.intake.reply_next_read(batch);
                     let (cursor, commits) = (world.cursor(source), world.commits());
+                    assert!(
+                        end < cursor.position || (end == cursor.position && arrivals > 0),
+                        "the reply ends behind the cursor, or at it with an arrival"
+                    );
                     let (acked, events) = (world.acked(source), world.events());
                     world.intake.forget_calls();
-                    let got = world.kernel.intake(source, COMMIT);
+                    let got = world.kernel.intake(source, max);
                     assert_eq!(
                         got,
                         Err(KernelError::Unavailable),
-                        "a read behind the cursor"
+                        "a read of {arrivals} behind the cursor, asked for {max}"
                     );
-                    assert_eq!(world.intake.calls(), [read_of(source, cursor.position)]);
+                    let read = read_at(source, cursor.position, max);
+                    assert_eq!(world.intake.calls(), [read]);
                     assert_eq!(world.commits(), commits, "no commit");
                     assert_eq!(world.cursor(source), cursor, "the cursor as it stood");
                     assert_eq!(world.acked(source), acked);
