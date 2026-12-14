@@ -310,10 +310,12 @@ impl BlobStore for PutLog {
     }
 }
 
-/// The armed hook runs once, before the next `get` of its key reaches the hooked store.
+/// The armed hook runs once, before the next `get` of its key reaches the hooked store. `pages` keeps each
+/// `records_with` call that the hooked store answered: its entry, its limit and the count of rows it handed out.
 struct BeforeGet {
     inner: Arc<Hooked>,
     armed: Mutex<Option<(Key, Hook)>>,
+    pages: Mutex<Vec<(IndexEntry, usize, usize)>>,
 }
 
 impl BeforeGet {
@@ -321,11 +323,17 @@ impl BeforeGet {
         Arc::new(Self {
             inner,
             armed: Mutex::new(None),
+            pages: Mutex::new(Vec::new()),
         })
     }
 
     fn arm(&self, key: Key, hook: impl FnOnce() + Send + 'static) {
         *locked(&self.armed) = Some((key, Box::new(hook)));
+    }
+
+    /// The pages kept since the last call, in order.
+    fn pages(&self) -> Vec<(IndexEntry, usize, usize)> {
+        std::mem::take(&mut *locked(&self.pages))
     }
 }
 
@@ -379,7 +387,9 @@ impl RecordStore for BeforeGet {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.inner.records_with(entry, after, limit)
+        let page = self.inner.records_with(entry, after, limit)?;
+        locked(&self.pages).push((entry.clone(), limit.get(), page.len()));
+        Ok(page)
     }
 
     fn records_due(
@@ -1263,6 +1273,41 @@ fn stored_len(record: &Record) -> usize {
     encode(record).expect("a row that the store takes").len()
 }
 
+/// A confirmed operation of `task` on the tracker, of the effect kind `wide-<n>`.
+fn confirmed_operation(world: &World, task: &Task, n: u64) -> Record {
+    let kind = EffectKind::new(&format!("wide-{n}")).unwrap();
+    let id = OperationId::derive(task.compartment, task.id, task.serves, &kind, &tracker());
+    let hash = ContentHash::of(kind.as_str().as_bytes());
+    let (scope, home) = (task.scope, task.compartment);
+    let mut operation = Operation::new(id, task.id, hash, tracker(), scope, home, world.rig.at());
+    operation.state = OperationState::Confirmed;
+    Record::Operation(operation)
+}
+
+/// A worker of `world` whose store keeps its pages, with that store. Its peer asks `asks` in order.
+fn paged_hand(world: &World, asks: Vec<Ask>) -> (Hand, Arc<BeforeGet>) {
+    let mut kept = None;
+    let hand = world.hand(64, None, |store| {
+        let wrapped = BeforeGet::over(store);
+        kept = Some(wrapped.clone());
+        wrapped
+    });
+    hand.play_with(move |_| {
+        Box::new(Reader {
+            asks: asks.clone(),
+            own: None,
+            at: 0,
+        })
+    });
+    (hand, kept.expect("the worker's store is the wrapper"))
+}
+
+/// The count of rows that the pages of `entry` among `pages` handed out.
+fn handed_out(pages: &[(IndexEntry, usize, usize)], entry: &IndexEntry) -> usize {
+    let of_entry = pages.iter().filter(|(named, _, _)| named == entry);
+    of_entry.map(|(_, _, rows)| rows).sum()
+}
+
 mod acceptance {
     mod p5 {
         use super::super::*;
@@ -1644,6 +1689,150 @@ mod acceptance {
             assert!(
                 matches!(served, RunReply::Record(Record::Task(_))),
                 "{served:?}"
+            );
+        }
+
+        /// Waits that the run registers bring its context past the frame bound. The next context request is
+        /// refused too large, and the store hands the relay each row up to the first one over the bound and
+        /// no row behind it. A context under the bound is the verb's own, read by the verb's pages.
+        #[test]
+        fn wake_context_grown_past_the_bound_reads_no_row_behind_the_first_over() {
+            let seed = tod_seed();
+            let name = "wake_context_grown_past_the_bound_reads_no_row_behind_the_first_over";
+            let mut draws = Stream::new(seed, name);
+            let effects = draws.between(1, 3);
+            let grown = draws.between(3, 6);
+            let world = World::new();
+            let task = world.task("grown");
+            let context = Ask::Fixed(RunRequest::WakeContext);
+            let mut asks = vec![context.clone()];
+            for place in 0..grown {
+                let wait = script::wait_at(seed, place, Timestamp::from_millis(START + LONG));
+                asks.push(Ask::Fixed(RunRequest::RegisterWait(wait)));
+            }
+            asks.push(context.clone());
+            let (mut hand, store) = paged_hand(&world, asks);
+            assert_eq!(hand.did(), PassKind::Claimed);
+            let (row, _) = world.rig.task(task);
+            let mut fixed = stored_len(&Record::Task(row.clone()));
+            for n in 0..effects {
+                let operation = confirmed_operation(&world, &row, n);
+                fixed += stored_len(&operation);
+                world.rig.put(operation);
+            }
+            let Record::Wait(mut apart) = padded_wait(&world, &row, 0) else {
+                unreachable!("a padded wait is a wait");
+            };
+            apart.compartment = CompartmentId::of(ScopeId::mint(world.rig.at(), 77).unwrap());
+            world.rig.put(Record::Wait(apart.clone()));
+            let short = stored_len(&padded_wait(&world, &row, 0));
+            let count = (MAX_FRAME_BODY_LEN - fixed) / short - 1;
+            for _ in 0..count {
+                world.rig.put(padded_wait(&world, &row, 0));
+            }
+            let sum = fixed + count * short;
+            assert!(
+                sum + short <= MAX_FRAME_BODY_LEN && sum + 2 * short > MAX_FRAME_BODY_LEN,
+                "the wake's context leaves room for one short wait and for no second one"
+            );
+            assert_eq!(hand.did(), PassKind::Started);
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let whole = world.rig.kernel.wake_context(task).unwrap();
+            assert_eq!(whole.operations.len() as u64, effects);
+            assert_eq!(whole.waits.len(), count, "the wait apart is no row of it");
+            assert_eq!(whole.pending_events.len(), 1, "the task's goal event");
+            assert_eq!(
+                hand.answered(1),
+                RunReply::WakeContext(whole),
+                "a context under the bound is the verb's own, row for row"
+            );
+            for seq in 2..=grown + 1 {
+                assert_eq!(turn(hand.did(), RequestKind::RegisterWait).refused, None);
+                assert_eq!(hand.answered(seq), RunReply::Wait(WaitState::Open));
+            }
+            assert_eq!(
+                world.rig.task(task).0,
+                row,
+                "the task's row stands as the fixture read it"
+            );
+            let mut sum = fixed;
+            let mut waits = world.waits_of(task);
+            waits.sort_unstable_by_key(|wait| wait.correlation_id);
+            assert_eq!(waits.len() as u64, count as u64 + 1 + grown);
+            let mut handed = 0;
+            for wait in &waits {
+                handed += 1;
+                if wait.compartment == row.compartment {
+                    sum += stored_len(&Record::Wait(wait.clone()));
+                }
+                if sum > MAX_FRAME_BODY_LEN {
+                    break;
+                }
+            }
+            assert!(
+                sum > MAX_FRAME_BODY_LEN,
+                "the run's waits bring the rows past the bound"
+            );
+            assert!(
+                handed > grown as usize + 1 && handed < waits.len(),
+                "the first row over the bound stands behind the run's waits and before the last wait:                  {handed} of {}",
+                waits.len()
+            );
+            store.pages();
+            let before = snapshot(world.rig.observer());
+            let over = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                over.refused, None,
+                "the relay refuses behind the read's answer"
+            );
+            let large = RunReply::Refused(RunRefusal::TooLarge);
+            assert_eq!(hand.answered(grown + 2), large, "a context past the bound");
+            assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
+            let pages = store.pages();
+            assert_eq!(
+                handed_out(&pages, &IndexEntry::OperationTask(task)) as u64,
+                effects,
+                "every operation is handed out, each under the bound"
+            );
+            assert_eq!(
+                handed_out(&pages, &IndexEntry::WaitTask(task)),
+                handed,
+                "the store hands out the waits up to the first row over the bound and none behind it"
+            );
+            let read: Vec<_> = pages.iter().map(|(entry, _, _)| entry.clone()).collect();
+            assert!(
+                read.iter().all(|entry| {
+                    [IndexEntry::OperationTask(task), IndexEntry::WaitTask(task)].contains(entry)
+                }),
+                "the refused read leaves the task's pending event unread: {read:?}"
+            );
+
+            let world = World::new();
+            let task = world.task("small");
+            let (mut hand, store) = paged_hand(&world, vec![context]);
+            hand.start();
+            let (row, _) = world.rig.task(task);
+            for n in 0..effects {
+                world.rig.put(confirmed_operation(&world, &row, n));
+            }
+            for _ in 0..grown {
+                world.rig.put(padded_wait(&world, &row, 0));
+            }
+            store.pages();
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let whole = world.rig.kernel.wake_context(task).unwrap();
+            assert_eq!(hand.answered(1), RunReply::WakeContext(whole));
+            let full = PageLimit::MAX.get();
+            let (effects, grown) = (effects as usize, grown as usize);
+            let verb = vec![
+                (IndexEntry::OperationTask(task), full, effects),
+                (IndexEntry::WaitTask(task), full, grown),
+                (IndexEntry::PendingEventTask(task), full, 1),
+            ];
+            assert_eq!(
+                store.pages(),
+                verb,
+                "a small context is read by one full-limit page for each part, as the verb reads it"
             );
         }
 

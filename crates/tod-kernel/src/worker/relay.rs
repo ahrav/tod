@@ -9,14 +9,14 @@ use tod_core::port_error::PortError;
 use tod_core::ports::model_access::{ModelRecovery, StopReason};
 use tod_core::ports::record_store::Record;
 use tod_core::records::{
-    self, CorrelationId, Cost, IntakeFailure, Key, Operation, OperationState, RunId, TaskId, Wait,
+    CorrelationId, Cost, IntakeFailure, Key, Operation, OperationState, RunId, TaskId, Wait,
     WaitState,
 };
 use tod_core::run::{
     MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, RunRefusal, RunReply, RunRequest, render_tool_result,
 };
 use tod_core::verbs::{
-    EffectRequest, Lease, ModelOutcome, ModelPolicy, Step, StepEnd, WaitRequest, WakeContext,
+    EffectRequest, Lease, ModelOutcome, ModelPolicy, Step, StepEnd, WaitRequest,
 };
 
 use super::{EndCause, RequestKind, Turn};
@@ -288,30 +288,10 @@ fn owned(
 
 /// A context whose stored rows would pass one frame is refused, and the run reads its rows by `read`.
 fn context(kernel: &Kernel, task: TaskId) -> Result<RunReply, Refused> {
-    let wake = verb(kernel.wake_context(task))?;
-    if fits(&wake) {
-        Ok(RunReply::WakeContext(wake))
-    } else {
-        Err(Refused::ByRelay(RunRefusal::TooLarge))
+    match verb(kernel.wake_context_within(task, MAX_FRAME_BODY_LEN))? {
+        Some(wake) => Ok(RunReply::WakeContext(wake)),
+        None => Err(Refused::ByRelay(RunRefusal::TooLarge)),
     }
-}
-
-/// The sum of the stored bodies of the context's task, operations and waits is at most the frame's bound.
-fn fits(wake: &WakeContext) -> bool {
-    let operations = wake.operations.iter().cloned().map(Record::Operation);
-    let waits = wake.waits.iter().cloned().map(Record::Wait);
-    let rows = std::iter::once(Record::Task(wake.task.clone())).chain(operations.chain(waits));
-    let mut sum = 0_usize;
-    for row in rows {
-        match records::encode(&row) {
-            Ok(body) => sum = sum.saturating_add(body.len()),
-            Err(_) => return false,
-        }
-        if sum > MAX_FRAME_BODY_LEN {
-            return false;
-        }
-    }
-    true
 }
 
 fn model(
