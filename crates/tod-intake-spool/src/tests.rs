@@ -5002,6 +5002,18 @@ fn the_capped_charge_holds_on_a_plain_file_with_one_row_a_position() {
                 )),
                 "{row}: more covered rows than positions is damage"
             );
+            assert_eq!(
+                handle.acked(&name),
+                Err(tod_core::port_error::PortError::new(
+                    PortErrorKind::Unavailable,
+                    "the spool handle closed after an engine error"
+                )),
+                "{row}: the next call on the handle answers a closed handle"
+            );
+            assert!(
+                handle.lock().is_none(),
+                "{row}: the damage closed the handle"
+            );
             drop(handle);
             let read = other(&dir, Duration::from_secs(5));
             let rows: (i64, i64) = read
