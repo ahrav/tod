@@ -2231,7 +2231,7 @@ mod acceptance {
             let name =
                 "wake_context_past_the_bound_in_its_operations_reads_no_row_behind_the_first_over";
             let mut draws = Stream::new(seed, name);
-            let behind = draws.between(65, 200);
+            let behind = draws.between(130, 260);
             let world = World::new();
             let task = world.task("wide-operations");
             let context = Ask::Fixed(RunRequest::WakeContext);
