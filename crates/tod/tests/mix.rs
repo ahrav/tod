@@ -618,6 +618,24 @@ mod mix {
             case.remove_stores(&root, &[compartment])
                 .expect("the stores are removed by name");
 
+            let root = case.path().join("bare");
+            drop(stores::create(&root).expect("both stores are made"));
+            drop(stores::open(&root).expect("both stores open again"));
+            let held = pair_bytes(&root);
+            assert_eq!(
+                stores::create(&root).err(),
+                Some(Error::Records(OpenError::PathExists)),
+                "create refuses existing stores that hold no payload"
+            );
+            assert!(
+                pair_bytes(&root) == held,
+                "create's refusal keeps the files and bytes of stores that hold no payload: {:?} {:?}",
+                names(&root.join(RECORDS)),
+                names(&root.join(BLOBS))
+            );
+            case.remove_stores(&root, &[])
+                .expect("the stores that hold no payload are removed by name");
+
             let pair = case.path().join("dotdot");
             private_dir(&pair);
             private_dir(&pair.join("anchor"));
@@ -788,6 +806,25 @@ mod mix {
             assert_eq!(names(&root), [BLOBS, RECORDS], "the root's two names");
             case.remove_stores(&root, &[compartment])
                 .expect("the root is removed");
+
+            let root = case.path().join("nosync-bare");
+            private_dir(&root);
+            drop(SqliteStore::create(&root.join(RECORDS), clock()).expect("a record store"));
+            drop(FsBlobStore::create(&root.join(BLOBS), Durability::NoSync).expect("a blob store"));
+            let held = pair_bytes(&root);
+            assert_eq!(
+                stores::open(&root).err(),
+                Some(Error::NotFull(Durability::NoSync)),
+                "open refuses a blob store of another durability that holds no payload"
+            );
+            assert!(
+                pair_bytes(&root) == held,
+                "open's refusal keeps the files and bytes of stores that hold no payload: {:?} {:?}",
+                names(&root.join(RECORDS)),
+                names(&root.join(BLOBS))
+            );
+            case.remove_stores(&root, &[])
+                .expect("the root that holds no payload is removed");
             close(case);
         }
 
