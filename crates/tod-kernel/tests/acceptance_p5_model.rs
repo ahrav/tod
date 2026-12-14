@@ -1084,6 +1084,10 @@ mod acceptance {
                 (8, StopReason::OutputLimit),
                 "an answer cut at the output limit returns that stop reason"
             );
+            let adapter = handle.quotes.last_answer().output;
+            assert_eq!(output, adapter, "the cut turn returns the adapter's bytes");
+            let stored = cut.payload(&cut.entry(TraceLabel::Output, 0).unwrap());
+            assert_eq!(stored, adapter, "the cut turn stores the adapter's bytes");
 
             let moved = Case::new(case.policy.clone(), ROOMY);
             let rig = &moved.rig;
@@ -1649,6 +1653,11 @@ mod acceptance {
                     let ModelOutcome::Answered { output, .. } = outcome else {
                         panic!("an earlier turn is answered: {outcome:?}")
                     };
+                    assert_eq!(
+                        output,
+                        first.quotes.last_answer().output,
+                        "an earlier turn returns the adapter's bytes"
+                    );
                     prefix = [prefix, append.clone(), output].concat();
                 }
                 let p = earlier.len() as u64;
@@ -1773,6 +1782,11 @@ mod acceptance {
                 };
                 case.stores(taken, outputless);
                 let answer = case.payload(&case.entry(TraceLabel::Output, taken).unwrap());
+                assert_eq!(
+                    answer,
+                    second.quotes.last_answer().output,
+                    "kill {kill}: the successor's output entry holds the adapter's bytes"
+                );
                 let cost = price(bytes.len(), answer.len());
                 assert_eq!(
                     case.spend().settled.billionths(),
@@ -1857,6 +1871,11 @@ mod acceptance {
             let costs = [0, 1].map(|at| price(calls[at].prompt.len(), most).billionths());
             assert_eq!(charge.billionths(), costs[0]);
             assert_eq!(output.len(), most);
+            assert_eq!(
+                output,
+                first.quotes.last_answer().output,
+                "the late turn returns the adapter's bytes"
+            );
             late.holds(TraceLabel::LateOutput, 0, lease.task, charge, &served);
             let recorded = late.entry(TraceLabel::LateOutput, 0).unwrap();
             assert_eq!(late.payload(&recorded), output);
