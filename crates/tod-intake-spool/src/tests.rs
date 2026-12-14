@@ -3122,6 +3122,7 @@ fn beside_a_shared_holder_a_failed_check_reads_again_until_the_busy_timeout() {
         connect,
         |at: &Path| File::open(at),
         &File::sync_all,
+        std::time::Instant::now,
         |_, error| {
             assert!(!mended, "the first retry must see the repaired page");
             assert_eq!(error, &corrupt);
@@ -5177,6 +5178,80 @@ fn a_write_that_waits_gets_the_lock_once_it_is_free_and_the_timeout_stands() {
 }
 
 #[test]
+fn a_late_directory_lock_is_refused_before_validation() {
+    let mut case = case("late-directory-lock");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let probe = File::open(&dir).unwrap();
+    let start = std::time::Instant::now();
+    let now = || match probe.try_lock() {
+        Ok(()) => {
+            probe.unlock().unwrap();
+            start
+        }
+        Err(std::fs::TryLockError::WouldBlock) => start + super::BUSY_TIMEOUT,
+        Err(error) => panic!("probe the directory lock: {error}"),
+    };
+    let result = IntakeSpool::enter_then(
+        &dir,
+        connect,
+        |dir| File::open(dir),
+        &File::sync_all,
+        now,
+        |_, _| panic!("the directory lock was free"),
+    );
+    assert_eq!(
+        result.map(drop),
+        Err(OpenError::io(super::LIVE)(
+            std::fs::TryLockError::WouldBlock.into()
+        ))
+    );
+    probe.try_lock().expect("refusal releases the directory");
+    case.remove();
+}
+
+#[test]
+fn a_late_gate_lock_is_refused() {
+    let elapsed = std::cell::Cell::new(Duration::ZERO);
+    let result = super::until(
+        || elapsed.get(),
+        || {
+            elapsed.set(super::BUSY_TIMEOUT + super::RETRY);
+            Ok(())
+        },
+    );
+    assert_eq!(
+        result,
+        Err(OpenError::io(super::LIVE)(
+            std::fs::TryLockError::WouldBlock.into()
+        ))
+    );
+}
+
+#[test]
+fn an_open_lock_retry_requires_time_left_after_the_wait() {
+    use super::{BUSY_TIMEOUT, RETRY};
+    for (remaining, after, sleep, retry) in [
+        (RETRY / 2, BUSY_TIMEOUT, Some(RETRY / 2), false),
+        (RETRY / 2, BUSY_TIMEOUT + RETRY, Some(RETRY / 2), false),
+        (RETRY * 2, BUSY_TIMEOUT - RETRY, Some(RETRY), true),
+        (Duration::ZERO, BUSY_TIMEOUT, None, false),
+    ] {
+        let elapsed = std::cell::Cell::new(BUSY_TIMEOUT - remaining);
+        let slept = std::cell::Cell::new(None);
+        let allowed = super::wait_to_retry(
+            || elapsed.get(),
+            |duration| {
+                slept.set(Some(duration));
+                elapsed.set(after);
+            },
+        );
+        assert_eq!(allowed, retry, "elapsed after the wait: {after:?}");
+        assert_eq!(slept.get(), sleep);
+    }
+}
+
+#[test]
 fn a_second_opener_is_held_while_a_log_s_maker_finishes_its_open() {
     use std::cell::RefCell;
     use std::sync::Mutex;
@@ -5547,6 +5622,7 @@ fn a_lock_file_with_a_second_hard_link_admits_one_handle_and_the_engine_keeps_it
             connect,
             |at: &Path| File::open(at),
             &File::sync_all,
+            std::time::Instant::now,
             |_, _| false,
         )
         .map(drop)
@@ -5656,6 +5732,7 @@ fn a_join_beside_a_shared_holder_with_no_log_opens_no_connection() {
         counting,
         |at: &Path| File::open(at),
         &File::sync_all,
+        std::time::Instant::now,
         |_, _| {
             retries += 1;
             false
@@ -5707,6 +5784,7 @@ fn a_join_refuses_a_spool_file_on_another_inode_than_the_one_it_began_with() {
         replace,
         |at: &Path| File::open(at),
         &File::sync_all,
+        std::time::Instant::now,
         |_, _| false,
     );
     assert!(
@@ -5791,6 +5869,7 @@ fn a_first_open_without_a_usable_opening_lock_syncs_the_directory_once() {
         connect,
         |at: &Path| File::open(at),
         &File::sync_all,
+        std::time::Instant::now,
         |_, _| {
             retries.set(retries.get() + 1);
             false
@@ -6047,17 +6126,8 @@ fn a_refused_setting_of_the_automatic_checkpoint_fails_the_adoption() {
 }
 
 #[test]
-fn a_full_log_write_whose_rollback_fails_answers_its_step_and_closes_the_handle() {
-    for (row, step) in [
-        (
-            "rollback-append",
-            "roll the append back failed with code 23",
-        ),
-        (
-            "rollback-ack",
-            "roll the acknowledgement back failed with code 23",
-        ),
-    ] {
+fn a_full_log_write_whose_rollback_fails_answers_log_full_and_closes_the_handle() {
+    for row in ["rollback-append", "rollback-ack"] {
         let mut case = case(row);
         let (dir, created) = spool(&mut case);
         drop(created);
@@ -6078,8 +6148,8 @@ fn a_full_log_write_whose_rollback_fails_answers_its_step_and_closes_the_handle(
         let answer = answer.expect_err("a full log whose rollback is denied");
         assert_eq!(
             (answer.kind(), answer.detail()),
-            (PortErrorKind::Unavailable, step),
-            "{row}: the failed rollback answers its step and the engine's code"
+            (PortErrorKind::Unavailable, super::LOG_FULL),
+            "{row}: the failed rollback preserves the full-log detail"
         );
         assert_eq!(
             (

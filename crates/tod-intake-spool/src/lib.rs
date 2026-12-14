@@ -90,8 +90,9 @@ const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 /// A handle on one spool file. After an engine error other than a busy lock, after damage, after a failed read
 /// of the log's metadata or header and after an error of a commit, every call answers `Unavailable`, and the
-/// caller opens a new handle; after a busy lock or [`LOG_FULL`] the same handle goes on. Calls on one handle run one at a time: the busy timeout bounds each call's wait for the
-/// engine's lock and leaves out its wait for the handle, so each producer thread takes a handle of its own.
+/// caller opens a new handle. A busy lock or [`LOG_FULL`] leaves the handle usable if its transaction ended.
+/// Calls on one handle run one at a time. The busy timeout starts after the call acquires the handle and
+/// begins waiting for the engine's lock. Use a separate handle per producer thread to avoid waiting for the handle.
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
     base: i64,
@@ -355,22 +356,24 @@ impl IntakeSpool {
         hold: impl FnOnce(&Path) -> std::io::Result<File>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
     ) -> Result<Self, OpenError> {
-        Self::enter_then(dir, connect, hold, sync, |started, _| {
-            if started.elapsed() >= BUSY_TIMEOUT {
-                return false;
-            }
-            std::thread::sleep(RETRY);
-            true
-        })
+        Self::enter_then(
+            dir,
+            connect,
+            hold,
+            sync,
+            std::time::Instant::now,
+            |elapsed, _| wait_to_retry(elapsed, std::thread::sleep),
+        )
     }
 
-    /// `retry` receives the loop's start time and the error to return if it declines another attempt.
+    /// `retry` receives the shared elapsed-time clock and the error to return if it declines another attempt.
     fn enter_then(
         dir: &Path,
         connect: impl Fn(&Path) -> Result<Connection, OpenError>,
         hold: impl FnOnce(&Path) -> std::io::Result<File>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
-        mut retry: impl FnMut(std::time::Instant, &OpenError) -> bool,
+        now: impl Fn() -> std::time::Instant,
+        mut retry: impl FnMut(&dyn Fn() -> Duration, &OpenError) -> bool,
     ) -> Result<Self, OpenError> {
         let dir = &resolve(dir).map_err(|error| match error.kind() {
             ErrorKind::NotFound | ErrorKind::NotADirectory => OpenError::NoSpoolFile,
@@ -388,9 +391,10 @@ impl IntakeSpool {
         sound(&path)?;
         let gate = gate(dir);
         let live = hold(dir).map_err(OpenError::io("open the spool directory"))?;
-        let started = std::time::Instant::now();
+        let started = now();
+        let elapsed = || now() - started;
         if let Some(gate) = &gate {
-            until(started, || gate.try_lock())?;
+            until(elapsed, || gate.try_lock())?;
         }
         let gated = gate.is_some();
         let mut answer = OpenError::io(LIVE)(TryLockError::WouldBlock.into());
@@ -407,6 +411,9 @@ impl IntakeSpool {
                 Err(TryLockError::Error(error)) => return Err(OpenError::io(LIVE)(error)),
             };
             if let Some(exclusive) = exclusive {
+                if elapsed() >= BUSY_TIMEOUT {
+                    return Err(answer);
+                }
                 match check_quiescent(&path) {
                     Ok(base) if exclusive => {
                         let kept = kept(&connect, &path)?;
@@ -436,7 +443,7 @@ impl IntakeSpool {
                     Err(error) => return Err(error),
                 }
             }
-            if !retry(started, &answer) {
+            if !retry(&elapsed, &answer) {
                 return Err(answer);
             }
         }
@@ -511,7 +518,8 @@ impl IntakeSpool {
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
             if share {
-                until(std::time::Instant::now(), || live.try_lock_shared())?;
+                let started = std::time::Instant::now();
+                until(|| started.elapsed(), || live.try_lock_shared())?;
             }
         }
         connection
@@ -540,8 +548,8 @@ impl IntakeSpool {
     /// The bound leaves every later millisecond's delivery positions free; a stored row above it is damage.
     /// Refusal leaves storage unchanged.
     /// `Unavailable` with the detail [`LOG_FULL`] where the log has no room for the write, and for a write lock
-    /// that stays held past the busy timeout; both leave the handle usable and the spool's deliveries and positions
-    /// unchanged.
+    /// that stays held past the busy timeout. A full log or busy lock leaves deliveries and positions unchanged.
+    /// If rollback leaves the transaction open, the handle closes.
     /// `Unavailable` also for another engine error before the commit, for a failed read of the log's metadata
     /// or header, and on a failed handle. `OutcomeUnknown` for an error of the
     /// commit itself, after which the handle has failed.
@@ -564,13 +572,7 @@ impl IntakeSpool {
                 return Err(Fault::Refused(EXHAUSTED));
             }
             let (name, last) = (source.as_str().as_bytes(), last + 1);
-            let long = match self.room(&write, 2 * GROWTH) {
-                Err(Fault::Full) => {
-                    write.rollback().map_err(Fault::engine("roll the append back"))?;
-                    return Err(Fault::Full);
-                }
-                long => long?,
-            };
+            let long = self.room(&write, 2 * GROWTH)?;
             write
                 .execute(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)
@@ -802,8 +804,8 @@ impl Intake for IntakeSpool {
     /// at or below it, so a repeat takes no write lock. Otherwise one write transaction reads the positions
     /// again, refuses a `through` past the last position, and sets the acknowledged position and deletes the
     /// deliveries at or below it. Where the log has no room for the write after a checkpoint that truncates it,
-    /// it answers `Unavailable` with the detail [`LOG_FULL`], moves no position and keeps the handle; a failed
-    /// read of the log's metadata or header answers `Unavailable` and fails the handle.
+    /// `ack` returns `Unavailable` with detail [`LOG_FULL`] and leaves positions unchanged.
+    /// The handle closes if rollback leaves the transaction open.
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
         const SET: &str = "set the acknowledged position";
         const UNDO: &str = "roll the acknowledgement back";
@@ -824,13 +826,7 @@ impl Intake for IntakeSpool {
                 return Ok(((), false));
             }
             let name = source.as_str().as_bytes();
-            let long = match self.room(&write, GROWTH) {
-                Err(Fault::Full) => {
-                    write.rollback().map_err(Fault::engine(UNDO))?;
-                    return Err(Fault::Full);
-                }
-                long => long?,
-            };
+            let long = self.room(&write, GROWTH)?;
             write
                 .execute(
                     "UPDATE source SET acked = ?2 WHERE name = ?1",
@@ -1263,19 +1259,29 @@ fn resolve(dir: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-/// `until` waits for another holder's lock until the busy timeout measured from `started`.
+/// `until` counts time already elapsed on the supplied clock toward the lock retry timeout.
 fn until(
-    started: std::time::Instant,
+    elapsed: impl Fn() -> Duration,
     try_lock: impl Fn() -> Result<(), TryLockError>,
 ) -> Result<(), OpenError> {
     loop {
         match try_lock() {
-            Err(TryLockError::WouldBlock) if started.elapsed() < BUSY_TIMEOUT => {
-                std::thread::sleep(RETRY);
+            Ok(()) if elapsed() >= BUSY_TIMEOUT => {
+                return Err(OpenError::io(LIVE)(TryLockError::WouldBlock.into()));
             }
+            Err(TryLockError::WouldBlock) if wait_to_retry(&elapsed, std::thread::sleep) => {}
             answer => return answer.map_err(|error| OpenError::io(LIVE)(error.into())),
         }
     }
+}
+
+fn wait_to_retry(elapsed: impl Fn() -> Duration, sleep: impl FnOnce(Duration)) -> bool {
+    let remaining = BUSY_TIMEOUT.saturating_sub(elapsed());
+    if remaining.is_zero() {
+        return false;
+    }
+    sleep(RETRY.min(remaining));
+    elapsed() < BUSY_TIMEOUT
 }
 
 fn gate(dir: &Path) -> Option<File> {

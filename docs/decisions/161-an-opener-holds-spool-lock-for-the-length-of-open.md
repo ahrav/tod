@@ -15,7 +15,9 @@ the kind and the link count of `spool.lock` with no link followed and, where it 
 second hard link, opens it. It takes that file's exclusive `flock` lock before its first try at the
 directory's lock and holds it until it returns.
 One busy timeout from one start, taken before the first try at the opening lock, bounds the waits at both
-locks; an opener still waiting at the opening lock then answers the existing value, `Failed` at "hold the
+locks. A retry sleeps for the smaller of the retry interval and the remaining time. The opener checks the
+clock after a successful lock call too: if it was descheduled during acquisition and observes the lock at or
+after the deadline, it drops the lock and returns the refusal. At the opening lock that refusal is `Failed` at "hold the
 live spool" with code 0, and a lock call that fails with a system error answers that step with the system's
 code. The adopting function keeps its own start for its turn to the shared lock, and each statement of the
 kept connection has the engine's timeout, so the whole of `open` has no single bound. `open` reads no length,
@@ -104,15 +106,14 @@ behind `open`'s return. On a form that opens the file and reads the count of the
 behind the refused second `open`, whose rejected descriptor ends the first handle's lock. The case observes
 one process on Linux: it shows no second process at the main file, no second name of the index, and no second
 name made between the count's read and the open.
-The cases show the order of the calls and the files' names; they are no evidence of a power loss, and no case
-observes a `spool.lock` that cannot be opened, two processes at the opening lock, one busy timeout from one
-start for both waits, the release of the directory's lock by a handle that fails on the course of a directory
-without a usable `spool.lock`, or one handle at a time where a directory stands at the lock file's name. The two
-existing cases that start a second opener inside another `open` now stop that opener at the opening lock, so no
-case observes any longer that a first opener holds the directory's lock exclusively through its sync, which
-`docs/decisions/67-a-failed-directory-sync-takes-away-the-empty-log-that-open-m.md` credits to
-`a_second_opener_gets_no_handle_on_the_log_of_a_first_open_whose_sync_fails`; a reader reads that hold from the
-code. The case that `docs/decisions/67-a-join-waits-for-the-exclusive-lock-where-its-log-is-absent.md` names
+`a_first_open_keeps_the_directory_exclusive_through_its_sync_and_shares_it_at_its_return` tries the shared
+directory lock from a second descriptor during the sync and after `open` returns. Only the second try succeeds.
+`a_handle_that_fails_without_a_usable_opening_lock_releases_the_directory` takes the exclusive lock after a
+call detects damage, while the failed handle still exists. The directory-at-`spool.lock` row of
+`a_directory_without_a_usable_opening_lock_opens_one_handle_at_a_time` checks that a second `open` is refused
+until the first handle closes. These cases exercise calls on a running system. They do not simulate power loss,
+a regular `spool.lock` that cannot be opened, or contention between processes at the opening lock.
+The case that `docs/decisions/67-a-join-waits-for-the-exclusive-lock-where-its-log-is-absent.md` names
 `a_joiner_whose_live_handle_leaves_before_its_first_read_syncs_under_the_exclusive_lock` is now
 `a_joiner_whose_live_handle_leaves_before_its_first_read_syncs_under_the_opening_lock`, and its joiner syncs
 under the shared directory lock and the opening lock.

@@ -21,11 +21,10 @@ reading. Where the reading shows the threshold's frames or more and more frames 
 handle runs `PRAGMA main.wal_checkpoint(FULL)`; a held-back attempt is made again behind the next commit
 whose reading shows the same. Where a write finds that the log has no room, it rolls its transaction back
 and ends without writing, the handle runs `PRAGMA main.wal_checkpoint(TRUNCATE)`, and where that checkpoint
-completes the write runs once more; a held-back one answers `LOG_FULL`. A rollback that fails answers its own
-step, "roll the append back" or "roll the acknowledgement back", with the engine's code, and closes the handle;
-no checkpoint statement and no second run follow it, and the function that runs a call runs the truncation
-only on a connection outside a transaction. No other answer of a write starts a checkpoint statement or a
-second run. Each statement runs outside a transaction and names the
+completes the write runs once more; a held-back one answers `LOG_FULL`. If rollback leaves the transaction
+open, the call answers `Unavailable` with the same `LOG_FULL` detail and closes the handle. It runs no
+checkpoint and makes no second write attempt on that connection. No other answer of a write starts a
+checkpoint statement or a second run. Each statement runs outside a transaction and names the
 schema; the binding's own checkpoint function needs a feature that the crate's rules exclude. The function
 that runs a call on the handle's connection drives the write, the reading and both checkpoints, since setting
 a busy handler needs the connection mutably; the private function `spare`, which wrapped a write with the
@@ -117,13 +116,10 @@ only where that reading answers one row with busy 0, the threshold's frames or m
 copied count. For the small appends of the case on the threshold, with no other writer, the reading shows the
 commit's own frames, all uncopied and fewer than the threshold, and no checkpoint runs behind it, while a large
 commit on a file of small pages, or other handles' commits ahead of the reading, can reach the threshold
-again. While a reader that began before the
-complete checkpoint stays in its snapshot, the commit appends behind the copied frames, and its reading starts
-a checkpoint that the reader holds back. With four producers on one spool the 99th percentile of `append` rises
-from about 2 ms to about 200 ms in the pull request's figures, while the largest falls from about 5 s to under
-1 s (638 to 907 ms over the runs that the description states, with the revision they were taken at) and no append answers a busy lock. Read from the code, a
-write that has just committed makes its first try at once while a waiting handle tries on the 100-microsecond
-step; the figures do not isolate that cause.
+again. While a reader that began before the complete checkpoint stays in its snapshot, the commit appends
+behind the copied frames, and its reading starts a checkpoint that the reader holds back. With four producers
+on one spool, a writer that has just committed can try again immediately while a waiting writer sleeps between
+tries. The policy does not guarantee an order among writers or an upper bound on a producer's tail latency.
 
 This replaces the sentences of `docs/decisions/67-the-spool-takes-six-file-rules.md` on the automatic
 checkpoint, from "The spool sets no `auto_vacuum`" to "before a checkpoint policy is set", and the entry
