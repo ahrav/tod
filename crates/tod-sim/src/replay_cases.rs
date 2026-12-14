@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::engine::{Point, STORE_START, capture_panic, evaluate, panic_text};
+use crate::engine::{Point, STORE_START, evaluate};
 use crate::faults::Profile;
 use crate::plan_tasks::{Shape, delivery, destination, request, source};
 use crate::ports::{SlotId, Verb};
 use crate::report::{Case, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::step_verb;
-use crate::scenarios::tasks::{I2_SHAPE, run_shape};
+use crate::scenarios::tasks::{I2_SHAPE, captured, run_shape};
 use crate::slot::Mark;
 use crate::world::{Fixture, FixtureSource, World};
 use tod_core::ports::intake::Arrival;
@@ -222,22 +222,23 @@ fn edited_values(seed: u64, _: Oracle) -> Report {
 /// `seed` with the failure id `panic` and the payload's text. The case returns on the first `check_edit`
 /// failure, with the id `acceptance.edit` and an empty word set.
 fn judged(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> bool) -> Report {
-    let payload = match capture_panic(|| judge_edits(seed, evaluate)) {
-        Ok(report) => return report,
-        Err(payload) => payload,
-    };
-    let detail = panic_text(payload);
-    let mut report = Report::new(EDITED, seed);
-    report.failure = Some(Failure {
-        id: FailureId::Panic,
-        detail,
-    });
-    report
+    judged_from(seed, base, evaluate)
 }
 
-fn judge_edits(seed: u64, evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> bool) -> Report {
+fn judged_from(
+    seed: u64,
+    setup: impl FnOnce() -> Base,
+    evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> bool,
+) -> Report {
+    captured(EDITED, seed, || judge_edits(seed, setup(), evaluate))
+}
+
+fn judge_edits(
+    seed: u64,
+    b: Base,
+    evaluate: impl Fn(&mut Report, u64, &Point<'_>) -> bool,
+) -> Report {
     let path = EDITED;
-    let b = base();
     let (task, lease) = (b.task, b.lease.clone());
     let event = |snapshot: &Snapshot, correlated: bool| {
         let mut events = snapshot
@@ -740,6 +741,18 @@ mod tests {
         assert_eq!(line, format!("{}\n", failed.line()).into_bytes());
         let opaque = judged(19, |_, _, _| std::panic::panic_any(7_u8));
         check_failure(&opaque, "failure: panic: a panic payload that is not text");
+    }
+
+    #[test]
+    fn a_panic_in_the_setup_returns_a_failed_report() {
+        let failed = judged_from(19, || panic!("a panic inside the setup"), evaluate);
+        assert_eq!((failed.case, failed.seed), (EDITED, 19));
+        assert_eq!(
+            failed.failure.as_ref().map(|f| &f.id),
+            Some(&FailureId::Panic)
+        );
+        check_failure(&failed, "failure: panic: a panic inside the setup");
+        assert_eq!(judged_from(19, base, evaluate).failure, None);
     }
 
     fn check_failure(report: &Report, detail: &str) {

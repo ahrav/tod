@@ -391,6 +391,77 @@ mod witness {
     }
 }
 
+mod setup {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use tod_sim::faults::Profile;
+    use tod_sim::plan_tasks::Shape;
+    use tod_sim::report::{Case, FailureId, Oracle};
+    use tod_sim::scenarios::tasks::{I2_SHAPE, run_shape};
+    use tod_sim::seed::read_seed;
+
+    const SIZES: &str = "setup::a_shape_outside_the_sizes";
+    const EPISODE: &str = "setup::an_episode_outside_the_four";
+
+    fn outside_the_sizes(seed: u64, oracle: Oracle) -> tod_sim::report::Report {
+        let shape = Shape {
+            slots: (3, 2),
+            ..I2_SHAPE
+        };
+        run_shape(&shape, SIZES, seed, oracle)
+    }
+
+    fn outside_the_episodes(seed: u64, oracle: Oracle) -> tod_sim::report::Report {
+        let profile = Profile {
+            episodes: &[5],
+            ..I2_SHAPE.profile
+        };
+        let shape = Shape {
+            profile,
+            ..I2_SHAPE
+        };
+        run_shape(&shape, EPISODE, seed, oracle)
+    }
+
+    #[test]
+    fn a_setup_that_panics_inside_graded_yields_its_report() {
+        let case = |name, run| Case {
+            name,
+            invariant: 2,
+            run,
+        };
+        let cases = [
+            case(SIZES, outside_the_sizes),
+            case(EPISODE, outside_the_episodes),
+        ];
+        let seed = read_seed().expect("a seed");
+        for case in &cases {
+            let name = case.name;
+            let failed = catch_unwind(AssertUnwindSafe(|| crate::graded(&cases, name)));
+            let text = failed
+                .err()
+                .and_then(|panic| panic.downcast::<String>().ok());
+            let text = text.map(|text| *text);
+            let report = (case.run)(seed, Oracle::On);
+            assert_eq!((report.case, report.seed), (name, seed));
+            let id = report.failure.as_ref().map(|failure| &failure.id);
+            assert_eq!(id, Some(&FailureId::Panic), "{name}");
+            assert_eq!(text, report.failure_text(), "{name}");
+            let text = text.unwrap_or_default();
+            for part in [
+                format!("case {name} failed at seed {seed}\n"),
+                "\nfailure: panic: ".to_owned(),
+                format!("TOD_SEED={seed} cargo test -p tod-sim -- {name} --exact"),
+            ] {
+                assert!(text.contains(&part), "{name}: {text}");
+            }
+        }
+        let sizes = outside_the_sizes(seed, Oracle::On).failure;
+        let sizes = sizes.map(|failure| failure.detail);
+        assert_eq!(sizes.as_deref(), Some("shape.slots 3..=2 outside 2..=3"));
+    }
+}
+
 mod acceptance {
     mod p10 {
         graded!(

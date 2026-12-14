@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use crate::engine::run;
+use crate::engine::{capture_panic, panic_text, run};
 use crate::faults::Profile;
 use crate::plan_tasks::{DESTINATIONS, Shape, TaskPlan, destination, source};
-use crate::report::{Case, Oracle, Report};
+use crate::report::{Case, Failure, FailureId, Oracle, Report};
 use crate::roles::Role;
 use crate::roles::intake::Probe;
 use crate::roles::tasks::Slot;
@@ -59,10 +59,26 @@ fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
     }
 }
 
-/// Runs case `case` at `seed` over the plan that `shape` draws.
+/// `run_shape` reports panics during plan construction, scenario construction, or engine execution as
+/// `FailureId::Panic` for `case` at `seed`.
 pub fn run_shape(shape: &Shape, case: &'static str, seed: u64, oracle: Oracle) -> Report {
-    let plan = TaskPlan::new(shape, case, seed);
-    run(scenario(&plan, shape), case, seed, oracle)
+    captured(case, seed, || {
+        let plan = TaskPlan::new(shape, case, seed);
+        run(scenario(&plan, shape), case, seed, oracle)
+    })
+}
+
+pub(crate) fn captured(case: &'static str, seed: u64, body: impl FnOnce() -> Report) -> Report {
+    let payload = match capture_panic(body) {
+        Ok(report) => return report,
+        Err(payload) => payload,
+    };
+    let mut report = Report::new(case, seed);
+    report.failure = Some(Failure {
+        id: FailureId::Panic,
+        detail: panic_text(payload),
+    });
+    report
 }
 
 fn i2(seed: u64, oracle: Oracle) -> Report {
