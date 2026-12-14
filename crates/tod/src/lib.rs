@@ -306,6 +306,40 @@ default = ["store-sqlite", "blob-fs"]
     }
 
     #[test]
+    fn the_manifest_check_counts_a_bench_under_each_header_spelling() {
+        let spellings = [
+            "[[ bench ]]",
+            "[[\"bench\"]]",
+            "[['bench']]",
+            "[[ \"bench\" ]]",
+            "[[\tbench\t]]",
+        ];
+        for header in spellings {
+            let extra = format!("{FIXTURE}\n{header}\nname = \"extra\"\nharness = false\n");
+            let message = refusal(&extra);
+            assert!(
+                message.contains(
+                    "the bench targets differ from the budget table and the measured names"
+                ),
+                "{header}: {message}"
+            );
+            check_manifest(&changed("[[bench]]", header));
+        }
+    }
+
+    #[test]
+    fn the_manifest_check_refuses_a_bench_key_of_the_root_table() {
+        for key in ["bench", "\"bench\"", "'bench'"] {
+            let inline = format!("{key} = [{{ name = \"extra\", harness = false }}]\n\n{FIXTURE}");
+            let message = refusal(&inline);
+            assert!(
+                message.starts_with("a bench target stands in a [[bench]] table"),
+                "{key}: {message}"
+            );
+        }
+    }
+
+    #[test]
     fn the_manifest_check_refuses_a_backslash() {
         let budget = "name = \"burst_intake\"\nharness = false\n";
         let key = changed(
@@ -366,6 +400,15 @@ default = ["store-sqlite", "blob-fs"]
             .filter(|line| !line.is_empty())
             .collect();
         let header = |name: &str| lines.iter().position(|line| *line == name);
+        let root: Vec<&str> = lines
+            .iter()
+            .copied()
+            .take_while(|line| !line.starts_with('['))
+            .collect();
+        assert!(
+            value(&root, "bench").is_none(),
+            "a bench target stands in a [[bench]] table: {root:?}"
+        );
         let package = table(&lines, header("[package]").expect("a package table"));
         assert_eq!(
             value(&package, "autobenches"),
@@ -380,11 +423,11 @@ default = ["store-sqlite", "blob-fs"]
             "the default features hold both stores: {defaults:?}"
         );
         let mut benches = Vec::new();
-        for (at, _) in lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| **line == "[[bench]]")
-        {
+        for (at, _) in lines.iter().enumerate().filter(|(_, line)| {
+            line.strip_prefix("[[")
+                .and_then(|key| key.strip_suffix("]]"))
+                .is_some_and(|key| matches!(key.trim(), "bench" | "\"bench\"" | "'bench'"))
+        }) {
             let table = table(&lines, at);
             assert_eq!(
                 value(&table, "harness"),
