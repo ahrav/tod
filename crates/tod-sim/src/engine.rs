@@ -17,12 +17,11 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
 use tod_core::predicates::{
-    Concern, ExpectedWork, RecordDiff, Snapshot, Tally, check_end, check_state, check_step, i5_e,
-    i6_c,
+    Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    CorrelationId, EventStatus, FencingToken, Key, OperationId, SourceId, TaskId, TaskState,
-    Timestamp, WaitState, WorkerId,
+    CorrelationId, FencingToken, Key, OperationId, SourceId, TaskId, TaskState, Timestamp,
+    WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease};
 
@@ -54,7 +53,6 @@ struct Flight {
     /// The run's last snapshot at the start mark.
     start: Option<Arc<Snapshot>>,
     has_applied: bool,
-    opened: Vec<CorrelationId>,
     commit_attempts: u32,
     /// The lease's token differed from its task's stored token at the start mark.
     stale: bool,
@@ -802,42 +800,7 @@ impl Run {
                     .any(|&id| absent(id) && after.wait(id).is_some()),
                 _ => false,
             });
-        let creation = rules.step.as_ref().or_else(|| {
-            let mark = registration.map(|(mark, _)| mark);
-            mark.filter(|mark| matches!(mark.verb, Verb::RegisterWait(_)))
-        });
-        if let (Some(mark), Some(before), Some(lease)) =
-            (creation, before.as_deref(), fence.as_ref())
-        {
-            let waits = match &mark.verb {
-                Verb::RegisterWait(id) => std::slice::from_ref(id),
-                Verb::CommitStep { waits, .. } => waits.as_slice(),
-                _ => unreachable!(),
-            };
-            let opened = waits
-                .iter()
-                .copied()
-                .filter(|&id| {
-                    before.wait(id).is_none()
-                        && after
-                            .wait(id)
-                            .is_some_and(|w| w.task == lease.task && w.state == WaitState::Open)
-                })
-                .collect();
-            self.core()
-                .flights
-                .get_mut(&mark.slot)
-                .expect("the creating verb is in flight")
-                .opened = opened;
-        }
-        let fence = fence
-            .filter(|lease| {
-                rules.opened.is_empty()
-                    || !before.as_deref().is_some_and(|before| {
-                        settles_opened_wait(lease.task, &rules.opened, before, &after)
-                    })
-            })
-            .map(|lease| (lease.task, lease.token));
+        let fence = fence.map(|lease| (lease.task, lease.token));
         let point = Point::Change {
             before: before.as_deref(),
             after: &after,
@@ -926,52 +889,6 @@ impl Run {
 struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
-    opened: Vec<CorrelationId>,
-}
-
-fn settles_opened_wait(
-    task: TaskId,
-    opened: &[CorrelationId],
-    before: &Snapshot,
-    after: &Snapshot,
-) -> bool {
-    let diff = RecordDiff::between(before, after);
-    let keys = diff.keys();
-    let Some(event) = keys.iter().find_map(|k| match k {
-        Key::Event(id) => before.event(*id),
-        _ => None,
-    }) else {
-        return false;
-    };
-    let Some(id) = event.correlation_id.filter(|id| opened.contains(id)) else {
-        return false;
-    };
-    let Some(wait) = before.wait(id).filter(|w| w.task == task) else {
-        return false;
-    };
-    if event.status != EventStatus::Pending || event.task.is_some_and(|owner| owner != task) {
-        return false;
-    }
-    let mut handled = event.clone();
-    handled.status = EventStatus::Handled;
-    handled.task = Some(task);
-    if after.event(event.id) != Some(&handled) {
-        return false;
-    }
-    if wait.state != WaitState::Open {
-        return keys.len() == 1;
-    }
-    let mut completed = wait.clone();
-    completed.state = WaitState::Completed;
-    if after.wait(id) != Some(&completed) {
-        return false;
-    }
-    if let Some(waiting) = before.task(task).filter(|t| t.state == TaskState::Waiting) {
-        let mut woken = waiting.clone();
-        woken.state = TaskState::Pending;
-        return keys.len() == 3 && after.task(task) == Some(&woken);
-    }
-    keys.len() == 2
 }
 
 impl Engine for Run {
@@ -1171,9 +1088,6 @@ impl Engine for Run {
             let mark = flight.mark.clone();
             let start = flight.start.clone();
             let mut rules = Rules::default();
-            if applied && !first && call.fences.is_empty() {
-                rules.opened.clone_from(&flight.opened);
-            }
             match &mark.verb {
                 Verb::CommitStep { waits, .. } => {
                     if first {
@@ -1226,7 +1140,6 @@ impl Engine for Run {
             },
             start: core.last.clone(),
             has_applied: false,
-            opened: Vec::new(),
             commit_attempts: 0,
             stale,
         };

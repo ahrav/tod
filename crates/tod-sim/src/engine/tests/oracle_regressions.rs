@@ -32,9 +32,13 @@ fn failed_probe_reports_source_answer_and_cursor() {
     }
 }
 
-/// Slot 0 creates the wait under its lease. Slot 1 stores the matching completion and claims the task. The
-/// creating call settles the wait through `settle_wait` after slot 1 claims the task.
-fn late_completion(step: bool) -> Report {
+struct Late {
+    report: Report,
+    ended: Option<WaitState>,
+    settled_at: Option<u64>,
+}
+
+fn late_completion(step: bool, settles: bool) -> Late {
     let (mut hooks, cell) = run_handle();
     let handle = Arc::clone(&cell);
     let ingest = Arc::new(AtomicBool::new(false));
@@ -49,7 +53,6 @@ fn late_completion(step: bool) -> Report {
         .unwrap();
         Ok(Did::Acted)
     });
-    let mut attempted = false;
     let state = Mutex::new(0);
     hooks.watch = Some(Box::new(move |slot, call, _, _| {
         if slot != SlotId(0) || call.method != Method::PendingByCorrelation {
@@ -81,58 +84,124 @@ fn late_completion(step: bool) -> Report {
             _ => {}
         }
     }));
-    let completed = Arc::new(AtomicBool::new(false));
-    let seen = Arc::clone(&completed);
-    let role = holder(move |ctx, _, lease| {
-        if std::mem::replace(&mut attempted, true) {
-            return None;
+    let settled_at = Arc::new(Mutex::new(None));
+    let first = Arc::clone(&settled_at);
+    hooks.check = Some(Box::new(move |before, after, ordinal| {
+        let state = |held: &tod_core::predicates::Snapshot| {
+            let wait = held.wait(correlation());
+            wait.map(|wait| wait.state)
+        };
+        let open = before.and_then(state) == Some(WaitState::Open);
+        if open && state(after) == Some(WaitState::Completed) {
+            hold(&first, "the ordinal").get_or_insert(ordinal);
         }
-        let wait = wait_request(ctx);
-        let settle = |kernel: &tod_kernel::Kernel| {
+        Tally::default()
+    }));
+    let ended = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&ended);
+    let mut created = false;
+    let role = holder(move |ctx, _, lease| {
+        let completion = || {
             let run = hold(&handle, "run").upgrade().unwrap();
             let held = run.world.snapshot();
             let mut stored = held.events();
             let completion = stored.find(|event| event.correlation_id == Some(correlation()));
-            let completion = completion.expect("the completion that slot 1 stored").id;
-            kernel.settle_wait(correlation(), Settlement::Completion(completion))
+            Settlement::Completion(completion.expect("the completion that slot 1 stored").id)
         };
-        let result = if step {
-            let step = Step::new(vec![], vec![wait], vec![], StepEnd::Continue);
-            ctx.call(step_verb(&step), Some(&lease), |kernel| {
-                kernel.commit_step(&lease, step)?;
-                settle(kernel)
-            })
+        if std::mem::replace(&mut created, true) {
+            let open = |wait: &Wait| wait.state == WaitState::Open;
+            if !ctx.world().snapshot().wait(correlation()).is_some_and(open) {
+                return None;
+            }
+            let offer = completion();
+            let verb = Verb::SettleWait(correlation(), offer);
+            let result = ctx.call(verb, None, |kernel| {
+                kernel.settle_wait(correlation(), offer)
+            });
+            assert_eq!(
+                result,
+                Ok(SettleOutcome::Settled),
+                "a host's offer settles the wait that the creating verb left Open"
+            );
+            return Some(taken(result.map(|_| ())));
+        }
+        let wait = wait_request(ctx);
+        let continued = Step::new(vec![], vec![wait.clone()], vec![], StepEnd::Continue);
+        let verb = if step {
+            step_verb(&continued)
         } else {
-            ctx.call(Verb::RegisterWait(correlation()), Some(&lease), |kernel| {
-                kernel.register_wait(&lease, wait)?;
-                settle(kernel)
-            })
+            Verb::RegisterWait(correlation())
         };
-        assert_eq!(
-            result,
-            Ok(SettleOutcome::Settled),
-            "the wait stands Open behind the creating verb, and the call's own offer settles it"
-        );
-        seen.store(
-            ctx.world().snapshot().wait(correlation()).unwrap().state == WaitState::Completed,
-            Ordering::Relaxed,
-        );
-        Some(taken(result.map(|_| ())))
+        let result = ctx.call(verb, Some(&lease), |kernel| {
+            if step {
+                kernel.commit_step(&lease, continued)?;
+            } else {
+                let stored = kernel.register_wait(&lease, wait)?;
+                assert_eq!(stored, WaitState::Open, "the look behind the claim");
+            }
+            if settles {
+                let settled = kernel.settle_wait(correlation(), completion())?;
+                assert_eq!(settled, SettleOutcome::Settled, "the call's own offer");
+            }
+            Ok(())
+        });
+        let stored = ctx.world().snapshot().wait(correlation()).cloned();
+        *hold(&seen, "the wait's state") = stored.map(|wait| wait.state);
+        Some(taken(result))
     });
     let setup = scenario(vec![vec![pump(), role], vec![peer]], one_arrival());
     let (report, _) = execute(setup, CASE, 0, Oracle::On, hooks);
-    assert!(completed.load(Ordering::Relaxed), "{}", report.line());
-    report
+    let ended = *hold(&ended, "the wait's state");
+    let settled_at = *hold(&settled_at, "the ordinal");
+    Late {
+        report,
+        ended,
+        settled_at,
+    }
+}
+
+fn settles_behind_a_takeover(step: bool) {
+    let stale = late_completion(step, true);
+    let failure = stale.report.failure.as_ref();
+    let failure = failure.expect("the settlement behind the claim fails the run");
+    assert_eq!(
+        failure.id,
+        FailureId::Clause("I6.c, I6.d".to_owned()),
+        "{}",
+        failure.detail
+    );
+    let at = stale.settled_at.expect("the settlement applied");
+    assert!(
+        failure
+            .detail
+            .starts_with(&format!("1 violation(s) at snapshot {at},")),
+        "the run fails at the settlement's commit, snapshot {at}: {}",
+        failure.detail
+    );
+    assert_eq!(stale.ended, Some(WaitState::Completed));
+
+    let fenced = late_completion(step, false);
+    passed(&fenced.report);
+    assert_eq!(
+        fenced.ended,
+        Some(WaitState::Open),
+        "the look's commit meets the fence, and the wait stays Open to the creating verb's end"
+    );
+    assert!(
+        fenced.settled_at.is_some(),
+        "a host's offer settles the wait behind the creating verb: {}",
+        fenced.report.line()
+    );
 }
 
 #[test]
-fn register_wait_allows_post_creation_settlement_after_takeover() {
-    passed(&late_completion(false));
+fn register_wait_behind_a_takeover_fails_i6_c_with_a_settlement_and_passes_with_the_fenced_look() {
+    settles_behind_a_takeover(false);
 }
 
 #[test]
-fn commit_step_allows_post_creation_settlement_after_takeover() {
-    passed(&late_completion(true));
+fn commit_step_behind_a_takeover_fails_i6_c_with_a_settlement_and_passes_with_the_fenced_look() {
+    settles_behind_a_takeover(true);
 }
 
 #[test]
