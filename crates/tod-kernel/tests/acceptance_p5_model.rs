@@ -1450,11 +1450,17 @@ mod acceptance {
                     commit,
                     peer_put(rig, Record::Scope(ancestor.clone())),
                 );
+                let settled = revoked.spend().settled;
                 assert_eq!(
                     handle.call(&revoked, &lease, b""),
                     Err(KernelError::Contended)
                 );
                 assert!(revoked.spend().holds.is_empty());
+                assert_eq!(
+                    revoked.spend().settled,
+                    settled,
+                    "a turn refused at commit {commit} settles at nothing"
+                );
                 assert!(revoked.entry(TraceLabel::Request, 1).is_none());
                 assert_eq!(
                     revoked.entry(TraceLabel::Input, 1).is_some(),
@@ -2248,6 +2254,17 @@ mod acceptance {
                 own.spend().holds.is_empty(),
                 "the sent turn settled by its outcome"
             );
+            let cost = handle.quotes.last_answer().cost;
+            let quote = handle.quotes.seen()[0].3;
+            assert!(
+                NOTHING < cost && cost < quote,
+                "the answer's cost lies inside its hold"
+            );
+            assert_eq!(
+                own.spend().settled,
+                cost,
+                "the sent turn settled the cost the adapter answered"
+            );
         }
 
         #[test]
@@ -3036,8 +3053,15 @@ mod acceptance {
                 .cap(case.scope, version + 1, scope.budget.cap());
             let peer = peer_put(rig, Record::Scope(scope));
             before_commit(&handle.worker.store, REQUEST_COMMIT, peer);
+            let settled = case.spend().settled;
             let lost = handle.call(&case, &lease, &appends[2]);
             assert_eq!(lost, Err(KernelError::Contended), "the request commit lost");
+            let spend = case.spend();
+            assert_eq!(
+                (spend.holds.len(), spend.settled),
+                (0, settled),
+                "the turn that lost its request commit settles at nothing"
+            );
             assert!(
                 case.entry(TraceLabel::Input, 2).is_some(),
                 "its input stays"
