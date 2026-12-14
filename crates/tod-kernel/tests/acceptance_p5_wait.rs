@@ -19,7 +19,9 @@ mod acceptance {
             ModelRequest, Submitted,
         };
         use tod_core::ports::record_store::{PageLimit, Record, RecordStore, Versioned};
-        use tod_core::ports::runner::{InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
+        use tod_core::ports::runner::{
+            FailedCall, InMemoryRunner, PeerMove, RunEvent, ScriptedPeer,
+        };
         use tod_core::ports::sandbox::{COMMAND_V1, Submission};
         use tod_core::ports::wiring::InMemoryPorts;
         use tod_core::records::{
@@ -436,6 +438,33 @@ mod acceptance {
             fn price(&self, len: u64) -> u64 {
                 InMemoryModelAccess::PRICE_IN * len
                     + InMemoryModelAccess::PRICE_OUT * u64::from(self.policy.max_output)
+            }
+
+            #[track_caller]
+            fn sent_under(&mut self, policy: &ModelPolicy, what: &str) -> Vec<u8> {
+                let sent = self.rig.ports.model_access().calls().len();
+                let reply = self.passes(what);
+                assert!(matches!(reply, RunReply::Model(_)), "{what}: {reply:?}");
+                let calls = self.rig.ports.model_access().calls();
+                let [call] = &calls[sent..] else {
+                    panic!("{what}: one call is sent: {:?}", &calls[sent..]);
+                };
+                let text = &policy.instruction_text;
+                assert!(
+                    call.prompt.starts_with(text),
+                    "{what}: the prompt opens with the policy's instruction text"
+                );
+                assert_eq!(
+                    call.breakpoints,
+                    [text.len() as u64, call.prompt.len() as u64],
+                    "{what}: the first breakpoint ends the policy's instruction text"
+                );
+                assert_eq!(
+                    (&call.model, &call.instructions, call.max_output),
+                    (&policy.model, &policy.instructions, policy.max_output),
+                    "{what}: the request names the policy's model, instruction version and output limit"
+                );
+                call.prompt.clone()
             }
 
             fn bytes(&mut self, low: u64, high: u64) -> Vec<u8> {
@@ -1070,6 +1099,100 @@ mod acceptance {
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
             let sent = world.passes("an effect behind that call");
             assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
+        }
+
+        /// `Replaced` selects when the worker switches policy and budget during a run.
+        #[derive(Debug, Clone, Copy)]
+        enum Replaced {
+            /// The worker switches after submit returns `OutcomeUnknown` and before the retry.
+            Waking,
+            /// The worker switches between the passes that relay the run's first and second model calls.
+            Running,
+        }
+
+        fn replacement(first: &ModelPolicy) -> ModelPolicy {
+            let model = ModelVersion::new("model-next").unwrap();
+            let rules = InstructionVersion::new("rules-2").unwrap();
+            let text = vec![b's'; first.instruction_text.len() + 1];
+            ModelPolicy::new(model, rules, text, first.max_output + 1)
+        }
+
+        /// The call after the store request tests which budget governs the run's open wait.
+        fn judged(world: &mut World, policy: &ModelPolicy, budget: Cost, what: &str) {
+            if budget == cost(0) {
+                world.quiet(what);
+            } else {
+                world.sent_under(policy, what);
+            }
+        }
+
+        /// The test checks that the active run keeps its wake's policy and budget and that the next wake uses the
+        /// replacements. One budget is zero; the other admits every quote.
+        fn kept_from_the_wake(seed: u64, route: Route, budgets: (Cost, Cost), at: Replaced) {
+            let (first, second) = budgets;
+            let mut world = World::new(seed, first);
+            let old = world.policy.clone();
+            let new = replacement(&old);
+            assert_ne!(
+                (&new.model, &new.instructions, new.max_output),
+                (&old.model, &old.instructions, old.max_output)
+            );
+            assert_ne!(
+                new.instruction_text[0], old.instruction_text[0],
+                "the first byte of a prompt tells the two instruction texts apart"
+            );
+            let calls = [world.model_call(), world.model_call(), world.model_call()];
+            let (store, named) = world.store(route);
+            let [a, b, c] = calls;
+            locked(&world.peers).push_back(vec![a, b, store, c]);
+            assert_eq!(world.worker.pass().did, PassKind::Claimed);
+            if matches!(at, Replaced::Waking) {
+                let unknown = PortErrorKind::OutcomeUnknown;
+                world.runner.fail_next(FailedCall::SubmitDropped, unknown);
+                let prepared = world.worker.pass().did;
+                assert_eq!(prepared, PassKind::Quiet, "{at:?}: an unknown submit");
+                world.worker = world.worker.with_model(new.clone(), second);
+            }
+            assert_eq!(world.worker.pass().did, PassKind::Started, "{at:?}");
+            let what = format!("{route:?}, {at:?}");
+            let opening = world.sent_under(&old, &format!("{what}: the run's first call"));
+            if matches!(at, Replaced::Running) {
+                world.worker = world.worker.with_model(new.clone(), second);
+            }
+            let next = world.sent_under(&old, &format!("{what}: the run's second call"));
+            assert!(
+                next.starts_with(&opening),
+                "{what}: the second request keeps the first whole as its prefix"
+            );
+            world.stored(route, named);
+            let under =
+                format!("{what}: the call under the wait, judged by the budget of the run's wake");
+            judged(&mut world, &old, first, &under);
+            assert_eq!(world.ended(), EndCause::PeerGone);
+
+            world.past_expiry();
+            let calls = [world.model_call(), world.model_call()];
+            let (store, named) = world.store(route);
+            let [d, e] = calls;
+            world.start(vec![d, store, e]);
+            world.sent_under(&new, &format!("{what}: the next run's first call"));
+            world.stored(route, named);
+            let under =
+                format!("{what}: the next run's call under its wait, judged by the new budget");
+            judged(&mut world, &new, second, &under);
+        }
+
+        #[test]
+        fn a_run_keeps_the_policy_and_budget_of_its_wake() {
+            let seed = tod_seed();
+            let (none, all) = (cost(0), cost(u64::MAX));
+            for route in ROUTES {
+                for budgets in [(none, all), (all, none)] {
+                    for at in [Replaced::Running, Replaced::Waking] {
+                        kept_from_the_wake(seed, route, budgets, at);
+                    }
+                }
+            }
         }
 
         #[test]
