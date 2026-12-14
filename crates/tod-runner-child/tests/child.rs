@@ -621,3 +621,56 @@ fn a_refusing_answer_waits_the_grace(host: &Host) {
 fn the_cases_write_nothing_on_standard_output() {
     peer::silent("the_cases_write_nothing_on_standard_output");
 }
+
+#[test]
+fn the_tracing_wait_paces_on_through_a_dead_line_and_a_failed_read_while_the_entry_stands() {
+    let failed = |number| Err(std::io::Error::from_raw_os_error(number));
+    let dead_line = || Ok(b"7 (sh) X 0 -1 -1 0".to_vec());
+    let mut reads = vec![
+        Ok(b"7 (sh) t 5 7 7 0".to_vec()),
+        failed(3),
+        failed(2),
+        dead_line(),
+    ];
+    peer::tracing_stop(
+        7,
+        || reads.pop().expect("the wait returns at the read of t"),
+        || true,
+    );
+    assert!(
+        reads.is_empty(),
+        "the wait paces on through an X line and two failed reads while the entry stands, and returns at t"
+    );
+
+    for (stands, due) in [(false, 1), (true, ZOMBIE_PACES + 1)] {
+        let mut reads = 0;
+        let wait = std::panic::AssertUnwindSafe(|| {
+            peer::tracing_stop(
+                7,
+                || {
+                    reads += 1;
+                    if reads % 2 == 0 {
+                        dead_line()
+                    } else {
+                        failed(2)
+                    }
+                },
+                || stands,
+            );
+        });
+        let failed = std::panic::catch_unwind(wait)
+            .expect_err("the wait for a tracing stop of a peer that shows no process line fails");
+        let message = failed
+            .downcast_ref::<String>()
+            .expect("the wait's failure holds its message");
+        assert!(
+            message.contains("exited ahead of a tracing stop")
+                && message.contains("PTRACE_TRACEME"),
+            "the failure names the peer's exit and the trace requirement: {message}"
+        );
+        assert_eq!(
+            reads, due,
+            "with the entry standing ({stands}) the wait fails at read {due} of a failed read or an X line"
+        );
+    }
+}
