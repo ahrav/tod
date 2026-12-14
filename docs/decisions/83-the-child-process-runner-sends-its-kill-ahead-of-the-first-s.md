@@ -123,7 +123,7 @@ given to the reaper's entry of a killed child takes the entry out and leaves the
 `poll` and `stop` read. No case drives a stop status out of a real wait, since the kernel of the
 measurement gave none behind a kill and the wait now runs behind a read of the exit or behind the kill.
 
-The cases of a stop from the wait and of the refused kill. Five unit cases hold them. A stop status given to an
+The cases of a stop from the wait and of the refused kill. Six unit cases hold them. A stop status given to an
 end attempt inside its grace, through a `cfg(test)` flag of the status read that first collects the exited
 shell, ends the attempt with no kill sent and none counted and leaves the final result of a stop, in a run that
 counts no kill and in a run that counts one; a later `poll` and `stop` read it with no new attempt, and no
@@ -132,7 +132,12 @@ A stop status given to a reaper's entry that still owes its kill leaves the same
 and the case's own kill then ends the child. With a `cfg(test)` refusal of the reaper's kill of one child, that
 child runs on behind two refused kills, exits by itself once the run it watches is gone, and leaves `/proc`,
 zombies counted, with no port call; the reaper collected the code of the child's own exit, and a poll then reads
-`Ended(Stopped)`. Two cases drive a refused kill through port calls:
+`Ended(Stopped)`. A second reaper case refuses the kill and fails the read of the child's state together, both
+through `cfg(test)` sets of process ids, for a shell that exited at its input's end and was handed over with its
+kill owed. Through 200 passes of the reaper's collection that the case makes itself, and through 200 paces of a
+reaper thread, the entry stays, the kill stays owed and the shell stays a zombie: no wait is made. Once the
+refusal of the kill is lifted, the kill goes out and the wait behind it collects the shell's code 0 while the
+read still fails, the id leaves the process table and a poll reads `Ended(Stopped)`. Two cases drive a refused kill through port calls:
 `a_refused_kill_leaves_the_child_with_its_run_until_a_later_call_ends_it`, where `stop`, `poll` and both
 `answer` calls name the system's error number while the kill is refused and a later call ends the child, and
 `a_caller_behind_a_refused_kill_returns_the_attempts_own_error_with_it`. The cases of the status read over four
