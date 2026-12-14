@@ -118,6 +118,19 @@ fn line(seed: u64, shape: u64, draws: &mut Stream, out: &mut Vec<u8>) {
     out.push(b'\n');
 }
 
+#[must_use]
+pub fn delivery_key(first: u64, second: u64) -> String {
+    let key = format!("{first:016x}{second:016x}");
+    [
+        &key[..8],
+        &key[8..12],
+        &key[12..16],
+        &key[16..20],
+        &key[20..],
+    ]
+    .join("-")
+}
+
 /// `events` sets `compartment` to `task % COMPARTMENTS` and `source` to either `2 * compartment` or
 /// `2 * compartment + 1`. `delivery_key` has 36 characters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,15 +181,7 @@ pub fn events(seed: u64) -> Vec<MixEvent> {
             let subject = attributes.draw() % SUBJECTS;
             let kind = attributes.draw() % KINDS;
             let correlated = attributes.draw().is_multiple_of(8);
-            let key = format!("{:016x}{:016x}", attributes.draw(), attributes.draw());
-            let delivery_key = [
-                &key[..8],
-                &key[8..12],
-                &key[12..16],
-                &key[16..20],
-                &key[20..],
-            ]
-            .join("-");
+            let delivery_key = delivery_key(attributes.draw(), attributes.draw());
             MixEvent {
                 compartment,
                 source,
