@@ -36,10 +36,14 @@ row's version. By decision 57 a verb whose rows changed under it plans again fro
 recheck finds the task row alone moved, the path reads the lease again and takes the snapshot again, for
 `ATTEMPTS` snapshots at most. Where the input commit or the request commit meets a conflict on the task's key,
 the path reads the lease again, requires the row's scope and compartment to be the ones the quote and the hold
-used, takes the snapshot again, which judges the chain's read authority and its depth again, and makes that one
-commit again under the fresh versions with the same absence checks, for `ATTEMPTS` commits of each entry at
-most. The retried commit keeps the turn's position, hold and correlation id, and the entry's blob is put once.
+used, takes the snapshot again, which judges the chain's read authority and its depth again, requires the fresh
+snapshot's scope checks (every guard behind the fence and the task's check) to equal those of the snapshot it
+replaces, and makes that one commit again under the fresh task version and the kept scope versions of that
+snapshot with the same absence checks, for `ATTEMPTS` commits of each entry at most. The retried commit keeps
+the turn's position, hold and correlation id, and the entry's blob is put once.
 On the fresh read a stale token answers as the lease read answers it, a task found in another scope or
 compartment is `Contended`, a revoked read is `Denied(Read)`, and past the bound the turn is `Contended`; each
-settles the hold at nothing and sends nothing. A moved scope row is `Contended` with no further plan. The
-repeat path of `begin_run` takes its snapshot the same way.
+settles the hold at nothing and sends nothing. A moved scope row is `Contended` with no further plan. A renewal
+changes no answer to a moved scope row into a send: beside a renewal the fresh snapshot's scope checks differ
+from the kept ones, so the turn is `Contended` as it is for the moved row alone, or `Denied(Read)` where the
+fresh snapshot finds the read revoked. The repeat path of `begin_run` takes its snapshot the same way.
