@@ -39,13 +39,11 @@ pub const MAX_SUBJECTS: usize = 65_280;
 /// source's position range is full. The producer retains the arrival for the spool that
 /// [`IntakeSpool::replacement`] creates.
 pub const EXHAUSTED: &str = "the source has exhausted its position range";
-/// The detail of the `Unavailable` that `append` and an advancing `ack` answer where the log, with the file's
-/// page count and the write's reserve, would pass the count of frames that `open` admits. Before it answers, the
-/// call runs a checkpoint that truncates the log and tries the write once more. The call writes no delivery or
-/// position and the handle goes on; the producer keeps the arrival and appends it again under the same key. The
-/// answer lasts while a reader's snapshot or another writer holds that checkpoint back, or until the last
-/// handle's close folds the log into the file and removes it; where the page count alone leaves an append no
-/// room, it lasts for appends, and the producer appends to the replacement spool.
+/// `append` and an advancing `ack` return `Unavailable` with detail `LOG_FULL` when the projected log exceeds the
+/// frame limit that `open` admits. The call runs a truncating checkpoint and retries the write once. The call
+/// leaves deliveries and positions unchanged. The handle remains usable; the producer retains the arrival and
+/// retries `append` under the same key. `LOG_FULL` persists while a reader's snapshot or another writer blocks the
+/// checkpoint.
 pub const LOG_FULL: &str = "the spool's log has no room for another write";
 pub const FILE_FULL: &str = "the spool's file has reached its size budget";
 
@@ -95,7 +93,7 @@ const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 /// A handle on one spool file. After an engine error other than a busy lock, after damage, after a failed read
 /// of the log's metadata or header, or after a commit failure, every call that uses the handle's connection
 /// answers `Unavailable`, and the caller opens a new handle; [`IntakeSpool::replacement`] uses the base the
-/// handle holds in memory. After a busy lock or [`LOG_FULL`], the handle remains usable. Each handle serializes calls: the busy timeout bounds each call's wait for the
+/// handle holds in memory. After a busy lock, [`LOG_FULL`] or [`FILE_FULL`], the handle remains usable. Each handle serializes calls: the busy timeout bounds each call's wait for the
 /// engine's lock and leaves out its wait for the handle, so each producer thread takes a handle of its own.
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
@@ -104,6 +102,7 @@ pub struct IntakeSpool {
     path: PathBuf,
     // The count of frames that the spool's writes keep the log within: `MAX_FRAMES`, lowered by unit tests.
     frames: u64,
+    // File-size budget in used SQLite pages; defaults to `BUDGET`.
     budget: u64,
     threshold: u64,
 }
@@ -156,8 +155,8 @@ impl Fault {
         move |error| Self::Engine(step, error)
     }
 
-    /// `Fault::Refused`, `Fault::Full` and busy `Fault::Engine` errors preserve the connection; every other
-    /// fault closes it.
+    /// `Fault::Refused`, `Fault::Full`, `Fault::FileFull` and busy `Fault::Engine` errors preserve the connection;
+    /// every other fault closes it.
     fn settle(self, connection: &mut Option<LiveConnection>) -> PortError {
         let answer = match self {
             Self::Refused(detail) => return PortError::new(PortErrorKind::Refused, detail),
@@ -635,7 +634,7 @@ impl IntakeSpool {
     /// # The host's order
     ///
     /// 1. The host watches [`IntakeSpool::left`] of each source it feeds, or meets a producer's [`EXHAUSTED`],
-    ///    or meets a persistent, size-based `append` refusal ([`LOG_FULL`]).
+    ///    or meets a persistent, size-based `append` refusal ([`FILE_FULL`]).
     /// 2. It calls `replacement` on a handle of the newest spool.
     /// 3. It points every producer at the new spool, and each producer appends its kept arrival there under
     ///    the same key, so that every later append goes to the new spool.
@@ -769,10 +768,6 @@ impl IntakeSpool {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `room` checks, under the write lock and before the write's first statement, that the log beside
-    /// `spool.db` stays within the bound with the file's page count and `growth` frames more. An append
-    /// reserves twice `GROWTH`, so that after any append the bound admits, an acknowledgement's `GROWTH` fits
-    /// beside an empty log.
     fn room(&self, write: &Connection, kind: Write) -> Result<bool, Fault> {
         let number = |sql| {
             let found = write.query_row(sql, [], |row| row.get::<_, i64>(0));
