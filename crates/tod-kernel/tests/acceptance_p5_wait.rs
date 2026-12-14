@@ -15,8 +15,8 @@ mod acceptance {
         use tod_core::ports::blob_store::BlobStore;
 
         use tod_core::ports::model_access::{
-            ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRecovery, ModelRequest,
-            Submitted,
+            InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRecovery,
+            ModelRequest, Submitted,
         };
         use tod_core::ports::record_store::{PageLimit, Record, RecordStore, Versioned};
         use tod_core::ports::runner::{InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
@@ -102,6 +102,50 @@ mod acceptance {
             }
         }
 
+        /// `Reached::hold` records the scope's spend hold in billionths for the call's `CorrelationId` immediately
+        /// before `inner.call`.
+        #[derive(Debug, Clone)]
+        struct Reached {
+            hold: Option<u64>,
+            prompt_len: u64,
+            returned: Result<ModelAnswer, ModelError>,
+        }
+
+        struct Kept {
+            inner: Arc<dyn ModelAccess>,
+            hold_of: Box<dyn Fn(CorrelationId) -> Option<u64> + Send + Sync>,
+            reached: Mutex<Vec<Reached>>,
+        }
+
+        impl ModelAccess for Kept {
+            fn submit(
+                &self,
+                correlation: CorrelationId,
+                request: &[u8],
+            ) -> Result<Submitted, PortError> {
+                self.inner.submit(correlation, request)
+            }
+
+            fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
+                self.inner.quote(model, prompt_len, max_output)
+            }
+
+            fn call(
+                &self,
+                correlation: CorrelationId,
+                request: &ModelRequest<'_>,
+            ) -> Result<ModelAnswer, ModelError> {
+                let hold = (self.hold_of)(correlation);
+                let returned = self.inner.call(correlation, request);
+                locked(&self.reached).push(Reached {
+                    hold,
+                    prompt_len: request.prompt.len() as u64,
+                    returned: returned.clone(),
+                });
+                returned
+            }
+        }
+
         /// The wrapper quotes every request at zero, counts its quotes and forwards every other call.
         struct Free {
             inner: Arc<dyn ModelAccess>,
@@ -140,6 +184,7 @@ mod acceptance {
             worker: Worker,
             store: Arc<Hooked>,
             puts: Arc<Puts>,
+            kept: Arc<Kept>,
             policy: ModelPolicy,
             task: TaskId,
             draws: Stream,
@@ -178,7 +223,20 @@ mod acceptance {
                 let store = Hooked::over(rig.worker_store());
                 ports.record_store = store.clone();
                 ports.destination = rig.destination.clone();
-                ports.model_access = wrap(ports.model_access);
+                let (spend, held) = (Key::Spend(rig.scope), rig.worker_store());
+                let kept = Arc::new(Kept {
+                    inner: ports.model_access,
+                    hold_of: Box::new(move |id| match held.get(&spend).unwrap()?.into_record() {
+                        Record::Spend(row) => row
+                            .holds
+                            .iter()
+                            .find(|hold| hold.correlation == id)
+                            .map(|hold| hold.amount.billionths()),
+                        other => panic!("{other:?} under a spend key"),
+                    }),
+                    reached: Mutex::new(Vec::new()),
+                });
+                ports.model_access = wrap(kept.clone());
                 let puts = Arc::new(Puts {
                     inner: ports.blob_store.clone(),
                     count: AtomicUsize::new(0),
@@ -204,6 +262,7 @@ mod acceptance {
                     worker,
                     store,
                     puts,
+                    kept,
                     policy,
                     task,
                     draws,
@@ -326,6 +385,57 @@ mod acceptance {
                 let reply = self.reply();
                 assert!(!matches!(reply, RunReply::Refused(_)), "{what}: {reply:?}");
                 reply
+            }
+
+            /// `plans` asserts `Seen` equal across one relayed request, except for rows under the keys in `moved`.
+            #[track_caller]
+            fn plans(&mut self, moved: &[Key], what: &str) -> RunReply {
+                let mut before = self.seen();
+                let reply = self.passes(what);
+                let mut after = self.seen();
+                for seen in [&mut before, &mut after] {
+                    seen.rows.retain(|row| !moved.contains(&row.record().key()));
+                }
+                assert_eq!(
+                    after, before,
+                    "{what}: an admitted request moves no other row, sends, submits and calls nothing and \
+                     puts no blob"
+                );
+                reply
+            }
+
+            #[track_caller]
+            fn answered(&mut self, what: &str) -> RunReply {
+                let (reached, settled) = (locked(&self.kept.reached).len(), self.settled());
+                let reply = self.passes(what);
+                let calls = locked(&self.kept.reached)[reached..].to_vec();
+                let [call] = &calls[..] else {
+                    panic!("{what}: one call reaches the stand-in: {calls:?}");
+                };
+                let Ok(answer) = &call.returned else {
+                    panic!("{what}: the stand-in answers: {call:?}");
+                };
+                assert_eq!(
+                    reply,
+                    RunReply::Model(answer.output.clone()),
+                    "{what}: the reply carries the bytes the stand-in returned"
+                );
+                assert_eq!(
+                    self.settled() - settled,
+                    answer.cost.billionths(),
+                    "{what}: the call charged the cost of the stand-in's answer"
+                );
+                assert_eq!(
+                    call.hold,
+                    Some(self.price(call.prompt_len)),
+                    "{what}: the call ran under a hold of its prompt's price at the output limit"
+                );
+                reply
+            }
+
+            fn price(&self, len: u64) -> u64 {
+                InMemoryModelAccess::PRICE_IN * len
+                    + InMemoryModelAccess::PRICE_OUT * u64::from(self.policy.max_output)
             }
 
             fn bytes(&mut self, low: u64, high: u64) -> Vec<u8> {
@@ -453,7 +563,7 @@ mod acceptance {
             ));
             let sent = world.passes("(i): an effect behind a call the limit refused");
             assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
-            let read = world.passes("(i): a read");
+            let read = world.plans(&[], "(i): a read");
             assert!(
                 matches!(read, RunReply::Record(Record::Task(_))),
                 "{read:?}"
@@ -465,7 +575,7 @@ mod acceptance {
             let later = world.model_call();
             world.start(vec![again, later]);
             world.relayed();
-            let answer = world.passes(&format!("{route:?} (ii): the next run's model call"));
+            let answer = world.answered(&format!("{route:?} (ii): the next run's model call"));
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
             assert_eq!(
                 world.rig.wait(id).state,
@@ -490,12 +600,12 @@ mod acceptance {
             let (opening, named) = opening(&mut world, route);
             let park = Step::new(vec![], vec![], vec![], StepEnd::Park);
             world.start([opening, vec![RunRequest::CommitStep(park)]].concat());
-            world.passes("the call before the wait");
+            world.answered("the call before the wait");
             world.stored(route, named);
             let mut charges = Vec::new();
             let mut before = world.settled();
             for n in 1..=3 {
-                let answer = world.passes(&format!("twin call {n}"));
+                let answer = world.answered(&format!("twin call {n}"));
                 assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
                 let now = world.settled();
                 charges.push(now - before);
@@ -586,15 +696,15 @@ mod acceptance {
                 third,
             ];
             world.start([opening, held, tail].concat());
-            world.passes("the call before the wait");
+            world.answered("the call before the wait");
             let first = world.stored(route, named);
 
-            let answer = world.passes(&format!("{route:?} (iii): call 1 under the budget"));
+            let answer = world.answered(&format!("{route:?} (iii): call 1 under the budget"));
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
             world.quiet(&format!(
                 "{route:?} (iv): an effect right after the first budgeted call"
             ));
-            let answer = world.passes(&format!("{route:?} (iii): call 2 under the budget"));
+            let answer = world.answered(&format!("{route:?} (iii): call 2 under the budget"));
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
             world.quiet(&format!("{route:?} (iii): the third call passes the rest"));
 
@@ -606,21 +716,21 @@ mod acceptance {
             ] {
                 world.quiet(&format!("{route:?} (iv): {what} after the budgeted call"));
             }
-            let read = world.passes("(iv): a read");
+            let read = world.plans(&[], "(iv): a read");
             assert!(
                 matches!(read, RunReply::Record(Record::Task(_))),
                 "{read:?}"
             );
-            let context = world.passes("(iv): a wake context");
+            let context = world.plans(&[], "(iv): a wake context");
             assert!(matches!(context, RunReply::WakeContext(_)), "{context:?}");
             let absent = KernelError::NotFound(Key::Wait(unlisted));
             world.invalid(absent, "(iv): a job read reaches its verb");
             assert_eq!(
-                world.passes("(iv): a step with no effect"),
+                world.plans(&[Key::Task(world.task)], "(iv): a step with no effect"),
                 RunReply::Stepped
             );
 
-            let wait = world.passes("(v): a second wait");
+            let wait = world.plans(&[Key::Wait(second)], "(v): a second wait");
             assert_eq!(wait, RunReply::Wait(WaitState::Open));
             world.quiet(&format!("{route:?} (v): a second wait adds no budget"));
             world.settle(second, Route::Register);
@@ -633,7 +743,7 @@ mod acceptance {
                 "{route:?} (vi): the effect once every wait settled"
             ));
             assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
-            let answer = world.passes("(vi): the model call once every wait settled");
+            let answer = world.answered("(vi): the model call once every wait settled");
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
 
             let wait = world.passes("a third wait");
@@ -667,6 +777,16 @@ mod acceptance {
             );
             let retry = RunRefusal::Recover(ModelRecovery::Retry);
             assert_eq!(world.reply(), RunReply::Refused(retry), "{route:?}");
+            let calls = locked(&world.kept.reached).clone();
+            let [call] = &calls[..] else {
+                panic!("{route:?}: the faulted call reaches the stand-in once: {calls:?}");
+            };
+            assert!(call.returned.is_err(), "{route:?}: {call:?}");
+            assert_eq!(
+                call.hold,
+                Some(world.price(call.prompt_len)),
+                "{route:?}: the faulted call ran under a hold of its prompt's price at the output limit"
+            );
             world
         }
 
@@ -676,7 +796,7 @@ mod acceptance {
         fn faulted(seed: u64, route: Route) {
             let mut twin = fault_run(seed, route, cost(u64::MAX));
             twin.quiet(&format!("{route:?}: an effect behind the faulted call"));
-            let answer = twin.passes("the twin's second call");
+            let answer = twin.answered("the twin's second call");
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
             let quotes = twin.quotes();
             let [q1, q2] = quotes[..] else {
@@ -741,10 +861,10 @@ mod acceptance {
             let mut world = World::new(seed, cost(budget));
             let (opening, named) = opening(&mut world, route);
             world.start(opening);
-            world.passes("the call before the wait");
+            world.answered("the call before the wait");
             world.stored(route, named);
             for n in 1..=2 {
-                let answer = world.passes(&format!("{route:?}: call {n} under the budget"));
+                let answer = world.answered(&format!("{route:?}: call {n} under the budget"));
                 assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
             }
             world.quiet(&format!(
@@ -784,7 +904,7 @@ mod acceptance {
             let c1 = twin.settled();
             assert!(c1 > 0, "the sent call charged");
             twin.quiet(&format!("{route:?}: an effect behind the failed call"));
-            let answer = twin.passes("the twin's second call");
+            let answer = twin.answered("the twin's second call");
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
             let quotes = twin.quotes();
             let [q1, q2] = quotes[..] else {
@@ -818,7 +938,7 @@ mod acceptance {
             );
             let sent = world.passes("the effect once the load answers");
             assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
-            let answer = world.passes("the model call once the load answers");
+            let answer = world.answered("the model call once the load answers");
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
         }
 
@@ -841,7 +961,7 @@ mod acceptance {
             );
             let row = world.rig.observer().get(&Key::Wait(id)).unwrap();
             assert!(row.is_none(), "the failed step stored no wait");
-            let answer = world.passes("a model call beside an id that no row holds");
+            let answer = world.answered("a model call beside an id that no row holds");
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
 
             let event = world.rig.take_in(arrival("another goal"));
@@ -859,7 +979,7 @@ mod acceptance {
             );
             world.rig.put(Record::Wait(foreign));
             assert_eq!(world.rig.wait(id).state, WaitState::Open);
-            let answer = world.passes("a model call beside another task's wait under the id");
+            let answer = world.answered("a model call beside another task's wait under the id");
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
             let sent = world.passes("an effect behind both calls");
             assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
@@ -946,7 +1066,7 @@ mod acceptance {
             );
             world.rig.put(Record::Wait(own));
             assert_eq!(world.rig.wait(id).state, WaitState::Open);
-            let answer = world.passes("a model call beside a wait that the run did not store");
+            let answer = world.answered("a model call beside a wait that the run did not store");
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
             let sent = world.passes("an effect behind that call");
             assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
