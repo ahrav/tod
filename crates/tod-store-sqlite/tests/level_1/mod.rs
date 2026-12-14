@@ -136,3 +136,13 @@ pub fn form_level(connection: &Connection) -> i64 {
         .query_row("SELECT form_level FROM meta", [], |row| row.get(0))
         .expect("read the form level")
 }
+
+pub fn meta(connection: &Connection) -> [i64; 4] {
+    connection
+        .query_row(
+            "SELECT id, layout, form_level, clock_mark FROM meta",
+            [],
+            |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+        )
+        .expect("read the meta row")
+}

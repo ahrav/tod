@@ -1,7 +1,10 @@
 #[path = "acceptance/harness.rs"]
 mod harness;
+mod level_1;
 #[path = "acceptance/quarantine.rs"]
 mod quarantine;
+#[path = "acceptance/raise.rs"]
+mod raise;
 #[path = "acceptance/restart.rs"]
 mod restart;
 mod scratch;
@@ -434,6 +437,13 @@ mod acceptance {
             #[test]
             fn kills_at_three_sites() {
                 crate::steps::case();
+            }
+        }
+
+        mod raise_at_open_is_whole_after_a_kill {
+            #[test]
+            fn kills_at_three_sites() {
+                crate::raise::case();
             }
         }
     }
