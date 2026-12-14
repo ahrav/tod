@@ -435,7 +435,12 @@ impl Run {
 
     #[cfg(test)]
     pub(crate) fn liveness_bound(&self) -> u32 {
-        self.core().intake_cost.bound(self.planned_bound)
+        self.phase_bound(&self.core())
+    }
+
+    fn phase_bound(&self, core: &Core) -> u32 {
+        let tasked = !self.expected.tasks.is_empty();
+        core.intake_cost.bound(self.planned_bound, tasked)
     }
 
     pub(crate) fn in_liveness(&self) -> bool {
@@ -470,12 +475,17 @@ impl Run {
         let detail = if core.spent[0].saturating_add(core.spent[1]) >= RUN_BOUND {
             format!("the run reached its cap of {RUN_BOUND} port calls across both phases")
         } else if core.phase == Phase::Liveness
-            && core.spent[1].saturating_add(core.silent[1])
-                >= core.intake_cost.bound(self.planned_bound)
+            && core.spent[1].saturating_add(core.silent[1]) >= self.phase_bound(&core)
         {
+            let (bound, intake) = (self.phase_bound(&core), core.intake_cost.calls());
+            let terms = if self.expected.tasks.is_empty() || intake == 0 {
+                String::new()
+            } else {
+                let planned = self.planned_bound;
+                format!(" {planned} planned and {intake} for the intake of its arrivals,")
+            };
             format!(
-                "the liveness phase reached its bound of {} port calls, where a role step that acted with no port call counts one",
-                core.intake_cost.bound(self.planned_bound)
+                "the liveness phase reached its bound of {bound} port calls,{terms} where a role step that acted with no port call counts one"
             )
         } else {
             return false;
@@ -659,7 +669,7 @@ impl Run {
                 continue;
             }
             let arrival = (push.content)(&view);
-            let starts_wave = (self.expected.tasks.is_empty() && self.in_liveness()).then(|| {
+            let starts_wave = self.in_liveness().then(|| {
                 let source = &self.world.fixture().sources[push.source].source;
                 self.unacked(source) == 0
             });
@@ -1085,15 +1095,13 @@ impl Run {
     /// Ends the fault phase: the plan stops every fault, each slot takes the liveness phase, and each crashed
     /// slot is refilled.
     pub(crate) fn stop_faults(&self) {
-        if self.expected.tasks.is_empty() {
-            for plan in &self.world.fixture().sources {
-                let arrivals = self.unacked(&plan.source);
-                if arrivals > 0 {
-                    self.core().intake_cost.add(arrivals, true);
-                } else if self.world.needs_pump(&plan.source) {
-                    // A caught-up source with a stored read failure takes one empty chunk.
-                    self.core().intake_cost.add(0, true);
-                }
+        for plan in &self.world.fixture().sources {
+            let arrivals = self.unacked(&plan.source);
+            if arrivals > 0 {
+                self.core().intake_cost.add(arrivals, true);
+            } else if self.world.needs_pump(&plan.source) {
+                // A caught-up source with a stored read failure takes one empty chunk.
+                self.core().intake_cost.add(0, true);
             }
         }
         let refills = {
