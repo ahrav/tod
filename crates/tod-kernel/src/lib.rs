@@ -2,7 +2,8 @@
 //!
 //! A verb reads what it needs through the record store, plans a transaction from those reads, and commits it.
 //! `intake` commits each chunk and each failed read, `cancel_task` commits the task and then its waits in
-//! batches, and `dispatch` commits its mark before the destination call and the outcome after it; an error in
+//! batches, `read` commits the facts its served record owes the reader's task row before it returns the record,
+//! and `dispatch` commits its mark before the destination call and the outcome after it; an error in
 //! one phase keeps the commits of the phases before it. `commit_step` and `register_wait` recheck each wait
 //! their first commit stored as `Open`. If the recheck read or settling commit fails, the call answers from
 //! what its first commit stored, and the host's poll settles the wait. On `Conflict`, or where the rows a verb
@@ -73,11 +74,9 @@ pub enum KernelError {
     /// the same check over the same rows. An operation id derives from its destination and its task's
     /// compartment. Planning a replacement of an `Intended` operation, through `request_effect` or a continuing
     /// or parking step, returns it after the `OutOfRange` check where exactly one of the request and the stored
-    /// operation names `owner`, or both name `owner` and the stored compartment differs from the task's.
+    /// operation names `owner`.
     /// Planning a new or replacement intent to `owner` then returns it where the compartment of the task's own
-    /// scope row differs from the task's. `dispatch` of an `Intended` or `Dispatched` operation to `owner`
-    /// returns it after the publish check and before the payload read where the operation's compartment differs
-    /// from its task's.
+    /// scope row differs from the task's.
     Unavailable,
     /// The record a call names is absent from the store. Planning a new or replacement intent to `owner`,
     /// through `request_effect` or a continuing or parking step, also returns it with the key of the leased
@@ -94,7 +93,7 @@ pub enum KernelError {
     /// An event a step marks handled is not bound to the lease's task, an operation belongs to another task, a
     /// completion and its wait belong to different tasks, or a registration names another task's wait.
     WrongTask,
-    /// A completion event lacks the wait's correlation id.
+    /// A completion event lacks the wait's correlation id, or stands in a compartment other than the wait's.
     NotCorrelated,
     /// The blob store holds no bytes for the payload hash an operation names.
     PayloadMissing,
@@ -106,10 +105,10 @@ pub enum KernelError {
     /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, a lease
     /// expiry leaves no later store time, or an operation's store version leaves too few versions for
     /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
-    /// its state-only answers and its publish check, which come first. For an operation to `owner` alone, the
-    /// payload's load comes before the versions too, so an absent or unreadable payload answers
-    /// `PayloadMissing` or `Unavailable` in place of `OutOfRange`; every other destination keeps this order. A
-    /// payload replacement of an `Intended` operation that would leave fewer than three is refused the same way.
+    /// its state-only answers and its admission, which come first. A payload replacement of an `Intended`
+    /// operation that would leave fewer than three is refused the same way.
+    /// For sends to `owner`, `dispatch` resolves state-only answers and admission before loading the payload,
+    /// then checks versions.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,
@@ -130,7 +129,7 @@ pub enum DenialKind {
 #[non_exhaustive]
 pub enum CheckStage {
     /// Each operation of the task, and the stored operation of each effect the finishing step names, loaded by
-    /// its derived id, is `Confirmed`.
+    /// its derived id, is `Confirmed` and stands in the task's compartment.
     Evidence,
     /// A task that serves the goal passes. For a task that serves a finding, the scope chain resolves, and each
     /// owner `judges` link to the finding whose compartment every scope of the chain can read holds exactly one
@@ -387,12 +386,15 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::ports::record_store::{RecordKind, RecordStore};
+    use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
-    use tod_core::records::{FencingToken, Key, ScopeId, Statement, TaskId, Timestamp, WorkerId};
+    use tod_core::records::{
+        CompartmentId, ContentHash, FencingToken, Key, ScopeId, Serves, Statement, Task, TaskId,
+        Timestamp, WorkerId,
+    };
     use tod_core::verbs::{ChangeRequest, Lease, Question, ToolRequest};
 
-    use super::{Kernel, KernelError};
+    use super::{DenialKind, Kernel, KernelError};
 
     fn assert_store_empty(ports: &InMemoryPorts) {
         let store = ports.record_store();
@@ -446,7 +448,8 @@ mod tests {
         let kernel = kernel_over(&ports, at);
         let task = TaskId::mint(at, 2).expect("a time inside the 48-bit range");
         let lease = Lease::new(task, FencingToken::INITIAL, at);
-        let target = Key::Scope(ScopeId::mint(at, 3).expect("a time inside the 48-bit range"));
+        let scope = ScopeId::mint(at, 3).expect("a time inside the 48-bit range");
+        let target = Key::Scope(scope);
         let request = ChangeRequest::new(target.clone(), b"widen the scope".to_vec());
         assert_eq!(
             (&request.target, &request.payload[..]),
@@ -454,8 +457,43 @@ mod tests {
         );
         assert_eq!(
             kernel.propose_change(&lease, request),
-            Err(KernelError::NotBuilt)
+            Err(KernelError::NotFound(Key::Task(task)))
         );
         assert_store_empty(&ports);
+
+        let home = CompartmentId::of(scope);
+        let stored = Task::new(task, Serves::Goal, scope, home, at);
+        let store = ports.record_store();
+        let put = Transaction::new().put(Record::Task(stored), Expect::Absent);
+        assert_eq!(store.commit(put), Ok(()));
+        let lease = kernel.claim(task).expect("a stored pending task");
+        assert!(
+            store.now().is_ok_and(|now| now <= lease.expires_at),
+            "the claim's lease is live"
+        );
+        let held = || {
+            (
+                RecordKind::ALL.map(|kind| store.scan(kind)),
+                store.commits(),
+            )
+        };
+        let before = held();
+        let request = ChangeRequest::new(target, b"widen the scope".to_vec());
+        assert_eq!(
+            kernel.propose_change(&lease, request),
+            Err(KernelError::Denied(DenialKind::Oversight)),
+            "a stored task under a live lease meets the proposal's refusal"
+        );
+        assert_eq!(
+            held(),
+            before,
+            "the refusal leaves each row at its version and commits nothing"
+        );
+        let payload = ContentHash::of(b"widen the scope");
+        assert_eq!(
+            ports.ports().blob_store.get(home, &payload),
+            Ok(None),
+            "the refused payload is absent from the task's compartment"
+        );
     }
 }

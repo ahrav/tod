@@ -58,7 +58,11 @@ task. An operation's id derives from its destination and its compartment, so a s
 id with another destination or another compartment is one that no verb writes. Where the stored row and the
 request stand on two sides of `owner`, or an owner row's compartment differs from the task's, the replacement
 returns `Unavailable` before this call puts its payload, since the wrap or the put would follow one side and the
-send the other; the answer repeats on each call that reaches this check over the same rows.
+send the other; the answer repeats on each call that reaches this check over the same rows. Since ticket 63's
+gate, the row load that both verbs share answers `WrongTask` for a stored operation of another compartment ahead
+of this function (`63-a-stored-operation-of-another-compartment-takes-no-intent-an.md`), so through the verbs an
+owner row of another compartment answers `WrongTask`, and this function's comparison of the two compartments
+stands behind that answer.
 `61-the-publisher-s-rules-one-write-across-holders-unknown-as-a.md` left out a refusal inside `plan_effect`
 because both callers load the row by the id they derive; this check judges the row's destination and compartment
 fields under that id, which since this rule decide the payload's form and its place. A replacement where neither
@@ -87,9 +91,12 @@ and every other field of theirs and every other destination's row are listed as 
 The view withholds the digest alone,
 as the decision panel's dissenting seat measured: the operation's envelope, with the scope row's name in clear,
 stays in the blob store of the task's compartment, and its send goes on. The intent's check compares the two
-compartment fields and walks no chain. The kind is `Unavailable` because the mark answers it for an owner
-operation whose compartment differs from its task's, and the intent for a stored owner row of another
-compartment, so one kind names every compartment mismatch on the path to `owner`. The limit: the answer repeats
+compartment fields and walks no chain. The kind was taken as `Unavailable` because this branch's mark then
+answered it for an owner operation whose compartment differs from its task's, and the intent for a stored owner
+row of another compartment. Ticket 63's gate, which landed first, answers `WrongTask` for an operation row of
+another compartment at the mark and at the intent, ahead of both, so `Unavailable` names the mismatch of a task
+and its scope row and `WrongTask` that of an operation row and its task; one kind for both stands on the
+kernel's follow-up list. The limit: the answer repeats
 on each call that reaches this check over the same rows, since no verb moves a task or a scope row to another
 compartment, and a caller that retries `Unavailable` retries it. Weighed: `Denied(Read)`, the gate's kind, which
 a caller does not retry; the check compares two fields and judges no read set, so a task whose chain reads both
@@ -105,7 +112,9 @@ the leased task's id and its scope id to be the `scope` of that task's stored ro
 nothing and neither decodes nor judges the body. A failure returns `Denied(DenialKind::Publish)` through the
 publish denial's own confirmation: the answer stands where the rows the pass read still hold their versions, and
 else the pass runs again. Nothing is written, looked up or sent, for a first send and for a send again. The
-bytes handed to the destination are the bytes the check loaded.
+bytes handed to the destination are the bytes the check loaded. With ticket 63's gate the publish check is the
+gate's admission (`63-allow-block-and-defer-at-dispatch.md`): a block and a defer both answer `Denied(Publish)`
+through that confirmation and load no payload, and the header check stands behind an allowed send.
 
 **The confirmation of a send again.** A send again confirms that the rows the pass read (the task's, the
 operation's and each scope's of the chain) still hold their versions behind the payload's load and the header
@@ -124,8 +133,10 @@ commit read no payload and stay as they were. These two orders change, for `owne
 `11-a-send-mark-takes-three-store-versions-of-its-operation.md` records, including where `OutOfRange` stands, and
 the lookup of a send again ahead of its mark and the confirmation of a held write that
 `61-the-publisher-s-rules-one-write-across-holders-unknown-as-a.md` records; every other destination keeps the
-order of the 11 entry, which the code holds. At the mark, an owner operation whose compartment differs from its
-task's answers `Unavailable` after the publish check and before any payload is read. The header check adds a cause behind the `Denied(Publish)` of `7-six-asserted-refusals-and-notbuilt.md`.
+order of the 11 entry, which the code holds. At the mark, an operation whose compartment differs from its
+task's answers the gate's `WrongTask` where another task's operation answers, for `owner` as for every
+destination (`63-two-facts-on-a-task-record-what-it-took-in-and-read-and-read.md`); this ticket's own
+`Unavailable` for that row, which stood behind the publish check, left the mark where the two tickets met. The header check adds a cause behind the `Denied(Publish)` of `7-six-asserted-refusals-and-notbuilt.md`.
 
 **The reply.** A reply binds to a task when its stored event names that task: `bind` returns the task an event
 names after one read of the event's row, with no commit and no read of a task row, and the kernel's ports hold

@@ -2459,7 +2459,7 @@ mod owner_controls {
         let foreign = CompartmentId::of(seeded_scope(&rig, stream.draw()));
         let blobs = rig.ports.ports().blob_store;
         let label = name.as_str().as_bytes();
-        let unavailable = KernelError::Unavailable;
+        let wrong_task = KernelError::WrongTask;
         let kind = kind_of(&mut stream, "moved");
         let first = body_of(&mut stream, "first");
         let id = intent_of(&rig, &task, &lease, kind.clone(), owner(), &first);
@@ -2477,7 +2477,7 @@ mod owner_controls {
             rig.observer(),
             store.records(),
             &rig.destination,
-            unavailable.clone(),
+            wrong_task.clone(),
             ask,
         );
         let step = || stepped(&rig, &lease, request());
@@ -2485,7 +2485,7 @@ mod owner_controls {
             rig.observer(),
             store.records(),
             &rig.destination,
-            unavailable.clone(),
+            wrong_task.clone(),
             step,
         );
         let rule = "a replacement refused under a chain that grants owner reads no scope row and puts no bytes";
@@ -2503,7 +2503,7 @@ mod owner_controls {
             rig.observer(),
             store.records(),
             &rig.destination,
-            unavailable.clone(),
+            wrong_task.clone(),
             ask,
         );
         let step = || stepped(&rig, &lease, request());
@@ -2511,7 +2511,7 @@ mod owner_controls {
             rig.observer(),
             store.records(),
             &rig.destination,
-            unavailable.clone(),
+            wrong_task.clone(),
             step,
         );
         let rule = "a refused replacement reads no scope row";
@@ -2551,21 +2551,20 @@ mod owner_controls {
         amend_operation(&rig, tracked, |operation| operation.compartment = foreign);
         let reworded = body_of(&mut stream, "reworded");
         let rule =
-            "a tracker row of another compartment than its task's takes its replacement (C3)";
+            "a tracker row of another compartment than its task's takes no replacement either (C3)";
         eprintln!("rule: {rule}; row: {tracked:?} in {foreign:?}");
         let reads = scope_reads();
         let request = EffectRequest::new(elsewhere, tracker(), reworded.clone());
         assert_eq!(
             rig.kernel.request_effect(&lease, request),
-            Ok(tracked),
+            Err(wrong_task.clone()),
             "{rule}"
         );
         let stored = rig.operation(tracked);
         let seen = (stored.compartment, stored.payload_hash, scope_reads());
-        let kept = (foreign, ContentHash::of(&reworded), reads);
-        let fields = "its compartment, the hash of the run's bytes and the scope row's reads";
+        let kept = (foreign, ContentHash::of(&first), reads);
+        let fields = "its compartment, the hash of its first bytes and the scope row's reads";
         assert_eq!(seen, kept, "{rule}: {fields}, {tracked:?}");
-        let denied = KernelError::Denied(DenialKind::Publish);
         let control = by_hand(task.id, task.scope, label, b"deploy finished");
         for state in [OperationState::Intended, OperationState::Dispatched] {
             for present in [true, false] {
@@ -2599,16 +2598,16 @@ mod owner_controls {
                 };
                 amend_scope(&rig, rig.scope, |scope| scope.authority = ungranted.clone());
                 eprintln!(
-                    "rule: the chain's denial answers ahead of an owner row's compartment (A9); \
+                    "rule: an owner row's compartment answers ahead of the chain's denial (A9); \
                      row: the chain grants tracker alone, {row}"
                 );
-                refuse(denied.clone());
+                refuse(wrong_task.clone());
                 grant(&rig, &[rig.scope], &owner());
                 eprintln!(
                     "rule: an owner row of another compartment than its task's passes no mark (L-3); \
                      row: {row}"
                 );
-                refuse(unavailable.clone());
+                refuse(wrong_task.clone());
                 let unread = scope_row(&rig, rig.scope).authority;
                 amend_scope(&rig, rig.scope, |scope| {
                     scope.authority = unread.clone().with_read(foreign);
@@ -2621,7 +2620,7 @@ mod owner_controls {
                     "rule: an owner row of another compartment than its task's passes no mark (L-3); \
                      row: {row}, in {foreign:?}, which the chain reads"
                 );
-                refuse(unavailable.clone());
+                refuse(wrong_task.clone());
                 amend_scope(&rig, rig.scope, |scope| scope.authority = unread);
                 amend_operation(&rig, id, |operation| {
                     let own = (task.compartment, ContentHash::of(&control));
@@ -3238,7 +3237,7 @@ mod owner_controls {
         let foreign = CompartmentId::of(seeded_scope(&rig, stream.draw()));
         amend_operation(&rig, to_owner, |operation| operation.compartment = foreign);
         let row = "an owner row of another compartment than its task's";
-        refuse(row, KernelError::Unavailable, to_owner);
+        refuse(row, KernelError::WrongTask, to_owner);
         amend_operation(&rig, to_owner, |operation| {
             operation.compartment = task.compartment
         });

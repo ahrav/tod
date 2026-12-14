@@ -14,7 +14,7 @@ mod rig;
 mod seed;
 mod store;
 
-pub use blobs::Counted;
+pub use blobs::{BlobLog, Counted};
 pub use destination::{Call, Scripted};
 pub use refusal::{Handoff, assert_refused, assert_refused_after_hook, snapshot};
 pub use rig::{
