@@ -2840,7 +2840,9 @@ mod acceptance {
             // Hooks run last first, so the renewal runs at the look's commit.
             hooked.before_commit(move || {
                 clock.set(Timestamp::from_millis(START + 1));
-                *grant.lock().unwrap() = Some(peer.renew(&held));
+                let renewed = peer.renew(&held);
+                let row = clock.get(&Key::Task(held.task)).unwrap();
+                *grant.lock().unwrap() = Some((renewed, row));
             });
             let guards = Arc::new(Mutex::new(vec![]));
             let kept = guards.clone();
@@ -2869,9 +2871,10 @@ mod acceptance {
             };
             assert_eq!(hooked.ran().before_commit, 2, "{key}: both hooks ran");
             let renewal = renewal.lock().unwrap().take();
-            let renewed = renewal
-                .unwrap_or_else(|| panic!("{key}: the renewal hook ran"))
-                .unwrap_or_else(|error| panic!("{key}: the peer's renewal: {error:?}"));
+            let (renewed, renewal_row) =
+                renewal.unwrap_or_else(|| panic!("{key}: the renewal hook ran"));
+            let renewed =
+                renewed.unwrap_or_else(|error| panic!("{key}: the peer's renewal: {error:?}"));
             assert_eq!(renewed.token, lease.token, "{key}: the renewal's token");
             assert!(
                 renewed.expires_at > lease.expires_at,
@@ -2911,6 +2914,30 @@ mod acceptance {
                 (row.state, row.woken),
                 (TaskState::Running, true),
                 "{key}: the look set the bit of the running task"
+            );
+            let renewal_row = renewal_row.unwrap_or_else(|| panic!("{key}: the renewal's row"));
+            let at_renewal = renewal_row.version();
+            let Record::Task(as_renewed) = renewal_row.into_record() else {
+                panic!("{key}: a task under the task's key")
+            };
+            assert_eq!(
+                (as_renewed.lease_expires_at, as_renewed.woken),
+                (Some(renewed.expires_at), false),
+                "{key}: the renewal's own row holds the moved expiry and a clear bit"
+            );
+            let set = Task {
+                woken: true,
+                ..as_renewed
+            };
+            let put = (set.clone(), Expect::Version(at_renewal));
+            assert!(
+                matches!(&applied[..], [_, (_, puts)] if *puts == [put.clone()]),
+                "{key}: the look puts the renewal's own row with the bit set, under the renewal's version: {applied:?}, want {put:?}"
+            );
+            assert_eq!(
+                (row, version),
+                (set, at_renewal + 1),
+                "{key}: the stored task is the renewal's own row with the bit set"
             );
         }
 
