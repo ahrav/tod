@@ -88,6 +88,12 @@ mod acceptance {
             end: EndCause,
         }
 
+        struct Arm {
+            run: usize,
+            launch: Launch,
+            fresh_host: bool,
+        }
+
         impl Seen {
             /// Each relayed request counts as one answer; parking or finishing counts as one more.
             fn answers(self) -> u64 {
@@ -98,18 +104,19 @@ mod acceptance {
 
         /// `play` drives `wired` until every task is `Done` and returns runs in completion order. Where `arm`
         /// names run `r` and a launch, the runner starts run `r` under that launch and every later run under
-        /// `plain`.
-        fn play(wired: &mut Wired, arm: Option<(usize, Launch)>, plain: &Launch) -> Vec<Seen> {
+        /// `plain`. After the armed run ends, `Wired::renew` replaces the worker and its adapter if
+        /// `arm.fresh_host` is true.
+        fn play(wired: &mut Wired, arm: Option<Arm>, plain: &Launch) -> Vec<Seen> {
             let mut runs = Vec::new();
             let mut relayed = 0;
             wired.drive(|wired, did| {
                 let started = runs.len();
                 match did {
                     PassKind::Claimed => {
-                        if let Some((run, armed)) = &arm
-                            && *run == started
+                        if let Some(arm) = &arm
+                            && arm.run == started
                         {
-                            wired.runner.set_launch(armed.clone());
+                            wired.runner.set_launch(arm.launch.clone());
                         }
                     }
                     PassKind::Started => {
@@ -125,10 +132,13 @@ mod acceptance {
                             }
                             EndCause::Finished => wired.world.mark_done(),
                             EndCause::PeerGone | EndCause::AnswerFailed
-                                if arm.as_ref().is_some_and(|(run, _)| *run == started) =>
+                                if arm.as_ref().is_some_and(|arm| arm.run == started) =>
                             {
                                 let task = wired.current.expect("a claimed task");
                                 wired.world.expire(task);
+                                if arm.as_ref().is_some_and(|arm| arm.fresh_host) {
+                                    wired.renew(plain.clone());
+                                }
                             }
                             other => panic!("run {started} of the sweep ended {other:?}"),
                         }
@@ -190,63 +200,98 @@ mod acceptance {
             let mut most = unarmed.starts;
             let planned: u64 = runs.iter().map(|run| run.answers() + 1).sum();
             let (mut reached, mut healed) = (0_u64, 0_u64);
+            let (mut fresh_sites, mut fresh_healed) = (0_u64, 0_u64);
             let mut missed = Vec::new();
             for (at, unarmed_run) in runs.iter().enumerate() {
                 for site in 0..=unarmed_run.answers() {
-                    let mut wired = Wired::new(World::new(seed, &labels), plain.clone());
-                    let armed = launch(SWEEP, &world::kill_role(site), seed);
-                    let played = AssertUnwindSafe(|| play(&mut wired, Some((at, armed)), &plain));
-                    let seen = std::panic::catch_unwind(played)
-                        .unwrap_or_else(|_| panic!("run {at} site {site} did not finish"));
-                    starts += wired.starts;
-                    most = most.max(wired.starts);
-                    assert_eq!(
-                        seen[..at],
-                        runs[..at],
-                        "the runs before the armed run {at} play as unarmed"
-                    );
-                    let armed = seen[at];
-                    let fired = if site < unarmed_run.answers() {
-                        armed
-                            == Seen {
-                                relayed: site,
-                                end: EndCause::PeerGone,
+                    let kills = site < unarmed_run.answers();
+                    for fresh_host in [false, true] {
+                        if fresh_host && !kills {
+                            continue;
+                        }
+                        let mut wired = Wired::new(World::new(seed, &labels), plain.clone());
+                        let arm = Arm {
+                            run: at,
+                            launch: launch(SWEEP, &world::kill_role(site), seed),
+                            fresh_host,
+                        };
+                        let played = AssertUnwindSafe(|| play(&mut wired, Some(arm), &plain));
+                        let seen = std::panic::catch_unwind(played).unwrap_or_else(|_| {
+                            panic!("run {at} site {site} did not finish, fresh host {fresh_host}")
+                        });
+                        starts += wired.starts;
+                        most = most.max(wired.starts);
+                        assert_eq!(
+                            seen[..at],
+                            runs[..at],
+                            "the runs before the armed run {at} play as unarmed"
+                        );
+                        let armed = seen[at];
+                        let fired = if kills {
+                            armed
+                                == Seen {
+                                    relayed: site,
+                                    end: EndCause::PeerGone,
+                                }
+                        } else {
+                            armed == *unarmed_run
+                        };
+                        let later = &seen[at + 1..];
+                        let finished = later
+                            .last()
+                            .is_some_and(|run| run.end == EndCause::Finished);
+                        let succeeded = finished && wired.starts == seen.len() as u64;
+                        let holders = &wired.holders;
+                        let moved = holders.get(at + 1).is_some_and(|next| *next != holders[at]);
+                        if fresh_host {
+                            fresh_sites += 1;
+                            if fired && recovered(&wired.world) && succeeded && moved {
+                                fresh_healed += 1;
+                            } else {
+                                missed.push(format!(
+                                    "run {at} site {site} under a fresh worker and adapter: ended \
+                                     {armed:?}, {later:?} behind it, lease holders {holders:?}"
+                                ));
                             }
-                    } else {
-                        armed == *unarmed_run
-                    };
-                    if fired {
-                        reached += 1;
-                    } else {
-                        missed.push(format!("run {at} site {site} ended {armed:?}"));
-                    }
-                    let later = &seen[at + 1..];
-                    let finished = later
-                        .last()
-                        .is_some_and(|run| run.end == EndCause::Finished);
-                    let succeeded = finished && wired.starts == seen.len() as u64;
-                    if !recovered(&wired.world) {
-                        missed.push(format!("run {at} site {site} did not recover"));
-                    } else if site < unarmed_run.answers() && !succeeded {
-                        missed.push(format!(
-                            "run {at} site {site}: no run started behind the killed one finished the task: \
-                             {later:?} behind it, {} runs started",
-                            wired.starts
-                        ));
-                    } else {
-                        healed += 1;
+                            continue;
+                        }
+                        assert!(
+                            !moved,
+                            "one worker holds the lease of each run: {holders:?}"
+                        );
+                        if fired {
+                            reached += 1;
+                        } else {
+                            missed.push(format!("run {at} site {site} ended {armed:?}"));
+                        }
+                        if !recovered(&wired.world) {
+                            missed.push(format!("run {at} site {site} did not recover"));
+                        } else if kills && !succeeded {
+                            missed.push(format!(
+                                "run {at} site {site}: no run started behind the killed one finished the \
+                                 task: {later:?} behind it, {} runs started",
+                                wired.starts
+                            ));
+                        } else {
+                            healed += 1;
+                        }
                     }
                 }
             }
             let (directed, leg_starts) = directed_leg(seed, &labels, &plain);
             starts += leg_starts;
             eprintln!(
-                "tod-wired-sweep {{\"seed\":{seed},\"planned\":{planned},\"reached\":{reached},\"recovered\":{healed},\"child_starts\":{starts},\"most_in_one_world\":{most},\"directed_end\":\"{directed:?}\"}}"
+                "tod-wired-sweep {{\"seed\":{seed},\"planned\":{planned},\"reached\":{reached},\"recovered\":{healed},\"child_starts\":{starts},\"most_in_one_world\":{most},\"directed_end\":\"{directed:?}\",\"fresh_host_sites\":{fresh_sites},\"fresh_host_recovered\":{fresh_healed}}}"
             );
             assert_eq!(
                 (reached, healed),
                 (planned, planned),
                 "the sites planned, reached and recovered are equal: {missed:?}"
+            );
+            assert_eq!(
+                (fresh_sites, fresh_healed),
+                (planned - runs.len() as u64, planned - runs.len() as u64),
+                "each site that kills the peer recovers under a fresh worker and adapter: {missed:?}"
             );
         }
 

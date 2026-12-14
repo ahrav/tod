@@ -979,6 +979,7 @@ pub struct Wired {
     tokens: BTreeMap<TaskId, tod_core::records::FencingToken>,
     /// The count of runs the runner accepted.
     pub starts: u64,
+    pub holders: Vec<Option<WorkerId>>,
 }
 
 /// A world fails its case once its runs pass this many for each wake of each task.
@@ -1021,7 +1022,18 @@ impl Wired {
             current: None,
             tokens,
             starts: 0,
+            holders: Vec::new(),
         }
+    }
+
+    pub fn renew(&mut self, launch: tod_runner_child::Launch) {
+        let runner = Arc::new(ChildRunner::new(launch));
+        let sources = vec![self.world.source.clone()];
+        let worker = Worker::new(self.world.host_ports(), runner.clone(), sources, limits())
+            .expect("a worker")
+            .with_model(self.world.policy.clone(), Cost::from_billionths(0));
+        drop(std::mem::replace(&mut self.worker, worker));
+        drop(std::mem::replace(&mut self.runner, runner));
     }
 
     /// One pass of the worker, tallied.
@@ -1039,6 +1051,8 @@ impl Wired {
             }
             PassKind::Started => {
                 self.starts += 1;
+                let holder = self.current.map(|task| self.world.task(task).lease_holder);
+                self.holders.push(holder.flatten());
                 let bound = RUNS_PER_WAKE
                     * self.world.tasks.len() as u64
                     * u64::from(self.world.shape.wakes);
