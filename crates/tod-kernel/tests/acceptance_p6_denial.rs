@@ -92,6 +92,19 @@ impl Row {
         self.rig.put(Record::Scope(self.scope(index, grants)));
     }
 
+    /// If the observer finds `ScopeId::STORE` missing, `change_scope` uses `Scope::store(self.rig.at())` as the
+    /// initial scope.
+    fn change_scope(&self, id: ScopeId, change: impl FnOnce(&mut Scope)) {
+        let row = self.rig.observer().get(&Key::Scope(id)).unwrap();
+        let mut scope = match row.map(Versioned::into_record) {
+            Some(Record::Scope(scope)) => scope,
+            None if id == ScopeId::STORE => Scope::store(self.rig.at()),
+            other => panic!("{}: {other:?} under the key of scope {id:?}", self.at()),
+        };
+        change(&mut scope);
+        self.rig.put(Record::Scope(scope));
+    }
+
     /// A peer's one transaction that puts each of `records` under its stored version, through a handle of its
     /// own.
     fn peer(&self, records: Vec<Record>) -> Hook {
@@ -622,6 +635,89 @@ fn moved_row(row: &Row, stream: &mut Stream) {
     row.assert_read_across(rule, moves, starved, &asked, Ok(Some(want)));
 }
 
+/// Row 6: `Denial::Hold` stands ahead of every pause; `Denial::Paused` names `ScopeId::STORE` ahead of a broken
+/// chain and of a paused chain scope, and otherwise the first paused scope from the task's own.
+fn paused_row(row: &Row, stream: &mut Stream) {
+    let Names { asked, never, .. } = Names::draw(stream);
+    for index in 0..row.chain.len() {
+        row.put_scope(index, std::slice::from_ref(&asked));
+    }
+    let lease = row.task((false, false));
+    let id = row.intend(&lease, &asked);
+    let (own, root) = (row.chain[0], row.chain[row.chain.len() - 1]);
+    let ancestor = row.chain[row.ancestor(stream)];
+    let pause = |scope| row.change_scope(scope, |held| held.paused_at = Some(row.rig.at()));
+    let resume = |scope| row.change_scope(scope, |held| held.paused_at = None);
+    let paused = |scope| Some(Denial::Paused { scope });
+    let lacking = Denial::Publish {
+        scope: own,
+        allowed: vec![asked.clone()],
+    };
+    for scope in [own, ancestor, ScopeId::STORE] {
+        pause(scope);
+        row.assert_denied(&lease, id);
+        let rule = "a pause time names its scope for every destination";
+        row.assert_read(rule, lease.task, &asked, paused(scope));
+        row.assert_read(rule, lease.task, &never, paused(scope));
+        resume(scope);
+        let rule = "the resume restores the answers of the unpaused chain";
+        row.assert_read(rule, lease.task, &asked, None);
+        row.assert_read(rule, lease.task, &never, Some(lacking.clone()));
+    }
+
+    let start = row.store.gets().len();
+    let rule = "one read gets the task, the store's scope and each chain scope, then each again";
+    row.assert_read(rule, lease.task, &asked, None);
+    let keys = row.store.gets().split_off(start);
+    let chain = row.chain.iter().map(|&scope| Key::Scope(scope));
+    let pass: Vec<Key> = [Key::Task(lease.task), Key::Scope(ScopeId::STORE)]
+        .into_iter()
+        .chain(chain)
+        .collect();
+    let want = [pass.clone(), pass].concat();
+    let count = want.len();
+    assert_eq!(
+        keys,
+        want,
+        "{}: {rule}: {count} gets: the reading handle's gets were {keys:?}",
+        row.at()
+    );
+
+    pause(ancestor);
+    pause(own);
+    let rule = "the first paused scope from the task's own";
+    row.assert_read(rule, lease.task, &asked, paused(own));
+    pause(ScopeId::STORE);
+    let rule = "the store's pause ahead of the chain's";
+    row.assert_read(rule, lease.task, &asked, paused(ScopeId::STORE));
+    let held = row.plant((true, true));
+    let rule = "both facts hold every send, ahead of every pause";
+    row.assert_read(rule, held, &asked, Some(Denial::Hold));
+    row.change_scope(root, |scope| scope.parent = Some(ScopeId::STORE));
+    let rule = "the store's pause on a root whose parent is the store's scope";
+    row.assert_read(rule, lease.task, &never, paused(ScopeId::STORE));
+    resume(ScopeId::STORE);
+    row.assert_denied(&lease, id);
+    let rule =
+        "a walk that reaches the store's scope breaks the chain, whatever its scopes' pause times";
+    row.assert_read(rule, lease.task, &asked, Some(Denial::Chain));
+
+    row.change_scope(ScopeId::STORE, |scope| {
+        scope.authority = Authority::empty().with_publish(asked.clone())
+    });
+    let rule = "the store's row in another shape";
+    row.assert_answer(rule, lease.task, &asked, Err(KernelError::Unavailable));
+    row.assert_read(rule, held, &asked, Some(Denial::Hold));
+
+    row.change_scope(ScopeId::STORE, |scope| scope.authority = Authority::empty());
+    row.change_scope(root, |scope| scope.parent = None);
+    resume(own);
+    resume(ancestor);
+    let rule = "every pause resumed and the chain repaired";
+    row.assert_read(rule, lease.task, &asked, None);
+    row.assert_sent(rule, &lease, id, &asked);
+}
+
 mod acceptance {
     mod p6 {
         use super::super::*;
@@ -642,6 +738,8 @@ mod acceptance {
             hold_row(&row, &mut stream);
             let row = Row::deeper("5, a moved row", seed, &mut stream, DEEPER);
             moved_row(&row, &mut stream);
+            let row = Row::new("6, the pause", seed, &mut stream);
+            paused_row(&row, &mut stream);
         }
     }
 }

@@ -222,8 +222,13 @@ pub enum Denial {
         scope: ScopeId,
         allowed: Vec<DestinationId>,
     },
-    /// A scope of the task's chain is absent or ill-formed, or the walk meets a scope twice.
+    /// The kernel's `scope_chain` returned `None` for the task's scope: a scope of the chain is absent or
+    /// ill-formed, the chain returns to a scope it holds, or the walk reaches the store's own scope
+    /// [`ScopeId::STORE`].
     Chain,
+    /// `scope` has `paused_at` set: [`ScopeId::STORE`] where the store's scope row has it set, else the first scope
+    /// of the task's resolved chain, from the task's own scope toward the root, that has it set.
+    Paused { scope: ScopeId },
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
