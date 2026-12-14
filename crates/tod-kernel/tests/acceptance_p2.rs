@@ -28,7 +28,8 @@ mod acceptance {
         };
         use tod_core::ports::intake::{Arrival, Batch, Intake};
         use tod_core::ports::record_store::{
-            CommitError, Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+            CommitError, Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore,
+            Transaction, Versioned,
         };
         use tod_core::ports::wiring::InMemoryPorts;
         use tod_core::records::{
@@ -328,12 +329,21 @@ mod acceptance {
             }
 
             fn kernel_over(&self, store: Arc<dyn RecordStore>, draw: u128) -> Kernel {
+                self.worker_over(store, draw).0
+            }
+
+            fn worker_over(
+                &self,
+                store: Arc<dyn RecordStore>,
+                draw: u128,
+            ) -> (Kernel, InMemoryPorts) {
                 let worker = self.ports.worker();
                 worker.clock().set(self.ports.clock().now());
                 let mut ports = worker.ports();
                 ports.record_store = store;
                 ports.intake = self.intake.clone();
-                Kernel::new(ports, WorkerId::mint(self.now(), draw).unwrap())
+                let id = WorkerId::mint(self.now(), draw).unwrap();
+                (Kernel::new(ports, id), worker)
             }
 
             fn peer_put_of_cursor(&self, source: &SourceId) -> impl FnOnce() + Send + 'static {
@@ -1515,6 +1525,59 @@ mod acceptance {
             });
         }
 
+        /// If the worker's clock passes the last time an id holds behind the first chunk, `intake` returns `Ok`
+        /// with the first chunk's ids and end, and the next call returns `OutOfRange`.
+        #[test]
+        fn an_id_out_of_range_behind_a_committed_chunk() {
+            run("an_id_out_of_range_behind_a_committed_chunk", |stream| {
+                let (start, skew) = clocks(stream);
+                let keys = stream.keys("unminted", COMMIT + 1, 2 * COMMIT - 1);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                let ends = world.push_keys(&ci, &keys);
+                let (chunk_end, last) = (ends[COMMIT - 1], *ends.last().unwrap());
+                let store = world.hooked();
+                let (kernel, worker) = world.worker_over(store.clone(), 4);
+                let past = Timestamp::from_millis(1 << 48);
+                assert_eq!(EventId::mint(past, 0), None, "no id holds this time");
+                store.before_commit(move || worker.clock().set(past));
+                let first = kernel.intake(&ci, 2 * COMMIT).map(sorted);
+                let ahead = world.ids(&ci, &keys[..COMMIT]);
+                assert_eq!(first, Ok(IntakeOutcome::new(ahead, 0, chunk_end)));
+                assert_eq!(store.ran().before_commit, 1, "the clock moved");
+                assert_eq!(store.commit_attempts(), [Ok(())]);
+                let start_read = read_of(&ci, Position::START);
+                let calls = [start_read, ack_of(&ci, chunk_end), read_of(&ci, chunk_end)];
+                assert_eq!(world.intake.calls(), calls);
+                let events = world.events();
+                assert_eq!(events.len(), COMMIT);
+                assert_eq!(world.positions(&ci), [chunk_end; 2]);
+
+                world.intake.forget_calls();
+                let again = kernel.intake(&ci, 2 * COMMIT);
+                assert_eq!(again, Err(KernelError::OutOfRange));
+                assert_eq!(store.commit_attempts(), [Ok(())]);
+                assert_eq!(world.intake.calls(), [read_of(&ci, chunk_end)]);
+                assert_eq!(world.events(), events);
+                assert_eq!(world.positions(&ci), [chunk_end; 2]);
+
+                world.intake.forget_calls();
+                let other = world.hooked();
+                let rest = world.kernel_over(other.clone(), 5).intake(&ci, 2 * COMMIT);
+                let rest = rest.map(sorted);
+                let behind = world.ids(&ci, &keys[COMMIT..]);
+                assert_eq!(rest, Ok(IntakeOutcome::new(behind, 0, last)));
+                assert_eq!(other.commit_attempts(), [Ok(()), Ok(())]);
+                assert_eq!(world.intake.calls(), drained(&ci, chunk_end, last));
+                assert_eq!(world.positions(&ci), [last; 2]);
+                let named = named(&[&first, &again, &rest]);
+                assert_eq!(named, world.source_ids(&ci), "each id in one answer");
+                assert_eq!(world.events().len(), keys.len());
+            });
+        }
+
         /// If the second acknowledgement fails, `intake` returns `Ok` with both chunks' ids and the second chunk's
         /// end position.
         #[test]
@@ -1671,6 +1734,61 @@ mod acceptance {
             });
         }
 
+        /// When the commit that stores a failed read fails, `intake` returns `Contended` after `PLANS` cursor
+        /// conflicts or `Unavailable` on `CommitError::Unavailable`, and the cursor keeps its fields.
+        #[test]
+        fn a_failed_read_whose_storing_commit_fails() {
+            run("a_failed_read_whose_storing_commit_fails", |stream| {
+                let (start, skew) = clocks(stream);
+                let keys = stream.keys("unread", 1, COMMIT);
+                let kind = KINDS[stream.count(0, 2)];
+                let error = port_error(stream, kind, 1);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                let last = *world.push_keys(&ci, &keys).last().unwrap();
+                let before = world.cursor(&ci);
+                let store = world.hooked();
+                let kernel = world.kernel_over(store.clone(), 4);
+                for _ in 0..PLANS {
+                    store.before_commit(world.peer_put_of_cursor(&ci));
+                }
+                world.intake.fail_next_read(&ci, error.clone());
+                let contended = kernel.intake(&ci, 2 * COMMIT);
+                assert_eq!(contended, Err(KernelError::Contended));
+                assert_eq!(world.intake.faults(), 1, "the read failed");
+                assert_eq!(store.ran().before_commit, PLANS);
+                let conflict = Err(CommitError::Conflict(Key::SourceCursor(ci.clone())));
+                let mut attempts = vec![conflict; PLANS];
+                assert_eq!(store.commit_attempts(), attempts);
+                let failed_read = [read_of(&ci, Position::START)];
+                assert_eq!(world.intake.calls(), failed_read, "one read");
+                assert_eq!(world.cursor(&ci), before, "the failure is not stored");
+
+                world.intake.forget_calls();
+                store.records().kill_after(0);
+                world.intake.fail_next_read(&ci, error);
+                let unavailable = kernel.intake(&ci, 2 * COMMIT);
+                assert_eq!(unavailable, Err(KernelError::Unavailable));
+                assert_eq!(world.intake.faults(), 2, "the read failed again");
+                assert!(store.records().killed(), "the handle met the kill");
+                attempts.push(Err(CommitError::Unavailable));
+                assert_eq!(store.commit_attempts(), attempts);
+                assert_eq!(world.intake.calls(), failed_read, "one read");
+                assert_eq!(world.cursor(&ci), before, "the failure is not stored");
+                assert_eq!(world.events(), []);
+                assert_eq!(world.acked(&ci), Position::START);
+
+                world.intake.forget_calls();
+                let rest = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
+                assert_eq!(rest, Ok(IntakeOutcome::new(world.ids(&ci, &keys), 0, last)));
+                assert_eq!(world.intake.calls(), drained(&ci, Position::START, last));
+                let named = named(&[&contended, &unavailable, &rest]);
+                assert_eq!(named, world.source_ids(&ci), "each id in one answer");
+            });
+        }
+
         #[test]
         fn pending_events_lists_what_a_dropped_answer_stored() {
             run(
@@ -1728,6 +1846,90 @@ mod acceptance {
                     assert_eq!(reader.pending_events(&unknown), Err(missing));
                 },
             );
+        }
+
+        /// When a peer commits between two pages, `pending_events` lists each id pending through the call once, in
+        /// ascending order, through record-store reads alone. If a page read fails, `pending_events` returns
+        /// `Unavailable`.
+        #[test]
+        fn pending_events_pages_beside_a_peers_commits() {
+            run("pending_events_pages_beside_a_peers_commits", |stream| {
+                let (start, skew) = clocks(stream);
+                let page = PageLimit::MAX.get();
+                let keys = stream.keys("paged", page + 1, 2 * page);
+                let [early, late] = [start, start + skew + 1].map(|at| {
+                    let at = Timestamp::from_millis(at);
+                    EventId::mint(at, u128::from(stream.draw())).unwrap()
+                });
+                let handled = stream.count(0, keys.len() - 1);
+                let gap = stream.between(1, 1_000);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                world.push_keys(&ci, &keys);
+                let taken = world.kernel.intake(&ci, keys.len()).unwrap();
+                assert_eq!(taken.stored.len(), keys.len());
+                let stored = world.source_ids(&ci);
+                assert!(early < stored[0] && stored[keys.len() - 1] < late);
+                world.advance(gap);
+
+                // Between the read's first page and its second, a peer puts the cursor and stores two events of
+                // the source: `early` sorts ahead of the first page, and `late` behind every stored id.
+                let store = world.hooked();
+                let reader = world.kernel_over(store.clone(), 4);
+                let peer = world.ports.record_store().worker();
+                let moved = world.peer_put_of_cursor(&ci);
+                let events = [(early, "early"), (late, "late")].map(|(id, key)| {
+                    let delivery = DeliveryId::new(ci.clone(), DeliveryKey::new(key).unwrap());
+                    let kind = EventKind::new("build").unwrap();
+                    let hash = ContentHash::of(key.as_bytes());
+                    let (scope, compartment) = (world.scope, world.compartment);
+                    Event::new(id, delivery, kind, hash, scope, compartment, world.now())
+                });
+                store.after_read(move || {
+                    moved();
+                    let put = events.into_iter().fold(Transaction::new(), |put, event| {
+                        put.put(Record::Event(event), Expect::Absent)
+                    });
+                    assert_eq!(peer.commit(put), Ok(()));
+                });
+                let calls = world.intake.calls();
+                let listed = reader.pending_events(&ci);
+                assert_eq!(
+                    store.ran().after_read,
+                    1,
+                    "the peer committed inside the read"
+                );
+                let through = [stored.clone(), vec![late]].concat();
+                assert_eq!(
+                    listed,
+                    Ok(through),
+                    "each id pending through the call, once"
+                );
+
+                // A later read lists the event stored behind the first read's cursor, and a handled event leaves
+                // the list.
+                let mut event = world.event(stored[handled]);
+                event.status = EventStatus::Handled;
+                world.put(Record::Event(event));
+                let mut pending = [vec![early], stored.clone(), vec![late]].concat();
+                pending.retain(|id| *id != stored[handled]);
+                assert_eq!(reader.pending_events(&ci), Ok(pending));
+
+                let entry = IndexEntry::PendingSource(ci.clone());
+                let (faults, failing) = (store.clone(), entry.clone());
+                store.after_read(move || faults.fail_read_of(failing, PortErrorKind::Unavailable));
+                assert_eq!(reader.pending_events(&ci), Err(KernelError::Unavailable));
+                assert_eq!(
+                    store.ran().after_read,
+                    2,
+                    "the fault was queued behind a page"
+                );
+                assert_eq!(store.faults_at(), [(entry, PortErrorKind::Unavailable)]);
+                assert_eq!(store.commit_attempts(), [], "the reads commit nothing");
+                assert_eq!(world.intake.calls(), calls, "the reads call no source");
+            });
         }
     }
 }
