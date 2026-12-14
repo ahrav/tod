@@ -160,6 +160,16 @@ fn listing(dir: &Path) -> Vec<(std::ffi::OsString, Entry)> {
     entries
 }
 
+/// When `SqliteStore::open` rejects an engine file with a second link, each entry of `dir` retains its inode
+/// number and link count.
+fn identities(dir: &Path) -> Vec<(std::ffi::OsString, (u64, u64), Entry)> {
+    let numbered = |(name, entry): (std::ffi::OsString, Entry)| {
+        let found = fs::symlink_metadata(dir.join(&name)).expect("stat an entry");
+        (name, (found.ino(), found.nlink()), entry)
+    };
+    listing(dir).into_iter().map(numbered).collect()
+}
+
 fn store_alone(bytes: &[u8]) -> Vec<(std::ffi::OsString, Entry)> {
     vec![
         (".".into(), Entry::Directory(0o700)),
@@ -769,7 +779,7 @@ fn open_refuses_an_engine_file_with_a_second_link() {
         }
         let links = fs::metadata(&linked).expect("read the linked file").nlink();
         assert_eq!(links, names, "{name}: the fixture's count of links");
-        let before = listing(&dir);
+        let before = [&dir, &outside].map(|at| identities(at));
         let opened = SqliteStore::open(&dir, clock());
         let found = fs::read(&linked).expect("read the linked file");
         assert!(
@@ -778,7 +788,7 @@ fn open_refuses_an_engine_file_with_a_second_link() {
             found.len()
         );
         assert_eq!(opened.expect_err(name), OpenError::NotRegularFile, "{name}");
-        assert_eq!(listing(&dir), before, "{name}");
+        assert_eq!([&dir, &outside].map(|at| identities(at)), before, "{name}");
     }
     case.remove();
 }

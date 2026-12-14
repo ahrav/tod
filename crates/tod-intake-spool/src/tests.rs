@@ -3981,28 +3981,35 @@ fn open_refuses_a_log_that_is_no_regular_file_at_once() {
     case.remove();
 }
 
+/// An entry's name, its inode number, link count and mode, and its bytes.
+type Listed = (std::ffi::OsString, (u64, u64, u32), Vec<u8>);
+
+fn listing(dir: &Path) -> Vec<Listed> {
+    use std::os::unix::fs::MetadataExt;
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .expect("list the spool directory")
+        .map(|entry| {
+            let entry = entry.expect("an entry");
+            let kind = entry.file_type().expect("read an entry's type");
+            assert!(kind.is_file(), "{:?} is a regular file", entry.file_name());
+            let read = entry.metadata().expect("read an entry's metadata");
+            let bytes = std::fs::read(entry.path()).expect("read an entry");
+            let identity = (read.ino(), read.nlink(), read.mode());
+            (entry.file_name(), identity, bytes)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
 /// `open` refuses a spool whose log or index shares its inode with a file outside the spool's directory as
 /// `Failed { step: LOG, code: 0 }` before opening a directory handle or connection. The refusal keeps the linked
-/// file's bytes and each entry's name and bytes in the spool's directory. If the rollback journal has two hard
-/// links, or if a rollback journal with one hard link accompanies a log or index with two, `open` returns
-/// `Failed { step: "find the spool file without a rollback journal", code: 0 }`.
+/// file's bytes and each entry's name, inode number, link count, mode and bytes in the spool's directory. If the
+/// rollback journal has two hard links, or if a rollback journal with one hard link accompanies a log or index
+/// with two, `open` returns `Failed { step: "find the spool file without a rollback journal", code: 0 }`.
 #[test]
 fn open_refuses_a_log_or_an_index_with_a_second_link() {
     use std::os::unix::fs::MetadataExt;
-    let listing = |dir: &Path| {
-        let mut found: Vec<_> = std::fs::read_dir(dir)
-            .expect("list the spool directory")
-            .map(|entry| {
-                let entry = entry.expect("an entry");
-                let kind = entry.file_type().expect("read an entry's type");
-                assert!(kind.is_file(), "{:?} is a regular file", entry.file_name());
-                let bytes = std::fs::read(entry.path()).expect("read an entry");
-                (entry.file_name(), bytes)
-            })
-            .collect();
-        found.sort();
-        found
-    };
     let mut case = case("second-link");
     let log = "find the spool's log as a regular file";
     let journal = "find the spool file without a rollback journal";
@@ -4194,6 +4201,12 @@ fn open_refuses_a_second_link_made_behind_its_first_check() {
         let engine_file = super::sidecar(&dir.join(FILE_NAME), suffix);
         let link =
             || std::fs::hard_link(&linked, &engine_file).expect("link the engine file's name");
+        let planted = std::fs::metadata(&linked).expect("read the linked file");
+        let mut expected = listing(&dir);
+        let linked_name = engine_file.file_name().expect("the engine file's name");
+        let identity = (planted.ino(), 2, planted.mode());
+        expected.push((linked_name.to_owned(), identity, bytes.clone()));
+        expected.sort();
         let connections = std::cell::Cell::new(0);
         let entered = IntakeSpool::enter(
             &dir,
@@ -4227,6 +4240,11 @@ fn open_refuses_a_second_link_made_behind_its_first_check() {
             found == bytes,
             "{name}: the linked file changed, to {} bytes",
             found.len()
+        );
+        assert_eq!(
+            listing(&dir),
+            expected,
+            "{name}: the entries as they stood, with the callback's link"
         );
     }
     case.remove();
