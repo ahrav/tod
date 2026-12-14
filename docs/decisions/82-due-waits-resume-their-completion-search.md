@@ -65,10 +65,19 @@ review round on pull request 151). The decision panel ruled that the code stays 
   every pass, the wait stays `Open`, and a completion that sorts behind it on a source the worker does not list is not
   offered until the fault clears. One that sorts ahead of it is found and offered.
 
-Neither limit changes a stored row or offers a timeout: the wait stays `Open`, the event stays `Pending`, and the
-take-in counts nothing for them. Each state was measured on this code with its fault held for three take-ins and then
-lifted, the fault being a failed point read of the event or a contended bind: the first take-in behind the fault
-completed the wait by the deferred event and returned the parked task to `Pending`.
+Under the two faults that were measured, a failed point read of the event and a contended bind, neither limit changes a
+stored row or offers a timeout: the wait stays `Open`, the event stays `Pending`, and the take-in counts nothing for
+them. Each state was measured on this code with its fault held for three take-ins and then lifted: the first take-in
+behind the fault completed the wait by the deferred event and returned the parked task to `Pending`.
+
+A failed settlement counts its offer. The deferral of C5 also comes from a settlement refused `Contended` or
+`Unavailable`, which follows an offer on the event's source page, and the take-in counts that offer on every pass
+under the fault: `a_deferred_wait_releases_the_due_slot_while_its_offer_keeps_failing`, below, requires one offer a
+pass while the wait's row is unreadable. Where the event was unbound, the stand-alone bind ahead of the first such
+offer binds it to the wait's task, so that take-in changes the event's row and counts one bound event. The wait stays
+`Open`, the event stays `Pending`, and the walk offers no timeout. This was measured once on an unbound event whose
+settlement was contended for three take-ins: the first counted one bound event and one offer, the next two one offer
+each, and the first take-in behind the fault settled the wait by that event.
 
 The cases stand in `crates/tod-kernel/tests/worker_inbox.rs`. `a_failed_due_walk_keeps_the_observed_completion` saves a
 position behind a full page, makes an event of that page the completion, once its first row and once the row at the
