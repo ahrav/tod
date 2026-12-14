@@ -658,4 +658,136 @@ mod tests {
             "the first cause stays through the refused and the retried stop"
         );
     }
+
+    #[test]
+    fn a_stop_collects_a_child_that_exited_where_the_system_refuses_its_kill_and_its_state_read() {
+        let shell = Launch::new("/bin/sh")
+            .grace(GRACE)
+            .expect("a grace inside the bound");
+        let runner = Arc::new(ChildRunner::new(shell));
+        let id = run_id(1);
+        let submitted = call(&runner, "the submit", move |runner| {
+            runner.submit(id, task())
+        });
+        assert_eq!(submitted, Ok(Submitted::New));
+        let run = runner.run(id).expect("the accepted run");
+        let pid = run.pid().expect("the run holds its child");
+        let failed = child::fail_reads(pid);
+        child::refuse_kill(pid, true);
+        child::set_clock(pid, Some(Instant::now()));
+        let (done, stopped) = mpsc::channel();
+        let stopping = Arc::clone(&runner);
+        thread::spawn(move || {
+            let _ = done.send(stopping.stop(id));
+        });
+        let first = begun(&run, "the stop makes an attempt");
+        let mut paces = 0;
+        while !roles::exited(pid) {
+            paces += 1;
+            assert!(
+                paces < roles::BOUND && !roles::gone(pid),
+                "the shell exits at its input's end and stays waitable while the attempt's clock stands inside its grace"
+            );
+            thread::sleep(PACE);
+        }
+        child::set_clock(pid, Some(first.grace_end));
+        let stopped = stopped
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("the stop returns inside the hang guard");
+        child::set_clock(pid, None);
+        assert_eq!(
+            stopped,
+            Ok(()),
+            "the stop collects the child that exited by itself, though the system refuses its kill and its state read"
+        );
+        assert!(
+            roles::gone(pid),
+            "the stop's wait takes the child's id out of the process table"
+        );
+        let exit = child::raw_exit(pid).map(|exit| (exit.code(), exit.signal()));
+        assert_eq!(
+            exit,
+            Some((Some(0), None)),
+            "the wait behind the refused kill and the failed read took the shell's own exit and left the handle of the standard library with no status"
+        );
+        assert_eq!(
+            child::kills(pid),
+            (1, 0),
+            "the attempt tried its kill once, at the grace's end, and no signal went out"
+        );
+        let polled = call(&runner, "the poll", move |runner| runner.poll(id));
+        assert_eq!(
+            polled,
+            Ok(RunPoll::Ended(RunEnd::Stopped)),
+            "a poll behind the stop reads the run's end"
+        );
+        child::refuse_kill(pid, false);
+        let stopped = call(&runner, "a later stop", move |runner| runner.stop(id));
+        assert_eq!(stopped, Ok(()), "a later stop of the ended run is Ok");
+        let polled = call(&runner, "a later poll", move |runner| runner.poll(id));
+        assert_eq!(
+            polled,
+            Ok(RunPoll::Ended(RunEnd::Stopped)),
+            "a later poll reads the run's end"
+        );
+        let trace = run.trace();
+        assert!(
+            trace.len() == 1 && trace[0].killed.is_none(),
+            "the stop made the run's one end attempt, whose refused kill counts as unsent: {trace:?}"
+        );
+        assert_eq!(
+            child::kills(pid),
+            (1, 0),
+            "no later call sends a signal to the collected child's id, though the system now permits the kill"
+        );
+        drop(failed);
+
+        runner.set_launch(roles::lingering(Duration::ZERO));
+        let id = run_id(2);
+        let submitted = call(&runner, "the submit", move |runner| {
+            runner.submit(id, task())
+        });
+        assert_eq!(submitted, Ok(Submitted::New));
+        let run = runner.run(id).expect("the accepted run");
+        let pid = run.pid().expect("the run holds its child");
+        let failed = child::fail_reads(pid);
+        child::refuse_kill(pid, true);
+        for (calls, later) in ["stop", "poll"].into_iter().enumerate() {
+            let ended = call(
+                &runner,
+                "a call that ends the run",
+                move |runner| match later {
+                    "poll" => runner.poll(id).map(|_| ()),
+                    _ => runner.stop(id),
+                },
+            );
+            assert!(
+                unavailable(&ended, REFUSED_END),
+                "a {later} answers Unavailable where the system refuses the kill and the state read of a child that runs on: {ended:?}"
+            );
+            assert!(
+                standing(pid),
+                "the child that runs on stays with its run behind the {later}"
+            );
+            assert_eq!(
+                (child::kills(pid), child::raw_exit(pid)),
+                ((u32::try_from(calls + 1).expect("two calls"), 0), None),
+                "the {later} tried the kill once, sent no signal and collected no exit"
+            );
+        }
+        child::refuse_kill(pid, false);
+        let stopped = call(&runner, "the stop", move |runner| runner.stop(id));
+        assert_eq!(
+            stopped,
+            Ok(()),
+            "the stop behind the lifted refusal kills and reaps the child, though its state read still fails"
+        );
+        assert!(roles::gone(pid), "the retried kill reaps the child");
+        assert_eq!(
+            (child::kills(pid), child::raw_exit(pid)),
+            ((2, 1), None),
+            "the run's one signal went out behind the lifted refusal, and the wait of the standard library collected the child"
+        );
+        drop(failed);
+    }
 }
