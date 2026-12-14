@@ -1,16 +1,18 @@
-//! The runner `cargo xtask formal [--row <ledger row id>]`: one line a lane on standard output, a captured
-//! tool run on standard error behind the line of a lane that ran its command and did not pass, and the status
-//! of the enrollment specification's decision 10.
+//! The runner `cargo xtask formal [--row <ledger row id> | --record]`: one line a lane on standard output, a
+//! captured tool run on standard error behind the line of a lane that ran its command and did not pass, the
+//! subject list's and the digest record's lines behind the lane lines of a full run, and the status of the
+//! enrollment specification's decision 10.
 
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use crate::digests;
 use crate::kani;
 use crate::lanes::{LANES, Lane, Tool};
 use crate::model::{self, Scratch};
 
-const USAGE: &str = "usage: cargo xtask formal [--row <ledger row id>]";
+const USAGE: &str = "usage: cargo xtask formal [--row <ledger row id> | --record]";
 
 /// The project file whose `tools` lines hold the pins, from the root.
 const PROJECT: &str = "verification/project.yaml";
@@ -34,10 +36,20 @@ impl Verdict {
     }
 }
 
-/// Runs the lanes that the arguments select and returns the status: 1 where a lane is `FAIL`, else 2 where
-/// a lane is `UNRUN` or the command line or the scratch directory is refused, else 0.
+/// What a command line asks: every lane with the records compared, one row's lane alone, or every lane with
+/// the digest record written behind a full pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Full,
+    Row,
+    Record,
+}
+
+/// Runs the lanes that the arguments select and returns the status: 1 where a lane is `FAIL`, a stale line was
+/// printed or `--record` found a lane's file changed, else 2 where a lane is `UNRUN` or the command line or the
+/// scratch directory is refused, else 0.
 pub fn main(args: &[String]) -> u8 {
-    let (lanes, root) = match root().and_then(|dir| select(args).map(|lanes| (lanes, dir))) {
+    let (lanes, mode, root) = match root().and_then(|dir| select(args).map(|(l, m)| (l, m, dir))) {
         Ok(selected) => selected,
         Err(refusal) => {
             let _ = writeln!(std::io::stderr(), "{refusal}");
@@ -53,6 +65,7 @@ pub fn main(args: &[String]) -> u8 {
             return 2;
         }
     };
+    let before = (mode != Mode::Row).then(|| digests::entries(&pins, root));
     let mut verdicts = Vec::new();
     for lane in lanes {
         let (verdict, run) = match (&lane.tool, &scratch) {
@@ -75,25 +88,33 @@ pub fn main(args: &[String]) -> u8 {
         verdicts.push(verdict);
     }
     drop(scratch);
-    status(&verdicts)
+    let Some(before) = before else {
+        return status(&verdicts, false);
+    };
+    let (lines, stale) = digests::lines(mode == Mode::Record, root, &verdicts, &before, &pins);
+    for line in &lines {
+        let _ = writeln!(std::io::stdout(), "{line}");
+    }
+    status(&verdicts, stale)
 }
 
-/// The lanes a command line selects, or the one line of its refusal.
-pub fn select(args: &[String]) -> Result<&'static [Lane], String> {
+/// The lanes and the mode a command line selects, or the one line of its refusal.
+pub fn select(args: &[String]) -> Result<(&'static [Lane], Mode), String> {
     match args {
-        [formal] if formal == "formal" => Ok(LANES),
+        [formal] if formal == "formal" => Ok((LANES, Mode::Full)),
+        [formal, flag] if formal == "formal" && flag == "--record" => Ok((LANES, Mode::Record)),
         [formal, flag, id] if formal == "formal" && flag == "--row" => {
             let lane = LANES.iter().find(|lane| lane.rows.contains(&id.as_str()));
-            lane.map(std::slice::from_ref)
+            lane.map(|lane| (std::slice::from_ref(lane), Mode::Row))
                 .ok_or_else(|| format!("formal: no lane judges the row {}", id.escape_debug()))
         }
         _ => Err(USAGE.to_string()),
     }
 }
 
-/// The status of decision 10 over the lanes' verdicts.
-pub fn status(verdicts: &[Verdict]) -> u8 {
-    if verdicts.iter().any(|v| matches!(v, Verdict::Fail(_))) {
+/// The status of decision 10 over the lanes' verdicts and whether a record line read stale.
+pub fn status(verdicts: &[Verdict], stale: bool) -> u8 {
+    if stale || verdicts.iter().any(|v| matches!(v, Verdict::Fail(_))) {
         1
     } else if verdicts.iter().any(|v| matches!(v, Verdict::Unrun(_))) {
         2
@@ -183,7 +204,10 @@ pub fn probe_cause(tools: &[&str], pins: &[(&str, &str)], probe: Option<&str>) -
 /// One lane: the rules before its command, then its command and the tool's reader. The captured run comes
 /// back where the command started.
 fn run_lane(lane: &Lane, root: &Path, pins: &[(&str, &str)]) -> (Verdict, Option<Output>) {
-    let Tool::Kani { harness, covers } = lane.tool else {
+    let Tool::Kani {
+        harness, covers, ..
+    } = lane.tool
+    else {
         return (Verdict::Unrun("no scratch directory".into()), None);
     };
     if let Some(cause) = kani::table(root).or_else(|| no_pin(lane.tools, pins)) {
@@ -289,6 +313,7 @@ mod tests {
             tool: Tool::Kani {
                 harness: "kani_i3_wait_settles_once",
                 covers: 8,
+                subjects: &[],
             },
             ..*lane
         };
@@ -410,10 +435,24 @@ mod tests {
             Verdict::Fail(String::new()),
             Verdict::Unrun("kani absent".into()),
         );
-        assert_eq!(status(&[pass.clone(), pass.clone(), pass.clone()]), 0);
-        assert_eq!(status(&[unrun.clone(), fail.clone(), pass.clone()]), 1);
-        assert_eq!(status(&[fail.clone(), unrun.clone(), pass.clone()]), 1);
-        assert_eq!(status(&[pass.clone(), unrun, pass]), 2);
+        assert_eq!(
+            status(&[pass.clone(), pass.clone(), pass.clone()], false),
+            0
+        );
+        assert_eq!(
+            status(&[unrun.clone(), fail.clone(), pass.clone()], false),
+            1
+        );
+        assert_eq!(
+            status(&[fail.clone(), unrun.clone(), pass.clone()], false),
+            1
+        );
+        assert_eq!(
+            status(&[pass.clone(), unrun.clone(), pass.clone()], false),
+            2
+        );
+        assert_eq!(status(&[pass.clone(), pass.clone()], true), 1);
+        assert_eq!(status(&[unrun.clone(), unrun], true), 1);
     }
 
     #[test]
@@ -422,14 +461,16 @@ mod tests {
         let no_lane = |id: &str| Err(format!("formal: no lane judges the row {id}"));
         for id in ["model-code-link", "", "-x"] {
             assert_eq!(
-                select(&words(&["formal", "--row", id])).map(|l| l.len()),
+                select(&words(&["formal", "--row", id])).map(|l| l.0.len()),
                 no_lane(id),
                 "{id:?}"
             );
         }
         for args in [
             &[][..],
-            &["formal", "--record"],
+            &["formal", "--record", "--row", "i6-fencing"],
+            &["formal", "--row", "i6-fencing", "--record"],
+            &["formal", "--record", "--record"],
             &["formal", "--row"],
             &["formal", "extra"],
             &["lint"],
@@ -438,8 +479,8 @@ mod tests {
             &["lint", "--row", "i3-wait-settles-once"],
         ] {
             assert_eq!(
-                select(&words(args)).map(|l| l.len()),
-                Err("usage: cargo xtask formal [--row <ledger row id>]".to_string()),
+                select(&words(args)).map(|l| l.0.len()),
+                Err("usage: cargo xtask formal [--row <ledger row id> | --record]".to_string()),
                 "{args:?}"
             );
             assert_eq!(main(&words(args)), 2, "{args:?}");
@@ -454,17 +495,29 @@ mod tests {
             assert_eq!(main(&words(&["formal", "--row", id])), 2);
         }
         let row = select(&words(&["formal", "--row", "i2-operation-state"])).unwrap();
-        assert_eq!(row.iter().map(|l| l.name).collect::<Vec<_>>(), ["kani-i2"]);
+        assert_eq!(
+            row.0.iter().map(|l| l.name).collect::<Vec<_>>(),
+            ["kani-i2"]
+        );
+        assert_eq!(row.1, Mode::Row);
         for id in ["model-i2", "model-i3", "model-i6"] {
-            let lanes = select(&words(&["formal", "--row", id])).unwrap();
+            let (lanes, mode) = select(&words(&["formal", "--row", id])).unwrap();
             assert_eq!(lanes.iter().map(|l| l.name).collect::<Vec<_>>(), ["model"]);
+            assert_eq!(mode, Mode::Row);
         }
-        let names: Vec<&str> = select(&words(&["formal"]))
-            .unwrap()
-            .iter()
-            .map(|l| l.name)
-            .collect();
-        assert_eq!(names, ["kani-i2", "kani-i3", "kani-i6", "model"]);
+        for (args, wanted) in [
+            (&["formal"][..], Mode::Full),
+            (&["formal", "--record"], Mode::Record),
+        ] {
+            let (lanes, mode) = select(&words(args)).unwrap();
+            let names: Vec<&str> = lanes.iter().map(|l| l.name).collect();
+            assert_eq!(
+                names,
+                ["kani-i2", "kani-i3", "kani-i6", "model"],
+                "{args:?}"
+            );
+            assert_eq!(mode, wanted, "{args:?}");
+        }
     }
 
     #[test]
@@ -576,7 +629,10 @@ mod tests {
         let proofs = include_str!("../../tod-core/src/proofs.rs");
         let ledger = include_str!("../../../verification/ledger.json");
         for lane in LANES {
-            let Tool::Kani { harness, covers } = lane.tool else {
+            let Tool::Kani {
+                harness, covers, ..
+            } = lane.tool
+            else {
                 continue;
             };
             let (run, body) = enrolled_harness(proofs, harness).unwrap();

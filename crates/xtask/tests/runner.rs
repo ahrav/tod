@@ -54,7 +54,7 @@ Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n";
 const I6_PREFIX: &str = "formal: kani-i6 kani exhaustive-within-bounds [every pair of 64-bit tokens and row presence, \
 no loop, no assumption; 6 covers] kani 0.68.0 cbmc 6.11.0: ";
 const I6_CALL: &str = "3:kani --harness kani_i6_fencing";
-const USAGE_LINE: &str = "usage: cargo xtask formal [--row <ledger row id>]\n";
+const USAGE_LINE: &str = "usage: cargo xtask formal [--row <ledger row id> | --record]\n";
 
 /// The stand-ins of the model's lane: `unshare` logs its call and starts what follows its `--`, `ip` does
 /// nothing, `ss` prints `STAND_SS`, and `quint` logs its arguments, its physical directory, its `TMPDIR`, its
@@ -470,7 +470,10 @@ fn a_binary_built_in_another_checkout_is_refused_before_any_probe() {
 #[test]
 fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
     for (args, refusal) in [
-        (&["formal", "--record"][..], USAGE_LINE),
+        (
+            &["formal", "--record", "--row", "i6-fencing"][..],
+            USAGE_LINE,
+        ),
         (
             &["formal", "--row", "model-code-link"],
             "formal: no lane judges the row model-code-link\n",
@@ -497,10 +500,20 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
     }
 }
 
-/// A full run's standard output holds the lane lines `lanes` alone, and its status is `lane_status`.
+/// A full run's standard output holds the lane lines `lanes`, then the digest record's lines. These compare the
+/// checkout's own record, so they read current or stale by the tree, and the status follows them: `lane_status`
+/// beside `formal: digests current`, 1 beside stale lines.
 fn assert_full_run(output: &Output, lanes: &str, lane_status: i32) {
-    assert_eq!(String::from_utf8_lossy(&output.stdout), lanes);
-    assert_eq!(output.status.code(), Some(lane_status));
+    let out = String::from_utf8_lossy(&output.stdout);
+    let rest = out.strip_prefix(lanes).unwrap_or_else(|| panic!("{out}"));
+    let current = rest == "formal: digests current\n";
+    let stale = !rest.is_empty()
+        && rest
+            .lines()
+            .all(|l| l.starts_with("formal: digest stale: "));
+    assert!(current || stale, "{rest}");
+    let status = if current { lane_status } else { 1 };
+    assert_eq!(output.status.code(), Some(status), "{out}");
 }
 
 /// The model lane's two quint calls and the `unshare` between them: the probe and the check each in one new
@@ -807,7 +820,8 @@ fn a_command_line_out_of_form_is_refused_with_the_usage_line_before_any_probe() 
     let stand = Stand::new("usage");
     for (args, refusal) in [
         (&[][..], USAGE_LINE),
-        (&["formal", "--record"], USAGE_LINE),
+        (&["formal", "--record", "--row", "i6-fencing"], USAGE_LINE),
+        (&["formal", "--row", "i6-fencing", "--record"], USAGE_LINE),
         (&["formal", "--row"], USAGE_LINE),
         (
             &["formal", "--row", "i3-wait-settles-once", "x"],

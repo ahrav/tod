@@ -1,5 +1,8 @@
 //! The lane table of `cargo xtask formal`. A later lane is appended behind the last entry.
 
+/// The harness file of the Kani lanes, from the root.
+pub const PROOFS: &str = "crates/tod-core/src/proofs.rs";
+
 /// The file the `model` lane checks, from the root.
 pub const MODEL: &str = "quint/tod_kernel.qnt";
 
@@ -17,13 +20,16 @@ pub struct Lane {
     pub tool: Tool,
 }
 
-/// A lane's check: the command it runs and the pinned count a pass needs.
+/// A lane's check: the command it runs, the pinned count a pass needs and the files beside its own.
 pub enum Tool {
-    /// The judge's bare command for one harness of `crates/tod-core/src/proofs.rs`.
+    /// The judge's bare command for one harness of `PROOFS`.
     Kani {
         harness: &'static str,
         /// The pinned count of cover properties, equal to the rows' `witness.expect`.
         covers: u32,
+        /// The files whose items the harness builds, from the root, sorted by path: the harness's line of
+        /// `verification/kani/subjects.json`.
+        subjects: &'static [&'static str],
     },
     /// Decision 7's check of `MODEL` by the TLC of the pinned Apalache distribution.
     Model {
@@ -31,6 +37,22 @@ pub enum Tool {
         states: u64,
     },
 }
+
+impl Lane {
+    /// The lane's file set, sorted by path as bytes: the harness file and its harness's subjects, or the model.
+    pub fn files(&self) -> Vec<&'static str> {
+        let mut files = match self.tool {
+            Tool::Kani { subjects, .. } => [&[PROOFS][..], subjects].concat(),
+            Tool::Model { .. } => vec![MODEL],
+        };
+        files.sort_unstable();
+        files
+    }
+}
+
+const MACHINES: &str = "crates/tod-core/src/machines.rs";
+const STATES: &str = "crates/tod-core/src/records/states.rs";
+const VALUES: &str = "crates/tod-core/src/records/values.rs";
 
 /// The lanes, in the order of the specification's decision 10.
 pub const LANES: &[Lane] = &[
@@ -43,6 +65,14 @@ pub const LANES: &[Lane] = &[
         tool: Tool::Kani {
             harness: "kani_i2_operation_identity",
             covers: 8,
+            subjects: &[
+                MACHINES,
+                "crates/tod-core/src/records/ids.rs",
+                "crates/tod-core/src/records/operation.rs",
+                "crates/tod-core/src/records/refs.rs",
+                STATES,
+                VALUES,
+            ],
         },
     },
     Lane {
@@ -54,6 +84,7 @@ pub const LANES: &[Lane] = &[
         tool: Tool::Kani {
             harness: "kani_i3_wait_settles_once",
             covers: 7,
+            subjects: &[MACHINES, STATES],
         },
     },
     Lane {
@@ -65,6 +96,7 @@ pub const LANES: &[Lane] = &[
         tool: Tool::Kani {
             harness: "kani_i6_fencing",
             covers: 6,
+            subjects: &[VALUES],
         },
     },
     Lane {

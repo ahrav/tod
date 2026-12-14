@@ -1,6 +1,7 @@
 //! Tod's script crate. `cargo xtask formal` runs the formal lanes of `lanes::LANES`.
 #![forbid(unsafe_code)]
 
+mod digests;
 mod formal;
 mod kani;
 mod lanes;
