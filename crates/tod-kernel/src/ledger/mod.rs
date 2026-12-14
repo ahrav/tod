@@ -6,8 +6,9 @@ use tod_core::records::{
 };
 use tod_core::verbs::{EffectRequest, Lease, Question};
 
+use crate::gate::{Admission, admission};
 use crate::leases::guarded;
-use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
+use crate::{DenialKind, Kernel, KernelError, Plan, commit_error, unavailable};
 
 /// The store versions of its operation a send needs: the mark, the outcome, and the receipt or lookup that
 /// settles an `Unknown` outcome.
@@ -61,6 +62,8 @@ impl Kernel {
     /// While the operation is `Intended` a later request replaces its task, its scope and its payload; a new
     /// or replaced intent needs a `Running` task. The commit puts the task unchanged under its version, so a
     /// finish that read the task before this intent conflicts and reads the task's operations again.
+    ///
+    /// If the stored operation's compartment differs from the task's, `request_effect` returns `WrongTask`.
     pub fn request_effect(
         &self,
         lease: &Lease,
@@ -69,7 +72,7 @@ impl Kernel {
         self.attempt(|| {
             let (task, version) = self.leased(lease)?;
             let id = operation_id(&task, &request);
-            let current = self.stored_operation(id)?;
+            let current = self.stored_operation(&task, id)?;
             let open =
                 |(operation, _): &(Operation, Expect)| operation.state == OperationState::Intended;
             if current.as_ref().is_some_and(|stored| !open(stored)) {
@@ -95,9 +98,16 @@ impl Kernel {
     /// The stored operation `id` with the expectation a put on it carries.
     pub(crate) fn stored_operation(
         &self,
+        task: &Task,
         id: OperationId,
     ) -> Result<Option<(Operation, Expect)>, KernelError> {
         let stored = self.load::<Operation>(&Key::Operation(id))?;
+        if stored
+            .as_ref()
+            .is_some_and(|(operation, _)| operation.compartment != task.compartment)
+        {
+            return Err(KernelError::WrongTask);
+        }
         Ok(stored.map(|(operation, version)| (operation, Expect::Version(version))))
     }
 
@@ -150,12 +160,19 @@ impl Kernel {
     /// Refuses a cancelled task before the fence is consulted. Then it checks the fence and the operation's
     /// task. An `Unknown`, `Confirmed` or `Failed` operation answers from its state once the task's version
     /// stands across both task reads, and writes nothing at any store version. For an `Intended` or
-    /// `Dispatched` one it checks the publish set of the task's effective authority; on `Dispatched` it then
-    /// looks the write up, and a held write's confirmation takes one store version of the operation. A send
+    /// `Dispatched` one the gate's admission judges the send: a scope chain that cannot be resolved or lacks the
+    /// destination blocks it, and a task row that holds both `exposed` and `read_private` defers it; either
+    /// answers `Denied(Publish)` once the rows the mark read hold their versions, with nothing written, looked up
+    /// or sent. The mark's commit checks the task row's version, so a fact committed after the admission fails
+    /// the mark. On `Dispatched` an admitted send then looks the write up, and a held write's confirmation takes
+    /// one store version of the operation. A send
     /// needs three versions left (the mark, the outcome, and the receipt or lookup that settles an `Unknown`
     /// outcome) and returns `OutOfRange` with fewer, before any mark or send. It commits the fenced mark with a
     /// guard on each scope version it read before the destination call. The call that meets an outcome it
     /// cannot establish stores `Unknown` and returns it.
+    ///
+    /// A conflict of the mark's commit after the lookup answers `Contended`, and a conflict before any lookup
+    /// plans the mark again. `dispatch` returns `Denied(Publish)` before any lookup, send, or commit.
     pub fn dispatch(
         &self,
         lease: &Lease,
@@ -185,7 +202,7 @@ impl Kernel {
         }
         let (task, task_version) = self.fenced(lease, held)?;
         let (mut operation, version) = self.fetch::<Operation>(Key::Operation(id))?;
-        if operation.task != task.id {
+        if operation.task != task.id || operation.compartment != task.compartment {
             return Err(KernelError::WrongTask);
         }
         let first = match operation.state {
@@ -207,17 +224,15 @@ impl Kernel {
             (Key::Operation(id), Some(version)),
         ];
         let chain = self.scope_chain(task.scope, &mut rows)?;
-        let to = &operation.destination;
-        let granted = chain.filter(|chain| {
-            chain
-                .iter()
-                .all(|(scope, _)| scope.authority.can_publish(to))
-        });
+        let allowed = match admission(chain, &task, &operation.destination) {
+            Admission::Allow(chain) => Some(chain),
+            Admission::Block | Admission::Defer => None,
+        };
         // A denial, and a lookup before any commit, rest on rows that held their versions together.
-        if (granted.is_none() || !first) && !self.unchanged(&rows)? {
+        if (allowed.is_none() || !first) && !self.unchanged(&rows)? {
             return Ok(Plan::Retry);
         }
-        let chain = granted.ok_or(KernelError::Denied(DenialKind::Publish))?;
+        let chain = allowed.ok_or(KernelError::Denied(DenialKind::Publish))?;
         if !first {
             let found = self.ports.destination.lookup(&operation);
             if let Some(receipt) = found.map_err(unavailable)? {
@@ -250,10 +265,16 @@ impl Kernel {
             admitted: first.then(|| version.saturating_add(1)),
         };
         let put = Record::Operation(operation);
-        Ok(Plan::Commit(
-            transaction.put(put, Expect::Version(version)),
-            send,
-        ))
+        let transaction = transaction.put(put, Expect::Version(version));
+        if first {
+            return Ok(Plan::Commit(transaction, send));
+        }
+        // A send again commits its mark here, after its lookup: a conflict ends the call as `Contended`.
+        self.ports
+            .record_store
+            .commit(transaction)
+            .map_err(commit_error)?;
+        Ok(Plan::Done(send))
     }
 
     /// Stores the outcome a destination call established, under the operation's version and with no fence, as
