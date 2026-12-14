@@ -2703,6 +2703,84 @@ mod acceptance {
             }
         }
 
+        /// The test expects the task key first, followed by each part in key order.
+        #[test]
+        fn row_keys_list_each_part_in_key_order_whatever_the_rows_states() {
+            let world = World::new();
+            let task = world.task("mixed");
+            let (row, _) = world.rig.task(task);
+            let op_states = [
+                OperationState::Confirmed,
+                OperationState::Unknown,
+                OperationState::Failed,
+                OperationState::Dispatched,
+                OperationState::Intended,
+            ];
+            let wait_states = [
+                WaitState::Cancelled,
+                WaitState::Open,
+                WaitState::Completed,
+                WaitState::TimedOut,
+            ];
+            let (mut operations, mut waits) = (Vec::new(), Vec::new());
+            for n in 0..10 {
+                let Record::Operation(mut operation) = confirmed_operation(&world, &row, n) else {
+                    unreachable!("a confirmed operation is an operation");
+                };
+                operation.state = op_states[n as usize % op_states.len()];
+                operations.push(Key::Operation(operation.id));
+                world.rig.put(Record::Operation(operation));
+            }
+            for n in 0..8 {
+                let Record::Wait(mut wait) = padded_wait(&world, &row, 0) else {
+                    unreachable!("a padded wait is a wait");
+                };
+                wait.state = wait_states[n % wait_states.len()];
+                waits.push(Key::Wait(wait.correlation_id));
+                world.rig.put(Record::Wait(wait));
+            }
+            operations.sort_unstable();
+            waits.sort_unstable();
+            let whole = world.rig.kernel.wake_context(task).unwrap();
+            let ranked = whole.operations.iter().map(|row| Key::Operation(row.id));
+            let mut ranked: Vec<Key> = ranked.collect();
+            assert_ne!(
+                ranked, operations,
+                "the context ranks its operations by state, apart from their key order"
+            );
+            ranked.sort_unstable();
+            assert_eq!(ranked, operations, "the context's operations");
+            let ranked = whole.waits.iter().map(|row| Key::Wait(row.correlation_id));
+            let mut ranked: Vec<Key> = ranked.collect();
+            assert_ne!(
+                ranked, waits,
+                "the context lists its open waits first, apart from their key order"
+            );
+            ranked.sort_unstable();
+            assert_eq!(ranked, waits, "the context's waits");
+            let events = pending_of(&world, task);
+            let listed = [vec![Key::Task(task)], operations, waits, events].concat();
+            let mut asks = vec![Ask::Fixed(RunRequest::RowKeys { after: None })];
+            asks.extend(listed.iter().map(behind));
+            let mut hand = world.plain(64);
+            hand.play_with(reader(asks));
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(
+                hand.answered(1),
+                one_page(&listed, 0),
+                "the task's key, then each part in key order"
+            );
+            for (at, cursor) in listed.iter().enumerate() {
+                assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+                assert_eq!(
+                    hand.answered(at as u64 + 2),
+                    one_page(&listed, at + 1),
+                    "the page behind {cursor:?}"
+                );
+            }
+        }
+
         #[test]
         fn fresh_session_finishes_after_a_worker_kill() {
             let seed = tod_seed();
