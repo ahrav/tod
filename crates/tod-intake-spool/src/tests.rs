@@ -4274,6 +4274,17 @@ fn a_spool_at_its_budget_refuses_an_append_and_runs_no_checkpoint() {
         "the acknowledgement reads no free-list count"
     );
     assert_eq!(
+        (hooked.acked(&name), second.acked(&name)),
+        (Ok(at(BASE + 2)), Ok(at(BASE + 2))),
+        "the second acknowledgement moved the cursor to B + 2, read on both handles"
+    );
+    let stood = i64::try_from(BASE + 2).expect("fits");
+    assert_eq!(
+        stored_rows(&dir),
+        (vec![(b"producer".to_vec(), stood, stood)], Vec::new()),
+        "the stored cursor stands at B + 2 and the second acknowledgement deleted the last delivery row"
+    );
+    assert_eq!(
         hooked.append(&name, &arrival("b")),
         Err(tod_core::port_error::PortError::new(
             PortErrorKind::Unavailable,
