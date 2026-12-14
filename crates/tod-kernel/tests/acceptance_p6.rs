@@ -2894,6 +2894,166 @@ mod acceptance {
                 Ok(pending),
                 "intake health counts every foreign event"
             );
+
+            use tod_core::ports::record_store::Versioned;
+            let (apart, child) = rig.leased_apart();
+            let own = CompartmentId::of(child);
+            let (owner, _) = rig.task(apart.task);
+            assert_eq!((owner.scope, owner.compartment), (child, world.home()));
+            assert_ne!(
+                own,
+                world.home(),
+                "the task's compartment and its scope's own"
+            );
+            let branch = SourceId::new("branch").unwrap();
+            let cursor = SourceCursor::new(branch.clone(), STALE_AFTER_MS, child, own, at);
+            rig.put(Record::SourceCursor(cursor));
+            let split = rig.correlation();
+            let scoped = take(&branch, split);
+            rig.ports
+                .clock()
+                .advance(world.stream.borrow_mut().between(1, 50));
+            let homed = take(&rig.source, split);
+            assert!(
+                scoped < homed,
+                "the event of the scope's own compartment sorts first"
+            );
+            let rows = [scoped, homed].map(|id| rig.row(&Key::Event(id)));
+            let (left, mut taken) = (rig.event(scoped), rig.event(homed));
+            assert_eq!((left.scope, left.compartment), (child, own));
+            assert_eq!((taken.scope, taken.compartment), (rig.scope, world.home()));
+            for event in [&left, &taken] {
+                let stored = (event.correlation_id, event.status, event.task);
+                assert_eq!(stored, (Some(split), EventStatus::Pending, None));
+            }
+            let (before, commits, log) = world.state();
+            let request = wait_on(split, deadline);
+            let (trigger, rule, due) = (request.trigger, request.cancel_rule, request.deadline);
+            let now = observer.now().unwrap();
+            assert_eq!(
+                kernel.register_wait(&apart, request),
+                Ok(WaitState::Completed),
+                "the completion of the task's compartment settles the wait"
+            );
+            (taken.status, taken.task) = (EventStatus::Handled, Some(apart.task));
+            assert_eq!(
+                rig.row(&Key::Event(homed)),
+                Versioned::new(Record::Event(taken), rows[1].version() + 1),
+                "the home completion's row: handled, bound, each other field as stored"
+            );
+            assert_eq!(
+                rig.row(&Key::Event(scoped)),
+                rows[0],
+                "the event of the scope's own compartment keeps its row: pending, unbound"
+            );
+            let mut want = tod_core::records::Wait::new(
+                split,
+                apart.task,
+                trigger,
+                due,
+                rule,
+                child,
+                world.home(),
+                now,
+            );
+            want.state = WaitState::Completed;
+            assert_eq!(
+                rig.row(&Key::Wait(split)),
+                Versioned::new(Record::Wait(want), 1),
+                "the wait's row stands in the task's compartment"
+            );
+            let (after, committed, called) = world.state();
+            let put = [Key::Event(homed), Key::Wait(split)];
+            let rest = |rows: Vec<Versioned>| -> Vec<Versioned> {
+                let kept = |row: &Versioned| !put.contains(&row.record().key());
+                rows.into_iter().filter(kept).collect()
+            };
+            assert_eq!(
+                rest(after),
+                rest(before),
+                "the registration puts the wait and the home completion alone"
+            );
+            assert_eq!(committed, commits + 1, "the registration is one commit");
+            assert_eq!(called, log, "the registration asks no destination");
+
+            let annex = SourceId::new("annex").unwrap();
+            let cursor =
+                SourceCursor::new(annex.clone(), STALE_AFTER_MS, rig.scope, world.far(), at);
+            rig.put(Record::SourceCursor(cursor));
+            let goal = arrival(&format!("goal-{}", world.draw()));
+            rig.ports.intake().push(&annex, goal);
+            let [goal] = kernel.intake(&annex, 8).unwrap().stored[..] else {
+                panic!("intake stores one event")
+            };
+            let asked = rig.event(goal);
+            assert_eq!(
+                (asked.scope, asked.compartment, asked.correlation_id),
+                (rig.scope, world.far(), None),
+                "the goal event stands in its source's compartment"
+            );
+            assert_ne!(
+                asked.compartment,
+                CompartmentId::of(asked.scope),
+                "the source's compartment and its scope's own"
+            );
+            let now = observer.now().unwrap();
+            let made = kernel
+                .bind(goal)
+                .unwrap()
+                .expect("a task of the goal event");
+            let mut new = Task::new(made, Serves::Goal, asked.scope, asked.compartment, now);
+            new.exposed = true;
+            assert_eq!(
+                rig.row(&Key::Task(made)),
+                Versioned::new(Record::Task(new), 1),
+                "the task that bind creates stands in its event's scope and compartment"
+            );
+            let held = kernel.claim(made).unwrap();
+            let early = rig.correlation();
+            let done = take(&annex, early);
+            let stored = rig.row(&Key::Event(done));
+            let mut completion = rig.event(done);
+            assert_eq!(
+                (completion.scope, completion.compartment),
+                (asked.scope, asked.compartment),
+                "the completion stands where the goal event stands"
+            );
+            let unhandled = (
+                completion.correlation_id,
+                completion.status,
+                completion.task,
+            );
+            assert_eq!(unhandled, (Some(early), EventStatus::Pending, None));
+            let request = wait_on(early, deadline);
+            let (trigger, rule, due) = (request.trigger, request.cancel_rule, request.deadline);
+            let now = observer.now().unwrap();
+            assert_eq!(
+                kernel.register_wait(&held, request),
+                Ok(WaitState::Completed),
+                "the completion taken in through the task's source settles the wait"
+            );
+            (completion.status, completion.task) = (EventStatus::Handled, Some(made));
+            assert_eq!(
+                rig.row(&Key::Event(done)),
+                Versioned::new(Record::Event(completion), stored.version() + 1),
+                "the completion's row: handled, bound, each other field as stored"
+            );
+            let mut want = tod_core::records::Wait::new(
+                early,
+                made,
+                trigger,
+                due,
+                rule,
+                asked.scope,
+                asked.compartment,
+                now,
+            );
+            want.state = WaitState::Completed;
+            assert_eq!(
+                rig.row(&Key::Wait(early)),
+                Versioned::new(Record::Wait(want), 1),
+                "the wait's row stands in the bound task's compartment"
+            );
         }
     }
 }
