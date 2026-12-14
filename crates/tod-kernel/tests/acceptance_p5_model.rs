@@ -16,9 +16,10 @@ use tod_core::ports::sandbox::Presence;
 use tod_core::ports::secrets::{InMemorySecrets, Secret, Secrets};
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, EffectKind, Event,
-    EventId, EventKind, EventStatus, EvidenceRef, InstructionVersion, Key, ModelVersion, Operation,
-    OperationId, OperationState, PayloadRef, Receipt, RunId, ScopeId, Serves, SourceCursor,
-    SourceId, Spend, TaskId, TaskState, TraceEntry, TraceId, Wait, WaitState, WorkerId, encode,
+    EventId, EventKind, EventStatus, EvidenceRef, InstructionVersion, Key, Locator, ModelVersion,
+    Operation, OperationId, OperationState, PayloadRef, Receipt, RunId, ScopeId, Serves,
+    SourceCursor, SourceId, Spend, TaskId, TaskState, TraceEntry, TraceId, Wait, WaitState,
+    WorkerId, encode,
 };
 use tod_core::trace::{Manifest, TraceError, TraceLabel, run_entry_id};
 use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelOutcome, ModelPolicy};
@@ -2992,6 +2993,47 @@ mod acceptance {
                 3,
                 "each answered turn sent once"
             );
+
+            // The last recorded request's row, put again in another compartment or with a pointer payload.
+            for leg in ["another compartment", "a pointer payload"] {
+                let case = Case::new(case.policy.clone(), ROOMY);
+                let rig = &case.rig;
+                let handle = case.handle();
+                let lease = handle.worker.lease(rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                handle.call(&case, &lease, &appends[0]).unwrap();
+                let request = run_entry_id(case.run, TraceLabel::Request, 0);
+                let elsewhere = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
+                rewrite_request(&case, request, move |entry| {
+                    if leg == "another compartment" {
+                        entry.compartment = elsewhere;
+                    } else {
+                        let PayloadRef::Stored(hash) = entry.payload_ref else {
+                            panic!("a stored manifest")
+                        };
+                        let locator = Locator::new("mail:42").unwrap();
+                        entry.payload_ref = PayloadRef::Fetchable { locator, hash };
+                    }
+                })();
+                let seen = || {
+                    (
+                        handle.draws.drawn(),
+                        handle.blobs.puts().len(),
+                        handle.quotes.seen().len(),
+                        handle.quotes.invoked(),
+                        case.stand_in().calls().len(),
+                    )
+                };
+                let before = seen();
+                let (caller, destination) = (handle.records(), &handle.worker.destination);
+                let contended = KernelError::Contended;
+                assert_refused(rig.observer(), caller, destination, contended, || {
+                    handle.call(&case, &lease, &appends[1])
+                });
+                let rule = "mints no id, puts no blob, asks no quote and sends nothing";
+                assert_eq!(seen(), before, "a request row with {leg}: the turn {rule}");
+                assert_eq!(case.entry(TraceLabel::Input, 1), None, "{leg}");
+            }
         }
 
         #[test]
@@ -3176,8 +3218,8 @@ mod acceptance {
                 assert_eq!(attempts, want, "{leg}: {rule}");
             }
 
-            // The next turn's input stands first, so the answer goes to the late id; ahead of that write a row
-            // lands at the position's fault id.
+            // The next turn's input stands first, so the answer goes to the late id. Ahead of that write a row
+            // lands at one of the position's terminal ids, or the late write's blob put fails.
             let behind_the_next_input = |planted: Option<TraceLabel>| {
                 let case = Case::new(policy.clone(), ROOMY);
                 let (first, second) = (case.handle(), case.handle());
@@ -3244,7 +3286,9 @@ mod acceptance {
                 let rule = "the output met the next input, the late write was refused, and the settle followed";
                 assert_eq!(attempts, want, "{leg}: {rule}");
             };
-            behind_the_next_input(Some(TraceLabel::Fault));
+            for planted in terminals.map(Some).into_iter().chain([None]) {
+                behind_the_next_input(planted);
+            }
         }
 
         const KERNEL_ATTEMPTS: usize = 8;
