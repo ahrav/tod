@@ -5935,6 +5935,8 @@ fn a_state_only_answer_takes_no_version_at_the_bound_the_store_states() {
     }
 }
 
+/// A replacement would take the operation's row from 1 to 2, its mark to 3 and an `Unknown` outcome to 4, which
+/// puts the receipt at version 5, above the store's cap of 4.
 #[test]
 fn on_a_store_capped_at_four_no_write_is_sent_whose_receipt_has_no_version() {
     let (rig, store) = Rig::over(|records| NoScan::capped(records, 4));
