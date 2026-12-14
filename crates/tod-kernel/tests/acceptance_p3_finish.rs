@@ -1,7 +1,10 @@
 //! The graded cases of the finish and the two wait rules of the tasks, leases and waits package: a finish names
 //! the first check it fails (W-5), a completion leaves `Pending` only beside its settled wait (W-6), and a
-//! `Continue` step that marks an event handled names the wait or the effect that continues it (W-7). Every
-//! kernel handle runs over a store whose `scan` panics; stored state is read through the observer handle.
+//! `Continue` step that marks an event handled names the wait or the effect that continues it (W-7). The size
+//! cases hold that a step over `TRANSACTION_BOUND` entries answers `TooLarge` only where every row its commit
+//! names stands as its plan read it, and plans again where one moved, and that a registration whose commit holds
+//! a body past `MAX_BODY_LEN` answers `TooLarge` from the store's refusal. Every kernel handle runs over a store
+//! whose `scan` panics; stored state is read through the observer handle.
 
 mod support;
 
@@ -69,6 +72,19 @@ impl Fx {
     ) {
         let records = self.store.records();
         assert_refused(self.observer(), records, &self.rig.destination, want, call);
+    }
+
+    /// Pass the `Hooked` instance used by `call` so the assertion checks the corresponding records.
+    #[track_caller]
+    fn refused_after_hook<T: std::fmt::Debug>(
+        &self,
+        hooked: &Hooked,
+        handoff: &Handoff,
+        want: KernelError,
+        call: impl FnOnce() -> Result<T, KernelError>,
+    ) {
+        let (records, destination) = (hooked.records(), &self.rig.destination);
+        assert_refused_after_hook(self.observer(), records, destination, handoff, want, call);
     }
 
     /// A kernel of a further worker over a fresh wrapper whose `scan` panics, and that wrapper.
@@ -788,19 +804,18 @@ mod acceptance {
                 Guard::Check(key, Expect::Version(version))
             });
             let (kernel, hooked) = fx.hooked();
-            let commits = Arc::new(Mutex::new(vec![]));
-            let seen = commits.clone();
-            hooked.record_commits(move |transaction| {
-                seen.lock().unwrap().push(transaction.guards().to_vec());
-            });
+            let commits = applied(&hooked);
             let committed = kernel.commit_step(&lease, finish(vec![], vec![]));
             assert_eq!(committed, Ok(()));
             let commits = commits.lock().unwrap();
-            let [guards] = &commits[..] else {
+            let [commit] = &commits[..] else {
                 panic!("the finish applied {} commits", commits.len())
             };
             for scope in &chain {
-                assert!(guards.contains(scope), "the commit checks {scope:?}");
+                assert!(
+                    commit.guards().contains(scope),
+                    "the commit checks {scope:?}"
+                );
             }
         }
 
@@ -841,38 +856,43 @@ mod acceptance {
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
         }
 
-        /// Where counted keys outnumber the commit's free guard slots, a finish still commits `Done` in one commit
-        /// of at most `TRANSACTION_BOUND` entries that checks each scope version observed before `commit_step`.
-        /// For each counted key, the commit checks the key or the probe records a read by key.
-        fn too_large(
-            n: u64,
-            links: usize,
-            events: usize,
-            chained: bool,
-        ) -> (Arc<Probe>, Vec<Key>, Key) {
+        /// Where counted rows outnumber the commit's free slots, a finish still commits `Done` in one commit of at
+        /// most `TRANSACTION_BOUND` entries. Its guards are the fence, a check of each scope version observed before
+        /// `commit_step`, then a check of each counted row in link-key order, a link before its result, while the
+        /// commit has room. Of the counted rows, the kernel reads by key only the rows past the room, once each.
+        fn too_large(n: u64, links: usize, events: usize, chained: bool) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
             let (lease, chain) = finding_task(&fx, finding, chained);
             let verifier = fx.verifier();
-            let mut counted = Vec::new();
+            let mut pairs = Vec::new();
             for index in 0..links {
                 let copy = fx.bytes(&format!("the protected copy of check {index}"));
-                fx.link(finding, Origin::Owner, &copy, fx.home());
+                let evidence = vec![EvidenceRef::Blob(ContentHash::of(&copy))];
+                let judge = fx.new_link(finding, Origin::Owner, "judges", evidence, fx.home());
+                fx.rig.put(Record::Link(judge.clone()));
                 let result = fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
-                counted.push(Key::Claim(result.id));
+                pairs.push((Key::Link(judge.id), Key::Claim(result.id)));
             }
-            let owner = fx.holding(IndexEntry::OwnerLinkTo(finding));
-            counted.extend(owner.iter().map(|row| row.record().key()));
-            let handled = bound_events(&fx, lease.task, events);
-            let check = |key: Key| {
-                let version = fx.rig.row(&key).version();
-                Guard::Check(key, Expect::Version(version))
-            };
-            let scopes: Vec<_> = chain
-                .iter()
-                .map(|&scope| check(Key::Scope(scope)))
+            pairs.sort();
+            let counted: Vec<_> = pairs
+                .into_iter()
+                .flat_map(|(link, result)| [link, result])
                 .collect();
-            let guards: Vec<_> = counted.iter().map(|key| check(key.clone())).collect();
+            let handled = bound_events(&fx, lease.task, events);
+            let check = |key: &Key| {
+                let version = fx.rig.row(key).version();
+                Guard::Check(key.clone(), Expect::Version(version))
+            };
+            // The fence, the task's put, the handled events and the scope checks.
+            let fixed = 2 + events + chain.len();
+            let held = counted.len().min(TRANSACTION_BOUND - fixed);
+            let fence = Guard::Fence(lease.task, lease.token);
+            let scopes = chain.iter().map(|&scope| check(&Key::Scope(scope)));
+            let guards: Vec<_> = std::iter::once(fence)
+                .chain(scopes)
+                .chain(counted[..held].iter().map(check))
+                .collect();
             let (kernel, probe, hooked) = fx.probed(false);
             let commits = applied(&hooked);
             let committed = kernel.commit_step(&lease, finish(handled.clone(), vec![]));
@@ -883,34 +903,25 @@ mod acceptance {
             let [commit] = &commits[..] else {
                 panic!("{rule}: the finish applied {} commits", commits.len())
             };
-            // The fence, the task's put, the handled events and the scope checks.
-            let fixed = 2 + events + chain.len();
-            let full = (fixed + counted.len()).min(TRANSACTION_BOUND);
             assert_eq!(
                 commit.len(),
-                full,
-                "{rule}: counted checks fill the free slots"
+                fixed + held,
+                "{rule}: counted checks fill the room"
             );
-            for scope in &scopes {
-                assert!(commit.guards().contains(scope), "{rule}: {scope:?}");
-            }
-            let held = guards
-                .iter()
-                .filter(|guard| commit.guards().contains(guard));
             assert_eq!(
-                held.count(),
-                full - fixed,
-                "{rule}: each counted check as walked"
+                commit.guards(),
+                &guards[..],
+                "{rule}: the fence, each scope, then the counted rows that fit"
             );
-            for (key, guard) in counted.iter().zip(&guards) {
-                let read = probe.gets_of(key) > 0;
-                let checked = commit.guards().contains(guard);
-                assert!(checked || read, "{rule}: {key:?} is checked or read by key");
+            for (at, key) in counted.iter().enumerate() {
+                let reads = usize::from(at >= held);
+                assert_eq!(probe.gets_of(key), reads, "{rule}: reads of {key:?} by key");
             }
+            let task = Key::Task(lease.task);
+            assert_eq!(probe.gets_of(&task), 1, "{rule}: one read of the task");
             for &id in &handled {
                 assert_eq!(fx.rig.event_status(id), EventStatus::Handled, "{rule}");
             }
-            (probe, counted, Key::Task(lease.task))
         }
 
         /// `finding_task` returns the lease for the task serving `finding` and its scope chain: the rig's scope,
@@ -969,15 +980,7 @@ mod acceptance {
                 handed.hand(&observer);
             });
             let commit = || kernel.commit_step(&lease, finish(vec![], vec![]));
-            let (records, destination) = (hooked.records(), &fx.rig.destination);
-            assert_refused_after_hook(
-                fx.observer(),
-                records,
-                destination,
-                &handoff,
-                UNPROVEN,
-                commit,
-            );
+            fx.refused_after_hook(&hooked, &handoff, UNPROVEN, commit);
             let rule = format!("chained: {chained}, the link moved: {link}");
             assert_eq!(hooked.ran().before_get, 1, "{rule}: the peer's commit ran");
             assert_eq!(
@@ -1029,19 +1032,146 @@ mod acceptance {
                 handed.hand(&observer);
             });
             let commit = || kernel.commit_step(&lease, finish(handled, vec![]));
-            let (records, destination) = (hooked.records(), &fx.rig.destination);
-            assert_refused_after_hook(
-                fx.observer(),
-                records,
-                destination,
-                &handoff,
-                UNPROVEN,
-                commit,
-            );
+            fx.refused_after_hook(&hooked, &handoff, UNPROVEN, commit);
             assert_eq!(hooked.ran().before_get, 1, "the peer's commit ran");
             let result_of = IndexEntry::ResultOf(finding);
             assert_eq!(probe.reads_of(&result_of), 2, "the finish planned again");
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
+        }
+
+        /// With one counted link and 62 handled events, a finding-serving finish's fixed part exceeds the bound,
+        /// and the finish returns `TooLarge` before attempting a commit.
+        fn fixed_part_over(n: u64) {
+            let fx = Fx::new(n);
+            let finding = fx.subject("finding");
+            let lease = fx.task(Serves::Finding(finding));
+            let verifier = fx.verifier();
+            let copy = fx.bytes("the counted copy");
+            let evidence = vec![EvidenceRef::Blob(ContentHash::of(&copy))];
+            let judge = fx.new_link(finding, Origin::Owner, "judges", evidence, fx.home());
+            fx.rig.put(Record::Link(judge.clone()));
+            let result = fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
+            let handled = bound_events(&fx, lease.task, 62);
+            let (kernel, probe, hooked) = fx.probed(false);
+            let commit = || kernel.commit_step(&lease, finish(handled, vec![]));
+            let (records, destination) = (hooked.records(), &fx.rig.destination);
+            assert_refused(
+                fx.observer(),
+                records,
+                destination,
+                KernelError::TooLarge,
+                commit,
+            );
+            let attempts = hooked.commit_attempts();
+            assert_eq!(attempts, vec![], "a plan over the bound reaches no commit");
+            for key in [Key::Link(judge.id), Key::Claim(result.id)] {
+                assert_eq!(probe.gets_of(&key), 1, "{key:?} is read again by key");
+            }
+            let scope = Key::Scope(fx.rig.scope);
+            assert_eq!(
+                probe.gets_of(&scope),
+                2,
+                "the size check reads the scope again"
+            );
+        }
+
+        /// A finding-serving finish over 63 handled events counts its one readable link. As the finish reads the
+        /// counted result by key, a peer grants the task's scope read access to a second owner link's compartment.
+        /// The size check detects the scope change, so the finish replans, counts the newly readable link, finds
+        /// its copy uncited by any result and answers `UNPROVEN`.
+        fn scope_moved_over_bound(n: u64) {
+            let fx = Fx::new(n);
+            let finding = fx.subject("finding");
+            let lease = fx.task(Serves::Finding(finding));
+            let verifier = fx.verifier();
+            let copy = fx.bytes("the counted copy");
+            fx.link(finding, Origin::Owner, &copy, fx.home());
+            let counted = fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
+            let unread = fx.verifier();
+            let uncited = fx.bytes("a copy no result cites");
+            fx.link(finding, Origin::Owner, &uncited, CompartmentId::of(unread));
+            let handled = bound_events(&fx, lease.task, 63);
+            let scope = fx.rig.scope;
+            let granted = fx.rig.scope_record(scope, None, &[scope, unread]);
+            let (kernel, probe, hooked) = fx.probed(false);
+            let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
+            let (put, handed) = (peer_put(&fx.rig, Record::Scope(granted)), handoff.clone());
+            hooked.before_get(Key::Claim(counted.id), move || {
+                put();
+                handed.hand(&observer);
+            });
+            let commit = || kernel.commit_step(&lease, finish(handled, vec![]));
+            fx.refused_after_hook(&hooked, &handoff, UNPROVEN, commit);
+            assert_eq!(hooked.ran().before_get, 1, "the peer's grant ran");
+            let result_of = IndexEntry::ResultOf(finding);
+            assert_eq!(probe.reads_of(&result_of), 2, "the finish planned again");
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
+        }
+
+        /// A goal-serving finish over 63 handled events answers `LeaseLost` where a peer cancels its task right
+        /// after the size check reads the task row: the lease's second acceptance behind `TooLarge` sees the cancel.
+        fn lost_behind_the_size_check(n: u64) {
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let handled = bound_events(&fx, lease.task, 63);
+            let (kernel, hooked) = fx.hooked();
+            let (peer, _) = fx.worker();
+            let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
+            let (handed, task) = (handoff.clone(), lease.task);
+            hooked.after_get(Key::Task(task), || {});
+            hooked.after_get(Key::Task(task), move || {
+                assert_eq!(peer.cancel_task(task), Ok(()));
+                handed.hand(&observer);
+            });
+            let commit = || kernel.commit_step(&lease, finish(handled, vec![]));
+            fx.refused_after_hook(&hooked, &handoff, KernelError::LeaseLost, commit);
+            assert_eq!(hooked.ran().after_get, 2, "the cancel ran");
+            let reads = hooked.reads(&Key::Task(task));
+            assert_eq!(
+                reads, 3,
+                "the plan, the size check and the lease's second acceptance"
+            );
+            let attempts = hooked.commit_attempts();
+            let fenced = vec![Err(CommitError::Fenced(task))];
+            assert_eq!(
+                attempts, fenced,
+                "the one commit attempt is the fence's judgment of the lease"
+            );
+        }
+
+        /// Over a handle killed before its first commit, a goal-serving finish over 63 handled events returns
+        /// `TooLarge` before attempting a commit, and a finish of 62 of them answers `Unavailable` at its commit.
+        fn over_a_killed_handle(n: u64) {
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let handled = bound_events(&fx, lease.task, 63);
+            let (kernel, hooked) = fx.hooked();
+            hooked.records().kill_after(0);
+            let (records, destination) = (hooked.records(), &fx.rig.destination);
+            let over = || kernel.commit_step(&lease, finish(handled.clone(), vec![]));
+            assert_refused(
+                fx.observer(),
+                records,
+                destination,
+                KernelError::TooLarge,
+                over,
+            );
+            let attempts = hooked.commit_attempts();
+            assert_eq!(attempts, vec![], "a plan over the bound reaches no commit");
+            let fits = || kernel.commit_step(&lease, finish(handled[..62].to_vec(), vec![]));
+            assert_refused(
+                fx.observer(),
+                records,
+                destination,
+                KernelError::Unavailable,
+                fits,
+            );
+            let attempts = hooked.commit_attempts();
+            assert_eq!(
+                attempts,
+                vec![Err(CommitError::Unavailable)],
+                "the handle refuses commits"
+            );
         }
 
         /// Two tasks serve one finding, and the first holds the effect that the second's finish names. That
@@ -1585,9 +1715,7 @@ mod acceptance {
         /// holds, reading the rest by key.
         #[test]
         fn finish_names_first_failing_stage() {
-            let seed = tod_seed();
-            let mut stream = Stream::new(seed, STAGES);
-            let n = stream.between(0, u64::from(u32::MAX));
+            let (n, mut stream) = seeded(STAGES);
             stages_in_order(n);
             let mut states = [
                 OperationState::Intended,
@@ -1627,18 +1755,19 @@ mod acceptance {
             too_large(n, links, 0, false);
             too_large(n, links, stream.between(1, 3) as usize, false);
             too_large(n, links, 0, true);
-            let (probe, counted, task) = too_large(n, 30, 0, false);
-            for key in &counted {
-                assert_eq!(probe.gets_of(key), 0, "30 links: no read of {key:?} by key");
-            }
-            assert_eq!(probe.gets_of(&task), 1, "30 links: one read of the task");
+            too_large(n, 30, 0, false);
+            too_large(n, 1, 61, false);
+            fixed_part_over(n);
             for chained in [false, true] {
                 for link in [true, false] {
                     moved_past_room(n, chained, link);
                 }
             }
             truly_over(n);
+            over_a_killed_handle(n);
             disputed_over_bound(n);
+            scope_moved_over_bound(n);
+            lost_behind_the_size_check(n);
             finish_lost(n);
         }
 
@@ -1690,15 +1819,7 @@ mod acceptance {
             hooked.after_read(|| {});
             let version = fx.rig.task(lease.task).1;
             let commit = || kernel.commit_step(&lease, finish(handled.clone(), vec![]));
-            let (records, destination) = (hooked.records(), &fx.rig.destination);
-            assert_refused_after_hook(
-                fx.observer(),
-                records,
-                destination,
-                &handoff,
-                UNEVIDENCED,
-                commit,
-            );
+            fx.refused_after_hook(&hooked, &handoff, UNEVIDENCED, commit);
             assert_eq!(
                 hooked.ran().after_read,
                 2,
@@ -1808,16 +1929,8 @@ mod acceptance {
             });
             let park = Step::new(vec![], vec![], effects(&fx, 62), StepEnd::Park);
             let commit = || kernel.commit_step(&lease, park.clone());
-            let (records, destination) = (hooked.records(), &fx.rig.destination);
             let refused = KernelError::IllegalTransition;
-            assert_refused_after_hook(
-                fx.observer(),
-                records,
-                destination,
-                &handoff,
-                refused,
-                commit,
-            );
+            fx.refused_after_hook(&hooked, &handoff, refused, commit);
             assert_eq!(hooked.ran().after_read, 1, "the peer's timeout ran");
             assert_eq!(fx.rig.wait(witness).state, WaitState::TimedOut);
             let (task, unmoved) = fx.rig.task(lease.task);
@@ -1885,16 +1998,8 @@ mod acceptance {
             });
             let step = proceed(handled, effects(&fx, 1));
             let commit = || kernel.commit_step(&lease, step.clone());
-            let (records, destination) = (hooked.records(), &fx.rig.destination);
             let refused = KernelError::WrongTask;
-            assert_refused_after_hook(
-                fx.observer(),
-                records,
-                destination,
-                &handoff,
-                refused,
-                commit,
-            );
+            fx.refused_after_hook(&hooked, &handoff, refused, commit);
             assert_eq!(hooked.ran().after_get, 1, "the planted put ran");
             assert_eq!(fx.rig.event(rebound).task, Some(other.task));
         }
@@ -3046,9 +3151,7 @@ mod acceptance {
         /// late completion with the same correlation.
         #[test]
         fn completion_leaves_pending_only_beside_its_settled_wait() {
-            let seed = tod_seed();
-            let mut stream = Stream::new(seed, ONCE);
-            let n = stream.between(0, u64::from(u32::MAX));
+            let (n, mut stream) = seeded(ONCE);
             refused_beside_no_settled_wait(&mut stream, n);
             completion_beside_planned_wait(n);
             born_completed(n);
@@ -3190,25 +3293,20 @@ mod acceptance {
                 StepEnd::Continue,
             );
             let (kernel, hooked) = fx.hooked();
-            let commits = Arc::new(Mutex::new(vec![]));
-            let seen = commits.clone();
-            hooked.record_commits(move |transaction| {
-                let puts = transaction.puts().iter().map(|put| put.record().clone());
-                seen.lock().unwrap().push(puts.collect::<Vec<_>>());
-            });
+            let commits = applied(&hooked);
             assert_eq!(kernel.commit_step(&lease, beside), Ok(()));
             let commits = commits.lock().unwrap();
-            let marking = commits.iter().find(|puts| {
-                puts.iter().any(|put| {
-                    matches!(put, Record::Event(event)
+            let marking = commits.iter().find(|commit| {
+                commit.puts().iter().any(|put| {
+                    matches!(put.record(), Record::Event(event)
                         if event.id == theirs && event.status == EventStatus::Handled)
                 })
             });
             let Some(marking) = marking else {
                 panic!("no applied commit marks the event handled")
             };
-            let continued = marking.iter().any(|put| {
-                matches!(put, Record::Operation(stored)
+            let continued = marking.puts().iter().any(|put| {
+                matches!(put.record(), Record::Operation(stored)
                     if stored.id == operation
                         && stored.state == OperationState::Intended
                         && stored.task == lease.task)
@@ -3523,9 +3621,7 @@ mod acceptance {
         /// effect that it names, put by its commit or stored ahead.
         #[test]
         fn handled_mark_names_its_continuation() {
-            let seed = tod_seed();
-            let mut stream = Stream::new(seed, MARK);
-            let n = stream.between(0, u64::from(u32::MAX));
+            let (n, mut stream) = seeded(MARK);
             let mut aheads = [Ahead::Wait, Ahead::SettledWait, Ahead::Effect];
             stream.shuffle(&mut aheads);
             for ahead in aheads {
