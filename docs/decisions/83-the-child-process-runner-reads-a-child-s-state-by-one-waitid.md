@@ -102,7 +102,12 @@ call for a traced child. The module is therefore compiled twice: once in the lib
 and once in that test binary, a crate of its own outside the library's lint. The binary runs with
 `harness = false`, so a role runs on the first thread of its process; its `main` answers `--list` and `--exact`,
 so `cargo test`, nextest and the silence case run it as they run the other binaries, and it names each case that
-fails.
+fails. One selection serves its list and its run: a case that matches any positional filter, or every case where
+no such filter stands, less each case that a `--skip` filter matches, each once in the cases' order. The value
+behind `--format`, `--test-threads`, `--color`, `--logfile`, `--shuffle-seed` and `-Z` is no filter; an option
+written as `--name=value` reads as a flag, `--skip=` among them, and selects nothing. A case holds that selection
+under two filters, for a list and for a run, and the binary's own list under two names; no case reads a run of
+the binary under two filters from outside, since a run writes nothing where its cases pass.
 `tests/child.rs` gains a traced peer that replaces its image from a thread other than its leader once it read its
 input's end, so the replacement falls inside the stop's grace: the stop answers `Ok`, and the id leaves the
 process table. The reaper's unit case of a refused kill holds that the child is collected with the code of its own

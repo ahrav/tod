@@ -19,20 +19,25 @@ const ROLE_LIFE: Duration = Duration::from_secs(30);
 const GRACE_PACES: u32 = 200;
 const ECHILD: i32 = 10;
 const SILENT: &str = "the_cases_write_nothing_on_standard_output";
+const EXITS: &str = "a_child_that_exits_by_itself_reads_as_exited_and_stays_waitable";
+const IDLES: &str = "a_child_that_idles_through_a_grace_reads_as_running";
 
-const CASES: [(&str, fn()); 6] = [
+type Case = (&'static str, fn());
+
+const CASES: [Case; 7] = [
+    (
+        "two_filters_select_each_case_that_matches_either",
+        two_filters_select_each_case_that_matches_either,
+    ),
     (
         "a_report_reads_as_an_exit_by_its_code_alone",
         a_report_reads_as_an_exit_by_its_code_alone,
     ),
     (
-        "a_child_that_exits_by_itself_reads_as_exited_and_stays_waitable",
+        EXITS,
         a_child_that_exits_by_itself_reads_as_exited_and_stays_waitable,
     ),
-    (
-        "a_child_that_idles_through_a_grace_reads_as_running",
-        a_child_that_idles_through_a_grace_reads_as_running,
-    ),
+    (IDLES, a_child_that_idles_through_a_grace_reads_as_running),
     (
         "a_traced_child_stopped_by_sigstop_reads_as_another_report",
         a_traced_child_stopped_by_sigstop_reads_as_another_report,
@@ -68,46 +73,54 @@ fn roles(role: &str, _seed: u64) -> Part {
 /// and `--exact` matches the full case name.
 fn main() {
     peer::play(roles);
-    let mut args = std::env::args().skip(1);
+    let (list, chosen) = chosen(std::env::args().skip(1));
+    let mut failed = false;
+    for (name, case) in chosen {
+        if list {
+            println!("{name}: test");
+        } else if std::panic::catch_unwind(case).is_err() {
+            eprintln!("test {name} ... FAILED");
+            failed = true;
+        }
+    }
+    if failed {
+        std::process::exit(101);
+    }
+}
+
+/// `chosen` returns the parsed `--list` flag and the selected entries in `CASES` order. A parsed `--ignored`
+/// selects zero cases. Otherwise, selection starts with all cases, positional filters retain their combined
+/// matches, and `--skip` filters remove theirs.
+fn chosen(mut args: impl Iterator<Item = String>) -> (bool, Vec<Case>) {
     let (mut list, mut exact, mut ignored) = (false, false, false);
-    let (mut named, mut skipped) = (None, Vec::new());
+    let (mut named, mut skipped) = (Vec::new(), Vec::new());
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--list" => list = true,
             "--exact" => exact = true,
             "--ignored" => ignored = true,
             "--skip" => skipped.extend(args.next()),
-            "--format" | "--test-threads" | "--color" | "--logfile" => drop(args.next()),
+            "--format" | "--test-threads" | "--color" | "--logfile" | "--shuffle-seed" | "-Z" => {
+                drop(args.next());
+            }
             flag if flag.starts_with('-') => (),
-            _ => named = named.or(Some(arg)),
+            _ => named.push(arg),
         }
     }
-    let chosen = |case: &str| {
-        let hit = |filter: &String| {
-            if exact {
-                case == filter
-            } else {
-                case.contains(filter.as_str())
-            }
-        };
-        !ignored && named.as_ref().is_none_or(hit) && !skipped.iter().any(hit)
+    let hit = |filter: &String, case: &str| {
+        if exact {
+            case == filter
+        } else {
+            case.contains(filter.as_str())
+        }
     };
-    let mut failed = false;
-    for (name, case) in CASES {
-        match (chosen(name), list) {
-            (true, true) => println!("{name}: test"),
-            (true, false) => {
-                if std::panic::catch_unwind(case).is_err() {
-                    eprintln!("test {name} ... FAILED");
-                    failed = true;
-                }
-            }
-            (false, _) => (),
-        }
-    }
-    if failed {
-        std::process::exit(101);
-    }
+    let chosen = |case: &str| {
+        !ignored
+            && (named.is_empty() || named.iter().any(|filter| hit(filter, case)))
+            && !skipped.iter().any(|filter| hit(filter, case))
+    };
+    let cases = CASES.into_iter().filter(|(name, _)| chosen(name)).collect();
+    (list, cases)
 }
 
 struct Kept(Option<Child>);
@@ -144,6 +157,84 @@ fn start(role: &str) -> Kept {
 
 fn read(pid: u32) -> io::Result<State> {
     peer::guarded("the status read", move || status::read(pid))
+}
+
+fn names(args: &[&str]) -> (bool, Vec<&'static str>) {
+    let (list, cases) = chosen(args.iter().map(|arg| (*arg).to_owned()));
+    (list, cases.into_iter().map(|(name, _)| name).collect())
+}
+
+fn two_filters_select_each_case_that_matches_either() {
+    let all: Vec<&str> = CASES.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names(&[]),
+        (false, all.clone()),
+        "with no filter a run takes every case"
+    );
+    let valued = [
+        ["--format", "terse"],
+        ["--test-threads", "1"],
+        ["--color", "never"],
+        ["--logfile", "log"],
+        ["--shuffle-seed", "7"],
+        ["-Z", "unstable-options"],
+    ];
+    for option in valued {
+        assert_eq!(
+            names(&[option.as_slice(), &["--list"]].concat()),
+            (true, all.clone()),
+            "the value of {} is no filter, so a list holds every case",
+            option[0]
+        );
+    }
+    for flag in [&[][..], &["--list"]] {
+        let list = !flag.is_empty();
+        let chosen = |filters: &[&str]| names(&[flag, filters].concat());
+        assert_eq!(
+            chosen(&["idles", "exits_by_itself"]),
+            (list, vec![EXITS, IDLES]),
+            "two filters select each case that matches either, in the cases' order, for a list ({list}) and a run alike"
+        );
+        assert_eq!(
+            chosen(&["--exact", IDLES, EXITS]),
+            (list, vec![EXITS, IDLES]),
+            "two whole names under --exact select both cases"
+        );
+        assert_eq!(
+            chosen(&["--exact", "idles", EXITS]),
+            (list, vec![EXITS]),
+            "--exact holds each filter to a whole name"
+        );
+        assert_eq!(
+            chosen(&["a_child", "child_that_idles"]),
+            (list, vec![EXITS, IDLES]),
+            "a case that two filters match is selected once"
+        );
+        assert_eq!(
+            chosen(&["a_child", "--skip", "idles"]),
+            (list, vec![EXITS]),
+            "a --skip filter takes out a case that a positional filter matches"
+        );
+        assert_eq!(
+            chosen(&["a_child", "--ignored"]),
+            (list, Vec::new()),
+            "--ignored selects no case, since the binary holds no ignored case"
+        );
+    }
+    let mut list = Command::new(std::env::current_exe().expect("the test binary's path"));
+    list.args(["--list", "--format", "terse", "--exact", IDLES, EXITS]);
+    let listed = peer::silence::bounded(&mut list, peer::silence::LIFE)
+        .unwrap_or_else(|_| panic!("the test binary lists its cases"));
+    assert!(
+        listed.status.success(),
+        "the list under two filters ends with status 0: {}",
+        listed.status
+    );
+    assert_eq!(
+        String::from_utf8(listed.stdout).as_deref(),
+        Ok(format!("{EXITS}: test\n{IDLES}: test\n").as_str()),
+        "the binary itself lists both cases that its two filters name"
+    );
 }
 
 fn a_report_reads_as_an_exit_by_its_code_alone() {
