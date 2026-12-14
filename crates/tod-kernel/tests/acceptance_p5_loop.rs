@@ -110,6 +110,7 @@ impl Fixture {
             answers: Mutex::new(vec![]),
             fail_poll: Mutex::new(None),
             stops: Mutex::new(vec![]),
+            stop_tasks: Mutex::new(vec![]),
             on_submit: Mutex::new(None),
             panic_stop: AtomicBool::new(false),
         });
@@ -249,6 +250,7 @@ struct Logged {
     answers: Mutex<Vec<(CorrelationId, u64)>>,
     fail_poll: Mutex<Option<PortErrorKind>>,
     stops: Mutex<Vec<CorrelationId>>,
+    stop_tasks: Mutex<Vec<TaskId>>,
     on_submit: Mutex<Option<Hook>>,
     panic_stop: AtomicBool,
 }
@@ -300,6 +302,7 @@ impl Runner for Logged {
 
     fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
         locked(&self.stops).push(run);
+        locked(&self.stop_tasks).push(task);
         self.named(run, task);
         assert!(
             !self.panic_stop.load(Ordering::SeqCst),
@@ -3050,7 +3053,7 @@ mod acceptance {
 
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
             fx.play(seed, |_| Role::once(vec![Step::Hang]));
-            fx.task("stop-panics");
+            let task = fx.task("stop-panics");
             fx.start();
             fx.logged.panic_stop.store(true, Ordering::SeqCst);
             let run = fx.run();
@@ -3061,6 +3064,11 @@ mod acceptance {
             }));
             assert!(caught.is_err(), "the outer panic is caught");
             assert_eq!(*locked(&fx.logged.stops), [run], "the drop tried one stop");
+            assert_eq!(
+                *locked(&fx.logged.stop_tasks),
+                [task],
+                "the stop of the unwind names the task of the worker's lease"
+            );
             assert_eq!(fx.runner.log(run), [], "the panicking stop reached no run");
         }
 
