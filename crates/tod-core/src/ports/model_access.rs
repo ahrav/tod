@@ -892,6 +892,56 @@ mod tests {
     }
 
     #[test]
+    fn a_shaped_cached_count_within_the_input_stands_as_scripted() {
+        let model = ModelVersion::new("model-1").unwrap();
+        let instructions = InstructionVersion::new("instructions-1").unwrap();
+        let request = ModelRequest {
+            prompt: b"request",
+            breakpoints: &[3, 7],
+            model: &model,
+            instructions: &instructions,
+            max_output: 64,
+        };
+        let seeded_id = CorrelationId::mint(Timestamp::from_millis(1), 1).unwrap();
+        let seeded = InMemoryModelAccess::new(9)
+            .call(seeded_id, &request)
+            .unwrap();
+        assert_eq!(
+            (seeded.usage.input, seeded.usage.cached),
+            (7, 0),
+            "the seeded answer counts 7 input bytes and no cached one"
+        );
+        let stand_in = InMemoryModelAccess::new(9);
+        for (draw, scripted, counted) in [
+            (2, 0, 0),
+            (3, 1, 1),
+            (4, 3, 3),
+            (5, 6, 6),
+            (6, 7, 7),
+            (7, 8, 7),
+        ] {
+            let correlation = CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap();
+            stand_in.shape_next(AnswerShape {
+                cached: Some(scripted),
+                ..AnswerShape::default()
+            });
+            let shaped = stand_in.call(correlation, &request).unwrap();
+            let usage = Usage {
+                cached: counted,
+                ..seeded.usage
+            };
+            let want = ModelAnswer {
+                usage,
+                ..seeded.clone()
+            };
+            assert_eq!(
+                shaped, want,
+                "a scripted cached count of {scripted} over 7 input bytes counts {counted}"
+            );
+        }
+    }
+
+    #[test]
     fn a_fresh_call_from_the_hook_is_sent_and_runs_the_hook_again() {
         let model = ModelVersion::new("model-1").unwrap();
         let instructions = InstructionVersion::new("instructions-1").unwrap();
