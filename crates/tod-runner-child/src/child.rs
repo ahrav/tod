@@ -850,7 +850,8 @@ mod tests {
         assert_eq!(
             status.expect("the case collects the watcher").code(),
             Some(roles::WATCH_CODE),
-            "the watcher exits by itself while the test process stands under the watched id, since the process it watches has another start time"
+            "the watcher exits by itself while the test process stands under the watched id, since the process it watches has another start time; a watcher that exits with {expired} read its watched process as standing at every check",
+            expired = roles::WATCH_EXPIRED
         );
         drop(input);
     }

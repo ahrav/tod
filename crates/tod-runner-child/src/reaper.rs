@@ -433,7 +433,8 @@ mod tests {
         assert_eq!(
             collected_code(pid),
             (Wait::Std, Some(roles::WATCH_CODE), None),
-            "the reaper collects the child with the code of its own exit: no signal ended it, and the wait of the standard library runs behind the read of its exit"
+            "the reaper collects the child with the code of its own exit: no signal ended it, and the wait of the standard library runs behind the read of its exit; a watcher that exits with {expired} read the watched child as standing at every check",
+            expired = roles::WATCH_EXPIRED
         );
         UNKILLABLE.store(0, Ordering::SeqCst);
     }
@@ -483,7 +484,8 @@ mod tests {
         assert_eq!(
             collected_code(pid),
             (Wait::Raw, Some(roles::WATCH_CODE), None),
-            "the reaper collects the child with the code of its own exit by the collecting wait: no signal ended it"
+            "the reaper collects the child with the code of its own exit by the collecting wait: no signal ended it; a watcher that exits with {expired} read the watched child as standing at every check",
+            expired = roles::WATCH_EXPIRED
         );
         let (refusals, signals) = child::kills(own);
         assert_eq!(

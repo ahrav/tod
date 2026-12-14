@@ -95,6 +95,8 @@ pub(crate) fn asking(witness: &PipeWriter, grace: Duration) -> Launch {
 pub(crate) const ASKED: &[u8] = b"asked";
 pub(crate) const DRAINED: &[u8] = b"the child read its input's end";
 pub(crate) const WATCH_CODE: i32 = 7;
+/// `WATCH_EXPIRED` means every `watched.gone()` check returned false before the `watch` role exited.
+pub(crate) const WATCH_EXPIRED: i32 = 8;
 
 fn send_request() -> io::Result<()> {
     let frame = wire::request_frame(&request()).expect("the request fits one frame");
@@ -152,14 +154,14 @@ fn play() {
             (Some("sleep" | "ask"), _) => {}
             (Some("watch"), Some(watched)) => {
                 if watched.gone() {
-                    break;
+                    std::process::exit(WATCH_CODE);
                 }
             }
             other => panic!("no role is named {other:?}"),
         }
         thread::sleep(PACE);
     }
-    std::process::exit(if role == "watch" { WATCH_CODE } else { 0 });
+    std::process::exit(if role == "watch" { WATCH_EXPIRED } else { 0 });
 }
 
 pub(crate) const HANG_GUARD: Duration = Duration::from_secs(20);
