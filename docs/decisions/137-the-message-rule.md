@@ -76,7 +76,12 @@ the hash of the empty byte string in its place, while the stored row keeps the e
 test a scope's name against the digest once it cannot read the scope's row. The view withholds `payload_hash`
 alone and hands a run a destination's receipt as stored, so that guarantee holds where the adapter under `owner`
 gives a receipt that holds no byte derived from the payload or its hash, its sixth duty in
-`137-the-hidden-set-its-cost-and-the-first-channel-adapter-s-duti.md`. The view withholds the digest alone,
+`137-the-hidden-set-its-cost-and-the-first-channel-adapter-s-duti.md`. The view changes the wake-context rule of
+`57-lease-renewal-the-work-queue-the-wake-context-and-a-cancel-t.md`, by which the value equals a filter over
+the store, and of `57-pending-event-ids-of-any-compartment-the-task-row-in-the-wak.md`, which holds that rule in
+full: the operations to `owner` that `wake_context` lists differ from the stored rows in `payload_hash` alone,
+and every other field of theirs and every other destination's row are listed as stored.
+The view withholds the digest alone,
 as the decision panel's dissenting seat measured: the operation's envelope, with the scope row's name in clear,
 stays in the blob store of the task's compartment, and its send goes on. The intent's check compares the two
 compartment fields and walks no chain. The kind is `Unavailable` because the mark answers it for an owner
