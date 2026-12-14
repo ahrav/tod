@@ -22,7 +22,8 @@ mod records {
         (
             "Scope",
             "id: ScopeId; parent: Option<ScopeId>; goal_version: GoalVersion; authority: Authority; budget: Budget; \
-             name: ScopeName; aliases: AliasSet; purpose: Option<Purpose>; state: ScopeState",
+             name: ScopeName; aliases: AliasSet; purpose: Option<Purpose>; state: ScopeState; \
+             paused_at: Option<Timestamp>",
         ),
         (
             "Event",
