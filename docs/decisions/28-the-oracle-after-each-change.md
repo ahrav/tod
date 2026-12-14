@@ -27,7 +27,11 @@ the calling slot's own `register_wait` that puts the marked wait where the snaps
 that correlation id, with the run's last snapshot at the verb's start mark and the snapshot behind that commit
 (decision 7, ticket 27's `C18`). A commit of the verb ahead of that one, a guard-only commit among them, leaves
 the rule on the creating commit, so the I3.b premise counts once for each `register_wait` that creates its wait
-(round three's `C15`). A step whose commits the store
+(round three's `C15`). The engine hands the registration rule the mark of a `commit_step` as well, at an applied
+commit of the calling slot whose puts hold the key of a wait the step names, where the snapshot before that commit
+holds no wait under that id and the snapshot behind it holds one, so a rule on a wait that a step stores reads
+the input that a rule on a registered wait reads; `slot::registration` counts no premise for a step's mark, and
+the I3.b premise stays with `register_wait`. A step whose commits the store
 refused reaches no rule. A `Point::Probe` runs `i5_e` over the run's last snapshot stamped with the store's time
 at the probe, where the probe's end mark says it is judged. A `Point::End` runs the four end conditions
 (`check_end`) once, on a final snapshot with the expected work. The functions run in the order of decision 7's
