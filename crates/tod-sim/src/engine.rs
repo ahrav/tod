@@ -1249,10 +1249,6 @@ impl Engine for Run {
         } else {
             Vec::new()
         };
-        #[cfg(test)]
-        if let Some(seen) = self.hooks.instants.as_ref().filter(|_| faulting && delay) {
-            seen(&instants);
-        }
         let answer = {
             let mut core = self.core();
             let at = slot_index(slot);
@@ -1292,6 +1288,10 @@ impl Engine for Run {
                     now,
                     instants: &instants,
                 };
+                #[cfg(test)]
+                if let Some(seen) = self.hooks.instants.as_ref().filter(|_| faulting && delay) {
+                    seen(ctx.instants);
+                }
                 let fired = plan.fired();
                 let answer = plan.choose(&ctx);
                 core.drain();
