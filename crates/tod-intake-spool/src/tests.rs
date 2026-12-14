@@ -4748,6 +4748,9 @@ fn a_failed_checkpoint_after_a_commit_answers_the_position_and_keeps_the_handle(
     );
     assert_eq!(handle.last(&name), Ok(at(BASE + 2)), "the handle is kept");
     statements.deny(Some("FULL"));
+    let main = dir.join(FILE_NAME);
+    let (_, before) = frames(&dir);
+    let saved = std::fs::read(&main).expect("read the main file");
     assert_eq!(
         handle.append(&name, &arrival("c")),
         Ok(at(BASE + 3)),
@@ -4761,6 +4764,14 @@ fn a_failed_checkpoint_after_a_commit_answers_the_position_and_keeps_the_handle(
     stands(&handle, 20, "a denied threshold checkpoint");
     let (log, copied) = frames(&dir);
     assert!(copied < log, "the denied checkpoint copied nothing");
+    assert_eq!(
+        (
+            copied,
+            std::fs::read(&main).expect("read the main file") == saved
+        ),
+        (before, true),
+        "the copied count and the main file's bytes stand as they stood before the denied checkpoint's append"
+    );
     assert_eq!(handle.last(&name), Ok(at(BASE + 3)), "the handle is kept");
     statements.deny(None);
     handle.append(&name, &arrival("d")).expect("append");
