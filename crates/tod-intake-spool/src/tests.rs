@@ -6024,6 +6024,13 @@ fn a_join_beside_a_shared_holder_with_no_log_opens_no_connection() {
         std::time::Instant::now,
         |_, _| {
             retries += 1;
+            held.unlock().expect("release the case's shared hold");
+            let second = File::open(&dir).expect("open the spool directory again");
+            second
+                .try_lock()
+                .expect("the refused join released its lock");
+            drop(second);
+            held.lock_shared().expect("take the shared hold again");
             false
         },
     );
