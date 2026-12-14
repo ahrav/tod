@@ -103,6 +103,8 @@ impl Fixture {
         let logged = Arc::new(Logged {
             inner: runner.clone(),
             submits: Mutex::new(vec![]),
+            submit_errors: Mutex::new(vec![]),
+            stop_errors: Mutex::new(vec![]),
             polls: AtomicUsize::new(0),
             asked: Mutex::new(vec![]),
             answers: Mutex::new(vec![]),
@@ -240,6 +242,8 @@ impl Fixture {
 struct Logged {
     inner: Arc<InMemoryRunner>,
     submits: Mutex<Vec<(CorrelationId, TaskId)>>,
+    submit_errors: Mutex<Vec<PortErrorKind>>,
+    stop_errors: Mutex<Vec<PortErrorKind>>,
     polls: AtomicUsize,
     asked: Mutex<Vec<RunRequest>>,
     answers: Mutex<Vec<(CorrelationId, u64)>>,
@@ -264,7 +268,9 @@ impl Runner for Logged {
             hook();
         }
         locked(&self.submits).push((run, task));
-        self.inner.submit(run, task)
+        self.inner
+            .submit(run, task)
+            .inspect_err(|error| locked(&self.submit_errors).push(error.kind()))
     }
 
     fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError> {
@@ -299,7 +305,9 @@ impl Runner for Logged {
             !self.panic_stop.load(Ordering::SeqCst),
             "an armed stop panic"
         );
-        self.inner.stop(run, task)
+        self.inner
+            .stop(run, task)
+            .inspect_err(|error| locked(&self.stop_errors).push(error.kind()))
     }
 }
 
@@ -3723,6 +3731,16 @@ mod acceptance {
                 second.did(),
                 PassKind::Ended(EndCause::NotStarted),
                 "the runner refuses the repeat under the first task's run id"
+            );
+            assert_eq!(
+                *locked(&second.logged.submit_errors),
+                [PortErrorKind::OutcomeUnknown, PortErrorKind::Refused],
+                "the runner drops the first submit and refuses the retry"
+            );
+            assert_eq!(
+                *locked(&second.logged.stop_errors),
+                [PortErrorKind::Refused],
+                "the runner refuses the second task's stop"
             );
             assert_eq!(
                 commits.load(Ordering::SeqCst),

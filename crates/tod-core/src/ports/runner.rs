@@ -25,6 +25,8 @@ use crate::run::{RunReply, RunRequest};
 /// intake event that carries the same correlation id. `Runner` narrows this for a run that its caller polls,
 /// which reports its end through `Runner::poll`. `Runner` also narrows the repeat rule by the task: under an id
 /// whose accepted work belongs to another task than the call's, `Runner::submit` returns `Refused`.
+/// The task check produces this refusal. A submission lost before the check can return `Unavailable` or
+/// `OutcomeUnknown`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Submitted {
     New,

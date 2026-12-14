@@ -44,8 +44,11 @@ use tod_core::run::RunReply;
 
 pub use child::Launch;
 use child::REAP_BOUND;
+#[cfg(not(test))]
 use pump::Run;
 use reaper::Handed;
+#[cfg(test)]
+use tests::ObservedRun as Run;
 
 /// `submit` holds the launch's lock from the check of the id through the record of its run, so overlapping
 /// submissions of one free id start one child; `poll`, `answer` and `stop` take the lock of the runs alone. Each
@@ -188,6 +191,7 @@ fn end_by(run: &Arc<Run>, grace_end: Instant) {
 mod tests {
     use std::io::{PipeReader, Read};
     use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -197,12 +201,43 @@ mod tests {
     use tod_core::records::{CorrelationId, TaskId, Timestamp};
     use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply};
 
-    use super::pump::{Run, Traced};
+    use super::Run;
+    use super::pump::{Run as Pump, Traced};
     use super::{ChildRunner, Launch, child, reaper, roles, silence};
 
     const PACE: Duration = Duration::from_millis(1);
     const GRACE: Duration = Duration::from_millis(200);
     const REFUSED_END: &str = "the child could not be ended (os error 1)";
+
+    pub(super) struct ObservedRun {
+        inner: Arc<Pump>,
+        polls: AtomicUsize,
+    }
+
+    impl ObservedRun {
+        pub(super) fn start(
+            launch: &Launch,
+            reaper: mpsc::Sender<reaper::Handed>,
+        ) -> Result<Arc<Self>, PortError> {
+            Ok(Arc::new(Self {
+                inner: Pump::start(launch, reaper)?,
+                polls: AtomicUsize::new(0),
+            }))
+        }
+
+        pub(super) fn poll(&self) -> Result<RunPoll, PortError> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            self.inner.poll()
+        }
+    }
+
+    impl std::ops::Deref for ObservedRun {
+        type Target = Arc<Pump>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.inner
+        }
+    }
 
     fn run_id(draw: u128) -> CorrelationId {
         CorrelationId::mint(Timestamp::from_millis(9), draw).expect("a time inside the id range")
@@ -829,28 +864,29 @@ mod tests {
     #[test]
     fn a_poll_for_another_task_hands_over_no_request_of_a_live_child() {
         let runner = Arc::new(ChildRunner::new(roles::lingering(GRACE)));
-        let (first, second) = (run_id(4), run_id(5));
+        let first = run_id(4);
         let (witness, writer) = std::io::pipe().expect("a witness pipe");
         runner.set_launch(roles::asking(&writer, GRACE));
         let submitted = call(&runner, "the first run's submit", move |runner| {
             runner.submit(first, task())
         });
         assert_eq!(submitted, Ok(Submitted::New));
-        let first_pid = runner
-            .run(first, task())
-            .expect("the accepted run")
-            .pid()
-            .expect("the run holds its child");
-        let (_, second_pid, second_witness) = asking_run(&runner, second);
+        let run = runner.run(first, task()).expect("the accepted run");
+        let first_pid = run.pid().expect("the run holds its child");
         let [another, _] = others();
         let refused = |made: &Result<(), PortError>| matches!(made, Err(error) if error.kind() == PortErrorKind::Refused);
-        for _ in 0..8 {
+        {
             let polled = call(&runner, "a poll for another task", move |runner| {
                 runner.poll(first, another).map(drop)
             });
             assert!(
                 refused(&polled),
                 "a poll for another task is Refused: {polled:?}"
+            );
+            assert_eq!(
+                run.polls.load(Ordering::Relaxed),
+                0,
+                "a foreign poll never reaches the pump"
             );
             let answered = call(&runner, "an answer ahead of a hand-over", move |runner| {
                 runner.answer(first, task(), 1, RunReply::Stepped)
@@ -859,7 +895,6 @@ mod tests {
                 refused(&answered),
                 "the refused poll handed over no request, so the run's own answer under number 1 is Refused: {answered:?}"
             );
-            thread::sleep(PACE);
         }
         let mut polls = 0;
         let asked = loop {
@@ -878,11 +913,15 @@ mod tests {
             }),
             "the poll for the run's task hands request 1 over"
         );
-        for (id, pid) in [(first, first_pid), (second, second_pid)] {
-            let stopped = call(&runner, "the stop", move |runner| runner.stop(id, task()));
-            assert_eq!(stopped, Ok(()), "stop on the live run is Ok");
-            assert!(roles::gone(pid), "the stop reaps the child");
-        }
-        drop((witness, second_witness));
+        assert!(
+            run.polls.load(Ordering::Relaxed) > 0,
+            "the owner's poll reaches the pump"
+        );
+        let stopped = call(&runner, "the stop", move |runner| {
+            runner.stop(first, task())
+        });
+        assert_eq!(stopped, Ok(()), "stop on the live run is Ok");
+        assert!(roles::gone(first_pid), "the stop reaps the child");
+        drop(witness);
     }
 }
