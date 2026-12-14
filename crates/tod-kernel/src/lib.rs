@@ -27,7 +27,7 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Claim, Event, Key, Link, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
+    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
 };
 use tod_core::trace::TraceError;
 
@@ -35,6 +35,7 @@ mod gate;
 mod intake;
 mod leases;
 mod ledger;
+mod operator;
 mod queue;
 mod router;
 mod tasks;
@@ -69,9 +70,19 @@ pub enum KernelError {
     TaskCancelled,
     OutcomeUnknown,
     SourceUnreadable,
-    /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown.
+    /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown. A
+    /// compartment or destination mismatch on the path to `owner` also returns it, on each call that reaches
+    /// the same check over the same rows. An operation id derives from its destination and its task's
+    /// compartment. Planning a replacement of an `Intended` operation, through `request_effect` or a continuing
+    /// or parking step, returns it after the `OutOfRange` check where exactly one of the request and the stored
+    /// operation names `owner`.
+    /// Planning a new or replacement intent to `owner` then returns it where the compartment of the task's own
+    /// scope row differs from the task's.
     Unavailable,
-    /// The record a call names is absent from the store.
+    /// The record a call names is absent from the store. Planning a new or replacement intent to `owner`,
+    /// through `request_effect` or a continuing or parking step, also returns it with the key of the leased
+    /// task's own scope where that scope's row is absent; planning an intent to another destination reads no
+    /// scope row.
     NotFound(Key),
     /// A timeout asked to settle a wait whose deadline the store's clock has yet to reach.
     NotDue,
@@ -96,7 +107,10 @@ pub enum KernelError {
     /// expiry leaves no later store time, or an operation's store version leaves too few versions for
     /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
     /// its state-only answers and its admission, which come first. A payload replacement of an `Intended`
-    /// operation that would leave fewer than three is refused the same way.
+    /// operation that would leave fewer than three is refused the same way. An alert whose onset passes the
+    /// time range of an id is refused by `raise_alerts` with no record committed.
+    /// For sends to `owner`, `dispatch` resolves state-only answers and admission before loading the payload,
+    /// then checks versions.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,
@@ -226,7 +240,8 @@ stored!(
     Operation,
     SourceCursor,
     Link,
-    Claim
+    Claim,
+    Note
 );
 
 /// A row of another variant under a key of `T::KIND` breaks the store's contract and ends the verb with
@@ -375,15 +390,38 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::intake::{Batch, Intake};
+    use tod_core::ports::record_store::{
+        Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+    };
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
-        CompartmentId, ContentHash, FencingToken, Key, ScopeId, Serves, Statement, Task, TaskId,
-        Timestamp, WorkerId,
+        CompartmentId, ContentHash, FencingToken, IntakeFailure, Key, Position, ScopeId, Serves,
+        SourceCursor, SourceId, Statement, Task, TaskId, Timestamp, WorkerId,
     };
     use tod_core::verbs::{ChangeRequest, Lease, Question, ToolRequest};
 
     use super::{DenialKind, Kernel, KernelError};
+
+    struct Armed {
+        error: PortError,
+        acks: AtomicUsize,
+    }
+
+    impl Intake for Armed {
+        fn read(&self, _: &SourceId, _: Position, _: usize) -> Result<Batch, PortError> {
+            Err(self.error.clone())
+        }
+
+        fn ack(&self, _: &SourceId, _: Position) -> Result<(), PortError> {
+            self.acks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
 
     fn assert_store_empty(ports: &InMemoryPorts) {
         let store = ports.record_store();
@@ -428,6 +466,67 @@ mod tests {
             Err(KernelError::NotBuilt)
         );
         assert_store_empty(&ports);
+    }
+
+    #[test]
+    fn a_failed_read_stores_the_kind_and_the_detail_the_port_returned() {
+        let kinds = [
+            PortErrorKind::Unavailable,
+            PortErrorKind::Refused,
+            PortErrorKind::OutcomeUnknown,
+        ];
+        let long = "the read timed out; ".repeat(PortError::MAX_DETAIL_LEN);
+        let details = ["the read timed out", &long[..PortError::MAX_DETAIL_LEN]];
+        for (kind, detail) in kinds
+            .into_iter()
+            .flat_map(|kind| details.map(|detail| (kind, detail)))
+        {
+            let ports = InMemoryPorts::new(0);
+            let created = Timestamp::from_millis(5_000);
+            ports.record_store().set(created);
+            let source = SourceId::new("ci").unwrap();
+            let scope = ScopeId::mint(created, 3).expect("a time inside the 48-bit range");
+            let compartment = CompartmentId::of(scope);
+            let cursor = SourceCursor::new(source.clone(), 1_000, scope, compartment, created);
+            let put = Transaction::new().put(Record::SourceCursor(cursor.clone()), Expect::Absent);
+            assert_eq!(ports.record_store().commit(put), Ok(()));
+            ports.record_store().advance(7);
+            let at = Timestamp::from_millis(5_007);
+            let error = PortError::new(kind, detail);
+            assert_eq!(error.detail(), detail, "the port's detail fits whole");
+            let mut wired = ports.ports();
+            let armed = Arc::new(Armed {
+                error: error.clone(),
+                acks: AtomicUsize::new(0),
+            });
+            wired.intake = armed.clone();
+            let kernel = Kernel::new(wired, WorkerId::mint(at, 1).unwrap());
+            assert_eq!(
+                kernel.intake(&source, 8),
+                Err(KernelError::SourceUnreadable)
+            );
+            let acks = armed.acks.load(Ordering::SeqCst);
+            assert_eq!(acks, 0, "{kind:?}: a failed read acknowledges nothing");
+            let row = ports
+                .record_store()
+                .get(&Key::SourceCursor(source))
+                .unwrap();
+            let version = row.as_ref().map(Versioned::version);
+            assert_eq!(version, Some(2), "{kind:?}: one put behind the fixture's");
+            let Some(Record::SourceCursor(stored)) = row.map(Versioned::into_record) else {
+                panic!("the cursor stands");
+            };
+            let mut failed = cursor;
+            failed.last_failure = Some(IntakeFailure::new(at, error.clone()));
+            assert_eq!(stored, failed, "{kind:?}: the stored failure alone changes");
+            let failure = stored.last_failure.expect("a stored failure");
+            assert_eq!(
+                (failure.reason().kind(), failure.reason().detail()),
+                (error.kind(), error.detail()),
+                "{kind:?}"
+            );
+            assert_eq!(failure.at(), at, "{kind:?}: the store's time of the read");
+        }
     }
 
     #[test]

@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use tod_core::message::is_owner_bound;
 use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
 use tod_core::records::{
-    ClaimState, CompartmentId, CorrelationId, DestinationId, Key, Note, Scope, ScopeId, Task,
-    TaskId, TaskState,
+    ClaimState, CompartmentId, ContentHash, CorrelationId, DestinationId, Key, Note, Operation,
+    Scope, ScopeId, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{ChangeRequest, Lease, NOTE_CHAIN_DEPTH};
 
@@ -32,8 +33,19 @@ struct Served {
     chain: Vec<(Scope, u64)>,
 }
 
-/// The gate's answer to a send: `Allow` with the scope chain the mark guards, `Block` where a scope of the chain
-/// lacks the destination or the chain cannot be resolved, and `Defer` where the task row holds both facts.
+/// A scope chain as the pause reads it: `paused` holds where the store's scope or a scope of the resolved chain
+/// holds a pause time, and `chain` is `None` for a chain that cannot be resolved.
+pub(crate) struct Judged {
+    pub(crate) paused: bool,
+    pub(crate) chain: Option<Vec<(Scope, u64)>>,
+}
+
+/// The expectation that a guard on a row read at `version` carries: that version, or `Absent`.
+pub(crate) fn expect_of(version: Option<u64>) -> Expect {
+    version.map_or(Expect::Absent, Expect::Version)
+}
+
+/// `Allow` carries the scope versions the dispatch mark must guard.
 pub(crate) enum Admission {
     Allow(Vec<(Scope, u64)>),
     Block,
@@ -42,6 +54,7 @@ pub(crate) enum Admission {
 
 /// The admission of a send to `to` by `task`, whose scope chain is `chain`, `None` for a chain that cannot be
 /// resolved. A block is judged first, so an answer that is both reads as a block.
+/// The caller must pass `None` for a paused scope chain.
 pub(crate) fn admission(
     chain: Option<Vec<(Scope, u64)>>,
     task: &Task,
@@ -64,6 +77,13 @@ pub(crate) fn chain_reads(chain: &[(Scope, u64)], compartment: CompartmentId) ->
     chain
         .iter()
         .all(|(scope, _)| scope.authority.can_read(compartment))
+}
+
+pub(crate) fn run_view(mut operation: Operation) -> Operation {
+    if is_owner_bound(&operation.destination) {
+        operation.payload_hash = ContentHash::of(&[]);
+    }
+    operation
 }
 
 /// `true` for a claim with `untrusted_origin` set that is not `Verified` and stands in a scope other than
@@ -159,6 +179,9 @@ impl Kernel {
     /// meet a moved row or a conflict `read` returns `Contended`; any other failure of the put returns
     /// `Unavailable` and serves nothing.
     /// The fact commit conflicts if any judged scope's version differs from the version the pass read.
+    ///
+    /// For an operation to `owner`, the returned row's `payload_hash` is `ContentHash::of(&[])`, and the stored
+    /// row keeps its own.
     pub fn read(&self, actor: TaskId, key: &Key) -> Result<Record, KernelError> {
         let served = self.attempt(|| {
             let mut pass = Pass::default();
@@ -173,6 +196,10 @@ impl Kernel {
                 version,
                 chain,
             } = judged?;
+            let record = match record {
+                Record::Operation(operation) => Record::Operation(run_view(operation)),
+                record => record,
+            };
             let facts = (
                 task.exposed || pass.exposed,
                 task.read_private || pass.read_private,
@@ -269,8 +296,9 @@ impl Kernel {
     }
 
     /// The scope records from `scope` to the root with their store versions, or `None` when a scope of the
-    /// chain is absent or ill-formed, or the chain returns to a scope it holds. `rows` gains the key and
-    /// version of each scope the walk loaded, `None` for an absent one.
+    /// chain is absent or ill-formed, the chain returns to a scope it holds, or the walk reaches the store's own
+    /// scope [`ScopeId::STORE`]. `rows` gains the key and version of each scope the walk loaded, `None` for an
+    /// absent one; the walk stops at the store's id before it loads that row.
     pub(crate) fn scope_chain(
         &self,
         scope: ScopeId,
@@ -278,7 +306,7 @@ impl Kernel {
     ) -> Result<Option<Vec<(Scope, u64)>>, KernelError> {
         let (mut chain, mut seen, mut next) = (Vec::new(), BTreeSet::new(), Some(scope));
         while let Some(id) = next {
-            if !seen.insert(id) {
+            if id == ScopeId::STORE || !seen.insert(id) {
                 return Ok(None);
             }
             let key = Key::Scope(id);
@@ -292,6 +320,42 @@ impl Kernel {
             chain.push((record, version));
         }
         Ok(Some(chain))
+    }
+
+    /// The store's scope with its store version, `None` where no pause was ever written. A row at the key
+    /// whose fields other than `created_at` and `paused_at` differ from [`Scope::store`]'s is `Unavailable`,
+    /// so bind and the mark judge the pause from the store's own record shape alone.
+    pub(crate) fn load_store_scope(&self) -> Result<Option<(Scope, u64)>, KernelError> {
+        let loaded = self.load::<Scope>(&Key::Scope(ScopeId::STORE))?;
+        if let Some((scope, _)) = &loaded {
+            let mut canonical = Scope::store(scope.created_at);
+            canonical.paused_at = scope.paused_at;
+            if *scope != canonical {
+                return Err(KernelError::Unavailable);
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Judges the pause of `scope`'s chain from `store`, the store's scope as the caller read it, and the chain
+    /// walk that follows that read. `rows` gains the store's scope and then each scope the walk loaded, each with
+    /// its version or as absent, so the caller guards every row the judgment rests on. For a chain the walk
+    /// cannot resolve only the store's pause counts: a time on a scope loaded before the walk stopped pauses
+    /// nothing.
+    pub(crate) fn judged_chain(
+        &self,
+        store: Option<&(Scope, u64)>,
+        scope: ScopeId,
+        rows: &mut Vec<(Key, Option<u64>)>,
+    ) -> Result<Judged, KernelError> {
+        rows.push((
+            Key::Scope(ScopeId::STORE),
+            store.map(|(_, version)| *version),
+        ));
+        let chain = self.scope_chain(scope, rows)?;
+        let held = |(scope, _): &(Scope, u64)| scope.paused_at.is_some();
+        let paused = store.is_some_and(held) || chain.iter().flatten().any(held);
+        Ok(Judged { paused, chain })
     }
 }
 
@@ -315,5 +379,123 @@ impl Kernel {
             return Err(KernelError::IllegalTransition);
         }
         Err(KernelError::Denied(DenialKind::Oversight))
+    }
+}
+
+use tod_core::verbs::Denial;
+
+impl Kernel {
+    /// The rule of the gate that denies a send of `task` to `to` on the rows as they stand, or `None` where the
+    /// chain resolves, every scope of it grants `to` and the task's row holds at most one of the two facts. A
+    /// task row that holds both `exposed` and `read_private` answers `Denial::Hold` ahead of any chain read; a
+    /// chain that `scope_chain` cannot resolve answers `Denial::Chain`; and a chain with a scope that lacks
+    /// `to` answers `Denial::Publish` with the first such scope from the task's own and the chain's effective
+    /// publish set. A task with no stored row answers `NotFound` with the task's key. The hold reads the same two
+    /// facts as the `Defer` arm of `admission`.
+    ///
+    /// The read is host-side: it takes no lease, judges no task state, commits nothing and calls no port but
+    /// the record store's `get`. An answer stands once the task row and every scope row the walk loaded still
+    /// hold the versions the pass read; a mismatch starts a fresh pass, and after `ATTEMPTS` passes the read
+    /// returns `Contended`.
+    ///
+    /// `Ok(None)` means the chain resolved, every scope granted `to`, and the task row held at most one of
+    /// `exposed` and `read_private` on the versions the pass confirmed. A later write can change the gate's
+    /// decision before dispatch.
+    pub fn publish_denial(
+        &self,
+        task: TaskId,
+        to: &DestinationId,
+    ) -> Result<Option<Denial>, KernelError> {
+        self.attempt(|| {
+            let key = Key::Task(task);
+            let (row, version) = self.fetch::<Task>(key.clone())?;
+            let mut rows = vec![(key, Some(version))];
+            let answer = if row.exposed && row.read_private {
+                Some(Denial::Hold)
+            } else {
+                match self.scope_chain(row.scope, &mut rows)? {
+                    None => Some(Denial::Chain),
+                    Some(chain) => publish_rule(&chain, to),
+                }
+            };
+            if !self.unchanged(&rows)? {
+                return Ok(Plan::Retry);
+            }
+            Ok(Plan::Done(answer))
+        })
+    }
+}
+
+/// The publish rule's answer over a resolved `chain`: the first scope that lacks `to`, with the destinations
+/// that every scope of the chain grants, or `None` where every scope grants `to`.
+fn publish_rule(chain: &[(Scope, u64)], to: &DestinationId) -> Option<Denial> {
+    let grants = |candidate: &DestinationId| {
+        chain
+            .iter()
+            .all(|(scope, _)| scope.authority.can_publish(candidate))
+    };
+    let (lacking, _) = chain
+        .iter()
+        .find(|(scope, _)| !scope.authority.can_publish(to))?;
+    let allowed = lacking
+        .authority
+        .publish_set()
+        .filter(|&candidate| grants(candidate));
+    Some(Denial::Publish {
+        scope: lacking.id,
+        allowed: allowed.cloned().collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::records::{
+        Authority, Budget, CompartmentId, Cost, DestinationId, Scope, ScopeId, Serves, Task,
+        TaskId, Timestamp,
+    };
+
+    use super::{Admission, admission};
+
+    type Judge = fn(Option<Vec<(Scope, u64)>>, &Task, &DestinationId) -> Admission;
+
+    #[test]
+    fn admission_judges_the_chain_it_is_handed() {
+        let judge: Judge = admission;
+        let at = Timestamp::from_millis(1);
+        let to = DestinationId::new("tracker").unwrap();
+        let id = ScopeId::mint(at, 3).unwrap();
+        let budget = Budget::capped_at(Cost::from_billionths(1));
+        let granted = Authority::empty().with_publish(to.clone());
+        let open = Scope::new(id, granted, budget, CompartmentId::of(id), at);
+        let closed = Scope::new(id, Authority::empty(), budget, CompartmentId::of(id), at);
+        let chain = |scope: &Scope| Some(vec![(scope.clone(), 4)]);
+        let mut task = Task::new(
+            TaskId::mint(at, 2).unwrap(),
+            Serves::Goal,
+            id,
+            CompartmentId::of(id),
+            at,
+        );
+        for both in [false, true] {
+            (task.exposed, task.read_private) = (both, both);
+            assert!(
+                matches!(judge(None, &task, &to), Admission::Block),
+                "{both}"
+            );
+            assert!(
+                matches!(judge(chain(&closed), &task, &to), Admission::Block),
+                "{both}"
+            );
+            let answer = judge(chain(&open), &task, &to);
+            match answer {
+                Admission::Allow(held) if !both => assert_eq!(held, vec![(open.clone(), 4)]),
+                Admission::Defer if both => {}
+                Admission::Allow(_) | Admission::Block | Admission::Defer => {
+                    panic!(
+                        "both facts {both}: a granted chain answers Allow without both facts and Defer with them"
+                    )
+                }
+            }
+        }
     }
 }
