@@ -116,6 +116,10 @@ mod tests {
             "recovery_throughputs",
             "Recovery_Throughput",
             "recovery-throughput",
+            "cost",
+            "cost_per_accepted_reports",
+            "Cost_Per_Accepted_Report",
+            "cost-per-accepted-report",
             "bytes_per_event",
             "hot_bytes",
             "recovery_throughput",
@@ -239,13 +243,13 @@ mod tests {
                 .cloned()
                 .unwrap_or_default()
         };
-        let budget = "name = \"recovery_throughput\"\nharness = false\n";
+        let budget = "name = \"cost_per_accepted_report\"\nharness = false\n";
         let gated = format!("{budget}'required-features' = [\"blob-fs\"]\n");
         let gated = manifest.replacen(budget, &gated, 1);
         assert_ne!(gated, manifest, "the budget bench's table is found");
         let message = refusal(&gated);
         assert!(
-            message.contains("a budget bench target needs no feature: recovery_throughput"),
+            message.contains("a budget bench target needs no feature: cost_per_accepted_report"),
             "{message}"
         );
         let both = "[\"store-sqlite\", \"blob-fs\"]";
