@@ -21,9 +21,9 @@ use tod_core::ports::sandbox::{
 };
 use tod_core::records::{
     Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EffectKind,
-    EventId, InstructionVersion, Key, ModelVersion, Operation, OperationId, OperationState,
-    PayloadRef, Receipt, ScopeId, Serves, SourceId, Spend, Task, TaskId, TaskState, Timestamp,
-    Trigger, Wait, WaitState, WorkerId, encode,
+    EventId, EventStatus, InstructionVersion, Key, ModelVersion, Operation, OperationId,
+    OperationState, PayloadRef, Receipt, ScopeId, Serves, SourceId, Spend, Task, TaskId, TaskState,
+    Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
 };
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest};
 use tod_core::trace::{TraceLabel, run_entry_id};
@@ -1423,6 +1423,35 @@ fn handed_out(pages: &[(IndexEntry, usize, usize)], entry: &IndexEntry) -> usize
     of_entry.map(|(_, _, rows)| rows).sum()
 }
 
+/// The observer scan supplies expected keys independently of `IndexEntry::PendingEventTask(task)`.
+fn pending_of(world: &World, task: TaskId) -> Vec<Key> {
+    let rows = world.rig.observer().scan(RecordKind::Event).unwrap();
+    let pending = rows.into_iter().filter_map(|row| match row.into_record() {
+        Record::Event(event)
+            if event.task == Some(task) && event.status == EventStatus::Pending =>
+        {
+            Some(Key::Event(event.id))
+        }
+        _ => None,
+    });
+    let mut keys: Vec<Key> = pending.collect();
+    keys.sort_unstable();
+    keys
+}
+
+fn behind(key: &Key) -> Ask {
+    Ask::Fixed(RunRequest::RowKeys {
+        after: Some(key.clone()),
+    })
+}
+
+fn one_page(listed: &[Key], from: usize) -> RunReply {
+    RunReply::RowKeys {
+        keys: listed[from..].to_vec(),
+        more: false,
+    }
+}
+
 mod acceptance {
     mod p5 {
         use super::super::*;
@@ -2594,6 +2623,84 @@ mod acceptance {
                 Some(denied),
                 "the task past the bound is denied its keys behind the narrowed scope"
             );
+        }
+
+        /// The test expects `Some(Contended)` when the scope's row moves into the page behind the cursor.
+        #[test]
+        fn row_keys_behind_a_cursor_run_the_read_check_of_a_first_page() {
+            let world = World::new();
+            let task = world.task("resumed");
+            let (row, _) = world.rig.task(task);
+            let (mut operations, mut waits) = (Vec::new(), Vec::new());
+            for n in 0..3 {
+                let operation = confirmed_operation(&world, &row, n);
+                operations.push(operation.key());
+                world.rig.put(operation);
+                let wait = padded_wait(&world, &row, 0);
+                waits.push(wait.key());
+                world.rig.put(wait);
+            }
+            operations.sort_unstable();
+            waits.sort_unstable();
+            let events = pending_of(&world, task);
+            assert_eq!(events.len(), 1, "the task's goal event");
+            let parts = [vec![Key::Task(task)], operations, waits, events];
+            let cursors = [0, 1, 4, 7];
+            let listed = parts.concat();
+            let mut asks = vec![Ask::Fixed(RunRequest::RowKeys { after: None })];
+            for at in cursors {
+                asks.extend(std::iter::repeat_n(behind(&listed[at]), 4));
+            }
+            let mut hand = world.plain(64);
+            hand.play_with(reader(asks));
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(hand.answered(1), one_page(&listed, 0), "the first page");
+            let rig = &world.rig;
+            let granting = || Record::Scope(rig.scope_record(rig.scope, None, &[rig.scope]));
+            let mut seq = 1;
+            for at in cursors {
+                let cursor = &listed[at];
+                let page = one_page(&listed, at + 1);
+                seq += 1;
+                assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+                assert_eq!(hand.answered(seq), page, "the page behind {cursor:?}");
+
+                seq += 1;
+                let ran = hand.store.ran().before_read;
+                hand.store.before_read(peer_put(rig, granting()));
+                let moved = turn(hand.did(), RequestKind::RowKeys);
+                assert_eq!(
+                    hand.store.ran().before_read,
+                    ran + 1,
+                    "the scope's put ran inside the page behind {cursor:?}"
+                );
+                assert_eq!(
+                    moved.refused,
+                    Some(KernelError::Contended),
+                    "a page behind {cursor:?} whose scope moved under it"
+                );
+                assert_eq!(hand.answered(seq), RunReply::Refused(RunRefusal::Busy));
+
+                seq += 1;
+                rig.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
+                let narrowed = turn(hand.did(), RequestKind::RowKeys);
+                assert_eq!(
+                    narrowed.refused,
+                    Some(KernelError::Denied(DenialKind::Read)),
+                    "a page behind {cursor:?} under a scope that lost the read"
+                );
+                assert_eq!(hand.answered(seq), RunReply::Refused(RunRefusal::Denied));
+                rig.put(granting());
+
+                seq += 1;
+                assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+                assert_eq!(
+                    hand.answered(seq),
+                    page,
+                    "the page behind {cursor:?} once the grant is back"
+                );
+            }
         }
 
         #[test]
