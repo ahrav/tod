@@ -21,9 +21,10 @@ use tod_core::ports::sandbox::{
 };
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
-    DeliveryKey, EffectKind, EventId, EventKind, EventStatus, FencingToken, Key, Note,
-    OperationState, Scope, ScopeId, Serves, SourceId, Statement, Subject, SubjectId, SubjectKind,
-    Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
+    DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus, FencingToken, Key, Note,
+    OperationState, Position, Scope, ScopeId, Serves, SourceCursor, SourceId, Statement, Subject,
+    SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
+    encode,
 };
 use tod_core::verbs::{
     CallKind, EffectRequest, JobReport, LEASE_TERM_MS, Lease, QUESTION_TERM_MS, Question,
@@ -1856,6 +1857,30 @@ fn control_note(world: &World, secret: &[u8]) -> Note {
     note
 }
 
+fn holds_whole(body: &[u8], output: &[u8]) -> bool {
+    body.windows(output.len()).any(|part| part == output)
+}
+
+/// The scan uses `event.subjects` to plant a contiguous copy of `output` in the encoded control event.
+fn control_event(mut event: Event, output: &[u8]) -> Event {
+    let id = |chunk: &[u8]| -> SubjectId {
+        let mut bytes = [0; 16];
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        let text = format!("{:032x}", u128::from_be_bytes(bytes));
+        text.parse().unwrap()
+    };
+    event.subjects = output.chunks(16).map(id).collect();
+    event
+}
+
+fn stored_cursor(world: &World) -> SourceCursor {
+    let key = Key::SourceCursor(world.rig.source.clone());
+    match world.rig.row(&key).into_record() {
+        Record::SourceCursor(cursor) => cursor,
+        other => panic!("{other:?} under a cursor key"),
+    }
+}
+
 fn effect(kind: &str, n: u64) -> EffectRequest {
     let payload = format!("{kind} {n}: the private release key").into_bytes();
     EffectRequest::new(EffectKind::new(kind).unwrap(), tracker(), payload)
@@ -1870,7 +1895,7 @@ fn deliver_and_read(
     n: u64,
 ) -> (EventId, Vec<Key>) {
     let before = snapshot(world.observer());
-    let open = world.rig.wait(job);
+    let (open, last) = (world.rig.wait(job), stored_cursor(world));
     let payload = plant("tool-result", n);
     let result = world.rig.ports.sandbox().finish(job, &payload);
     let (event, settled) = world.deliver(job, result);
@@ -1896,6 +1921,16 @@ fn deliver_and_read(
         world.rig.wait(job),
         completed,
         "the wait differs in its state alone"
+    );
+    let moved = SourceCursor {
+        position: Position::new(last.position.get() + 1).unwrap(),
+        checked_at: Some(world.now()),
+        ..last
+    };
+    assert_eq!(
+        stored_cursor(world),
+        moved,
+        "the cursor stands one delivery on, checked at the store's time, and differs in nothing else"
     );
     (event, changed(&before, &snapshot(world.observer())))
 }
@@ -2002,12 +2037,29 @@ fn exposure_case(label: &str) {
             "the scan finds a planted key"
         );
     }
+    let outputs = [plant("repository-file", n), plant("tool-result", n)];
+    for output in &outputs {
+        assert!(output.len() > 8, "an output longer than eight bytes");
+        let control = control_event(rig.event(event), output);
+        let control = encode(&Record::Event(control)).unwrap();
+        assert!(
+            holds_whole(&control, output),
+            "the scan finds a planted output"
+        );
+    }
     for row in snapshot(world.observer()) {
         let body = encode(row.record()).unwrap();
         for secret in secrets {
             assert!(
                 !holds_eight_of(&body, secret),
                 "{:?} holds run-chosen bytes",
+                row.record().key()
+            );
+        }
+        for output in &outputs {
+            assert!(
+                !holds_whole(&body, output),
+                "{:?} holds a tool's output",
                 row.record().key()
             );
         }
