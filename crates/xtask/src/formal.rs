@@ -1,7 +1,7 @@
-//! The runner `cargo xtask formal [--row <ledger row id> | --record]`: one line a lane on standard output, a
-//! captured tool run on standard error behind the line of a lane that ran its command and did not pass, the
-//! subject list's and the digest record's lines behind the lane lines of a full run, and the status of the
-//! enrollment specification's decision 10.
+//! The runner `cargo xtask formal [--row <ledger row id> | --record | --line <lane>]`: one line a lane on
+//! standard output, a captured tool run on standard error behind the line of a lane that ran its command and
+//! did not pass, the subject list's and the digest record's lines behind the lane lines of a full run, and the
+//! status of the enrollment specification's decision 10. `--line` is the launcher's form check of one line.
 
 use std::io::Write;
 use std::path::Path;
@@ -12,7 +12,7 @@ use crate::kani;
 use crate::lanes::{LANES, Lane, Tool};
 use crate::model::{self, Scratch};
 
-const USAGE: &str = "usage: cargo xtask formal [--row <ledger row id> | --record]";
+const USAGE: &str = "usage: cargo xtask formal [--row <ledger row id> | --record | --line <lane>]";
 
 /// What follows the cause of a version line missing from a run's own standard output.
 const RUN_OUTPUT: &str = " from the command's standard output";
@@ -52,6 +52,12 @@ pub enum Mode {
 /// printed or `--record` found a lane's file changed, else 2 where a lane is `UNRUN`, the command line or the
 /// scratch directory is refused or the record's write failed, else 0.
 pub fn main(args: &[String]) -> u8 {
+    if let [formal, flag, name] = args
+        && formal == "formal"
+        && flag == "--line"
+    {
+        return line_check(name);
+    }
     let (lanes, mode, root) = match root().and_then(|dir| select(args).map(|(l, m)| (l, m, dir))) {
         Ok(selected) => selected,
         Err(refusal) => {
@@ -101,6 +107,52 @@ pub fn main(args: &[String]) -> u8 {
     match status(&verdicts, records.stale) {
         0 if records.unwritten => 2,
         status => status,
+    }
+}
+
+/// `--line <lane>`: reads standard input whole and prints the verdict word where it is one line of the lane
+/// `name` in the runner's form, `line_word`, with status 0; else one line on standard error and status 2.
+fn line_check(name: &str) -> u8 {
+    let refuse = |line: String| {
+        let _ = writeln!(std::io::stderr(), "{line}");
+        2
+    };
+    let root = match root() {
+        Ok(root) => root,
+        Err(refusal) => return refuse(refusal),
+    };
+    let Some(lane) = LANES.iter().find(|lane| lane.name == name) else {
+        return refuse(format!("formal: no lane named {}", name.escape_debug()));
+    };
+    let project = kani::plain(root, PROJECT).unwrap_or_default();
+    let mut input = Vec::new();
+    let read = std::io::Read::read_to_end(&mut std::io::stdin(), &mut input);
+    match read.ok().and(line_word(lane, &pins(&project), &input)) {
+        Some(word) => match writeln!(std::io::stdout(), "{word}") {
+            Ok(()) => 0,
+            Err(_) => 2,
+        },
+        None => refuse(format!(
+            "formal: no line of the lane {name} in the runner's form"
+        )),
+    }
+}
+
+/// The verdict word of `input` where it is exactly the lane's claim prefix, rendered from the table and the
+/// pins, followed by `pass`, `FAIL`, `FAIL <detail>` or `UNRUN <cause>`, and one line feed, with no control
+/// character in the verdict's text and the input valid UTF-8; `None` for any other bytes.
+pub fn line_word(lane: &Lane, pins: &[(&str, &str)], input: &[u8]) -> Option<&'static str> {
+    let line = std::str::from_utf8(input).ok()?.strip_suffix('\n')?;
+    let verdict = line.strip_prefix(&prefix(lane, pins))?;
+    if verdict.chars().any(char::is_control) {
+        return None;
+    }
+    match verdict.split_once(' ') {
+        None if verdict == "pass" => Some("pass"),
+        None if verdict == "FAIL" => Some("FAIL"),
+        Some(("FAIL", _)) => Some("FAIL"),
+        Some(("UNRUN", cause)) if !cause.is_empty() => Some("UNRUN"),
+        _ => None,
     }
 }
 
@@ -326,6 +378,50 @@ mod tests {
     }
 
     #[test]
+    fn the_line_check_takes_each_lanes_rendered_prefix_whole_and_a_verdict_of_the_runners_form() {
+        for lane in LANES {
+            let prefix = prefix(lane, PINS);
+            for (verdict, word) in [
+                ("pass", "pass"),
+                ("FAIL", "FAIL"),
+                ("FAIL ", "FAIL"),
+                ("FAIL \"a\"; \"b\"", "FAIL"),
+                ("UNRUN kani absent", "UNRUN"),
+            ] {
+                let line = format!("{prefix}{verdict}\n");
+                assert_eq!(line_word(lane, PINS, line.as_bytes()), Some(word), "{line}");
+            }
+            let other = LANES.iter().find(|l| l.name != lane.name).unwrap();
+            let off_pin = prefix.replace(" 0.", " 9.");
+            for bad in [
+                format!("{prefix}pass"),
+                format!("{prefix}pass\n\n"),
+                format!("{prefix}pass\n{prefix}pass\n"),
+                format!("{prefix}pass \n"),
+                format!("{prefix}passed\n"),
+                format!("{prefix}UNRUN\n"),
+                format!("{prefix}UNRUN \n"),
+                format!("{prefix}fail x\n"),
+                format!("{prefix}FAIL x\ry\n"),
+                format!("{prefix}FAIL x\u{1}y\n"),
+                format!(" {prefix}pass\n"),
+                format!("{}pass\n", super::prefix(other, PINS)),
+                format!("{off_pin}pass\n"),
+            ] {
+                assert_eq!(line_word(lane, PINS, bad.as_bytes()), None, "{bad:?}");
+            }
+            let invalid = [prefix.as_bytes(), b"FAIL \xff\n"].concat();
+            assert_eq!(line_word(lane, PINS, &invalid), None);
+        }
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(main(&words(&["formal", "--line", "kani-i9"])), 2);
+        assert_eq!(
+            select(&words(&["formal", "--line"])).err(),
+            Some(USAGE.to_string())
+        );
+    }
+
+    #[test]
     fn another_pinned_count_or_pin_gives_another_claim_prefix() {
         let lane = &LANES[1];
         let other = Lane {
@@ -510,7 +606,10 @@ mod tests {
         ] {
             assert_eq!(
                 select(&words(args)).map(|l| l.0.len()),
-                Err("usage: cargo xtask formal [--row <ledger row id> | --record]".to_string()),
+                Err(
+                    "usage: cargo xtask formal [--row <ledger row id> | --record | --line <lane>]"
+                        .to_string()
+                ),
                 "{args:?}"
             );
             assert_eq!(main(&words(args)), 2, "{args:?}");

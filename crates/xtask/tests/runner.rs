@@ -54,7 +54,8 @@ Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n";
 const I6_PREFIX: &str = "formal: kani-i6 kani exhaustive-within-bounds [every pair of 64-bit tokens and row presence, \
 no loop, no assumption; 6 covers] kani 0.68.0 cbmc 6.11.0: ";
 const I6_CALL: &str = "3:kani --harness kani_i6_fencing";
-const USAGE_LINE: &str = "usage: cargo xtask formal [--row <ledger row id> | --record]\n";
+const USAGE_LINE: &str =
+    "usage: cargo xtask formal [--row <ledger row id> | --record | --line <lane>]\n";
 
 /// The stand-ins of the model's lane: `unshare` logs its call and starts what follows its `--`, `ip` does
 /// nothing, `ss` prints `STAND_SS`, and `quint` logs its arguments, its physical directory, its `TMPDIR`, its
