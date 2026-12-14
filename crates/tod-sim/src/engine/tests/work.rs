@@ -481,41 +481,120 @@ fn a_lost_registration_reply_still_counts_the_durable_wait() {
     assert_eq!((on.digest(), on.witnesses), (off.digest(), off.witnesses));
 }
 
+fn puts_wait(call: &Call) -> bool {
+    matches!(&call.keys, Keys::Puts(puts) if puts.contains(&Key::Wait(super::correlation())))
+}
+
+/// `WaitCommits` records grants and adapter outcomes for commits that put the wait.
+type WaitCommits = (Vec<Grant>, Vec<Outcome>);
+/// The wait's stored state and the status of its completion.
+type Ends = (Option<WaitState>, Option<EventStatus>);
+
+/// The hook forces `ApplyAndFail` on each intake commit that stores an event.
+fn forced_registration(
+    wait_grant: fn(u64) -> Option<Grant>,
+    seed: u64,
+) -> (Report, WaitCommits, Ends) {
+    let behind = Work {
+        behind_completion: true,
+        ..REGISTERS
+    };
+    let offered = AtomicU64::new(0);
+    let forced: crate::engine::TestForce = Box::new(move |_, call: &Call| {
+        let Keys::Puts(puts) = &call.keys else {
+            return None;
+        };
+        if puts_wait(call) {
+            return wait_grant(offered.fetch_add(1, Ordering::Relaxed));
+        }
+        let cursor = puts.iter().any(|key| matches!(key, Key::SourceCursor(_)));
+        let event = puts.iter().any(|key| matches!(key, Key::Event(_)));
+        (cursor && event).then_some(Grant::ApplyAndFail)
+    });
+    let granted = Arc::new(Mutex::new(Vec::new()));
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    let ends = Arc::new(Mutex::new((None, None)));
+    let (grants, applied, last) = (
+        Arc::clone(&granted),
+        Arc::clone(&outcomes),
+        Arc::clone(&ends),
+    );
+    let hooks = Hooks {
+        forced: Some(forced),
+        grant: Some(Box::new(move |_, call: &Call, grant| {
+            if puts_wait(call) {
+                hold(&grants, "granted").push(grant);
+            }
+        })),
+        watch: Some(Box::new(move |_, call: &Call, outcome, _| {
+            if puts_wait(call) {
+                hold(&applied, "outcomes").push(outcome.clone());
+            }
+        })),
+        check: Some(Box::new(move |_, after, _| {
+            let id = super::correlation();
+            let mut events = after.events();
+            let completion = events.find(|event| event.correlation_id == Some(id));
+            *hold(&last, "ends") = (
+                after.wait(id).map(|held| held.state),
+                completion.map(|event| event.status),
+            );
+            Tally::default()
+        })),
+        ..Hooks::default()
+    };
+    let scenario = completed(vec![behind, IDLE], Box::new(|_| true));
+    let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
+    let commits = (
+        hold(&granted, "granted").clone(),
+        hold(&outcomes, "outcomes").clone(),
+    );
+    let ends = *hold(&ends, "ends");
+    (report, commits, ends)
+}
+
 #[test]
 fn row_5_counts_the_applied_commits_whose_replies_are_lost() {
     use crate::report::Word;
     use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
 
-    let behind = Work {
-        behind_completion: true,
-        ..REGISTERS
-    };
     for seed in [0, 1] {
-        let created = Arc::new(AtomicBool::new(false));
-        let seen = Arc::clone(&created);
-        let forced: crate::engine::TestForce = Box::new(move |_, call: &Call| {
-            let Keys::Puts(puts) = &call.keys else {
-                return None;
-            };
-            let cursor = puts.iter().any(|key| matches!(key, Key::SourceCursor(_)));
-            let event = puts.iter().any(|key| matches!(key, Key::Event(_)));
-            let wait = puts.contains(&Key::Wait(super::correlation()));
-            let lost = (cursor && event) || (wait && !seen.swap(true, Ordering::Relaxed));
-            lost.then_some(Grant::ApplyAndFail)
-        });
-        let hooks = Hooks {
-            forced: Some(forced),
-            ..Hooks::default()
-        };
-        let scenario = completed(vec![behind, IDLE], Box::new(|_| true));
-        let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
+        let lost_first = |nth| (nth == 0).then_some(Grant::ApplyAndFail);
+        let (report, (granted, outcomes), ends) = forced_registration(lost_first, seed);
         passed(&report);
-        assert!(created.load(Ordering::Relaxed), "seed {seed}");
+        assert_eq!(
+            (granted, outcomes),
+            (vec![Grant::ApplyAndFail], vec![Outcome::Done]),
+            "seed {seed}: the one commit that puts the wait applied, and its reply is lost"
+        );
+        let settled = (Some(WaitState::Completed), Some(EventStatus::Handled));
+        assert_eq!(ends, settled, "seed {seed}");
         let lost = count(&report, witness::APPLIED_UNAVAILABLE);
         assert!(lost >= 2, "seed {seed}: {}", report.line());
         assert_eq!(count(&report, ROW_5_EARLY), 1, "{}", report.line());
         assert_eq!(count(&report, ROW_5_REGISTER), 1, "{}", report.line());
         assert_eq!(premises(&report, "registration"), 1, "{}", report.line());
+        assert_eq!(report.words.contains(&Word::Reorder), seed == 1);
+    }
+}
+
+#[test]
+fn a_registration_whose_commits_fail_before_they_apply_counts_no_row_5_register() {
+    use crate::report::Word;
+    use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
+
+    for seed in [0, 1] {
+        let (report, (granted, outcomes), ends) =
+            forced_registration(|_| Some(Grant::FailBefore), seed);
+        passed(&report);
+        assert!(!granted.is_empty(), "seed {seed}: a registration was tried");
+        let refused = granted.iter().all(|grant| *grant == Grant::FailBefore);
+        assert!(refused, "seed {seed}: {granted:?}");
+        assert_eq!(outcomes, [], "seed {seed}: the store saw no such commit");
+        assert_eq!(ends, (None, Some(EventStatus::Pending)), "seed {seed}");
+        assert_eq!(count(&report, ROW_5_EARLY), 1, "{}", report.line());
+        assert_eq!(count(&report, ROW_5_REGISTER), 0, "{}", report.line());
+        assert_eq!(premises(&report, "registration"), 0, "{}", report.line());
         assert_eq!(report.words.contains(&Word::Reorder), seed == 1);
     }
 }
