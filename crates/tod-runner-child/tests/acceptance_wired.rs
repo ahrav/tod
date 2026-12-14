@@ -50,6 +50,7 @@ mod acceptance {
         const CANARY_ROLE: &str = "canary";
         const PAGED: &str = "child_refused_too_large_pages_its_row_keys_and_reads_a_row";
         const PAGING_ROLE: &str = "paging";
+        const STRICT: &str = "unarmed_comparison_fails_at_a_lost_peer";
 
         fn roles(role: &str, seed: u64) -> Part {
             match role {
@@ -373,6 +374,43 @@ mod acceptance {
                 wrapped.world.outcome(),
                 "the bare and the wrapped peer end the seed's tasks in equal outcomes"
             );
+        }
+
+        /// The test expects `finish_all` to panic with `an unarmed wrapped run ended PeerGone`.
+        #[test]
+        fn unarmed_comparison_fails_at_a_lost_peer() {
+            peer::play(roles);
+            let seed = peer::seed();
+            let labels = vec!["task-0".to_owned()];
+            let behind_the_effect = 4;
+            let killed = launch(STRICT, &world::kill_role(behind_the_effect), seed);
+            let mut wired = Wired::new(World::new(seed, &labels), killed);
+            let driven = std::panic::catch_unwind(AssertUnwindSafe(|| wired.finish_all()));
+            let payload = driven.expect_err("the comparison's drive fails at the lost peer");
+            let text = payload.downcast_ref::<String>().map(String::as_str);
+            assert_eq!(
+                text,
+                Some("an unarmed wrapped run ended PeerGone"),
+                "the drive names the end it met"
+            );
+            assert_eq!(
+                wired.starts, 1,
+                "the drive starts no run behind the lost peer"
+            );
+            let (_, task) = wired.world.tasks[0];
+            let row = wired.world.task(task);
+            assert_eq!(
+                row.state,
+                TaskState::Running,
+                "the task stays under its lease"
+            );
+            let expiry = row.lease_expires_at.expect("a leased task").as_millis();
+            assert!(
+                wired.world.now() < expiry,
+                "the store's clock stands before the lease's expiry"
+            );
+            let writes = wired.world.ports.destination().writes(&world::tracker());
+            assert_eq!(writes.len(), 1, "the lost peer's effect stands written");
         }
 
         struct WidePeer {

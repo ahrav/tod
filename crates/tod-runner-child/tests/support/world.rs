@@ -1120,9 +1120,8 @@ impl Wired {
         }
     }
 
-    /// Steps the worker until every task is `Done`. A park is followed by the arrivals its waits need, and a
-    /// run that ended with its lease held by its peer's end is followed by a move of the store's clock past
-    /// the lease's expiry, so a fresh run takes the task over.
+    /// `finish_all` drives the worker until `wired.world.all_done()` returns `true`. The case requires each
+    /// unarmed wrapped run to end with `Parked` or `Finished`.
     pub fn finish_all(&mut self) {
         self.drive(|wired, did| {
             match did {
@@ -1130,11 +1129,7 @@ impl Wired {
                     wired.world.deliver();
                 }
                 PassKind::Ended(EndCause::Finished) => wired.world.mark_done(),
-                PassKind::Ended(EndCause::PeerGone | EndCause::AnswerFailed) => {
-                    let task = wired.current.expect("a claimed task");
-                    wired.world.expire(task);
-                }
-                PassKind::Ended(other) => panic!("a wrapped run ended {other:?}"),
+                PassKind::Ended(other) => panic!("an unarmed wrapped run ended {other:?}"),
                 _ => {}
             }
             wired.world.all_done()
