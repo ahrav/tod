@@ -895,7 +895,7 @@ mod burst {
         use std::io::{self, ErrorKind, Write};
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
         use std::path::{Path, PathBuf};
-        use std::process::ExitCode;
+        use std::process::{Command, ExitCode};
 
         use tod::burst::{self, Error, Filled, Workload};
         use tod::stores::{Place, Scratch, Unremoved};
@@ -1756,6 +1756,97 @@ mod burst {
                 printed,
                 "each place and each kind prints a text of its own"
             );
+        }
+
+        const BENCH_ROOT: &str = "TOD_BURST_BENCH_ROOT";
+        const BENCH_CASE: &str = "burst::disk::a_bench_process_writes_its_lines_to_standard_output";
+        const HEADER: &str = "\nrunning 1 test\n";
+
+        fn bench_process(root: &Path) -> std::process::Output {
+            let binary = std::env::current_exe().expect("the test binary");
+            let mut again = Command::new(binary);
+            again.args([BENCH_CASE, "--exact", "--quiet"]);
+            again.env(BENCH_ROOT, root);
+            again.output().expect("the test binary runs again")
+        }
+
+        #[test]
+        fn a_bench_process_writes_its_lines_to_standard_output() {
+            if let Some(root) = std::env::var_os(BENCH_ROOT) {
+                let root = PathBuf::from(root);
+                let mut measures = burst::MEASURES.iter();
+                let failed =
+                    measures.any(|measure| burst::bench(measure, &root) != ExitCode::SUCCESS);
+                std::process::exit(i32::from(failed));
+            }
+            let case = scratch("burst-process");
+            let root = case.path().join("scratch");
+            private(&root);
+            let clock = || tod_store_sqlite::system_clock().as_millis();
+            let start = clock();
+            let ran = bench_process(&root);
+            let lived = clock().checked_sub(start);
+            let lived = lived.expect("the system clock moved on") as f64;
+            let errors = String::from_utf8(ran.stderr).expect("the errors are text");
+            assert_eq!(
+                (ran.status.code(), errors.as_str()),
+                (Some(0), ""),
+                "both benches succeed and write no error"
+            );
+            let text = String::from_utf8(ran.stdout).expect("the output is text");
+            let lines = text
+                .strip_prefix(HEADER)
+                .map(|lines| lines.split_inclusive('\n'));
+            let lines: Vec<&str> = lines.map(Iterator::collect).unwrap_or_default();
+            let [rate, age] = &lines[..] else {
+                panic!("the harness's header, then one line a bench: {text:?}");
+            };
+            let rate = one_line(rate.as_bytes().to_vec(), "burst_intake");
+            let age = one_line(age.as_bytes().to_vec(), "oldest_pending_age") * 1_000.0;
+            let interval = burst::STORED as f64 * 1_000.0 / rate;
+            assert!(
+                interval <= lived + 2.0,
+                "the printed rate gives {interval} ms for a take-in of a process that lived {lived} ms"
+            );
+            assert!(
+                (age - age.round()).abs() < 1e-6 && age <= lived,
+                "the printed age of {age} ms counts whole milliseconds within the process's {lived} ms"
+            );
+            assert!(
+                names(&root).is_empty(),
+                "each bench of the process removed the run it made"
+            );
+
+            let closed = case.path().join("closed");
+            private(&closed);
+            fs::set_permissions(&closed, Permissions::from_mode(0o500)).expect("the mode is set");
+            let probe = closed.join("probe");
+            let writes_anyway = fs::create_dir(&probe).is_ok();
+            let ran = (!writes_anyway).then(|| bench_process(&closed));
+            fs::set_permissions(&closed, Permissions::from_mode(0o700)).expect("the mode is set");
+            if let Some(ran) = ran {
+                let kind = ErrorKind::PermissionDenied;
+                assert_eq!(
+                    (
+                        ran.status.code(),
+                        String::from_utf8_lossy(&ran.stdout).as_ref(),
+                        String::from_utf8_lossy(&ran.stderr).as_ref(),
+                    ),
+                    (
+                        Some(1),
+                        HEADER,
+                        format!("the burst bench failed: making the run's directory: {kind}\n")
+                            .as_str(),
+                    ),
+                    "a bench that cannot make its run directory fails with its own text and no line"
+                );
+                assert!(names(&closed).is_empty(), "the bench made nothing");
+            } else {
+                case.remove(&[], &[probe]).expect("the probe is removed");
+            }
+            case.remove(&[], &[closed, root])
+                .expect("the two scratch roots are removed");
+            close(&case);
         }
     }
 }
