@@ -3236,6 +3236,17 @@ mod acceptance {
                 [Ok(())],
                 "{run}: the timeout beside the set bit moves no task row, so the step's one plan reloads the wait"
             );
+            let (task, wait) = (Key::Task(lease.task), Key::Wait(correlation));
+            assert_eq!(
+                hooked.reads(&task),
+                1,
+                "{run}: each plan of the step starts with one read of the task's row, and the step ran one plan"
+            );
+            assert_eq!(
+                hooked.gets(),
+                [task, wait.clone(), Key::Event(event), wait],
+                "{run}: the one plan reads the named wait, then the event, then the wait again"
+            );
             assert_eq!(fx.rig.event_status(event), EventStatus::Handled, "{run}");
             assert_eq!(fx.rig.wait(correlation).state, WaitState::TimedOut, "{run}");
             let stepped = fx.rig.task(lease.task).0;
