@@ -560,7 +560,7 @@ fn deepen(case: &Case, mut root: ScopeId, from: usize, depth: usize) -> ScopeId 
     root
 }
 
-fn put_history(case: &Case, task: TaskId, answered: u64, open: u64, bytes: &[u8]) {
+fn put_history(case: &Case, task: TaskId, open: [u64; 2], answered: u64, bytes: &[u8]) {
     let rig = &case.rig;
     let stored = rig.ports.ports().blob_store.put(case.compartment(), bytes);
     let stored = PayloadRef::Stored(stored.unwrap());
@@ -582,12 +582,13 @@ fn put_history(case: &Case, task: TaskId, answered: u64, open: u64, bytes: &[u8]
         Record::TraceEntry(entry)
     };
     let mut batch = Transaction::new();
-    for position in 0..answered + open {
+    let positions = open[0] + answered + open[1];
+    for position in 0..positions {
         batch = batch.put(row(TraceLabel::Input, position), Expect::Absent);
-        if position < answered {
+        if (open[0]..open[0] + answered).contains(&position) {
             batch = batch.put(row(TraceLabel::Output, position), Expect::Absent);
         }
-        if batch.len() + 2 > TRANSACTION_BOUND || position + 1 == answered + open {
+        if batch.len() + 2 > TRANSACTION_BOUND || position + 1 == positions {
             let full = std::mem::take(&mut batch);
             assert_eq!(rig.observer().commit(full), Ok(()), "the rows commit");
         }
@@ -3161,12 +3162,19 @@ mod acceptance {
                             )
                         };
                         let before = seen();
+                        let read = handle.blobs.gets();
                         let contended = KernelError::Contended;
                         assert_refused(rig.observer(), caller, destination, contended, || {
                             kernel.model_call(&lease, case.run, &changed, append, NO_LIMIT)
                         });
                         let rule = "mints no id, puts no blob, asks no quote and sends nothing";
                         assert_eq!(seen(), before, "{stands}: another text {rule}");
+                        let rule = "reads the last recorded request's manifest and no part";
+                        assert_eq!(
+                            handle.blobs.gets(),
+                            read + 1,
+                            "{stands}: another text {rule}"
+                        );
                     }
                 }
             };
@@ -4408,20 +4416,21 @@ mod acceptance {
 
         /// The checkpoint and the `ANSWERED` turns leave room for one trace part, the next turn's input. Each
         /// open turn takes one part more.
-        fn long_run(policy: ModelPolicy, open: u64, stored: &[u8]) -> (Case, Handle, Lease) {
+        fn long_run(policy: ModelPolicy, open: [u64; 2], stored: &[u8]) -> (Case, Handle, Lease) {
             let case = Case::new(policy, ROOMY);
             let handle = case.handle();
             let lease = handle.worker.lease(&case.rig, case.scope);
             handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
-            put_history(&case, lease.task, ANSWERED, open, stored);
+            put_history(&case, lease.task, open, ANSWERED, stored);
             (case, handle, lease)
         }
 
-        fn encoded(case: &Case, open: u64, len: u64) -> Result<usize, ManifestError> {
-            let outputless: Vec<u64> = (ANSWERED..ANSWERED + open).collect();
-            let parts = case.parts(ANSWERED + open, &outputless);
+        fn encoded(case: &Case, open: [u64; 2], len: u64) -> Result<usize, ManifestError> {
+            let behind = open[0] + ANSWERED;
+            let outputless: Vec<u64> = (0..open[0]).chain(behind..behind + open[1]).collect();
+            let parts = case.parts(behind + open[1], &outputless);
             let count = parts.len() as u64;
-            assert_eq!(count, 1 + MOST_TRACE_PARTS + open);
+            assert_eq!(count, 1 + MOST_TRACE_PARTS + open[0] + open[1]);
             let whole = Manifest::new(parts, vec![1, count], len, ContentHash::of(b""));
             whole.unwrap().to_bytes().map(|bytes| bytes.len())
         }
@@ -4441,9 +4450,13 @@ mod acceptance {
             let stored = [b'a' + (draws.draw() % 26) as u8];
             let append = text(&mut draws, "turn:");
 
-            let (case, handle, lease) = long_run(policy, 0, &stored);
+            let (case, handle, lease) = long_run(policy, [0, 0], &stored);
             let rule = "the next request encodes at the widest length";
-            assert_eq!(encoded(&case, 0, u64::MAX), Ok(MAX_MANIFEST_LEN), "{rule}");
+            assert_eq!(
+                encoded(&case, [0, 0], u64::MAX),
+                Ok(MAX_MANIFEST_LEN),
+                "{rule}"
+            );
             let outcome = handle.call(&case, &lease, &append);
             let Ok(ModelOutcome::Answered { output, charge, .. }) = outcome else {
                 panic!("one part under the bound the turn is answered: {outcome:?}")
@@ -4486,33 +4499,49 @@ mod acceptance {
             let stored = [b'a' + (draws.draw() % 26) as u8];
             let append = text(&mut draws, "turn:");
 
-            let (case, handle, lease) = long_run(policy, 1, &stored);
-            let rig = &case.rig;
-            let rule = "the next request encodes at no length";
-            assert_eq!(encoded(&case, 1, 0), Err(ManifestError::TooLong), "{rule}");
-            let seen = || {
-                (
-                    handle.draws.drawn(),
-                    handle.blobs.puts().len(),
-                    handle.quotes.seen().len(),
-                    handle.quotes.invoked(),
-                    case.stand_in().calls().len(),
-                    spend_of(rig, case.scope),
-                    TURN.map(|label| case.entry(label, ANSWERED + 1).is_some()),
-                )
-            };
-            let before = (seen(), snapshot(rig.observer()), handle.records().commits());
-            let answer = handle.call(&case, &lease, &append);
-            let too_long = TraceError::MalformedManifest(ManifestError::TooLong);
-            assert_eq!(answer, Err(KernelError::Trace(too_long)));
-            let rule = "mints no id, puts no blob, asks no quote, sends nothing, holds nothing and \
-                        leaves no row at its position";
-            assert_eq!(seen(), before.0, "the refused turn {rule}");
-            let after = (snapshot(rig.observer()), handle.records().commits());
-            assert!(
-                after == (before.1, before.2),
-                "the refused turn commits nothing and every row stands as it was"
-            );
+            let histories = [
+                ("an open turn behind the answered turns", [0, 1]),
+                ("an output behind an earlier open turn", [1, 0]),
+            ];
+            for (history, open) in histories {
+                let (case, handle, lease) = long_run(policy.clone(), open, &stored);
+                let rig = &case.rig;
+                let rule = "the next request encodes at no length";
+                assert_eq!(
+                    encoded(&case, open, 0),
+                    Err(ManifestError::TooLong),
+                    "{history}: {rule}"
+                );
+                let ends = [TraceLabel::Input, TraceLabel::Output]
+                    .map(|label| case.entry(label, ANSWERED).is_some());
+                let rule =
+                    "the last stored position holds its input, and its output behind no open turn";
+                assert_eq!(ends, [true, open[1] == 0], "{history}: {rule}");
+                let seen = || {
+                    (
+                        handle.draws.drawn(),
+                        handle.blobs.puts().len(),
+                        handle.blobs.gets(),
+                        handle.quotes.seen().len(),
+                        handle.quotes.invoked(),
+                        case.stand_in().calls().len(),
+                        spend_of(rig, case.scope),
+                        TURN.map(|label| case.entry(label, ANSWERED + 1).is_some()),
+                    )
+                };
+                let before = (seen(), snapshot(rig.observer()), handle.records().commits());
+                let answer = handle.call(&case, &lease, &append);
+                let too_long = TraceError::MalformedManifest(ManifestError::TooLong);
+                assert_eq!(answer, Err(KernelError::Trace(too_long)), "{history}");
+                let rule = "mints no id, puts no blob, reads no blob, asks no quote, sends nothing, holds \
+                            nothing and leaves no row at its position";
+                assert_eq!(seen(), before.0, "{history}: the refused turn {rule}");
+                let after = (snapshot(rig.observer()), handle.records().commits());
+                assert!(
+                    after == (before.1, before.2),
+                    "{history}: the refused turn commits nothing and every row stands as it was"
+                );
+            }
         }
     }
 }

@@ -27,6 +27,7 @@ use super::support::locked;
 pub struct Blobs {
     inner: Arc<dyn BlobStore>,
     puts: Mutex<Vec<Vec<u8>>>,
+    gets: Mutex<usize>,
     put_fault: Mutex<Option<(Vec<u8>, PortError)>>,
     put_swaps: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
     get_fault: Mutex<Option<Option<PortError>>>,
@@ -38,6 +39,7 @@ impl Blobs {
         Arc::new(Self {
             inner,
             puts: Mutex::new(Vec::new()),
+            gets: Mutex::new(0),
             put_fault: Mutex::new(None),
             put_swaps: Mutex::new(Vec::new()),
             get_fault: Mutex::new(None),
@@ -48,6 +50,10 @@ impl Blobs {
     /// The bytes of every put that reached this wrapper, refused ones among them, in call order.
     pub fn puts(&self) -> Vec<Vec<u8>> {
         locked(&self.puts).clone()
+    }
+
+    pub fn gets(&self) -> usize {
+        *locked(&self.gets)
     }
 
     pub fn fail_put_of(&self, bytes: &[u8], error: PortError) {
@@ -96,6 +102,7 @@ impl BlobStore for Blobs {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
+        *locked(&self.gets) += 1;
         if let Some(fault) = locked(&self.get_fault).take() {
             locked(&self.refused).push(*hash);
             return fault.map_or(Ok(None), Err);
