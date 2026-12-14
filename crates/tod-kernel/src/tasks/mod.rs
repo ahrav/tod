@@ -297,8 +297,8 @@ impl Kernel {
     /// A pending event that already carries the correlation id completes the wait in the registering commit
     /// and is marked handled there, so an early completion stays observable until then. The registering commit
     /// puts the task's row as the lease check read it, so a finish planned before it conflicts on the task's key
-    /// and reads the open waits again, and a registration planned before a finish's commit conflicts and is
-    /// refused at its next plan, since its task no longer runs. A wait this call stores
+    /// and reads the open waits again. If the finish commits first, registration retries: it returns the stored
+    /// state if the finish created the same wait, or `IllegalTransition` if the wait is absent. A wait this call stores
     /// `Open` takes one further look for a completion after the commit, under the fence of `lease`.
     /// The call returns the state that look settles or finds, or `Open` where the look finds no completion or
     /// its read or commit fails.

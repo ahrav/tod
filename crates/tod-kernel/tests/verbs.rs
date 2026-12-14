@@ -2213,6 +2213,34 @@ fn a_repeated_registration_checks_its_lease_again_after_a_peer_raises_the_token(
 }
 
 #[test]
+fn registration_returns_the_wait_completed_by_a_concurrent_finish() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let correlation = rig.correlation();
+    rig.take_in(arrival("complete").with_correlation_id(correlation));
+    let request = wait_on(correlation, START + 50);
+    let store = Hooked::over(rig.worker_store());
+    let kernel = kernel_on(&rig, store.clone());
+    let (finisher, held, wait) = (rig.other_worker(), lease.clone(), request.clone());
+    store.before_commit(move || {
+        let finish = Step::new(vec![], vec![wait], vec![], StepEnd::Finish);
+        assert_eq!(finisher.commit_step(&held, finish), Ok(()));
+    });
+
+    assert_eq!(
+        kernel.register_wait(&lease, request),
+        Ok(WaitState::Completed)
+    );
+    assert_eq!(store.ran().before_commit, 1);
+    assert_eq!(
+        store.commit_attempts(),
+        [Err(CommitError::Conflict(Key::Task(lease.task)))]
+    );
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Done);
+    assert_eq!(rig.wait(correlation).state, WaitState::Completed);
+}
+
+#[test]
 fn a_finish_between_the_read_and_the_commit_refuses_a_new_wait_and_a_new_intent() {
     for intent in [false, true] {
         let rig = Rig::new();
