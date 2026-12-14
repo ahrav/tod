@@ -13,16 +13,26 @@ or the case (`mix-<case>`, and `prompt-rebuilt-exactly-on-disk-<seed>` for the a
 process id, the time in nanoseconds since the epoch and a count that rises with each call in the process.
 `DirBuilder::create` makes it with mode 0700 and fails where the name exists, so a run never adopts a directory
 that an earlier run, a person or another process left; `new` then takes the step that `stores::create` takes for a
-new root: it reads the name with no link followed and requires a directory, keeps a directory that this read shows
-at mode 0700 as it stands, and only for another mode (a umask that takes an owner bit) sets mode 0700 by path,
-which follows a link at the name, and reads the name again for the same device and inode. So the directory is
-owner-only whatever the process's umask. For that one step, the change of mode by path, the scratch root stays in
-place and writable by its owner alone, the duty the wiring's decision states for the parent of a root that
-`create` makes; `footprint::footprint` takes the same step for a `dir` it makes, under the same duty on the parent
-of `dir`, and the rustdoc of `Scratch::new` and of `footprint::footprint` states the duty. Ahead of the change of
-mode the step reads the chain: each directory from the filesystem root down to the new directory's parent passes
-the rule the removal reads, stated below, with the parent in the scratch root's place and the new directory's
-owner as the run's user. Where one fails, the step returns `PermissionDenied`, changes no mode and leaves the new
+new root: it reads the name with no link followed and requires a directory that the run's user owns, keeps a
+directory that this read shows at mode 0700 as it stands, and only for another mode (a umask that takes an owner
+bit) sets mode 0700 by path, which follows a link at the name, and reads the name again for the same device and
+inode. So the directory is owner-only whatever the process's umask. The run's user is the process's user, taken
+from a source that no path can redirect: the owner that the metadata of the read end of `std::io::pipe()`
+reports, which `stores::run_user` reads ahead of the directory's making. Where the directory at the new name has
+another owner, the step returns `PermissionDenied` ahead of both branches, the one that keeps mode 0700 and the
+one that corrects, and changes no mode. So a directory that another account put at the name behind the making is
+refused, and so is every new directory on a filesystem that gives a new directory another owner than the
+process's user, as a FAT mount with a fixed `uid` does for a process of any other user, user 0 among them: there
+`new`, and `create` and `footprint` for a root they make, return `PermissionDenied` and leave the new directory
+empty, as they made it. `Scratch` keeps the run's user for its removals. For that one step, the change of mode by
+path, the scratch root stays in place, owned by the run's user and writable by that user alone; the wiring's
+decision states the duty without the owner for the parent of a root that `create` makes, and
+`footprint::footprint` takes the same step for a `dir` it makes, under the same duty on the parent of `dir`. The
+rustdoc of `Scratch::new` states the duty with the run's user as the root's owner and names the refusal by the
+owner's id, and the rustdoc of `footprint::footprint` states the duty as the wiring's decision words it. Ahead of
+the change of mode the step reads the chain: each directory from the filesystem root down to the new directory's
+parent passes the rule the removal reads, stated below, with the parent in the scratch root's place, judged
+against the run's user. Where one fails, the step returns `PermissionDenied`, changes no mode and leaves the new
 directory at the mode the umask gave it. A directory that the first read shows at mode 0700 takes no read of the
 chain, so a run beneath a scratch root of mode 0770 is made as before, and its removal refuses. The comparison
 reads the permission bits, so on the path that keeps the directory as it stands, a set-group-id bit that the new
@@ -34,7 +44,12 @@ for a directory of mode 0600 one call that ends at mode 0700. The unit case
 `stores::tests::a_correction_beneath_a_group_writable_parent_changes_no_mode` passes the step the same change of
 mode for a directory of mode 0600 beneath a parent of mode 0770: it requires the other directory's mode 0750
 unchanged, `PermissionDenied`, no call of the change and the directory still at mode 0600, and then, with the
-parent at mode 0700, one call that ends at mode 0700. The case
+parent at mode 0700, one call that ends at mode 0700. The unit case
+`stores::tests::a_new_directory_of_another_user_than_the_runs_is_refused` passes the step another user's id as the
+run's user, planted since the worker makes no directory that another user owns, with the same change that moves
+the directory aside and plants a link: for a directory of mode 0700 and for one of mode 0600 it requires
+`PermissionDenied`, no call of the change, the other directory's mode 0750 and the directory's own mode
+unchanged. The case
 `a_new_directory_is_owner_only_whatever_the_umask` runs the test binary as a child under the masks 0100 and 0400
 and reads 700 on both directories. `new` refuses with `InvalidInput` a name that, with its
 suffix, is more than one plain path component, so no name places the directory outside the scratch root.
@@ -92,8 +107,8 @@ deletion, `remove` reads, for each path it is given, each directory above the pa
 down to the path's parent, with `fs::symlink_metadata`, and stops at the first one that fails, so a refusal
 carries the label of the highest directory at fault. Each one from the scratch root down to the path's parent,
 the root included, is a directory and no link, writable by no group and no other (the check `stores::create` and
-`stores::open` hold for a store's root), and owned by the user that owns the run's directory, which `new` made,
-so the process's user. A scratch root that is absent at the read fails the removal with
+`stores::open` hold for a store's root), and owned by the run's user, which `new` read from the pipe and
+required as the owner of the run's directory. A scratch root that is absent at the read fails the removal with
 `Unremoved(Root, NotFound)`: with the root or a directory above it renamed behind the run, every read and every
 unlink meets an absent name, and the run's files stand at the moved place. A run's directory that is absent
 fails it with `Unremoved(Run, NotFound)` for the same reason, at the read for a path beneath it and at the
@@ -201,4 +216,9 @@ after findings C3, C7, C8 and C11 of the third delta round of this ticket's pull
 directory renamed behind the run read as removed while its files stood at the moved name, the read went from a
 path's parent upward and gave a file high in the chain the label of the store beneath it, the change of mode ran
 ahead of any read of the chain, and this entry said that a set-group-id bit stays without the limit to the path
-that keeps the directory as it stands.
+that keeps the directory as it stands. The step `40-run-user` took the run's user from the pipe and added the
+refusal of a new directory of another owner, behind finding C1 of the fourth delta round of this ticket's pull
+request: until then the step judged the chain against the owner of whatever directory its first read found at
+the new name, and `Scratch` kept that owner for its removals, so a privileged run beneath a scratch root of
+another account could be brought to judge the chain, and each later removal, against that account, and to set
+mode 0700 on the target of a link that the account planted.
