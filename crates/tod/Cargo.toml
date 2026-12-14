@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 autobenches = false
-description = "Tod's binary and library: the wiring of the two stores, the fixed event mix, the footprint it takes in, the burst driver, and the bench targets of the six measures."
+description = "Tod's binary and library: the wiring of the two stores, the fixed event mix, the footprint it takes in, the recovery driver, the burst driver, and the bench targets of the six measures."
 
 [package.metadata.tod]
 layer = "bin"
@@ -17,6 +17,7 @@ required-features = ["intake-spool", "store-sqlite", "blob-fs"]
 [[bench]]
 name = "recovery_throughput"
 harness = false
+required-features = ["store-sqlite", "blob-fs"]
 
 [[bench]]
 name = "oldest_pending_age"

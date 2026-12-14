@@ -1824,11 +1824,11 @@ mod mix {
                         main();
                     }
                 })*
-                const BUDGET_MAINS: [(&str, fn()); 2] = [$((stringify!($name), $name::run)),*];
+                const BUDGET_MAINS: [(&str, fn()); 1] = [$((stringify!($name), $name::run)),*];
             };
         }
 
-        budget_mains!(recovery_throughput, cost_per_accepted_report);
+        budget_mains!(cost_per_accepted_report);
 
         fn child(name: &str) -> std::process::Output {
             const CASE: &str =
@@ -1902,16 +1902,10 @@ mod mix {
 
         #[test]
         fn a_budget_bench_prints_its_one_line() {
-            let lines = [
-                (
-                    "recovery_throughput",
-                    r#"tod-measure {"measure": "recovery_throughput", "value": 32}"#,
-                ),
-                (
-                    "cost_per_accepted_report",
-                    r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
-                ),
-            ];
+            let lines = [(
+                "cost_per_accepted_report",
+                r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
+            )];
             let budgets = tod::BUDGETS.map(|(name, _)| name);
             assert_eq!(
                 lines.map(|(name, _)| name),
