@@ -15,6 +15,7 @@ use peer::{GRACE, Host, IDLE_BOUND, PACE, Part, Peer, ZOMBIE_PACES, run_id};
 
 const CASE: &str = "a_failed_start_leaves_the_id_free";
 const HELPER_LIFE: Duration = Duration::from_secs(30);
+const REFUSAL_GRACE: Duration = Duration::from_secs(2);
 
 struct Ends(PeerMove);
 
@@ -387,7 +388,7 @@ fn ends_reap_their_child(host: &Host) {
 
     let rest = peer::Rest::new();
     host.0
-        .set_launch(rest.named(peer::launch(CASE, "report-then-ask", 0, GRACE)));
+        .set_launch(rest.named(peer::launch(CASE, "report-then-ask", 0, REFUSAL_GRACE)));
     let run = run_id(4);
     let report = host.started(run);
     assert!(
@@ -417,7 +418,7 @@ fn ends_reap_their_child(host: &Host) {
 
     let rest = peer::Rest::new();
     host.0
-        .set_launch(rest.named(peer::launch(CASE, "report-then-ask", 0, GRACE)));
+        .set_launch(rest.named(peer::launch(CASE, "report-then-ask", 0, REFUSAL_GRACE)));
     let run = run_id(7);
     let report = host.started(run);
     assert!(
@@ -577,7 +578,7 @@ fn helper_of(poll: RunPoll) -> u32 {
 fn a_refusing_answer_waits_the_grace(host: &Host) {
     let rest = peer::Rest::new();
     host.0
-        .set_launch(rest.named(peer::launch(CASE, "tidy", 0, GRACE)));
+        .set_launch(rest.named(peer::launch(CASE, "tidy", 0, REFUSAL_GRACE)));
     let run = run_id(10);
     let report = host.started(run);
     let helper = helper_of(host.awaited(run));
