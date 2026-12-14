@@ -5,7 +5,7 @@ use tod_core::ports::record_store::{
     Expect, IndexEntry, PageLimit, Record, TRANSACTION_BOUND, Transaction,
 };
 use tod_core::records::{
-    CorrelationId, Event, EventStatus, Key, Task, TaskId, TaskState, Wait, WaitState,
+    CorrelationId, Event, EventId, EventStatus, Key, Task, TaskId, TaskState, Wait, WaitState,
 };
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, ToolRequest, WaitRequest};
 
@@ -150,7 +150,7 @@ impl Kernel {
         let mut events = BTreeMap::new();
         let mut transaction = Transaction::new().fence(lease.task, lease.token);
         // The task and state of each wait the step names, and whether this commit puts it.
-        let (mut named, mut opened) = (BTreeMap::new(), Vec::new());
+        let (mut named, mut opened, mut lookups) = (BTreeMap::new(), Vec::new(), Vec::new());
         // `unlisted` holds the correlation id of a new wait that starts `Completed` with a completion id missing
         // from `step.handled`.
         let mut unlisted = None;
@@ -164,6 +164,8 @@ impl Kernel {
                     named.insert(correlation, (stored.task, stored.state, false));
                 }
                 WaitPlan::New(wait, completion) => {
+                    let chosen = completion.as_ref().map(|(event, _)| event.id);
+                    lookups.push((wait.clone(), chosen));
                     if let Some((completed, event_version)) = completion {
                         if !step.handled.contains(&completed.id) {
                             unlisted = Some(correlation);
@@ -286,15 +288,24 @@ impl Kernel {
         if !self.hold(counted)? {
             return Ok(Plan::Retry);
         }
-        // For an oversized transaction, the planner returns `KernelError::TooLarge` if every check and put
-        // expectation holds, and `Plan::Retry` otherwise.
+        // The size refusal applies only to a plan whose completion choices and row expectations still hold.
         if transaction.len() > TRANSACTION_BOUND {
-            if self.stands(&transaction)? {
+            if self.finds_again(&lookups)? && self.stands(&transaction)? {
                 return Err(KernelError::TooLarge);
             }
             return Ok(Plan::Retry);
         }
         Ok(Plan::Commit(transaction, opened))
+    }
+
+    fn finds_again(&self, lookups: &[(Wait, Option<EventId>)]) -> Result<bool, KernelError> {
+        for (wait, chosen) in lookups {
+            let found = self.completion_of(wait, Reach::ToEnd)?;
+            if found.map(|(event, _)| event.id) != *chosen {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// A pending event that already carries the correlation id completes the wait in the registering commit
