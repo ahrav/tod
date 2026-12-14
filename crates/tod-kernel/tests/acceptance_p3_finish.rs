@@ -285,6 +285,8 @@ struct ProbeLog {
     gets: Vec<(Key, Option<u64>)>,
     correlation_reads: usize,
     faults: usize,
+    /// Each transaction handed to `commit`, applied or refused, in call order.
+    commits: Vec<Transaction>,
 }
 
 impl Probe {
@@ -417,6 +419,7 @@ impl RecordStore for Probe {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        self.log().commits.push(transaction.clone());
         self.inner.commit(transaction)
     }
 }
@@ -1114,9 +1117,28 @@ mod acceptance {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
             let handled = bound_events(&fx, lease.task, 62);
-            let committed = fx.kernel().commit_step(&lease, finish(handled, vec![]));
+            let (kernel, hooked) = fx.hooked();
+            let commits = applied(&hooked);
+            let committed = kernel.commit_step(&lease, finish(handled.clone(), vec![]));
             assert_eq!(committed, Ok(()), "62 handled events fit the bound");
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
+            let commits = commits.lock().unwrap();
+            let [commit] = &commits[..] else {
+                panic!("the finish applied {} commits", commits.len())
+            };
+            assert_eq!(
+                commit.len(),
+                TRANSACTION_BOUND,
+                "the fence, the 62 handled events and the task fill the bound"
+            );
+            for &id in &handled {
+                let status = fx.rig.event_status(id);
+                assert_eq!(
+                    status,
+                    EventStatus::Handled,
+                    "the commit at the bound marks {id:?}"
+                );
+            }
         }
 
         /// With 63 handled events, a finding-serving finish checks the result by key before enforcing the size
@@ -1259,7 +1281,7 @@ mod acceptance {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
             let handled = bound_events(&fx, lease.task, 63);
-            let (kernel, hooked) = fx.hooked();
+            let (kernel, probe, hooked) = fx.probed(false);
             hooked.records().kill_after(0);
             let over = || kernel.commit_step(&lease, finish(handled.clone(), vec![]));
             fx.refused_through(&hooked, KernelError::TooLarge, over);
@@ -1273,6 +1295,21 @@ mod acceptance {
                 vec![Err(CommitError::Unavailable)],
                 "the handle refuses commits"
             );
+            let log = probe.log();
+            let [refused] = &log.commits[..] else {
+                panic!("the two finishes attempted {} commits", log.commits.len())
+            };
+            assert_eq!(
+                refused.len(),
+                TRANSACTION_BOUND,
+                "the refused commit holds the fence, the 62 handled events and the task"
+            );
+            let marked = |put: &&Put| match put.record() {
+                Record::Event(event) => event.status == EventStatus::Handled,
+                _ => false,
+            };
+            let marks = refused.puts().iter().filter(marked).count();
+            assert_eq!(marks, 62, "the refused commit marks each of the 62 events");
         }
 
         /// A finding-serving finish of one counted link names a new wait whose pending completion it leaves
