@@ -40,6 +40,7 @@ pub use states::{
     CancelRule, ClaimState, EventStatus, OperationState, Origin, ScopeState, TaskState, Trigger,
     WaitState,
 };
+pub(crate) use text::is_hidden;
 pub use text::{
     Alias, AliasSet, AliasSetError, CommitId, DeliveryId, DeliveryKey, DestinationId, EffectKind,
     EventKind, InstructionVersion, LinkKind, Locator, ModelVersion, Purpose, Receipt, ScopeName,
