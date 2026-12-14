@@ -3354,4 +3354,55 @@ mod directory_sync {
         case.remove();
         remove(&dir);
     }
+
+    /// `SqliteStore::enter` returns `OpenError::NotRegularFile` for a multiply linked log before reaching the
+    /// directory-open step.
+    #[test]
+    fn open_refuses_a_linked_log_ahead_of_the_directory_handle() {
+        let dir = closed_store("open-linked-before-handle");
+        let outside = fresh("open-linked-outside");
+        fs::create_dir(&outside).expect("make the linked file's directory");
+        let linked = outside.join(FILE_NAME);
+        fs::write(&linked, [0x5a_u8; 8192]).expect("write the linked file");
+        fs::set_permissions(&linked, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("set 0600");
+        fs::hard_link(&linked, dir.join(format!("{FILE_NAME}-wal"))).expect("link the log's name");
+        let opens = RefCell::new(0);
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            File::open(path)
+        };
+        let answer = SqliteStore::enter(&dir, clock(), &open, &File::sync_all).map(drop);
+        assert_eq!(
+            (answer, opens.into_inner()),
+            (Err(OpenError::NotRegularFile), 0),
+            "the count answers ahead of the directory's open"
+        );
+        remove(&dir);
+        remove(&outside);
+    }
+}
+
+#[test]
+fn a_second_link_is_two_names_or_more() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = fresh("second-link-count");
+    fs::create_dir(&dir).expect("make the directory");
+    let names = ["", "-wal", "-shm"].map(|suffix| dir.join(format!("{FILE_NAME}{suffix}")));
+    let held = fs::File::create_new(&names[0]).expect("make the file");
+    let counted = |links: u64| {
+        let found = held.metadata().expect("read the held file");
+        assert_eq!(found.nlink(), links, "the fixture's count of links");
+        super::has_second_link(&found)
+    };
+    assert!(!counted(1));
+    fs::hard_link(&names[0], &names[1]).expect("a second name");
+    assert!(counted(2));
+    fs::hard_link(&names[0], &names[2]).expect("a third name");
+    assert!(counted(3));
+    for name in &names {
+        fs::remove_file(name).expect("remove a name");
+    }
+    assert!(!counted(0));
+    remove(&dir);
 }

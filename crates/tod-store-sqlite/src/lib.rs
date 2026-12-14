@@ -301,7 +301,7 @@ impl SqliteStore {
         let (mut journal, mut protected) = (false, file.permissions().mode() & 0o200 == 0);
         for suffix in ENGINE_FILES {
             if let Some(found) = regular(&dir.join(format!("{FILE_NAME}{suffix}")))? {
-                if found.nlink() > 1 {
+                if has_second_link(&found) {
                     return Err(OpenError::NotRegularFile);
                 }
                 mode |= found.permissions().mode();
@@ -917,6 +917,12 @@ fn regular(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
         Err(error) if absent(&error) => Ok(None),
         Err(error) => Err(OpenError::io("read a store file's metadata")(error)),
     }
+}
+
+/// A metadata read of an engine file can report zero hard links when it races the engine's unlink at another
+/// connection's last close.
+fn has_second_link(entry: &fs::Metadata) -> bool {
+    entry.nlink() > 1
 }
 
 /// `directory` opens the handle of `path` where `path`, links followed, names a directory. Where it names no

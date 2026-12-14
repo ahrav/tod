@@ -712,14 +712,19 @@ fn open_refuses_an_engine_file_with_a_second_link() {
         "store-file-second-link",
     );
     let bytes = vec![0x5a_u8; 8192];
-    for (name, suffix) in [("log", "-wal"), ("index", "-shm"), ("journal", "-journal")] {
+    let rows = [
+        ("log", "-wal", 0o600),
+        ("index", "-shm", 0o600),
+        ("journal", "-journal", 0o600),
+        ("grouped_log", "-wal", 0o640),
+    ];
+    for (name, suffix, mode) in rows {
         let dir = case.store(name);
         drop(SqliteStore::create(&dir, clock()).expect("create"));
         let outside = case.store(&format!("{name}_outside"));
-        fs::create_dir(&outside).expect("make the linked file's directory");
+        owner_store(&outside, &bytes);
         let linked = outside.join(FILE_NAME);
-        fs::write(&linked, &bytes).expect("write the linked file");
-        fs::set_permissions(&linked, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        fs::set_permissions(&linked, fs::Permissions::from_mode(mode)).expect("set the mode");
         fs::hard_link(&linked, dir.join(format!("{FILE_NAME}{suffix}")))
             .expect("link the engine file's name");
         let before = listing(&dir);

@@ -1061,7 +1061,6 @@ fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
 /// one hard link, `sound` returns `Failed` with code 0 and the corresponding step. `sound` reports `LOG` for both
 /// the log and its index.
 fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
-    use std::os::unix::fs::MetadataExt;
     let length = entry(path, fs::Metadata::is_file)?.len();
     if length <= 1 {
         return Err(OpenError::ApplicationId { found: 0 });
@@ -1071,14 +1070,21 @@ fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
         return Err(OpenError::Failed { step, code: 0 });
     }
     let index = optional_metadata(&sidecar(path, "-shm"))?;
-    if index.is_some_and(|index| index.is_file() && index.nlink() > 1) {
+    if index.is_some_and(|index| index.is_file() && has_second_link(&index)) {
         return Err(OpenError::Failed { step: LOG, code: 0 });
     }
     match optional_metadata(&sidecar(path, "-wal"))? {
         None => Ok((length, 0)),
-        Some(log) if log.is_file() && log.nlink() <= 1 => Ok((length, log.len())),
+        Some(log) if log.is_file() && !has_second_link(&log) => Ok((length, log.len())),
         Some(_) => Err(OpenError::Failed { step: LOG, code: 0 }),
     }
+}
+
+/// A metadata read of the log or the index can report zero hard links when it races the engine's unlink at
+/// another connection's last close.
+fn has_second_link(entry: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    entry.nlink() > 1
 }
 
 /// `kept` opens the connection a handle keeps and runs `sound` and `fits` again before its first read, which

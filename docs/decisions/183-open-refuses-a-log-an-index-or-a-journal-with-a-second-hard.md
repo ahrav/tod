@@ -25,9 +25,24 @@ one refusal and no flag.
 
 Neither store and no engine call makes a second link of an engine file, so a store that only this binary's
 processes wrote meets no refusal. A copy of a store directory by hard links, made while a log or an index stands
-(a handle is open, or a killed process left them), gives each a second link, and `open` then refuses the store
-until the copy's names are removed or, where a handle is open, until the last handle's clean close, which removes
-the store's own log and index. The way out keeps the stored bytes: while no handle is open, remove the other
-name, or put a copy of the linked file, which has one link, at the engine file's name. The next `open` of a store
-whose log or index was linked then reads everything the store acknowledged; a journal with one link is refused at
-the journal's step, as before.
+(a handle is open, or a killed process left them), gives each a second link, and `open` refuses the store while
+the name of its log, index or journal has a second link. The refusal ends once each such name is gone or has one
+link, which the next `open` reads. The last handle's close removes the store's own log and index where the
+engine's close checkpoint runs and both unlinks succeed. A close whose checkpoint or unlink fails keeps them, and
+so does the close of a connection that came to `from_connection` with its close checkpoint held or with a
+persistent log.
+
+The way out keeps the stored bytes, and each of its steps runs while no handle is open and no process retries
+`open`. The way that is safe at every point removes the copy's names, the names in the copy's directory, which
+changes no byte of the store. Where a name of the copy must stay, the log or the index at the store's own name is
+copied under a new name in the store directory at mode 0600, the copy is synced and renamed over the engine
+file's name, and the store directory is synced; the copy's name stays until both syncs have passed, and on any
+failure the original bytes stay and the store stays unopened. `open` admits an absent or short log and reads the
+store as of the last whole commit in it, so a log put in place in another order can lose acknowledged records.
+
+A copy by hard links also shares the main file with the store, and no way out above makes it a second store: the
+engine ties a log to its main file by name alone, so an `open` of the copy can pair the copy's older log with the
+store's newer main file and checkpoint older pages into it. The copy is not opened: every name of it is removed,
+the main file's included, or an independent copy of the main file and its log is made from one state while no
+handle is open. The next `open` of the original store then reads everything the store acknowledged; a journal
+with one link is refused at the journal's step, as before.
