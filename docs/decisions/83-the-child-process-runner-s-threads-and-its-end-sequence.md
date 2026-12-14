@@ -14,9 +14,10 @@ the run's id nor the task. A bare program name goes through the system's search 
 search runs through `execvp`, which starts `/bin/sh` on a found file whose format the kernel refuses, so a caller
 passes an absolute path. The `exec` closes every host descriptor marked close-on-exec, which std sets on
 each descriptor it opens; a descriptor that the host process inherited from its own parent without that mark
-reaches the child, so the host closes or marks such descriptors before it starts runs. With unsafe code
-forbidden and the crate on `tod-core` and `postcard` alone, the adapter has no step between fork and exec that
-could mark them itself. A port error of the crate holds a named reason and, for a failed system call, the
+reaches the child, so the host closes or marks such descriptors before it starts runs. The adapter starts a
+child through std's `Command` alone, so it has no step between fork and exec that could mark them itself; its
+one `unsafe` block is the status read of
+`83-the-child-process-runner-reads-a-child-s-state-by-one-waitid.md`. A port error of the crate holds a named reason and, for a failed system call, the
 system's error number, and no program path, argument, environment value or frame byte (decision 18 of issue
 #72).
 
@@ -29,8 +30,8 @@ wire fault and a reply that the adapter cannot encode or that passes the bound a
 `Stopped`; the first cause stays.
 
 The end sequence closes the child's input, waits until the child exits or the launch's grace passes (2 seconds
-where none is set), kills the child if it lives and reaps it. Inside the grace it learns of the exit from the
-child's line in `/proc`, which counts only where `/proc/self` names the host, and waits for the status of an
+where none is set), kills the child if it lives and reaps it. Inside the grace it learns of the exit from a
+read of the child's state that leaves the child waitable, and waits for the status of an
 exited child alone; at the grace's end it sends the kill
 ahead of the status wait, as `83-the-child-process-runner-sends-its-kill-ahead-of-the-first-s.md` states with
 its measurement. It runs in the port call that first observes an
@@ -70,10 +71,11 @@ thread, `submit` answers `Unavailable`, starts no child and leaves the id free, 
 Each run holds a clone of that sender, so a hand-over starts no thread: the end attempt sends the killed child with
 its run through the channel. The reaper holds each child it was handed. For an entry that owes its kill it sends
 the kill ahead of the entry's first status read. While the system refuses that kill, it sends the kill again at
-each pace and reads the entry's status only once the child's line in `/proc` shows its exit, so a child that
-exits by itself behind a refused kill is collected and its run marked reaped. It reads the status of every
-other held child at a pace of 1 ms until a read collects it, then marks
-the run reaped, and it keeps a child whose status read failed for the next read. An entry whose read reports a
+each pace and reads the child's state behind each refusal, so a child that
+exits by itself behind a refused kill is collected and its run marked reaped, and a child that runs on keeps its
+entry and the owed kill. It reads the state of every
+other held child at a pace of 1 ms until a read shows its exit and the wait collects it, then marks
+the run reaped, and it keeps a child whose status read failed for the next read. An entry whose wait reports a
 stop leaves the reaper with the run's final result. The reaper blocks on the channel while it holds no child,
 and it returns once every sender has dropped and it holds no child. Each held entry holds its run, each run holds
 a sender, and the loop holds no call that panics, so the channel stays open while the reaper holds an entry and
@@ -105,16 +107,14 @@ the same way, and a later call sends the kill only where no attempt sent one. `p
 `Unavailable` in each of these cases, and both `answer` calls that end a run, the one that finds the run ended
 and the one that refuses a reply, answer `Refused` with a detail that names the failed end.
 Only an exit code or a terminating signal counts as the child's collection. A traced child's stop reaches no
-status wait ahead of the kill, since that wait is made only where `/proc/self` names the host and the child's
-line shows its exit, and the kill ends a child in a tracing stop; a stop status behind the kill gives
-the run a final `Unavailable`, and so does a stop status that a wait ahead of the kill reads all the same, with
-a detail of its own and the limit that the entry on the kill's order states. A start whose reader or writer thread fails to begin ends its
+status wait, since that wait is made only behind a status read of the child's exit, and the kill ends a child in
+a tracing stop; a stop status that a wait reports all the same gives
+the run a final `Unavailable`, as the entry on the kill's order states. A start whose reader or writer thread fails to begin ends its
 child with no grace, since the child holds no request yet and the launch's lock stands across the start. Where
-`/proc/self` names the host and `/proc` names a process of another parent under the child's id, the end sequence
-waits for the status, which
-reports that no such child stands, and sends no kill, so a process id that
+a status read finds no child of the host under the child's id, the end sequence counts the child as collected
+and sends no kill, so a process id that
 the system reaped and gave to another process before that read receives no signal. The kill behind the last
-read of `/proc` signals the child by its process id, so the host leaves the collection of the adapter's children to the
+status read signals the child by its process id, so the host leaves the collection of the adapter's children to the
 adapter for their whole lives: it keeps the default action of `SIGCHLD`, with no `SA_NOCLDWAIT`, and runs no other
 waiter on them. A failed write reads as a write error, and so as `Exited`, in a host that ignores the signal of a
 broken pipe, as the Rust runtime sets by default for a binary's `main`; a host that restores that signal's default
