@@ -60,6 +60,12 @@ impl Fixture {
     /// `skew` offsets the worker's initial clock from `START` in milliseconds. `extra` names sources that the
     /// fixture registers beside the rig's.
     fn new(limits: RunLimits, skew: i64, extra: &[&str]) -> Self {
+        Self::over(Arc::new(InMemoryRunner::default()), limits, skew, extra)
+    }
+
+    /// The fixture whose worker submits to `runner`, so two fixtures share one runner; each has its own rig,
+    /// store and port families of the same seed.
+    fn over(runner: Arc<InMemoryRunner>, limits: RunLimits, skew: i64, extra: &[&str]) -> Self {
         let rig = Rig::new();
         let mut sources = vec![rig.source.clone()];
         for name in extra {
@@ -96,7 +102,6 @@ impl Fixture {
             puts: Mutex::new(vec![]),
         });
         ports.blob_store = blobs.clone();
-        let runner = Arc::new(InMemoryRunner::default());
         let logged = Arc::new(Logged {
             inner: runner.clone(),
             submits: Mutex::new(vec![]),
@@ -255,30 +260,36 @@ impl Runner for Logged {
         self.inner.submit(run, task)
     }
 
-    fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
+    fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError> {
         self.polls.fetch_add(1, Ordering::SeqCst);
         if let Some(kind) = locked(&self.fail_poll).take() {
             return Err(PortError::new(kind, "an armed poll failure"));
         }
-        let polled = self.inner.poll(run);
+        let polled = self.inner.poll(run, task);
         if let Ok(RunPoll::Asked { request, .. }) = &polled {
             locked(&self.asked).push(request.clone());
         }
         polled
     }
 
-    fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError> {
+    fn answer(
+        &self,
+        run: CorrelationId,
+        task: TaskId,
+        seq: u64,
+        reply: RunReply,
+    ) -> Result<(), PortError> {
         locked(&self.answers).push((run, seq));
-        self.inner.answer(run, seq, reply)
+        self.inner.answer(run, task, seq, reply)
     }
 
-    fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
+    fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
         locked(&self.stops).push(run);
         assert!(
             !self.panic_stop.load(Ordering::SeqCst),
             "an armed stop panic"
         );
-        self.inner.stop(run)
+        self.inner.stop(run, task)
     }
 }
 
@@ -3670,6 +3681,69 @@ mod acceptance {
         }
 
         #[test]
+        fn another_tasks_run_is_refused_after_an_unknown_submit() {
+            let seed = tod_seed();
+            let label = "another_tasks_run_is_refused_after_an_unknown_submit";
+            let page = Stream::new(seed, label).between(4, 16);
+            let asker = |_| Role::looping(vec![Step::Ask(RunRequest::WakeContext)]);
+            let mut first = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let owner = first.task("shared");
+            first.play(seed, asker);
+            first.start();
+            turn(first.did(), RequestKind::WakeContext);
+            let run = first.run();
+
+            let runner = first.runner.clone();
+            let mut second = Fixture::over(runner, limits(200, LONG, page), 0, &[]);
+            let later = Timestamp::from_millis(START + 1);
+            second.rig.ports.clock().set(later);
+            let other = second.task("shared");
+            assert_ne!(other, owner, "a task bound 1 ms later has another id");
+            assert_eq!(second.did(), PassKind::Claimed);
+            let before = first.runner.log(run);
+            let unknown = PortErrorKind::OutcomeUnknown;
+            second.runner.fail_next(FailedCall::SubmitDropped, unknown);
+            assert_eq!(
+                second.did(),
+                PassKind::Quiet,
+                "the submit's outcome is unknown"
+            );
+            assert_eq!(
+                second.did(),
+                PassKind::Ended(EndCause::NotStarted),
+                "the runner refuses the repeat under the first task's run id"
+            );
+            assert_eq!(
+                second.submits(),
+                [(run, other); 2],
+                "the second worker mints the first's run id, and each submit names its own task"
+            );
+            assert_eq!(
+                second.polls(),
+                0,
+                "the second worker enters no running phase"
+            );
+            assert_eq!(
+                *locked(&second.logged.stops),
+                [run],
+                "the end of the wake stops the id once"
+            );
+            assert_eq!(
+                first.runner.log(run),
+                before,
+                "the runner refused the stop, and nothing changed under the id"
+            );
+            turn(first.did(), RequestKind::WakeContext);
+            let RunReply::WakeContext(context) = first.reply(2) else {
+                panic!("request 2 is answered with the wake context");
+            };
+            assert_eq!(
+                context.task.id, owner,
+                "the first task's run reads the first task's context"
+            );
+        }
+
+        #[test]
         fn duplicate_first_submit_ends_the_wake() {
             let seed = tod_seed();
             let mut stream = Stream::new(seed, "duplicate_first_submit_ends_the_wake");
@@ -3695,8 +3769,7 @@ mod acceptance {
                 let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
                 let task = fx.task("collide");
                 fx.play(seed, asker);
-                let other = TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
-                assert_eq!(fx.runner.submit(minted, other), Ok(Submitted::New));
+                assert_eq!(fx.runner.submit(minted, task), Ok(Submitted::New));
                 assert_eq!(fx.did(), PassKind::Claimed);
                 if let Some(kind) = failed {
                     fx.runner.fail_next(FailedCall::SubmitDropped, kind);

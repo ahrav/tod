@@ -23,7 +23,8 @@ use crate::run::{RunReply, RunRequest};
 ///
 /// A submission returns once the work is accepted and reports no completion: the completion arrives later as an
 /// intake event that carries the same correlation id. `Runner` narrows this for a run that its caller polls,
-/// which reports its end through `Runner::poll`.
+/// which reports its end through `Runner::poll`. `Runner` also narrows the repeat rule by the task: under an id
+/// whose accepted work belongs to another task than the call's, `Runner::submit` returns `Refused`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Submitted {
     New,
@@ -47,11 +48,14 @@ pub enum RunEnd {
     Broken,
 }
 
-/// The host drives one run for each accepted correlation id. `submit` accepts the work and starts one peer;
-/// `poll`, `answer` and `stop` act on a run that `submit` accepted, and under any other id each returns an error
-/// of kind `Refused` and changes nothing. A run that its caller polls reports its end through `poll`: no wait
-/// stands under the run's id, and the completion that `Submitted` names for the other submit ports takes the form
-/// of `RunPoll::Ended`.
+/// The host drives one run for each accepted correlation id. `submit` accepts the work and starts one peer, and
+/// the run belongs to the task of that call. `poll`, `answer` and `stop` act on a run that `submit` accepted for
+/// the task they name; under an id with no accepted run each returns an error of kind `Refused` and changes
+/// nothing. Under an id whose run belongs to another task than the call's, no call of `submit`, `poll`, `answer`
+/// or `stop` succeeds and none changes the run: its next poll, its outstanding request and its end stay as they
+/// were, and a call that the runner judged returns an error of kind `Refused`. A run that its caller polls
+/// reports its end through `poll`: no wait stands under the run's id, and the completion that `Submitted` names
+/// for the other submit ports takes the form of `RunPoll::Ended`.
 ///
 /// Requests are numbered from 1 in the peer's order. A request is outstanding from the poll that first hands it
 /// over until `answer` accepts a reply under its number, and every poll in between returns it again, equal. A
@@ -69,7 +73,7 @@ pub trait Runner: Send + Sync {
     /// child-process runner) and answers `Unavailable` where the reap has not finished by then; the adapter
     /// finishes the reap, and a later call reads the end. Its errors carry the kinds `Unavailable` and `Refused`
     /// alone.
-    fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError>;
+    fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError>;
 
     /// `answer` delivers `reply` to the peer once for the outstanding request `seq` and returns `Ok`. While the
     /// run lives, a repeat under a number that already has an accepted answer returns `Ok` and delivers nothing.
@@ -77,11 +81,17 @@ pub trait Runner: Send + Sync {
     /// `run::MAX_FRAME_BODY_LEN`, returns `Refused`, reaches the peer in no form and ends the run as `Broken`.
     /// Every other number, such as one that no poll handed over, and every number after the run ended, returns
     /// `Refused`. The in-memory runner carries every reply.
-    fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError>;
+    fn answer(
+        &self,
+        run: CorrelationId,
+        task: TaskId,
+        seq: u64,
+        reply: RunReply,
+    ) -> Result<(), PortError>;
 
     /// `stop` ends a live run as `Stopped` and drops the run's unanswered request.
-    /// If `run` holds accepted work when `stop` is called, every later successful poll of `run` returns `Idle`
-    /// or `Ended`, whatever that `stop` call returns.
+    /// If `run` holds accepted work of `task` when `stop` is called, every later successful poll of `run` returns
+    /// `Idle` or `Ended`, whatever that `stop` call returns.
     /// After `stop` returns `Ok`, a successful poll of that run returns `Ended` with the run's first cause.
     /// On an ended run `stop` keeps the first cause and returns `Ok` once any required cleanup is complete.
     /// For a process-backed run, `stop` returns with an end already at work and within the adapter's bound for a
@@ -90,7 +100,7 @@ pub trait Runner: Send + Sync {
     /// kill, `stop` returns `Unavailable` and the process stays with the run; a later call sends the kill with no
     /// new grace, inside the adapter's bound for the kill and the reap.
     /// For an id with no accepted work, `stop` returns an error of kind `Refused` and the id stays free.
-    fn stop(&self, run: CorrelationId) -> Result<(), PortError>;
+    fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError>;
 }
 
 /// The program behind the in-memory runner, which a test scripts. The runner calls `next(None)` once inside
@@ -135,7 +145,8 @@ pub enum FailedCall {
 /// One entry of `InMemoryRunner::log`. `Asked(n)` stands at request n's first hand-over. The runner logs
 /// `Answered(n, reply)` when it accepts the reply, just before the peer's move receives it. `Stopped` stands
 /// once for each `stop` call, and `Ended` stands once, when the first cause is set.
-/// Each `stop` call under an accepted id logs one `Stopped`; a refused `stop` returns ahead of the log.
+/// Each `stop` call under an accepted id for the run's task logs one `Stopped`; a refused `stop` returns ahead of
+/// the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum RunEvent {
@@ -186,6 +197,8 @@ impl Armed {
 }
 
 struct Run {
+    /// The task of the `submit` that accepted the run.
+    task: TaskId,
     /// The peer stands here between moves; a move takes it out, and an end drops it.
     peer: Option<Box<dyn ScriptedPeer>>,
     phase: Phase,
@@ -222,7 +235,18 @@ impl Run {
 }
 
 fn no_run() -> PortError {
-    PortError::new(PortErrorKind::Refused, "no accepted run under this id")
+    PortError::new(PortErrorKind::Refused, "no run of this task under this id")
+}
+
+/// A free id and an id whose run another task owns get the same refusal.
+fn run_of(
+    runs: &mut BTreeMap<CorrelationId, Run>,
+    correlation: CorrelationId,
+    task: TaskId,
+) -> Result<&mut Run, PortError> {
+    runs.get_mut(&correlation)
+        .filter(|run| run.task == task)
+        .ok_or_else(no_run)
 }
 
 impl InMemoryRunner {
@@ -336,6 +360,7 @@ impl Runner for InMemoryRunner {
                 ));
             }
             if state.runs.contains_key(&correlation) {
+                run_of(&mut state.runs, correlation, task)?;
                 return Ok(Submitted::Duplicate);
             }
             let applied = state.armed.of(FailedCall::SubmitApplied).take();
@@ -347,6 +372,7 @@ impl Runner for InMemoryRunner {
             };
             state.order.push(correlation);
             let run = Run {
+                task,
                 peer: None,
                 phase,
                 asked: 0,
@@ -366,9 +392,9 @@ impl Runner for InMemoryRunner {
         }
     }
 
-    fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
+    fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError> {
         let mut state = self.lock();
-        let run = state.runs.get_mut(&run).ok_or_else(no_run)?;
+        let run = run_of(&mut state.runs, run, task)?;
         Ok(match &mut run.phase {
             Phase::Moving | Phase::Live => RunPoll::Idle,
             Phase::Asked { request, handed } => {
@@ -385,11 +411,17 @@ impl Runner for InMemoryRunner {
         })
     }
 
-    fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError> {
+    fn answer(
+        &self,
+        run: CorrelationId,
+        task: TaskId,
+        seq: u64,
+        reply: RunReply,
+    ) -> Result<(), PortError> {
         let mut peer = {
             let mut state = self.lock();
             let State { armed, runs, .. } = &mut *state;
-            let run_record = runs.get_mut(&run).ok_or_else(no_run)?;
+            let run_record = run_of(runs, run, task)?;
             match run_record.phase {
                 Phase::Ended(_) => {
                     return Err(PortError::new(PortErrorKind::Refused, "the run has ended"));
@@ -418,10 +450,10 @@ impl Runner for InMemoryRunner {
         Ok(())
     }
 
-    fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
+    fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
         let peer = {
             let mut state = self.lock();
-            let run = state.runs.get_mut(&run).ok_or_else(no_run)?;
+            let run = run_of(&mut state.runs, run, task)?;
             run.log.push(RunEvent::Stopped);
             if !matches!(run.phase, Phase::Ended(_)) {
                 run.end(RunEnd::Stopped);
@@ -434,7 +466,9 @@ impl Runner for InMemoryRunner {
     }
 }
 
-/// The suite panics at the first broken rule. `tasks` are two distinct tasks the runner accepts a run for. It
+/// The suite panics at the first broken rule. `tasks` are two distinct tasks the runner accepts a run for. Each
+/// run the suite accepts belongs to `tasks[0]`: a repeat that names `tasks[0]` answers `Duplicate`, and a repeat
+/// that names `tasks[1]` is `Refused` and leaves the id's next repeat for `tasks[0]` answering `Duplicate`. It
 /// submits only under correlation ids it mints from `run`, so a caller over a shared runner passes a fresh `run`
 /// for each call. The rules hold within one adapter value, so a caller checks their reach by passing the same
 /// `run` to a second value, where every first submission answers `New`. The suite stops none of the five runs it
@@ -443,8 +477,19 @@ impl Runner for InMemoryRunner {
 /// The five ids are `CorrelationId::mint(Timestamp::from_millis(millis), (u128::from(run) << 16) | draw)`:
 /// the draws 1, 3, 2 and 0 at 0 ms and the draw 1 at 1 ms.
 pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
+    let [first, _] = tasks;
     submits_once(
-        &|correlation, task| runner.submit(correlation, task),
+        &|correlation, task| {
+            let submitted = runner.submit(correlation, task);
+            if task == first {
+                return submitted;
+            }
+            assert_refused(
+                submitted,
+                "a repeat under one correlation id for another task than the run's",
+            );
+            Ok(Submitted::Duplicate)
+        },
         tasks,
         run,
     );
@@ -453,12 +498,13 @@ pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
 /// The suite of the poll rules, which reaches `runner` through the trait alone. It panics at the first broken
 /// rule.
 ///
-/// It calls `arm` before each `submit` under a fresh id, four in all, so the caller arms that run's peer with a
+/// It calls `arm` before each `submit` under a fresh id, five in all, so the caller arms that run's peer with a
 /// script; every repeated `submit` goes unarmed. Where it waits for a request or an end, it calls `pace` after
 /// each idle poll below the bound and panics at the `idle_bound`-th idle poll of one wait, so it names no clock. It
-/// submits for `task` under ids it mints at time 0 from `run` and the draws `0x4000` to `0x4003`, and it
-/// answers with ids of the draws `0x4004` to `0x4007`, where reply 3 repeats the id of reply 1; the caller
-/// passes a `run` that is new to both suite functions on this adapter value.
+/// submits for `tasks[0]` under ids it mints at time 0 from `run` and the draws `0x4000` to `0x4003` and `0x4008`,
+/// and it answers with ids of the draws `0x4004` to `0x4007`, where reply 3 repeats the id of reply 1; the caller
+/// passes a `run` that is new to both suite functions on this adapter value. In steps 1 to 6, every `Runner` call
+/// names `tasks[0]`.
 ///
 /// It checks, in order: an `Echo { asks: 3 }` run hands over request 1 at every poll; `answer` under a number no
 /// poll handed over is `Refused`, and a repeat of an answered number is `Ok` and delivers nothing; requests 2 and
@@ -487,14 +533,22 @@ pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
 /// `Duplicate` and keeps `Stopped`. On a normal return every run the suite accepted has ended.
 /// The `stop` of the asking second `AskThenHang` run and the two repeated submits leave the run under the fourth
 /// id live and idle until its own `stop`.
+///
+/// Step 7, last, submits a fifth run, `Echo { asks: 2 }` for `tasks[0]` under the draw `0x4008`. While request 1
+/// is outstanding, while request 2 is outstanding and after the run ends as `Exited`, `submit`, `poll`, `answer`
+/// and `stop` for `tasks[1]` each return `Refused` and leave the run's poll for `tasks[0]` as it was; that `answer`
+/// names the request's number, 1, then 2, then 2 again, and carries the id of the draw `0x4005`. Request 2 carries
+/// the digest of answer 1's id alone, and a repeated `submit` for `tasks[0]` then answers `Duplicate`.
 pub fn conformance_polls(
-    runner: &dyn Runner,
+    port: &dyn Runner,
     arm: &dyn Fn(SuiteScript),
     pace: &dyn Fn(),
     idle_bound: u32,
-    task: TaskId,
+    tasks: [TaskId; 2],
     run: u64,
 ) {
+    let [task, another] = tasks;
+    let runner = &AsTask { port, task };
     let id = |draw: u128| {
         CorrelationId::mint(Timestamp::from_millis(0), (u128::from(run) << 16) | draw)
             .expect("time 0 lies inside the id range")
@@ -751,7 +805,7 @@ pub fn conformance_polls(
     // were.
     for (run, state, kind) in [
         (stopped, first.clone(), "an asking"),
-        (echo, exited, "an exited"),
+        (echo, exited.clone(), "an exited"),
     ] {
         assert_eq!(
             runner.submit(run, task),
@@ -809,6 +863,79 @@ pub fn conformance_polls(
         Ok(stopped_end),
         "a stop under an id that an earlier stop was refused for ends its run"
     );
+
+    // Step 7: the run of `task` refuses each call for `another`, and each refusal leaves the run as it was.
+    let owned = id(0x4008);
+    let refused_for_another = |seq: u64, polled: &RunPoll| {
+        for call in ["submit", "poll", "answer", "stop"] {
+            let made = match call {
+                "submit" => port.submit(owned, another).map(drop),
+                "poll" => port.poll(owned, another).map(drop),
+                "answer" => port.answer(owned, another, seq, reply(other)),
+                _ => port.stop(owned, another),
+            };
+            assert_refused(made, &format!("`{call}` for another task than the run's"));
+            assert_eq!(
+                runner.poll(owned).as_ref(),
+                Ok(polled),
+                "a refused `{call}` for another task leaves the run's poll as it was"
+            );
+        }
+    };
+    start(SuiteScript::Echo { asks: 2 }, owned);
+    assert_eq!(wait_for(owned), first, "the first request is number 1");
+    refused_for_another(1, &first);
+    assert_eq!(
+        runner.answer(owned, 1, reply(r1)),
+        Ok(()),
+        "answer 1 is accepted"
+    );
+    let second = echo_request(2, r1);
+    assert_eq!(
+        wait_for(owned),
+        second,
+        "request 2 carries the digest of answer 1's id alone: the refused answer reached no peer"
+    );
+    refused_for_another(2, &second);
+    assert_eq!(
+        runner.answer(owned, 2, reply(r1)),
+        Ok(()),
+        "answer 2, which repeats the id of answer 1, is accepted"
+    );
+    assert_eq!(
+        wait_for(owned),
+        exited,
+        "the peer exits after its last reply"
+    );
+    refused_for_another(2, &exited);
+    assert_eq!(
+        runner.submit(owned, task),
+        Ok(Submitted::Duplicate),
+        "a repeated submit for the run's own task is Duplicate"
+    );
+}
+
+struct AsTask<'a> {
+    port: &'a dyn Runner,
+    task: TaskId,
+}
+
+impl AsTask<'_> {
+    fn submit(&self, run: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
+        self.port.submit(run, task)
+    }
+
+    fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
+        self.port.poll(run, self.task)
+    }
+
+    fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError> {
+        self.port.answer(run, self.task, seq, reply)
+    }
+
+    fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
+        self.port.stop(run, self.task)
+    }
 }
 
 /// Panics unless `result` is an error of kind `Refused`; the message names `why` and the result.
@@ -829,7 +956,7 @@ fn echo_request(seq: u64, replied: CorrelationId) -> RunPoll {
 }
 
 /// Polls `run` until the poll returns `Asked` or `Ended`.
-fn awaited(runner: &dyn Runner, run: CorrelationId, pace: &dyn Fn(), idle_bound: u32) -> RunPoll {
+fn awaited(runner: &AsTask<'_>, run: CorrelationId, pace: &dyn Fn(), idle_bound: u32) -> RunPoll {
     let mut idle = 0;
     loop {
         match runner.poll(run) {

@@ -2302,7 +2302,7 @@ mod conformance {
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::sync::{Arc, Mutex, PoisonError};
 
-        use tod_core::port_error::PortErrorKind;
+        use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::runner::{
             FailedCall, InMemoryRunner, PeerMove, RunEnd, RunEvent, RunPoll, Runner, ScriptedPeer,
             Submitted, SuiteScript, conformance, conformance_polls,
@@ -2373,7 +2373,7 @@ mod conformance {
                     &|script| arm(&runner, script),
                     &|| {},
                     1,
-                    tasks[0],
+                    tasks,
                     run,
                 );
             }
@@ -2404,6 +2404,38 @@ mod conformance {
 
             fn task(draw: u128) -> TaskId {
                 TaskId::mint(Timestamp::from_millis(5), draw).expect("a time inside the id range")
+            }
+
+            /// The in-memory runner whose `poll`, `answer` and `stop` name `task(1)`, the task of every run that
+            /// the cases below poll.
+            #[derive(Default)]
+            struct Host(InMemoryRunner);
+
+            impl std::ops::Deref for Host {
+                type Target = InMemoryRunner;
+
+                fn deref(&self) -> &InMemoryRunner {
+                    &self.0
+                }
+            }
+
+            impl Host {
+                fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
+                    self.0.poll(run, task(1))
+                }
+
+                fn answer(
+                    &self,
+                    run: CorrelationId,
+                    seq: u64,
+                    reply: RunReply,
+                ) -> Result<(), PortError> {
+                    self.0.answer(run, task(1), seq, reply)
+                }
+
+                fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
+                    self.0.stop(run, task(1))
+                }
             }
 
             /// The 9 ms timestamp distinguishes these run ids from suite ids minted at 0 ms.
@@ -2437,7 +2469,7 @@ mod conformance {
                     PortErrorKind::OutcomeUnknown,
                 ];
                 for (draw, kind) in (1..).zip(kinds) {
-                    let runner = InMemoryRunner::default();
+                    let runner = Host::default();
                     let made = counting(&runner, SuiteScript::AskThenHang);
                     let run = run_id(draw);
                     runner.fail_next(FailedCall::SubmitDropped, kind);
@@ -2495,7 +2527,7 @@ mod conformance {
             }
 
             fn submit_applied_accepts_the_run_once() {
-                let runner = InMemoryRunner::default();
+                let runner = Host::default();
                 let made = counting(&runner, SuiteScript::Echo { asks: 1 });
                 let run = run_id(4);
                 runner.fail_next(FailedCall::SubmitApplied, PortErrorKind::OutcomeUnknown);
@@ -2559,7 +2591,7 @@ mod conformance {
                     let end = RunPoll::Ended(cause);
                     assert_eq!(runner.poll(ended), Ok(end.clone()), "the run ended");
                     assert_eq!(
-                        runner.submit(ended, task(2)),
+                        runner.submit(ended, task(1)),
                         Ok(Submitted::Duplicate),
                         "a repeated submit of an ended run is Duplicate"
                     );
@@ -2607,8 +2639,8 @@ mod conformance {
             }
 
             /// A runner whose every run plays a `Recorder` of `asks` requests, and the replies it received.
-            fn recording(asks: usize) -> (InMemoryRunner, Arc<Mutex<Vec<RunReply>>>) {
-                let runner = InMemoryRunner::default();
+            fn recording(asks: usize) -> (Host, Arc<Mutex<Vec<RunReply>>>) {
+                let runner = Host::default();
                 let received = Arc::new(Mutex::new(Vec::new()));
                 let shared = Arc::clone(&received);
                 runner.on_submit(Box::new(move |_| {
@@ -2834,7 +2866,7 @@ mod conformance {
             }
 
             fn an_exit_logs_one_end_and_runs_keep_their_order() {
-                let runner = InMemoryRunner::default();
+                let runner = Host::default();
                 arm(&runner, SuiteScript::Echo { asks: 1 });
                 let (run, lower) = (run_id(16), run_id(15));
                 let reply = RunReply::Correlation(run_id(17));
@@ -2901,7 +2933,7 @@ mod conformance {
 
             fn a_panicking_factory_or_peer_leaves_its_run_idle() {
                 let stopped = RunPoll::Ended(RunEnd::Stopped);
-                let runner = InMemoryRunner::default();
+                let runner = Host::default();
                 runner.on_submit(Box::new(|_| panic!("the factory panics")));
                 let run = run_id(18);
                 let message = panic_of(|| {
@@ -2923,7 +2955,7 @@ mod conformance {
                     "one stop and one end"
                 );
 
-                let runner = InMemoryRunner::default();
+                let runner = Host::default();
                 runner.on_submit(Box::new(|_| Box::new(PanicsOnReply)));
                 let run = run_id(19);
                 let reply = RunReply::Correlation(run_id(20));

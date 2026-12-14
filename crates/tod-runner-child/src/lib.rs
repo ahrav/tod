@@ -68,7 +68,7 @@ use reaper::Handed;
 /// them.
 pub struct ChildRunner {
     starts: Mutex<Starts>,
-    runs: Mutex<BTreeMap<CorrelationId, Arc<Run>>>,
+    runs: Mutex<BTreeMap<CorrelationId, (TaskId, Arc<Run>)>>,
 }
 
 /// Each start reads the launch and the sender stored when the reaper thread first starts.
@@ -98,11 +98,14 @@ impl ChildRunner {
         lock(&self.starts).launch = launch;
     }
 
-    fn run(&self, correlation: CorrelationId) -> Result<Arc<Run>, PortError> {
+    fn run(&self, correlation: CorrelationId, task: TaskId) -> Result<Arc<Run>, PortError> {
         lock(&self.runs)
             .get(&correlation)
-            .cloned()
-            .ok_or_else(|| PortError::new(PortErrorKind::Refused, "no accepted run under this id"))
+            .filter(|(owner, _)| *owner == task)
+            .map(|(_, run)| Arc::clone(run))
+            .ok_or_else(|| {
+                PortError::new(PortErrorKind::Refused, "no run of this task under this id")
+            })
     }
 }
 
@@ -116,30 +119,36 @@ impl std::fmt::Debug for ChildRunner {
 }
 
 impl Runner for ChildRunner {
-    fn submit(&self, correlation: CorrelationId, _task: TaskId) -> Result<Submitted, PortError> {
+    fn submit(&self, correlation: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
         let mut starts = lock(&self.starts);
         if lock(&self.runs).contains_key(&correlation) {
-            return Ok(Submitted::Duplicate);
+            return self.run(correlation, task).map(|_| Submitted::Duplicate);
         }
         let reaper = match &starts.reaper {
             Some(reaper) => reaper.clone(),
             None => starts.reaper.insert(reaper::start()?).clone(),
         };
         let run = Run::start(&starts.launch, reaper)?;
-        lock(&self.runs).insert(correlation, run);
+        lock(&self.runs).insert(correlation, (task, run));
         Ok(Submitted::New)
     }
 
-    fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
-        self.run(run)?.poll()
+    fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError> {
+        self.run(run, task)?.poll()
     }
 
-    fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError> {
-        self.run(run)?.answer(seq, &reply)
+    fn answer(
+        &self,
+        run: CorrelationId,
+        task: TaskId,
+        seq: u64,
+        reply: RunReply,
+    ) -> Result<(), PortError> {
+        self.run(run, task)?.answer(seq, &reply)
     }
 
-    fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
-        self.run(run)?.end(RunEnd::Stopped)
+    fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
+        self.run(run, task)?.end(RunEnd::Stopped)
     }
 }
 
@@ -149,6 +158,7 @@ impl Drop for ChildRunner {
         let start = Instant::now();
         let pending: Vec<&Arc<Run>> = runs
             .values()
+            .map(|(_, run)| run)
             .filter(|run| run.close(RunEnd::Stopped))
             .collect();
         thread::scope(|scope| {
@@ -259,7 +269,7 @@ mod tests {
         assert_eq!(submitted, Ok(Submitted::New));
         let mut polls = 0;
         let asked = loop {
-            match call(runner, "a poll", move |runner| runner.poll(id)) {
+            match call(runner, "a poll", move |runner| runner.poll(id, task())) {
                 Ok(RunPoll::Idle) => thread::sleep(PACE),
                 polled => break polled,
             }
@@ -274,7 +284,7 @@ mod tests {
             }),
             "the child's request is handed over"
         );
-        let run = runner.run(id).expect("the accepted run");
+        let run = runner.run(id, task()).expect("the accepted run");
         let pid = run.pid().expect("the run holds its child");
         (run, pid, witness)
     }
@@ -300,7 +310,7 @@ mod tests {
             runner.submit(id, task())
         });
         assert_eq!(submitted, Ok(Submitted::New));
-        let run = runner.run(id).expect("the accepted run");
+        let run = runner.run(id, task()).expect("the accepted run");
         let pid = run.pid().expect("the run holds its child");
         let ended = roles::guarded("the attempt", move || {
             refusing(|| {
@@ -320,7 +330,7 @@ mod tests {
         );
         let mut polls = 0;
         let end = loop {
-            match call(&runner, "a poll", move |runner| runner.poll(id)) {
+            match call(&runner, "a poll", move |runner| runner.poll(id, task())) {
                 Ok(poll) => break poll,
                 Err(error) => assert_eq!(
                     Err(error),
@@ -373,7 +383,7 @@ mod tests {
             "the refused submit attempts no start of the launch that would start, so no child of it stands"
         );
         let polled = call(&runner, "the poll of the free id", move |runner| {
-            runner.poll(id)
+            runner.poll(id, task())
         });
         assert!(
             matches!(polled, Err(error) if error.kind() == PortErrorKind::Refused),
@@ -398,11 +408,11 @@ mod tests {
             "the accepted submit makes the one start of the case"
         );
         let pid = runner
-            .run(id)
+            .run(id, task())
             .expect("the accepted run")
             .pid()
             .expect("the run holds its child");
-        let stopped = call(&runner, "the stop", move |runner| runner.stop(id));
+        let stopped = call(&runner, "the stop", move |runner| runner.stop(id, task()));
         assert_eq!(stopped, Ok(()), "stop on the live run is Ok");
         assert!(roles::gone(pid), "the stop reaps the child");
     }
@@ -415,14 +425,14 @@ mod tests {
             runner.submit(second, task())
         });
         assert_eq!(submitted, Ok(Submitted::New));
-        let second_run = runner.run(second).expect("the accepted run");
+        let second_run = runner.run(second, task()).expect("the accepted run");
         let watched = second_run.pid().expect("the run holds its child");
         runner.set_launch(roles::watching(watched, Duration::ZERO));
         let submitted = call(&runner, "the first run's submit", move |runner| {
             runner.submit(first, task())
         });
         assert_eq!(submitted, Ok(Submitted::New));
-        let first_run = runner.run(first).expect("the accepted run");
+        let first_run = runner.run(first, task()).expect("the accepted run");
         let watcher = first_run.pid().expect("the run holds its child");
         first_run.preset(0, 1);
         assert_eq!(
@@ -506,7 +516,7 @@ mod tests {
                 "a repeated submit of a live run attempts no start"
             );
         }
-        let stopped = call(&runner, "the stop", move |runner| runner.stop(id));
+        let stopped = call(&runner, "the stop", move |runner| runner.stop(id, task()));
         assert_eq!(stopped, Ok(()), "stop on the live run is Ok");
         assert_eq!(
             submit("a repeated submit"),
@@ -544,7 +554,7 @@ mod tests {
         let id = run_id(1);
         let (run, pid, witness) = asking_run(&runner, id);
         child::refuse_kill(pid, true);
-        let stopped = call(&runner, "the stop", move |runner| runner.stop(id));
+        let stopped = call(&runner, "the stop", move |runner| runner.stop(id, task()));
         assert!(
             unavailable(&stopped, REFUSED_END),
             "stop answers Unavailable with the system's error number where the kill is refused: {stopped:?}"
@@ -561,14 +571,14 @@ mod tests {
             "the child whose kill the system refuses runs on with its run"
         );
         for _ in 0..3 {
-            let polled = call(&runner, "a poll", move |runner| runner.poll(id));
+            let polled = call(&runner, "a poll", move |runner| runner.poll(id, task()));
             assert!(
                 unavailable(&polled, REFUSED_END),
                 "a poll while the kill is refused answers Unavailable and hands over no request of the stopped run: {polled:?}"
             );
         }
         let answered = call(&runner, "an answer", move |runner| {
-            runner.answer(id, 1, RunReply::Stepped)
+            runner.answer(id, task(), 1, RunReply::Stepped)
         });
         assert!(
             matches!(&answered, Err(error) if error.kind() == PortErrorKind::Refused
@@ -589,7 +599,7 @@ mod tests {
         );
         assert!(standing(pid), "the child runs on through the refused kills");
         child::refuse_kill(pid, false);
-        let polled = call(&runner, "the poll", move |runner| runner.poll(id));
+        let polled = call(&runner, "the poll", move |runner| runner.poll(id, task()));
         assert_eq!(
             polled,
             Ok(RunPoll::Ended(RunEnd::Stopped)),
@@ -614,7 +624,7 @@ mod tests {
         let (run, pid, witness) = asking_run(&runner, id);
         child::refuse_kill(pid, true);
         let refused = call(&runner, "the refusing answer", move |runner| {
-            runner.answer(id, 1, RunReply::Model(vec![0; MAX_FRAME_BODY_LEN]))
+            runner.answer(id, task(), 1, RunReply::Model(vec![0; MAX_FRAME_BODY_LEN]))
         });
         assert!(
             matches!(&refused, Err(error) if error.kind() == PortErrorKind::Refused
@@ -627,14 +637,14 @@ mod tests {
             standing(pid),
             "the child whose kill the system refuses runs on with its run"
         );
-        let stopped = call(&runner, "the stop", move |runner| runner.stop(id));
+        let stopped = call(&runner, "the stop", move |runner| runner.stop(id, task()));
         assert!(
             unavailable(&stopped, REFUSED_END),
             "a stop while the kill is refused answers Unavailable: {stopped:?}"
         );
         assert!(standing(pid), "the child runs on through the refused kills");
         child::refuse_kill(pid, false);
-        let stopped = call(&runner, "the stop", move |runner| runner.stop(id));
+        let stopped = call(&runner, "the stop", move |runner| runner.stop(id, task()));
         assert_eq!(
             stopped,
             Ok(()),
@@ -651,7 +661,7 @@ mod tests {
             (3, 1),
             "three calls made three attempts and one kill: {trace:?}"
         );
-        let polled = call(&runner, "the poll", move |runner| runner.poll(id));
+        let polled = call(&runner, "the poll", move |runner| runner.poll(id, task()));
         assert_eq!(
             polled,
             Ok(RunPoll::Ended(RunEnd::Broken)),

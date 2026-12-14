@@ -180,36 +180,37 @@ mod conformance {
                             "a new submission beside no other starts one process: the host's children are those before it and one more, zombies counted: {children:?} then {behind:?}"
                         );
                     }
-                } else if submitted == Ok(Submitted::Duplicate) {
+                } else {
                     if let Some(children) = children {
                         assert_eq!(
                             behind, children,
-                            "a duplicate submission beside no other starts no process: the host's children stand as before it, zombies counted"
+                            "a duplicate or refused submission beside no other starts no process: the host's children stand as before it, zombies counted"
                         );
                     }
                     assert_eq!(
                         peer::waited_child_minor_faults(),
                         before,
-                        "a duplicate submission must not start and reap a peer"
+                        "a duplicate or refused submission must not start and reap a peer"
                     );
                 }
                 submitted
             }
 
-            fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
+            fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError> {
                 let inner = Arc::clone(&self.inner);
-                peer::guarded("poll", move || inner.poll(run))
+                peer::guarded("poll", move || inner.poll(run, task))
             }
 
             fn answer(
                 &self,
                 run: CorrelationId,
+                task: TaskId,
                 seq: u64,
                 reply: RunReply,
             ) -> Result<(), PortError> {
                 let inner = Arc::clone(&self.inner);
                 let frame = wire::reply_frame(&reply);
-                let answered = peer::guarded("answer", move || inner.answer(run, seq, reply));
+                let answered = peer::guarded("answer", move || inner.answer(run, task, seq, reply));
                 let mut receipts = self.receipts.lock().expect("the receipts' lock");
                 if answered.is_ok()
                     && let Some(receipt) = receipts.of.remove(&run)
@@ -225,9 +226,9 @@ mod conformance {
                 answered
             }
 
-            fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
+            fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
                 let inner = Arc::clone(&self.inner);
-                peer::guarded("stop", move || inner.stop(run))
+                peer::guarded("stop", move || inner.stop(run, task))
             }
         }
 
@@ -270,7 +271,7 @@ mod conformance {
                 &|script| counted.arm(script),
                 &|| thread::sleep(PACE),
                 10_000,
-                tasks[0],
+                tasks,
                 POLL_RUN,
             );
             let after = peer::children();
