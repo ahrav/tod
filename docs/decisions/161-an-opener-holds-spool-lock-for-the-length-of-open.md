@@ -66,5 +66,14 @@ joiner's sync is refused. On the parent the second opener appended. The case
 a usable `spool.lock` with the file removed by name and with a link at the name, and in the other direction.
 The umask case asserts the file's mode, and the case on openers of a refused file compares the log's index.
 The cases show the order of the calls and the files' names; they are no evidence of a power loss, and no case
-observes a `spool.lock` that cannot be opened, two processes at the opening lock, or one busy timeout from one
-start for both waits.
+observes a `spool.lock` that cannot be opened, two processes at the opening lock, one busy timeout from one
+start for both waits, the release of the directory's lock by a handle that fails on the course of a directory
+without a usable `spool.lock`, or one handle at a time where a directory stands at the lock file's name. The two
+existing cases that start a second opener inside another `open` now stop that opener at the opening lock, so no
+case observes any longer that a first opener holds the directory's lock exclusively through its sync, which
+`docs/decisions/67-a-failed-directory-sync-takes-away-the-empty-log-that-open-m.md` credits to
+`a_second_opener_gets_no_handle_on_the_log_of_a_first_open_whose_sync_fails`; a reader reads that hold from the
+code. The case that `docs/decisions/67-a-join-waits-for-the-exclusive-lock-where-its-log-is-absent.md` names
+`a_joiner_whose_live_handle_leaves_before_its_first_read_syncs_under_the_exclusive_lock` is now
+`a_joiner_whose_live_handle_leaves_before_its_first_read_syncs_under_the_opening_lock`, and its joiner syncs
+under the shared directory lock and the opening lock.

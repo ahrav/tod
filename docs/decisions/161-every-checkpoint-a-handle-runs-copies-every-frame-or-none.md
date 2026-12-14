@@ -88,18 +88,27 @@ the main file's sync, read from the source (the lost-write case holds the recove
 stays set until the next statement (the case on the busy timeout behind each kind of call); a NOOP reading
 can answer busy, read from the source (the failed-checkpoint case plants a denied reading); the close
 checkpoint leaves the log where it did not pass (no case). A change of the engine's version lands only with
-the cases on a checkpoint beside a reader, on a failed checkpoint and on the busy timeout passing.
+the cases on a checkpoint beside a reader, on a failed checkpoint and on the busy timeout passing. Those cases
+hold a checkpoint back by a reader. A checkpoint that a writer holds back calls the handler at the writer lock,
+falls back to a passive checkpoint as the engine's page states, and reaches the same copy loop; that course was
+read from the source, and no case observes it. The case on the busy timeout shows that a truncation beside a
+reader waits out its busy timeout; no case observes that the threshold checkpoint gives up at the handler's
+first call, since a check of that would need an upper bound on the call's time.
 
 **Costs.** A held-back attempt builds its page index over the uncopied log and syncs the log before the
 interrupt is seen, so beside a reader that stays in its snapshot each commit past the threshold pays one. One
 writeback error of the main file fails one checkpoint of every open handle, and its dropped answer at the
 threshold is the only report of it before the log is full. On the pinned engine the commit behind a complete
-checkpoint starts the log again where no other connection holds a snapshot in the log, so its reading shows
-that commit's own frames, all uncopied and fewer than the threshold, and no checkpoint runs behind it; while a
-reader that began before the complete checkpoint stays in its snapshot, the commit appends behind the copied
-frames, and its reading starts a checkpoint that the reader holds back. With four producers on one spool the
-99th percentile of `append` rises from about 2 ms to about 200 ms in the pull request's figures, while the
-largest falls from about 5 s to at most about 1.3 s and no append answers a busy lock. Read from the code, a
+checkpoint starts the log again where no other connection holds a snapshot in the log. Its reading then counts
+that commit's frames and the frames of any other handle's commits that landed before the reading, and the live
+and copied counts of that reading, and no reuse of the log alone, decide whether a checkpoint runs: for the
+small appends of the case on the threshold the reading shows that commit's own frames, all uncopied and fewer
+than the threshold, and no checkpoint runs behind it, while a large commit on a file of small pages, or other
+handles' commits ahead of the reading, can reach the threshold again. While a reader that began before the
+complete checkpoint stays in its snapshot, the commit appends behind the copied frames, and its reading starts
+a checkpoint that the reader holds back. With four producers on one spool the 99th percentile of `append` rises
+from about 2 ms to about 200 ms in the pull request's figures, while the largest falls from about 5 s to under
+1 s (638 to 907 ms over the head's runs) and no append answers a busy lock. Read from the code, a
 write that has just committed makes its first try at once while a waiting handle tries on the 100-microsecond
 step; the figures do not isolate that cause.
 

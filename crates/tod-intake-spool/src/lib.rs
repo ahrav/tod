@@ -2,6 +2,9 @@
 //! directory. `append` returns a delivery's position after the engine has synced the delivery's commit. The
 //! kernel reads and acknowledges the deliveries through the `Intake` port. Positions start above a base B, the
 //! creation time in milliseconds times 2^20, and the k-th append of a source takes B + k, up to B + 2^20.
+//!
+//! The spool directory contains the lock file `spool.lock`, the file `spool.db`, and the engine's log
+//! `spool.db-wal` and its index `spool.db-shm`, which the engine makes and removes.
 
 #![forbid(unsafe_code)]
 
@@ -96,6 +99,8 @@ pub struct IntakeSpool {
     path: PathBuf,
     // The count of frames that the spool's writes keep the log within: `MAX_FRAMES`, lowered by unit tests.
     frames: u64,
+    // A write reads frame counts after commit if the pre-write log length can hold `threshold` frames. Unit
+    // tests lower `threshold` from `THRESHOLD`.
     threshold: u64,
 }
 
@@ -233,29 +238,23 @@ impl IntakeSpool {
         let live = File::open(dir).map_err(OpenError::io("open the spool directory"))?;
         live.try_lock()
             .map_err(|error| OpenError::io(LIVE)(error.into()))?;
-        let gate = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(OWNER_FILE)
-            .open(dir.join(LOCK_FILE))
-            .map_err(OpenError::io("create the spool's lock file"))?;
-        gate.set_permissions(Permissions::from_mode(OWNER_FILE))
-            .map_err(OpenError::io("set the spool's lock file's mode"))?;
-        gate.sync_all()
-            .map_err(OpenError::io("sync the spool's lock file"))?;
-        drop(gate);
+        fresh(
+            &dir.join(LOCK_FILE),
+            [
+                "create the spool's lock file",
+                "set the spool's lock file's mode",
+                "sync the spool's lock file",
+            ],
+        )?;
         let path = dir.join(FILE_NAME);
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(OWNER_FILE)
-            .open(&path)
-            .map_err(OpenError::io("create the spool file"))?;
-        file.set_permissions(Permissions::from_mode(OWNER_FILE))
-            .map_err(OpenError::io("set the spool file's mode"))?;
-        file.sync_all()
-            .map_err(OpenError::io("sync the spool file"))?;
-        drop(file);
+        fresh(
+            &path,
+            [
+                "create the spool file",
+                "set the spool file's mode",
+                "sync the spool file",
+            ],
+        )?;
         let base = i64::try_from(millis << BASE_SHIFT).expect("a base below 2^63");
         Self::lay(
             connect(&path)?,
@@ -628,7 +627,7 @@ impl IntakeSpool {
             return Err(PortError::new(PortErrorKind::Unavailable, detail));
         };
         let mut answer = body(connection);
-        if let Err(Fault::Full) = answer {
+        if matches!(answer, Err(Fault::Full)) && connection.is_autocommit() {
             answer = match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
                 Ok(Checkpoint::Complete) => body(connection),
                 Ok(Checkpoint::Held) => Err(Fault::Full),
@@ -691,7 +690,7 @@ impl IntakeSpool {
         let log = log.map_or(0, |log| log.len());
         let more = pages.saturating_add(growth);
         if within(&self.path, page, log, more, self.frames).map_err(Fault::Open)? {
-            return Ok(log.saturating_sub(32) / page.saturating_add(24) >= self.threshold);
+            return Ok(whole(log, page) >= self.threshold);
         }
         Err(Fault::Full)
     }
@@ -1181,7 +1180,7 @@ fn fits(connection: &Connection, path: &Path, length: u64, log: u64) -> Result<(
 /// `within` answers whether the log of `log` bytes beside `path`, with `more` frames reserved, stays within
 /// `max` frames, counted as `fits` describes. A reserve above `max` answers `false` before the header's read.
 fn within(path: &Path, page: u64, log: u64, more: u64, max: u64) -> Result<bool, OpenError> {
-    let over = |size: u64| (log.saturating_sub(32) / (size + 24)).saturating_add(more) > max;
+    let over = |size: u64| whole(log, size).saturating_add(more) > max;
     if !over(512) {
         return Ok(true);
     }
@@ -1189,6 +1188,10 @@ fn within(path: &Path, page: u64, log: u64, more: u64, max: u64) -> Result<bool,
         return Ok(false);
     }
     Ok(header_page(path, log)? == Some(page) && !over(page))
+}
+
+fn whole(log: u64, page: u64) -> u64 {
+    log.saturating_sub(32) / page.saturating_add(24)
 }
 
 /// `header_page` reads the 32-byte header of the log beside `path`, which `sound` found a regular file of `log`
@@ -1269,6 +1272,18 @@ fn gate(dir: &Path) -> Option<File> {
         Ok(found) if found.is_file() => File::open(&path).ok(),
         _ => None,
     }
+}
+
+fn fresh(path: &Path, [make, mode, sync]: [&'static str; 3]) -> Result<(), OpenError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(OWNER_FILE)
+        .open(path)
+        .map_err(OpenError::io(make))?;
+    file.set_permissions(Permissions::from_mode(OWNER_FILE))
+        .map_err(OpenError::io(mode))?;
+    file.sync_all().map_err(OpenError::io(sync))
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {

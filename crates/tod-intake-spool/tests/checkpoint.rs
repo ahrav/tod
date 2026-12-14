@@ -90,9 +90,10 @@ fn a_lost_write_of_a_checkpoint_loses_no_accepted_delivery() {
         .expect("cut the main file to the saved length");
     reader.execute_batch("COMMIT").expect("end the read");
     drop(reader);
-    for key in ["f", "g"] {
-        append(&spool, arrival(key, 64));
-    }
+    append(&spool, arrival("f", 64));
+    let length = main.metadata().expect("the main file's length").len();
+    let grown = length > u64::try_from(saved.len()).expect("a length");
+    append(&spool, arrival("g", 64));
     drop(spool);
     let spool = IntakeSpool::open(&dir).expect("open again");
     let batch = spool
@@ -123,6 +124,10 @@ fn a_lost_write_of_a_checkpoint_loses_no_accepted_delivery() {
     assert!(
         kept,
         "the main file's bytes stood as saved until the write-back"
+    );
+    assert!(
+        grown,
+        "the handle's own checkpoint behind the first small append copied the log into the main file"
     );
     drop(spool);
     // The descriptor closes behind every connection, since its close drops the process's locks on the file.
