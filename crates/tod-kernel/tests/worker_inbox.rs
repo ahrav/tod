@@ -9,13 +9,13 @@ use tod_core::ports::record_store::{
     Transaction, Versioned,
 };
 use tod_core::ports::runner::InMemoryRunner;
-use tod_core::ports::wiring::Ports;
+use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     CompartmentId, CorrelationId, DeliveryId, DeliveryKey, EventId, EventStatus, Key, Position,
     Scope, SourceCursor, SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{Settlement, Step, StepEnd};
-use tod_kernel::{KernelError, RunLimits, TakeIn, Worker};
+use tod_kernel::{Kernel, KernelError, RunLimits, TakeIn, Worker};
 
 fn worker(ports: Ports, sources: Vec<SourceId>) -> Worker {
     let limits = RunLimits::new(200, 600_000, PageLimit::new(1).unwrap());
@@ -542,6 +542,16 @@ fn hidden_completion(rig: &Rig) -> (SourceId, CorrelationId, EventId, TaskId) {
     (side, id, event, other.task)
 }
 
+fn hidden_first(rig: &Rig, id: CorrelationId) -> EventId {
+    let page = rig
+        .observer()
+        .pending_events_by_correlation(id, None, PageLimit::new(1).unwrap());
+    match page.unwrap()[0].record().key() {
+        Key::Event(first) => first,
+        other => panic!("{other:?} in a correlation page"),
+    }
+}
+
 #[test]
 fn failed_offer_outside_due_lookup_retries_before_timeout() {
     let rig = Rig::new();
@@ -712,7 +722,12 @@ fn observed_completion_behind_the_correlation_cursor_invalidates_the_walk() {
 
 #[test]
 fn a_failed_due_walk_keeps_the_observed_completion() {
-    for fault in [DueBend::Clock, DueBend::Fails] {
+    let last = PageLimit::MAX.get() - 1;
+    for (fault, row) in [
+        (DueBend::Clock, 0),
+        (DueBend::Fails, 0),
+        (DueBend::Fails, last),
+    ] {
         let rig = Rig::new();
         let (side, id, high, wrong_task) = hidden_completion(&rig);
         let mut high = rig.event(high);
@@ -723,7 +738,7 @@ fn a_failed_due_walk_keeps_the_observed_completion() {
             .worker_store()
             .pending_events_by_correlation(id, None, PageLimit::MAX)
             .unwrap();
-        let Record::Event(mut low) = first[0].record().clone() else {
+        let Record::Event(mut low) = first[row].record().clone() else {
             panic!("pending event")
         };
         let earlier = low.id;
@@ -780,7 +795,7 @@ fn a_failed_due_walk_keeps_the_observed_completion() {
         assert_eq!(
             rig.wait(id).state,
             WaitState::Completed,
-            "{fault:?}: the search starts again at the first correlation page"
+            "{fault:?}, row {row}: the search starts again at the first correlation page"
         );
         assert_eq!(
             (next.offered, next.settled),
@@ -789,6 +804,42 @@ fn a_failed_due_walk_keeps_the_observed_completion() {
         );
         assert_eq!(rig.event(earlier).status, EventStatus::Handled, "{fault:?}");
     }
+}
+
+#[test]
+fn a_saved_position_serves_its_own_wait_alone() {
+    let rig = Rig::new();
+    let (_, held, _, _) = hidden_completion(&rig);
+    let mut worker = worker(rig.worker_ports().0, vec![]);
+    assert_eq!(
+        worker.take_in(),
+        TakeIn::default(),
+        "the walk saves its position behind a full correlation page with no match"
+    );
+    let lease = rig.leased_task("sooner");
+    let sooner = rig.correlation();
+    rig.kernel
+        .register_wait(&lease, wait_on(sooner, START - 1))
+        .unwrap();
+    let early = arrival("early").with_correlation_id(sooner);
+    rig.ports.intake().push(&rig.source, early);
+    let early = rig.other_worker().intake(&rig.source, 1).unwrap().stored[0];
+    assert!(
+        early < hidden_first(&rig, held),
+        "the completion of the wait that is due sooner sorts ahead of the saved position"
+    );
+    let took = worker.take_in();
+    assert_eq!(
+        (took.offered, took.settled),
+        (1, 1),
+        "the search for the wait that is due sooner starts at its first page"
+    );
+    assert_eq!(rig.wait(sooner).state, WaitState::Completed);
+    assert_eq!(rig.event(early).status, EventStatus::Handled);
+    for _ in 0..2 {
+        worker.take_in();
+    }
+    assert_eq!(rig.wait(held).state, WaitState::Completed);
 }
 
 #[test]
@@ -827,90 +878,201 @@ fn a_deferred_wait_releases_the_due_slot_while_its_offer_keeps_failing() {
     );
 }
 
-#[test]
-fn a_deferred_id_is_offered_the_completion_its_search_finds() {
-    let rig = Rig::new();
-    let lease = rig.leased_task("waiting");
-    let other = rig.leased_task("other");
-    let id = rig.correlation();
-    let park = Step::new(vec![], vec![wait_on(id, START)], vec![], StepEnd::Park);
-    rig.kernel.commit_step(&lease, park).unwrap();
-    let side = source(&rig, "side");
-    let wrong = arrival("wrong")
-        .with_correlation_id(id)
-        .with_task(other.task);
-    rig.ports.intake().push(&side, wrong);
-    let wrong = rig.kernel.intake(&side, 1).unwrap().stored[0];
-    let hooked = Hooked::over(rig.worker_store());
-    let store = Arc::new(KeyFault {
-        store: hooked.clone(),
-        blocked: Mutex::new(vec![Key::Event(wrong)]),
-        faults: Mutex::default(),
-    });
-    let mut ports = rig.ports.worker().ports();
-    ports.record_store = store.clone();
-    let limits = RunLimits::new(200, 600_000, PageLimit::new(2).unwrap());
-    let runner = Arc::new(InMemoryRunner::default());
-    let mut worker = Worker::new(ports, runner, vec![side], limits).unwrap();
-    let mut faults = 0;
-    let mut fired = |pass: usize| {
-        let before = std::mem::replace(&mut faults, *locked(&store.faults));
-        assert!(
-            faults > before,
-            "pass {pass}: the read of the other task's event failed"
-        );
-    };
-    for pass in 1..=3 {
-        assert_eq!(
-            worker.take_in(),
-            TakeIn::default(),
-            "pass {pass}: a deferred id whose search finds no completion gets no timeout"
-        );
-        fired(pass);
-        assert_eq!(rig.wait(id).state, WaitState::Open, "pass {pass}");
+struct Unread {
+    rig: Rig,
+    waiting: TaskId,
+    other: TaskId,
+    id: CorrelationId,
+    event: EventId,
+    peer: (InMemoryPorts, Kernel),
+    hooked: Arc<Hooked>,
+    store: Arc<KeyFault>,
+    worker: Worker,
+    faults: usize,
+}
+
+impl Unread {
+    fn new(owner: impl FnOnce(TaskId, TaskId) -> Option<TaskId>) -> Self {
+        let rig = Rig::new();
+        let lease = rig.leased_task("waiting");
+        let other = rig.leased_task("other").task;
+        let id = rig.correlation();
+        let park = Step::new(vec![], vec![wait_on(id, START)], vec![], StepEnd::Park);
+        rig.kernel.commit_step(&lease, park).unwrap();
+        let side = source(&rig, "side");
+        let mut unread = arrival("unread").with_correlation_id(id);
+        if let Some(task) = owner(lease.task, other) {
+            unread = unread.with_task(task);
+        }
+        rig.ports.intake().push(&side, unread);
+        let event = rig.kernel.intake(&side, 1).unwrap().stored[0];
+        let peer = rig.ports.worker();
+        let minter = Kernel::new(peer.ports(), WorkerId::mint(rig.at(), rig.draw()).unwrap());
+        let hooked = Hooked::over(rig.worker_store());
+        let store = Arc::new(KeyFault {
+            store: hooked.clone(),
+            blocked: Mutex::new(vec![Key::Event(event)]),
+            faults: Mutex::default(),
+        });
+        let mut ports = rig.ports.worker().ports();
+        ports.record_store = store.clone();
+        let limits = RunLimits::new(200, 600_000, PageLimit::new(2).unwrap());
+        let runner = Arc::new(InMemoryRunner::default());
+        let worker = Worker::new(ports, runner, vec![side], limits).unwrap();
+        Self {
+            rig,
+            waiting: lease.task,
+            other,
+            id,
+            event,
+            peer: (peer, minter),
+            hooked,
+            store,
+            worker,
+            faults: 0,
+        }
     }
 
-    rig.ports.clock().set(Timestamp::from_millis(START + 1));
-    let taken = rig.take_in(arrival("taken").with_correlation_id(id));
-    let mut rebound = rig.event(taken);
-    rebound.task = Some(other.task);
-    hooked.before_get(Key::Event(taken), peer_put(&rig, Record::Event(rebound)));
-    let took = worker.take_in();
-    fired(4);
-    assert_eq!(
-        hooked.ran().before_get,
-        1,
-        "a peer bound the found event to the other task ahead of its offer"
-    );
+    fn take_in(&mut self, pass: usize) -> TakeIn {
+        let took = self.worker.take_in();
+        let before = std::mem::replace(&mut self.faults, *locked(&self.store.faults));
+        assert!(
+            self.faults > before,
+            "pass {pass}: the read of the unread event failed"
+        );
+        took
+    }
+
+    fn arrives(&self, key: &str, minted_at: u64, task: Option<TaskId>) -> EventId {
+        let (ports, minter) = &self.peer;
+        ports.clock().set(Timestamp::from_millis(minted_at));
+        let mut arrival = arrival(key).with_correlation_id(self.id);
+        if let Some(task) = task {
+            arrival = arrival.with_task(task);
+        }
+        self.rig.ports.intake().push(&self.rig.source, arrival);
+        minter.intake(&self.rig.source, 1).unwrap().stored[0]
+    }
+
+    fn completed_by(&self, completion: EventId, unread: Option<TaskId>) {
+        assert_eq!(self.rig.wait(self.id).state, WaitState::Completed);
+        let completion = self.rig.event(completion);
+        assert_eq!(
+            (completion.status, completion.task),
+            (EventStatus::Handled, Some(self.waiting))
+        );
+        assert_eq!(self.rig.task(self.waiting).0.state, TaskState::Pending);
+        let stored = self.rig.event(self.event);
+        assert_eq!(
+            (stored.status, stored.task),
+            (EventStatus::Pending, unread),
+            "the unread event stands as stored"
+        );
+    }
+}
+
+#[test]
+fn a_deferred_id_is_offered_the_completion_its_search_finds() {
+    for own in [false, true] {
+        let mut fx = Unread::new(|waiting, _| own.then_some(waiting));
+        for pass in 1..=3 {
+            assert_eq!(
+                fx.take_in(pass),
+                TakeIn::default(),
+                "{own}, pass {pass}: an unread event that could complete the wait gets no timeout, and the due walk offers it no second time"
+            );
+            assert_eq!(
+                fx.rig.wait(fx.id).state,
+                WaitState::Open,
+                "{own}, pass {pass}"
+            );
+        }
+
+        let taken = fx.arrives("taken", 1, None);
+        let mut rebound = fx.rig.event(taken);
+        rebound.task = Some(fx.other);
+        let rebind = peer_put(&fx.rig, Record::Event(rebound));
+        fx.hooked.before_get(Key::Event(taken), rebind);
+        let took = fx.take_in(4);
+        assert_eq!(
+            fx.hooked.ran().before_get,
+            1,
+            "{own}: a peer bound the found event to the other task ahead of its offer"
+        );
+        assert_eq!(
+            (took.offered, took.settled),
+            (1, 0),
+            "{own}: the offer is refused, and the deferred id gets no timeout behind it"
+        );
+        assert_eq!(fx.rig.wait(fx.id).state, WaitState::Open, "{own}");
+
+        let right = fx.arrives("right", 2, None);
+        let took = fx.take_in(5);
+        assert_eq!(
+            (took.offered, took.bound, took.settled),
+            (1, 1, 1),
+            "{own}: the due walk offers the completion of a source the worker does not list"
+        );
+        fx.completed_by(right, own.then_some(fx.waiting));
+    }
+}
+
+#[test]
+fn an_unread_event_of_another_task_withholds_no_timeout() {
+    let mut fx = Unread::new(|_, other| Some(other));
+    let took = fx.take_in(1);
     assert_eq!(
         (took.offered, took.settled),
-        (1, 0),
-        "the offer is refused, and the deferred id gets no timeout behind it"
+        (0, 1),
+        "an event bound to another task cannot complete the wait, so its failed read withholds no timeout"
     );
-    assert_eq!(rig.wait(id).state, WaitState::Open);
-
-    rig.ports.clock().set(Timestamp::from_millis(START + 2));
-    let right = rig.take_in(arrival("right").with_correlation_id(id));
-    let took = worker.take_in();
-    fired(5);
-    assert_eq!(
-        (took.offered, took.bound, took.settled),
-        (1, 1, 1),
-        "the due walk offers the completion of a source the worker does not list"
-    );
-    assert_eq!(rig.wait(id).state, WaitState::Completed);
-    let completion = rig.event(right);
-    assert_eq!(
-        (completion.status, completion.task),
-        (EventStatus::Handled, Some(lease.task))
-    );
-    assert_eq!(rig.task(lease.task).0.state, TaskState::Pending);
-    let unread = rig.event(wrong);
+    assert_eq!(fx.rig.wait(fx.id).state, WaitState::TimedOut);
+    assert_eq!(fx.rig.task(fx.waiting).0.state, TaskState::Pending);
+    let unread = fx.rig.event(fx.event);
     assert_eq!(
         (unread.status, unread.task),
-        (EventStatus::Pending, Some(other.task)),
+        (EventStatus::Pending, Some(fx.other)),
         "the other task's event stands as stored"
     );
+}
+
+#[test]
+fn a_completion_behind_a_full_page_is_reached_while_an_event_stays_unread() {
+    for behind in [false, true] {
+        let mut fx = Unread::new(|_, other| (!behind).then_some(other));
+        let ahead = PageLimit::MAX.get() - usize::from(!behind);
+        for n in 0..ahead {
+            fx.arrives(&format!("wrong-{n}"), 1, Some(fx.other));
+        }
+        let minted_at = if behind { 2 } else { START + 1 };
+        let right = fx.arrives("right", minted_at, None);
+        let page = fx
+            .rig
+            .observer()
+            .pending_events_by_correlation(fx.id, None, PageLimit::MAX);
+        let bound = page.unwrap().into_iter().map(|row| match row.record() {
+            Record::Event(event) => event.task,
+            other => panic!("{other:?} in a correlation page"),
+        });
+        assert_eq!(
+            bound.collect::<Vec<_>>(),
+            [Some(fx.other); PageLimit::MAX.get()],
+            "{behind}: events of the id bound to another task fill the first correlation page"
+        );
+        assert_eq!(
+            fx.take_in(1),
+            TakeIn::default(),
+            "{behind}: the first correlation page holds no match"
+        );
+        assert_eq!(fx.rig.wait(fx.id).state, WaitState::Open, "{behind}");
+        let took = fx.take_in(2);
+        assert_eq!(
+            (took.offered, took.bound, took.settled),
+            (1, 1, 1),
+            "{behind}: the search goes on behind the page while the unread event's read fails"
+        );
+        fx.completed_by(right, (!behind).then_some(fx.other));
+    }
 }
 
 fn bent_due(ports: &mut Ports) -> Arc<BentDue> {

@@ -12,7 +12,7 @@ use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{DueIndex, PageLimit, Record};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{CorrelationId, Key, SourceId, Task, TaskId, Timestamp, WorkerId};
+use tod_core::records::{CorrelationId, Key, SourceId, Task, TaskId, Timestamp, Wait, WorkerId};
 use tod_core::verbs::{LEASE_TERM_MS, Lease};
 
 use crate::{Kernel, KernelError, unpack};
@@ -143,7 +143,7 @@ pub struct Worker {
     runner: Arc<dyn Runner>,
     sources: Vec<(SourceId, Option<(Key, usize)>)>,
     due_after: Option<(Timestamp, Key)>,
-    completion_after: Option<(CorrelationId, tod_core::records::EventId)>,
+    completion_after: Option<(Wait, tod_core::records::EventId)>,
     claim_after: Option<(Timestamp, Key)>,
     limits: RunLimits,
     phase: Phase,

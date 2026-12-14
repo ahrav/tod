@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use tod_core::ports::record_store::{
     DueIndex, Expect, IndexEntry, PageLimit, Record, Transaction, Versioned, index_entries,
 };
@@ -9,7 +7,7 @@ use tod_core::records::{
 use tod_core::verbs::{IntakeOutcome, SettleOutcome, Settlement};
 
 use super::{TakeIn, Worker};
-use crate::tasks::Reach;
+use crate::tasks::{Reach, completes};
 use crate::{Kernel, KernelError, Plan, unpack};
 use KernelError::{Contended, NotCorrelated, NotFound, Unavailable, WrongTask};
 
@@ -18,7 +16,7 @@ impl Worker {
     pub fn take_in(&mut self) -> TakeIn {
         let mut done = TakeIn::default();
         let page = self.limits.page;
-        let mut deferred = BTreeSet::new();
+        let mut deferred = Vec::new();
         for (source, scan) in &mut self.sources {
             let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
             let _ = self.kernel.intake_into(source, page.get(), &mut intake);
@@ -45,21 +43,24 @@ impl Worker {
                 _ => None,
             };
             for row in rows {
-                if let Record::Event(event) = row.record() {
-                    deferred.extend(take_event(&self.kernel, event, &mut done));
+                if let Record::Event(event) = row.into_record()
+                    && take_event(&self.kernel, &event, &mut done).is_some()
+                {
+                    deferred.push(event);
                 }
             }
         }
-        let stale = self
-            .completion_after
-            .take_if(|(id, _)| deferred.contains(id));
-        let _ = self.settle_due_page(&deferred, stale.map(|(id, _)| id), &mut done);
+        let stale = self.completion_after.take_if(|(wait, searched)| {
+            deferrals_for(&deferred, wait).any(|event| event.id <= *searched)
+        });
+        let stale = stale.map(|(wait, _)| wait.correlation_id);
+        let _ = self.settle_due_page(&deferred, stale, &mut done);
         done
     }
 
     fn settle_due_page(
         &mut self,
-        deferred: &BTreeSet<CorrelationId>,
+        deferred: &[Event],
         stale: Option<CorrelationId>,
         done: &mut TakeIn,
     ) -> Result<(), KernelError> {
@@ -71,16 +72,17 @@ impl Worker {
             let (wait, _) = unpack::<Wait>(row)?;
             let id = wait.correlation_id;
             let mut after = match self.completion_after.take() {
-                Some((held, event)) if held == id => Some(event),
+                Some((held, event)) if held.correlation_id == id => Some(event),
                 _ => None,
             };
-            let skip = deferred.contains(&id);
+            let skip = deferrals_for(deferred, &wait).next().is_some();
             if stale != Some(id) {
                 match self.kernel.completion_of(&wait, Reach::Resume(&mut after)) {
                     Ok(None) if let Some(next) = after => {
-                        self.completion_after = Some((id, next));
+                        self.completion_after = Some((wait, next));
                         return Ok(());
                     }
+                    Ok(Some((found, _))) if deferred.iter().any(|event| event.id == found.id) => {}
                     Ok(hit) => {
                         let result = hit.map(|(e, _)| {
                             settle(&self.kernel, id, Settlement::Completion(e.id), done)
@@ -146,6 +148,13 @@ pub(super) fn due_page(
     } else {
         Err(Unavailable)
     }
+}
+
+fn deferrals_for<'a>(deferred: &'a [Event], wait: &'a Wait) -> impl Iterator<Item = &'a Event> {
+    let id = Some(wait.correlation_id);
+    let eligible =
+        move |event: &&Event| event.correlation_id == id && completes(event, wait).is_ok();
+    deferred.iter().filter(eligible)
 }
 
 fn take_event(kernel: &Kernel, event: &Event, done: &mut TakeIn) -> Option<CorrelationId> {
