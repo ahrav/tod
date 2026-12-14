@@ -3939,11 +3939,23 @@ mod acceptance {
 
         #[test]
         fn relay_refuses_a_stored_operation_of_another_compartment() {
-            let seed = tod_seed();
-            let mut stream = Stream::new(
-                seed,
+            relay_refuses_a_row_apart(
                 "relay_refuses_a_stored_operation_of_another_compartment",
+                false,
             );
+        }
+
+        #[test]
+        fn relay_refuses_an_operation_of_its_task_in_another_compartment() {
+            relay_refuses_a_row_apart(
+                "relay_refuses_an_operation_of_its_task_in_another_compartment",
+                true,
+            );
+        }
+
+        fn relay_refuses_a_row_apart(name: &str, keeps_owner: bool) {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, name);
             let page = stream.between(4, 16);
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
             let task = fx.task("apart");
@@ -3974,7 +3986,16 @@ mod acceptance {
             let apart = Task::new(stranger, Serves::Goal, scope, elsewhere, at);
             fx.rig.put(Record::Task(apart));
             let mut foreign = own;
-            (foreign.task, foreign.scope, foreign.compartment) = (stranger, scope, elsewhere);
+            foreign.compartment = elsewhere;
+            if !keeps_owner {
+                (foreign.task, foreign.scope) = (stranger, scope);
+            }
+            assert_ne!(foreign.compartment, home);
+            assert_eq!(
+                (foreign.task == task, foreign.scope == leased.scope),
+                (keeps_owner, keeps_owner),
+                "the peer's row names the lease's task and its scope"
+            );
             // `request_effect` reads the row in the task's compartment, and the relay reads the peer's row.
             let peer = peer_put(&fx.rig, Record::Operation(foreign.clone()));
             fx.store.after_get(Key::Operation(id), peer);
