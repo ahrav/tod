@@ -66,30 +66,31 @@ pub fn store_admitted(
         built.push((id, connector, version, value.manifest));
     }
     let mut absent = Vec::new();
-    for entry in built {
-        let key = Key::Connection(entry.0.clone());
-        if records.get(&key).map_err(Error::Read)?.is_none() {
-            absent.push(entry);
+    for (id, connector, version, manifest) in built {
+        if records
+            .get(&Key::Connection(id.clone()))
+            .map_err(Error::Read)?
+            .is_none()
+        {
+            absent.push((id, connector, version, manifest));
         }
     }
     if absent.is_empty() {
         return Ok(0);
     }
     let compartment = CompartmentId::of(scope);
-    let mut hashes = Vec::with_capacity(absent.len());
-    for (_, _, _, manifest) in &absent {
-        hashes.push(
-            blobs
-                .put(compartment, manifest.as_bytes())
-                .map_err(Error::Blob)?,
-        );
+    let mut staged = Vec::with_capacity(absent.len());
+    for (id, connector, version, manifest) in absent {
+        let hash = blobs
+            .put(compartment, manifest.as_bytes())
+            .map_err(Error::Blob)?;
+        staged.push((id, connector, version, hash));
     }
     let now = records.now().map_err(Error::Read)?;
-    let count = absent.len();
+    let count = staged.len();
     let mut transaction = Transaction::new();
-    for ((id, connector, version, _), manifest) in absent.into_iter().zip(hashes) {
-        let mut connection =
-            Connection::new(id, connector, version, manifest, scope, compartment, now);
+    for (id, connector, version, hash) in staged {
+        let mut connection = Connection::new(id, connector, version, hash, scope, compartment, now);
         connection.state = ConnectionState::Admitted;
         transaction = transaction.put(Record::Connection(connection), Expect::Absent);
     }

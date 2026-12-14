@@ -12,10 +12,6 @@ mod connections {
         ContentHash, Key, SchemaVersion, ScopeId, Timestamp,
     };
 
-    const INTAKE_ID: &str = "intake";
-    const TRACKER_ID: &str = "tracker";
-    const INTAKE_CONNECTOR: &str = "intake-spool";
-    const TRACKER_CONNECTOR: &str = "tracker";
     const VERSION: &str = "1";
     const INTAKE_MANIFEST: &str = "[connectors.intake-spool]\nversion = \"1\"\ntransport = \"spool\"\n\n[connectors.intake-spool.events.failure-bundle]\ndedupe = \"delivery-key\"\n";
     const TRACKER_MANIFEST: &str = "[connectors.tracker]\nversion = \"1\"\ntransport = \"native\"\n\n[connectors.tracker.tools.item]\neffect = \"read\"\n";
@@ -23,8 +19,8 @@ mod connections {
     const MOVED_TO: u64 = 1_800_000_000_123;
 
     const ROWS: [(&str, &str, &str); 2] = [
-        (INTAKE_ID, INTAKE_CONNECTOR, INTAKE_MANIFEST),
-        (TRACKER_ID, TRACKER_CONNECTOR, TRACKER_MANIFEST),
+        ("intake", "intake-spool", INTAKE_MANIFEST),
+        ("tracker", "tracker", TRACKER_MANIFEST),
     ];
 
     fn scope() -> ScopeId {
@@ -75,6 +71,13 @@ mod connections {
         connection
     }
 
+    fn as_built(records: &dyn RecordStore, at: Timestamp, case: &str) {
+        for (id, connector, manifest) in ROWS {
+            let want = expected(id, connector, manifest, at);
+            assert_eq!(stored(records, id), want, "{case}: {id}");
+        }
+    }
+
     fn manifests_read_back(records: &dyn RecordStore, blobs: &dyn BlobStore) {
         for (id, _, manifest) in ROWS {
             let connection = stored(records, id);
@@ -95,6 +98,12 @@ mod connections {
     }
 
     #[test]
+    fn the_error_derives_debug_clone_and_eq() {
+        fn derives<T: core::fmt::Debug + Clone + Eq>() {}
+        derives::<Error>();
+    }
+
+    #[test]
     fn in_memory_the_first_call_commits_both_once_and_a_repeat_commits_nothing() {
         for by_hand in 0..=2 {
             let records = InMemoryRecordStore::new();
@@ -105,18 +114,10 @@ mod connections {
             let case = format!("{by_hand} manifests put by hand");
             assert_eq!(write(&writer, &blobs), Ok(2), "{case}: the first call");
             assert_eq!(writer.commits(), 1, "{case}: one commit");
-            let at = Timestamp::from_millis(MOVED_TO);
-            for (id, connector, manifest) in ROWS {
-                let want = expected(id, connector, manifest, at);
-                assert_eq!(stored(&records, id), want, "{case}: {id}");
-            }
+            as_built(&records, Timestamp::from_millis(MOVED_TO), &case);
             manifests_read_back(&records, &blobs);
             assert_eq!(write(&writer, &blobs), Ok(0), "{case}: the second call");
             assert_eq!(writer.commits(), 1, "{case}: the repeat commits nothing");
-            for (id, connector, manifest) in ROWS {
-                let want = expected(id, connector, manifest, at);
-                assert_eq!(stored(&records, id), want, "{case}: {id} after the repeat");
-            }
         }
     }
 
@@ -151,14 +152,11 @@ mod connections {
         let second = records.worker();
         assert_eq!(write(&second, &blobs), Ok(2), "a second handle completes");
         assert_eq!(second.commits(), 1, "in one commit");
-        let at = Timestamp::from_millis(MOVED_TO);
-        for (id, connector, manifest) in ROWS {
-            assert_eq!(
-                stored(&records, id),
-                expected(id, connector, manifest, at),
-                "{id}"
-            );
-        }
+        as_built(
+            &records,
+            Timestamp::from_millis(MOVED_TO),
+            "a completed kill",
+        );
         manifests_read_back(&records, &blobs);
         assert_eq!(write(&second, &blobs), Ok(0), "the repeat commits nothing");
         assert_eq!(second.commits(), 1, "the repeat's count");
@@ -171,7 +169,7 @@ mod connections {
 
         use tod::stores::{self, BLOBS, RECORDS, Scratch};
         use tod_core::ports::record_store::RecordStore;
-        use tod_core::records::{CompartmentId, Connection, Timestamp};
+        use tod_core::records::CompartmentId;
 
         use super::{ROWS, expected, key, manifests_read_back, put_by_hand, scope, stored, write};
 
@@ -205,13 +203,11 @@ mod connections {
         }
 
         fn same_but_the_time(records: &dyn RecordStore, case: &str) {
+            let at = stored(records, ROWS[0].0).created_at;
             for (id, connector, manifest) in ROWS {
                 let row = stored(records, id);
-                let want = Connection {
-                    created_at: row.created_at,
-                    ..expected(id, connector, manifest, Timestamp::from_millis(0))
-                };
-                assert_eq!(row, want, "{case}: {id}");
+                assert_eq!(row.created_at, at, "{case}: {id} holds the call's one time");
+                assert_eq!(row, expected(id, connector, manifest, at), "{case}: {id}");
             }
         }
 

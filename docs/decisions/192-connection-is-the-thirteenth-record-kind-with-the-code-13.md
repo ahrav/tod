@@ -19,7 +19,8 @@ field lines alone in the struct body and, at level 1, the four common fields las
   are the record's own.
 
 `ConnectionState` holds `Proposed`, `Admitted`, `Suspended` and `Revoked`, stored as the numbers 0 to 3 in that order;
-a reader refuses 4 with `InvalidValue`, and a later state is appended. It derives `Debug`, `Clone`, `Copy`,
+a reader refuses 4 with `InvalidValue`, and a later state is appended, with no raise until the end event named below and
+with a raise of `Connection`'s level after it. It derives `Debug`, `Clone`, `Copy`,
 `PartialEq`, `Eq` and `Hash`, as its siblings do, and it stands in a file of its own, so the file of the other state
 enums, which a Kani harness's subject list names, keeps every line. No code of this change reads the state, and the
 record has no well-formedness check: every state, with or without a definition and credentials, and every move
@@ -47,11 +48,18 @@ SQLite store's one table holds the kind under its code with no layout step.
 
 The kind's first shape is its level 1, and it joins with no raise of any level, under clause (c) of the end event in
 "Each record kind has its own stored-form level" (`190-each-record-kind-has-its-own-stored-form-level.md`): a new kind
-enters at level 1, and the store's form level stays 2. A binary built before the kind opens a store that holds
-connection rows and reads no row of the kind, since no kind of that binary has the code 13. `Key` is a stored type: a
-note's `sources` and a trace entry's `cause` and `inputs` hold keys, so the new variant widens what those fields
-accept, and a binary built before the kind reads a note or a trace entry that cites a connection as damage
-(`InvalidValue`). This entry records no deployment.
+enters at level 1, and the store's form level stays 2. A binary of form level 2 built before the kind opens a store
+that holds connection rows and reads no row of the kind, since no kind of that binary has the code 13; a binary of form
+level 1 refuses the store by its `meta` row, as it refuses any store at level 2. `Key` is a stored type: a note's
+`sources` and a trace entry's `cause` and `inputs` hold keys, so the new variant widens what those fields accept, and a
+binary of form level 2 built before the kind reads a note or a trace entry that cites a connection as damage
+(`InvalidValue`). No writer of this change puts such a key in a note or a trace entry. After the end event, a new
+variant of `Key` raises the kinds that hold keys by the panel's answer to the specification's question Q15, and a new
+state of `ConnectionState` raises `Connection`'s level. This entry records no deployment.
+
+The case `each_label_type_reads_its_39_bytes_and_refuses_every_other_ascii_byte`, which "Each record kind has its own
+stored-form level" pins, gains rows for the three new labels alone. No type that a frozen copy of
+`crates/tod-core/src/records/form/level_1.rs` names changes, so no frozen copy takes a copy of its own of a type.
 
 The kernel's gate answers for a connection as for a scope: its compartment is its own `compartment` field, and it is
 neither untrusted nor flagged. By the gate's standing rule a read of a stored connection is then served to a run
@@ -66,7 +74,14 @@ thirteen record types and `Key`, each with public fields (`records/mod.rs`, whos
 removed; the rules it named stand on `Scope::is_well_formed`, `Task::is_well_formed` and `Spend`); that
 `Key::to_bytes` gives a connection's key as the text of its `ConnectionId`; that `Key::from_bytes` returns `NotAKey`
 for connection bytes that fail UTF-8 decoding or `ConnectionId::new`; and that `FormError::NotAKey` covers such
-bytes. The meanings of the record's fields and of its states stand in the list above for the same reason.
+bytes. The meanings of the record's fields and of its states stand in the list above for the same reason, and so do
+the doc lines of `Connection` and of `ConnectionState`. With no doc line between them, `rustfmt` merges each type's
+serde derive and its other derive into one line, so for these two types this replaces the sentence of "Constrained
+types decode through their checks" (`34-constrained-types-decode-through-their-checks.md`) that a stored type carries
+`#[derive(serde::Serialize, serde::Deserialize)]` as an attribute line of its own; the bytes are the same either way.
+The module line of `crates/tod/src/lib.rs` names when `connections` builds; the line that would name what it does
+stands in "A writer stores the two connections and their manifests"
+(`192-a-writer-stores-the-two-connections-and-their-manifests.md`).
 
 ## The sentences this entry replaces
 
@@ -107,3 +122,7 @@ Each sentence below stands as it reads on this change's base, and the rest of ea
   `136-scope-gains-four-fields-in-its-level-1-shape.md` added `ScopeName` as a sixth label and
   `190-what-the-level-2-fields-of-event-and-traceentry-mean.md` four more: thirteen labels now stand behind the one
   definition, `ConnectorName`, `ConnectorVersion` and `CredentialRef` the last three.
+
+One more sentence of the base counts the records, "a hand-written encoder for eleven records"
+(`34-serde-and-postcard-join-blake3-in-the-core.md`). It gives the reason of its own time for a derived encoding, and
+it stands.
