@@ -12,10 +12,10 @@ use crate::records::{
     CompartmentId, Component, ComponentName, ComponentVersion, ConnectionId, ContentHash,
     CorrelationId, Cost, DeliveredBy, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
     EventId, EventKind, EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, FormError,
-    GoalVersion, InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator,
+    GoalVersion, Hold, InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator,
     MAX_BODY_LEN, ModelVersion, Note, NoteId, Operation, OperationId, OperationState, Origin,
     Outcome, PayloadRef, Position, Purpose, Receipt, RunId, SchemaVersion, Scope, ScopeId,
-    ScopeName, ScopeState, Serves, SourceCursor, SourceId, Statement, Subject, SubjectId,
+    ScopeName, ScopeState, Serves, SourceCursor, SourceId, Spend, Statement, Subject, SubjectId,
     SubjectKind, Task, TaskId, TaskState, TextError, Timestamp, TraceEntry, TraceId, TraceKind,
     Trigger, Wait, WaitState, WorkerId, encode,
 };
@@ -140,6 +140,7 @@ pub enum Record {
     Claim(Claim),
     SourceCursor(SourceCursor),
     Note(Note),
+    Spend(Spend),
 }
 
 /// The kind of a record, in the order of [`Key`]'s variants.
@@ -156,11 +157,12 @@ pub enum RecordKind {
     Claim,
     SourceCursor,
     Note,
+    Spend,
 }
 
 impl RecordKind {
     /// `ALL` holds every kind in [`Key`] order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Scope,
         Self::Event,
         Self::Task,
@@ -172,6 +174,7 @@ impl RecordKind {
         Self::Claim,
         Self::SourceCursor,
         Self::Note,
+        Self::Spend,
     ];
 }
 
@@ -190,6 +193,7 @@ impl Record {
             Self::Claim(record) => Key::Claim(record.id),
             Self::SourceCursor(record) => Key::SourceCursor(record.source.clone()),
             Self::Note(record) => Key::Note(record.id),
+            Self::Spend(record) => Key::Spend(record.scope),
         }
     }
 
@@ -214,6 +218,7 @@ impl Key {
             Self::Claim(_) => RecordKind::Claim,
             Self::SourceCursor(_) => RecordKind::SourceCursor,
             Self::Note(_) => RecordKind::Note,
+            Self::Spend(_) => RecordKind::Spend,
         }
     }
 }
@@ -383,8 +388,7 @@ impl Transaction {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitError {
-    /// A check or a put found its key in an unexpected state, or a put under `Version(u64::MAX)` found no later
-    /// version to store.
+    /// A check or put found an unexpected key state, or the put needs a successor above [`RecordStore::max_version`].
     Conflict(Key),
     /// The fenced task is absent or holds a different fencing token.
     Fenced(TaskId),
@@ -615,9 +619,11 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
             ClaimState::Claimed => Vec::new(),
         },
         Record::SourceCursor(_) => vec![IndexEntry::Source],
-        Record::Scope(_) | Record::TraceEntry(_) | Record::Subject(_) | Record::Note(_) => {
-            Vec::new()
-        }
+        Record::Scope(_)
+        | Record::TraceEntry(_)
+        | Record::Subject(_)
+        | Record::Note(_)
+        | Record::Spend(_) => Vec::new(),
     }
 }
 
@@ -1331,6 +1337,20 @@ impl Mint {
                 }
                 Record::Note(note)
             }
+            RecordKind::Spend => {
+                let key = ScopeId::mint(ids, self.draw()).expect("an id time inside the id range");
+                let mut spend = Spend::new(key, compartment, at);
+                if full {
+                    let (first, second) = (correlation_id(self), correlation_id(self));
+                    let last = Timestamp::from_millis(u64::MAX);
+                    spend.settled = Cost::from_billionths(u64::MAX - 1);
+                    spend.holds = vec![
+                        Hold::new(second, largest, last),
+                        Hold::new(first, Cost::from_billionths(3), at),
+                    ];
+                }
+                Record::Spend(spend)
+            }
         }
     }
 
@@ -1389,6 +1409,7 @@ impl Mint {
                     Record::Link(record) => record.id = LinkId::mint(ids, draw)?,
                     Record::Claim(record) => record.id = ClaimId::mint(ids, draw)?,
                     Record::Note(record) => record.id = NoteId::mint(ids, draw)?,
+                    Record::Spend(record) => record.scope = ScopeId::mint(ids, draw)?,
                     Record::Operation(_) | Record::SourceCursor(_) => return None,
                 }
                 Some(record)
@@ -1435,6 +1456,7 @@ fn touched(record: &Record) -> Record {
         Record::Claim(record) => &mut record.created_at,
         Record::SourceCursor(record) => &mut record.created_at,
         Record::Note(record) => &mut record.created_at,
+        Record::Spend(record) => &mut record.created_at,
     };
     *created_at = Timestamp::from_millis(created_at.as_millis().wrapping_add(1));
     record
@@ -2146,7 +2168,7 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     }
     for reversed in [false, true] {
         let mut siblings = mint.siblings();
-        assert_eq!(siblings.len(), 9, "nine kinds are keyed by an id");
+        assert_eq!(siblings.len(), 10, "ten kinds are keyed by an id");
         if reversed {
             siblings.reverse();
         }
@@ -2670,6 +2692,7 @@ fn with_schema(record: &Record, version: SchemaVersion) -> Record {
         Record::Claim(record) => &mut record.schema_version,
         Record::SourceCursor(record) => &mut record.schema_version,
         Record::Note(record) => &mut record.schema_version,
+        Record::Spend(record) => &mut record.schema_version,
     };
     *schema_version = version;
     record
@@ -6280,6 +6303,7 @@ mod tests {
             (RecordKind::Subject, Vec::new()),
             (RecordKind::SourceCursor, vec![IndexEntry::Source]),
             (RecordKind::Note, Vec::new()),
+            (RecordKind::Spend, Vec::new()),
         ];
         for (kind, entries) in others {
             for full in [false, true] {
@@ -6659,6 +6683,7 @@ mod tests {
         CheckPassesTheVersionBefore,
         KeepsADeadlineOfMax,
         KeepsADeadlineOfZero,
+        SettledHeldAsADouble,
         ScanStopsAtAThousand,
         RefusesABodyAtTheBound,
         OversizedAppliesTheRest,
@@ -7272,6 +7297,20 @@ mod tests {
                     Some(commit(
                         guards,
                         &puts.iter().map(keeping).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::SettledHeldAsADouble => {
+                    let rounding = |put: &Put| {
+                        let mut put = put.clone();
+                        if let Record::Spend(spend) = &mut put.record {
+                            let double = spend.settled.billionths() as f64;
+                            spend.settled = crate::records::Cost::from_billionths(double as u64);
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(rounding).collect::<Vec<_>>(),
                     ))
                 }
                 Fault::TaskKeepsItsFirst(kept) => {
@@ -8438,6 +8477,15 @@ mod tests {
     // Two rules share this panic text. Only the unfenced-put rule replaces a held lease deadline of 0.
     fn the_first_suite_catches_a_kept_deadline_of_zero() {
         run_first_faulty(Fault::KeepsADeadlineOfZero);
+    }
+
+    /// `Fault::SettledHeldAsADouble` models a store with an `f64` column for `settled`. When `settled` equals
+    /// `u64::MAX - 1`, the `f64` cast rounds it to 2^64. The cast back saturates to `u64::MAX`, changing the
+    /// stored value. A `settled` of `u64::MAX` returns from the two casts unchanged.
+    #[test]
+    #[should_panic(expected = "each Spend landed")]
+    fn the_first_suite_catches_a_settled_sum_held_as_a_double() {
+        run_first_faulty(Fault::SettledHeldAsADouble);
     }
 
     /// Under `Fault::TaskKeepsItsFirst`, updates to a held task preserve the selected field's first stored value.
