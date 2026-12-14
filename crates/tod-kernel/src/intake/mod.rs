@@ -16,9 +16,9 @@ impl Kernel {
     /// acknowledgement through the stored position, so the acknowledgement follows the durable events. The call
     /// returns after a chunk that consumes no delivery or once it has consumed `max`.
     ///
-    /// Once a chunk's commit has stored an event or counted a duplicate, the call returns `Ok`, also where an
-    /// acknowledgement or a later chunk fails; it returns an error only where its outcome holds no stored id and
-    /// no duplicate.
+    /// The outcome includes only chunks whose commit reported success. If any such chunk consumed a delivery,
+    /// the call returns `Ok` even if its acknowledgement or a later chunk fails. A commit that reports
+    /// `Unavailable` may have applied; [`Self::pending_events`] lists its events while they remain pending.
     ///
     /// See `docs/decisions/171-intake-returns-every-chunk-it-knows-committed.md` for the `intake` contract.
     pub fn intake(&self, source: &SourceId, max: usize) -> Result<IntakeOutcome, KernelError> {
