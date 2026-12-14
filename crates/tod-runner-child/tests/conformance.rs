@@ -5,7 +5,7 @@ mod peer;
 
 mod conformance {
     mod runner {
-        use std::collections::BTreeSet;
+        use std::collections::{BTreeMap, BTreeSet};
         use std::sync::{Arc, Mutex};
         use std::thread;
 
@@ -16,7 +16,7 @@ mod conformance {
         };
         use tod_core::records::{ContentHash, CorrelationId, TaskId, Timestamp};
         use tod_core::run::{RunReply, RunRequest};
-        use tod_runner_child::ChildRunner;
+        use tod_runner_child::{ChildRunner, wire};
 
         use crate::peer::{self, GRACE, PACE, Part};
 
@@ -75,7 +75,9 @@ mod conformance {
                     replies: 0,
                     first: None,
                 }),
-                ("ask-then-hang", None) => Part::script(Asks(true)),
+                ("ask-then-hang", None) => {
+                    Part::Script(Box::new(Asks(true)), peer::Receipt::hook())
+                }
                 ("hang", None) => Part::script(Asks(false)),
                 (other, None) => panic!("no role is named {other}"),
             }
@@ -94,6 +96,13 @@ mod conformance {
             new: Mutex<u32>,
             /// `submits` stores the active call count first and the total start count second.
             submits: Mutex<(u32, u64)>,
+            receipts: Mutex<Receipts>,
+        }
+
+        #[derive(Default)]
+        struct Receipts {
+            armed: Option<peer::Receipt>,
+            of: BTreeMap<CorrelationId, peer::Receipt>,
         }
 
         impl Counting {
@@ -102,7 +111,19 @@ mod conformance {
                     inner: Arc::clone(inner),
                     new: Mutex::new(0),
                     submits: Mutex::new((0, 0)),
+                    receipts: Mutex::new(Receipts::default()),
                 }
+            }
+
+            fn arm(&self, script: SuiteScript) {
+                let launch = peer::launch(CASE, &role_of(script), 0, GRACE);
+                let mut receipts = self.receipts.lock().expect("the receipts' lock");
+                receipts.armed =
+                    matches!(script, SuiteScript::AskThenHang).then(peer::Receipt::new);
+                self.inner.set_launch(match &receipts.armed {
+                    Some(receipt) => receipt.named(launch),
+                    None => launch,
+                });
             }
 
             fn count(&self) -> usize {
@@ -146,6 +167,11 @@ mod conformance {
                 let alone = self.no_submit_began_since(begun);
                 let children = children.filter(|_| alone);
                 if submitted == Ok(Submitted::New) {
+                    let mut receipts = self.receipts.lock().expect("the receipts' lock");
+                    if let Some(receipt) = receipts.armed.take() {
+                        receipts.of.insert(run, receipt);
+                    }
+                    drop(receipts);
                     *self.new.lock().expect("the count's lock") += 1;
                     if let Some(children) = children {
                         assert!(
@@ -182,7 +208,21 @@ mod conformance {
                 reply: RunReply,
             ) -> Result<(), PortError> {
                 let inner = Arc::clone(&self.inner);
-                peer::guarded("answer", move || inner.answer(run, seq, reply))
+                let frame = wire::reply_frame(&reply);
+                let answered = peer::guarded("answer", move || inner.answer(run, seq, reply));
+                let mut receipts = self.receipts.lock().expect("the receipts' lock");
+                if answered.is_ok()
+                    && let Some(receipt) = receipts.of.remove(&run)
+                {
+                    let frame = frame.expect("an accepted reply encodes");
+                    let received = receipt.read(frame.len());
+                    assert_eq!(
+                        received.ok(),
+                        Some(frame),
+                        "the AskThenHang peer of an accepted answer decodes, ahead of its run's stop, a frame whose bytes are the accepted reply's"
+                    );
+                }
+                answered
             }
 
             fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
@@ -227,7 +267,7 @@ mod conformance {
             let before = peer::live_children();
             conformance_polls(
                 &counted,
-                &|script| first.set_launch(peer::launch(CASE, &role_of(script), 0, GRACE)),
+                &|script| counted.arm(script),
                 &|| thread::sleep(PACE),
                 10_000,
                 tasks[0],

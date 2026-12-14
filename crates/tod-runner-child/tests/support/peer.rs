@@ -44,6 +44,7 @@ pub fn silent(this: &str) {
 pub const ROLE: &str = "TOD_RUNNER_CHILD_ROLE";
 pub const SEED: &str = "TOD_SEED";
 const REST: &str = "TOD_RUNNER_CHILD_REST";
+const RECEIPT: &str = "TOD_RUNNER_CHILD_RECEIPT";
 pub const HANG_GUARD: Duration = Duration::from_secs(20);
 pub const PACE: Duration = Duration::from_millis(1);
 pub const GRACE: Duration = Duration::from_millis(200);
@@ -562,6 +563,50 @@ impl Rest {
             reader.read_to_end(&mut rest).map(|_| rest)
         })
         .expect("the pipe for the rest of a peer's input reads to its end")
+    }
+}
+
+pub struct Receipt {
+    reader: PipeReader,
+    writer: PipeWriter,
+}
+
+impl Receipt {
+    pub fn new() -> Self {
+        let (reader, writer) = pipe().expect("a pipe for a peer's receipts");
+        Self { reader, writer }
+    }
+
+    pub fn named(&self, launch: Launch) -> Launch {
+        let path = format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            self.writer.as_raw_fd()
+        );
+        launch.env(RECEIPT, path)
+    }
+
+    pub fn hook() -> Hook {
+        let mut receipts = std::env::var_os(RECEIPT).map(|path| {
+            File::options()
+                .write(true)
+                .open(path)
+                .expect("the pipe that the launch names for the peer's receipts opens")
+        });
+        Box::new(move |_, frame| {
+            if let Some(receipts) = &mut receipts {
+                let _ = receipts.write_all(frame);
+            }
+        })
+    }
+
+    pub fn read(self, len: usize) -> io::Result<Vec<u8>> {
+        let Self { mut reader, writer } = self;
+        drop(writer);
+        guarded("the read of a peer's receipt", move || {
+            let mut frame = vec![0; len];
+            reader.read_exact(&mut frame).map(|()| frame)
+        })
     }
 }
 
