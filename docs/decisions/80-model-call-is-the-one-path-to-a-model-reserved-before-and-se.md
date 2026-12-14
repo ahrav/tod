@@ -60,9 +60,11 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
 - **A late output and the next input exclude each other.** History reads each input before the output of the
   position before it, so an output found absent behind a standing input can never commit later: its own commit
   checks that the next input is absent. The input commit of a turn therefore checks at most the previous
-  position's output absent, beside the request, output and fault ids of its own position, which history also
-  reads; a sibling standing there with no input is `Contended` before the reservation, so a damaged slot is
-  neither filled nor skipped. An output commit checks that the next position's input is still absent.
+  position's output absent, beside the request, output, late-output and fault ids of its own position, which
+  history also reads; a sibling standing there with no input is `Contended` before the reservation, so a damaged
+  slot is neither filled nor skipped. A late output is a sibling like the others: a position that holds one was
+  answered once, so no second turn takes it. An output commit checks that the next position's input is still
+  absent.
   Of an output whose commit landed late and the next turn's input, the first to commit stands: an input that meets
   a left-out output settles at nothing, sends nothing and returns `Contended`, so a new call rebuilds with the
   output; an output that meets the next input, or its own id taken, settles by the outcome and returns the refused

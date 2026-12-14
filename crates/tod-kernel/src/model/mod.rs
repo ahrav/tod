@@ -114,7 +114,13 @@ impl Kernel {
                 }
             }
             let Some(entry) = stands else {
-                for label in [TraceLabel::Request, TraceLabel::Output, TraceLabel::Fault] {
+                let siblings = [
+                    TraceLabel::Request,
+                    TraceLabel::Output,
+                    TraceLabel::LateOutput,
+                    TraceLabel::Fault,
+                ];
+                for label in siblings {
                     let sibling = run_entry_id(run, label, position);
                     if self.run_entry(sibling, task, run, label)?.is_some() {
                         return Err(KernelError::Contended);

@@ -1972,31 +1972,57 @@ mod acceptance {
             );
             assert_eq!(long.stand_in().calls().len(), 66, "each turn sent once");
 
-            let sibling = Case::new(policy.clone(), ROOMY);
-            let handle = sibling.handle();
-            let lease = handle.worker.lease(&sibling.rig, sibling.scope);
-            handle.kernel().begin_run(&lease, sibling.run, &[]).unwrap();
-            let mut orphan = sibling.entry(TraceLabel::Checkpoint, 0).unwrap();
-            orphan.id = run_entry_id(sibling.run, TraceLabel::Output, 0);
-            orphan.kind = TraceLabel::Output.kind();
-            sibling.rig.put(Record::TraceEntry(orphan));
-            let answer = handle.call(&sibling, &lease, b"orphaned");
-            assert_eq!(
-                answer,
-                Err(KernelError::Contended),
-                "an output stands without its input"
-            );
-            assert!(
-                sibling.stand_in().calls().is_empty(),
-                "the damaged slot sends nothing"
-            );
-            assert_eq!(sibling.entry(TraceLabel::Input, 0), None);
-            assert!(
-                spend_of(&sibling.rig, sibling.scope).is_none(),
-                "nothing was reserved"
-            );
+            for label in [TraceLabel::Output, TraceLabel::LateOutput] {
+                let sibling = Case::new(policy.clone(), ROOMY);
+                let handle = sibling.handle();
+                let lease = handle.worker.lease(&sibling.rig, sibling.scope);
+                handle.kernel().begin_run(&lease, sibling.run, &[]).unwrap();
+                let mut orphan = sibling.entry(TraceLabel::Checkpoint, 0).unwrap();
+                orphan.id = run_entry_id(sibling.run, label, 0);
+                orphan.kind = label.kind();
+                sibling.rig.put(Record::TraceEntry(orphan));
+                let (caller, destination) = (handle.records(), &handle.worker.destination);
+                let seen = || {
+                    (
+                        handle.draws.drawn(),
+                        handle.blobs.puts().len(),
+                        handle.quotes.seen().len(),
+                        handle.quotes.invoked(),
+                    )
+                };
+                let before = seen();
+                let contended = KernelError::Contended;
+                assert_refused(
+                    sibling.rig.observer(),
+                    caller,
+                    destination,
+                    contended,
+                    || handle.call(&sibling, &lease, b"orphaned"),
+                );
+                let rule = "mints no id, puts no blob, asks no quote and sends nothing";
+                assert_eq!(
+                    seen(),
+                    before,
+                    "a {label:?} without its input: the turn {rule}"
+                );
+                assert!(
+                    sibling.stand_in().calls().is_empty(),
+                    "the damaged slot sends nothing"
+                );
+                assert_eq!(sibling.entry(TraceLabel::Input, 0), None);
+                assert!(
+                    spend_of(&sibling.rig, sibling.scope).is_none(),
+                    "nothing was reserved"
+                );
+            }
 
-            for label in [TraceLabel::Request, TraceLabel::Output, TraceLabel::Fault] {
+            let siblings = [
+                TraceLabel::Request,
+                TraceLabel::Output,
+                TraceLabel::LateOutput,
+                TraceLabel::Fault,
+            ];
+            for label in siblings {
                 let raced = Case::new(policy.clone(), ROOMY);
                 let handle = raced.handle();
                 let lease = handle.worker.lease(&raced.rig, raced.scope);
@@ -2004,22 +2030,39 @@ mod acceptance {
                 let mut late = raced.entry(TraceLabel::Checkpoint, 0).unwrap();
                 late.id = run_entry_id(raced.run, label, 0);
                 late.kind = label.kind();
+                let planted = late.clone();
                 let store = raced.rig.worker_store();
                 before_commit(&handle.worker.store, INPUT_COMMIT, move || {
                     let put = Transaction::new().put(Record::TraceEntry(late), Expect::Absent);
                     assert_eq!(store.commit(put), Ok(()), "the sibling commits");
                 });
+                let tried = handle.worker.hooked().commit_attempts().len();
                 let answer = handle.call(&raced, &lease, b"raced at its own position");
                 let rule = "landed at the turn's position before its input commit";
                 assert_eq!(answer, Err(KernelError::Contended), "a {label:?} {rule}");
+                let conflict = CommitError::Conflict(Key::TraceEntry(planted.id));
+                assert_eq!(
+                    handle.worker.hooked().commit_attempts()[tried..],
+                    [Ok(()), Err(conflict), Ok(())],
+                    "the reservation, the input commit refused on the {label:?} id, and the settle"
+                );
                 assert!(
                     raced.stand_in().calls().is_empty(),
                     "the raced turn sends nothing"
                 );
+                assert_eq!(handle.quotes.invoked(), 0);
                 let spend = raced.spend();
                 assert_eq!((spend.holds.len(), spend.settled), (0, NOTHING));
                 assert_eq!(raced.entry(TraceLabel::Input, 0), None);
-                assert!(raced.entry(label, 0).is_some(), "the {label:?} row stands");
+                assert_eq!(
+                    raced.entry(TraceLabel::Request, 0).is_some(),
+                    label == TraceLabel::Request
+                );
+                assert_eq!(
+                    raced.entry(label, 0),
+                    Some(planted),
+                    "the {label:?} row stands as planted"
+                );
             }
 
             let own = Case::new(policy.clone(), ROOMY);
