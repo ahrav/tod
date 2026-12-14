@@ -2596,12 +2596,17 @@ mod conformance {
                 for (ended, cause) in [(lower, RunEnd::Exited), (higher, RunEnd::Stopped)] {
                     let end = RunPoll::Ended(cause);
                     assert_eq!(runner.poll(ended), Ok(end.clone()), "the run ended");
+                    let log = runner.log(ended);
                     assert_eq!(
                         runner.submit(ended, task(2)).map_err(|error| error.kind()),
                         Err(PortErrorKind::Refused),
                         "a submit for another task of a run that ended as {cause:?} is Refused"
                     );
-                    let log = runner.log(ended);
+                    assert_eq!(
+                        runner.log(ended),
+                        log,
+                        "the refused submit leaves the log of a run that ended as {cause:?} as it was"
+                    );
                     assert_eq!(
                         runner.0.stop(ended, task(2)).map_err(|error| error.kind()),
                         Err(PortErrorKind::Refused),
