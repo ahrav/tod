@@ -88,7 +88,7 @@ pub enum KernelError {
     /// The blob store holds no bytes for the payload hash an operation names.
     PayloadMissing,
     /// A step's planned transaction exceeds `TRANSACTION_BOUND` while each check and put expectation in it, and
-    /// each counted row of a finish, holds; another commit exceeds `TRANSACTION_BOUND` or holds a body past
+    /// each counted row of a finish, holds; a submitted commit exceeds `TRANSACTION_BOUND` or holds a body past
     /// `MAX_BODY_LEN`; or intake met an unbound arrival whose event would pass `MAX_BODY_LEN` once a task is
     /// bound to it.
     TooLarge,

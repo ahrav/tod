@@ -240,16 +240,14 @@ impl Kernel {
         }
         let mut counted = Vec::new();
         if to == TaskState::Done {
-            let Some(guards) = self.judge_finish(&task, requests.keys())? else {
+            let Some(mut guards) = self.judge_finish(&task, requests.keys())? else {
                 return Ok(Plan::Retry);
             };
-            for (key, version) in guards {
-                let expect = Expect::Version(version);
-                match key {
-                    Key::Link(_) | Key::Claim(_) => counted.push((key, expect)),
-                    key => transaction = transaction.check(key, expect),
-                }
+            let fixed = |(key, _): &mut (Key, u64)| !matches!(key, Key::Link(_) | Key::Claim(_));
+            for (key, guard_version) in guards.extract_if(.., fixed) {
+                transaction = transaction.check(key, Expect::Version(guard_version));
             }
+            counted = guards;
         } else {
             for (id, request) in requests {
                 let current = self.stored_operation(id)?;
@@ -265,7 +263,9 @@ impl Kernel {
         task.state = next;
         transaction = transaction.put(Record::Task(task), Expect::Version(version));
         let room = TRANSACTION_BOUND.saturating_sub(transaction.len());
-        let mut counted = counted.into_iter();
+        let mut counted = counted
+            .into_iter()
+            .map(|(key, guard_version)| (key, Expect::Version(guard_version)));
         for (key, expect) in counted.by_ref().take(room) {
             transaction = transaction.check(key, expect);
         }
