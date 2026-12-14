@@ -2716,22 +2716,61 @@ mod directory_sync {
         dir.finish();
     }
 
-    /// Each string has the `/proc/locks` format `TYPE START END` for a POSIX lock matching this process's PID
-    /// and `path`'s inode number.
+    /// `posix_rows` returns `TYPE START END` for each row of `table`, a text in the `/proc/locks` format, that is
+    /// a POSIX lock of the process `owner` on the inode `inode` of the device `major:minor`.
     #[cfg(target_os = "linux")]
-    fn posix_locks(path: &Path) -> Vec<String> {
-        use std::os::unix::fs::MetadataExt;
-        let inode = fs::metadata(path).expect("read the file's metadata").ino();
-        let (owner, file) = (std::process::id().to_string(), format!(":{inode}"));
-        let listing = fs::read_to_string("/proc/locks").expect("read the system's lock listing");
-        listing
+    fn posix_rows(table: &str, owner: u32, (major, minor, inode): (u64, u64, u64)) -> Vec<String> {
+        let (owner, file) = (
+            owner.to_string(),
+            format!("{major:02x}:{minor:02x}:{inode}"),
+        );
+        table
             .lines()
             .map(|line| line.split_whitespace().collect::<Vec<_>>())
-            .filter(|row| {
-                row.len() == 8 && row[1] == "POSIX" && row[4] == owner && row[5].ends_with(&file)
-            })
+            .filter(|row| row.len() == 8 && row[1] == "POSIX" && row[4] == owner && row[5] == file)
             .map(|row| [row[3], row[6], row[7]].join(" "))
             .collect()
+    }
+
+    /// `posix_locks` returns `TYPE START END` for each POSIX lock of this process on `path`'s device and inode,
+    /// from two reads of `/proc/locks` in a row that list the same locks, each once. `posix_locks` panics when
+    /// `READS` reads hold no such pair.
+    #[cfg(target_os = "linux")]
+    fn posix_locks(path: &Path) -> Vec<String> {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        const READS: usize = 32;
+        let found = fs::metadata(path).expect("read the file's metadata");
+        // `st_dev` holds the major's low 12 bits above the minor's low 8, and the higher bits of both above.
+        let device = found.dev();
+        let major = ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0xfff);
+        let minor = ((device >> 12) & 0xffff_ff00) | (device & 0xff);
+        let read = || {
+            let mut file = File::open("/proc/locks").expect("open the system's lock listing");
+            let (mut table, mut buffer) = (Vec::new(), vec![0; 65536]);
+            loop {
+                let count = file.read(&mut buffer).expect("read the lock listing");
+                if count == 0 {
+                    break;
+                }
+                table.extend_from_slice(&buffer[..count]);
+            }
+            let table = String::from_utf8(table).expect("the lock listing is text");
+            posix_rows(&table, std::process::id(), (major, minor, found.ino()))
+        };
+        let mut last = read();
+        for _ in 1..READS {
+            let next = read();
+            let once = (1..next.len()).all(|at| !next[..at].contains(&next[at]));
+            if once && next == last {
+                return next;
+            }
+            last = next;
+        }
+        panic!(
+            "no two of {READS} reads of /proc/locks in a row list the same locks on {path:?}, each once; the \
+             last read lists {last:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2748,7 +2787,8 @@ mod directory_sync {
         let held = posix_locks(&log);
         assert!(
             !held.is_empty(),
-            "/proc/locks lists the engine's POSIX locks on the database planted at the log's name"
+            "/proc/locks lists the engine's POSIX locks on the database planted at the log's name, under the \
+             device and inode numbers of the file's metadata"
         );
         let detail = "sync the root failed: other error, code 0";
         refused_first_put(&store, target, b"n", detail, (ErrorClass::Other, 0));

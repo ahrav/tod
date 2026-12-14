@@ -3273,7 +3273,9 @@ fn a_join_that_meets_another_log_at_each_read_reads_again_until_the_busy_timeout
     assert!(took >= super::BUSY_TIMEOUT, "early timeout: {took:?}");
     assert!(
         (2..=most).contains(&reads.get()),
-        "open reads again after a join that kept no log, and stops within {most} reads: {} reads",
+        "open reads again after a join that kept no log, and stops within {most} reads: {} reads. A count of \
+         1 has one innocent cause: a run stalled for the busy timeout or longer between the loop's start and \
+         its first retry decision",
         reads.get()
     );
     drop(held);
