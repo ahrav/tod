@@ -2845,19 +2845,43 @@ mod acceptance {
                 let fx = Parker::new(offset);
                 let rig = &fx.rig;
                 fx.woken(&run);
+                let kind = EffectKind::new("comment").unwrap();
                 let (waits, effects) = match holds {
                     Holds::StoredWait => {
                         let stored = wait_on(fx.witness, fx.claimed + LEASE_TERM_MS);
                         (vec![stored], vec![])
                     }
                     Holds::Intent => {
-                        let kind = EffectKind::new("comment").unwrap();
-                        (vec![], vec![EffectRequest::new(kind, tracker(), vec![])])
+                        let intent = EffectRequest::new(kind.clone(), tracker(), vec![]);
+                        (vec![], vec![intent])
                     }
                 };
                 let park = Step::new(vec![], waits, effects, StepEnd::Park);
+                let committed = fx.committed();
                 fx.parks_pending(&rig.kernel, &fx.lease, park, &run);
                 assert_eq!(rig.wait(fx.witness).state, WaitState::Open, "{run}");
+                let parker = fx.task();
+                let (home, serves) = (parker.compartment, parker.serves);
+                let id = OperationId::derive(home, parker.id, serves, &kind, &tracker());
+                let (operation, task) = (Key::Operation(id), Key::Task(parker.id));
+                let stored = rig.observer().get(&operation).unwrap();
+                let stored = stored.map(|row| match row.into_record() {
+                    Record::Operation(intent) => (intent.task, intent.state, intent.destination),
+                    other => panic!("{run}: {other:?} under an operation key"),
+                });
+                let (intent, puts) = match holds {
+                    Holds::StoredWait => (None, vec![task]),
+                    Holds::Intent => {
+                        let intended = (parker.id, OperationState::Intended, tracker());
+                        (Some(intended), vec![operation, task])
+                    }
+                };
+                assert_eq!(stored, intent, "{run}: the woken park stores its intent");
+                assert_eq!(
+                    put_keys(&committed),
+                    vec![puts],
+                    "{run}: the woken park's one commit puts each effect it holds, then the task"
+                );
             }
         }
 
