@@ -1,27 +1,232 @@
 mod level_1;
 mod scratch;
 
+use std::ffi::OsString;
+use std::fs;
 use std::path::Path;
 
 use rusqlite::Connection;
-use tod_core::ports::record_store::RecordStore;
-use tod_core::records::Key;
+use tod_core::ports::record_store::{
+    Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+};
+use tod_core::records::{
+    Cause, ContentHash, Cost, DeliveryId, DeliveryKey, Event, EventId, EventKind, EventStatus, Key,
+    PayloadRef, RunId, Timestamp, TraceEntry, TraceId, TraceKind, decode,
+};
 use tod_store_sqlite::{FILE_NAME, SqliteStore};
 
+use level_1::Fixture;
+use scratch::Scratch;
+
+fn case(name: &str) -> Scratch {
+    Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), name)
+}
+
+fn fresh(fixture: &Fixture) -> (Event, TraceEntry) {
+    let at = Timestamp::from_millis(level_1::CREATED_AT);
+    let source = fixture.event.delivery_id.source().clone();
+    let key = DeliveryKey::new("run-8").expect("a delivery key");
+    let event = Event::new(
+        EventId::mint(at, 1).expect("an event id"),
+        DeliveryId::new(source, key),
+        EventKind::new("build.passed").expect("an event kind"),
+        ContentHash::of(b"a new event"),
+        fixture.event.scope,
+        fixture.event.compartment,
+        at,
+    );
+    let entry = TraceEntry::new(
+        TraceId::mint(at, 2).expect("a trace id"),
+        fixture.task.id,
+        RunId::mint(at, 3).expect("a run id"),
+        TraceKind::new("request").expect("a trace kind"),
+        PayloadRef::Stored(ContentHash::of(b"a new entry")),
+        Cost::from_billionths(5),
+        fixture.entry.scope,
+        fixture.entry.compartment,
+        at,
+    );
+    (event, entry)
+}
+
+fn body(connection: &Connection, key: &Key) -> Vec<u8> {
+    connection
+        .query_row(
+            "SELECT body FROM record WHERE kind = ?1 AND key = ?2",
+            (key.kind().code(), key.to_bytes()),
+            |row| row.get(0),
+        )
+        .expect("read a body cell")
+}
+
+fn in_key_order(mut rows: Vec<Versioned>) -> Vec<Versioned> {
+    rows.sort_by_key(|row| row.record().key().to_bytes());
+    rows
+}
+
+fn scans(store: &SqliteStore) -> [Vec<Versioned>; 2] {
+    [RecordKind::Event, RecordKind::TraceEntry].map(|kind| store.scan(kind).expect("a scan"))
+}
+
+fn closed_files(dir: &Path) -> (Vec<OsString>, Vec<u8>) {
+    let mut names: Vec<OsString> = fs::read_dir(dir)
+        .expect("list the store directory")
+        .map(|entry| entry.expect("read an entry").file_name())
+        .collect();
+    names.sort();
+    let main = fs::read(dir.join(FILE_NAME)).expect("read the main file");
+    (names, main)
+}
+
+fn data_version(connection: &Connection) -> i64 {
+    connection
+        .query_row("PRAGMA data_version", [], |row| row.get(0))
+        .expect("read the data version")
+}
+
 #[test]
-fn smoke() {
-    let mut case = scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "old-store-smoke");
+fn an_old_store_opens_raised_reads_filled_and_takes_level_2_rows() {
+    let mut case = case("old-store-reads");
     let dir = case.store("store");
     let fixture = level_1::build(&dir);
-    let peer = Connection::open(dir.join(FILE_NAME)).unwrap();
-    assert_eq!(level_1::form_level(&peer), 1);
-    let store = SqliteStore::open(&dir, level_1::clock()).unwrap();
-    assert_eq!(level_1::form_level(&peer), 2);
-    let got = store.get(&Key::Event(fixture.event.id)).unwrap().unwrap();
+    let peer = Connection::open(dir.join(FILE_NAME)).expect("open a peer");
+    let cells = level_1::cells(&peer);
+    let [id, layout, level, mark] = level_1::meta(&peer);
+    assert_eq!(level, 1, "the fixture's meta row stands at level 1");
     assert_eq!(
-        got.record(),
-        &tod_core::ports::record_store::Record::Event(fixture.event.clone())
+        fixture.entry.cause,
+        Cause::Legacy,
+        "a level 1 entry reads as legacy"
     );
-    drop((store, peer));
+
+    let store = SqliteStore::open(&dir, level_1::clock()).expect("the old store opens");
+    assert_eq!(
+        level_1::meta(&peer),
+        [id, layout, 2, mark],
+        "the peer reads level 2 before any commit"
+    );
+    let rows = fixture.records().map(|record| Versioned::new(record, 1));
+    for row in &rows {
+        let (key, kind) = (row.record().key(), row.record().kind());
+        let got = store.get(&key).expect("a get");
+        assert_eq!(got.as_ref(), Some(row), "get of {key:?}");
+        assert_eq!(
+            store.scan(kind).expect("a scan"),
+            std::slice::from_ref(row),
+            "{kind:?}"
+        );
+    }
+    let delivered = store.event_by_delivery(&fixture.event.delivery_id);
+    assert_eq!(delivered.expect("a delivery read").as_ref(), Some(&rows[0]));
+    let read = store
+        .get(&Key::TraceEntry(fixture.entry.id))
+        .expect("a get");
+    let cause = match read.as_ref().map(Versioned::record) {
+        Some(Record::TraceEntry(entry)) => &entry.cause,
+        other => panic!("the trace entry reads back, not {other:?}"),
+    };
+    assert_eq!(
+        cause,
+        &Cause::Legacy,
+        "the read entry carries the legacy mark"
+    );
+    assert_eq!(
+        level_1::cells(&peer),
+        cells,
+        "the open and the reads keep every cell"
+    );
+
+    let (event, entry) = fresh(&fixture);
+    assert!(
+        event.id < fixture.event.id && entry.id < fixture.entry.id,
+        "each new key sorts before the old key of its kind"
+    );
+    let fenced = Transaction::new()
+        .fence(fixture.task.id, fixture.task.fencing_token)
+        .put(Record::TraceEntry(entry.clone()), Expect::Absent);
+    store
+        .commit(fenced)
+        .expect("a commit fenced on the level 1 task lands");
+    let handled = Event {
+        status: EventStatus::Handled,
+        ..fixture.event.clone()
+    };
+    let mixed = Transaction::new()
+        .put(Record::Event(event.clone()), Expect::Absent)
+        .put(Record::Event(handled.clone()), Expect::Version(1));
+    store
+        .commit(mixed)
+        .expect("a new event and the handled old one land");
+    let events = in_key_order(vec![
+        Versioned::new(Record::Event(handled.clone()), 2),
+        Versioned::new(Record::Event(event.clone()), 1),
+    ]);
+    let entries = in_key_order(vec![
+        Versioned::new(Record::TraceEntry(fixture.entry.clone()), 1),
+        Versioned::new(Record::TraceEntry(entry.clone()), 1),
+    ]);
+    let expected = [events, entries];
+    assert_eq!(scans(&store), expected, "old and new rows in key order");
+    drop(store);
+    let again = SqliteStore::open(&dir, level_1::clock()).expect("the store opens again");
+    assert_eq!(scans(&again), expected, "the same rows after a reopen");
+    drop(again);
+
+    let old_entry = body(&peer, &Key::TraceEntry(fixture.entry.id));
+    assert_eq!(
+        old_entry, fixture.entry_body,
+        "the untouched entry keeps its body"
+    );
+    for (key, tag) in [
+        (Key::TraceEntry(fixture.entry.id), 1),
+        (Key::Task(fixture.task.id), 1),
+        (Key::TraceEntry(entry.id), 2),
+        (Key::Event(event.id), 2),
+        (Key::Event(fixture.event.id), 2),
+    ] {
+        assert_eq!(body(&peer, &key)[0], tag, "the first body byte of {key:?}");
+    }
+    let put_again = body(&peer, &Key::Event(fixture.event.id));
+    assert_eq!(
+        decode(RecordKind::Event, &put_again),
+        Ok(Record::Event(handled)),
+        "the event put again keeps its level 1 fields"
+    );
+    peer.close()
+        .map_err(|(_, error)| error)
+        .expect("close the peer");
+    case.remove();
+}
+
+#[test]
+fn a_repeated_open_of_a_raised_store_changes_no_byte() {
+    let mut case = case("old-store-reopen");
+    let dir = case.store("store");
+    level_1::build(&dir);
+    drop(SqliteStore::open(&dir, level_1::clock()).expect("the open that raises"));
+    let baseline = closed_files(&dir);
+    assert_eq!(
+        baseline.0,
+        [FILE_NAME],
+        "the closed store holds its main file alone"
+    );
+    let peer = Connection::open(dir.join(FILE_NAME)).expect("open a peer");
+    assert_eq!(level_1::form_level(&peer), 2, "the baseline stands raised");
+    let version = data_version(&peer);
+    for _ in 0..2 {
+        let store = SqliteStore::open(&dir, level_1::clock()).expect("open the raised store");
+        store.now().expect("read the clock");
+        assert_eq!(store.scan(RecordKind::Event).expect("a scan").len(), 1);
+        drop(store);
+    }
+    assert_eq!(data_version(&peer), version, "no open commits a write");
+    peer.close()
+        .map_err(|(_, error)| error)
+        .expect("close the peer");
+    assert_eq!(
+        closed_files(&dir),
+        baseline,
+        "the names and the main file's bytes"
+    );
     case.remove();
 }
