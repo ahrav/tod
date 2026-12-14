@@ -310,9 +310,13 @@ impl Kernel {
                 transaction = transaction.check(key, Expect::Version(expect));
             }
         } else {
-            let mut intents = Vec::new();
+            // A `stored_operation` error takes precedence over any `puts_intent` error in the batch.
+            let mut stored = Vec::new();
             for (id, request) in requests {
-                let current = self.stored_operation(&task, id)?;
+                stored.push((request, self.stored_operation(&task, id)?));
+            }
+            let mut intents = Vec::new();
+            for (request, current) in stored {
                 if puts_intent(current.as_ref())? {
                     intents.push((request, current));
                 }
