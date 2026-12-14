@@ -2032,8 +2032,14 @@ mod acceptance {
                     };
                     kth = world.push(&ci, ahead);
                 }
-                world.push(&ci, oversized(&refused, world.now()));
-                world.push_keys(&ci, &behind);
+                let head = oversized(&refused, world.now());
+                let head_at = world.push(&ci, head.clone());
+                let behind_at = world.push_keys(&ci, &behind);
+                let waiting = behind.iter().map(|key| arrival(key, key.as_bytes()));
+                let mut suffix = vec![(head_at, head)];
+                suffix.extend(behind_at.into_iter().zip(waiting));
+                let suffix = Batch::new(kth, suffix).expect("positions that rise from the prefix");
+                let retained = || world.ports.intake().read(&ci, kth, behind.len() + 2);
                 world.intake.forget_calls();
                 let mut cursor = world.cursor(&ci);
                 let commits = world.commits();
@@ -2053,6 +2059,11 @@ mod acceptance {
                 assert_eq!(world.cursor(&ci), cursor, "the good check and the refusal");
                 assert_eq!(world.deliveries(&ci, &keys[dup]).len(), 1);
                 assert_eq!(world.acked(&ci), kth);
+                assert_eq!(
+                    retained(),
+                    Ok(suffix.clone()),
+                    "the source holds the refused delivery and each one behind it"
+                );
                 let events = world.events();
 
                 world.advance(gap);
@@ -2069,6 +2080,11 @@ mod acceptance {
                 assert_eq!(world.intake.calls(), [read_of(&ci, kth)]);
                 assert_eq!(world.events(), events, "no event more");
                 assert_eq!(world.acked(&ci), kth);
+                assert_eq!(
+                    retained(),
+                    Ok(suffix),
+                    "a second refusal leaves the same deliveries waiting"
+                );
                 let named = named(&[&earlier, &first, &again]);
                 assert_eq!(named, world.source_ids(&ci), "each id in one answer");
             });

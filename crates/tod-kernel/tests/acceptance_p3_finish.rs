@@ -8,7 +8,7 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::intake::Arrival;
+use tod_core::ports::intake::{Arrival, Batch, Intake};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
     PendingSummary, Record, RecordKind, RecordStore, Transaction, Versioned,
@@ -1914,8 +1914,10 @@ mod acceptance {
             let ahead = intake.push(source, arrival(&keys[0]));
             let task = TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
             let refused = near_limit(fx, "refused", None, past + 1).with_task(task);
-            intake.push(source, refused);
+            let head = intake.push(source, refused.clone());
             let last = intake.push(source, arrival(&keys[1]));
+            let waiting = vec![(head, refused), (last, arrival(&keys[1]))];
+            let waiting = Batch::new(ahead, waiting).expect("positions that rise from the prefix");
             let delivered = intake.delivered_through(source, last);
             assert_eq!(delivered.len(), 3, "the source holds three deliveries");
             let (kernel, store) = fx.hooked();
@@ -1931,6 +1933,11 @@ mod acceptance {
                 intake.acked(source),
                 ahead,
                 "acknowledged at the arrival ahead"
+            );
+            assert_eq!(
+                intake.read(source, ahead, 3),
+                Ok(waiting.clone()),
+                "the source holds the refused arrival and the one behind it"
             );
             let at = fx.observer().now().unwrap();
             cursor.position = ahead;
@@ -1952,6 +1959,11 @@ mod acceptance {
             let unchanged = split(fx, snapshot(fx.observer()));
             assert_eq!(unchanged, (after, cursor), "no event more");
             assert_eq!(intake.acked(source), ahead, "acknowledged no further");
+            assert_eq!(
+                intake.read(source, ahead, 3),
+                Ok(waiting),
+                "a second refusal leaves the same arrivals waiting"
+            );
             assert_eq!(
                 stored_under(fx, &keys[1]),
                 None,
