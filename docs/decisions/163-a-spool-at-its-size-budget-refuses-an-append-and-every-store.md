@@ -122,11 +122,12 @@ above 268,394,462 pages the reserve fits beside an empty log while the derived c
 the acknowledgement answers `LOG_FULL` beside an empty log and moves no position. So a full-vacuum file whose
 free-list count stands at 27,940,519 or more refuses the acknowledgement of one delivery, and a file in either
 vacuum mode refuses one acknowledgement of 3,412 deliveries or more. A seat of the decision panel measured both
-figures at `f0ef6da1`. The same kind of plant on this ticket's branch, behind its merges of ticket 161 and the
-default branch, reads the same figures on files past 268,394,462 pages beside an empty log: under full vacuum a
-planted free-list count of 27,940,519 answers `LOG_FULL` and 27,940,518 passes the room check, where the planted
-count stands for no free list and the commit behind it shows nothing, and in each vacuum mode one acknowledgement
-of 3,412 deliveries answers `LOG_FULL` and one of 3,411 commits. `open` goes on admitting such a file, and its
+figures at `f0ef6da1`. Scratch plants of the same kind, which no case of the tree repeats, read the same figures
+on this ticket's branch behind its merges of ticket 161 and the default branch, on files past 268,394,462 pages
+beside an empty log: under full vacuum a planted free-list count of 27,940,519 answers `LOG_FULL` and 27,940,518
+passes the room check, where the planted count stands for no free list and the commit behind it shows nothing,
+and in each vacuum mode one acknowledgement of 3,412 deliveries answers `LOG_FULL` and one of 3,411 commits.
+`open` goes on admitting such a file, and its
 stored deliveries read. An acknowledgement of fewer deliveries passes the second figure, and the kernel's `intake`
 acknowledges behind each chunk of at most 30. The first figure has no such way out through the spool: an append
 to that file answers `FILE_FULL` and the acknowledgement `LOG_FULL`, so no commit of the spool lowers the
@@ -210,12 +211,13 @@ unchanged. Each file reads its planted page count back.
 `a_large_auto_vacuum_file_acknowledges_its_next_delivery` plants 268,394,463 pages under full and under
 incremental auto-vacuum: the acknowledgement of one delivery answers `LOG_FULL` one frame under a bound of
 255,860,736 frames and commits at the bound a handle starts with, and a new `open` keeps the cursor. Its
-full-vacuum half has a control with 118 free pages at rest, freed under incremental vacuum before the header's
-mode word is set to full, and a live delivery's pages behind them. There the commit of one acknowledged delivery,
-taken at a bound of 255,860,736 frames, moves the live pages into the free slots, empties the free list, cuts the
-file by the free pages and leaves 124 frames in the log. The control holds those frames above one and at or under
-eight for each free page, the derived charge's count for a free slot, which it states as a literal: beside so
-few free pages the charge stands at its floor of 255,852,544. The moved delivery reads back behind a new `open`.
+full-vacuum half has a control with free pages at rest, 100 or more by its assertion and 118 as read, freed
+under incremental vacuum before the header's mode word is set to full, and a live delivery's pages behind them.
+There the commit of one acknowledged delivery, taken at a bound of 255,860,736 frames, moves the live pages into
+the free slots, empties the free list and cuts the file by the free pages; it left 124 frames in the log as
+read. The control holds those frames above one and at or under eight for each free page, the derived charge's
+count for a free slot, which it states as a literal: beside so few free pages the charge stands at its floor of
+255,852,544. The moved delivery reads back behind a new `open`.
 `an_append_at_the_budget_answers_the_public_file_full`, in the crate's integration tests, names the constant by
 the path `tod_intake_spool::FILE_FULL`: on a spool that `create` made, an append passes at 4,194,303 used pages
 and answers `Unavailable` with the constant at 4,194,304.
