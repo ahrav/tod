@@ -4392,7 +4392,7 @@ fn a_second_opener_gets_no_handle_on_the_log_of_a_first_open_whose_sync_fails() 
             step: super::LIVE,
             code: 0
         }),
-        "the second opener, started inside the failing sync, is refused at its busy timeout: no handle, no append"
+        "the second opener, started inside the failing sync, is refused: no handle, no append"
     );
     assert_eq!(
         refused.map(drop),
@@ -4443,7 +4443,7 @@ fn a_joiner_whose_live_handle_leaves_before_its_first_read_syncs_under_the_openi
             step: super::LIVE,
             code: 0
         }),
-        "the second opener waits at the opening lock until the busy timeout: no handle, no append"
+        "the second opener, started inside the joiner's failing sync, is refused: no handle, no append"
     );
     assert_eq!(
         refused.map(drop),
@@ -4538,6 +4538,8 @@ struct Statements {
     truncate: AtomicU64,
     other: AtomicU64,
     begins: AtomicU64,
+    denials: AtomicU64,
+    rollback: AtomicBool,
     denied: std::sync::Mutex<Option<&'static str>>,
 }
 
@@ -4577,7 +4579,11 @@ fn counted(dir: &Path, wait: Duration) -> (IntakeSpool, Arc<Statements>) {
                     };
                     count.fetch_add(1, Ordering::Relaxed);
                     let denied = *seen.denied.lock().expect("the denial's lock");
-                    if pragma_value.is_some() && denied == pragma_value {
+                    if denied
+                        .zip(mode.as_deref())
+                        .is_some_and(|(denied, mode)| denied == mode)
+                    {
+                        seen.denials.fetch_add(1, Ordering::Relaxed);
                         return Authorization::Deny;
                     }
                 }
@@ -4585,6 +4591,12 @@ fn counted(dir: &Path, wait: Duration) -> (IntakeSpool, Arc<Statements>) {
                     operation: TransactionOperation::Begin,
                 } => {
                     seen.begins.fetch_add(1, Ordering::Relaxed);
+                }
+                AuthAction::Transaction {
+                    operation: TransactionOperation::Rollback,
+                } if seen.rollback.load(Ordering::Relaxed) => {
+                    seen.denials.fetch_add(1, Ordering::Relaxed);
+                    return Authorization::Deny;
                 }
                 _ => {}
             }
@@ -4640,7 +4652,7 @@ fn fill(handle: &mut IntakeSpool) {
     let log = std::fs::metadata(super::sidecar(&handle.path, "-wal"))
         .expect("the log stands")
         .len();
-    let frames = (log - 32) / (page + 24);
+    let frames = super::whole(page, log);
     assert!(frames > 0, "the log holds frames");
     handle.frames = pages + super::GROWTH + frames - 1;
 }
@@ -4704,6 +4716,7 @@ fn a_failed_checkpoint_after_a_commit_answers_the_position_and_keeps_the_handle(
     let (dir, created) = spool(&mut case);
     drop(created);
     let (mut handle, statements) = counted(&dir, Duration::from_millis(20));
+    let denials = || statements.denials.load(Ordering::Relaxed);
     let name = source("producer");
     handle.threshold = 1;
     handle.append(&name, &arrival("a")).expect("append");
@@ -4714,9 +4727,9 @@ fn a_failed_checkpoint_after_a_commit_answers_the_position_and_keeps_the_handle(
         "a denied reading: the position"
     );
     assert_eq!(
-        statements.counts(),
-        [1, 0, 0],
-        "no checkpoint runs behind that commit"
+        (statements.counts(), denials()),
+        ([1, 0, 0], 1),
+        "the reading was denied, and no checkpoint runs behind that commit"
     );
     assert_eq!(handle.last(&name), Ok(at(BASE + 2)), "the handle is kept");
     statements.deny(Some("FULL"));
@@ -4725,8 +4738,14 @@ fn a_failed_checkpoint_after_a_commit_answers_the_position_and_keeps_the_handle(
         Ok(at(BASE + 3)),
         "a denied threshold checkpoint: the position"
     );
-    assert_eq!(statements.counts(), [2, 1, 0], "the checkpoint was denied");
+    assert_eq!(
+        (statements.counts(), denials()),
+        ([2, 1, 0], 2),
+        "the checkpoint was denied"
+    );
     stands(&handle, 20, "a denied threshold checkpoint");
+    let (log, copied) = frames(&dir);
+    assert!(copied < log, "the denied checkpoint copied nothing");
     assert_eq!(handle.last(&name), Ok(at(BASE + 3)), "the handle is kept");
     statements.deny(None);
     handle.append(&name, &arrival("d")).expect("append");
@@ -4767,6 +4786,7 @@ fn a_failed_checkpoint_after_a_commit_answers_the_position_and_keeps_the_handle(
     let denied = handle
         .ack(&name, at(BASE + 1))
         .expect_err("a denied truncation");
+    assert_eq!(denials(), 3, "the truncation was denied");
     assert_eq!(
         (denied.kind(), denied.detail()),
         (
@@ -5224,11 +5244,15 @@ fn a_directory_without_a_usable_opening_lock_opens_one_handle_at_a_time() {
         step: super::LIVE,
         code: 0,
     });
-    let serves = |handle: &IntakeSpool| {
+    let serves = |handle: &IntakeSpool, expected: &[Arrival]| {
         let name = source("producer");
         let taken = handle.append(&name, &arrival("a")).expect("append");
         let batch = handle.read(&name, Position::START, 8).expect("read");
-        assert_eq!(batch.position(), taken, "the handle reads its append");
+        assert_eq!(
+            (batch.arrivals(), batch.position()),
+            (expected, taken),
+            "the handle reads its append behind the earlier deliveries"
+        );
         handle.ack(&name, taken).expect("ack");
         assert_eq!(handle.acked(&name), Ok(taken), "the handle acknowledges");
     };
@@ -5265,7 +5289,7 @@ fn a_directory_without_a_usable_opening_lock_opens_one_handle_at_a_time() {
         let before = kinds(&dir);
         let first = IntakeSpool::open(&dir).expect("open without spool.lock");
         reads(&first, old);
-        serves(&first);
+        serves(&first, &[arrival("old"), arrival("a")]);
         refuses(&dir, "a second open beside it");
         assert!(super::absent(&lock), "open makes no spool.lock");
         std::fs::write(&lock, []).expect("put a regular spool.lock at the name");
@@ -5294,7 +5318,7 @@ fn a_directory_without_a_usable_opening_lock_opens_one_handle_at_a_time() {
         let before = kinds(&dir);
         let first = IntakeSpool::open(&dir).expect("open beside a link at the name");
         reads(&first, old);
-        serves(&first);
+        serves(&first, &[arrival("old"), arrival("a")]);
         refuses(&dir, "a second open beside it");
         drop(first);
         drop(IntakeSpool::open(&dir).expect("a second open once the first closed"));
@@ -5313,7 +5337,7 @@ fn a_directory_without_a_usable_opening_lock_opens_one_handle_at_a_time() {
         let mut before = kinds(&dir);
         before.retain(|(name, _, _)| name.as_os_str() != super::LOCK_FILE);
         let first = IntakeSpool::open(&dir).expect("open under spool.lock");
-        serves(&first);
+        serves(&first, &[arrival("a")]);
         std::fs::remove_file(&lock).expect("remove spool.lock by name");
         refuses(&dir, "a second open beside it");
         drop(first);
@@ -5353,7 +5377,7 @@ fn a_directory_without_a_usable_opening_lock_opens_one_handle_at_a_time() {
         engine(&mut before);
         let first = IntakeSpool::open(&dir).expect("open without spool.lock beside a log");
         reads(&first, old);
-        serves(&first);
+        serves(&first, &[arrival("old"), arrival("a")]);
         refuses(&dir, "a second open beside it");
         drop(first);
         drop(IntakeSpool::open(&dir).expect("a second open once the first closed"));
@@ -5453,4 +5477,112 @@ fn a_refused_setting_of_the_automatic_checkpoint_fails_the_adoption() {
         "the denial was reached once"
     );
     case.remove();
+    let mut case = self::case("autocheckpoint-refused-open");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    assert!(super::absent(&log), "a clean close removes the log");
+    let denied = Arc::new(AtomicU64::new(0));
+    let deny = |at: &Path| {
+        let seen = Arc::clone(&denied);
+        let mut connection = connect(at)?;
+        connection
+            .authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Pragma { pragma_name, .. }
+                    if pragma_name.eq_ignore_ascii_case("wal_autocheckpoint") =>
+                {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }))
+            .expect("install the authorizer");
+        Ok(connection)
+    };
+    let synced = std::cell::Cell::new(0);
+    let sync = |handle: &File| {
+        synced.set(synced.get() + 1);
+        handle.sync_all()
+    };
+    let refused = IntakeSpool::enter(&dir, deny, |at: &Path| File::open(at), &sync);
+    assert_eq!(
+        (
+            refused.map(drop),
+            denied.load(Ordering::Relaxed),
+            synced.get()
+        ),
+        (
+            Err(OpenError::Failed {
+                step: "turn the automatic checkpoint off",
+                code: 23
+            }),
+            1,
+            1
+        ),
+        "an open's refused setting answers its step behind the checked sync of the log it made"
+    );
+    let opened = IntakeSpool::open(&dir).expect("the next open");
+    assert_eq!(
+        opened.last(&source("producer")),
+        Ok(at(BASE)),
+        "the spool serves"
+    );
+    drop(opened);
+    case.remove();
+}
+
+#[test]
+fn a_full_log_write_whose_rollback_fails_answers_its_step_and_closes_the_handle() {
+    for (row, step) in [
+        (
+            "rollback-append",
+            "roll the append back failed with code 23",
+        ),
+        (
+            "rollback-ack",
+            "roll the acknowledgement back failed with code 23",
+        ),
+    ] {
+        let mut case = case(row);
+        let (dir, created) = spool(&mut case);
+        drop(created);
+        let (mut handle, statements) = counted(&dir, Duration::from_millis(20));
+        let name = source("producer");
+        handle.append(&name, &arrival("a")).expect("append");
+        fill(&mut handle);
+        let acknowledging = row == "rollback-ack";
+        if !acknowledging {
+            handle.frames += super::GROWTH;
+        }
+        statements.rollback.store(true, Ordering::Relaxed);
+        let answer = if acknowledging {
+            handle.ack(&name, at(BASE + 1)).map(drop)
+        } else {
+            handle.append(&name, &arrival("b")).map(drop)
+        };
+        let answer = answer.expect_err("a full log whose rollback is denied");
+        assert_eq!(
+            (answer.kind(), answer.detail()),
+            (PortErrorKind::Unavailable, step),
+            "{row}: the failed rollback answers its step and the engine's code"
+        );
+        assert_eq!(
+            (
+                statements.counts(),
+                statements.denials.load(Ordering::Relaxed) >= 1
+            ),
+            ([0, 0, 0], true),
+            "{row}: the rollback was denied and no checkpoint statement ran"
+        );
+        assert!(handle.lock().is_none(), "{row}: the handle closed");
+        drop(handle);
+        let opened = IntakeSpool::open(&dir).expect("open again");
+        assert_eq!(
+            (opened.last(&name), opened.acked(&name)),
+            (Ok(at(BASE + 1)), Ok(at(BASE))),
+            "{row}: no position moved"
+        );
+        drop(opened);
+        case.remove();
+    }
 }

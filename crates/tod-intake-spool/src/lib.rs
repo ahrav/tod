@@ -99,8 +99,8 @@ pub struct IntakeSpool {
     path: PathBuf,
     // The count of frames that the spool's writes keep the log within: `MAX_FRAMES`, lowered by unit tests.
     frames: u64,
-    // A write reads frame counts after commit if the pre-write log length can hold `threshold` frames. Unit
-    // tests lower `threshold` from `THRESHOLD`.
+    // `room` compares the pre-write log length with `threshold` to request a reading after commit, and `copy`
+    // compares the reading's live frame count with `threshold`.
     threshold: u64,
 }
 
@@ -479,9 +479,6 @@ impl IntakeSpool {
             });
         }
         connection
-            .query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
-            .map_err(OpenError::engine("turn the automatic checkpoint off"))?;
-        connection
             .create_scalar_function(
                 "spool_check_size",
                 7,
@@ -517,6 +514,9 @@ impl IntakeSpool {
                 until(std::time::Instant::now(), || live.try_lock_shared())?;
             }
         }
+        connection
+            .query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
+            .map_err(OpenError::engine("turn the automatic checkpoint off"))?;
         connection
             .set_db_config(HOLD, false)
             .map_err(OpenError::engine(HOLD_STEP))?;
@@ -564,7 +564,13 @@ impl IntakeSpool {
                 return Err(Fault::Refused(EXHAUSTED));
             }
             let (name, last) = (source.as_str().as_bytes(), last + 1);
-            let long = self.room(&write, 2 * GROWTH)?;
+            let long = match self.room(&write, 2 * GROWTH) {
+                Err(Fault::Full) => {
+                    write.rollback().map_err(Fault::engine("roll the append back"))?;
+                    return Err(Fault::Full);
+                }
+                long => long?,
+            };
             write
                 .execute(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)
@@ -692,7 +698,7 @@ impl IntakeSpool {
         let log = log.map_or(0, |log| log.len());
         let more = pages.saturating_add(growth);
         if within(&self.path, page, log, more, self.frames).map_err(Fault::Open)? {
-            return Ok(whole(log, page) >= self.threshold);
+            return Ok(whole(page, log) >= self.threshold);
         }
         Err(Fault::Full)
     }
@@ -818,7 +824,13 @@ impl Intake for IntakeSpool {
                 return Ok(((), false));
             }
             let name = source.as_str().as_bytes();
-            let long = self.room(&write, GROWTH)?;
+            let long = match self.room(&write, GROWTH) {
+                Err(Fault::Full) => {
+                    write.rollback().map_err(Fault::engine(UNDO))?;
+                    return Err(Fault::Full);
+                }
+                long => long?,
+            };
             write
                 .execute(
                     "UPDATE source SET acked = ?2 WHERE name = ?1",
@@ -1182,7 +1194,7 @@ fn fits(connection: &Connection, path: &Path, length: u64, log: u64) -> Result<(
 /// `within` answers whether the log of `log` bytes beside `path`, with `more` frames reserved, stays within
 /// `max` frames, counted as `fits` describes. A reserve above `max` answers `false` before the header's read.
 fn within(path: &Path, page: u64, log: u64, more: u64, max: u64) -> Result<bool, OpenError> {
-    let over = |size: u64| whole(log, size).saturating_add(more) > max;
+    let over = |size: u64| whole(size, log).saturating_add(more) > max;
     if !over(512) {
         return Ok(true);
     }
@@ -1192,7 +1204,7 @@ fn within(path: &Path, page: u64, log: u64, more: u64, max: u64) -> Result<bool,
     Ok(header_page(path, log)? == Some(page) && !over(page))
 }
 
-fn whole(log: u64, page: u64) -> u64 {
+fn whole(page: u64, log: u64) -> u64 {
     log.saturating_sub(32) / page.saturating_add(24)
 }
 
