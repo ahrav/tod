@@ -8351,4 +8351,51 @@ fn a_full_log_write_whose_rollback_fails_answers_log_full_and_closes_the_handle(
         drop(opened);
         case.remove();
     }
+    let row = "rollback-budget";
+    let mut case = case(row);
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let (mut handle, statements) = counted(&dir, Duration::from_millis(20));
+    let name = source("producer");
+    handle.append(&name, &arrival("a")).expect("append");
+    handle.budget = pragma(&handle, "page_count");
+    assert_eq!(
+        pragma(&handle, "freelist_count"),
+        0,
+        "{row}: the used pages stand at the lowered budget"
+    );
+    assert_eq!(
+        (handle.append(&name, &arrival("b")), handle.last(&name)),
+        (file_full(), Ok(at(BASE + 1))),
+        "{row}: the control: behind an allowed rollback the refused handle goes on"
+    );
+    let writes = statements.writes.load(Ordering::Relaxed);
+    statements.rollback.store(true, Ordering::Relaxed);
+    let answer = handle
+        .append(&name, &arrival("b"))
+        .expect_err("an append at the budget whose rollback is denied");
+    assert_eq!(
+        (answer.kind(), answer.detail()),
+        (PortErrorKind::Unavailable, super::FILE_FULL),
+        "{row}: the failed rollback preserves the size budget's detail"
+    );
+    assert_eq!(
+        (
+            statements.counts(),
+            statements.denials.load(Ordering::Relaxed),
+            statements.writes.load(Ordering::Relaxed)
+        ),
+        ([0, 0, 0], 1, writes),
+        "{row}: the rollback was denied once, and no checkpoint or write statement ran"
+    );
+    assert!(handle.lock().is_none(), "{row}: the handle closed");
+    drop(handle);
+    let opened = IntakeSpool::open(&dir).expect("open again");
+    assert_eq!(
+        (opened.last(&name), opened.acked(&name)),
+        (Ok(at(BASE + 1)), Ok(at(BASE))),
+        "{row}: no position moved"
+    );
+    drop(opened);
+    case.remove();
 }
