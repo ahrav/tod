@@ -77,4 +77,5 @@ tag alone and is untouched by this rule.
 **What decision 6 weighed.** One fresh plan on a size refusal: that plan's own reads can straddle a peer's commit,
 so it can answer `TooLarge` where no committed state is over the bound. Two plans that agree: sound, but the call
 then holds the first plan's entries across the second. The check of every row the commit names answers from one
-committed state with no state carried between plans.
+instant at which those rows and a finish's counted rows stood together, within the limit above, with no state
+carried between plans.
