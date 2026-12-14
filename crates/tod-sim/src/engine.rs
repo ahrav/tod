@@ -142,7 +142,8 @@ struct Core {
     snapshots: u64,
     /// Applied commits, applied acknowledgements and deliveries that reached their adapter.
     effects: u64,
-    /// `effects` with pushes, store clock moves and refills.
+    /// The generation of the fault phase's idle marks: `effects` with pushes, store clock moves, refills and
+    /// role steps that acted, top-level and nested.
     changes: u64,
 }
 
@@ -506,7 +507,9 @@ impl Run {
     }
 
     /// Runs one role step of `slot`: its roles in list order, starting behind the role that acted last, up to
-    /// the first that acts. The slot's seat stays out of the slot table while the step runs.
+    /// the first that acts. The slot's seat stays out of the slot table while the step runs. A step that acted
+    /// counts as a change, with or without a port call, so every idle mark of the fault phase taken before it
+    /// is stale.
     pub(crate) fn step(&self, slot: SlotId) -> Did {
         let at = slot_index(slot);
         let mut seat = self.take(slot);
@@ -542,9 +545,12 @@ impl Run {
         for word in words {
             core.plan.land(word);
         }
-        if did == Did::Acted && core.calls[at] == calls {
-            let phase = core.phase_index();
-            core.silent[phase] = core.silent[phase].saturating_add(1);
+        if did == Did::Acted {
+            core.changed();
+            if core.calls[at] == calls {
+                let phase = core.phase_index();
+                core.silent[phase] = core.silent[phase].saturating_add(1);
+            }
         }
         drop(core);
         self.put(slot, seat);

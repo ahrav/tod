@@ -30,6 +30,7 @@ mod source_text;
 mod nested;
 
 mod defining_commit;
+mod idle_marks;
 
 type Stepped = Result<Did, crate::report::Failure>;
 
