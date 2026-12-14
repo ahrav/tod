@@ -104,7 +104,7 @@ impl Case {
             let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
             databases.push(blobs.join(format!("{hex}.db")));
         }
-        let mut files = vec![blobs.join("LAYOUT")];
+        let mut files = vec![self.spool.join("spool.lock"), blobs.join("LAYOUT")];
         for database in databases {
             let engine = ENGINE_SUFFIXES.map(|suffix| {
                 let mut name = database.clone().into_os_string();
