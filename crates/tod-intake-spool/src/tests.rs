@@ -2201,6 +2201,12 @@ fn an_open_errors_text_names_its_reason_and_the_numbers_it_carries() {
             },
             "the creation time is less than 2 milliseconds after the earlier spool's creation time of 1790000000000 milliseconds",
         ),
+        (
+            OpenError::NowNotLater {
+                earlier: Timestamp::from_millis((1 << 43) - 1),
+            },
+            "the creation time is less than 2 milliseconds after the earlier spool's creation time of 8796093022207 milliseconds",
+        ),
     ];
     for (error, text) in rows {
         assert_eq!(error.to_string(), text, "the text of {error:?}");
