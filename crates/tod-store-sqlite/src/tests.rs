@@ -47,14 +47,19 @@ mod scratch;
 static CASES: std::sync::Mutex<Vec<(PathBuf, scratch::Scratch)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Each case's own directory holds one store directory, `store`, which `remove` takes.
-fn fresh(name: &str) -> PathBuf {
+/// The unit tests' directory, under which each case makes its own.
+fn unit_parent() -> PathBuf {
     let parent = PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/tod-store-sqlite-unit"
     ));
     fs::create_dir_all(&parent).expect("make the unit tests' directory");
-    let mut case = scratch::Scratch::new(&parent, name);
+    parent
+}
+
+/// Each case's own directory holds one store directory, `store`, which `remove` takes.
+fn fresh(name: &str) -> PathBuf {
+    let mut case = scratch::Scratch::new(&unit_parent(), name);
     fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
     let store = case.store("store");
     cases().push((store.clone(), case));
@@ -2578,17 +2583,9 @@ mod teardown {
     use std::time::SystemTime;
 
     use super::scratch::Scratch;
+    use super::unit_parent as parent;
 
     const SENTINEL: &[u8] = b"a store file outside the case";
-
-    fn parent() -> PathBuf {
-        let parent = PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/tod-store-sqlite-unit"
-        ));
-        fs::create_dir_all(&parent).expect("make the unit tests' directory");
-        parent
-    }
 
     fn message(run: impl FnOnce()) -> String {
         let panic = catch_unwind(AssertUnwindSafe(run)).expect_err("the call fails the case");
@@ -2733,5 +2730,628 @@ mod teardown {
         });
         assert!(refused.contains("names no single entry"), "{refused}");
         case.remove();
+    }
+
+    #[test]
+    fn a_planted_entry_that_left_its_name_or_changed_its_type_stops_teardown_before_any_unlink() {
+        for (link_recorded, replaced) in [(true, true), (false, true), (true, false)] {
+            let mut case = Scratch::new(&parent(), "teardown-changed-planted");
+            let root = case.path().to_path_buf();
+            let first = root.join("first");
+            fs::File::create_new(&first).expect("make a regular file");
+            case.planted("first");
+            let (planted, other) = (root.join("planted"), root.join("other"));
+            let (link, file) = if link_recorded {
+                (&planted, &other)
+            } else {
+                (&other, &planted)
+            };
+            symlink(&first, link).expect("make a link");
+            fs::File::create_new(file).expect("make a second regular file");
+            case.planted("planted");
+            let (from, stands) = if replaced {
+                (&other, &planted)
+            } else {
+                (&planted, &other)
+            };
+            fs::rename(from, stands).expect("move one entry to the other's name");
+            let refused = message(move || case.remove());
+            assert!(
+                refused.contains(&planted.display().to_string()),
+                "{refused}"
+            );
+            let found = fs::symlink_metadata(stands).expect("the moved entry stands");
+            assert_eq!(
+                found.is_symlink(),
+                link_recorded != replaced,
+                "the moved entry keeps its type"
+            );
+            assert!(first.is_file(), "the entry planted first stands");
+            fs::remove_file(stands).expect("remove the moved entry");
+            fs::remove_file(&first).expect("remove the first entry");
+            fs::remove_dir(&root).expect("remove the case directory");
+        }
+    }
+}
+
+/// The directory syncs of `create`, `open` and `from_connection`, reached through their private bodies with
+/// recording or failing functions, or a socket in place of a handle.
+mod directory_sync {
+    use std::cell::RefCell;
+    use std::fs::{self, File};
+    use std::io::{Error, Result};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
+
+    use super::scratch::Scratch;
+    use super::{clock, connect, fresh, layout, remove, subject};
+    use crate::{ErrorClass, FILE_NAME, OpenError, Phase, SqliteStore};
+
+    const DIR_SYNC: &str = "sync the store directory";
+    const PARENT_SYNC: &str = "sync the store directory's parent";
+
+    /// The case's new directory under the unit tests' directory.
+    fn case(name: &str) -> Scratch {
+        Scratch::new(&super::unit_parent(), name)
+    }
+
+    fn socket() -> File {
+        let (kept, _peer) = UnixStream::pair().expect("a socket pair");
+        File::from(OwnedFd::from(kept))
+    }
+
+    /// A path that `create` opened, whether the directory it makes and the first entry inside it stood then,
+    /// and the descriptor the open returned.
+    type Opened = (PathBuf, bool, bool, i32);
+
+    type Synced = (i32, bool, bool, bool);
+
+    /// The lock belongs to the open file description and persists until its last descriptor closes.
+    fn open_locked(path: &Path) -> Result<File> {
+        let handle = File::open(path)?;
+        handle.try_lock()?;
+        Ok(handle)
+    }
+
+    fn locked(path: &Path) -> bool {
+        let second = File::open(path).expect("open a second descriptor");
+        matches!(second.try_lock(), Err(fs::TryLockError::WouldBlock))
+    }
+
+    /// Each path that `create` opened, with whether the store directory and `store.db` stood then and the
+    /// descriptor the open returned, and each descriptor that `create` synced, with whether `store.db` and its
+    /// log stood then. The last sync flag is true when a recorded open has the synced descriptor number and a
+    /// lock attempt on its path returns `WouldBlock`.
+    fn recorded_create(dir: &Path) -> (Vec<Opened>, Vec<Synced>) {
+        let (opened, synced) = (RefCell::new(Vec::<Opened>::new()), RefCell::new(Vec::new()));
+        let open = |path: &Path| -> Result<File> {
+            let handle = open_locked(path)?;
+            let found = (dir.exists(), dir.join(FILE_NAME).exists());
+            let entry = (path.to_path_buf(), found.0, found.1, handle.as_raw_fd());
+            opened.borrow_mut().push(entry);
+            Ok(handle)
+        };
+        let sync = |handle: &File| {
+            let (file, fd) = (dir.join(FILE_NAME), handle.as_raw_fd());
+            let open = opened.borrow().iter().any(|o| o.3 == fd && locked(&o.0));
+            let entry = (fd, file.exists(), log(dir).exists(), open);
+            synced.borrow_mut().push(entry);
+            handle.sync_all()
+        };
+        drop(SqliteStore::make(dir, clock(), &open, &sync).expect("create"));
+        (opened.into_inner(), synced.into_inner())
+    }
+
+    /// SYNC-1 and SYNC-3: `create` opens the parent's handle while the store directory is absent and the
+    /// directory's handle while `store.db` is absent, and syncs the descriptors those opens returned, the
+    /// directory's first.
+    mod create_syncs_the_handles_it_opened_before_the_entries {
+        use std::os::unix::fs::symlink;
+
+        use super::{Scratch, fs, recorded_create};
+
+        #[test]
+        fn under_a_parent_directory() {
+            let mut case = super::case("create-handles");
+            let dir = case.store("store");
+            let (opened, synced) = recorded_create(&dir);
+            let parent = case.path().to_path_buf();
+            let fds = opened.iter().map(|entry| entry.3).collect::<Vec<_>>();
+            assert_eq!(
+                opened
+                    .iter()
+                    .map(|(path, dir, file, _)| (path.clone(), *dir, *file))
+                    .collect::<Vec<_>>(),
+                [(parent, false, false), (dir.clone(), true, false)],
+                "the parent opens before the directory is made, the directory before store.db is made"
+            );
+            assert_eq!(
+                synced,
+                [(fds[1], true, true, true), (fds[0], true, true, true)],
+                "each sync takes its own open's descriptor, still open, with store.db and its log standing"
+            );
+            case.remove();
+        }
+
+        /// A control on the base: `create` passes under a parent that is a link to a directory, and opens the
+        /// parent by the link's path.
+        #[test]
+        fn under_a_parent_that_links_to_a_directory() {
+            let mut case = super::case("create-linked-parent");
+            let real = case.made_dir(Scratch::CASE, "real");
+            fs::create_dir(case.dir_path(real)).expect("make the linked directory");
+            case.store_in(real, "store");
+            let link = case.path().join("link");
+            symlink(case.dir_path(real), &link).expect("link to the directory");
+            case.planted("link");
+            let (opened, _) = recorded_create(&link.join("store"));
+            assert!(
+                opened.iter().any(|entry| entry.0 == link),
+                "the link's path is among the paths opened: {opened:?}"
+            );
+            case.remove();
+        }
+    }
+
+    /// SYNC-1 and SYNC-3, a control on the base: a failed sync, a socket as the directory's handle and a
+    /// handle that cannot be opened each answer `Failed` at that sync's step, and no further sync runs.
+    #[test]
+    fn a_failed_directory_sync_stops_create() {
+        let failed = |step, code| OpenError::Failed {
+            step,
+            class: ErrorClass::Io,
+            code,
+        };
+        for (failing, step) in [DIR_SYNC, PARENT_SYNC].into_iter().enumerate() {
+            let dir = fresh("failed-create-sync");
+            let calls = RefCell::new(0);
+            let sync = |handle: &File| {
+                *calls.borrow_mut() += 1;
+                if *calls.borrow() > failing {
+                    return Err(Error::from_raw_os_error(5));
+                }
+                handle.sync_all()
+            };
+            let answer = SqliteStore::make(&dir, clock(), &|path: &Path| File::open(path), &sync);
+            assert_eq!(
+                (answer.map(drop), calls.into_inner()),
+                (Err(failed(step, 5)), failing + 1),
+                "create stops at the sync that failed and runs no further sync"
+            );
+            assert!(
+                log(&dir).exists(),
+                "the failed create closed with its log kept"
+            );
+            let reopened = SqliteStore::open(&dir, clock()).map(drop);
+            assert_eq!(reopened, Ok(()), "the layout committed ahead of the syncs");
+            remove(&dir);
+        }
+        let dir = fresh("socket-create-sync");
+        let open = |path: &Path| {
+            if path == dir {
+                Ok(socket())
+            } else {
+                File::open(path)
+            }
+        };
+        let answer = SqliteStore::make(&dir, clock(), &open, &File::sync_all).map(drop);
+        assert_eq!(
+            answer,
+            Err(failed(DIR_SYNC, 22)),
+            "a socket answers the system's own error"
+        );
+        assert!(
+            log(&dir).exists(),
+            "the failed create closed with its log kept"
+        );
+        remove(&dir);
+        for parent in [true, false] {
+            let dir = fresh("failed-create-open");
+            let failing = if parent {
+                dir.parent().expect("a parent")
+            } else {
+                &dir
+            };
+            let step = if parent { PARENT_SYNC } else { DIR_SYNC };
+            let open = |path: &Path| {
+                if path == failing {
+                    return Err(Error::from_raw_os_error(13));
+                }
+                File::open(path)
+            };
+            let syncs = RefCell::new(0);
+            let sync = |handle: &File| {
+                *syncs.borrow_mut() += 1;
+                handle.sync_all()
+            };
+            let answer = SqliteStore::make(&dir, clock(), &open, &sync).map(drop);
+            assert_eq!(
+                (answer, dir.is_dir(), syncs.into_inner()),
+                (Err(failed(step, 13)), true, usize::from(parent)),
+                "the open's class and code are answered at its sync's step, with the directory standing, \
+                 behind the directory's passed sync where the parent's open failed"
+            );
+            assert!(
+                log(&dir).exists(),
+                "the failed create closed with its log kept"
+            );
+            let reopened = SqliteStore::open(&dir, clock()).map(drop);
+            assert_eq!(reopened, Ok(()), "the layout committed ahead of the answer");
+            remove(&dir);
+        }
+    }
+
+    /// A store at the current layout with one committed record, closed cleanly, so that no log stands.
+    fn closed_store(name: &str) -> PathBuf {
+        let dir = fresh(name);
+        let store = SqliteStore::create(&dir, clock()).expect("create");
+        let put = Transaction::new().put(subject(1), Expect::Absent);
+        store.commit(put).expect("commit one record");
+        drop(store);
+        assert!(!log(&dir).exists(), "a clean close removes the log");
+        dir
+    }
+
+    fn log(dir: &Path) -> PathBuf {
+        dir.join(format!("{FILE_NAME}-wal"))
+    }
+
+    /// `open`'s body, or the constructor's body over a connection that has run no statement.
+    fn opened(
+        dir: &Path,
+        adopted: bool,
+        open: super::super::OpenDir<'_>,
+        sync: super::super::SyncDir<'_>,
+    ) -> SqliteStore {
+        let store = if adopted {
+            SqliteStore::adopt(connect(dir), clock(), layout::STEPS, open, sync)
+        } else {
+            SqliteStore::enter(dir, clock(), open, sync)
+        };
+        store.expect("the store opens")
+    }
+
+    /// SYNC-4: the log's name is absent when the store directory's handle opens and present, on the same
+    /// descriptor, when it is synced.
+    fn syncs_the_handle_it_opened_before_the_log(adopted: bool) {
+        let dir = closed_store("open-handle");
+        let (opens, syncs) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let open = |path: &Path| -> Result<File> {
+            let handle = open_locked(path)?;
+            let canonical = fs::canonicalize(path)?;
+            opens
+                .borrow_mut()
+                .push((canonical, log(&dir).exists(), handle.as_raw_fd()));
+            Ok(handle)
+        };
+        let sync = |handle: &File| {
+            syncs
+                .borrow_mut()
+                .push((handle.as_raw_fd(), log(&dir).exists(), locked(&dir)));
+            handle.sync_all()
+        };
+        let store = opened(&dir, adopted, &open, &sync);
+        let opens = opens.into_inner();
+        let canonical = fs::canonicalize(&dir).expect("the directory's canonical path");
+        let fd = opens.first().map_or(-1, |entry| entry.2);
+        assert_eq!(
+            opens,
+            [(canonical, false, fd)],
+            "the handle opens before the log"
+        );
+        assert_eq!(
+            syncs.into_inner(),
+            [(fd, true, true)],
+            "that handle, still open, is synced beside the log"
+        );
+        assert_eq!(store.fault(), None);
+        assert!(store.get(&subject(1).key()).expect("get").is_some());
+        drop(store);
+        remove(&dir);
+    }
+
+    mod open_syncs_the_handle_it_opened_before_the_log {
+        #[test]
+        fn open() {
+            super::syncs_the_handle_it_opened_before_the_log(false);
+        }
+
+        #[test]
+        fn from_connection() {
+            super::syncs_the_handle_it_opened_before_the_log(true);
+        }
+    }
+
+    /// SYNC-4: where the store directory's handle cannot be opened or its sync fails, the call returns a
+    /// handle whose fault names `DirectorySync` with the system error's class and number. The handle serves
+    /// reads, answers a commit `Unavailable` with no statement, and its drop as the last connection removes
+    /// the log, after which a new `open` commits.
+    /// `open_fails` names the failed call, the open or the sync, and `code` the system's error number it plants:
+    /// 13 for an open, 28 (no space) or 5 (an I/O error) for a sync.
+    fn quarantined(adopted: bool, open_fails: bool, code: i32) {
+        let dir = closed_store("open-fault");
+        let (opens, syncs) = (RefCell::new(0), RefCell::new(0));
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            if open_fails {
+                return Err(Error::from_raw_os_error(code));
+            }
+            File::open(path)
+        };
+        let sync = |handle: &File| {
+            *syncs.borrow_mut() += 1;
+            handle.sync_all()?;
+            if *syncs.borrow() > 1 {
+                return Ok(());
+            }
+            Err(Error::from_raw_os_error(code))
+        };
+        let store = opened(&dir, adopted, &open, &sync);
+        let fault = store.fault();
+        let (class, name) = if code == 28 {
+            (ErrorClass::Full, "full")
+        } else {
+            (ErrorClass::Io, "I/O")
+        };
+        let expected = (Phase::DirectorySync, class, code);
+        assert_eq!(
+            fault.map(|fault| (fault.phase(), fault.class(), fault.code())),
+            Some(expected),
+            "the fault names the directory sync"
+        );
+        assert_eq!(
+            fault.map(|fault| fault.to_string()),
+            Some(format!("directory sync failed: {name} error, code {code}")),
+            "the fault's text"
+        );
+        assert_eq!(
+            (opens.into_inner(), syncs.into_inner()),
+            (1, usize::from(!open_fails)),
+            "one open, and one sync where the open passed: a failed open or sync is not tried again"
+        );
+        let statements = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let traced = std::sync::Arc::clone(&statements);
+        store
+            .raw()
+            .connection
+            .as_mut()
+            .expect("a live connection")
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: rusqlite::trace::TraceEvent<'_>| {
+                    if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
+                        traced.lock().expect("the trace").push(sql.to_owned());
+                    }
+                }),
+            )
+            .expect("install the trace");
+        let put = Transaction::new().put(subject(2), Expect::Absent);
+        assert_eq!(store.commit(put), Err(CommitError::Unavailable));
+        assert!(
+            statements.lock().expect("the trace").is_empty(),
+            "the refused commit runs no statement"
+        );
+        assert!(
+            store.get(&subject(1).key()).expect("get").is_some(),
+            "reads answer"
+        );
+        assert!(
+            !statements.lock().expect("the trace").is_empty(),
+            "the trace records the read's statement on the handle's connection"
+        );
+        drop(store);
+        assert!(!log(&dir).exists(), "the handle's close removes the log");
+        let again = SqliteStore::open(&dir, clock()).expect("open again");
+        let put = Transaction::new().put(subject(2), Expect::Absent);
+        assert_eq!(again.commit(put), Ok(()), "a new open commits");
+        drop(again);
+        remove(&dir);
+    }
+
+    mod a_failed_directory_sync_at_open_gives_a_handle_that_serves_reads_and_answers_every_commit_unavailable {
+        #[test]
+        fn open_with_a_sync_that_finds_no_space() {
+            super::quarantined(false, false, 28);
+        }
+
+        #[test]
+        fn open_with_a_sync_that_meets_an_io_error() {
+            super::quarantined(false, false, 5);
+        }
+
+        #[test]
+        fn open_with_a_handle_that_cannot_be_opened() {
+            super::quarantined(false, true, 13);
+        }
+
+        #[test]
+        fn from_connection_with_a_sync_that_finds_no_space() {
+            super::quarantined(true, false, 28);
+        }
+
+        #[test]
+        fn from_connection_with_a_handle_that_cannot_be_opened() {
+            super::quarantined(true, true, 13);
+        }
+    }
+
+    /// SYNC-4: a connection that came to `from_connection` with its close checkpoint held keeps the log at the
+    /// quarantined handle's drop. A handle that `open` made then folds the log at its drop as the last
+    /// connection, and the next `open` commits.
+    #[test]
+    fn a_quarantined_handle_over_a_connection_that_holds_its_close_checkpoint_keeps_the_log() {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+        let dir = closed_store("held-checkpoint-fault");
+        let held = || {
+            let connection = connect(&dir);
+            connection
+                .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("hold the close checkpoint");
+            connection
+        };
+        let open = |path: &Path| File::open(path);
+        let seeded = SqliteStore::adopt(held(), clock(), layout::STEPS, &open, &File::sync_all)
+            .expect("the store opens");
+        let put = Transaction::new().put(subject(3), Expect::Absent);
+        assert_eq!(seeded.commit(put), Ok(()), "a record commits into the log");
+        drop(seeded);
+        let framed = || fs::metadata(log(&dir)).map(|found| found.len() > 0);
+        assert_eq!(
+            framed().ok(),
+            Some(true),
+            "the log holds the record's frames"
+        );
+        let sync = |_: &File| Err(Error::from_raw_os_error(5));
+        let store = SqliteStore::adopt(held(), clock(), layout::STEPS, &open, &sync)
+            .expect("the store opens");
+        let phase = store.fault().map(|fault| fault.phase());
+        assert_eq!(phase, Some(Phase::DirectorySync));
+        drop(store);
+        assert_eq!(
+            framed().ok(),
+            Some(true),
+            "the held close checkpoint keeps the log with its frames"
+        );
+        drop(SqliteStore::open(&dir, clock()).expect("open"));
+        assert!(
+            !log(&dir).exists(),
+            "a handle that open made folds the log at its drop"
+        );
+        let again = SqliteStore::open(&dir, clock()).expect("open again");
+        assert!(
+            again.get(&subject(3).key()).expect("get").is_some(),
+            "the folded log's record reads"
+        );
+        let put = Transaction::new().put(subject(2), Expect::Absent);
+        assert_eq!(again.commit(put), Ok(()), "a new open commits");
+        drop(again);
+        remove(&dir);
+    }
+
+    /// `from_connection` opens no handle on a parent of the connection's path that names no directory: a
+    /// regular file at the store directory's name is refused by the admission checks, with no open.
+    #[test]
+    fn from_connection_opens_no_parent_that_names_no_directory() {
+        let dir = closed_store("adopt-file-parent");
+        let away = dir.with_file_name("away");
+        let connection = connect(&dir);
+        fs::rename(&dir, &away).expect("move the store directory away");
+        File::create_new(&dir).expect("put a regular file at the directory's name");
+        let opens = RefCell::new(0);
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            File::open(path)
+        };
+        let answer = SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &File::sync_all)
+            .map(drop);
+        assert_eq!(
+            (answer, opens.into_inner()),
+            (
+                Err(OpenError::Failed {
+                    step: "read the store file's metadata",
+                    class: ErrorClass::Io,
+                    code: 20,
+                }),
+                0
+            ),
+            "the admission checks refuse the connection and no handle opens"
+        );
+        let file = dir.with_file_name("file");
+        fs::rename(&dir, &file).expect("move the regular file to its own name");
+        fs::rename(&away, &dir).expect("move the store directory back");
+        let mut cases = super::cases();
+        let case = cases.iter_mut().find(|case| case.0 == dir);
+        case.expect("the case that fresh started").1.planted("file");
+        drop(cases);
+        remove(&dir);
+    }
+
+    /// `create` opens no handle on a parent that names no directory, and answers the making's own error.
+    #[test]
+    fn create_opens_no_parent_that_names_no_directory() {
+        let mut case = case("create-file-parent");
+        let file = case.path().join("file");
+        File::create_new(&file).expect("put a regular file at the parent's name");
+        case.planted("file");
+        let opens = RefCell::new(0);
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            File::open(path)
+        };
+        let answer =
+            SqliteStore::make(&file.join("store"), clock(), &open, &File::sync_all).map(drop);
+        assert_eq!(
+            (answer, opens.into_inner()),
+            (
+                Err(OpenError::Failed {
+                    step: "make the store directory",
+                    class: ErrorClass::Io,
+                    code: 20,
+                }),
+                0
+            ),
+            "the making answers and no handle opens"
+        );
+        case.remove();
+    }
+
+    /// A failed directory sync keeps the fault that quarantined the handle first.
+    #[test]
+    fn a_failed_directory_sync_keeps_an_earlier_fault() {
+        let dir = closed_store("earlier-fault");
+        let store = SqliteStore::open(&dir, clock()).expect("open");
+        let earlier = crate::Fault::other(Phase::Commit);
+        store.raw().fault = Some(earlier);
+        let calls = RefCell::new(0);
+        let sync = |_: &File| {
+            *calls.borrow_mut() += 1;
+            Err(Error::from_raw_os_error(5))
+        };
+        let store = store.synced(File::open(&dir), &sync);
+        assert_eq!(
+            (store.fault(), calls.into_inner()),
+            (Some(earlier), 1),
+            "the sync ran and failed, and the earlier fault stays"
+        );
+        drop(store);
+        remove(&dir);
+    }
+
+    /// `open` opens the store directory's handle behind its checks by name and mode: a regular file at the
+    /// directory's path answers `NotRegularFile` and a directory with a group bit `ModeBits`, each with no open.
+    #[test]
+    fn open_takes_no_directory_handle_ahead_of_its_checks() {
+        let mut case = case("open-checks-before-handle");
+        let file = case.path().join("file");
+        File::create_new(&file).expect("put a regular file at the directory's path");
+        case.planted("file");
+        let dir = closed_store("open-mode-before-handle");
+        fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o750))
+            .expect("give the directory a group bit");
+        let opens = RefCell::new(0);
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            File::open(path)
+        };
+        let answers = (
+            SqliteStore::enter(&file, clock(), &open, &File::sync_all).map(drop),
+            SqliteStore::enter(&dir, clock(), &open, &File::sync_all).map(drop),
+        );
+        assert_eq!(
+            (answers, opens.into_inner()),
+            (
+                (Err(OpenError::NotRegularFile), Err(OpenError::ModeBits)),
+                0
+            ),
+            "each check answers ahead of the directory's open"
+        );
+        fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("restore the directory's mode");
+        case.remove();
+        remove(&dir);
     }
 }
