@@ -1,9 +1,10 @@
 # Continuations and fences at wait settlement
 Area: Simulation rig
 
-This entry replaces the step-ending and fence-attribution rules of
+This entry replaces the step-ending rules of
 `27-the-two-call-rules-judge-a-step-s-one-commit-and-a-registrat.md` and
-`28-the-oracle-after-each-change.md`. The other rules in those entries still apply.
+`28-the-oracle-after-each-change.md`. The other rules in those entries still apply, the fence rule among them:
+the oracle judges `i6_c` with the verb's lease wherever the calling slot's verb in flight is fenced.
 
 The step mark records the ending the caller requested. When a continuing step handles an event, the oracle
 requires a wait or effect for that task. A finishing step can handle its last event without creating more
