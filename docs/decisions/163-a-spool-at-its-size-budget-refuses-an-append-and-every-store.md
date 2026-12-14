@@ -17,8 +17,11 @@ the crate holds a page count against the budget or a cutoff outside a write's tr
 decided before the log's length is read, so a spool at its budget beside a full log answers `FILE_FULL` and runs
 no checkpoint statement in any mode, the frame reading included. One private variant of the crate's fault,
 `FileFull`, carries the answer: it keeps the connection and is no cause for the write path's truncating checkpoint
-and second try, which `LOG_FULL`'s variant alone starts. The call issued no position, wrote nothing and ran no
-checkpoint statement. `append` alone answers it; `ack` reads no budget and never answers it.
+and second try, which `LOG_FULL`'s variant alone starts. Where the spool stands at its budget when the call
+begins, the call issues no position, writes nothing and runs no checkpoint statement and no second try. A call
+whose first try meets a full log runs the truncating checkpoint, and its second try reads both counts again, so
+another handle's commit between the two can make that try answer `FILE_FULL` behind the checkpoint. `append`
+alone answers it; `ack` reads no budget and never answers it.
 
 **The order of `append`'s answers** is: a closed handle; the two size refusals of an arrival; a write lock not
 free within the busy timeout; damage; `EXHAUSTED`; `FILE_FULL`; a failed read of the log's metadata or header;
@@ -47,7 +50,9 @@ disk is an engine error of the write, after which the handle has failed.
 constant is 244 frames for each of the 2^20 deliveries a source can hold, the private constant `DRAIN`, 244 *
 2^20. 244 is 2 * (5 * 20 + 2) + 40: one delete in the table and one in the index, each with at most 5 pages of a
 balance at each of 20 levels and the entry's page and the leaf whose cell moves up, and 40 trunk pages of a freed
-overflow chain. The bound was read from the engine's delete and rebalance rules on a build without secure delete.
+overflow chain. The 40 trunk pages hold at a usable size equal to the page size, the size `create` lays with no
+reserve: on 512-byte pages a trunk lists 120 leaves, an overflow page holds 508 bytes, and the largest row's chain
+of at most 4,129 pages writes at most 36 trunk pages. The bound was read from the engine's delete and rebalance rules on a build without secure delete.
 It rests on two facts of the build: a freed page is written only where it becomes a trunk of the free list, unless
 secure delete is on; the workspace's bundled engine is compiled with neither `SQLITE_SECURE_DELETE` nor
 `SQLITE_FAST_SECURE_DELETE`, and the spool sets no `secure_delete` by pragma. On 512-byte pages, an acknowledgement
@@ -92,7 +97,7 @@ append with `FILE_FULL`, takes the advancing acknowledgement, keeps a free-list 
 least the planted one, and a new `open` keeps the acknowledged position. The control
 `an_acknowledgement_of_the_largest_deliveries_writes_fewer_frames_than_its_charge` leaves at most 976 frames in a
 truncated log behind one acknowledgement of four deliveries at both size bounds, on 512-byte pages; it is the
-tree's one guard of the constant 244. No case plants a file at the engine's last page with no free page, no case
+tree's one guard of the constant 244, and it reads `PRAGMA secure_delete` as 0 on its handle. No case plants a file at the engine's last page with no free page, no case
 holds a truncation back above 255,852,544 pages, and no case holds the charge to a frame.
 
 This file replaces sentences of these entries:

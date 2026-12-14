@@ -134,7 +134,6 @@ impl std::fmt::Debug for IntakeSpool {
     }
 }
 
-#[derive(Clone, Copy)]
 enum Write {
     Append,
     Ack,
@@ -777,9 +776,11 @@ impl IntakeSpool {
         let more = match kind {
             Write::Append => {
                 let more = pages.saturating_add(2 * GROWTH);
-                if more > self.frames
-                    || pages >= self.budget
-                        && pages.saturating_sub(number("PRAGMA freelist_count")?) >= self.budget
+                if more > self.frames {
+                    return Err(Fault::FileFull);
+                }
+                if pages >= self.budget
+                    && pages.saturating_sub(number("PRAGMA freelist_count")?) >= self.budget
                 {
                     return Err(Fault::FileFull);
                 }
