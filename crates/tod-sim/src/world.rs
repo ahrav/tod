@@ -296,7 +296,8 @@ impl World {
             Some(Record::SourceCursor(cursor)) => cursor.position,
             _ => Position::START,
         };
-        self.pushed_on(source) > length(position) || self.host.intake().acked(source) < position
+        let pushed = u64::try_from(self.pushed_on(source)).expect("a count of pushes fits in u64");
+        pushed > position.get() || self.host.intake().acked(source) < position
     }
 
     /// # Panics
@@ -958,6 +959,42 @@ mod tests {
             }
         }
         assert_eq!(declared.sources().len(), 2);
+    }
+
+    #[test]
+    fn a_stored_position_past_u32_max_needs_a_pump_only_with_a_stored_failure() {
+        use tod_core::port_error::{PortError, PortErrorKind};
+        use tod_core::records::IntakeFailure;
+        let world = World::new(5, START, fixture());
+        for key in ["k1", "k2", "k3"] {
+            world.push(0, arrival(key));
+        }
+        let store = world.host().record_store();
+        let key = Key::SourceCursor(source(0));
+        let row = store.get(&key).expect("a read").expect("the cursor");
+        let Record::SourceCursor(mut cursor) = row.record().clone() else {
+            panic!("a cursor under the cursor's key");
+        };
+        let far = Position::new(u64::from(u32::MAX) + 7).expect("a position");
+        cursor.position = far;
+        let held = Record::SourceCursor(cursor.clone());
+        let put = Transaction::new().put(held, Expect::Version(row.version()));
+        store.commit(put).expect("the store takes the cursor");
+        let acked = world.host().intake().ack(&source(0), far);
+        acked.expect("the source takes the acknowledgement");
+        assert!(
+            !world.needs_pump(&source(0)),
+            "three pushes against a stored position of u32::MAX + 7, acknowledged at that position"
+        );
+        let error = PortError::new(PortErrorKind::Unavailable, "a failed read");
+        cursor.last_failure = Some(IntakeFailure::new(START, error));
+        let failed = Record::SourceCursor(cursor);
+        let put = Transaction::new().put(failed, Expect::Version(row.version() + 1));
+        store.commit(put).expect("the store takes the cursor");
+        assert!(
+            world.needs_pump(&source(0)),
+            "the same cursor with a stored failure"
+        );
     }
 
     /// The stray destination's log holds the send of the dropped request and the landed write, whose operation
