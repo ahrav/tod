@@ -11,7 +11,7 @@ use tod_core::records::{CompartmentId, SchemaVersion, ScopeId, Serves, Task, Tim
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
 use tod_runner_child::Launch;
 
-use peer::{GRACE, Host, IDLE_BOUND, PACE, Part, Peer, run_id};
+use peer::{GRACE, Host, IDLE_BOUND, PACE, Part, Peer, ZOMBIE_PACES, run_id};
 
 const CASE: &str = "a_failed_start_leaves_the_id_free";
 const HELPER_LIFE: Duration = Duration::from_secs(30);
@@ -203,14 +203,20 @@ fn an_exit_ahead_of_the_tracing_stop_names_the_trace_requirement(host: &Host) {
         .set_launch(peer::launch(CASE, "report-then-exit", 0, GRACE));
     let run = run_id(13);
     let pid = host.started(run).pid;
+    let start = Instant::now();
     let failed = std::panic::catch_unwind(move || peer::await_tracing_stop(pid))
         .expect_err("the wait for a tracing stop of a peer that exits fails");
+    let waited = start.elapsed();
     let message = failed
         .downcast_ref::<String>()
         .expect("the wait's failure holds its message");
     assert!(
         message.contains("exited ahead of a tracing stop") && message.contains("PTRACE_TRACEME"),
         "the failure names the peer's exit and the trace requirement: {message}"
+    );
+    assert!(
+        waited >= PACE * ZOMBIE_PACES,
+        "the wait holds the exited peer's Z for {ZOMBIE_PACES} paces before it fails: it failed after {waited:?}"
     );
     host.checked(run, 2);
     assert_eq!(

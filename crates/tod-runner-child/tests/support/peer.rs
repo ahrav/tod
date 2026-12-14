@@ -49,6 +49,8 @@ pub const PACE: Duration = Duration::from_millis(1);
 pub const GRACE: Duration = Duration::from_millis(200);
 /// `IDLE_BOUND` idle polls at `PACE` span `HANG_GUARD`.
 pub const IDLE_BOUND: u32 = 20_000;
+/// `await_tracing_stop` tolerates up to `ZOMBIE_PACES` consecutive `Z` reads.
+pub const ZOMBIE_PACES: u32 = 200;
 pub const FLAGS: [&str; 3] = ["--exact", "--nocapture", "--test-threads=1"];
 /// `CHECKED` tells `Host::checked` that the peer's checks passed.
 pub const CHECKED: &[u8] = b"the peer's checks passed";
@@ -420,19 +422,22 @@ fn read_stat(pid: u32) -> io::Result<Option<(char, u32, u32)>> {
     Ok(Some((state, parent, group)))
 }
 
-/// `await_tracing_stop` returns on `/proc` state `t` (tracing stop). The peer needs permission to call
-/// `PTRACE_TRACEME`: when its entry reads `Z` or is gone, the wait panics and names that permission. It also panics
-/// after `IDLE_BOUND` unsuccessful checks spaced by `PACE`.
+/// `await_tracing_stop` returns when `/proc` reports `t` (tracing stop). The peer needs permission to call
+/// `PTRACE_TRACEME`: when its entry is gone, or reads `Z` at `ZOMBIE_PACES + 1` consecutive reads, the wait panics
+/// and names that permission. It also panics after `IDLE_BOUND` unsuccessful checks spaced by `PACE`.
 #[track_caller]
 pub fn await_tracing_stop(pid: u32) {
+    let mut zombie = 0;
     for _ in 0..IDLE_BOUND {
         match stat(pid) {
             Some(('t', _, _)) => return,
+            Some(('Z', _, _)) if zombie < ZOMBIE_PACES => zombie += 1,
             Some(('Z', _, _)) | None => panic!(
                 "{pid} exited ahead of a tracing stop: the traced cases need a system that grants the peer PTRACE_TRACEME, which Yama's ptrace_scope 2 or 3, a seccomp filter or an outer tracer refuses"
             ),
-            Some(_) => thread::sleep(PACE),
+            Some(_) => zombie = 0,
         }
+        thread::sleep(PACE);
     }
     panic!("{pid} reaches no tracing stop in {IDLE_BOUND} paces");
 }
