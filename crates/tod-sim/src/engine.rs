@@ -134,12 +134,17 @@ struct Core {
     crashed: BTreeSet<WorkerId>,
     taken_over: BTreeSet<TaskId>,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
+    /// The slot and task of the last observed grant: an applied commit of `claim` behind which the stored task
+    /// names the claiming slot's worker under a token above the one read before it. Episode 2 clears it ahead
+    /// of its nested claim and takes it behind that claim.
+    granted: Option<(SlotId, TaskId)>,
     stale: Option<StaleWatch>,
     last: Option<Arc<Snapshot>>,
     snapshots: u64,
     /// Applied commits, applied acknowledgements and deliveries that reached their adapter.
     effects: u64,
-    /// `effects` with pushes, store clock moves and refills.
+    /// The generation of the fault phase's idle marks: `effects` with pushes, store clock moves, refills and
+    /// role steps that acted, top-level and nested.
     changes: u64,
     /// Whether this round and the last completed round changed a record version.
     round: (bool, Option<bool>),
@@ -375,6 +380,7 @@ pub(crate) fn execute(
         crashed: BTreeSet::new(),
         taken_over: BTreeSet::new(),
         lost_send: None,
+        granted: None,
         stale: None,
         last: None,
         snapshots: 0,
@@ -472,10 +478,6 @@ impl Run {
     /// The liveness round in progress, as `begin_round` set it.
     pub(crate) fn round(&self) -> (bool, Option<bool>) {
         self.core().round
-    }
-
-    pub(crate) fn applied(&self) -> u64 {
-        self.applied.load(Ordering::Relaxed)
     }
 
     pub(crate) fn fail(&self, failure: Failure) {
@@ -606,7 +608,9 @@ impl Run {
     }
 
     /// Runs one role step of `slot`: its roles in list order, starting behind the role that acted last, up to
-    /// the first that acts. The slot's seat stays out of the slot table while the step runs.
+    /// the first that acts. The slot's seat stays out of the slot table while the step runs. A step that acted
+    /// counts as a change, with or without a port call, so every idle mark of the fault phase taken before it
+    /// is stale.
     pub(crate) fn step(&self, slot: SlotId) -> Did {
         let at = slot_index(slot);
         let mut seat = self.take(slot);
@@ -645,9 +649,12 @@ impl Run {
         for word in words {
             core.plan.land(word);
         }
-        if did == Did::Acted && core.calls[at] == calls {
-            let phase = core.phase_index();
-            core.silent[phase] = core.silent[phase].saturating_add(1);
+        if did == Did::Acted {
+            core.changed();
+            if core.calls[at] == calls {
+                let phase = core.phase_index();
+                core.silent[phase] = core.silent[phase].saturating_add(1);
+            }
         }
         drop(core);
         self.put(slot, seat);
@@ -896,11 +903,16 @@ impl Run {
         self.world.pushed_on(source).saturating_sub(acked)
     }
 
-    /// In episode 2, the engine runs the claim in `other`'s stack frame.
+    /// In episode 2, the engine runs the claim in `other`'s stack frame. The watch of row 13 starts where the
+    /// engine observed the grant: a commit of that claim behind which the stored task names `other`'s worker
+    /// under a raised token.
     fn claim_for(&self, holder: SlotId, mark: Option<&Mark>, other: SlotId, task: TaskId) {
-        let before = self.applied();
         let mut seat = self.take(other);
-        self.core().stack.push(other);
+        {
+            let mut core = self.core();
+            core.granted = None;
+            core.stack.push(other);
+        }
         let claimed = seat.ctx.call(Verb::Claim(task), None, |kernel| {
             #[cfg(test)]
             if let Some(error) = &self.hooks.ordered_claim {
@@ -922,7 +934,7 @@ impl Run {
             }
         }
         self.put(other, seat);
-        if self.applied() == before {
+        if self.core().granted.take() != Some((other, task)) {
             return;
         }
         let Some(mark) = mark else {
@@ -1270,17 +1282,30 @@ impl Engine for Run {
             Keys::Puts(puts) => puts,
             _ => &[],
         };
-        let from_intended = match verb {
-            Some(Verb::Dispatch(operation)) if faulting && call.method == Method::Commit => {
-                let sends = (*operation, OperationState::Dispatched);
+        let from_intended = match (verb, lease) {
+            (Some(Verb::Dispatch(operation)), Some(lease))
+                if faulting && call.method == Method::Commit =>
+            {
+                let sends = (*operation, lease.task, OperationState::Dispatched);
                 let proposed = call.operations.iter();
                 proposed
-                    .map(|(id, state, _)| (*id, *state))
+                    .map(|(id, task, state, _)| (*id, *task, *state))
                     .any(|put| put == sends)
                     && matches!(
                         self.world.read(&Key::Operation(*operation)),
-                        Some(Record::Operation(held)) if held.state == OperationState::Intended
+                        Some(Record::Operation(held))
+                            if held.state == OperationState::Intended && held.task == lease.task
                     )
+            }
+            _ => false,
+        };
+        let wait_absent = match verb {
+            Some(Verb::RegisterWait(wait))
+                if faulting
+                    && call.method == Method::Commit
+                    && puts.contains(&Key::Wait(*wait)) =>
+            {
+                self.world.read(&Key::Wait(*wait)).is_none()
             }
             _ => false,
         };
@@ -1329,6 +1354,7 @@ impl Engine for Run {
                     holder,
                     cancel_planned,
                     from_intended,
+                    wait_absent,
                     stack,
                     now,
                     instants: &instants,
@@ -1520,6 +1546,7 @@ impl Engine for Run {
                 core.count(witness::ROW_7);
             }
             if let Some((task, claimant, predecessor)) = &claimed {
+                core.granted = Some((slot, task.id));
                 let first = (task.fencing_token, *claimant);
                 let (_, first_worker) = *core.first_claims.entry(task.id).or_insert(first);
                 let crashed = core.crashed.contains(&first_worker);
