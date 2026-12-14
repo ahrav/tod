@@ -5296,6 +5296,16 @@ fn a_directory_without_a_usable_opening_lock_opens_one_handle_at_a_time() {
         );
         handle.ack(&name, taken).expect("ack");
         assert_eq!(handle.acked(&name), Ok(taken), "the handle acknowledges");
+        let automatic: i64 = handle
+            .lock()
+            .as_ref()
+            .expect("a live connection")
+            .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+            .expect("read the automatic checkpoint's setting");
+        assert_eq!(
+            automatic, 0,
+            "the handle's connection runs no automatic checkpoint"
+        );
     };
     let refuses = |dir: &Path, what: &str| {
         let began = std::time::Instant::now();
@@ -5551,6 +5561,89 @@ fn a_join_refuses_a_spool_file_on_another_inode_than_the_one_it_began_with() {
         "a join refuses a spool.db whose bytes are equal and whose inode is another"
     );
     drop(created);
+    case.remove();
+}
+
+#[test]
+fn a_first_open_without_a_usable_opening_lock_syncs_the_directory_once() {
+    let mut case = case("fallback-sync");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    std::fs::remove_file(dir.join(super::LOCK_FILE)).expect("remove spool.lock by name");
+    let synced = std::cell::Cell::new(0);
+    let sync = |handle: &File| {
+        synced.set(synced.get() + 1);
+        handle.sync_all()
+    };
+    let opened = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &sync)
+        .expect("open without spool.lock");
+    assert_eq!(
+        (synced.get(), opened.last(&source("idle"))),
+        (1, Ok(at(BASE))),
+        "the open syncs the directory's handle once and its handle serves"
+    );
+    drop(opened);
+    let failing = |_: &File| Err(std::io::Error::from_raw_os_error(5));
+    let refused = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &failing);
+    assert_eq!(
+        refused.map(drop),
+        Err(OpenError::Failed {
+            step: super::DIR_SYNC,
+            code: 5
+        }),
+        "a failed sync of the directory's handle refuses the open"
+    );
+    let retries = std::cell::Cell::new(0);
+    let next = IntakeSpool::enter_then(
+        &dir,
+        connect,
+        |at: &Path| File::open(at),
+        &File::sync_all,
+        |_, _| {
+            retries.set(retries.get() + 1);
+            false
+        },
+    );
+    assert_eq!(
+        (next.map(drop), retries.get()),
+        (Ok(()), 0),
+        "the refused open released the directory's lock: the next open takes it at its first try"
+    );
+    case.remove();
+}
+
+#[test]
+fn create_makes_the_lock_file_between_the_directory_handles_open_and_its_first_sync() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut case = case("lock-before-sync");
+    let dir = case.spool("spool");
+    let parent = case.path().canonicalize().expect("the parent's path");
+    let (socket, _peer) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+    let opened = std::cell::Cell::new(None);
+    let failed = IntakeSpool::make(&dir, Timestamp::from_millis(NOW), |path| {
+        if path == parent {
+            return File::open(path);
+        }
+        opened.set(Some(super::absent(&path.join(super::LOCK_FILE))));
+        Ok(File::from(std::os::fd::OwnedFd::from(socket.try_clone()?)))
+    });
+    assert_eq!(
+        (failed.map(drop), opened.get()),
+        (
+            Err(OpenError::Failed {
+                step: super::DIR_SYNC,
+                code: 22
+            }),
+            Some(true)
+        ),
+        "create opens the directory's handle while spool.lock is absent and stops at that handle's first sync"
+    );
+    let lock = std::fs::symlink_metadata(dir.join(super::LOCK_FILE))
+        .expect("spool.lock stands when the first directory sync runs");
+    assert!(
+        lock.is_file() && lock.len() == 0 && lock.permissions().mode() & 0o777 == 0o600,
+        "spool.lock is an empty regular file of mode 0600 at the first directory sync"
+    );
     case.remove();
 }
 
