@@ -2208,7 +2208,6 @@ mod directory_sync {
     use std::fs::{self, File};
     use std::io::{Error, Result};
     use std::os::fd::{AsRawFd, OwnedFd};
-    use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
 
@@ -2241,12 +2240,41 @@ mod directory_sync {
         File::from(OwnedFd::from(kept))
     }
 
+    /// A first put that the root's sync refuses: it returns `Unavailable` with `detail`, quarantines the
+    /// handle at "sync the root" with `class` and `code`, and stores nothing, its hash absent through the same
+    /// handle.
+    fn refused_first_put(
+        store: &FsBlobStore,
+        at: tod_core::records::CompartmentId,
+        bytes: &[u8],
+        detail: &str,
+        (class, code): (ErrorClass, i32),
+    ) {
+        let refused = store
+            .put(at, bytes)
+            .expect_err("the root's sync refuses the put");
+        assert_eq!(
+            (refused.kind(), refused.detail()),
+            (PortErrorKind::Unavailable, detail)
+        );
+        let fault = store.fault().expect("the refusal quarantines the handle");
+        assert_eq!(
+            (fault.step, fault.class, fault.code),
+            (ROOT_SYNC, class, code)
+        );
+        assert_eq!(
+            store.get(at, &ContentHash::of(bytes)),
+            Ok(None),
+            "the refused put stored nothing"
+        );
+    }
+
     /// A path that `create` opened, whether the directory it makes and an entry inside it stood then, and the
     /// descriptor the open returned.
     type Opened = (PathBuf, bool, bool, i32);
 
-    /// A descriptor that `create` synced, and whether `LAYOUT` and `.new-LAYOUT` stood then.
-    type Synced = (i32, bool, bool);
+    /// A descriptor that `create` synced, and whether the root, `LAYOUT` and `.new-LAYOUT` stood then.
+    type Synced = (i32, bool, bool, bool);
 
     /// Each path that `create` opened at `root`, with whether the root and the marker stood then and the
     /// descriptor the open returned, the marker standing under either name; each descriptor that `create`
@@ -2265,7 +2293,7 @@ mod directory_sync {
             let [public, private] = [MARKER, PRIVATE_MARKER].map(|name| root.join(name).exists());
             synced
                 .borrow_mut()
-                .push((handle.as_raw_fd(), public, private));
+                .push((handle.as_raw_fd(), root.is_dir(), public, private));
             handle.sync_all()
         };
         let store = FsBlobStore::make(root, Durability::Full, &open, &sync).expect("create");
@@ -2303,9 +2331,10 @@ mod directory_sync {
             );
             assert_eq!(
                 synced,
-                [(fds[0], false, false), (fds[1], true, false)],
-                "each sync takes its own open's descriptor: the parent's before any marker name stands, the \
-                 root's once the marker is published under LAYOUT and its private name is gone"
+                [(fds[0], true, false, false), (fds[1], true, true, false)],
+                "each sync takes its own open's descriptor: the parent's once the root stands and before any \
+                 marker name does, the root's once the marker is published under LAYOUT and its private name \
+                 is gone"
             );
             assert_eq!(kept, fds[1], "the store keeps the root's handle");
             dir.finish();
@@ -2411,22 +2440,8 @@ mod directory_sync {
         assert_eq!(store.put(synced, b"a"), Ok(ContentHash::of(b"a")));
         store.root_handle = Ok(socket());
         assert_eq!(store.put(synced, b"b"), Ok(ContentHash::of(b"b")));
-        let refused = store
-            .put(other, b"a")
-            .expect_err("the socket refuses the sync");
-        assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
-        let fault = store
-            .fault()
-            .expect("a failed root sync quarantines the handle");
-        assert_eq!(
-            (fault.step, fault.class, fault.code),
-            (ROOT_SYNC, ErrorClass::Io, 22)
-        );
-        assert_eq!(
-            store.get(other, &ContentHash::of(b"a")),
-            Ok(None),
-            "the refused put stored nothing"
-        );
+        let detail = "sync the root failed: I/O error, code 22";
+        refused_first_put(&store, other, b"a", detail, (ErrorClass::Io, 22));
         drop(store);
         dir.finish();
     }
@@ -2449,22 +2464,27 @@ mod directory_sync {
             store.get(at, &ContentHash::of(b"a")),
             Ok(Some(b"a".to_vec()))
         );
-        let refused = store
-            .put(at, b"b")
-            .expect_err("the first put needs the root's sync");
-        assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
-        let fault = store
-            .fault()
-            .expect("the open's fault quarantines the handle");
-        assert_eq!(
-            (fault.step, fault.class, fault.code),
-            (ROOT_SYNC, ErrorClass::Io, 13)
-        );
-        assert_eq!(
-            store.get(at, &ContentHash::of(b"b")),
-            Ok(None),
-            "the refused put stored nothing"
-        );
+        let detail = "sync the root failed: I/O error, code 13";
+        refused_first_put(&store, at, b"b", detail, (ErrorClass::Io, 13));
+        drop(store);
+        dir.finish();
+    }
+
+    /// SYNC-5: the first put syncs the very handle that `open`'s function returned: a socket returned there
+    /// answers the socket's error at "sync the root".
+    #[test]
+    fn the_first_put_syncs_the_handle_that_the_open_function_returned() {
+        let at = compartment(46);
+        let dir = fresh("returned-root-handle");
+        let root = dir.join("root");
+        made_store(&dir, &root, &[at]);
+        let creator = created(&dir, &root, Durability::Full);
+        assert_eq!(creator.put(at, b"a"), Ok(ContentHash::of(b"a")));
+        drop(creator);
+        let store = FsBlobStore::enter(&root, &|_: &Path| Ok(socket())).expect("open");
+        assert_eq!(store.fault(), None, "no fault before the first put");
+        let detail = "sync the root failed: I/O error, code 22";
+        refused_first_put(&store, at, b"b", detail, (ErrorClass::Io, 22));
         drop(store);
         dir.finish();
     }
@@ -2517,25 +2537,17 @@ mod directory_sync {
     fn replaced(durability: Durability, by_get: bool) {
         let (synced, target) = pair();
         let (dir, root, store) = moved("replaced-root", durability, by_get);
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .expect("make another root");
-        dir.remade_dir(&root);
-        let refused = store
-            .put(target, b"n")
-            .expect_err("another directory at the path");
-        assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
-        let fault = store
-            .fault()
-            .expect("the comparison quarantines the handle");
-        assert_eq!(
-            (fault.step, fault.class, fault.code),
-            (ROOT_SYNC, ErrorClass::Other, 0)
-        );
+        dir.owner_dir(&root);
+        let detail = "sync the root failed: other error, code 0";
+        refused_first_put(&store, target, b"n", detail, (ErrorClass::Other, 0));
         assert_eq!(
             store.put(synced, b"c").map_err(|error| error.kind()),
             Err(PortErrorKind::Unavailable)
+        );
+        assert_eq!(
+            store.get(synced, &ContentHash::of(b"c")),
+            Ok(None),
+            "the second refused put stored nothing"
         );
         assert_eq!(
             store.get(synced, &ContentHash::of(b"a")),
@@ -2546,11 +2558,6 @@ mod directory_sync {
             built.exists(),
             !by_get,
             "a compartment not yet open was built at the path"
-        );
-        assert_eq!(
-            store.get(target, &ContentHash::of(b"n")),
-            Ok(None),
-            "the refused put stored nothing"
         );
         drop(store);
         dir.finish();
@@ -2585,22 +2592,8 @@ mod directory_sync {
     #[test]
     fn a_put_under_a_root_moved_away_answers_the_systems_error() {
         let (dir, root, store) = moved("moved-root", Durability::NoSync, true);
-        let refused = store
-            .put(compartment(45), b"n")
-            .expect_err("no root at the path");
-        assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
-        let fault = store
-            .fault()
-            .expect("the failed lookup quarantines the handle");
-        assert_eq!(
-            (fault.step, fault.class, fault.code),
-            (ROOT_SYNC, ErrorClass::Io, 2)
-        );
-        assert_eq!(
-            store.get(compartment(45), &ContentHash::of(b"n")),
-            Ok(None),
-            "the refused put stored nothing"
-        );
+        let detail = "sync the root failed: I/O error, code 2";
+        refused_first_put(&store, compartment(45), b"n", detail, (ErrorClass::Io, 2));
         drop(store);
         assert!(!root.exists(), "no entry stands at the root's path");
         dir.finish();
@@ -2614,22 +2607,8 @@ mod directory_sync {
         let (_, target) = pair();
         let (dir, root, store) = moved("linked-root", Durability::Full, true);
         std::os::unix::fs::symlink(dir.join("away"), &root).expect("link the root's path");
-        let refused = store
-            .put(target, b"n")
-            .expect_err("a link at the root's path");
-        assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
-        let fault = store
-            .fault()
-            .expect("the comparison quarantines the handle");
-        assert_eq!(
-            (fault.step, fault.class, fault.code),
-            (ROOT_SYNC, ErrorClass::Other, 0)
-        );
-        assert_eq!(
-            store.get(target, &ContentHash::of(b"n")),
-            Ok(None),
-            "the refused put stored nothing"
-        );
+        let detail = "sync the root failed: other error, code 0";
+        refused_first_put(&store, target, b"n", detail, (ErrorClass::Other, 0));
         drop(store);
         fs::remove_file(&root).expect("remove the link by name");
         dir.finish();
@@ -2643,12 +2622,17 @@ mod directory_sync {
         let root = dir.join("root");
         made_store(&dir, &root, &[]);
         drop(created(&dir, &root, Durability::Full));
+        let private = dir.made_file(root.join("rewritten-LAYOUT"));
         let opens = RefCell::new(0);
         let open = |path: &Path| {
             *opens.borrow_mut() += 1;
             let handle = File::open(path)?;
             let nosync = "tod-blob-fs\nlayout 1\nhash blake3\ndurability nosync\n";
-            fs::write(root.join(MARKER), nosync)?;
+            let mut marker = File::create_new(&private)?;
+            std::io::Write::write_all(&mut marker, nosync.as_bytes())?;
+            marker.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+            drop(marker);
+            fs::rename(&private, root.join(MARKER))?;
             Ok(handle)
         };
         let store = FsBlobStore::enter(&root, &open).expect("open");
@@ -2666,7 +2650,7 @@ mod directory_sync {
     fn create_opens_no_parent_that_names_no_directory() {
         let dir = fresh("create-file-parent");
         let file = dir.made_file(dir.join("file"));
-        fs::write(&file, b"").expect("put a regular file at the parent's name");
+        File::create_new(&file).expect("put a regular file at the parent's name");
         let opens = RefCell::new(0);
         let open = |path: &Path| {
             *opens.borrow_mut() += 1;
@@ -2685,6 +2669,35 @@ mod directory_sync {
             (Err(failed), 0),
             "the making answers and no handle opens"
         );
+        dir.finish();
+    }
+
+    /// `open` opens the root's handle behind its checks of the root's kind and mode: a regular file at the
+    /// root's path answers `NotDirectory` and a root with a group bit `ModeBits`, each with no open.
+    #[test]
+    fn open_takes_no_root_handle_ahead_of_its_checks() {
+        let dir = fresh("root-checks-before-open");
+        let file = dir.made_file(dir.join("file"));
+        File::create_new(&file).expect("put a regular file at the root's path");
+        let root = dir.owner_dir(dir.join("root"));
+        fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o750))
+            .expect("give the root a group bit");
+        let opens = RefCell::new(0);
+        let open = |path: &Path| {
+            *opens.borrow_mut() += 1;
+            File::open(path)
+        };
+        let answers = (
+            FsBlobStore::enter(&file, &open).map(drop),
+            FsBlobStore::enter(&root, &open).map(drop),
+        );
+        assert_eq!(
+            (answers, opens.into_inner()),
+            ((Err(OpenError::NotDirectory), Err(OpenError::ModeBits)), 0),
+            "each check answers ahead of the root's open"
+        );
+        fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("restore the root's mode");
         dir.finish();
     }
 }

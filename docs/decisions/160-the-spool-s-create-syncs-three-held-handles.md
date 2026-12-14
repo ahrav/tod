@@ -24,22 +24,24 @@ errors recorded since the first, and a `create` that answers `Failed` there leav
 That `open` takes it lifts no part of the duty after a failed directory sync: the caller removes the spool only
 where that call made it, no producer has had its path and the caller has had exclusive access since, and creates
 again; a spool that a producer may have had stays. The rule that the operator removes a directory only where
-`open` rejects it holds for every other failure. The rustdoc of `create` keeps its earlier two sentences: the
-comment check refused three wordings that set the two rules apart there.
+`open` rejects it holds for every other failure. The rustdoc of `create` keeps its earlier two sentences by the
+lead's ruling for this ticket, and this file sets the two rules apart.
 On every early return of `create` the connection closes before the directory's lock is released.
 
 Where the sync of the directory's handle fails in the adopting function, the function returns the sync's error
 also where the release of the close-checkpoint hold behind it fails; before, the release's error took its place.
 The pinned engine cannot fail that release, so no case shows the change.
 
-A directory handle's sync fails where a writeback error of the directory was recorded since the handle last
-checked, its open being the first check, and reports that error once; where several were recorded between two
+On a file system whose directory sync checks the kernel's writeback error counter of the directory, as the
+local journaling file systems these claims rest on do, a directory handle's sync fails where a writeback error of
+the directory was recorded since the handle last checked, its open being the first check, and reports that error once; where several were recorded between two
 checks, it reports the latest one's code. It can also report one recorded before its open that no descriptor had
 been told of. It never reports one that another descriptor was told of before this handle opened; the engine's own
 directory sync is such a descriptor. An error recorded after the handle opened reaches this handle whatever another
 descriptor was told. The rustdoc keeps the clause in the ticket's words, "reports each writeback error of the
-directory recorded since the handle's open, once", which this paragraph narrows: the counter keeps one error
-between two checks.
+directory recorded since the handle's open, once", by the lead's ruling for this ticket; this paragraph narrows
+it: the counter keeps one error between two checks, and a file system whose sync checks no such counter can
+report less.
 The ground is the kernel's error sequence counter (https://www.kernel.org/doc/html/latest/core-api/errseq.html).
 The claims rest on a local journaling file system that honors file and directory syncs. The entries above the
 spool directory's parent are the caller's to make durable. The unit cases pass recording or failing functions to
