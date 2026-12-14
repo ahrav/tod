@@ -39,8 +39,12 @@ If a link displaced a log, preserve `spool.db` and every candidate log before ch
 can contain only uncommitted frames while the displaced log still holds acknowledged deliveries. Keep the spool closed
 unless there is evidence that `spool.db` alone, or `spool.db` together with one identified log, contains every acknowledged
 commit. Write order and a successful open do not establish this. Restore the verified log, if needed, before
-removing any other name of it. If recovery requires two logs, or the linked inode's owner is unknown, keep the
-spool closed and retain the copies.
+removing any other name of it. Each preserved `spool.db` and candidate log is copied as the linked inode is copied
+above, and the parent of each new backup directory, that of the linked inode's copy included, is synced; a verified
+log is put back at the log's name as a lone second name is below (the spool directory's handle opened first, a
+copy under a new name at mode 0600, read back and synced, renamed over the log's name, the handle synced) before
+any other name of it is removed; a failed copy, read-back or sync removes no name and keeps the spool closed. If
+recovery requires two logs, or the linked inode's owner is unknown, keep the spool closed and retain the copies.
 
 Where the linked inode is the spool's own log or index, as a copy of the directory by hard links gives, every name
 of the copy is removed. Remove a foreign file's link only if the name still refers to that file, no spool handle

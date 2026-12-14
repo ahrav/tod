@@ -61,8 +61,13 @@ If a link displaced a log, preserve the main file and every candidate log before
 can contain only uncommitted frames while the displaced log still holds acknowledged records. Keep the store closed
 unless there is evidence that the main file alone, or the main file together with one identified log, contains every
 acknowledged commit. Write order and a successful open do not establish this. Restore the verified log, if needed,
-before removing any other name of it. If recovery requires two logs, or the linked inode's owner is unknown, keep
-the store closed and retain the copies.
+before removing any other name of it. Each preserved main file and candidate log is copied as the linked inode is
+copied above, and the parent of each new backup directory, that of the linked inode's copy included, is synced; a
+verified log is put back at the log's name as a lone second name is below (the store directory's handle opened
+first, a copy under a new name at mode 0600, read back and synced, renamed over the log's name, the handle synced)
+before any other name of it is removed; a failed copy, read-back or sync removes no name and keeps the store
+closed. If recovery requires two logs, or the linked inode's owner is unknown, keep the store closed and retain the
+copies.
 
 Where the linked inode is the store's own engine file, as a copy of the directory by hard links gives, every name
 of the copy is removed. Remove a foreign file's link only if the name still refers to that file, no store handle
