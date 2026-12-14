@@ -707,6 +707,33 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_registration_sends_a_deadline_one_millisecond_past_the_first_requests() {
+        let wait = wait_row(Class::Late, 20_000, true);
+        let (rig, mut slot, plan, _) = planned(wait, 0);
+        assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
+        let view = held(&slot);
+        assert_eq!(stored_state(&slot), None);
+        let _ = slot.take_changed();
+        let now = slot.world().store_time().as_millis();
+        let mut again = BTreeSet::new();
+        let repeated = register(&mut slot, &view, 0, wait, None, Some(&mut again));
+        assert_eq!(repeated, Ok(Did::Acted));
+        assert_eq!(slot.world().store_time().as_millis(), now);
+        assert_eq!(
+            deadline_of(&slot, wait.correlation).map(Timestamp::as_millis),
+            Some(now + wait.deadline_ms + 1),
+            "the stored deadline is the one the repeated call sent"
+        );
+        assert_eq!(again, [(0, 0)].into());
+        assert_eq!(
+            slot.take_changed(),
+            [Word::Duplicate].into(),
+            "a stored deadline other than the held view's reports duplicate"
+        );
+        rig.engine.release();
+    }
+
+    #[test]
     fn a_due_timeout_offered_to_a_completed_wait_counts_row_6_in_the_fault_phase() {
         let wait = wait_row(Class::Late, 0, true);
         let (rig, mut slot, plan, task) = planned(wait, 0);
