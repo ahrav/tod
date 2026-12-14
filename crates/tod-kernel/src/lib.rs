@@ -6,12 +6,17 @@
 //! and `dispatch` commits its mark before the destination call and the outcome after it; an error in
 //! one phase keeps the commits of the phases before it. `commit_step` and `register_wait` recheck each wait
 //! their first commit stored as `Open`. If the recheck read or settling commit fails, the call answers from
-//! what its first commit stored, and the host's poll settles the wait. On `Conflict`, or where the rows a verb
-//! read changed
-//! under it, the verb plans that transaction again from fresh reads; `ATTEMPTS` counts every plan of one
-//! transaction. A failure the verb cannot store as an outcome ends it with an error. `dispatch` stores a
-//! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
-//! and `intake` returns every chunk it knows was committed.
+//! what the verb's first commit stored.
+//! On `Conflict`, or where the rows a verb read changed under it, the verb plans that transaction again from fresh reads.
+//! `ATTEMPTS` counts every plan of one transaction.
+//! A failure the verb cannot store as an outcome ends it with an error.
+//! `dispatch` stores a destination's refusal or unknown outcome and returns the stored state.
+//! `intake` stores a failed read and returns every chunk it knows was committed.
+//!
+//! `commit_step` and `register_wait` use the verb's lease to fence each recheck's settlement commit.
+//! Lease loss aborts that commit.
+//! A recheck commit that answers `Unavailable` may still have applied.
+//! `next_work` lists a due `Open` wait with the settlement a host can offer to `settle_wait`.
 //!
 //! `cancel_task` visits the named task and its descendants in parent-first order through `IndexEntry::ChildOf`.
 

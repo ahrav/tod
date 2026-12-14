@@ -113,6 +113,10 @@ impl Kernel {
     /// `owner` then reads the scope
     /// row keyed by `task.scope`: the read returns `NotFound` with that key for an absent row, and a row whose
     /// compartment differs from the task's returns `Unavailable`.
+    /// Each recheck settlement commit requires the fencing token of `lease`.
+    /// Lease loss aborts the recheck settlement commit.
+    /// Once the store acknowledges the step's own commit, `commit_step` returns `Ok(())` even if a recheck fails.
+    /// If the store returns `Unavailable` for the step's commit, `commit_step` skips the rechecks and returns that error even if the commit applied.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         self.commit(lease, &step, false)
     }
@@ -134,7 +138,7 @@ impl Kernel {
         let planned = self.attempt(|| self.plan_step(lease, step, refuse_foreign_waits));
         let opened = self.size_under(lease, planned)?;
         for wait in &opened {
-            self.look_again(wait);
+            self.look_again(lease, wait);
         }
         Ok(())
     }
@@ -352,9 +356,13 @@ impl Kernel {
 
     /// A pending event that already carries the correlation id completes the wait in the registering commit
     /// and is marked handled there, so an early completion stays observable until then. A wait this call stores
-    /// `Open` takes one further look for its completion after the commit, and the call returns the state the
-    /// look leaves. A correlation id registered by the lease's task changes nothing and returns the stored
-    /// state; one registered by another task is refused with `WrongTask`. A new wait needs a `Running` task.
+    /// `Open` takes one further look for a completion after the commit, under the fence of `lease`.
+    /// The call returns the state that look settles or finds, or `Open` where the look finds no completion or
+    /// its read or commit fails.
+    /// Under a lease that holds the task's current fencing token, a repeat by the lease's task returns the stored state.
+    /// For a repeat, `answer_under` binds the stored wait state to the task row version read by `leased`.
+    /// `register_wait` returns `WrongTask` if another task registered the same `correlation_id`.
+    /// A new wait needs a `Running` task.
     pub fn register_wait(
         &self,
         lease: &Lease,
@@ -374,7 +382,7 @@ impl Kernel {
         Ok(match self.size_under(lease, registration)? {
             Registration::Found(state) => state,
             Registration::Stored(stored) if stored.state == WaitState::Open => {
-                self.look_again(&stored)
+                self.look_again(lease, &stored)
             }
             Registration::Stored(stored) => stored.state,
         })
@@ -435,18 +443,18 @@ impl Kernel {
         Ok((wait, completion))
     }
 
-    /// The further look for a wait that its creating call stored `Open`: the id's pending events are read to
-    /// the end, and a completion the matching helper returns settles the wait as `settle_wait` does. Returns
-    /// the wait's state after the look, or `Open`, the state the creating commit stored, where the look's read
-    /// or its settling commit fails; the host's poll then settles the stored wait.
-    fn look_again(&self, wait: &Wait) -> WaitState {
+    /// When `completion_of` finds a completion, `settle_under` guards the settlement commit with the lease fence.
+    /// `look_again` returns the settlement state on success, and `Open` where `completion_of` finds no completion
+    /// or the read or the commit fails.
+    /// Lease loss aborts the settlement transaction.
+    fn look_again(&self, lease: &Lease, wait: &Wait) -> WaitState {
         let Ok(Some((event, _))) = self.completion_of(wait, Reach::ToEnd) else {
             return WaitState::Open;
         };
         let completion = Settlement::Completion(event.id);
-        match self.settle_wait(wait.correlation_id, completion) {
-            Ok(SettleOutcome::Settled) => WaitState::Completed,
-            Ok(SettleOutcome::AlreadySettled(state)) => state,
+        match self.settle_under(Some(lease), wait.correlation_id, completion) {
+            Ok((SettleOutcome::Settled, _)) => WaitState::Completed,
+            Ok((SettleOutcome::AlreadySettled(state), _)) => state,
             _ => WaitState::Open,
         }
     }
@@ -539,7 +547,7 @@ impl Kernel {
         correlation_id: CorrelationId,
         settlement: Settlement,
     ) -> Result<SettleOutcome, KernelError> {
-        self.settle_event(correlation_id, settlement)
+        self.settle_under(None, correlation_id, settlement)
             .map(|(outcome, _)| outcome)
     }
 
@@ -549,12 +557,30 @@ impl Kernel {
         correlation_id: CorrelationId,
         settlement: Settlement,
     ) -> Result<(SettleOutcome, bool), KernelError> {
+        self.settle_under(None, correlation_id, settlement)
+    }
+
+    /// With `Some(lease)`, `settle_under` adds the lease fence as the first guard of each transaction.
+    /// The fence judges the token of `lease.task` alone, so it guards the settlement of that task's waits.
+    fn settle_under(
+        &self,
+        lease: Option<&Lease>,
+        correlation_id: CorrelationId,
+        settlement: Settlement,
+    ) -> Result<(SettleOutcome, bool), KernelError> {
         self.attempt(|| {
             let Some((mut wait, version)) = self.load::<Wait>(&Key::Wait(correlation_id))? else {
                 return Ok(Plan::Done((SettleOutcome::NotRegistered, false)));
             };
             let settled = SettleOutcome::AlreadySettled(wait.state);
             let mut transaction = Transaction::new();
+            if let Some(lease) = lease {
+                debug_assert_eq!(
+                    lease.task, wait.task,
+                    "a fenced settlement names a wait of the lease's task"
+                );
+                transaction = transaction.fence(lease.task, lease.token);
+            }
             let mut bound = false;
             let to = match settlement {
                 Settlement::Completion(id) => {
