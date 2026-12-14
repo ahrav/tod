@@ -49,7 +49,8 @@ impl fmt::Display for ErrorClass {
 pub enum OpenError {
     /// `create` received an existing path.
     PathExists,
-    /// `store.db` is absent or irregular, or an engine file beside it is irregular.
+    /// `store.db` is absent or irregular, or an engine file beside it is irregular or a regular file with more
+    /// than one hard link.
     NotRegularFile,
     /// The directory, the store file or an engine file has a group or other mode bit.
     ModeBits,
@@ -140,7 +141,7 @@ impl fmt::Display for OpenError {
         match self {
             Self::PathExists => f.write_str("the store path already exists"),
             Self::NotRegularFile => {
-                f.write_str("the store file or an engine file beside it is absent or irregular")
+                f.write_str("store.db is no regular file, or an engine file is irregular or linked")
             }
             Self::ModeBits => f.write_str(
                 "the store directory, the store file or an engine file has a group or other mode bit",

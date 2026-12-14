@@ -26,7 +26,7 @@ mod tests;
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -218,7 +218,8 @@ impl SqliteStore {
     /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
     /// or another non-directory entry, or when `dir/store.db` is absent or is
     /// no regular file, or where an engine file beside it (the log, its shared-memory index, a rollback
-    /// journal) exists as no regular file. `open` returns `ModeBits` where `dir`, `store.db` or an engine file
+    /// journal) has an irregular file type or is a regular file with more than one hard link. `open` returns
+    /// `ModeBits` where `dir`, `store.db` or an engine file
     /// grants a group or other permission, and `ApplicationId { found: 0 }` where `store.db` holds 0 or 1
     /// bytes.
     ///
@@ -300,6 +301,9 @@ impl SqliteStore {
         let (mut journal, mut protected) = (false, file.permissions().mode() & 0o200 == 0);
         for suffix in ENGINE_FILES {
             if let Some(found) = regular(&dir.join(format!("{FILE_NAME}{suffix}")))? {
+                if found.nlink() > 1 {
+                    return Err(OpenError::NotRegularFile);
+                }
                 mode |= found.permissions().mode();
                 protected |= found.permissions().mode() & 0o200 == 0;
                 journal |= suffix == "-journal";

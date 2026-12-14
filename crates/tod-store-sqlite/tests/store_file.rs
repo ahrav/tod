@@ -703,6 +703,39 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
     remove(&parent);
 }
 
+/// `open` refuses a store whose log, index or journal shares its inode with a file outside the store directory,
+/// and the linked file keeps its bytes and the store directory its entries.
+#[test]
+fn open_refuses_an_engine_file_with_a_second_link() {
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-second-link",
+    );
+    let bytes = vec![0x5a_u8; 8192];
+    for (name, suffix) in [("log", "-wal"), ("index", "-shm"), ("journal", "-journal")] {
+        let dir = case.store(name);
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        let outside = case.store(&format!("{name}_outside"));
+        fs::create_dir(&outside).expect("make the linked file's directory");
+        let linked = outside.join(FILE_NAME);
+        fs::write(&linked, &bytes).expect("write the linked file");
+        fs::set_permissions(&linked, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        fs::hard_link(&linked, dir.join(format!("{FILE_NAME}{suffix}")))
+            .expect("link the engine file's name");
+        let before = listing(&dir);
+        let opened = SqliteStore::open(&dir, clock());
+        let found = fs::read(&linked).expect("read the linked file");
+        assert!(
+            found == bytes,
+            "{name}: the linked file changed, to {} bytes",
+            found.len()
+        );
+        assert_eq!(opened.expect_err(name), OpenError::NotRegularFile, "{name}");
+        assert_eq!(listing(&dir), before, "{name}");
+    }
+    case.remove();
+}
+
 #[test]
 fn a_store_file_of_0_or_1_byte_keeps_the_engine_files_beside_it() {
     let parent = fresh("tiny");
