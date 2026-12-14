@@ -1418,11 +1418,45 @@ mod burst {
             for file in [&main, &log, &inner, &outer] {
                 plant(file);
             }
+            let stores = run.path().join("stores");
+            let (records, blobs) = (stores.join("records"), stores.join("blobs"));
+            let (record, marker) = (tod_store_sqlite::FILE_NAME, "LAYOUT");
+            let rest = |dir: &Path, listed: &str| {
+                let unlisted = sorted(dir).into_iter().filter(|name| name != listed);
+                let read = |name: OsString| (fs::read(dir.join(&name)).ok(), name);
+                unlisted.map(read).collect::<Vec<_>>()
+            };
+            let before = (rest(&records, record), rest(&blobs, marker));
+            let compartment = format!("{}.db", hex(&prefix().scopes[0].to_bytes()));
+            assert!(
+                before.1.iter().any(|(bytes, name)| {
+                    *name == OsString::from(&compartment)
+                        && bytes.as_ref().is_some_and(|b| !b.is_empty())
+                }),
+                "the blob store holds compartment 0's file: {:?}",
+                sorted(&blobs)
+            );
+            assert!(records.join(record).is_file() && blobs.join(marker).is_file());
             let refused = |place: Place| {
                 let unremoved = Unremoved(place, ErrorKind::DirectoryNotEmpty);
                 Err(Error::Cleanup(unremoved))
             };
             assert_eq!(burst::remove(&filled), refused(SPOOL_DIR));
+            assert_eq!(
+                names(&spool),
+                ["unlisted"],
+                "the refused place is the spool's directory, which holds its unlisted file alone"
+            );
+            assert!(
+                !records.join(record).exists() && !blobs.join(marker).exists(),
+                "the record store's file and the blob store's marker, listed ahead of the spool's directory, \
+                 are gone"
+            );
+            assert_eq!(
+                (rest(&records, record), rest(&blobs, marker)),
+                before,
+                "every other name of the stores stands with its bytes behind the refusal at the spool"
+            );
             assert!(
                 !main.exists() && !log.exists(),
                 "the spool's file and its log are gone"
@@ -1433,6 +1467,11 @@ mod burst {
             assert_eq!(burst::remove(&filled), refused(Place::Run));
             assert!(!spool.exists(), "the empty spool directory is gone");
             assert!(planted(&outer));
+            assert_eq!(
+                names(run.path()),
+                ["unlisted"],
+                "the refused place is the run's directory, which holds its unlisted file alone"
+            );
             run.remove(&[outer], &[])
                 .expect("the run's unlisted file is removed");
             assert_eq!(burst::remove(&filled), Ok(()));
@@ -1842,6 +1881,7 @@ mod burst {
             let open = case.path().join("open");
             private(&open);
             fs::set_permissions(&open, Permissions::from_mode(0o770)).expect("the mode is set");
+            let past = aged(&open);
             let mut out = Vec::new();
             assert_eq!(
                 burst::bench_into("burst_intake", &open, &mut out),
@@ -1855,18 +1895,56 @@ mod burst {
                 names(&open).is_empty(),
                 "a refused scratch root holds a run"
             );
+            assert_eq!(
+                modified(&open),
+                past,
+                "the refused bench made and removed no name under the root"
+            );
+            assert_eq!(
+                names(case.path()),
+                ["open"],
+                "the refused bench made nothing beside the root"
+            );
+            let run = Scratch::new(&open, "run")
+                .expect("a new run directory under a root that its group can write");
             fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
-            let run = Scratch::new(&open, "run").expect("a new run directory");
             let (_, filled) =
                 burst::on_disk(run, &prefix()).expect("the prefix's take-in passes the checks");
             let run = filled.scratch();
             fs::set_permissions(&open, Permissions::from_mode(0o770)).expect("the mode is set");
             let main = run.path().join("spool").join(tod_intake_spool::FILE_NAME);
             plant(&main);
-            let refused = Error::Cleanup(Unremoved(Place::Root, ErrorKind::PermissionDenied));
-            assert_eq!(burst::remove(&filled), Err(refused));
+            let whole = tree(run.path());
+            let refused = |place| Error::Cleanup(Unremoved(place, ErrorKind::PermissionDenied));
+            assert_eq!(burst::remove(&filled), Err(refused(Place::Root)));
             assert!(planted(&main), "the spool's file keeps its bytes");
+            assert_eq!(
+                tree(run.path()),
+                whole,
+                "each name of the run stands with its mode and its bytes"
+            );
             fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
+            let stores = run.path().join("stores");
+            let places = [
+                (run.path().to_path_buf(), Place::Run),
+                (run.path().join("spool"), SPOOL_DIR),
+                (stores.join("blobs"), LAYOUT_FILE),
+                (stores, RECORD_FILE),
+            ];
+            for (dir, place) in places {
+                fs::set_permissions(&dir, Permissions::from_mode(0o770)).expect("the mode is set");
+                assert_eq!(
+                    burst::remove(&filled),
+                    Err(refused(place)),
+                    "a group can write {dir:?} alone"
+                );
+                fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("the mode is set");
+                assert_eq!(
+                    tree(run.path()),
+                    whole,
+                    "each name of the run stands after the refusal at {place:?}"
+                );
+            }
             burst::remove(&filled).expect("the run is removed by name");
             assert!(!run.path().exists(), "the run's directory is gone");
             case.remove(&[], &[open])
@@ -1936,12 +2014,14 @@ mod burst {
                 spooled(other.path()),
             ];
             let refusals = [
-                (&of_blobbed, LAYOUT_FILE),
-                (&of_run, SPOOL_DIR),
-                (&of_other, RECORD_FILE),
-                (&of_linked, Place::Run),
+                (&of_blobbed, LAYOUT_FILE, blobs(blobbed.path())),
+                (&of_run, SPOOL_DIR, run.path().join("spool")),
+                (&of_other, RECORD_FILE, other.path().join("stores")),
+                (&of_linked, Place::Run, linked.path().to_path_buf()),
             ];
-            for (filled, at) in refusals {
+            let trees = || [target.as_path(), blobbed.path(), run.path(), other.path()].map(tree);
+            let whole = trees();
+            for (filled, at, _) in &refusals {
                 let dir = filled.scratch().path();
                 let removed = burst::remove(filled);
                 for sentinel in &sentinels {
@@ -1950,34 +2030,41 @@ mod burst {
                         "{sentinel:?} keeps its bytes after {dir:?}"
                     );
                 }
-                let refused = Error::Cleanup(Unremoved(at, ErrorKind::NotADirectory));
+                let refused = Error::Cleanup(Unremoved(*at, ErrorKind::NotADirectory));
                 assert_eq!(removed, Err(refused), "{dir:?}");
+                assert_eq!(
+                    trees(),
+                    whole,
+                    "each name stands with its mode and its bytes after {dir:?}"
+                );
             }
-            let links = [
-                blobs(blobbed.path()),
-                run.path().join("spool"),
-                other.path().join("stores"),
-                linked.path().to_path_buf(),
-            ];
-            case.remove(&links, &[]).expect("the links are removed");
+            for (filled, at, link) in refusals {
+                let dir = filled.scratch().path();
+                case.remove(std::slice::from_ref(&link), &[])
+                    .expect("the link is removed");
+                assert_eq!(
+                    burst::remove(filled),
+                    Ok(()),
+                    "{at:?} stood for the link at {link:?}: with that link gone, the same value removes its \
+                     run"
+                );
+                assert!(!dir.exists(), "{dir:?} is gone");
+                for sentinel in &sentinels[..3] {
+                    assert!(
+                        planted(sentinel),
+                        "the target's {sentinel:?} keeps its bytes after the removal of {dir:?}"
+                    );
+                }
+            }
             let dirs = [
-                store(blobbed.path()),
-                blobbed.path().join("stores"),
-                blobbed.path().join("spool"),
-                blobbed.path().to_path_buf(),
-                store(run.path()),
-                run.path().join("stores"),
-                run.path().to_path_buf(),
-                other.path().join("spool"),
-                other.path().to_path_buf(),
                 store(&target),
                 blobs(&target),
                 target.join("stores"),
                 target.join("spool"),
                 target,
             ];
-            case.remove(&sentinels, &dirs)
-                .expect("the sentinels and the directories are removed");
+            case.remove(&sentinels[..3], &dirs)
+                .expect("the target's sentinels and directories are removed");
             close(&case);
         }
 
