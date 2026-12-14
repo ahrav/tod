@@ -11,8 +11,8 @@ through `fs::create_dir`, which fails where the name exists, and removes what it
 The directory's name is the given name, which holds the measure and the seed (`hot_bytes-0`, `bytes_per_event-0`)
 or the case (`mix-<case>`, and `prompt-rebuilt-exactly-on-disk-<seed>` for the acceptance case), followed by the
 process id, the time in nanoseconds since the epoch and a count that rises with each call in the process.
-`DirBuilder::create` makes it with mode 0700 and fails where the name exists, so a run never adopts a directory
-that an earlier run, a person or another process left; `new` then takes the step that `stores::create` takes for a
+`DirBuilder::create` makes it with mode 0700 and fails where the name exists, so the making adopts no directory
+that an earlier run, a person or another process left at the name; `new` then takes the step that `stores::create` takes for a
 new root: it reads the name with no link followed and requires a directory that the run's user owns, keeps a
 directory that this read shows at mode 0700 as it stands, and only for another mode (a umask that takes an owner
 bit) sets mode 0700 by path, which follows a link at the name, and reads the name again for the same device and
@@ -20,7 +20,7 @@ inode. So the directory is owner-only whatever the process's umask. The run's us
 from a source that no path can redirect: the owner that the metadata of the read end of `std::io::pipe()`
 reports, which `stores::run_user` reads ahead of the directory's making. Where the directory at the new name has
 another owner, the step returns `PermissionDenied` ahead of both branches, the one that keeps mode 0700 and the
-one that corrects, and changes no mode. So a directory that another account put at the name behind the making is
+one that corrects, and changes no mode. So a directory of another owner that stands at the name behind the making is
 refused, and so is every new directory on a filesystem that gives a new directory another owner than the
 process's user, as a FAT mount with a fixed `uid` does for a process of any other user, user 0 among them: there
 `new`, and `create` and `footprint` for a root they make, return `PermissionDenied` and leave the new directory
@@ -193,7 +193,7 @@ account's, and a scratch root whose path holds a link is refused at the link wit
 
 A removal that cannot finish fails the run with the label of the place it could not remove, and leaves it. A failed or killed
 run leaves its directory under the build's scratch root, where the build's own clean (`cargo clean`) removes it,
-and a later run meets no leftover, since its name is new. The same holds after a failing case under a mutation
+and the making of a later run meets no leftover at its name, since that name is new. The same holds after a failing case under a mutation
 run, so a red case no longer turns the cases behind it red.
 
 This replaces the words "remove their directory before and after" of decision 11 of the records-and-store
