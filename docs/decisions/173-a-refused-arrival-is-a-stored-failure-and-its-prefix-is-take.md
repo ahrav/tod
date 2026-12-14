@@ -19,11 +19,13 @@ arrival now. The rustdoc of `Kernel::intake` in `crates/tod-kernel/src/intake/mo
   stays at the source's position, so the source's later arrivals wait behind it;
 - in `11-the-reference-kernel-s-verb-bodies.md`, "`intake` commits once for each chunk and once for a failed
   read" and "`intake` stores a failed read unless the cursor holds newer evidence": `intake` also commits once
-  for a refused arrival first in a read, and stores it the way it stores a failed read; in the bullet on
-  `intake`, the storing of a failed read covers a refused arrival with the same rule on newer evidence, and an
-  error of that commit returns in place of `TooLarge` as it returns in place of `SourceUnreadable`;
-- in `171-intake-returns-every-chunk-it-knows-committed.md`, the row of the table of answers for
-  `Err(TooLarge)`, which this entry gives again below;
+  for a refused arrival first in a read, in the chunk's own plan under the cursor version that plan read, and
+  a cursor that changed since makes the chunk plan again; an error of that commit returns in place of
+  `TooLarge` as an error of a failed read's storing returns in place of `SourceUnreadable`;
+- in `171-intake-returns-every-chunk-it-knows-committed.md`, "one read, one commit and one acknowledgement a
+  chunk": a chunk whose read meets a refused arrival behind others reads again, narrowed, and a refused
+  arrival first in a read makes one commit and no acknowledgement;
+- in the same entry, the row of the table of answers for `Err(TooLarge)`, which this entry gives again below;
 - #53's gloss of `Unreadable` as a source whose "reads run and fail": `Unreadable` now also reads a source
   whose head delivery the kernel refused.
 
@@ -35,7 +37,10 @@ arrival now. The rustdoc of `Kernel::intake` in `crates/tod-kernel/src/intake/mo
    position and the last good check among them, and `intake_health` reads `Unreadable`.
 2. **R7.** The `k` arrivals that a read returns ahead of a refused one are stored, acknowledged and returned by
    the call, and the next call meets the refused arrival first. `k` counts every arrival of the read ahead of
-   the refused one: duplicates of stored keys and repeats of a key inside the read count with the new ones.
+   the refused one: duplicates of stored keys and repeats of a key inside the read count with the new ones. The
+   narrowed plan judges its arrivals again by its own store reading, which dates its events, so an arrival
+   ahead whose event fits the bound only at the earlier plan's reading is refused by the narrowed plan, which
+   narrows again or stores the refusal.
 3. **R8.** The way past a refused arrival is stated and exercised where it is enforced: an adapter refuses at
    its own door what the kernel refuses, as the spool's `append` does. Behind a refused arrival the source's
    later arrivals get no event and no acknowledgement; a read returns them and consumes nothing.
@@ -47,21 +52,26 @@ arrival that is the first of its key in the read and whose delivery lookup misse
 builds the event as the commit would store it, binds a stand-in task where the event names none, and encodes
 it; it refuses and admits at the same byte as the test it replaces.
 
-- **A refused arrival first in the read (`k` of 0).** The chunk's plan ends without a commit. It gives the
-  failure, dated by the store reading that dates the chunk's events, the cursor version from one point read
-  behind that reading, and the answer `TooLarge`. The storing of a failed read stores it as it stands, so a
-  cursor that holds newer evidence keeps it. The call then ends by the return rule of
+- **A refused arrival first in the read (`k` of 0).** The chunk's plan commits the failure on the cursor,
+  dated by the store reading that dates the chunk's events, under the cursor version the plan read ahead of
+  the source, with every other field of the cursor as read, and the call answers `TooLarge`. A cursor that
+  changed since that read, by a peer's chunk past the arrival or a peer's check or failure, makes the commit a
+  conflict, and the chunk plans again from fresh reads of the cursor and the source, within its eight plans.
+  So the refusal is stored only beside the evidence it was judged against, and an answer `TooLarge` of the
+  refused path leaves it stored. The call then ends by the return rule of
   `171-intake-returns-every-chunk-it-knows-committed.md`: `Err(TooLarge)` where it consumed nothing. The refused
-  path makes no acknowledgement. An error of the storing commit, `Contended` from its eighth plan or
+  path makes no acknowledgement. An error of that commit, `Contended` from the chunk's eighth plan or
   `Unavailable`, takes the place of `TooLarge` in a call that consumed nothing, and changes no `Ok`. Each call
   that meets the refused arrival first stores the refusal again; where the store's clock has not moved, the
-  stored record is equal and only the cursor's store version rises.
+  stored record is equal and only the cursor's store version rises. A read that returns more arrivals than its
+  bound, with a refused one at or past the bound, answers `Unavailable`, as the kernel answers a port's other
+  replies outside its contract.
 - **Arrivals ahead of a refused one (`k` of 1 or more).** The chunk narrows its read to `k` and plans again. The
   plan that narrows counts among the chunk's eight, and the width `k` holds for the later plans of the same
   chunk. The prefix commits as an ordinary chunk, with its acknowledgement. The next chunk of the call asks the
   lesser of `max` less what the call consumed and `COMMIT_BOUND`, and meets the refused arrival first. A call
-  whose `max` equals `k` reads no refused arrival, returns the `k` ids and stores no failure; the next call
-  stores it.
+  whose `max` equals `k` reads no refused arrival: it consumes the `k` deliveries, returns the new ids among
+  them and counts the others as duplicates, and stores no failure; the next call stores it.
 - **A call with `max` of 0.** A chunk that reads with a bound of 0 keeps a stored failure whose kind is
   `Refused` and whose detail is the text below, an adapter's failure of that kind and text included, and
   clears every other failure, as before. A chunk that reads with a bound of one arrival or more clears the
@@ -71,12 +81,16 @@ it; it refuses and admits at the same byte as the test it replaces.
 ## The detail text
 
 The failure's detail is `the arrival is too large to store or to bind`, one private constant of the kernel,
-public through `intake_health`; a graded case repeats the text and pins it. A stored failure with that detail
-means that the source's first delivery after `intake_health`'s `position` is the refused one. Any other
-`Refused` detail is an adapter's refused read, such as a read whose start lies past the source's end. The text
-differs from every detail that an adapter's failed read carries in the graded and sealed cases, in the
-in-memory intake and in the spool adapter, since a `Refused` failure with an equal text would stay behind a
-call with `max` of 0 where a graded line and a sealed line assert that it clears.
+public through `intake_health`; a graded case repeats the text and pins it. A stored failure with that detail,
+written by the kernel, means that the source's first delivery after `intake_health`'s `position` is the refused
+one. Any other `Refused` detail is an adapter's refused read, such as a read whose start lies past the
+source's end. `intake_health` shows no origin of a failure, so an adapter's failed read of kind `Refused` with
+the same text reads alike, and a chunk read with a bound of 0 keeps it as well. The kernel matches a stored
+failure by this kind and text, so a change of the text leaves each refusal stored before the change to be
+cleared by such a chunk. The text differs from every detail that an adapter's failed read carries in the
+graded and sealed cases, in the in-memory intake and in the spool adapter, since a `Refused` failure with an
+equal text would stay behind a call with `max` of 0 where a graded line and a sealed line assert that it
+clears.
 
 ## Why the rule for a call with `max` of 0 reads the stored kind and text
 
@@ -94,8 +108,14 @@ The way past is the adapter's door. `67-append-s-bounds-are-the-kernel-s.md` hol
 refuses a payload past 1,048,576 bytes and an arrival of more than 65,280 subjects, so no arrival the spool
 accepts is refused by the kernel; the spool's graded case `acceptance::p2::refusals_change_nothing` exercises
 both bounds. A host verb that moves a source past a refused arrival waits for an adapter that can deliver one.
-`TooLarge` of `intake` is final until the source's head delivery changes: a host that meets it goes back to
-polling `intake_health`, which reads `Unreadable` with the refusal and its time.
+`TooLarge` of `intake` is final until the source's head delivery changes, so a host that meets it goes back to
+polling `intake_health`. `intake_health` reads the stored evidence and no source: it reads `Unreadable` with
+the refusal and its time while the newer of the cursor's good check and stored failure is within
+`stale_after_ms`, and `Stale` after that, with the refusal still in `last_failure`. A call with `max` of 0
+refreshes the good check and keeps the refusal, and checks no delivery. A host learns that the head delivery
+changed from outside the kernel, or from a later `intake` with `max` of 1 or more, which reads the head again:
+it renews the refusal, clears it with a committed chunk, or stores a failed read. Each such call repeats the
+chunk's lookups, payload puts and commit.
 
 ## What else holds
 
@@ -123,10 +143,10 @@ reads:
 
 | Answer | Class | What the caller does |
 |---|---|---|
-| `Err(TooLarge)` | the source's head delivery is refused; the refusal is stored on the cursor unless the cursor holds newer evidence, and the arrivals ahead of it reached an earlier `Ok` | poll `intake_health`, which reads `Unreadable` with the refusal, until the source's head delivery changes |
+| `Err(TooLarge)` | the source's head delivery is refused, and the refusal is stored on the cursor; the arrivals ahead of it were committed by an earlier chunk, whose `Ok` returned them unless that answer was lost (a commit that answered `Unavailable` and applied, or a call killed behind its commit), and `pending_events` lists those still pending by `171-intake-returns-every-chunk-it-knows-committed.md`. A chunk commit that the store finds invalid for another cause, such as minted event ids that collide, also answers `TooLarge` and stores no refusal | read `intake_health` for the stored refusal; call `intake` with `max` of 1 or more once the source's head delivery may have changed, since `intake_health` reads no source |
 
 `Err(Contended)` and `Err(Unavailable)` of the commit that stores the refusal stand in that table's rows for
-those answers.
+those answers, and so does `Err(Unavailable)` of a read that returned more arrivals than its bound.
 
 ## What was weighed
 
@@ -138,3 +158,9 @@ those answers.
   intake port's file, which the contract froze.
 - **An acknowledgement on the refused path** waits for an adapter whose retention depends on it; none does
   today, and the next committed chunk or a call with `max` of 0 makes it.
+- **The storing of a failed read for the refusal**, with the cursor version from a point read behind the
+  judgment and the rule that a cursor with newer evidence keeps it: a peer's commit between that read and the
+  storing commit left a refusal on a cursor that a peer's chunk had moved past the refused arrival, where the
+  arrival fit the bound at the peer's earlier store reading, or left a `TooLarge` with no refusal stored behind
+  a peer's check with `max` of 0. The commit in the chunk's own plan stores the refusal beside the reads it was
+  judged from, and makes one fewer point read.

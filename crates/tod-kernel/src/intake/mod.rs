@@ -14,14 +14,15 @@ use crate::{Kernel, KernelError, Plan, unavailable};
 /// The detail of the `Refused` failure that a refused arrival leaves on its source's cursor.
 const REFUSAL: &str = "the arrival is too large to store or to bind";
 
-/// `Unread` carries the failure and the observed cursor version for `store_failure`, and the error that
-/// `intake_chunk` returns.
-type Unread = (IntakeFailure, u64, KernelError);
+enum Unread {
+    Failed(IntakeFailure, u64),
+    Refused,
+}
 
 impl Kernel {
-    /// Takes up to `max` arrivals in chunks of at most `COMMIT_BOUND`. Each chunk is one read after the stored
-    /// position, one commit of its new events with the cursor under the cursor's version, and one
-    /// acknowledgement through the stored position, so the acknowledgement follows the durable events. The call
+    /// Takes up to `max` arrivals in chunks of at most `COMMIT_BOUND`. Each chunk reads after the stored
+    /// position, commits its new events with the cursor, and acknowledges through the stored position, so the
+    /// acknowledgement follows the durable events. The call
     /// returns after a chunk that consumes no delivery or once it has consumed `max`.
     ///
     /// Once a chunk's commit has stored an event or counted a duplicate, the call returns `Ok`, also where an
@@ -52,7 +53,8 @@ impl Kernel {
     /// A committed chunk joins `outcome` ahead of its acknowledgement, so a chunk whose acknowledgement fails
     /// stays in `outcome`. If `take_chunk` reports a failure, `intake_chunk` passes the failure and the observed
     /// cursor version to `store_failure`; once that storing succeeds, `intake_chunk` returns the failure's error
-    /// before any acknowledgement.
+    /// before any acknowledgement. After the plan commits a refusal at index `0`, `intake_chunk` returns
+    /// `TooLarge`.
     fn intake_chunk(
         &self,
         source: &SourceId,
@@ -61,10 +63,11 @@ impl Kernel {
     ) -> Result<usize, KernelError> {
         let taken = match self.attempt(|| self.take_chunk(source, &mut chunk))? {
             Ok(taken) => taken,
-            Err((failure, seen, answer)) => {
+            Err(Unread::Failed(failure, seen)) => {
                 self.attempt(|| self.store_failure(source, &failure, seen))?;
-                return Err(answer);
+                return Err(KernelError::SourceUnreadable);
             }
+            Err(Unread::Refused) => return Err(KernelError::TooLarge),
         };
         let consumed = taken.stored.len() + taken.duplicates;
         outcome.stored.extend(taken.stored);
@@ -84,8 +87,8 @@ impl Kernel {
     ///
     /// `take_chunk` checks pending events with `admissible` in arrival order until the first refusal. For the
     /// first refused arrival at index `nth` of the read, when `nth > 0`, `take_chunk` sets `chunk` to `nth` and
-    /// returns `Plan::Retry` to read the prefix again. When `nth == 0`, the plan pairs a `Refused` cursor failure
-    /// with `KernelError::TooLarge`.
+    /// returns `Plan::Retry` to read the prefix again. When `nth == 0`, the plan commits a `Refused` failure on
+    /// the cursor. After that commit, `intake_chunk` returns `TooLarge`.
     fn take_chunk(
         &self,
         source: &SourceId,
@@ -98,11 +101,7 @@ impl Kernel {
             Err(reason) => {
                 let failure = IntakeFailure::new(self.now()?, reason);
                 let (_, seen) = self.fetch::<SourceCursor>(key)?;
-                return Ok(Plan::Done(Err((
-                    failure,
-                    seen,
-                    KernelError::SourceUnreadable,
-                ))));
+                return Ok(Plan::Done(Err(Unread::Failed(failure, seen))));
             }
         };
         let checked_at = self.now()?;
@@ -146,24 +145,28 @@ impl Kernel {
             event.subjects = arrival.subjects().to_vec();
             event.task = arrival.task();
             event.correlation_id = arrival.correlation_id();
-            if !admissible(&event)? {
+            let Some(record) = admissible(event) else {
+                if nth >= *chunk {
+                    return Err(KernelError::Unavailable);
+                }
                 if nth > 0 {
                     *chunk = nth;
                     return Ok(Plan::Retry);
                 }
-                let failure =
-                    IntakeFailure::new(now, PortError::new(PortErrorKind::Refused, REFUSAL));
-                let (_, observed) = self.fetch::<SourceCursor>(key)?;
-                return Ok(Plan::Done(Err((failure, observed, KernelError::TooLarge))));
-            }
-            transaction = transaction.put(Record::Event(event), Expect::Absent);
+                let refused = PortError::new(PortErrorKind::Refused, REFUSAL);
+                cursor.last_failure = Some(IntakeFailure::new(now, refused));
+                let refusal = Record::SourceCursor(cursor);
+                let put = Transaction::new().put(refusal, Expect::Version(version));
+                return Ok(Plan::Commit(put, Err(Unread::Refused)));
+            };
+            transaction = transaction.put(record, Expect::Absent);
             stored.push(id);
         }
         cursor.position = batch.position();
         cursor.checked_at = Some(checked_at);
         // A zero `chunk` preserves a stored refusal.
-        let kept = cursor.last_failure.take();
-        cursor.last_failure = kept.filter(|failure| *chunk == 0 && is_refusal(failure));
+        let kept = |failure: &IntakeFailure| *chunk == 0 && is_refusal(failure);
+        cursor.last_failure = cursor.last_failure.take().filter(kept);
         let transaction = transaction.put(Record::SourceCursor(cursor), Expect::Version(version));
         let taken = IntakeOutcome::new(stored, duplicates, batch.position());
         Ok(Plan::Commit(transaction, Ok(taken)))
@@ -263,15 +266,21 @@ impl Kernel {
     }
 }
 
-/// `true` where `event` fits `MAX_BODY_LEN` with a task bound in place of a `None` task, so the chunk's commit
-/// can store the event within the size limit, as can `register_wait`, a step's new wait, `settle_wait` and `bind`
-/// after binding a task.
-fn admissible(event: &Event) -> Result<bool, KernelError> {
-    let mut bound = event.clone();
+/// `admissible` returns `Some` only if `encode` succeeds with a task ID present. The returned record preserves
+/// the original `event.task`, including `None`.
+fn admissible(mut event: Event) -> Option<Record> {
+    let unbound = event.task.is_none();
     // Every task id encodes in 16 bytes, so this one stands for the task any binder sets.
-    let any = TaskId::mint(Timestamp::from_millis(0), 0).ok_or(KernelError::OutOfRange)?;
-    bound.task.get_or_insert(any);
-    Ok(encode(&Record::Event(bound)).is_ok())
+    let any = || TaskId::mint(Timestamp::from_millis(0), 0).expect("time 0 lies in the id range");
+    event.task.get_or_insert_with(any);
+    let mut record = Record::Event(event);
+    let fits = encode(&record).is_ok();
+    if let Record::Event(event) = &mut record
+        && unbound
+    {
+        event.task = None;
+    }
+    fits.then_some(record)
 }
 
 fn is_refusal(failure: &IntakeFailure) -> bool {

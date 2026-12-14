@@ -1612,6 +1612,12 @@ mod acceptance {
             (health.state, health.last_failure)
         }
 
+        fn cursor_version(fx: &Fx) -> u64 {
+            fx.rig
+                .row(&Key::SourceCursor(fx.rig.source.clone()))
+                .version()
+        }
+
         fn stored_under(fx: &Fx, key: &str) -> Option<Event> {
             let delivery = DeliveryId::new(fx.rig.source.clone(), DeliveryKey::new(key).unwrap());
             let row = fx.observer().event_by_delivery(&delivery).unwrap()?;
@@ -1697,12 +1703,19 @@ mod acceptance {
                 let intake = fx.rig.ports.intake();
                 let (rows, mut cursor) = split(fx, snapshot(fx.observer()));
                 let acked = intake.acked(&fx.rig.source);
+                let (version, commits) = (cursor_version(fx), fx.store.records().commits());
                 intake.push(
                     &fx.rig.source,
                     near_limit(fx, "over", correlation, past + 1),
                 );
                 let got = fx.kernel().intake(&fx.rig.source, 8);
                 assert_eq!(got, Err(KernelError::TooLarge), "{correlation:?}");
+                let stored = (cursor_version(fx), fx.store.records().commits());
+                assert_eq!(
+                    stored,
+                    (version + 1, commits + 1),
+                    "one commit of the cursor"
+                );
                 cursor.last_failure = Some(refusal(fx.observer().now().unwrap()));
                 assert_eq!(
                     split(fx, snapshot(fx.observer())),
@@ -1718,6 +1731,12 @@ mod acceptance {
                 assert_eq!(health(fx), refused, "the refusal reads Unreadable");
                 let none = IntakeOutcome::new(vec![], 0, cursor.position);
                 assert_eq!(fx.kernel().intake(&fx.rig.source, 0), Ok(none));
+                let checked = (cursor_version(fx), fx.store.records().commits());
+                assert_eq!(
+                    checked,
+                    (version + 2, commits + 2),
+                    "one commit of the check"
+                );
                 cursor.checked_at = Some(fx.observer().now().unwrap());
                 let checked = split(fx, snapshot(fx.observer())).1;
                 assert_eq!(checked, cursor, "a good check beside the refusal");
@@ -1740,12 +1759,15 @@ mod acceptance {
             let last = intake.push(source, arrival(&keys[1]));
             let delivered = intake.delivered_through(source, last);
             assert_eq!(delivered.len(), 3, "the source holds three deliveries");
+            let commits = fx.store.records().commits();
             let got = fx.kernel().intake(source, 8);
             let Some(stored) = stored_under(fx, &keys[0]) else {
                 panic!("the arrival ahead is stored, got {got:?}");
             };
             let id = stored.id;
             assert_eq!(got, Ok(IntakeOutcome::new(vec![id], 0, ahead)));
+            let prefix = fx.store.records().commits();
+            assert_eq!(prefix, commits + 2, "the prefix and the refusal");
             assert_eq!(
                 intake.acked(source),
                 ahead,
@@ -1757,11 +1779,17 @@ mod acceptance {
             cursor.last_failure = Some(refusal(at));
             let (after, held) = split(fx, snapshot(fx.observer()));
             assert_eq!(held, cursor, "the cursor holds the refusal");
-            let other = |row: &&Versioned| row.record().key() != Key::Event(id);
-            let others: Vec<Versioned> = after.iter().filter(other).cloned().collect();
+            let others = without(after.clone(), &Key::Event(id));
             assert_eq!(others, rows, "the arrival ahead is the one record more");
+            let version = cursor_version(fx);
             let got = fx.kernel().intake(source, 8);
             assert_eq!(got, Err(KernelError::TooLarge), "the refused arrival");
+            let stored = (cursor_version(fx), fx.store.records().commits());
+            assert_eq!(
+                stored,
+                (version + 1, prefix + 1),
+                "the refusal stored again"
+            );
             let unchanged = split(fx, snapshot(fx.observer()));
             assert_eq!(unchanged, (after, cursor), "no event more");
             assert_eq!(intake.acked(source), ahead, "acknowledged no further");
