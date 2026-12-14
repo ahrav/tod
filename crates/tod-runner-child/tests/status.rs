@@ -119,7 +119,7 @@ fn chosen(mut args: impl Iterator<Item = String>) -> (bool, Vec<Case>) {
             "--format" | "--test-threads" | "--color" | "--logfile" | "--shuffle-seed" | "-Z" => {
                 drop(args.next());
             }
-            flag if flag.starts_with('-') => (),
+            flag if flag.len() > 1 && flag.starts_with('-') => (),
             _ => named.push(arg),
         }
     }
@@ -286,6 +286,13 @@ fn two_filters_select_each_case_that_matches_either() {
         (false, Vec::new()),
         "--list behind -- is a filter that matches no case, so the call is a run of no case"
     );
+    for (args, list) in [(&["-"][..], false), (&["--list", "-"], true)] {
+        assert_eq!(
+            names(args),
+            (list, Vec::new()),
+            "a lone - is a positional filter, which matches no case, so a list ({list}) and a run alike select no name"
+        );
+    }
     let mut list = Command::new(std::env::current_exe().expect("the test binary's path"));
     list.args(["--list", "--format", "terse", "--exact", IDLES, EXITS]);
     let listed = peer::silence::bounded(&mut list, peer::silence::LIFE)
