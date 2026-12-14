@@ -1626,6 +1626,69 @@ mod acceptance {
             }
         }
 
+        /// At the frame limit of `MAX_FRAME_BODY_LEN - 4` output bytes, the runner receives a refused answer as
+        /// `Model` and the run ends as `ModelRefused`. One byte past the limit, the runner receives `Invalid`
+        /// and the run ends as `AnswerFailed`. At both lengths the model receives one call, the trace preserves
+        /// its whole output, the hold settles at the answer's cost, and the task stays `Running` under its lease.
+        #[test]
+        fn model_refused_answer_past_the_frame_ends_answer_failed() {
+            for extra in [0, 1] {
+                let mut world = World::new();
+                world.model = Arc::new(FullAnswer(world.model.clone()));
+                let returned = world.keep_answers();
+                let len = MAX_FRAME_BODY_LEN - 4 + extra;
+                let (mut hand, task) = model_hand(&world, len.try_into().unwrap());
+                let stand_in = world.rig.ports.model_access();
+                stand_in.shape_next(AnswerShape {
+                    stop: Some(StopReason::Refused),
+                    ..AnswerShape::default()
+                });
+                let lease = world.rig.task(task).0;
+                let did = hand.did();
+                let answer = returned.one();
+                assert_eq!(answer.stop, StopReason::Refused, "the shaped answer");
+                assert_eq!(answer.output.len(), len, "the wrapper's output length");
+                let (ended, reply) = if extra == 0 {
+                    let carried = RunReply::Model(answer.output.clone());
+                    (EndCause::ModelRefused, carried)
+                } else {
+                    let invalid = RunReply::Refused(RunRefusal::Invalid);
+                    (EndCause::AnswerFailed, invalid)
+                };
+                assert_eq!(
+                    did,
+                    PassKind::Ended(ended),
+                    "the end of a run whose refused answer holds {len} bytes"
+                );
+                assert_eq!(
+                    hand.reply(1),
+                    Some(reply),
+                    "the reply the runner accepted for a refused answer of {len} bytes"
+                );
+                let log = hand.log();
+                let answered = log
+                    .iter()
+                    .position(|e| matches!(e, RunEvent::Answered(1, _)));
+                let stopped = log.iter().position(|e| *e == RunEvent::Stopped);
+                assert!(answered < stopped, "the reply precedes the stop");
+                assert_eq!(hand.stops(), 1, "one stop");
+                assert_eq!(stand_in.calls().len(), 1, "the refused call was sent once");
+                let outputs = payloads(&world, task, TraceLabel::Output);
+                assert_eq!(
+                    outputs,
+                    [answer.output],
+                    "the stored output holds the bytes the wrapper returned, whole"
+                );
+                let spend = world.spend().unwrap();
+                assert!(spend.holds.is_empty(), "the call's hold is settled");
+                assert_eq!(spend.settled, answer.cost, "at the answer's cost");
+                let stored = world.rig.task(task).0;
+                assert_eq!(stored.state, TaskState::Running, "the task stays running");
+                assert_eq!(stored.fencing_token, lease.fencing_token, "under its lease");
+                assert_eq!(stored.lease_holder, lease.lease_holder, "under its holder");
+            }
+        }
+
         /// The relay sums the stored bodies of the context's task, operations and waits against the frame
         /// bound. The relay returns a too-large response when the wake context exceeds the frame bound.
         #[test]

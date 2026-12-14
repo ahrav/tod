@@ -322,13 +322,18 @@ fn model(
         .map_err(Refused::ByRelay)?;
     match outcome {
         Ok(ModelOutcome::Answered { output, stop, .. }) => {
-            if stop == StopReason::Refused {
-                *then = Some(EndCause::ModelRefused);
-            }
             // At the frame limit, postcard uses one tag byte and a three-byte length for Model(Vec<u8>).
             const MAX_MODEL_BYTES: usize = MAX_FRAME_BODY_LEN - 4;
             const { assert!(MAX_MODEL_BYTES >= 1 << 14 && MAX_MODEL_BYTES < 1 << 21) };
-            Ok(if output.len() <= MAX_MODEL_BYTES {
+            let fits = output.len() <= MAX_MODEL_BYTES;
+            if stop == StopReason::Refused {
+                *then = Some(if fits {
+                    EndCause::ModelRefused
+                } else {
+                    EndCause::AnswerFailed
+                });
+            }
+            Ok(if fits {
                 RunReply::Model(output)
             } else {
                 RunReply::Refused(RunRefusal::Invalid)
