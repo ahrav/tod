@@ -5233,6 +5233,263 @@ fn full_vacuum_relocation() {
     case.remove();
 }
 
+/// Past `ACK_CUTOFF` pages a file with auto-vacuum takes the derived charge 44,739,243 + 8 * (f + (n + 1) * 8,192)
+/// for an acknowledgement of n deliveries, with f the free-list count under full vacuum and 0 under incremental
+/// vacuum. Both files retain free pages, so `f = 0` under incremental vacuum distinguishes the charge from the
+/// actual free-list count.
+#[test]
+fn a_large_auto_vacuum_file_reserves_the_derived_charge_above_its_floor() {
+    use std::os::unix::fs::FileExt;
+    const FLOOR: u64 = 255_852_544;
+    const FENCED: u64 = 3_222;
+    const LIMIT: u64 = 3_412;
+    let cutoff = u64::from(ACK_CUTOFF);
+    assert_eq!(derived(0, FENCED), 255_961_771);
+    assert!(derived(0, LIMIT - 1) <= cutoff && cutoff < derived(0, LIMIT));
+    let log_full = Err(tod_core::port_error::PortError::new(
+        PortErrorKind::Unavailable,
+        super::LOG_FULL,
+    ));
+    let large = |key: &str| {
+        let key = DeliveryKey::new(key).expect("a valid key");
+        let kind = EventKind::new("failure-bundle").expect("a valid kind");
+        Arrival::new(key, kind, Vec::new(), vec![7; 60_000])
+    };
+    let (fenced, wide, limit) = (source("fenced"), source("wide"), source("limit"));
+    let filler = source("filler");
+    for mode in ["FULL", "INCREMENTAL"] {
+        let mut case = case("derived-charge");
+        let dir = unlaid(&mut case);
+        let path = dir.join(FILE_NAME);
+        let db = connect(&path).expect("connect");
+        db.execute_batch("PRAGMA page_size = 512; PRAGMA auto_vacuum = INCREMENTAL")
+            .expect("set the file format");
+        let base = BASE.try_into().unwrap();
+        drop(IntakeSpool::lay(db, &dir, base, &File::sync_all, None, None).expect("lay"));
+        let sparse = grow(&path, ACK_CUTOFF + 1);
+        let mut handle = IntakeSpool::open(&dir).expect("open");
+        (handle.budget, handle.frames) = (u64::MAX, u64::MAX);
+        handle
+            .lock()
+            .as_ref()
+            .expect("a live connection")
+            .execute_batch("PRAGMA synchronous = OFF")
+            .expect("turn the sync of the plant's appends off");
+        for (name, count) in [(&fenced, FENCED), (&wide, LIMIT), (&limit, LIMIT)] {
+            for _ in 0..count {
+                handle.append(name, &arrival("a")).expect("append");
+            }
+            assert_eq!(handle.last(name), Ok(at(BASE + count)));
+        }
+        let freed = handle.append(&filler, &large("x")).expect("append");
+        handle.append(&filler, &large("y")).expect("append");
+        assert_eq!(handle.ack(&filler, freed), Ok(()));
+        let free = pragma(&handle, "freelist_count");
+        assert!(free >= 100, "the release left {free} free pages at rest");
+        drop(handle);
+        if mode == "FULL" {
+            sparse
+                .0
+                .write_all_at(&[0; 4], 64)
+                .expect("set the header's vacuum mode to full");
+        }
+        let mut handle = IntakeSpool::open(&dir).expect("open");
+        let (vacuum, counted) = if mode == "FULL" { (1, free) } else { (2, 0) };
+        assert_eq!(
+            (
+                pragma(&handle, "auto_vacuum"),
+                pragma(&handle, "freelist_count"),
+                log_frames(&path, 512).unwrap_or(0)
+            ),
+            (vacuum, free, 0),
+            "{mode}: the vacuum mode and the free pages at rest, beside an empty log"
+        );
+        let (charge, pages) = (derived(counted, FENCED), pragma(&handle, "page_count"));
+        assert!(
+            FLOOR < charge && charge < pages,
+            "{mode}: the derived charge {charge} stands above its floor and under the {pages} pages"
+        );
+        handle.frames = charge + 8_192 - 1;
+        assert_eq!(
+            handle.ack(&fenced, at(BASE + FENCED)),
+            log_full,
+            "{mode}: one frame under the derived charge of {FENCED} deliveries beside {counted} counted free pages"
+        );
+        assert_eq!(
+            (handle.acked(&fenced), pragma(&handle, "freelist_count")),
+            (Ok(at(BASE)), free),
+            "{mode}: the refused acknowledgement moved no position and no page"
+        );
+        handle.frames = charge + 8_192;
+        assert_eq!(
+            handle.ack(&fenced, at(BASE + FENCED)),
+            Ok(()),
+            "{mode}: at the derived charge of {FENCED} deliveries beside {counted} counted free pages"
+        );
+        assert_eq!(handle.acked(&fenced), Ok(at(BASE + FENCED)));
+        drop(handle);
+        let handle = IntakeSpool::open(&dir).expect("open");
+        assert_eq!(
+            (handle.frames, log_frames(&path, 512).unwrap_or(0)),
+            (super::MAX_FRAMES, 0),
+            "{mode}: the handle's own frame bound beside an empty log"
+        );
+        assert_eq!(
+            handle.ack(&limit, at(BASE + LIMIT)),
+            log_full,
+            "{mode}: one acknowledgement of {LIMIT} deliveries beside an empty log"
+        );
+        assert_eq!(
+            (handle.acked(&limit), log_frames(&path, 512).unwrap_or(0)),
+            (Ok(at(BASE)), 0),
+            "{mode}: the refusal moved no position and wrote no frame"
+        );
+        assert_eq!(
+            handle.ack(&limit, at(BASE + LIMIT - 1)),
+            Ok(()),
+            "{mode}: one acknowledgement of one delivery fewer than {LIMIT}"
+        );
+        drop(handle);
+        let mut handle = IntakeSpool::open(&dir).expect("open");
+        let pages = pragma(&handle, "page_count");
+        assert!(
+            cutoff < pages && pages < derived(0, LIMIT),
+            "{mode}: the derived charge of {LIMIT} deliveries stands above the {pages} pages, past the cutoff"
+        );
+        handle.frames = pages + 8_192 - 1;
+        assert_eq!(
+            handle.ack(&wide, at(BASE + LIMIT)),
+            log_full,
+            "{mode}: one frame under the page count's charge, which caps the derived charge of {LIMIT} deliveries"
+        );
+        assert_eq!(handle.acked(&wide), Ok(at(BASE)));
+        handle.frames = pages + 8_192;
+        assert_eq!(
+            handle.ack(&wide, at(BASE + LIMIT)),
+            Ok(()),
+            "{mode}: at the page count's charge, which caps the derived charge of {LIMIT} deliveries"
+        );
+        drop(handle);
+        let handle = IntakeSpool::open(&dir).expect("open");
+        assert_eq!(
+            (
+                handle.acked(&fenced),
+                handle.acked(&wide),
+                handle.acked(&limit)
+            ),
+            (
+                Ok(at(BASE + FENCED)),
+                Ok(at(BASE + LIMIT)),
+                Ok(at(BASE + LIMIT - 1))
+            ),
+            "{mode}: the three cursors stand behind a new open"
+        );
+        assert_eq!(
+            handle.read(&limit, Position::START, 4).unwrap().arrivals(),
+            [arrival("a")],
+            "{mode}: the delivery past the acknowledged ones reads"
+        );
+        assert_eq!(
+            handle.read(&filler, Position::START, 4).unwrap().arrivals(),
+            [large("y")],
+            "{mode}: the large delivery behind the freed pages reads back"
+        );
+        drop((handle, sparse));
+        case.remove();
+    }
+    planted_free_list_limit();
+}
+
+fn derived(free: u64, covered: u64) -> u64 {
+    44_739_243 + 8 * (free + (covered + 1) * 8_192)
+}
+
+fn planted_free_list_limit() {
+    use std::os::unix::fs::FileExt;
+    const LAST: u32 = 27_940_518;
+    let cutoff = u64::from(ACK_CUTOFF);
+    assert!(derived(u64::from(LAST), 1) <= cutoff && cutoff < derived(u64::from(LAST) + 1, 1));
+    let fault = tod_core::port_error::PortError::new;
+    let rows = [
+        (
+            "FULL",
+            LAST + 1,
+            Err(fault(PortErrorKind::Unavailable, super::LOG_FULL)),
+            Ok(at(BASE)),
+        ),
+        (
+            "FULL",
+            LAST,
+            Err(fault(
+                PortErrorKind::OutcomeUnknown,
+                "commit the write failed with code 11",
+            )),
+            Err(fault(
+                PortErrorKind::Unavailable,
+                "the spool handle closed after an engine error",
+            )),
+        ),
+        ("INCREMENTAL", LAST + 1, Ok(()), Ok(at(BASE + 1))),
+    ];
+    for (mode, planted, answer, cursor) in rows {
+        let mut case = case("free-list-limit");
+        let dir = unlaid(&mut case);
+        let path = dir.join(FILE_NAME);
+        let db = connect(&path).expect("connect");
+        db.execute_batch(&format!(
+            "PRAGMA page_size = 512; PRAGMA auto_vacuum = {mode}"
+        ))
+        .expect("set the file format");
+        let base = BASE.try_into().unwrap();
+        let handle = IntakeSpool::lay(db, &dir, base, &File::sync_all, None, None).expect("lay");
+        let name = source("producer");
+        let position = handle.append(&name, &arrival("a")).expect("append");
+        drop(handle);
+        let sparse = grow(&path, ACK_CUTOFF + 1);
+        sparse
+            .0
+            .write_all_at(&planted.to_be_bytes(), 36)
+            .expect("write the header's free-list count");
+        let handle = IntakeSpool::open(&dir).expect("open");
+        assert_eq!(
+            (
+                pragma(&handle, "auto_vacuum"),
+                pragma(&handle, "page_count"),
+                pragma(&handle, "freelist_count"),
+                handle.frames,
+                log_frames(&path, 512).unwrap_or(0)
+            ),
+            (
+                if mode == "FULL" { 1 } else { 2 },
+                cutoff + 1,
+                u64::from(planted),
+                super::MAX_FRAMES,
+                0
+            ),
+            "{mode}: the engine reads the planted counts, beside the handle's own frame bound and an empty log"
+        );
+        assert_eq!(
+            handle.ack(&name, position),
+            answer,
+            "{mode}: an acknowledgement of one delivery beside a free-list count of {planted}"
+        );
+        assert_eq!(
+            handle.acked(&name),
+            cursor,
+            "{mode}: the handle and its cursor behind the answer beside a free-list count of {planted}"
+        );
+        if planted > LAST && mode == "FULL" {
+            assert_eq!(
+                log_frames(&path, 512).unwrap_or(0),
+                0,
+                "{mode}: the refused acknowledgement wrote no frame"
+            );
+        }
+        drop((handle, sparse));
+        case.remove();
+    }
+}
+
 #[test]
 fn an_acknowledgement_runs_its_added_statements_only_above_the_constant() {
     let rows = [
