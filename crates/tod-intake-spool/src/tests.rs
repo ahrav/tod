@@ -4694,6 +4694,20 @@ fn a_checkpoint_beside_a_reader_behind_the_log_copies_nothing() {
         Ok(at(BASE + 3)),
         "the handle answers its next call"
     );
+    let batch = handle.read(&name, Position::START, 4).expect("read");
+    assert_eq!(
+        (batch.arrivals(), handle.acked(&name)),
+        (
+            &[arrival("a"), arrival("b"), arrival("c")][..],
+            Ok(at(BASE))
+        ),
+        "the handle reads every delivery beside the uncopied log"
+    );
+    assert_eq!(
+        statements.counts(),
+        [1, 1, 0],
+        "a call that commits nothing runs no reading and no checkpoint"
+    );
     drop(reader);
     handle.append(&name, &arrival("d")).expect("append");
     assert_eq!(
@@ -5018,6 +5032,33 @@ fn the_threshold_checkpoint_runs_behind_the_next_commit_that_finds_the_threshold
         copied == 0 && 0 < frames_after && frames_after < below,
         "that commit starts the log again: its own frames, all uncopied and fewer than the threshold"
     );
+    let live = u64::try_from(frames_after).expect("a count");
+    for (threshold, counts, what) in [
+        (
+            live + 1,
+            [4, 1, 0],
+            "a reading one frame below the threshold runs no checkpoint",
+        ),
+        (
+            live,
+            [5, 2, 0],
+            "a reading of exactly the threshold's frames runs the checkpoint",
+        ),
+    ] {
+        handle.threshold = threshold;
+        let mut kept = handle.lock();
+        handle
+            .copy(kept.as_mut().expect("a live connection"))
+            .expect("read the log");
+        drop(kept);
+        assert_eq!(statements.counts(), counts, "{what}");
+    }
+    let (log, copied) = frames(&dir);
+    assert_eq!(
+        (log, copied),
+        (frames_after, frames_after),
+        "the checkpoint at the exact threshold copies every frame"
+    );
     let automatic: i64 = handle
         .lock()
         .as_ref()
@@ -5329,6 +5370,29 @@ fn a_directory_without_a_usable_opening_lock_opens_one_handle_at_a_time() {
         );
         case.remove();
     };
+    let nested = || {
+        let mut case = case("lock-directory");
+        let (dir, created) = spool(&mut case);
+        let old = seed(&created);
+        drop(created);
+        let lock = dir.join(super::LOCK_FILE);
+        std::fs::remove_file(&lock).expect("remove spool.lock by name");
+        std::fs::create_dir(&lock).expect("put a directory at the name");
+        let before = kinds(&dir);
+        let first = IntakeSpool::open(&dir).expect("open beside a directory at the name");
+        reads(&first, old);
+        serves(&first, &[arrival("old"), arrival("a")]);
+        refuses(&dir, "a second open beside it");
+        drop(first);
+        drop(IntakeSpool::open(&dir).expect("a second open once the first closed"));
+        assert_eq!(
+            kinds(&dir),
+            before,
+            "the directory's entries stand as they were"
+        );
+        std::fs::remove_dir(&lock).expect("remove the case's directory at the name");
+        case.remove();
+    };
     let after = || {
         let mut case = case("lock-removed-after");
         let (dir, created) = spool(&mut case);
@@ -5390,6 +5454,7 @@ fn a_directory_without_a_usable_opening_lock_opens_one_handle_at_a_time() {
         let rows = [
             scope.spawn(removed),
             scope.spawn(linked),
+            scope.spawn(nested),
             scope.spawn(after),
             scope.spawn(logged),
         ];
@@ -5397,6 +5462,131 @@ fn a_directory_without_a_usable_opening_lock_opens_one_handle_at_a_time() {
             row.join().expect("a row passes");
         }
     });
+}
+
+#[test]
+fn a_join_beside_a_shared_holder_with_no_log_opens_no_connection() {
+    let mut case = case("join-no-log");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    assert!(super::absent(&log), "a clean close removes the log");
+    let held = File::open(&dir).expect("open the spool directory");
+    held.lock_shared()
+        .expect("hold the lock that live handles hold");
+    let connections = std::cell::Cell::new(0);
+    let counting = |at: &Path| {
+        connections.set(connections.get() + 1);
+        connect(at)
+    };
+    let mut retries = 0;
+    let refused = IntakeSpool::enter_then(
+        &dir,
+        counting,
+        |at: &Path| File::open(at),
+        &File::sync_all,
+        |_, _| {
+            retries += 1;
+            false
+        },
+    );
+    assert_eq!(
+        (refused.map(drop), retries, connections.get()),
+        (
+            Err(OpenError::Failed {
+                step: super::LIVE,
+                code: 0
+            }),
+            1,
+            0
+        ),
+        "a join that finds no log answers the live lock's step at its first declined retry, with no kept connection"
+    );
+    assert!(super::absent(&log), "the declined join makes no log");
+    drop(held);
+    let opened = IntakeSpool::open(&dir).expect("open once the holder has left");
+    assert_eq!(
+        opened.last(&source("idle")),
+        Ok(at(BASE)),
+        "the spool serves"
+    );
+    drop(opened);
+    case.remove();
+}
+
+#[test]
+fn a_join_refuses_a_spool_file_on_another_inode_than_the_one_it_began_with() {
+    let mut case = case("join-replaced-inode");
+    let (dir, created) = spool(&mut case);
+    created
+        .append(&source("producer"), &arrival("a"))
+        .expect("append");
+    let path = dir.join(FILE_NAME);
+    let copy = case.file(super::sidecar(&path, "-copy"));
+    let replaced = std::cell::Cell::new(false);
+    let replace = |at: &Path| {
+        if !replaced.replace(true) {
+            std::fs::copy(&path, &copy).expect("copy spool.db");
+            std::fs::rename(&copy, &path).expect("put the copy at the file's name");
+        }
+        connect(at)
+    };
+    let refused = IntakeSpool::enter_then(
+        &dir,
+        replace,
+        |at: &Path| File::open(at),
+        &File::sync_all,
+        |_, _| false,
+    );
+    assert!(
+        replaced.get(),
+        "the copy took the file's name inside the join's connect"
+    );
+    assert_eq!(
+        refused.map(drop),
+        Err(OpenError::Failed {
+            step: super::CHECK,
+            code: 0
+        }),
+        "a join refuses a spool.db whose bytes are equal and whose inode is another"
+    );
+    drop(created);
+    case.remove();
+}
+
+#[test]
+fn create_answers_the_step_of_a_file_it_cannot_make() {
+    for (name, step) in [
+        (super::LOCK_FILE, "create the spool's lock file"),
+        (FILE_NAME, "create the spool file"),
+    ] {
+        let mut case = case("making-refused");
+        let dir = case.spool("spool");
+        let parent = case.path().canonicalize().expect("the parent's path");
+        let planted = std::cell::Cell::new(false);
+        let failed = IntakeSpool::make(&dir, Timestamp::from_millis(NOW), |path| {
+            if path != parent {
+                std::fs::write(path.join(name), b"planted").expect("put an entry at the name");
+                planted.set(true);
+            }
+            File::open(path)
+        });
+        assert!(
+            planted.get(),
+            "the entry stood at the name before create made its files"
+        );
+        assert_eq!(
+            failed.map(drop),
+            Err(OpenError::Failed { step, code: 17 }),
+            "create answers the making of {name} with the system's code for an existing entry"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(name)).expect("read the entry"),
+            b"planted",
+            "create leaves the entry it met at {name}"
+        );
+        case.remove();
+    }
 }
 
 /// A failed sync of the directory handle refuses `open`, first handle or joiner, at its first call: a sync
