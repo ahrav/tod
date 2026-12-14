@@ -46,6 +46,7 @@ pub const PAGE_BOUND: usize = TRANSACTION_BOUND;
 pub trait RecordStore: Send + Sync {
     /// The layout guarantees it can represent record versions from 1 through this inclusive bound. A wrapper
     /// can forward the underlying store's bound or guarantee a smaller range. Zero denotes an empty range.
+    /// An adapter must report its exact maximum version.
     fn max_version(&self) -> u64;
 
     /// Readings of `now` on one handle form a nondecreasing sequence.
