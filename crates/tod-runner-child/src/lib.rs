@@ -231,6 +231,15 @@ mod tests {
         !own.gone() && !roles::exited(own.pid())
     }
 
+    struct ClockAndRefusal(u32);
+
+    impl Drop for ClockAndRefusal {
+        fn drop(&mut self) {
+            child::set_clock(self.0, None);
+            child::refuse_kill(self.0, false);
+        }
+    }
+
     #[track_caller]
     fn begun(run: &Run, what: &str) -> Traced {
         for _ in 0..roles::BOUND {
@@ -686,6 +695,7 @@ mod tests {
         let run = runner.run(id).expect("the accepted run");
         let pid = run.pid().expect("the run holds its child");
         let own = Identity::of(pid);
+        let seams = ClockAndRefusal(pid);
         let failed = child::fail_reads(pid);
         child::refuse_kill(pid, true);
         child::set_clock(pid, Some(Instant::now()));
@@ -754,7 +764,7 @@ mod tests {
             (1, 0),
             "no later call sends a signal to the collected child's id, though the system now permits the kill"
         );
-        drop(failed);
+        drop((failed, seams));
 
         runner.set_launch(roles::lingering(Duration::ZERO));
         let id = run_id(2);
@@ -765,6 +775,7 @@ mod tests {
         let run = runner.run(id).expect("the accepted run");
         let pid = run.pid().expect("the run holds its child");
         let own = Identity::of(pid);
+        let seams = ClockAndRefusal(pid);
         let failed = child::fail_reads(pid);
         child::refuse_kill(pid, true);
         for (calls, later) in ["stop", "poll"].into_iter().enumerate() {
@@ -803,6 +814,6 @@ mod tests {
             ((2, 1), None),
             "the run's one signal went out behind the lifted refusal, and the wait of the standard library collected the child"
         );
-        drop(failed);
+        drop((failed, seams));
     }
 }
