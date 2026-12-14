@@ -474,6 +474,10 @@ mod acceptance {
             "acceptance::p3::a_finish_commits_beside_a_third_commit_that_read_a_moved_row";
         const UNCOUNTED: &str =
             "acceptance::p3::a_finish_commits_beside_an_uncounted_result_disputed_behind_its_walk";
+        const EACH_WAIT: &str =
+            "acceptance::p3::a_park_over_the_bound_repeats_the_lookup_of_each_new_wait";
+        const PAST_PAGE: &str =
+            "acceptance::p3::a_step_over_the_bound_finds_a_completion_past_a_page_again";
 
         /// `Taken` pairs each stored event's ID with the correlation ID of its arrival at the hook's intake.
         type Taken = Arc<Mutex<Vec<(EventId, CorrelationId)>>>;
@@ -2407,6 +2411,86 @@ mod acceptance {
             assert_eq!((left.status, left.task), unbound, "the listed completion");
             let behind = || fx.kernel().commit_step(&lease, step.clone());
             fx.refused(KernelError::WrongTask, behind);
+        }
+
+        #[test]
+        fn a_park_over_the_bound_repeats_the_lookup_of_each_new_wait() {
+            let (n, mut stream) = seeded(EACH_WAIT);
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let correlations: Vec<_> = (0..63).map(|_| fx.rig.correlation()).collect();
+            let late = stream.index(61) + 1;
+            let completion = arrival(&format!("late-{n}")).with_correlation_id(correlations[late]);
+            fx.rig.ports.intake().push(&fx.rig.source, completion);
+            let (kernel, probe, hooked) = fx.probed(false);
+            let (peer, _) = fx.worker();
+            let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
+            let (handed, source) = (handoff.clone(), fx.rig.source.clone());
+            hooked.after_get(Key::Wait(correlations[late + 1]), move || {
+                let taken = peer.intake(&source, 8).map(|outcome| outcome.stored.len());
+                assert_eq!(taken, Ok(1), "the peer takes the completion in");
+                handed.hand(&observer);
+            });
+            let waits = correlations.iter().map(|&id| wait_on(id, DEADLINE));
+            let park = Step::new(vec![], waits.collect(), vec![], StepEnd::Park);
+            let call = || kernel.commit_step(&lease, park.clone());
+            fx.refused_after_hook(&hooked, &handoff, KernelError::IllegalTransition, call);
+            assert_eq!(
+                hooked.ran().after_get,
+                1,
+                "the completion of wait {late} arrived at the plan's read of the next wait's key"
+            );
+            assert_eq!(
+                probe.log().correlation_reads,
+                63 + (late + 1) + 63,
+                "63 lookups in each plan, and under the size check one for each wait through wait {late}"
+            );
+            let attempts = hooked.commit_attempts();
+            assert_eq!(attempts, vec![], "no plan reaches a commit");
+        }
+
+        #[test]
+        fn a_step_over_the_bound_finds_a_completion_past_a_page_again() {
+            let (n, _) = seeded(PAST_PAGE);
+            let fx = Fx::new(n);
+            let (lease, other) = (fx.task(Serves::Goal), fx.task(Serves::Goal));
+            let correlation = fx.rig.correlation();
+            let page = PageLimit::MAX.get();
+            let ahead: Vec<_> = (0..page)
+                .map(|index| {
+                    fx.event(
+                        &format!("bound-{index}"),
+                        Some(other.task),
+                        Some(correlation),
+                    )
+                })
+                .collect();
+            let mut completion = fx.rig.event(ahead[0]);
+            let later = Timestamp::from_millis(START + 1_000);
+            completion.id = EventId::mint(later, fx.rig.draw()).unwrap();
+            let key = DeliveryKey::new(&format!("past-the-page-{n}")).unwrap();
+            completion.delivery_id = DeliveryId::new(fx.rig.source.clone(), key);
+            completion.task = None;
+            let listed = completion.id;
+            assert!(
+                ahead.iter().all(|&id| id < listed),
+                "a full page sorts first"
+            );
+            fx.rig.put(Record::Event(completion));
+            let mut handled = bound_events(&fx, lease.task, 61);
+            handled.push(listed);
+            let waits = vec![wait_on(correlation, DEADLINE)];
+            let step = Step::new(handled, waits, vec![], StepEnd::Continue);
+            let (kernel, probe, hooked) = fx.probed(false);
+            let call = || kernel.commit_step(&lease, step.clone());
+            fx.refused_through(&hooked, KernelError::TooLarge, call);
+            assert_eq!(
+                probe.log().correlation_reads,
+                8,
+                "the plan's lookup and the size check's each walk two pages twice"
+            );
+            let attempts = hooked.commit_attempts();
+            assert_eq!(attempts, vec![], "the call ends before any commit attempt");
         }
 
         /// A peer rewrites one handled event, its value unchanged, after each plan reads it. Each size check
