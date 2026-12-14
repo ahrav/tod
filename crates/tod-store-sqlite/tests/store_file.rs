@@ -713,19 +713,36 @@ fn open_refuses_an_engine_file_with_a_second_link() {
     );
     fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
     let rows = [
-        ("log", "-wal", 0o600, 8192, None),
-        ("index", "-shm", 0o600, 8192, None),
-        ("journal", "-journal", 0o600, 8192, None),
-        ("grouped_log", "-wal", 0o640, 8192, None),
-        ("empty_index", "-shm", 0o600, 0, None),
-        ("log_beside_an_index", "-wal", 0o600, 8192, Some("-shm")),
-        ("index_beside_a_log", "-shm", 0o600, 8192, Some("-wal")),
+        ("log", "-wal", 0o600, 0o600, 8192, None),
+        ("index", "-shm", 0o600, 0o600, 8192, None),
+        ("journal", "-journal", 0o600, 0o600, 8192, None),
+        ("grouped_log", "-wal", 0o600, 0o640, 8192, None),
+        ("grouped_store", "-wal", 0o640, 0o600, 8192, None),
+        ("empty_log", "-wal", 0o600, 0o600, 0, None),
+        ("empty_index", "-shm", 0o600, 0o600, 0, None),
+        ("empty_journal", "-journal", 0o600, 0o600, 0, None),
+        (
+            "log_beside_an_index",
+            "-wal",
+            0o600,
+            0o600,
+            8192,
+            Some("-shm"),
+        ),
+        (
+            "index_beside_a_log",
+            "-shm",
+            0o600,
+            0o600,
+            8192,
+            Some("-wal"),
+        ),
     ];
-    for (name, suffix, mode, length, beside) in rows {
+    for (name, suffix, store_mode, mode, length, beside) in rows {
         let bytes = vec![0x5a_u8; length];
         let dir = case.store(name);
         drop(SqliteStore::create(&dir, clock()).expect("create"));
-        fs::set_permissions(dir.join(FILE_NAME), fs::Permissions::from_mode(mode))
+        fs::set_permissions(dir.join(FILE_NAME), fs::Permissions::from_mode(store_mode))
             .expect("set the store file's mode");
         if let Some(beside) = beside {
             let single = dir.join(format!("{FILE_NAME}{beside}"));

@@ -3983,9 +3983,9 @@ fn open_refuses_a_log_that_is_no_regular_file_at_once() {
 
 /// `open` refuses a spool whose log or index shares its inode with a file outside the spool's directory as
 /// `Failed { step: LOG, code: 0 }` before opening a directory handle or connection. The refusal keeps the linked
-/// file's bytes and each entry's name and bytes in the spool's directory. When the rollback journal shares its
-/// inode with such a file, `open` returns `Failed { step: "find the spool file without a rollback journal",
-/// code: 0 }`.
+/// file's bytes and each entry's name and bytes in the spool's directory. If the rollback journal has two hard
+/// links, or if a rollback journal with one hard link accompanies a log or index with two, `open` returns
+/// `Failed { step: "find the spool file without a rollback journal", code: 0 }`.
 #[test]
 fn open_refuses_a_log_or_an_index_with_a_second_link() {
     let listing = |dir: &Path| {
@@ -4012,6 +4012,8 @@ fn open_refuses_a_log_or_an_index_with_a_second_link() {
         ("index_beside_a_log", "-shm", 8192, Some("-wal"), log),
         ("log_beside_an_index", "-wal", 8192, Some("-shm"), log),
         ("journal", "-journal", 8192, None, journal),
+        ("journal_and_log", "-wal", 8192, Some("-journal"), journal),
+        ("journal_and_index", "-shm", 8192, Some("-journal"), journal),
     ];
     for (name, suffix, length, beside, step) in rows {
         let bytes = vec![0x5a_u8; length];
@@ -4121,7 +4123,7 @@ fn sound_passes_an_index_of_another_kind_with_two_names() {
     case.remove();
 }
 
-/// `open` refuses a log or an index that gains its second link inside the call, as `Failed { step: LOG, code: 0 }`.
+/// If a callback gives the log or index a second hard link, `open` returns `Failed { step: LOG, code: 0 }`.
 /// If the directory-handle callback creates the link, `open` returns the error before opening the kept
 /// connection. If the connection callback creates it, `open` returns the error after that one connection opens.
 /// The linked file keeps its bytes.
