@@ -2387,6 +2387,7 @@ mod conformance {
             a_stopped_run_refuses_every_answer();
             an_exit_logs_one_end_and_runs_keep_their_order();
             a_panicking_factory_or_peer_leaves_its_run_idle();
+            a_call_for_another_task_is_refused_in_each_state_of_a_run();
 
             fn peer(script: SuiteScript) -> Box<dyn ScriptedPeer> {
                 match script {
@@ -3019,6 +3020,80 @@ mod conformance {
                         RunEvent::Ended(RunEnd::Stopped),
                     ],
                     "one delivery, one stop and one end"
+                );
+            }
+
+            fn a_call_for_another_task_is_refused_in_each_state_of_a_run() {
+                type Call<'a> = (&'a str, &'a dyn Fn() -> Result<(), PortError>);
+                let (runner, replies) = recording(1);
+                let run = run_id(27);
+                let (reply, late) = (
+                    RunReply::Correlation(run_id(28)),
+                    RunReply::Correlation(run_id(29)),
+                );
+                let twin =
+                    TaskId::mint(Timestamp::from_millis(6), 1).expect("a time inside the id range");
+                let refused_for_another = |state: &str| {
+                    for another in [task(2), twin] {
+                        let calls: [Call; 4] = [
+                            ("poll", &|| runner.0.poll(run, another).map(drop)),
+                            ("answer", &|| runner.0.answer(run, another, 1, late.clone())),
+                            ("stop", &|| runner.0.stop(run, another)),
+                            ("submit", &|| runner.submit(run, another).map(drop)),
+                        ];
+                        let log = runner.log(run);
+                        for (call, make) in calls {
+                            assert_eq!(
+                                make().map_err(|error| error.kind()),
+                                Err(PortErrorKind::Refused),
+                                "a {call} for another task of a run that {state} is Refused"
+                            );
+                            assert_eq!(
+                                runner.log(run),
+                                log,
+                                "the refused {call} leaves the log of a run that {state} as it was"
+                            );
+                        }
+                    }
+                };
+                assert_eq!(
+                    runner.submit(run, task(1)),
+                    Ok(Submitted::New),
+                    "a fresh id"
+                );
+                refused_for_another("asks ahead of its first hand-over");
+                assert_eq!(
+                    runner
+                        .answer(run, 1, late.clone())
+                        .map_err(|error| error.kind()),
+                    Err(PortErrorKind::Refused),
+                    "no poll for the run's task handed request 1 over"
+                );
+                assert_eq!(runner.poll(run), Ok(first_request()), "the first hand-over");
+                assert_eq!(runner.answer(run, 1, reply.clone()), Ok(()), "answer 1");
+                let idle = "lives with no request";
+                assert_eq!(runner.poll(run), Ok(RunPoll::Idle), "the run {idle}");
+                refused_for_another(idle);
+                assert_eq!(runner.poll(run), Ok(RunPoll::Idle), "the run lives on");
+                assert_eq!(runner.stop(run), Ok(()), "stop on the live run is Ok");
+                let stopped = RunPoll::Ended(RunEnd::Stopped);
+                assert_eq!(runner.poll(run), Ok(stopped.clone()), "the run stopped");
+                refused_for_another("ended as Stopped");
+                assert_eq!(runner.poll(run), Ok(stopped), "the first cause stays");
+                assert_eq!(
+                    received(&replies),
+                    vec![reply.clone()],
+                    "the peer received the one reply of the run's task"
+                );
+                assert_eq!(
+                    runner.log(run),
+                    vec![
+                        RunEvent::Asked(1),
+                        RunEvent::Answered(1, reply),
+                        RunEvent::Stopped,
+                        RunEvent::Ended(RunEnd::Stopped),
+                    ],
+                    "one hand-over, one delivery, one stop and one end"
                 );
             }
         }

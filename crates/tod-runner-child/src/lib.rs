@@ -212,6 +212,14 @@ mod tests {
         TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range")
     }
 
+    /// The refusal checks vary one `TaskId` component at a time to catch a runner that matches on time or draw
+    /// alone.
+    fn others() -> [TaskId; 2] {
+        [(5, 2), (6, 1)].map(|(millis, draw)| {
+            TaskId::mint(Timestamp::from_millis(millis), draw).expect("a time inside the id range")
+        })
+    }
+
     /// While `call` runs, each start of a reaper thread on the calling thread fails.
     fn refusing<T>(call: impl FnOnce() -> T) -> T {
         reaper::REFUSED.with(|refused| refused.set(true));
@@ -599,8 +607,6 @@ mod tests {
         );
         assert!(standing(pid), "the child runs on through the refused kills");
         child::refuse_kill(pid, false);
-        let another =
-            TaskId::mint(Timestamp::from_millis(5), 2).expect("a time inside the id range");
         let refused = |what: &str, made: Result<(), PortError>| {
             assert!(
                 matches!(&made, Err(error) if error.kind() == PortErrorKind::Refused),
@@ -616,18 +622,20 @@ mod tests {
                 "{what} for another task leaves the child standing"
             );
         };
-        let polled = call(&runner, "a poll for another task", move |runner| {
-            runner.poll(id, another).map(drop)
-        });
-        refused("a poll", polled);
-        let answered = call(&runner, "an answer for another task", move |runner| {
-            runner.answer(id, another, 1, RunReply::Stepped)
-        });
-        refused("an answer", answered);
-        let stopped = call(&runner, "a stop for another task", move |runner| {
-            runner.stop(id, another)
-        });
-        refused("a stop", stopped);
+        for another in others() {
+            let polled = call(&runner, "a poll for another task", move |runner| {
+                runner.poll(id, another).map(drop)
+            });
+            refused("a poll", polled);
+            let answered = call(&runner, "an answer for another task", move |runner| {
+                runner.answer(id, another, 1, RunReply::Stepped)
+            });
+            refused("an answer", answered);
+            let stopped = call(&runner, "a stop for another task", move |runner| {
+                runner.stop(id, another)
+            });
+            refused("a stop", stopped);
+        }
         let polled = call(&runner, "the poll", move |runner| runner.poll(id, task()));
         assert_eq!(
             polled,
@@ -696,5 +704,120 @@ mod tests {
             Ok(RunPoll::Ended(RunEnd::Broken)),
             "the first cause stays through the refused and the retried stop"
         );
+    }
+
+    #[test]
+    fn a_live_child_with_no_request_refuses_each_call_for_another_task() {
+        let runner = Arc::new(ChildRunner::new(roles::lingering(GRACE)));
+        let id = run_id(3);
+        let submitted = call(&runner, "the submit", move |runner| {
+            runner.submit(id, task())
+        });
+        assert_eq!(submitted, Ok(Submitted::New));
+        let run = runner.run(id, task()).expect("the accepted run");
+        let pid = run.pid().expect("the run holds its child");
+        type Made = Box<dyn FnOnce(&ChildRunner) -> Result<(), PortError> + Send>;
+        for another in others() {
+            let calls: [(&str, Made); 4] = [
+                (
+                    "a submit",
+                    Box::new(move |runner| runner.submit(id, another).map(drop)),
+                ),
+                (
+                    "a poll",
+                    Box::new(move |runner| runner.poll(id, another).map(drop)),
+                ),
+                (
+                    "an answer",
+                    Box::new(move |runner| runner.answer(id, another, 1, RunReply::Stepped)),
+                ),
+                ("a stop", Box::new(move |runner| runner.stop(id, another))),
+            ];
+            for (what, made) in calls {
+                let made = call(&runner, what, made);
+                assert!(
+                    matches!(&made, Err(error) if error.kind() == PortErrorKind::Refused),
+                    "{what} for another task of a live run with no request is Refused: {made:?}"
+                );
+                assert_eq!(
+                    run.trace().len(),
+                    0,
+                    "{what} for another task makes no end attempt"
+                );
+                assert!(
+                    standing(pid),
+                    "{what} for another task leaves the child standing"
+                );
+            }
+        }
+        let polled = call(&runner, "the poll", move |runner| runner.poll(id, task()));
+        assert_eq!(
+            polled,
+            Ok(RunPoll::Idle),
+            "the run lives on with no request for its own task"
+        );
+        let stopped = call(&runner, "the stop", move |runner| runner.stop(id, task()));
+        assert_eq!(stopped, Ok(()), "stop on the live run is Ok");
+        assert!(roles::gone(pid), "the stop reaps the child");
+    }
+
+    #[test]
+    fn a_poll_for_another_task_hands_over_no_request_of_a_live_child() {
+        let runner = Arc::new(ChildRunner::new(roles::lingering(GRACE)));
+        let (first, second) = (run_id(4), run_id(5));
+        let (witness, writer) = std::io::pipe().expect("a witness pipe");
+        runner.set_launch(roles::asking(&writer, GRACE));
+        let submitted = call(&runner, "the first run's submit", move |runner| {
+            runner.submit(first, task())
+        });
+        assert_eq!(submitted, Ok(Submitted::New));
+        let first_pid = runner
+            .run(first, task())
+            .expect("the accepted run")
+            .pid()
+            .expect("the run holds its child");
+        let (_, second_pid, second_witness) = asking_run(&runner, second);
+        let [another, _] = others();
+        let refused = |made: &Result<(), PortError>| matches!(made, Err(error) if error.kind() == PortErrorKind::Refused);
+        for _ in 0..8 {
+            let polled = call(&runner, "a poll for another task", move |runner| {
+                runner.poll(first, another).map(drop)
+            });
+            assert!(
+                refused(&polled),
+                "a poll for another task is Refused: {polled:?}"
+            );
+            let answered = call(&runner, "an answer ahead of a hand-over", move |runner| {
+                runner.answer(first, task(), 1, RunReply::Stepped)
+            });
+            assert!(
+                refused(&answered),
+                "the refused poll handed over no request, so the run's own answer under number 1 is Refused: {answered:?}"
+            );
+            thread::sleep(PACE);
+        }
+        let mut polls = 0;
+        let asked = loop {
+            match call(&runner, "a poll", move |runner| runner.poll(first, task())) {
+                Ok(RunPoll::Idle) => thread::sleep(PACE),
+                polled => break polled,
+            }
+            polls += 1;
+            assert!(polls < roles::BOUND, "the child's request arrives");
+        };
+        assert_eq!(
+            asked,
+            Ok(RunPoll::Asked {
+                seq: 1,
+                request: roles::request(),
+            }),
+            "the poll for the run's task hands request 1 over"
+        );
+        for (id, pid) in [(first, first_pid), (second, second_pid)] {
+            let stopped = call(&runner, "the stop", move |runner| runner.stop(id, task()));
+            assert_eq!(stopped, Ok(()), "stop on the live run is Ok");
+            assert!(roles::gone(pid), "the stop reaps the child");
+        }
+        drop((witness, second_witness));
     }
 }

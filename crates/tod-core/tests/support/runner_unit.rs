@@ -353,6 +353,47 @@ fn stop_during_a_move(draw: u128, after_stop: PeerMove) {
     );
 }
 
+#[test]
+fn a_call_for_another_task_inside_a_runs_factory_is_refused() {
+    let run = id(9, 4);
+    let [owner, another] = tasks();
+    let runner = Arc::new(InMemoryRunner::default());
+    let made = Arc::new(Mutex::new(Vec::new()));
+    let (weak, calls) = (Arc::downgrade(&runner), Arc::clone(&made));
+    runner.on_submit(Box::new(move |_| {
+        let runner = weak.upgrade().expect("the test holds the runner");
+        let reply = RunReply::Correlation(id(9, 0x22));
+        let kinds = [
+            runner.submit(run, another).map(drop),
+            runner.poll(run, another).map(drop),
+            runner.answer(run, another, 1, reply),
+            runner.stop(run, another),
+        ]
+        .map(|made| made.map_err(|error| error.kind()));
+        calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(kinds);
+        Box::new(Quiet)
+    }));
+    assert_eq!(
+        runner.submit(run, owner),
+        Ok(Submitted::New),
+        "a fresh id is new"
+    );
+    assert_eq!(
+        *made.lock().unwrap_or_else(PoisonError::into_inner),
+        [Err(PortErrorKind::Refused); 4],
+        "inside the run's factory, `submit`, `poll`, `answer` and `stop` for another task are Refused"
+    );
+    assert_eq!(
+        runner.poll(run, owner),
+        Ok(RunPoll::Idle),
+        "the run lives on for its own task"
+    );
+    assert_eq!(runner.log(run), Vec::new(), "the refused calls log nothing");
+}
+
 struct StopsThenPanics {
     runner: Weak<InMemoryRunner>,
     run: CorrelationId,
