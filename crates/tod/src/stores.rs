@@ -495,6 +495,26 @@ mod tests {
             "the refusal precedes the change of mode"
         );
         fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
+        for target in [&other, &aside] {
+            let mut calls = 0;
+            let swapped = restore_private(&masked, case.uid, |dir, _| {
+                calls += 1;
+                fs::rename(dir, &aside)?;
+                symlink(target, dir)
+            });
+            assert_eq!(
+                swapped.err().map(|error| error.kind()),
+                Some(ErrorKind::NotADirectory),
+                "{target:?}: a link planted behind the first read fails the second read"
+            );
+            assert_eq!(
+                (calls, mode(&other), mode(&aside)),
+                (1, 0o750, 0o600),
+                "{target:?}: the link's target and the directory moved aside keep their modes"
+            );
+            fs::remove_file(&masked).expect("the link is removed");
+            fs::rename(&aside, &masked).expect("the directory moves back");
+        }
         let mut calls = 0;
         let changed = restore_private(&masked, case.uid, |dir, mode| {
             calls += 1;

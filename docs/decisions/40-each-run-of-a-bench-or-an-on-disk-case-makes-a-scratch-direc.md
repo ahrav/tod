@@ -43,8 +43,12 @@ for a directory of mode 0700 it requires no call of that change and the other di
 for a directory of mode 0600 one call that ends at mode 0700. The unit case
 `stores::tests::a_correction_beneath_a_group_writable_parent_changes_no_mode` passes the step the same change of
 mode for a directory of mode 0600 beneath a parent of mode 0770: it requires the other directory's mode 0750
-unchanged, `PermissionDenied`, no call of the change and the directory still at mode 0600, and then, with the
-parent at mode 0700, one call that ends at mode 0700. The unit case
+unchanged, `PermissionDenied`, no call of the change and the directory still at mode 0600. Then, with the
+parent at mode 0700, where the chain passes, it passes a change that moves the directory aside and plants a link at
+its name and changes no mode, once with the link to the other directory and once to the directory moved aside: it
+requires `NotADirectory`, the failed second read, one call, and both modes unchanged; and last one call of the
+plain change that ends at mode 0700. That leg holds the second read alone: a change by path that ran behind the
+planted link would follow it, the limit stated above. The unit case
 `stores::tests::a_new_directory_of_another_user_than_the_runs_is_refused` passes the step another user's id as the
 run's user, planted since the worker makes no directory that another user owns, with the same change that moves
 the directory aside and plants a link: for a directory of mode 0700 and for one of mode 0600 it requires
