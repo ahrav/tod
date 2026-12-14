@@ -129,8 +129,9 @@ fn effect_request(
     effect: EffectRequest,
     turn: &mut Turn,
 ) -> Result<RunReply, Refused> {
+    let (task, _) = verb(kernel.leased(lease))?;
     let id = verb(kernel.request_effect(lease, effect))?;
-    let Some((operation, _)) = verb(kernel.stored_operation(id))? else {
+    let Some((operation, _)) = verb(kernel.stored_operation(&task, id))? else {
         return Err(Refused::ByRelay(RunRefusal::OutcomeUnknown));
     };
     match operation.state {
