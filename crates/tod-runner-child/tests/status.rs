@@ -21,6 +21,7 @@ const ECHILD: i32 = 10;
 const SILENT: &str = "the_cases_write_nothing_on_standard_output";
 const EXITS: &str = "a_child_that_exits_by_itself_reads_as_exited_and_stays_waitable";
 const IDLES: &str = "a_child_that_idles_through_a_grace_reads_as_running";
+const SKIP: &str = "--skip=";
 
 type Case = (&'static str, fn());
 
@@ -100,6 +101,8 @@ fn chosen(mut args: impl Iterator<Item = String>) -> (bool, Vec<Case>) {
             "--exact" => exact = true,
             "--ignored" => ignored = true,
             "--skip" => skipped.extend(args.next()),
+            "--" => named.extend(args.by_ref()),
+            skip if skip.starts_with(SKIP) => skipped.push(skip[SKIP.len()..].to_owned()),
             "--format" | "--test-threads" | "--color" | "--logfile" | "--shuffle-seed" | "-Z" => {
                 drop(args.next());
             }
@@ -216,11 +219,46 @@ fn two_filters_select_each_case_that_matches_either() {
             "a --skip filter takes out a case that a positional filter matches"
         );
         assert_eq!(
+            chosen(&["a_child", "--skip=idles"]),
+            (list, vec![EXITS]),
+            "--skip=FILTER takes out the cases that --skip FILTER takes out"
+        );
+        assert_eq!(
+            chosen(&["--skip=idles", "--skip=exits_by_itself", "a_child"]),
+            (list, Vec::new()),
+            "each --skip=FILTER takes out its own cases"
+        );
+        assert_eq!(
+            chosen(&["exits_by_itself", "--", "idles", "--skip", "idles"]),
+            (list, vec![EXITS, IDLES]),
+            "each token behind -- is a positional filter, a later --skip and the token behind it among them"
+        );
+        assert_eq!(
+            chosen(&["--", "--exact", "idles"]),
+            (list, vec![IDLES]),
+            "--exact behind -- is a filter that matches no case and holds no filter to a whole name"
+        );
+        assert_eq!(
+            chosen(&["--", "--format", "idles"]),
+            (list, vec![IDLES]),
+            "behind -- the token that follows an option with a value is a positional filter"
+        );
+        assert_eq!(
+            chosen(&["a_child", "--", "--skip=idles"]),
+            (list, vec![EXITS, IDLES]),
+            "--skip=FILTER behind -- is a positional filter and takes out no case"
+        );
+        assert_eq!(
             chosen(&["a_child", "--ignored"]),
             (list, Vec::new()),
             "--ignored selects no case, since the binary holds no ignored case"
         );
     }
+    assert_eq!(
+        names(&["--", "--list"]),
+        (false, Vec::new()),
+        "--list behind -- is a filter that matches no case, so the call is a run of no case"
+    );
     let mut list = Command::new(std::env::current_exe().expect("the test binary's path"));
     list.args(["--list", "--format", "terse", "--exact", IDLES, EXITS]);
     let listed = peer::silence::bounded(&mut list, peer::silence::LIFE)

@@ -107,9 +107,12 @@ and once in that test binary, a crate of its own outside the library's lint. The
 so `cargo test`, nextest and the silence case run it as they run the other binaries, and it names each case that
 fails. One selection serves its list and its run: a case that matches any positional filter, or every case where
 no such filter stands, less each case that a `--skip` filter matches, each once in the cases' order. The value
-behind `--format`, `--test-threads`, `--color`, `--logfile`, `--shuffle-seed` and `-Z` is no filter; an option
-written as `--name=value` reads as a flag, `--skip=` among them, and selects nothing. A case holds that selection
-under two filters, for a list and for a run, and the binary's own list under two names; no case reads a run of
+behind `--format`, `--test-threads`, `--color`, `--logfile`, `--shuffle-seed` and `-Z` is no filter.
+`--skip=FILTER` reads as `--skip FILTER`; any other option written as `--name=value` reads as a flag and selects
+nothing. Each token behind `--` is a positional filter, as libtest reads it: an option's name, the token behind
+an option that takes a value, `--skip=FILTER` and `--list` among them. A case holds that selection
+under two filters, under `--skip=FILTER` and behind `--`, for a list and for a run, and the binary's own list
+under two names; no case reads a run of
 the binary under two filters from outside, since a run writes nothing where its cases pass.
 `tests/child.rs` gains a traced peer that replaces its image from a thread other than its leader once it read its
 input's end, so the replacement falls inside the stop's grace: the stop answers `Ok`, and the id leaves the
