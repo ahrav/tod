@@ -2441,7 +2441,8 @@ mod acceptance {
                 set,
                 "{run}: the task row and version"
             );
-            assert_eq!(fx.rig.kernel.commit_step(&fx.lease, bare_park()), Ok(()));
+            let park = fx.rig.kernel.commit_step(&fx.lease, bare_park());
+            assert_eq!(park, Ok(()), "{run}: the park");
             let woke = fx.rig.task(fx.lease.task);
             let state = (woke.0.state, woke.0.woken);
             assert_eq!(state, (TaskState::Pending, false), "{run}: the park");
@@ -2457,9 +2458,69 @@ mod acceptance {
             );
             let again = fx.rig.kernel.claim(fx.lease.task);
             let again = again.unwrap_or_else(|error| panic!("{run}: {error:?}"));
-            assert_eq!(fx.rig.kernel.commit_step(&again, bare_park()), Ok(()));
+            let park = fx.rig.kernel.commit_step(&again, bare_park());
+            assert_eq!(park, Ok(()), "{run}: the park under the second claim");
             let parked = (TaskState::Waiting, false);
             assert_eq!(fx.state(), parked, "{run}: the park beside the witness");
+        }
+
+        const PARKED_INSIDE: &str =
+            "acceptance::p3::a_park_and_a_claim_inside_a_settlement_of_a_woken_task_wake_it";
+
+        /// R13's check of a woken task: a settlement reads the running task with its bit set and checks the
+        /// task's version. Inside its commit the holder parks, which stores the task `Pending` and clears the
+        /// bit, claims it again and parks again, which stores `Waiting`. The settlement's attempt conflicts on
+        /// the task's key, and its next plan reads the task `Waiting` and puts it `Pending`, so the settlement
+        /// wakes the second park.
+        #[test]
+        fn a_park_and_a_claim_inside_a_settlement_of_a_woken_task_wake_it() {
+            let seed = tod_seed();
+            let run = format!("{PARKED_INSIDE} at TOD_SEED={seed}");
+            let offset = Stream::new(seed, PARKED_INSIDE).between(1, LEASE_TERM_MS / 2);
+            let fx = Parker::new(offset);
+            let offer = fx.offer(Settles::ByCompletion);
+            let settled = fx.rig.kernel.settle_wait(fx.other, offer);
+            assert_eq!(
+                settled,
+                Ok(SettleOutcome::Settled),
+                "{run}: the first settlement"
+            );
+            assert!(fx.task().woken, "{run}: the first settlement set the bit");
+            let late = fx.rig.correlation();
+            let request = wait_on(late, fx.claimed + LEASE_TERM_MS);
+            let registered = fx.rig.kernel.register_wait(&fx.lease, request);
+            assert_eq!(registered, Ok(WaitState::Open), "{run}");
+            let completion = arrival("late").with_correlation_id(late);
+            let offer = Settlement::Completion(fx.rig.take_in(completion));
+            let (ports, _) = fx.rig.worker_ports();
+            let holder = fx.task().lease_holder.expect("the parker's holder");
+            let (holder, lease) = (Kernel::new(ports, holder), fx.lease.clone());
+            let settling = Hooked::over(fx.rig.worker_store());
+            let settler = kernel_on(&fx.rig, settling.clone());
+            settling.before_commit(move || {
+                assert_eq!(holder.commit_step(&lease, bare_park()), Ok(()), "the park");
+                let again = holder.claim(lease.task).expect("the holder's claim");
+                assert_eq!(
+                    holder.commit_step(&again, bare_park()),
+                    Ok(()),
+                    "the next park"
+                );
+            });
+            let settled = settler.settle_wait(late, offer);
+            assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}: the settlement");
+            assert_eq!(settling.ran().before_commit, 1, "{run}: the parks ran");
+            let conflict = Err(CommitError::Conflict(Key::Task(fx.lease.task)));
+            assert_eq!(
+                settling.commit_attempts(),
+                [conflict, Ok(())],
+                "{run}: the settlement plans again behind the parks"
+            );
+            let woke = (TaskState::Pending, false);
+            assert_eq!(
+                fx.state(),
+                woke,
+                "{run}: the settlement woke the second park"
+            );
         }
     }
 }

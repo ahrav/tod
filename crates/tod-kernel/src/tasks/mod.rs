@@ -470,10 +470,10 @@ impl Kernel {
     /// a `Waiting` task to `Pending` and puts a `Running` task whose `woken` bit is clear with the bit set; a
     /// task in another state, or `Running` with the bit set, is checked at its version. A completion is judged
     /// before the wait's state: the event must exist, carry the wait's correlation id, stand in the wait's
-    /// compartment and be unbound or bound to the wait's task. A completion offered to a settled wait ends `Handled` and bound to the wait's task, in a
-    /// commit of the event alone, and the
-    /// call returns `AlreadySettled`; an event already handled is left as stored. A settled wait keeps its
-    /// record and its store version, and a timeout offered to it answers `AlreadySettled` at any store time.
+    /// compartment and be unbound or bound to the wait's task. A completion offered to a settled wait ends
+    /// `Handled` and bound to the wait's task, in a commit of the event alone, and the call returns
+    /// `AlreadySettled`; an event already handled is left as stored. A settled wait keeps its record and its
+    /// store version, and a timeout offered to it answers `AlreadySettled` at any store time.
     pub fn settle_wait(
         &self,
         correlation_id: CorrelationId,
