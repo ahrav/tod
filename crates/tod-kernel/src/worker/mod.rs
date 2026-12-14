@@ -129,11 +129,11 @@ pub struct TakeIn {
 
 enum Phase {
     Seeking,
-    /// After the first submission with an unknown outcome, `retry` stores the submit's id and the run's id, and
+    /// After the first submission with an unknown outcome, `retry` stores the submit's id and the run's rule, and
     /// counts the submissions with unknown outcomes for that run.
     Waking {
         lease: Lease,
-        retry: Option<(CorrelationId, RunId, u8)>,
+        retry: Option<(CorrelationId, relay::Rule, u8)>,
     },
     Running {
         lease: Lease,
@@ -150,7 +150,7 @@ pub struct Worker {
     due_after: Option<(Timestamp, Key)>,
     completion_after: Option<(CorrelationId, tod_core::records::EventId)>,
     limits: RunLimits,
-    model: Option<relay::Policy>,
+    model: Option<Arc<relay::Policy>>,
     phase: Phase,
     held: Cell<Option<CorrelationId>>,
 }
@@ -205,9 +205,11 @@ impl Worker {
         })
     }
 
+    /// The policy and the budget hold for each run that a later waking pass prepares. A run that this worker
+    /// already prepared keeps the pair it started with.
     #[must_use]
     pub fn with_model(mut self, policy: ModelPolicy, wait_budget: Cost) -> Self {
-        self.model = Some((policy, wait_budget));
+        self.model = Some(Arc::new((policy, wait_budget)));
         self
     }
 
@@ -289,14 +291,14 @@ impl Worker {
         &self,
         now: Timestamp,
         lease: Lease,
-        retry: Option<(CorrelationId, RunId, u8)>,
+        retry: Option<(CorrelationId, relay::Rule, u8)>,
     ) -> Result<(Phase, PassKind), EndCause> {
         let first = retry.is_none();
-        let (run, run_id, unknown) = match retry {
+        let (run, rule, unknown) = match retry {
             Some(retry) => retry,
             None => {
-                let (run, run_id) = self.prepare(&lease).map_err(|_| EndCause::NotStarted)?;
-                (run, run_id, 0)
+                let (run, rule) = self.prepare(&lease).map_err(|_| EndCause::NotStarted)?;
+                (run, rule, 0)
             }
         };
         self.held.set(Some(run));
@@ -311,22 +313,22 @@ impl Worker {
                     lease,
                     run,
                     deadline: Timestamp::from_millis(deadline),
-                    rule: relay::Rule::new(run_id),
+                    rule,
                 };
                 Ok((running, PassKind::Started))
             }
             Err(PortErrorKind::Unavailable | PortErrorKind::Refused) => Err(EndCause::NotStarted),
             Err(_) if unknown + 1 < UNKNOWN_SUBMITS => {
-                let retry = Some((run, run_id, unknown + 1));
+                let retry = Some((run, rule, unknown + 1));
                 Ok((Phase::Waking { lease, retry }, PassKind::Quiet))
             }
             Err(_) => Err(EndCause::NotStarted),
         }
     }
 
-    /// Submission retries reuse the submit's id and the run's id minted by `prepare`. The run's checkpoint holds
-    /// the probe of each of the task's jobs.
-    fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, RunId), KernelError> {
+    /// Submission retries reuse the submit's id and the rule that `prepare` makes with the run's id and the
+    /// worker's model policy and wait budget.
+    fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
         self.kernel.wake_context(lease.task)?;
         let run = self.kernel.mint(CorrelationId::mint)?;
@@ -334,7 +336,7 @@ impl Worker {
         let jobs = self.kernel.jobs(lease.task)?;
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
         self.kernel.begin_run(lease, run_id, &pairs)?;
-        Ok((run, run_id))
+        Ok((run, relay::Rule::new(run_id, self.model.clone())))
     }
 
     fn run(
@@ -353,8 +355,7 @@ impl Worker {
         if seq > u64::from(self.limits.turns) {
             return Err(EndCause::TurnCap);
         }
-        let relay::Answer { reply, turn, then } =
-            relay::relay(&self.kernel, lease, request, self.model.as_ref(), rule)?;
+        let relay::Answer { reply, turn, then } = relay::relay(&self.kernel, lease, request, rule)?;
         let answered = self.runner.answer(run, seq, reply);
         if let Some(cause @ (EndCause::Parked | EndCause::Finished)) = then {
             return Err(cause);

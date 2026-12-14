@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::sync::Arc;
 
 use tod_core::port_error::PortError;
 use tod_core::ports::model_access::{ModelRecovery, StopReason};
@@ -34,7 +35,7 @@ enum Refused {
     Ends(EndCause),
 }
 
-/// The host's model policy and wait budget for the runs of one worker.
+/// The host's model policy and wait budget. A run keeps the pair its worker held in the pass that prepared it.
 pub(super) type Policy = (ModelPolicy, Cost);
 
 /// The wait rule's state for one run, in the worker's memory. `waits` holds each wait this run stored.
@@ -43,6 +44,7 @@ pub(super) type Policy = (ModelPolicy, Cost);
 /// `Open`.
 pub(super) struct Rule {
     run_id: RunId,
+    policy: Option<Arc<Policy>>,
     waits: Vec<Joined>,
     index: BTreeMap<CorrelationId, usize>,
     charged: Cost,
@@ -65,9 +67,10 @@ const fn rest(a: Cost, b: Cost) -> Cost {
 }
 
 impl Rule {
-    pub(super) const fn new(run_id: RunId) -> Self {
+    pub(super) const fn new(run_id: RunId, policy: Option<Arc<Policy>>) -> Self {
         Self {
             run_id,
+            policy,
             waits: Vec::new(),
             index: BTreeMap::new(),
             charged: Cost::from_billionths(0),
@@ -164,7 +167,6 @@ pub(super) fn relay(
     kernel: &Kernel,
     lease: &Lease,
     request: RunRequest,
-    policy: Option<&Policy>,
     rule: &mut Rule,
 ) -> Result<Answer, EndCause> {
     let task = lease.task;
@@ -188,7 +190,7 @@ pub(super) fn relay(
             RunRequest::RequestEffect(effect) => effect_request(kernel, lease, effect, &mut turn),
             RunRequest::RunTool(tool) => joined(rule, kernel.run_tool(lease, tool)),
             RunRequest::AskPerson(question) => joined(rule, kernel.ask_person(lease, question)),
-            RunRequest::ModelCall(bytes) => model(kernel, lease, &bytes, policy, rule, &mut then),
+            RunRequest::ModelCall(bytes) => model(kernel, lease, &bytes, rule, &mut then),
             RunRequest::JobRead { job, from, max } => {
                 job_read(kernel, lease, (job, from, max), rule)
             }
@@ -316,15 +318,14 @@ fn model(
     kernel: &Kernel,
     lease: &Lease,
     bytes: &[u8],
-    policy: Option<&Policy>,
     rule: &mut Rule,
     then: &mut Option<EndCause>,
 ) -> Result<RunReply, Refused> {
-    let Some(policy) = policy else {
+    let Some(policy) = rule.policy.clone() else {
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
     let outcome = rule
-        .call(kernel, lease, policy, bytes)
+        .call(kernel, lease, &policy, bytes)
         .map_err(Refused::ByRelay)?;
     match outcome {
         Ok(ModelOutcome::Answered { output, stop, .. }) => {
