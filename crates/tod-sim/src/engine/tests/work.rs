@@ -543,7 +543,7 @@ fn row_9_counts_no_claim_behind_a_second_holder_although_the_first_holder_crashe
         ..PLAIN
     };
     let mut reached = 0;
-    for lap in 0..64 {
+    for lap in 0..128 {
         let seed = seed_of(2) + 64 * lap;
         let seen = Arc::new(Mutex::new(Seen::default()));
         let (crashes, claims) = (Arc::clone(&seen), Arc::clone(&seen));
