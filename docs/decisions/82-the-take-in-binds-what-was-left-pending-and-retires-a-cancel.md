@@ -7,10 +7,12 @@ each source in the worker's list it calls `intake(source, page)` and reads one p
 through `records_with(&IndexEntry::PendingSource(source), after, page)`, where `after` is the last key of that
 source's previous page and a page shorter than the limit sets the cursor back to the start. An event with no task
 and no correlation id is bound. A completion is bound and offered to its wait through `settle_wait`. An event bound
-to a task, with no correlation id, is retired where its task is stored `Cancelled`. Then each due wait that
-`next_work` lists is settled with its listed offer, and with the timeout only where a completion offer answers
-`NotFound`, `NotCorrelated` or `WrongTask`. A failed call skips its item. A seeking pass runs the take-in first, and
-the caller may run it at any time, also while a run is in flight.
+to a task, with no correlation id, is retired where its task is stored `Cancelled`. Then the due walk reads one page
+of `DueIndex::OpenWaitDeadline` at the worker's page limit through `due_page` and settles each wait of it: with the
+completion its search finds, and with the timeout where the search finds none or the completion offer answers
+`NotFound`, `NotCorrelated` or `WrongTask`. `82-due-waits-resume-their-completion-search.md` holds the walk's rules.
+The worker calls `Kernel::next_work` at no line. A failed call skips its item. A seeking pass runs the take-in first,
+and the caller may run it at any time, also while a run is in flight.
 
 The retire is a private function of the take-in and no `Kernel` verb, so no request of a run reaches it. It runs
 through the kernel's `attempt`, each plan from fresh reads: the event goes on only where it is `Pending`, bound and

@@ -27,7 +27,7 @@ const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
 const UNKNOWN_SUBMITS: u8 = 3;
 
 /// `turns` caps the requests relayed to one run. `deadline_ms` counts store time from the pass that started
-/// the run. `page` bounds `next_work`, the take-in's page and the `max` of `intake`.
+/// the run. `page` sets the row limit of each source's pending page, and the `max` of `intake_into`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunLimits {
     pub turns: u32,
