@@ -4490,19 +4490,40 @@ fn openers_of_a_refused_file_leave_its_file_and_log_bytes() {
     drop((editor, created));
     let path = dir.join(FILE_NAME);
     std::fs::remove_file(super::sidecar(&path, "-shm")).expect("remove the index");
+    let beside = |suffix: &str, moment: &str| match std::fs::read(super::sidecar(&path, suffix)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("read spool.db{suffix} {moment}: {error}"),
+    };
     let files = |moment: &str| {
         let main =
             std::fs::read(&path).unwrap_or_else(|error| panic!("read spool.db {moment}: {error}"));
+        [Some(main), beside("-wal", moment), beside("-shm", moment)]
+    };
+    let stamps = |at: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        let found = std::fs::symlink_metadata(at).expect("read the directory's stamps");
         [
-            Some(main),
-            std::fs::read(super::sidecar(&path, "-wal")).ok(),
-            std::fs::read(super::sidecar(&path, "-shm")).ok(),
+            (found.mtime(), found.mtime_nsec()),
+            (found.ctime(), found.ctime_nsec()),
         ]
     };
-    let before = files("before the openers");
+    // A later filesystem tick lets the spool directory's mtime reveal even an entry that an opener creates
+    // and then removes.
+    let probe = case.file(case.path().join("stamp"));
+    while stamps(case.path())[0] <= stamps(&dir)[0] {
+        File::create_new(&probe).expect("make the stamp's file");
+        std::fs::remove_file(&probe).expect("remove the stamp's file by name");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (before, stamped) = (files("before the openers"), stamps(&dir));
     assert!(
         before[1].as_ref().is_some_and(|log| log.len() > 32),
         "the log holds frames"
+    );
+    assert!(
+        before[2].is_none(),
+        "the index is absent before the openers"
     );
     let end = std::time::Instant::now() + Duration::from_secs(6);
     let openers: Vec<_> = (0..8)
@@ -4528,6 +4549,11 @@ fn openers_of_a_refused_file_leave_its_file_and_log_bytes() {
         files("after the openers"),
         before,
         "no opener changes the file, its log or the log's index ({answers} answers)"
+    );
+    assert_eq!(
+        stamps(&dir),
+        stamped,
+        "no opener makes or removes an entry of the directory ({answers} answers)"
     );
     case.remove();
 }
