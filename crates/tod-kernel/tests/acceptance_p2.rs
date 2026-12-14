@@ -504,6 +504,31 @@ mod acceptance {
                 ids
             }
 
+            fn keyed(&self, returned: &[EventId]) -> Vec<(EventId, DeliveryId)> {
+                let stored = |id: &EventId| (*id, self.event(*id).delivery_id);
+                let mut keyed: Vec<_> = returned.iter().map(stored).collect();
+                keyed.sort_unstable();
+                keyed
+            }
+
+            /// Panics unless `source` holds exactly one stored event for each of `keys`.
+            fn pushed(
+                &self,
+                source: &SourceId,
+                keys: &[&DeliveryKey],
+            ) -> Vec<(EventId, DeliveryId)> {
+                let one = |key: &&DeliveryKey| {
+                    let events = self.deliveries(source, key.as_str());
+                    let [event] = &events[..] else {
+                        panic!("one event under {key:?}: {events:?}");
+                    };
+                    (event.id, event.delivery_id.clone())
+                };
+                let mut pushed: Vec<_> = keys.iter().map(one).collect();
+                pushed.sort_unstable();
+                pushed
+            }
+
             fn source_ids(&self, source: &SourceId) -> Vec<EventId> {
                 let events = self.events().into_iter();
                 let own = events.filter(|event| event.delivery_id.source() == source);
@@ -2458,6 +2483,7 @@ mod acceptance {
                         }
                         let wider = Timestamp::from_millis(WIDER);
                         assert!(!fits(&world, &ci, &head, wider), "the head passes at WIDER");
+                        let head_key = head.key().clone();
                         let end = world.push(&ci, head);
                         let store = world.hooked();
                         let kernel = world.kernel_over(store.clone(), 4);
@@ -2476,6 +2502,11 @@ mod acceptance {
                         let ids = world.source_ids(&ci);
                         let peer_took = Some(Ok(IntakeOutcome::new(ids.clone(), 0, end)));
                         assert_eq!(lock(&taken).take(), peer_took, "the peer takes the head");
+                        assert_eq!(
+                            world.keyed(&ids),
+                            world.pushed(&ci, &[&head_key]),
+                            "the peer's id stands under the pushed key"
+                        );
                         assert_eq!(world.event(ids[0]).created_at, before);
                         let past = IntakeOutcome::new(vec![], 0, end);
                         assert_eq!(got, Ok(past), "the call reads past the head");
@@ -2524,6 +2555,7 @@ mod acceptance {
                     !fits(&world, &ci, &ahead, wider),
                     "the arrival ahead passes at WIDER"
                 );
+                let ahead_key = ahead.key().clone();
                 let ahead_end = world.push(&ci, ahead);
                 world.push(&ci, oversized(&refused[0], before));
                 let store = world.hooked();
@@ -2542,6 +2574,11 @@ mod acceptance {
                 );
                 let ids = world.source_ids(&ci);
                 assert_eq!(got, Ok(IntakeOutcome::new(ids.clone(), 0, ahead_end)));
+                assert_eq!(
+                    world.keyed(&ids),
+                    world.pushed(&ci, &[&ahead_key]),
+                    "the returned id stands under the pushed key"
+                );
                 assert_eq!(
                     world.event(ids[0]).created_at,
                     before,
@@ -3023,7 +3060,9 @@ mod acceptance {
                     let prior = world.kernel.intake(&ci, 1).unwrap().stored[0];
                     let before = world.now();
                     world.push(&ci, repeat);
-                    let end = world.push(&ci, at_limit(&world, &ci, "edge-", before));
+                    let edge = at_limit(&world, &ci, "edge-", before);
+                    let edge_key = edge.key().clone();
+                    let end = world.push(&ci, edge);
                     world.push(&ci, oversized("refused", before));
 
                     let store = world.hooked();
@@ -3044,6 +3083,11 @@ mod acceptance {
                         "retry commits the entire admitted prefix"
                     );
                     assert_eq!(got.duplicates, 1);
+                    assert_eq!(
+                        world.keyed(&got.stored),
+                        world.pushed(&ci, &[&edge_key]),
+                        "the retried plan returns the id stored under the pushed key"
+                    );
                     assert_eq!(world.event(got.stored[0]).created_at, before);
                     assert_eq!(world.positions(&ci), [end; 2]);
                     assert_eq!(world.cursor(&ci).last_failure, Some(refusal(world.now())));
@@ -3061,7 +3105,9 @@ mod acceptance {
                     world.register(&ci, BOUND);
                     let before = world.now();
                     let first = world.push(&ci, arrival("small", b"small"));
-                    let end = world.push(&ci, at_limit(&world, &ci, "edge-", before));
+                    let edge = at_limit(&world, &ci, "edge-", before);
+                    let pages = [DeliveryKey::new("small").unwrap(), edge.key().clone()];
+                    let end = world.push(&ci, edge);
                     world.push(&ci, oversized("refused", before));
 
                     let short = world.ports.intake().read(&ci, Position::START, 1).unwrap();
@@ -3084,7 +3130,14 @@ mod acceptance {
                         got.position, expected,
                         "only an unbroken prefix keeps its date"
                     );
-                    assert_eq!(got.stored.len(), if peer_writes { 1 } else { 2 });
+                    let committed = if peer_writes { 1 } else { 2 };
+                    assert_eq!(got.stored.len(), committed);
+                    let pages: Vec<&DeliveryKey> = pages.iter().take(committed).collect();
+                    assert_eq!(
+                        world.keyed(&got.stored),
+                        world.pushed(&ci, &pages),
+                        "each page's id stands under its pushed key"
+                    );
                     assert!(
                         got.stored
                             .iter()
