@@ -980,6 +980,11 @@ mod tests {
                     ),
                     "an unknown outcome answers Unknown or OutcomeUnknown: {sent:?}"
                 );
+                assert_eq!(
+                    sent,
+                    Some(Ok(OperationState::Unknown)),
+                    "the send that meets the dropped request stores Unknown and answers it"
+                );
             });
             let selected = rig.shared.world.snapshot();
             assert_eq!(claim(&mut contender, &work), Ok(Did::Acted), "{method:?}");
