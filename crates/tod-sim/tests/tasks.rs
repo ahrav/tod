@@ -120,6 +120,7 @@ mod plan {
     use tod_sim::plan_waits::{Class, DEADLINES_MS, Rows, WaitRow, Waits, correlation};
     use tod_sim::report::{Decision, Oracle, Word};
     use tod_sim::roles::tasks::witness;
+    use tod_sim::roles::waits::witness::WAIT_AGAIN;
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
     use tod_sim::scenarios::waits;
     use tod_sim::seed::cohort;
@@ -588,6 +589,22 @@ mod plan {
             };
             assert_eq!(count(other), 0, "seed {seed}");
         }
+        let wait_cases = [
+            (waits::I3_SHAPE, waits::I3),
+            (waits::I6_CRASH_SHAPE, waits::I6_CRASH),
+            (waits::I6_STALE_SHAPE, waits::I6_STALE),
+        ];
+        for (shape, case) in wait_cases {
+            let mut repeated = false;
+            for seed in 0..64 {
+                let report = run_shape(&shape, case, seed, Oracle::Off);
+                let again = report.witnesses.get(WAIT_AGAIN).copied().unwrap_or(0);
+                let enabled = COHORTS[usize::from(cohort(seed))].contains(&Word::Duplicate);
+                assert!(enabled || again == 0, "{case} seed {seed}: {again}");
+                repeated |= again > 0;
+            }
+            assert!(repeated, "{case}: no run repeats a registration");
+        }
     }
 
     #[test]
@@ -655,7 +672,7 @@ mod witness {
     use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 35] = [
+    const WITNESSES: [(&str, Option<&str>); 36] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -665,6 +682,7 @@ mod witness {
         (waits::ROW_5_NO_WAIT, None),
         (waits::ROW_5_REGISTER, None),
         (engine::PUSH_DURING_REGISTRATION, Some("sim::i3::")),
+        (waits::WAIT_AGAIN, Some("sim::i3::")),
         (waits::ROW_6_AFTER_TIMEOUT, None),
         (waits::ROW_6_AFTER_COMPLETION, None),
         (engine::ROW_9, None),

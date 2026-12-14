@@ -32,6 +32,7 @@ pub mod witness {
     pub const ROW_12_STORE: &str = "row12.store";
     pub const ROW_12_SLOT_CLOCK: &str = "row12.slot_clock";
     pub const PARK_NO_OPEN_WAIT: &str = "park.no_open_wait";
+    pub const WAIT_AGAIN: &str = "wait.again";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +244,7 @@ pub(crate) fn register(
         match answer {
             Some(Ok(())) => {
                 if let Some(again) = again {
+                    ctx.count(witness::WAIT_AGAIN);
                     if deadline_of(ctx, wait.correlation) != before {
                         ctx.changed(Word::Duplicate);
                     }
@@ -692,9 +694,15 @@ mod tests {
         let first = request(&slot, &wait, false).deadline.as_millis();
         assert_eq!(request(&slot, &wait, true).deadline.as_millis(), first + 1);
         let view = held(&slot);
+        assert_eq!(
+            count(&slot, witness::WAIT_AGAIN),
+            0,
+            "the first registration"
+        );
         let repeated = register(&mut slot, &view, 0, wait, None, Some(&mut again));
         assert_eq!(repeated, Ok(Did::Acted));
         assert_eq!(again, [(0, 0)].into());
+        assert_eq!(count(&slot, witness::WAIT_AGAIN), 1);
         assert_eq!(
             (version(&slot, &key), slot.world().read(&key)),
             (before, stored)
