@@ -1782,13 +1782,20 @@ mod acceptance {
                 let (start, skew) = clocks(stream);
                 let keys = stream.keys("waiting", 1, COMMIT);
                 let gap = stream.between(1, 30_000);
+                let other = port_error(stream, PortErrorKind::Refused, 1);
                 let ci = source("ci");
 
                 let world = World::new(start, skew);
                 world.register(&ci, BOUND);
                 let last = *world.push_keys(&ci, &keys).last().unwrap();
+                world.fail(&ci, &other);
+                let none = IntakeOutcome::new(vec![], 0, Position::START);
+                assert_eq!(world.kernel.intake(&ci, 0), Ok(none));
+                let cleared = world.cursor(&ci).last_failure;
+                assert_eq!(cleared, None, "a read of 0 clears another detail");
                 let detail = "the arrival is too large to store or to bind";
-                world.fail(&ci, &PortError::new(PortErrorKind::Refused, detail));
+                let refused = PortError::new(PortErrorKind::Refused, detail);
+                world.fail(&ci, &refused);
                 let failed = world.cursor(&ci);
                 assert_eq!(failed.last_failure, Some(refusal(world.now())));
                 world.advance(gap);
@@ -1804,6 +1811,11 @@ mod acceptance {
                 let cleared = world.cursor(&ci).last_failure;
                 assert_eq!(cleared, None, "a read of one or more clears the failure");
                 assert_eq!(world.health(&ci).state, HealthState::Busy);
+                world.fail(&ci, &refused);
+                let drained = IntakeOutcome::new(vec![], 0, last);
+                assert_eq!(world.kernel.intake(&ci, 1), Ok(drained));
+                let cleared = world.cursor(&ci).last_failure;
+                assert_eq!(cleared, None, "an empty read of one clears the failure");
             });
         }
 
