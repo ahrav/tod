@@ -918,6 +918,8 @@ fn open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name() {
     let [covered, mounted] = ["covered", "mounted"].map(|name| {
         let above = case.made_dir(Scratch::CASE, name);
         fs::create_dir(case.dir_path(above)).expect("make a directory above a store");
+        fs::set_permissions(case.dir_path(above), fs::Permissions::from_mode(0o700))
+            .expect("set 0700");
         let inside = ["store", "made", "lone", "linked"].map(|store| case.store_in(above, store));
         (case.dir_path(above), inside)
     });
