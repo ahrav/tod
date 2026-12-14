@@ -165,10 +165,19 @@ pub struct WaitPut {
     pub expect: Expect,
 }
 
+/// A commit records a `Completion` for each `Handled` event put that names both a correlation id and a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Completion {
+    pub event: EventId,
+    pub wait: CorrelationId,
+    pub task: TaskId,
+    pub expect: Expect,
+}
+
 /// `fences` and `checks` hold a commit's guards, each kind in the transaction's order, so the engine reads which
 /// lease's task and token the forwarded transaction carries and which key versions it requires. `operations`
-/// and `waits` hold the commit's puts of those two record kinds in the transaction's order. `completions` holds,
-/// for each event the commit puts as `Handled` under a correlation id and a task, that id and that task. Every
+/// and `waits` hold the commit's puts of those two record kinds in the transaction's order. `completions` holds
+/// each event the commit puts as `Handled` under a correlation id and a task, in the transaction's order. Every
 /// other call holds none of the five.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
@@ -178,7 +187,7 @@ pub struct Call {
     pub checks: Vec<(Key, Expect)>,
     pub operations: Vec<OperationPut>,
     pub waits: Vec<WaitPut>,
-    pub completions: Vec<(CorrelationId, TaskId)>,
+    pub completions: Vec<Completion>,
 }
 
 impl Call {
@@ -222,7 +231,14 @@ impl Call {
                     expect,
                 }),
                 Record::Event(held) if held.status == EventStatus::Handled => {
-                    call.completions.extend(held.correlation_id.zip(held.task));
+                    let completion = |(wait, task)| Completion {
+                        event: held.id,
+                        wait,
+                        task,
+                        expect,
+                    };
+                    let named = held.correlation_id.zip(held.task);
+                    call.completions.extend(named.map(completion));
                 }
                 _ => {}
             }
@@ -825,7 +841,7 @@ mod tests {
     use super::on_drop::OnDrop;
     use super::scripted::{Scripted, Seen};
     use super::{
-        Call, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Gate, Grant, ILLEGAL_GRANT, Keys,
+        Call, Completion, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Gate, Grant, ILLEGAL_GRANT, Keys,
         LOCAL_BOUND_PANIC, Method, OperationPut, Outcome, Port, Probe, SlotId, Verb, WaitPut, hold,
         slot_ports,
     };
@@ -2475,9 +2491,15 @@ mod tests {
             call.waits, waits,
             "each wait put in the transaction's order"
         );
+        let consumed = Completion {
+            event: EventId::mint(at(), 1).expect("a time inside the id range"),
+            wait: completed,
+            task: task.id,
+            expect: Expect::Version(2),
+        };
         assert_eq!(
             call.completions,
-            vec![(completed, task.id)],
+            vec![consumed],
             "a completion is an event put as Handled under a correlation id and a task"
         );
         let plain = Call::commit(&put(&task));
