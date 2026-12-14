@@ -469,6 +469,8 @@ mod acceptance {
             "acceptance::p3::a_step_over_the_bound_beside_completions_of_one_commit_plans_again";
         const BEHIND: &str =
             "acceptance::p3::a_task_row_moved_behind_the_size_check_keeps_too_large";
+        const THIRD: &str =
+            "acceptance::p3::a_finish_commits_beside_a_third_commit_that_read_a_moved_row";
 
         /// `Taken` pairs each stored event's ID with the correlation ID of its arrival at the hook's intake.
         type Taken = Arc<Mutex<Vec<(EventId, CorrelationId)>>>;
@@ -2588,6 +2590,56 @@ mod acceptance {
                 next,
                 Err(UNEVIDENCED),
                 "the next call meets the peer's intent"
+            );
+        }
+
+        #[test]
+        fn a_finish_commits_beside_a_third_commit_that_read_a_moved_row() {
+            let (n, _) = seeded(THIRD);
+            let fx = Fx::new(n);
+            let finding = fx.subject("finding");
+            let lease = fx.task(Serves::Finding(finding));
+            let (_, mut result) = past_room(&fx, finding);
+            let (moved, task) = (Key::Claim(result.id), Key::Task(lease.task));
+            let (counted, running) = (fx.rig.row(&moved).version(), fx.rig.row(&task).version());
+            result.state = ClaimState::Disputed;
+            let dispute = Transaction::new().put(Record::Claim(result), Expect::Version(counted));
+            let observe = Transaction::new()
+                .check(moved.clone(), Expect::Version(counted + 1))
+                .check(task, Expect::Version(running));
+            let (writer, third) = (fx.rig.worker_store(), fx.rig.worker_store());
+            let (kernel, hooked) = fx.hooked();
+            hooked.before_commit(move || {
+                let disputed = writer.commit(dispute);
+                assert_eq!(
+                    disputed,
+                    Ok(()),
+                    "a writer disputes the last counted result"
+                );
+                let seen = third.commit(observe);
+                let rule = "a third commit reads the disputed result beside the task as it ran";
+                assert_eq!(seen, Ok(()), "{rule}");
+            });
+            let answer = kernel.commit_step(&lease, finish(vec![], vec![]));
+            let ran = hooked.ran().before_commit;
+            assert_eq!(ran, 1, "both commits ran right before the finish's commit");
+            assert_eq!(
+                answer,
+                Ok(()),
+                "the finish decision narrows decision 7's order rule to the writer of a moved counted row \
+                 past the room: the row is ordered behind the finish, also where a third commit read it \
+                 beside the running task"
+            );
+            let attempts = hooked.commit_attempts();
+            assert_eq!(attempts, vec![Ok(())], "the finish applied one commit");
+            let Record::Claim(left) = fx.rig.row(&moved).into_record() else {
+                panic!("a claim stands under a claim key")
+            };
+            let stored = (fx.rig.task(lease.task).0.state, left.state);
+            let beside = (TaskState::Done, ClaimState::Disputed);
+            assert_eq!(
+                stored, beside,
+                "the store holds `Done` beside the disputed result"
             );
         }
 
