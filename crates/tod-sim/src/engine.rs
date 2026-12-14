@@ -1764,6 +1764,12 @@ impl Engine for Run {
             }),
             _ => false,
         };
+        let created_wait = match verb {
+            Some(Verb::RegisterWait(id)) if applied && puts.contains(&Key::Wait(*id)) => {
+                self.created(&Key::Wait(*id)).is_some()
+            }
+            _ => false,
+        };
         let (fence, rules) = {
             let mut core = self.core();
             core.plan.outcome(slot, outcome);
@@ -1867,8 +1873,7 @@ impl Engine for Run {
                 Verb::RegisterWait(correlation)
                     if applied && puts.contains(&Key::Wait(*correlation)) =>
                 {
-                    if flight.pending_completion && self.created(&Key::Wait(*correlation)).is_some()
-                    {
+                    if flight.pending_completion && created_wait {
                         core.count(ROW_5_REGISTER);
                     }
                     rules.registration = start.map(|start| (mark.clone(), start));
