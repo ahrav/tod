@@ -799,9 +799,9 @@ impl Run {
                 continue;
             }
             let arrival = (push.content)(&view);
-            let registering = arrival
-                .correlation_id()
-                .is_some_and(|id| view.registering(id));
+            let registering = arrival.correlation_id().is_some_and(|id| {
+                view.registering(id) && self.world.read(&Key::Wait(id)).is_none()
+            });
             let starts_wave = (self.expected.tasks.is_empty() && self.in_liveness()).then(|| {
                 let source = &self.world.fixture().sources[push.source].source;
                 self.unacked(source) == 0

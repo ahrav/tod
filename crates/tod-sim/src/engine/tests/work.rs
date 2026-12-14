@@ -450,6 +450,45 @@ fn a_lost_registration_reply_still_counts_the_durable_wait() {
 }
 
 #[test]
+fn row_5_counts_the_applied_commits_whose_replies_are_lost() {
+    use crate::report::Word;
+    use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
+
+    let behind = Work {
+        behind_completion: true,
+        ..REGISTERS
+    };
+    for seed in [0, 1] {
+        let created = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&created);
+        let forced: crate::engine::TestForce = Box::new(move |_, call: &Call| {
+            let Keys::Puts(puts) = &call.keys else {
+                return None;
+            };
+            let cursor = puts.iter().any(|key| matches!(key, Key::SourceCursor(_)));
+            let event = puts.iter().any(|key| matches!(key, Key::Event(_)));
+            let wait = puts.contains(&Key::Wait(super::correlation()));
+            let lost = (cursor && event) || (wait && !seen.swap(true, Ordering::Relaxed));
+            lost.then_some(Grant::ApplyAndFail)
+        });
+        let hooks = Hooks {
+            forced: Some(forced),
+            ..Hooks::default()
+        };
+        let scenario = completed(vec![behind, IDLE], Box::new(|_| true));
+        let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
+        passed(&report);
+        assert!(created.load(Ordering::Relaxed), "seed {seed}");
+        let lost = count(&report, witness::APPLIED_UNAVAILABLE);
+        assert!(lost >= 2, "seed {seed}: {}", report.line());
+        assert_eq!(count(&report, ROW_5_EARLY), 1, "{}", report.line());
+        assert_eq!(count(&report, ROW_5_REGISTER), 1, "{}", report.line());
+        assert_eq!(premises(&report, "registration"), 1, "{}", report.line());
+        assert_eq!(report.words.contains(&Word::Reorder), seed == 1);
+    }
+}
+
+#[test]
 fn a_registration_that_starts_with_its_completion_pending_counts_one_premise_of_its_rule() {
     let behind = Work {
         behind_completion: true,

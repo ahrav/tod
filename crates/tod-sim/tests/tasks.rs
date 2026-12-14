@@ -615,7 +615,7 @@ mod witness {
     use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 32] = [
+    const WITNESSES: [(&str, Option<&str>); 35] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -648,6 +648,9 @@ mod witness {
         (engine::FAILED_ACK, None),
         (roles::RECEIPT_AGAIN, None),
         (roles::NAMED_STORED, None),
+        (waits::PARK_NO_OPEN_WAIT, Some(wait_cases::I3)),
+        (waits::PARK_NO_OPEN_WAIT, Some(wait_cases::I6_CRASH)),
+        (waits::PARK_NO_OPEN_WAIT, Some(wait_cases::I6_STALE)),
     ];
 
     /// The sweep uses `ORACLE_SEED` to compare `Oracle::On` with `Oracle::Off` and check the expected premises.
@@ -726,6 +729,26 @@ mod witness {
                 case.name
             );
         }
+    }
+
+    /// Decision 11 of issue 17 gives `sim::i3::` a completion during registration. At `RACING_SEED` the engine
+    /// pushes a planned completion while the call that creates its wait is in flight.
+    const RACING_SEED: u64 = 0;
+
+    #[test]
+    fn a_named_seed_pushes_a_completion_while_its_registration_is_in_flight() {
+        let report = run_shape(
+            &wait_cases::I3_SHAPE,
+            wait_cases::I3,
+            RACING_SEED,
+            Oracle::On,
+        );
+        assert_eq!(report.failure, None, "seed {RACING_SEED}");
+        let pushed = report.witnesses.get(engine::PUSH_DURING_REGISTRATION);
+        assert!(
+            pushed.is_some_and(|count| *count > 0),
+            "seed {RACING_SEED}: no completion pushed during its registration"
+        );
     }
 
     #[test]

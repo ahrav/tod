@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use tod_core::ports::record_store::Record;
 use tod_core::predicates::Snapshot;
 use tod_core::records::{
-    CancelRule, CorrelationId, EventId, EventStatus, Key, Timestamp, Trigger, WaitState,
+    CancelRule, CorrelationId, EventId, EventStatus, Key, TaskId, TaskState, Timestamp, Trigger,
+    WaitState,
 };
 use tod_core::verbs::{SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 use tod_kernel::KernelError;
@@ -30,6 +31,7 @@ pub mod witness {
     pub const ROW_6_AFTER_COMPLETION: &str = "row6.after_completion";
     pub const ROW_12_STORE: &str = "row12.store";
     pub const ROW_12_SLOT_CLOCK: &str = "row12.slot_clock";
+    pub const PARK_NO_OPEN_WAIT: &str = "park.no_open_wait";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,13 +266,15 @@ pub(crate) fn park(ctx: &mut SlotContext, held: &Held, rows: &[RowPlan]) -> Resu
             RowPlan::Effect(_) => false,
         })
     };
-    if !open(&held.view) {
+    let waiting = open(&held.view);
+    if !waiting && ctx.phase() != Phase::Fault {
         return Ok(Did::Idle);
     }
     let step = Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Park);
     attempt(ctx, Attempt("park", held.at, 0), |ctx| {
         let verb = step_verb(&step);
         match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
+            Some(answer) if !waiting => refused(ctx, task, answer),
             Some(Ok(())) => {
                 ctx.drop_lease();
                 Ok(None)
@@ -281,6 +285,26 @@ pub(crate) fn park(ctx: &mut SlotContext, held: &Held, rows: &[RowPlan]) -> Resu
             None => Ok(None),
         }
     })
+}
+
+/// In `Phase::Fault`, a park attempt with zero `Open` waits tests the kernel's rejection of that transition.
+fn refused(
+    ctx: &mut SlotContext,
+    task: TaskId,
+    answer: Result<(), KernelError>,
+) -> Result<Option<Answer>, Failure> {
+    let state = ctx.world().task(task).map(|held| held.state);
+    let Some(error) = answer.err().filter(|_| state != Some(TaskState::Waiting)) else {
+        return Err(Failure {
+            id: FailureId::UnclassifiedError,
+            detail: format!("a park of {task:?} admitted with no wait of the task Open"),
+        });
+    };
+    let illegal = matches!(error, KernelError::IllegalTransition);
+    if illegal && state == Some(TaskState::Running) {
+        ctx.count(witness::PARK_NO_OPEN_WAIT);
+    }
+    classify(&error, illegal).map(Some)
 }
 
 #[cfg(test)]
@@ -768,6 +792,71 @@ mod tests {
         assert_eq!(state, Some(TaskState::Waiting));
         assert!(slot.lease().is_none(), "the park drops the lease value");
         assert_eq!(run.step(&mut slot), Ok(Did::Idle));
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_park_with_no_open_wait_is_offered_in_the_fault_phase_alone_and_refused() {
+        let wait = wait_row(Class::Never, 0, false);
+        let (rig, mut slot, plan, task) = planned(wait, 0);
+        assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
+        let (view, event) = (held(&slot), row_event(&slot));
+        assert_eq!(
+            register(&mut slot, &view, 0, wait, Some(event), None),
+            Ok(Did::Acted)
+        );
+        let mut host = Host::new(Arc::clone(&plan));
+        assert_eq!(settle(&mut host, &mut slot), Ok(Did::Acted));
+        assert_eq!(stored_state(&slot), Some(WaitState::TimedOut));
+        let rows = &plan.tasks[0].rows;
+        let view = held(&slot);
+        slot.set_phase(Phase::Liveness);
+        let calls = before_calls(&rig, A);
+        assert_eq!(park(&mut slot, &view, rows), Ok(Did::Idle));
+        assert_eq!(
+            before_calls(&rig, A),
+            calls,
+            "the liveness phase calls nothing"
+        );
+        slot.set_phase(Phase::Fault);
+        assert_eq!(park(&mut slot, &view, rows), Ok(Did::Acted));
+        let state = slot.world().task(task).map(|held| held.state);
+        assert_eq!(state, Some(TaskState::Running));
+        assert!(slot.lease().is_some(), "the lease value stays");
+        assert_eq!(count(&slot, witness::PARK_NO_OPEN_WAIT), 1);
+        assert_eq!(
+            park(&mut slot, &view, rows),
+            Ok(Did::Idle),
+            "the refusal changed nothing, so the attempt rests"
+        );
+        assert_eq!(count(&slot, witness::PARK_NO_OPEN_WAIT), 1);
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_park_admitted_where_the_slot_read_no_open_wait_fails_the_step() {
+        let wait = wait_row(Class::Late, 20_000, false);
+        let (rig, mut slot, plan, task) = planned(wait, 0);
+        assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
+        let (before, event) = (held(&slot), row_event(&slot));
+        assert_eq!(
+            register(&mut slot, &before, 0, wait, Some(event), None),
+            Ok(Did::Acted)
+        );
+        assert_eq!(stored_state(&slot), Some(WaitState::Open));
+        let failure = park(&mut slot, &before, &plan.tasks[0].rows).expect_err("an admitted park");
+        assert_eq!(failure.id, FailureId::UnclassifiedError);
+        assert_eq!(
+            failure.detail,
+            format!("a park of {task:?} admitted with no wait of the task Open")
+        );
+        let state = slot.world().task(task).map(|held| held.state);
+        assert_eq!(
+            state,
+            Some(TaskState::Waiting),
+            "the kernel parked the task"
+        );
+        assert_eq!(count(&slot, witness::PARK_NO_OPEN_WAIT), 0);
         rig.engine.release();
     }
 
