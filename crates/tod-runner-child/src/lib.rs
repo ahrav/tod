@@ -823,4 +823,104 @@ mod tests {
         );
         drop((failed, seams));
     }
+
+    #[test]
+    fn a_stop_collects_a_child_that_exits_behind_its_refused_kill_where_its_state_read_works() {
+        let (gate_reader, gate) = std::io::pipe().expect("a gate pipe");
+        let (witness, writer) = std::io::pipe().expect("a witness pipe");
+        let launch = roles::relaying(Some(&gate_reader), &writer, GRACE);
+        let runner = Arc::new(ChildRunner::new(launch));
+        let id = run_id(1);
+        let submitted = call(&runner, "the submit", move |runner| {
+            runner.submit(id, task())
+        });
+        assert_eq!(submitted, Ok(Submitted::New));
+        asked(&runner, id);
+        drop((writer, gate_reader));
+        let run = runner.run(id).expect("the accepted run");
+        let pid = run.pid().expect("the run holds its child");
+        let own = Identity::of(pid);
+        let seams = ClockAndRefusal(pid);
+        child::refuse_kill(pid, true);
+        let held = child::hold_refused_kill(pid);
+        child::set_clock(pid, Some(Instant::now()));
+        let (done, stopped) = mpsc::channel();
+        let stopping = Arc::clone(&runner);
+        thread::spawn(move || {
+            let _ = done.send(stopping.stop(id));
+        });
+        let first = begun(&run, "the stop makes an attempt");
+        child::set_clock(pid, Some(first.grace_end));
+        let mut paces = 0;
+        while child::kills(own).0 == 0 {
+            paces += 1;
+            assert!(
+                paces < roles::BOUND,
+                "the attempt tries its kill once its clock reads the grace's end"
+            );
+            thread::sleep(PACE);
+        }
+        assert!(
+            standing(own) && stopped.try_recv().is_err(),
+            "the child, which waits at its gate, runs on through the grace and through the kill that the system refuses, and the attempt is at work inside that kill"
+        );
+        drop(gate);
+        let seen = roles::guarded("the witness read", move || {
+            let mut witness = witness;
+            let mut seen = Vec::new();
+            witness.read_to_end(&mut seen).map(|_| seen)
+        });
+        assert_eq!(
+            seen.expect("the witness pipe reads to its end").as_slice(),
+            roles::DRAINED,
+            "behind its gate the child reads the end of the input that the stop closed"
+        );
+        let mut paces = 0;
+        while !roles::exited(pid) {
+            paces += 1;
+            assert!(
+                paces < roles::BOUND && !own.gone(),
+                "the child exits by itself and stays waitable while the attempt is inside its refused kill"
+            );
+            thread::sleep(PACE);
+        }
+        drop(held);
+        let stopped = stopped
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("the stop returns inside the hang guard");
+        assert_eq!(
+            stopped,
+            Ok(()),
+            "the stop collects the child whose exit shows only behind the refused kill: the read of its state works and reports the exit"
+        );
+        assert!(
+            own.gone(),
+            "the stop's wait takes the child out of the process table"
+        );
+        assert_eq!(
+            (child::kills(own), child::raw_exit(pid)),
+            ((1, 0), None),
+            "the attempt tried its kill once and no signal went out; the wait of the standard library, which runs behind a read of an exit, collected the child, and the collecting wait took no status"
+        );
+        let polled = call(&runner, "the poll", move |runner| runner.poll(id));
+        assert_eq!(
+            polled,
+            Ok(RunPoll::Ended(RunEnd::Stopped)),
+            "a poll behind the stop reads the run's end"
+        );
+        child::refuse_kill(pid, false);
+        let stopped = call(&runner, "a later stop", move |runner| runner.stop(id));
+        assert_eq!(stopped, Ok(()), "a later stop of the ended run is Ok");
+        let trace = run.trace();
+        assert!(
+            trace.len() == 1 && trace[0].killed.is_none(),
+            "the stop made the run's one end attempt, whose refused kill counts as unsent: {trace:?}"
+        );
+        assert_eq!(
+            child::kills(own),
+            (1, 0),
+            "no later call sends a signal to the collected child's id, though the system now permits the kill"
+        );
+        drop(seams);
+    }
 }

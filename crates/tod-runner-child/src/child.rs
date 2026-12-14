@@ -317,6 +317,11 @@ pub(crate) fn set_clock(pid: u32, at: Option<Instant>) {
 static REFUSED_KILLS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// When a refused kill removes a receiver from `HELD_KILLS`, it waits for a message or for all senders to drop.
+#[cfg(test)]
+static HELD_KILLS: std::sync::Mutex<Vec<(u32, std::sync::mpsc::Receiver<()>)>> =
+    std::sync::Mutex::new(Vec::new());
+
 #[cfg(test)]
 fn kill_refused(pid: u32) -> bool {
     let refused = REFUSED_KILLS
@@ -333,6 +338,18 @@ fn kill_refused(pid: u32) -> bool {
         let started = started.or(last).unwrap_or_default();
         let (refusals, signals) = kills.entry((pid, started)).or_default();
         *(if refused { refusals } else { signals }) += 1;
+    }
+    if refused {
+        let held = {
+            let mut held = HELD_KILLS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let at = held.iter().position(|(id, _)| *id == pid);
+            at.map(|at| held.swap_remove(at).1)
+        };
+        if let Some(held) = held {
+            let _ = held.recv();
+        }
     }
     refused
 }
@@ -353,6 +370,16 @@ pub(crate) fn kills(own: crate::roles::Identity) -> (u32, u32) {
     let (refusals, signals) = count(own.started()).unwrap_or_default();
     let (free_refusals, free_signals) = count(0).unwrap_or_default();
     (refusals + free_refusals, signals + free_signals)
+}
+
+#[cfg(test)]
+pub(crate) fn hold_refused_kill(pid: u32) -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel();
+    HELD_KILLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((pid, held));
+    release
 }
 
 #[cfg(test)]
