@@ -68,25 +68,29 @@ kill it read the exit, the wait returned signal 9 and the entry was gone in 40,0
 traced child's stop under `WEXITED` alone in 13,335 and 13,961 of the 20,000. The trial drove no refused kill and
 ran no case of the crate.
 
-The cases. `tests/status.rs` holds the read's own cases over four real children: one that exits by itself
-(exited by its code at two reads, then collected by std's wait with that code, then `ECHILD`); one that idles
-through 200 paced reads (running, then killed); one that made the test process its tracer and that `SIGSTOP`
-stopped (another report at each read, then killed and collected); and one whose first thread ended while a
-second thread runs on (running at 200 paced reads while `/proc` reads `Z`, then exited by its code). The test
-binary includes `src/status.rs` by path, since the read is private to the crate and the library's test module
-may hold no foreign call for a traced child. It runs with `harness = false`, so a role runs on the first thread
-of its process; its `main` answers `--list` and `--exact`, so `cargo test`, nextest and the silence case run it
-as they run the other binaries. `tests/child.rs` gains a traced peer that replaces its image from a thread other
-than its leader once it read its input's end, so the replacement falls inside the stop's grace: the stop answers
-`Ok`, and the id leaves the process table. The reaper's unit case of a refused kill holds that the child is
-collected with the code of its own exit and that a poll reads `Ended`, with no port call.
+The cases. `tests/status.rs` holds the read's own cases over four real children: one that exits by itself (exited
+by its code at two reads, then collected by std's wait with that code, then `ECHILD`); one that idles through 200
+paced reads (running, then killed); one that made the test process its tracer and that `SIGSTOP` stopped (another
+report at each read, then killed and collected); and one whose first thread ended while a second thread runs on
+(running at 200 paced reads while `/proc` reads `Z`, then exited by its code). The test binary includes
+`src/status.rs` by path, since the read is private to the crate and the library's test module may hold no foreign
+call for a traced child. The module is therefore compiled twice: once in the library, under the one `#[allow]`,
+and once in that test binary, a crate of its own outside the library's lint. The binary runs with
+`harness = false`, so a role runs on the first thread of its process; its `main` answers `--list` and `--exact`,
+so `cargo test`, nextest and the silence case run it as they run the other binaries, and it names each case that
+fails.
+`tests/child.rs` gains a traced peer that replaces its image from a thread other than its leader once it read its
+input's end, so the replacement falls inside the stop's grace: the stop answers `Ok`, and the id leaves the
+process table. The reaper's unit case of a refused kill holds that the child is collected with the code of its own
+exit and that a poll reads `Ended`, with no port call.
 
 Which files hold `unsafe`. The entry "The reservation test binary holds unsafe code of its own" in
 `39-a-model-request-is-a-trace-entry-whose-payload-is-a-manifest.md` says "no other file of the workspace holds
 `unsafe`". Three files of the workspace hold `unsafe`: `crates/tod-core/tests/rebuild_reservation.rs`;
-`crates/tod-runner-child/tests/support/peer.rs`, the test support, with the declaration of `ptrace`, its one
-call and one call of `libc::syscall` that ends the first thread of the fourth child above, since Rust has no
-safe call that ends one thread of a process; and `crates/tod-runner-child/src/status.rs`, the one block of this
-entry and the first `unsafe` in a library of the workspace. Two sentences of
+`crates/tod-runner-child/tests/support/peer.rs`, the test support, with the declaration of `ptrace`, its one call
+and one call of `libc::syscall` that ends the first thread of the fourth child above, since Rust has no safe call
+that ends one thread of a process; and `crates/tod-runner-child/src/status.rs`, the one block of this entry and
+the first `unsafe` in a library of the workspace. A fourth file, `crates/tod-runner-child/tests/status.rs`, holds
+no `unsafe` text of its own and compiles the module's block a second time, as stated above. Two sentences of
 `83-tod-runner-child-joins-the-workspace-nine-crates.md` change with this entry: the crate depends on `tod-core`,
 `postcard` and `libc`, and its `src/` denies unsafe code outside the module `status`.
