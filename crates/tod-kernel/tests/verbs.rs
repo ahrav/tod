@@ -5355,6 +5355,16 @@ fn a_step_whose_later_effect_is_refused_stores_no_payload_of_an_earlier_one() {
 /// operation of another compartment. `commit_step` loads both rows before it checks a store version.
 #[test]
 fn a_step_refuses_a_row_of_another_compartment_behind_a_replacement_out_of_range() {
+    refuses_a_row_apart_beside_a_replacement_out_of_range(false);
+}
+
+/// `commit_step` returns `WrongTask` for the foreign row before checking the replacement's store version.
+#[test]
+fn a_step_refuses_a_row_of_another_compartment_ahead_of_a_replacement_out_of_range() {
+    refuses_a_row_apart_beside_a_replacement_out_of_range(true);
+}
+
+fn refuses_a_row_apart_beside_a_replacement_out_of_range(apart_first: bool) {
     let rig = Rig::new();
     let (lease, child) = rig.leased_apart();
     let (task, _) = rig.task(lease.task);
@@ -5365,18 +5375,29 @@ fn a_step_refuses_a_row_of_another_compartment_behind_a_replacement_out_of_range
         |kind: &EffectKind, body: &[u8]| EffectRequest::new(kind.clone(), tracker(), body.to_vec());
     let mut kinds = ["comment", "label"].map(|kind| EffectKind::new(kind).unwrap());
     kinds.sort_by_key(|kind| derived(kind));
+    if apart_first {
+        kinds.reverse();
+    }
     let [replaced, foreign] = kinds;
     let intent = rig.kernel.request_effect(&lease, effect(&replaced, b"x"));
-    let (first, second) = (derived(&replaced), derived(&foreign));
-    assert_eq!(intent, Ok(first));
-    assert!(first < second, "the plan reaches the replacement first");
+    let (exhausted, apart) = (derived(&replaced), derived(&foreign));
+    assert_eq!(intent, Ok(exhausted));
+    let (first, second) = if apart_first {
+        (apart, exhausted)
+    } else {
+        (exhausted, apart)
+    };
+    assert!(
+        first < second,
+        "the plan reaches the row of another compartment first: {apart_first}"
+    );
     let elsewhere = CompartmentId::of(child);
     assert_ne!(task.compartment, elsewhere);
     let hash = rig.ports.ports().blob_store.put(elsewhere, b"old").unwrap();
-    let mut row = Operation::new(second, task.id, hash, tracker(), child, elsewhere, rig.at());
+    let mut row = Operation::new(apart, task.id, hash, tracker(), child, elsewhere, rig.at());
     rig.put(Record::Operation(row.clone()));
     // At three below the largest version a replacement's put would leave two, and a send needs three.
-    let store = Shifted::at(&rig, Key::Operation(first), u64::MAX - 3);
+    let store = Shifted::at(&rig, Key::Operation(exhausted), u64::MAX - 3);
     let (blobs, destination) = (BlobLog::over(&rig), Scripted::over(&rig, vec![]));
     let mut ports: Ports = rig.ports.worker().ports();
     ports.record_store = store.clone();
@@ -5403,8 +5424,8 @@ fn a_step_refuses_a_row_of_another_compartment_behind_a_replacement_out_of_range
         let both = vec![effect(&foreign, b"z"), effect(&replaced, b"y")];
         refused(KernelError::WrongTask, park, both);
     }
-    // When the second row belongs to `task.compartment`, `commit_step` returns `OutOfRange` for the replacement
-    // at `first`.
+    // When the row at `apart` belongs to `task.compartment`, `commit_step` returns `OutOfRange` for the
+    // replacement at `exhausted`.
     row.compartment = task.compartment;
     rig.put(Record::Operation(row));
     for park in [false, true] {
