@@ -2800,6 +2800,9 @@ mod acceptance {
         const STALE_WOKEN: &str =
             "acceptance::p3::a_step_reloads_a_named_wait_that_times_out_beside_a_set_bit";
 
+        /// A peer times out the wait a continuing step names, in the hook after the step's first read of that
+        /// wait, with `woken` already true. The timeout checks the task's version and preserves the task row, and
+        /// the step reloads the named wait and finds it `TimedOut`.
         #[test]
         fn a_step_reloads_a_named_wait_that_times_out_beside_a_set_bit() {
             let seed = tod_seed();

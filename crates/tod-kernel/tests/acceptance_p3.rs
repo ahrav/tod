@@ -2289,6 +2289,8 @@ mod acceptance {
 
         const WITNESS_INSIDE: &str = "acceptance::p3::a_settlement_of_the_witness_inside_a_woken_park_commit_refuses_the_park";
 
+        /// The park reads `woken` as true before a peer settles its witness in `before_commit`. The settlement
+        /// conflicts with the park's attempt and triggers its refusal.
         #[test]
         fn a_settlement_of_the_witness_inside_a_woken_park_commit_refuses_the_park() {
             let seed = tod_seed();
