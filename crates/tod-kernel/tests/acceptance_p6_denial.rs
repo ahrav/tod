@@ -191,20 +191,61 @@ impl Row {
         self.assert_answer(rule, task, to, Ok(want));
     }
 
+    /// `store` counts chain scope gets on both hits and misses.
+    fn scope_gets(&self, store: &Hooked) -> Vec<usize> {
+        let gets = |id: &ScopeId| store.reads(&Key::Scope(*id));
+        self.chain.iter().map(gets).collect()
+    }
+
+    /// If the stored row of `task` has both `exposed` and `read_private` set, `held_gets` captures the chain
+    /// scope get counts of `store` as the baseline for a read.
+    fn held_gets(&self, store: &Hooked, task: TaskId) -> Option<Vec<usize>> {
+        let row = self.rig.observer().get(&Key::Task(task)).unwrap()?;
+        let Record::Task(stored) = row.into_record() else {
+            panic!("{}: a task key holds another record", self.at());
+        };
+        (stored.exposed && stored.read_private).then(|| self.scope_gets(store))
+    }
+
+    /// `before` is the baseline `held_gets` captured through the reading handle `store` ahead of a read. When
+    /// the task row has both `exposed` and `read_private` set, the read preserves the get count of `store` for
+    /// every chain scope key.
+    fn assert_hold_gets(
+        &self,
+        rule: &str,
+        to: &DestinationId,
+        store: &Hooked,
+        before: Option<Vec<usize>>,
+    ) {
+        let Some(before) = before else {
+            return;
+        };
+        let (after, at) = (self.scope_gets(store), self.at());
+        let held = "a task that holds both facts is answered ahead of every scope get";
+        assert_eq!(
+            after, before,
+            "{at}: {rule}: {held}: the read for {to:?} took the reading handle's gets of the chain's scope \
+             keys from {before:?} to {after:?}"
+        );
+    }
+
     /// The read returns `want`, including when `want` is an error, and preserves the reading handle's commit
-    /// count and commit attempts, the destination log and the versioned store snapshot.
+    /// count and commit attempts, the destination log and the versioned store snapshot. For a task row that
+    /// has both `exposed` and `read_private` set as the read starts, the reading handle's get count of each
+    /// chain scope key is equal before and after the read.
     fn assert_answer(&self, rule: &str, task: TaskId, to: &DestinationId, want: Answer) {
         let (observer, caller, at) = (self.rig.observer(), self.store.records(), self.at());
         let state = || {
             let (log, attempts) = (self.rig.destination.log(), self.store.commit_attempts());
             (caller.commits(), attempts, log, snapshot(observer))
         };
-        let before = state();
+        let (before, gets) = (state(), self.held_gets(&self.store, task));
         let got = self.rig.kernel.publish_denial(task, to);
         assert_eq!(
             got, want,
             "{at}: {rule}: the read for {to:?} answered {got:?}"
         );
+        self.assert_hold_gets(rule, to, &self.store, gets);
         let rule = format!("{at}: {rule}: the read for {to:?} writes and sends nothing");
         assert_eq!(state(), before, "{rule}");
     }
@@ -214,7 +255,9 @@ impl Row {
     /// answers `want`, commits nothing through its handle, reaches no destination and makes no indexed read:
     /// the store fails the first one.
     /// The reading handle's commit-attempt count stays constant across the read. The store's versioned rows
-    /// after the read equal the rows before it with the peers' puts applied in commit order.
+    /// after the read equal the rows before it with the peers' puts applied in commit order. For a task row
+    /// that has both `exposed` and `read_private` set as the read starts, the handle's get count of each chain
+    /// scope key is equal before and after the read.
     fn assert_read_across(
         &self,
         rule: &str,
@@ -235,6 +278,7 @@ impl Row {
             (store.records().commits(), attempts, log)
         };
         let (before, rows) = (state(), snapshot(observer));
+        let gets = self.held_gets(&store, task);
         locked(&self.puts).clear();
         let got = kernel.publish_denial(task, to);
         let (at, ran) = (self.at(), store.ran().after_get);
@@ -243,6 +287,7 @@ impl Row {
             "{at}: {rule}: the read for {to:?} answered {got:?} across {ran} hooks"
         );
         assert!(ran > 0, "{at}: {rule}: no hook ran inside the read");
+        self.assert_hold_gets(rule, to, &store, gets);
         let indexed = store.ran().read_faults;
         assert_eq!(
             indexed, 0,
