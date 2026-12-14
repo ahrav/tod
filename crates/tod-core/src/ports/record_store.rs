@@ -1130,6 +1130,7 @@ impl Mint {
                     task.state = TaskState::Running;
                     task.fencing_token = token(u64::MAX);
                     (task.exposed, task.read_private) = (true, true);
+                    task.woken = true;
                 }
                 Record::Task(task)
             }
@@ -1382,15 +1383,19 @@ fn touched(record: &Record) -> Record {
 fn states_the_fixtures_leave_out(record: &Record) -> Vec<Record> {
     match record.clone() {
         Record::Task(task) => [
-            (TaskState::Waiting, (true, false)),
-            (TaskState::Done, (false, true)),
-            (TaskState::Cancelled, (task.exposed, task.read_private)),
+            (TaskState::Waiting, (true, false, !task.woken)),
+            (TaskState::Done, (false, true, task.woken)),
+            (
+                TaskState::Cancelled,
+                (task.exposed, task.read_private, task.woken),
+            ),
         ]
-        .map(|(state, (exposed, read_private))| {
+        .map(|(state, (exposed, read_private, woken))| {
             Record::Task(Task {
                 state,
                 exposed,
                 read_private,
+                woken,
                 ..task.clone()
             })
         })
@@ -2012,6 +2017,17 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
             let flips = [
                 Task {
                     exposed: !last.exposed,
+                    ..last.clone()
+                },
+                Task {
+                    exposed: !last.exposed,
+                    read_private: !last.read_private,
+                    ..last.clone()
+                },
+                Task {
+                    exposed: !last.exposed,
+                    read_private: !last.read_private,
+                    woken: !last.woken,
                     ..last.clone()
                 },
                 Task {
@@ -6320,6 +6336,7 @@ mod tests {
         SizesOnlyInserts,
         TaskKeepsItsFirst(Kept),
         TaskKeepsItsFactsBesideItsState,
+        TaskKeepsItsBitBesideItsState,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6327,6 +6344,7 @@ mod tests {
         State,
         Exposed,
         ReadPrivate,
+        Woken,
     }
 
     /// Each `Fault` injects a `RecordStore` contract violation for `conformance` or `conformance_indexed` to detect.
@@ -6840,6 +6858,7 @@ mod tests {
                                 Kept::State => task.state = old.state,
                                 Kept::Exposed => task.exposed = old.exposed,
                                 Kept::ReadPrivate => task.read_private = old.read_private,
+                                Kept::Woken => task.woken = old.woken,
                             }
                         }
                         put
@@ -6858,6 +6877,23 @@ mod tests {
                             && task.state == old.state
                         {
                             (task.exposed, task.read_private) = (old.exposed, old.read_private);
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(keeping).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::TaskKeepsItsBitBesideItsState => {
+                    let keeping = |put: &Put| {
+                        let mut put = put.clone();
+                        let old = held(&put.key()).map(Versioned::into_record);
+                        if let (Record::Task(task), Some(Record::Task(old))) =
+                            (&mut put.record, old)
+                            && task.state == old.state
+                        {
+                            task.woken = old.woken;
                         }
                         put
                     };
@@ -7790,6 +7826,18 @@ mod tests {
     #[should_panic(expected = "a Task keeps the facts of a put that leaves its state")]
     fn the_first_suite_catches_a_task_that_keeps_its_facts_beside_its_state() {
         run_first_faulty(Fault::TaskKeepsItsFactsBesideItsState);
+    }
+
+    #[test]
+    #[should_panic(expected = "a Task keeps the state it was put in")]
+    fn the_first_suite_catches_a_task_that_keeps_its_first_woken() {
+        run_first_faulty(Fault::TaskKeepsItsFirst(Kept::Woken));
+    }
+
+    #[test]
+    #[should_panic(expected = "a Task keeps the facts of a put that leaves its state")]
+    fn the_first_suite_catches_a_task_that_keeps_its_bit_beside_its_state() {
+        run_first_faulty(Fault::TaskKeepsItsBitBesideItsState);
     }
 
     #[test]

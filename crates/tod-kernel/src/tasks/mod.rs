@@ -315,7 +315,7 @@ impl Kernel {
                 Some((stored, _)) if stored.task != task.id => Err(KernelError::WrongTask),
                 Some((stored, _)) => Ok(Registration::Found(stored.state)),
                 None if task.state != TaskState::Running => Err(KernelError::IllegalTransition),
-                None => return self.plan_registration(lease, &task, version, &wait),
+                None => return self.plan_registration(lease, task, version, &wait),
             };
             self.answer_under(task.id, version, answer)
         });
@@ -335,15 +335,15 @@ impl Kernel {
     fn plan_registration(
         &self,
         lease: &Lease,
-        task: &Task,
+        task: Task,
         version: u64,
         request: &WaitRequest,
     ) -> Result<Plan<Registration>, KernelError> {
-        let (new, completion) = self.new_wait(task, request)?;
+        let (new, completion) = self.new_wait(&task, request)?;
         let stored = new.clone();
         let mut transaction = Transaction::new()
             .fence(lease.task, lease.token)
-            .put(Record::Task(task.clone()), Expect::Version(version))
+            .put(Record::Task(task), Expect::Version(version))
             .put(Record::Wait(new), Expect::Absent);
         if let Some((event, event_version)) = completion {
             let expect = Expect::Version(event_version);

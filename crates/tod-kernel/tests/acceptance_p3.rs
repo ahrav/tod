@@ -2069,11 +2069,10 @@ mod acceptance {
                 if pending {
                     rig.take_in(arrival("completion").with_correlation_id(correlation));
                 }
-                let answer = Arc::new(Mutex::new(None));
-                let (answered, peer, held) = (answer.clone(), rig.other_worker(), lease.clone());
+                let (peer, held, label) = (rig.other_worker(), lease.clone(), run.clone());
                 hooked.after_read(move || {
                     let registered = peer.register_wait(&held, wait_on(correlation, deadline));
-                    *locked(&answered) = Some(registered);
+                    assert_eq!(registered, Ok(stored), "{label}: the registration's answer");
                 });
                 let (from, reads) = (hooked.commit_attempts().len(), hooked.wait_limits().len());
                 let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
@@ -2085,11 +2084,6 @@ mod acceptance {
                 );
                 let conflict = Err(CommitError::Conflict(Key::Task(lease.task)));
                 let attempts: Vec<_> = [conflict].into_iter().chain(after).collect();
-                assert_eq!(
-                    *locked(&answer),
-                    Some(Ok(stored)),
-                    "{run}: the registration's answer"
-                );
                 assert_eq!(finished, answer_of_finish, "{run}: the finish's answer");
                 assert_eq!(
                     hooked.commit_attempts()[from..],
@@ -2293,6 +2287,55 @@ mod acceptance {
             }
         }
 
+        const WITNESS_INSIDE: &str = "acceptance::p3::a_settlement_of_the_witness_inside_a_woken_park_commit_refuses_the_park";
+
+        #[test]
+        fn a_settlement_of_the_witness_inside_a_woken_park_commit_refuses_the_park() {
+            let seed = tod_seed();
+            let run = format!("{WITNESS_INSIDE} at TOD_SEED={seed}");
+            let offset = Stream::new(seed, WITNESS_INSIDE).between(1, LEASE_TERM_MS / 2);
+            let fx = Parker::new(offset);
+            let offer = fx.offer(Settles::ByCompletion);
+            let settled = fx.rig.kernel.settle_wait(fx.other, offer);
+            assert_eq!(
+                settled,
+                Ok(SettleOutcome::Settled),
+                "{run}: the first settlement"
+            );
+            let before = fx.rig.task(fx.lease.task);
+            assert!(before.0.woken, "{run}: the bit is set at the park's read");
+            let completion = arrival("witness").with_correlation_id(fx.witness);
+            let offer = Settlement::Completion(fx.rig.take_in(completion));
+            let (peer, witness) = (fx.rig.other_worker(), fx.witness);
+            fx.hooked.before_commit(move || {
+                let settled = peer.settle_wait(witness, offer);
+                assert_eq!(
+                    settled,
+                    Ok(SettleOutcome::Settled),
+                    "the witness's settlement"
+                );
+            });
+            let from = fx.hooked.commit_attempts().len();
+            let park = fx.rig.kernel.commit_step(&fx.lease, bare_park());
+            assert_eq!(park, Err(KernelError::IllegalTransition), "{run}: the park");
+            assert_eq!(
+                fx.hooked.ran().before_commit,
+                1,
+                "{run}: the settlement ran"
+            );
+            assert_eq!(
+                fx.hooked.commit_attempts()[from..],
+                [Err(CommitError::Conflict(Key::Wait(witness)))],
+                "{run}: the woken park's one attempt conflicts on its witness, whose settlement checks the task"
+            );
+            assert_eq!(
+                fx.rig.task(fx.lease.task),
+                before,
+                "{run}: the task row and version"
+            );
+            assert_eq!(fx.rig.wait(witness).state, WaitState::Completed, "{run}");
+        }
+
         const NAMED: &str =
             "acceptance::p3::a_park_naming_only_its_new_wait_behind_a_settlement_stores_pending";
 
@@ -2346,10 +2389,10 @@ mod acceptance {
                 fx.rig.kernel.commit_step(&fx.lease, step)
             };
             let listed = fx.rig.correlation();
-            let completion = fx
+            let listed_completion = fx
                 .rig
                 .take_in(arrival("listed").with_correlation_id(listed));
-            assert_eq!(step(&[listed], vec![completion]), Ok(()), "{run}");
+            assert_eq!(step(&[listed], vec![listed_completion]), Ok(()), "{run}");
             assert_eq!(fx.rig.wait(listed).state, WaitState::Completed, "{run}");
             let clear = (TaskState::Running, false);
             assert_eq!(
@@ -2360,7 +2403,12 @@ mod acceptance {
             let (born, open) = (fx.rig.correlation(), fx.rig.correlation());
             let completion = fx.rig.take_in(arrival("born").with_correlation_id(born));
             let committed = fx.committed();
-            assert_eq!(step(&[born, open], vec![]), Ok(()), "{run}");
+            // The first step handled `listed_completion` and bound it to the task.
+            assert_eq!(
+                step(&[born, open], vec![listed_completion]),
+                Ok(()),
+                "{run}"
+            );
             let states = (fx.rig.wait(born).state, fx.rig.wait(open).state);
             assert_eq!(states, (WaitState::Completed, WaitState::Open), "{run}");
             assert_eq!(
@@ -2368,12 +2416,13 @@ mod acceptance {
                 EventStatus::Handled,
                 "{run}"
             );
-            let keys = vec![
-                Key::Wait(born),
-                Key::Wait(open),
-                Key::Event(completion),
-                Key::Task(fx.lease.task),
-            ];
+            let mut events = vec![listed_completion, completion];
+            events.sort();
+            let keys: Vec<Key> = [Key::Wait(born), Key::Wait(open)]
+                .into_iter()
+                .chain(events.into_iter().map(Key::Event))
+                .chain([Key::Task(fx.lease.task)])
+                .collect();
             let what = "the step's one commit and its puts";
             assert_eq!(put_keys(&committed), vec![keys], "{run}: {what}");
             let set = (TaskState::Running, true);
@@ -2397,6 +2446,8 @@ mod acceptance {
         /// a settlement of a `Pending` task's wait, each commit the event and the wait alone and leave the task
         /// row and its version as stored. The holder's claim behind them and its park beside the witness meet a
         /// clear bit, and the park stores `Waiting`.
+        /// A completion offered to a settled wait after either the claim or the park ends `Handled` in a commit
+        /// of the event alone.
         #[test]
         fn a_settlement_beside_a_set_bit_or_a_pending_task_leaves_the_task_row() {
             let seed = tod_seed();
@@ -2409,9 +2460,7 @@ mod acceptance {
                 let registered = fx.rig.kernel.register_wait(&fx.lease, request);
                 assert_eq!(registered, Ok(WaitState::Open), "{run}");
             }
-            // Settles `correlation` by a completion taken in for it and returns the put keys of the settling
-            // call's applied commits beside the keys of the event and the wait alone.
-            let settle = |correlation: CorrelationId| {
+            let settle = |correlation: CorrelationId, version: u64| {
                 let arrival = arrival(&format!("completion-{correlation:?}"));
                 let event = fx.rig.take_in(arrival.with_correlation_id(correlation));
                 let committed = fx.committed();
@@ -2422,8 +2471,31 @@ mod acceptance {
                     Ok(SettleOutcome::Settled),
                     "{run}: {correlation:?}"
                 );
+                let guards = locked(&committed)
+                    .iter()
+                    .map(|t| t.guards().to_vec())
+                    .collect();
+                let check = Guard::Check(Key::Task(fx.lease.task), Expect::Version(version));
                 let alone = vec![vec![Key::Event(event), Key::Wait(correlation)]];
-                (put_keys(&committed), alone)
+                ((put_keys(&committed), guards), (alone, vec![vec![check]]))
+            };
+            let late = |correlation: CorrelationId, label: &str| {
+                let event = fx
+                    .rig
+                    .take_in(arrival(label).with_correlation_id(correlation));
+                let committed = fx.committed();
+                let offer = Settlement::Completion(event);
+                let settled = fx.rig.kernel.settle_wait(correlation, offer);
+                let already = SettleOutcome::AlreadySettled(WaitState::Completed);
+                assert_eq!(settled, Ok(already), "{run}: {label}");
+                let stored = fx.rig.event(event);
+                let handled = (EventStatus::Handled, Some(fx.lease.task));
+                assert_eq!((stored.status, stored.task), handled, "{run}: {label}");
+                assert_eq!(
+                    put_keys(&committed),
+                    vec![vec![Key::Event(event)]],
+                    "{run}: {label}"
+                );
             };
             let offer = fx.offer(Settles::ByCompletion);
             let settled = fx.rig.kernel.settle_wait(fx.other, offer);
@@ -2434,8 +2506,11 @@ mod acceptance {
             );
             let set = fx.rig.task(fx.lease.task);
             assert!(set.0.woken, "{run}: the first settlement set the bit");
-            let (puts, alone) = settle(second);
-            assert_eq!(puts, alone, "{run}: the second settlement puts no task row");
+            let (puts, alone) = settle(second, set.1);
+            assert_eq!(
+                puts, alone,
+                "{run}: the second settlement checks the task row"
+            );
             assert_eq!(
                 fx.rig.task(fx.lease.task),
                 set,
@@ -2446,10 +2521,10 @@ mod acceptance {
             let woke = fx.rig.task(fx.lease.task);
             let state = (woke.0.state, woke.0.woken);
             assert_eq!(state, (TaskState::Pending, false), "{run}: the park");
-            let (puts, alone) = settle(third);
+            let (puts, alone) = settle(third, woke.1);
             assert_eq!(
                 puts, alone,
-                "{run}: the Pending task's settlement puts no task row"
+                "{run}: the Pending task's settlement checks the task row"
             );
             assert_eq!(
                 fx.rig.task(fx.lease.task),
@@ -2458,10 +2533,30 @@ mod acceptance {
             );
             let again = fx.rig.kernel.claim(fx.lease.task);
             let again = again.unwrap_or_else(|error| panic!("{run}: {error:?}"));
+            let claimed = fx.rig.task(fx.lease.task);
+            let running = (claimed.0.state, claimed.0.woken);
+            assert_eq!(running, (TaskState::Running, false), "{run}: the claim");
+            late(fx.other, "late-beside-running");
+            assert_eq!(
+                fx.rig.task(fx.lease.task),
+                claimed,
+                "{run}: a late completion leaves the running task's row and bit"
+            );
             let park = fx.rig.kernel.commit_step(&again, bare_park());
             assert_eq!(park, Ok(()), "{run}: the park under the second claim");
-            let parked = (TaskState::Waiting, false);
-            assert_eq!(fx.state(), parked, "{run}: the park beside the witness");
+            let waiting = fx.rig.task(fx.lease.task);
+            let parked = (waiting.0.state, waiting.0.woken);
+            assert_eq!(
+                parked,
+                (TaskState::Waiting, false),
+                "{run}: the park beside the witness"
+            );
+            late(second, "late-beside-waiting");
+            assert_eq!(
+                fx.rig.task(fx.lease.task),
+                waiting,
+                "{run}: a late completion leaves the waiting task's row"
+            );
         }
 
         const PARKED_INSIDE: &str =
@@ -2486,10 +2581,7 @@ mod acceptance {
                 "{run}: the first settlement"
             );
             assert!(fx.task().woken, "{run}: the first settlement set the bit");
-            let late = fx.rig.correlation();
-            let request = wait_on(late, fx.claimed + LEASE_TERM_MS);
-            let registered = fx.rig.kernel.register_wait(&fx.lease, request);
-            assert_eq!(registered, Ok(WaitState::Open), "{run}");
+            let late = fx.witness;
             let completion = arrival("late").with_correlation_id(late);
             let offer = Settlement::Completion(fx.rig.take_in(completion));
             let (ports, _) = fx.rig.worker_ports();

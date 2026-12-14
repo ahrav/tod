@@ -421,6 +421,9 @@ mod acceptance {
 
         type Woken = Arc<Mutex<Vec<(CorrelationId, TaskState)>>>;
 
+        /// `TaskPuts` holds, for each commit that applied through the hooked store, the task rows it put.
+        type TaskPuts = Arc<Mutex<Vec<Vec<Task>>>>;
+
         /// A task that serves a finding holds an open wait, an `Intended` operation and an owner link with no
         /// result. Its finish carries one handled event and names the wait check, then `Evidence`, then
         /// `ProtectedCheck` as each is cured, and then commits.
@@ -1991,7 +1994,6 @@ mod acceptance {
                 let park = Step::new(vec![], waits, vec![], StepEnd::Park);
                 assert_eq!(fx.kernel().commit_step(&lease, park), Ok(()));
                 assert_eq!(fx.rig.wait(parked).state, WaitState::Open);
-                // The timeout settled a wait of the running task, so the park stores the task `Pending`.
                 assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Pending);
                 WaitState::TimedOut
             };
@@ -2159,12 +2161,19 @@ mod acceptance {
         /// `Handled`, the event carries the pair's correlation ID and that ID's wait is stored settled. The event
         /// of each pair in `taken` must have a row. The returned log holds the task state read after each commit
         /// that completes a wait, beside that wait's correlation ID.
-        fn watch_commits(fx: &Fx, hooked: &Hooked, taken: &Taken) -> Woken {
+        fn watch_commits(fx: &Fx, hooked: &Hooked, taken: &Taken) -> (Woken, TaskPuts) {
             let (observer, taken) = (fx.rig.worker_store(), taken.clone());
             let woken = Arc::new(Mutex::new(vec![]));
             let log = woken.clone();
+            let task_puts = Arc::new(Mutex::new(vec![]));
+            let task_log = task_puts.clone();
             hooked.record_commits(move |transaction| {
                 let puts = transaction.puts();
+                let tasks = puts.iter().filter_map(|put| match put.record() {
+                    Record::Task(task) => Some(task.clone()),
+                    _ => None,
+                });
+                task_log.lock().unwrap().push(tasks.collect());
                 for put in puts {
                     let Record::Wait(wait) = put.record() else {
                         continue;
@@ -2212,7 +2221,7 @@ mod acceptance {
                     }
                 }
             });
-            woken
+            (woken, task_puts)
         }
 
         #[track_caller]
@@ -2237,12 +2246,11 @@ mod acceptance {
             let lease = fx.task(Serves::Goal);
             let (kernel, hooked) = fx.hooked();
             let taken = Arc::new(Mutex::new(vec![]));
-            let woken = watch_commits(&fx, &hooked, &taken);
+            let (woken, task_puts) = watch_commits(&fx, &hooked, &taken);
             let check = |calls: usize, requested: &[CorrelationId], woke: TaskState| {
-                // Each call runs its own hook; the park's call also ran the reader of the parked row.
                 assert_eq!(
                     hooked.ran().before_commit,
-                    calls + 1,
+                    calls,
                     "the hook ran inside call {calls}"
                 );
                 let taken = taken.lock().unwrap();
@@ -2282,14 +2290,6 @@ mod acceptance {
                     );
                 }
             };
-            // The hook queued last runs first: the completions' hook at the park's own commit, and the reader
-            // of the parked row at the second commit of the call, the look's.
-            let parked_row = Arc::new(Mutex::new(None));
-            let (row, observer, task) = (parked_row.clone(), fx.rig.worker_store(), lease.task);
-            hooked.before_commit(move || {
-                let held = observer.get(&Key::Task(task)).unwrap();
-                *row.lock().unwrap() = held.map(Versioned::into_record);
-            });
             let parked = fx.rig.correlation();
             completions_in_between(&fx, &hooked, &[parked], "Park-1", &taken);
             let park = Step::new(
@@ -2298,10 +2298,17 @@ mod acceptance {
                 vec![],
                 StepEnd::Park,
             );
+            let from = task_puts.lock().unwrap().len();
             assert_eq!(kernel.commit_step(&lease, park), Ok(()));
             check(1, &[parked], TaskState::Pending);
-            let Some(Record::Task(stored)) = parked_row.lock().unwrap().take() else {
-                panic!("the hook ahead of the look's commit read the task row")
+            let applied = task_puts.lock().unwrap()[from..].to_vec();
+            let [park_puts, look_puts] = &applied[..] else {
+                panic!(
+                    "the park's call applied two commits, the park's and the look's: {applied:?}"
+                )
+            };
+            let [stored] = &park_puts[..] else {
+                panic!("the park's commit puts the task once: {park_puts:?}")
             };
             assert_eq!(
                 (stored.state, stored.woken),
@@ -2310,13 +2317,14 @@ mod acceptance {
             );
             let looked = Task {
                 state: TaskState::Pending,
-                ..stored
+                ..stored.clone()
             };
             assert_eq!(
-                fx.rig.task(lease.task).0,
-                looked,
+                look_puts[..],
+                [looked.clone()][..],
                 "the look's commit put the task `Pending` with the bit clear"
             );
+            assert_eq!(fx.rig.task(lease.task).0, looked, "the stored task");
 
             let lease = fx.kernel().claim(lease.task).unwrap();
             let running = |calls: usize, what: &str| {
@@ -2333,7 +2341,7 @@ mod acceptance {
             for (calls, count) in (3..).zip([1, 2]) {
                 let correlations: Vec<CorrelationId> =
                     (0..count).map(|_| fx.rig.correlation()).collect();
-                let key = format!("{:?}-{count}", StepEnd::Continue);
+                let key = format!("Continue-{count}");
                 completions_in_between(&fx, &hooked, &correlations, &key, &taken);
                 let waits = correlations.iter().map(|&c| wait_on(c, DEADLINE)).collect();
                 let step = Step::new(vec![], waits, vec![], StepEnd::Continue);
@@ -2383,7 +2391,7 @@ mod acceptance {
             let taker = Kernel::new(wired, WorkerId::mint(fx.rig.at(), fx.rig.draw()).unwrap());
             let source = fx.rig.source.clone();
             let taken = Arc::new(Mutex::new(vec![]));
-            let woken = watch_commits(&fx, &hooked, &taken);
+            let (woken, _) = watch_commits(&fx, &hooked, &taken);
             let stored = taken.clone();
             let take = move || {
                 let outcome = taker.intake(&source, 8).unwrap();
@@ -2787,6 +2795,55 @@ mod acceptance {
             for during in [true, false] {
                 look_past_a_page(n, during);
             }
+        }
+
+        const STALE_WOKEN: &str =
+            "acceptance::p3::a_step_reloads_a_named_wait_that_times_out_beside_a_set_bit";
+
+        #[test]
+        fn a_step_reloads_a_named_wait_that_times_out_beside_a_set_bit() {
+            let seed = tod_seed();
+            let n = Stream::new(seed, STALE_WOKEN).between(0, u64::from(u32::MAX));
+            let run = format!("{STALE_WOKEN} at TOD_SEED={seed}");
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let (earlier, correlation) = (fx.rig.correlation(), fx.rig.correlation());
+            for registered in [earlier, correlation] {
+                let request = wait_on(registered, DEADLINE);
+                let state = fx.kernel().register_wait(&lease, request);
+                assert_eq!(state, Ok(WaitState::Open), "{run}");
+            }
+            fx.time_out(earlier);
+            let set = fx.rig.task(lease.task);
+            assert!(set.0.woken, "{run}: the bit is set at the step's read");
+            let event = fx.event("stale-woken", Some(lease.task), Some(correlation));
+            let (kernel, hooked) = fx.hooked();
+            let (peer, _) = fx.worker();
+            hooked.after_get(Key::Wait(correlation), move || {
+                let settled = peer.settle_wait(correlation, Settlement::Timeout);
+                assert_eq!(settled, Ok(SettleOutcome::Settled), "the peer's timeout");
+            });
+            let request = wait_on(correlation, DEADLINE);
+            let step = Step::new(vec![event], vec![request], vec![], StepEnd::Continue);
+            assert_eq!(kernel.commit_step(&lease, step), Ok(()), "{run}: the step");
+            assert_eq!(
+                hooked.ran().after_get,
+                1,
+                "{run}: the timeout landed inside the step"
+            );
+            assert_eq!(
+                hooked.commit_attempts(),
+                [Ok(())],
+                "{run}: the timeout beside the set bit moves no task row, so the step's one plan reloads the wait"
+            );
+            assert_eq!(fx.rig.event_status(event), EventStatus::Handled, "{run}");
+            assert_eq!(fx.rig.wait(correlation).state, WaitState::TimedOut, "{run}");
+            let stepped = fx.rig.task(lease.task).0;
+            assert_eq!(
+                (stepped.state, stepped.woken),
+                (TaskState::Running, true),
+                "{run}"
+            );
         }
 
         /// `ClaimAt` selects when the successor claims the task during `register_wait` or `commit_step`.

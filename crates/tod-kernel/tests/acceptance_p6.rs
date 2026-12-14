@@ -842,10 +842,8 @@ mod acceptance {
                 "every verb keeps both facts"
             );
             world.observer().advance(LEASE_TERM_MS * 2);
-            let taken = rig
-                .other_worker()
-                .claim(held)
-                .expect("a takeover past the lease");
+            let taker = rig.other_worker();
+            let taken = taker.claim(held).expect("a takeover past the lease");
             assert_eq!(rig.task(held).0.fencing_token, taken.token);
             assert_eq!(
                 world.facts(held),
@@ -856,6 +854,23 @@ mod acceptance {
             let waits = vec![wait_on(rig.correlation(), deadline)];
             let park = Step::new(vec![], waits, vec![], StepEnd::Park);
             assert_eq!(world.kernel().commit_step(&taken, park), Ok(()));
+            let parked = rig.task(held).0;
+            assert_eq!(
+                (parked.state, parked.woken),
+                (TaskState::Pending, false),
+                "the park answers the bit that the sweep's settlements set"
+            );
+            let again = taker
+                .claim(held)
+                .expect("the taker claims its woken task again");
+            let park = Step::new(vec![], vec![], vec![], StepEnd::Park);
+            assert_eq!(world.kernel().commit_step(&again, park), Ok(()));
+            let parked = rig.task(held).0;
+            assert_eq!(
+                (parked.state, parked.woken),
+                (TaskState::Waiting, false),
+                "the second park meets a clear bit"
+            );
             world.observer().advance(200);
             let woken = world
                 .kernel()
