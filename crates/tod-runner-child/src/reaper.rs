@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use tod_core::port_error::PortError;
 
-use crate::child::{self, Status};
+use crate::child::{self, Kill, Status};
 use crate::pump::Run;
 
 const PACE: Duration = Duration::from_millis(1);
@@ -54,10 +54,11 @@ impl Handed {
         if self.kill && self.signal().is_ok() {
             self.kill = false;
         }
-        let status = child::status(&mut self.child, self.kill);
+        let kill = if self.kill { Kill::Refused } else { Kill::Sent };
+        let status = child::status(&mut self.child, kill);
         #[cfg(test)]
         if matches!(status, Ok(Status::Collected))
-            && let Ok(Some(waited)) = self.child.try_wait()
+            && let Some(waited) = child::collected(&mut self.child)
         {
             let mut collected = COLLECTED.lock().unwrap_or_else(PoisonError::into_inner);
             collected.insert(self.child.id(), waited);
@@ -132,7 +133,6 @@ mod tests {
 
     const FINAL: &str = "the killed child reported a stop: it is dead or dying, and its process entry stays until the host exits";
     const OVERRUN: &str = "the killed child outlasted the end bound; the adapter finishes its reap";
-    const PACES: u32 = 200;
 
     struct RefusedKill(u32);
 
@@ -142,12 +142,33 @@ mod tests {
         }
     }
 
-    struct Kept(Handed);
+    struct Kept(Option<Handed>);
+
+    impl Kept {
+        #[track_caller]
+        fn taken(handed: &mpsc::Receiver<Handed>) -> Self {
+            Self(Some(
+                handed
+                    .recv_timeout(roles::HANG_GUARD)
+                    .expect("the run hands its child over"),
+            ))
+        }
+
+        fn entry(&mut self) -> &mut Handed {
+            self.0.as_mut().expect("the case holds the entry")
+        }
+
+        fn released(mut self) -> Handed {
+            self.0.take().expect("the case holds the entry")
+        }
+    }
 
     impl Drop for Kept {
         fn drop(&mut self) {
-            let _ = self.0.child.kill();
-            let _ = self.0.child.wait();
+            if let Some(mut handed) = self.0.take() {
+                let _ = handed.child.kill();
+                let _ = handed.child.wait();
+            }
         }
     }
 
@@ -257,29 +278,14 @@ mod tests {
     }
 
     #[test]
-    fn an_exited_child_stays_waitable_while_its_kill_and_its_state_read_are_both_refused() {
+    fn an_exited_child_is_collected_while_its_kill_and_its_state_read_are_both_refused() {
         let (hand, handed) = mpsc::channel();
         let (run, pid, failed, refused) = handed_over_exited_under_both_refusals(hand);
-        let mut late = Kept(
-            handed
-                .recv_timeout(roles::HANG_GUARD)
-                .expect("the run hands its child over"),
-        );
+        let mut late = Kept::taken(&handed);
         assert!(
-            late.0.kill,
+            late.entry().kill,
             "a run that sent no kill hands its child over with the kill owed"
         );
-        for pass in 1..=PACES {
-            assert!(
-                !late.0.collect(),
-                "pass {pass}: the entry whose kill and whose state read the system refuses stays with the reaper"
-            );
-            assert!(late.0.kill, "pass {pass}: the refused kill stays owed");
-            assert!(
-                roles::exited(pid),
-                "pass {pass}: while the kill is owed a failed read opens no wait, so the exited shell stays a zombie"
-            );
-        }
         let polled = {
             let run = Arc::clone(&run);
             roles::guarded("a poll", move || run.poll())
@@ -287,14 +293,56 @@ mod tests {
         assert!(
             matches!(&polled, Err(error) if error.kind() == PortErrorKind::Unavailable
                 && error.detail() == OVERRUN),
-            "a poll while both refusals stand reads the unfinished end: {polled:?}"
+            "a poll ahead of the reaper's first pass reads the unfinished end: {polled:?}"
+        );
+        assert!(
+            late.entry().collect(),
+            "the first pass collects the exited child, though the system refuses its kill and its state read"
+        );
+        let entry = late.released();
+        assert!(entry.kill, "the refused kill stays unsent");
+        assert_eq!(
+            child::kills(pid),
+            (1, 0),
+            "the pass tried the owed kill once, and no signal went out"
+        );
+        drop(entry);
+        assert!(
+            roles::gone(pid),
+            "the wait behind the refused kill and the failed read takes the child's id out of the process table"
         );
         drop(refused);
         assert!(
-            late.0.collect(),
+            roles::gone(pid),
+            "the id stays out of the process table behind the lifted refusal"
+        );
+        assert_eq!(
+            collected_code(pid),
+            (Some(0), None),
+            "the wait collects the shell's own exit at its input's end"
+        );
+        let polled = roles::guarded("the poll", move || run.poll());
+        assert_eq!(
+            polled,
+            Ok(RunPoll::Ended(RunEnd::Stopped)),
+            "a poll behind the collection reads the run's end"
+        );
+        assert_eq!(
+            child::kills(pid),
+            (1, 0),
+            "the poll behind the lifted refusal sends no signal to the collected child's id"
+        );
+        drop(failed);
+
+        let (hand, handed) = mpsc::channel();
+        let (run, pid, failed, refused) = handed_over_exited_under_both_refusals(hand);
+        let mut late = Kept::taken(&handed);
+        drop(refused);
+        assert!(
+            late.entry().collect(),
             "once the system permits the kill, the pass behind it collects the child, though its state read still fails"
         );
-        assert!(!late.0.kill, "that pass sent the owed kill");
+        assert!(!late.entry().kill, "that pass sent the owed kill");
         assert!(
             roles::gone(pid),
             "the wait behind the kill takes the child's id out of the process table"
@@ -310,22 +358,15 @@ mod tests {
             Ok(RunPoll::Ended(RunEnd::Stopped)),
             "a poll behind the collection reads the run's end"
         );
-        drop(failed);
+        drop((failed, late));
 
         let reaper = super::start().expect("the reaper thread starts");
         let (run, pid, failed, refused) = handed_over_exited_under_both_refusals(reaper);
-        for pace in 1..=PACES {
-            thread::sleep(PACE);
-            assert!(
-                roles::exited(pid),
-                "pace {pace}: the reaper thread makes no wait while both refusals stand, so the exited shell stays a zombie"
-            );
-        }
-        drop(refused);
         roles::await_gone(
             pid,
-            "the reaper thread collects the child once the system permits its kill, with no port call",
+            "the reaper thread collects the exited child while both refusals stand, with no port call",
         );
+        drop(refused);
         assert_eq!(
             marked(&run),
             RunPoll::Ended(RunEnd::Stopped),

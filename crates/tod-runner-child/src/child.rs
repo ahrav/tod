@@ -149,8 +149,9 @@ pub(crate) fn end(
 ) -> (Option<Instant>, Outcome) {
     #[cfg(test)]
     let pid = child.id();
+    let ahead = if kill { Kill::Owed } else { Kill::Sent };
     loop {
-        match status(child, kill) {
+        match status(child, ahead) {
             Ok(Status::Collected) => return (None, Outcome::Reaped),
             Ok(Status::Stopped) => return (None, Outcome::Stuck),
             Ok(Status::Running) | Err(_) => {}
@@ -165,7 +166,11 @@ pub(crate) fn end(
     }
     let killed = if kill {
         if let Err(error) = self::kill(child) {
-            return (None, Outcome::Failed(error));
+            let outcome = match status(child, Kill::Refused) {
+                Ok(Status::Collected) => Outcome::Reaped,
+                _ => Outcome::Failed(error),
+            };
+            return (None, outcome);
         }
         Some(Instant::now())
     } else {
@@ -178,7 +183,7 @@ pub(crate) fn end(
         if now >= deadline {
             return (killed, Outcome::Late);
         }
-        match status(child, false) {
+        match status(child, Kill::Sent) {
             Ok(Status::Collected) => return (killed, Outcome::Reaped),
             Ok(Status::Stopped) => return (killed, Outcome::Stuck),
             Ok(Status::Running) => thread::sleep(PACE.min(deadline - now)),
@@ -217,9 +222,15 @@ fn classify(waited: ExitStatus) -> Status {
     }
 }
 
-/// When `owed` is true, `status` propagates the state-read error. When `owed` is false, `status` calls
-/// `Child::try_wait` after a failed state read.
-pub(crate) fn status(child: &mut Child, owed: bool) -> io::Result<Status> {
+/// `Kill` determines how `status` handles a failed state read.
+#[derive(Clone, Copy)]
+pub(crate) enum Kill {
+    Owed,
+    Refused,
+    Sent,
+}
+
+pub(crate) fn status(child: &mut Child, kill: Kill) -> io::Result<Status> {
     #[cfg(test)]
     if STOP_READ.with(std::cell::Cell::get) {
         child.wait()?;
@@ -234,8 +245,12 @@ pub(crate) fn status(child: &mut Child, owed: bool) -> io::Result<Status> {
     };
     let waited = match read {
         Ok(State::Running | State::Other) => Ok(None),
-        Err(error) if owed => Err(error),
-        Ok(State::Exited(_)) | Err(_) => child.try_wait(),
+        Ok(State::Exited(_)) => child.try_wait(),
+        Err(error) => match kill {
+            Kill::Owed => Err(error),
+            Kill::Refused => collect(child),
+            Kill::Sent => child.try_wait(),
+        },
     };
     match waited {
         Ok(Some(waited)) => Ok(classify(waited)),
@@ -243,6 +258,26 @@ pub(crate) fn status(child: &mut Child, owed: bool) -> io::Result<Status> {
         Err(error) if error.raw_os_error() == Some(ECHILD) => Ok(Status::Collected),
         Err(error) => Err(error),
     }
+}
+
+/// `collect` returns `Some(exit)` when it reaps the child and `None` when the child continues running or reports a
+/// traced stop. Direct reaping leaves `child`'s cached status unchanged. After `Some(exit)`, `child.id()` may
+/// identify another process.
+fn collect(child: &Child) -> io::Result<Option<ExitStatus>> {
+    let exit = status::collect(child.id())?.and_then(exit);
+    #[cfg(test)]
+    if let Some(exit) = exit {
+        RAW_EXITS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(child.id(), exit);
+    }
+    Ok(exit)
+}
+
+fn exit(raw: i32) -> Option<ExitStatus> {
+    let waited = ExitStatus::from_raw(raw);
+    (classify(waited) == Status::Collected).then_some(waited)
 }
 
 #[cfg(test)]
@@ -284,10 +319,28 @@ static REFUSED_KILLS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
 
 #[cfg(test)]
 fn kill_refused(pid: u32) -> bool {
-    REFUSED_KILLS
+    let refused = REFUSED_KILLS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(&pid)
+        .contains(&pid);
+    let mut kills = KILLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (refusals, signals) = kills.entry(pid).or_default();
+    *(if refused { refusals } else { signals }) += 1;
+    refused
+}
+
+#[cfg(test)]
+static KILLS: std::sync::Mutex<std::collections::BTreeMap<u32, (u32, u32)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn kills(pid: u32) -> (u32, u32) {
+    let kills = KILLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    kills.get(&pid).copied().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -338,6 +391,25 @@ impl Drop for FailedReads {
     }
 }
 
+/// `RAW_EXITS` preserves directly reaped exit statuses for test assertions.
+#[cfg(test)]
+static RAW_EXITS: std::sync::Mutex<std::collections::BTreeMap<u32, ExitStatus>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn raw_exit(pid: u32) -> Option<ExitStatus> {
+    RAW_EXITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&pid)
+}
+
+/// Tests use `collected` to recover an available exit status after `Status::Collected`.
+#[cfg(test)]
+pub(crate) fn collected(child: &mut Child) -> Option<ExitStatus> {
+    raw_exit(child.id()).or_else(|| child.try_wait().ok().flatten())
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::process::ExitStatusExt;
@@ -348,7 +420,7 @@ mod tests {
 
     use tod_core::port_error::PortErrorKind;
 
-    use super::{END_BOUND, Launch, MAX_GRACE, Outcome, REAP_BOUND, Status, classify, end};
+    use super::{END_BOUND, Launch, MAX_GRACE, Outcome, REAP_BOUND, Status, classify, end, exit};
     use crate::roles;
     use std::process::ExitStatus;
 
@@ -369,6 +441,25 @@ mod tests {
                 classify(ExitStatus::from_raw(raw)),
                 expected,
                 "the wait status {raw:#06x}: an exit code or a terminating signal alone is a collection"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wait_status_is_an_exit_by_its_code_or_its_terminating_signal_alone() {
+        for (raw, expected) in [
+            (0x137f, None),
+            (0x057f, None),
+            (0xffff, None),
+            (0x0009, Some((None, Some(9)))),
+            (0x0086, Some((None, Some(6)))),
+            (0x0000, Some((Some(0), None))),
+            (0x0100, Some((Some(1), None))),
+        ] {
+            assert_eq!(
+                exit(raw).map(|exit| (exit.code(), exit.signal())),
+                expected,
+                "the wait status {raw:#06x}: a stop or a continue is no exit, and an exit holds its code or its terminating signal"
             );
         }
     }
