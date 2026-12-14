@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::clock::InMemoryClock;
+use tod_core::ports::entropy::Entropy;
 use tod_core::ports::model_access::{
     AnswerShape, InMemoryModelAccess, ModelAccess, ModelError, ModelFault, ModelRecovery,
     StopReason,
@@ -22,7 +24,8 @@ use tod_core::records::{
     WorkerId, encode,
 };
 use tod_core::trace::{
-    MAX_MANIFEST_LEN, Manifest, ManifestError, TraceError, TraceLabel, run_entry_id,
+    MAX_MANIFEST_LEN, Manifest, ManifestError, TraceContext, TraceError, TraceLabel, TracePayload,
+    run_entry_id,
 };
 use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelOutcome, ModelPolicy};
 use tod_kernel::{DenialKind, Kernel, KernelError};
@@ -68,6 +71,14 @@ fn policy(draws: &mut Stream) -> ModelPolicy {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+struct Drawn(u128);
+
+impl Entropy for Drawn {
+    fn next_u128(&self) -> u128 {
+        self.0
+    }
 }
 
 /// One task's run over the rig, in a scope of its own, with the case's policy.
@@ -1868,6 +1879,7 @@ mod acceptance {
                     (earlier, killed, text(&mut draws, "successor:"))
                 })
                 .collect();
+            let (put_later, third) = (text(&mut draws, "put later:"), text(&mut draws, "third:"));
             let (mut plans_killed, mut plans_successor) = (Vec::new(), Vec::new());
             for (kill, (earlier, killed, successor)) in (1..=5).zip(plans) {
                 if kill == 1 {
@@ -2042,6 +2054,52 @@ mod acceptance {
                     settled + cost.billionths(),
                     "kill {kill}: the successor settles its answer's cost alone"
                 );
+                if kill != 4 {
+                    continue;
+                }
+
+                // The killed turn's output id remains available after the successor's call. A host kernel whose
+                // clock reads the run id's time and whose draw holds the id's low bits mints that id, so its
+                // `record_trace` commits a new row at that id.
+                let unused = run_entry_id(case.run, TraceLabel::Output, p);
+                let mut wired = rig.ports.worker().ports();
+                wired.clock = Arc::new(InMemoryClock::new(rig.at()));
+                wired.entropy = Arc::new(Drawn(u128::from_be_bytes(unused.to_bytes())));
+                let host = Kernel::new(wired, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+                let (task, scope) = (lease.task, case.scope);
+                let context = TraceContext::new(task, case.run, NOTHING, scope, case.compartment());
+                let payload = TracePayload::Bytes(put_later.clone());
+                let wrote = host.record_trace(&context, TraceLabel::Output.kind(), payload);
+                assert_eq!(
+                    wrote,
+                    Ok(unused),
+                    "the host's entry takes the unused output id"
+                );
+                let _ = set_cap(rig, &case.observer, case.scope, ROOMY);
+                let seen = || {
+                    (
+                        second.draws.drawn(),
+                        second.blobs.puts().len(),
+                        second.quotes.seen().len(),
+                        second.quotes.invoked(),
+                        case.stand_in().calls().len(),
+                        case.spend(),
+                    )
+                };
+                let before = seen();
+                let (caller, destination) = (second.records(), &second.worker.destination);
+                let contended = KernelError::Contended;
+                assert_refused(rig.observer(), caller, destination, contended, || {
+                    second.call(&case, &lease, &third)
+                });
+                let rule =
+                    "mints no id, puts no blob, asks no quote, sends nothing and holds nothing";
+                assert_eq!(
+                    seen(),
+                    before,
+                    "behind an output put at the unused id the turn {rule}"
+                );
+                assert_eq!(case.entry(TraceLabel::Input, taken + 1), None);
             }
 
             let lost = Case::new(policy.clone(), ROOMY);
@@ -3012,6 +3070,9 @@ mod acceptance {
             let longer = [&first_text[..], b"!"].concat();
             let shorter = first_text[..first_text.len() - 1].to_vec();
             let renamed = InstructionVersion::new("rules-changed").unwrap();
+            let last_turn = text(&mut draws, "turn 4:");
+            let mut other = appends[1].clone();
+            other[draws.index(appends[1].len())] ^= 1;
 
             let case = Case::new(policy, ROOMY);
             let rig = &case.rig;
@@ -3132,7 +3193,52 @@ mod acceptance {
                 "each answered turn sent once"
             );
 
-            for leg in ["another compartment", "a pointer payload"] {
+            // The request at position 3 references the input at position 1.
+            let mut row = case.entry(TraceLabel::Input, 1).unwrap();
+            let original = row.clone();
+            let blobs = rig.ports.ports().blob_store;
+            row.payload_ref = PayloadRef::Stored(blobs.put(case.compartment(), &other).unwrap());
+            rig.put(Record::TraceEntry(row));
+            let seen = || {
+                (
+                    handle.draws.drawn(),
+                    handle.blobs.puts().len(),
+                    handle.quotes.seen().len(),
+                    handle.quotes.invoked(),
+                    case.stand_in().calls().len(),
+                )
+            };
+            let before = seen();
+            let contended = KernelError::Contended;
+            assert_refused(rig.observer(), caller, destination, contended, || {
+                handle.call(&case, &lease, &last_turn)
+            });
+            let rule = "mints no id, puts no blob, asks no quote and sends nothing";
+            assert_eq!(
+                seen(),
+                before,
+                "behind an input put again with other bytes of its length the turn {rule}"
+            );
+            assert_eq!(case.entry(TraceLabel::Input, 4), None);
+            rig.put(Record::TraceEntry(original));
+            answered(&last_turn);
+            let (fifth, _) = case.rebuilt(4);
+            assert!(
+                fifth.starts_with(&fourth),
+                "with the input's bytes back the turn keeps the fourth request whole"
+            );
+            assert_eq!(
+                case.stand_in().calls().len(),
+                4,
+                "each answered turn sent once"
+            );
+
+            let legs = [
+                "another compartment",
+                "a pointer payload",
+                "more parts than the history",
+            ];
+            for leg in legs {
                 let case = Case::new(case.policy.clone(), ROOMY);
                 let rig = &case.rig;
                 let handle = case.handle();
@@ -3141,10 +3247,15 @@ mod acceptance {
                 handle.call(&case, &lease, &appends[0]).unwrap();
                 let request = run_entry_id(case.run, TraceLabel::Request, 0);
                 let elsewhere = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
+                if leg == "more parts than the history" {
+                    let (sent, mut parts) = (case.rebuilt(0).0, case.parts(0, &[]));
+                    parts.extend([EvidenceRef::Trace(request); 2]);
+                    replace_request(&case, request, parts, vec![1, 3], &sent)();
+                }
                 rewrite_request(&case, request, move |entry| {
                     if leg == "another compartment" {
                         entry.compartment = elsewhere;
-                    } else {
+                    } else if leg == "a pointer payload" {
                         let PayloadRef::Stored(hash) = entry.payload_ref else {
                             panic!("a stored manifest")
                         };

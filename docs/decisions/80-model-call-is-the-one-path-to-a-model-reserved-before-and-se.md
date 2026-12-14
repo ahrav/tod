@@ -23,8 +23,13 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
   earlier positions hold no request entry, take any text. The request entry read here names the task, the run
   and the label (`WrongTask` otherwise) and stands in the task's compartment with a stored payload (`Contended`
   otherwise); a manifest blob that is absent or does not decode is `MissingManifest` or `MalformedManifest`, and
-  a port failure of that read is its kind alone. The check binds the first part alone: the rows behind it stay
-  writable by a versioned put at the store, as the steps below say.
+  a port failure of that read is its kind alone. By the decision panel's ruling on finding C4 of this pull
+  request's review run `20261214-043200-ahrav_tod_157`, the check binds that request whole: the pass that hashes
+  the parts for the quote compares its running length and hash, at the count of parts that manifest names, with
+  the manifest's `total_len` and `prompt_hash`, and a history that ends short of that count or differs there (a
+  row that a host's `record_trace` put at an output id the request left out, a part put again with other bytes)
+  is `Contended` ahead of the quote and the reservation, which proves agreement with the stored manifest alone,
+  since the rows and that manifest stay writable by a versioned put at the store, as the steps below say.
 - **Read authority at each call.** By the decision panel's ruling on this pull request (invariant 4 of issue 1:
   authority is computed from current scope records at each access), the lease read is followed by a judgment of
   the scope chain's read authority over the task's compartment, as `wake_context` judges it. A chain that does not
@@ -124,7 +129,8 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
   `KernelError::WrongTask`: an entry at one of a run's derived ids names another task, run or label, or, in
   `begin_run`, an operation or a wait of the task stands in a compartment other than the task row's.
   `KernelError::Contended`: beside records that kept changing, a turn that cannot be made as asked, which is an
-  instruction text other than the first part of the run's last recorded request, a position that holds an output
+  instruction text other than the first part of the run's last recorded request, a history whose prefix does not
+  give that request's length and hash, a position that holds an output
   beside a fault or a late output, a sibling entry at a position with no input, a task found in another scope or
   compartment than the quote's, or a rebuilt prompt other than the quoted one; each such answer comes before the
   send.

@@ -195,13 +195,13 @@ impl Kernel {
         }
     }
 
-    fn continues(
+    fn last_request(
         &self,
         task: &Task,
         run: RunId,
         position: u64,
         text: &[u8],
-    ) -> Result<bool, KernelError> {
+    ) -> Result<Option<Manifest>, KernelError> {
         for earlier in (0..position).rev() {
             let id = run_entry_id(run, TraceLabel::Request, earlier);
             let Some(entry) = self.run_entry(id, task, run, TraceLabel::Request)? else {
@@ -219,9 +219,12 @@ impl Kernel {
             let manifest = Manifest::from_blob(&bytes, &hash)
                 .map_err(|error| KernelError::Trace(TraceError::MalformedManifest(error)))?;
             let instructions = EvidenceRef::Blob(ContentHash::of(text));
-            return Ok(manifest.parts().first() == Some(&instructions));
+            if manifest.parts().first() != Some(&instructions) {
+                return Err(KernelError::Contended);
+            }
+            return Ok(Some(manifest));
         }
-        Ok(true)
+        Ok(None)
     }
 
     /// If the quote exceeds `limit`, `model_call` returns `ModelOutcome::OverLimit` before it reserves.
@@ -240,18 +243,25 @@ impl Kernel {
             return Err(KernelError::NotFound(Key::TraceEntry(id)));
         };
         let history = self.history(&task, run, &checkpoint)?;
-        if !self.continues(&task, run, history.position, &policy.instruction_text)? {
-            return Err(KernelError::Contended);
-        }
+        let last = self.last_request(&task, run, history.position, &policy.instruction_text)?;
         let mut hasher = ContentHasher::default();
         hasher.update(&policy.instruction_text);
         let mut len = policy.instruction_text.len() as u64;
+        let mut kept = last.is_none();
         for (index, &hash) in history.payloads.iter().enumerate() {
             // The instruction text is part 0 of the manifest, so a refusal names part `index + 1`.
             let bytes = self.verified_blob(task.compartment, index + 1, hash);
             let bytes = bytes.map_err(kind_only)?;
             hasher.update(&bytes);
             len = grown(len, bytes.len())?;
+            if let Some(last) = &last
+                && index + 2 == last.parts().len()
+            {
+                kept = (len, hasher.finish()) == (last.total_len(), last.prompt_hash());
+            }
+        }
+        if !kept {
+            return Err(KernelError::Contended);
         }
         hasher.update(append);
         let len = grown(len, append.len())?;
