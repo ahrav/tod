@@ -33,9 +33,10 @@ The way out runs while no handle is open and no process retries `open`, and the 
 done. Before any name is removed, every name of the linked inode is found by its inode number, and its bytes are
 copied into a directory only the owner can enter, to a file created with mode 0600 and set to that mode before its
 first byte; the copy is read back, synced and its directory synced, and it is kept until the spool has opened with
-its own log verified at the log's name, or with no log where its `spool.db` holds every commit. A log that a handle
-of the spool wrote is the spool's own log, whatever inode holds it and wherever that inode stands, and it is put
-back at the log's name by the steps below before any other name of it goes. While it stays unknown whose file the
+its own log verified at the log's name, or with no log where its `spool.db` holds every commit. The spool's own log
+is the one its handles wrote last, after the main file's last checkpoint, whatever inode holds it and wherever that
+inode stands; it is put back at the log's name by the steps below before any other name of it goes, and an older
+log of the spool, which a later checkpoint folded in, goes with the copy. While it stays unknown whose file the
 linked inode is, or which log belongs to `spool.db`, the spool stays unopened. Where the linked inode is the
 spool's own log or index, as a copy of the directory by hard links gives, every name of the copy is removed. Where
 another file is linked at the log's or the index's name and no handle of the spool wrote through it, that name is
