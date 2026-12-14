@@ -17,12 +17,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Borrow;
 use std::fmt;
 
 use tod_core::machines;
 use tod_core::port_error::PortError;
 use tod_core::ports::record_store::{
-    CommitError, Guard, IndexEntry, PageLimit, Record, RecordKind, Transaction, Versioned,
+    CommitError, Expect, Guard, IndexEntry, PageLimit, Record, RecordKind, Transaction, Versioned,
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
@@ -86,9 +87,10 @@ pub enum KernelError {
     NotCorrelated,
     /// The blob store holds no bytes for the payload hash an operation names.
     PayloadMissing,
-    /// A step's planned transaction exceeds `TRANSACTION_BOUND` while each check and put expectation in it holds,
-    /// a commit holds a body past `MAX_BODY_LEN`, or intake met an unbound arrival whose event would pass
-    /// `MAX_BODY_LEN` once a task is bound to it.
+    /// A step's planned transaction exceeds `TRANSACTION_BOUND` while each check and put expectation in it, and
+    /// each counted row of a finish, holds; another commit exceeds `TRANSACTION_BOUND` or holds a body past
+    /// `MAX_BODY_LEN`; or intake met an unbound arrival whose event would pass `MAX_BODY_LEN` once a task is
+    /// bound to it.
     TooLarge,
     /// Other handles changed the records the call read on each of its attempts.
     Contended,
@@ -259,8 +261,18 @@ impl Kernel {
     /// Store versions only rise, so equal versions show that the rows held those values together at one
     /// instant between the reads and this check.
     fn unchanged(&self, rows: &[(Key, Option<u64>)]) -> Result<bool, KernelError> {
-        for (key, version) in rows {
-            if self.get(key)?.map(|row| row.version()) != *version {
+        let expect = |version: Option<u64>| version.map_or(Expect::Absent, Expect::Version);
+        self.hold(rows.iter().map(|(key, version)| (key, expect(*version))))
+    }
+
+    /// `hold` tests expectations in iteration order, each against the state at that key's own read, and stops
+    /// at the first that misses.
+    fn hold<K: Borrow<Key>>(
+        &self,
+        rows: impl IntoIterator<Item = (K, Expect)>,
+    ) -> Result<bool, KernelError> {
+        for (key, expect) in rows {
+            if !expect.holds(self.get(key.borrow())?.map(|row| row.version())) {
                 return Ok(false);
             }
         }
@@ -268,8 +280,8 @@ impl Kernel {
     }
 
     /// Reads again, by key, each row that `transaction` checks and then each row it puts, and answers `Ok(true)`
-    /// when each row matches its entry's expected version at the time of its own read. The step's task put
-    /// carries the version read with the lease's token, so a moved token fails that put's expectation.
+    /// when each row meets its entry's expectation, a version or absence, at the time of its own read. The step's
+    /// task put carries the version read with the lease's token, so a moved token fails that put's expectation.
     fn stands(&self, transaction: &Transaction) -> Result<bool, KernelError> {
         let checks = transaction.guards().iter().filter_map(|guard| match guard {
             Guard::Check(key, expect) => Some((key.clone(), *expect)),
@@ -279,12 +291,7 @@ impl Kernel {
             .puts()
             .iter()
             .map(|put| (put.key(), put.expect()));
-        for (key, expect) in checks.chain(puts) {
-            if !expect.holds(self.get(&key)?.map(|row| row.version())) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        self.hold(checks.chain(puts))
     }
 
     /// `visit_holding` hands every record that holds `entry` to `visit` in key order with its store version, as

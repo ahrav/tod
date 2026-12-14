@@ -243,11 +243,11 @@ impl Kernel {
             let Some(guards) = self.judge_finish(&task, requests.keys())? else {
                 return Ok(Plan::Retry);
             };
-            for (key, expect) in guards {
-                if matches!(key, Key::Scope(_)) {
-                    transaction = transaction.check(key, Expect::Version(expect));
-                } else {
-                    counted.push((key, expect));
+            for (key, version) in guards {
+                let expect = Expect::Version(version);
+                match key {
+                    Key::Link(_) | Key::Claim(_) => counted.push((key, expect)),
+                    key => transaction = transaction.check(key, expect),
                 }
             }
         } else {
@@ -263,17 +263,13 @@ impl Kernel {
             transaction = transaction.put(Record::Event(event), expect);
         }
         task.state = next;
-        let mut transaction = transaction.put(Record::Task(task), Expect::Version(version));
+        transaction = transaction.put(Record::Task(task), Expect::Version(version));
         let room = TRANSACTION_BOUND.saturating_sub(transaction.len());
-        let rest = counted.split_off(room.min(counted.len()));
-        for (key, expect) in counted {
-            transaction = transaction.check(key, Expect::Version(expect));
+        let mut counted = counted.into_iter();
+        for (key, expect) in counted.by_ref().take(room) {
+            transaction = transaction.check(key, expect);
         }
-        let rest: Vec<_> = rest
-            .into_iter()
-            .map(|(key, expect)| (key, Some(expect)))
-            .collect();
-        if !self.unchanged(&rest)? {
+        if !self.hold(counted)? {
             return Ok(Plan::Retry);
         }
         // For an oversized transaction, the planner returns `KernelError::TooLarge` if every check and put
