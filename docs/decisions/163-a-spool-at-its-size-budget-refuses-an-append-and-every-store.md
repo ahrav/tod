@@ -183,8 +183,9 @@ page count, the page count, one above it, 2^31 and 2^32 - 1 at the budget.
 `the_capped_charge_holds_on_a_plain_file_with_one_row_a_position` lays files at 268,394,462 pages with full secure
 delete, with full and with incremental auto-vacuum, with fast secure delete, and with a repeated delivery row and
 no unique index: the first three answer `LOG_FULL` beside a frame bound of the capped charge and beside one a
-frame under the page count's charge, and pass at that charge; the file with fast secure delete passes at the
-capped charge; and the last answers damage with its cursor and rows unchanged.
+frame under the page count's charge, and pass at that charge; the file with fast secure delete answers `LOG_FULL`
+one frame under the capped charge and passes at it; and the last answers damage with its cursor and rows
+unchanged. Each file reads its planted page count back.
 `an_acknowledgement_runs_its_added_statements_only_above_the_constant` plants 255,852,544 and 255,852,545 pages
 under a hooked handle: at the first count the acknowledgement reads the page count alone behind its `BEGIN`, and
 at the second it reads `auto_vacuum` and `secure_delete` too and prepares more `SELECT` statements.
@@ -193,6 +194,10 @@ cause of `FILE_FULL`: where a source with positions left answers `FILE_FULL`, a 
 and closes the handle, and an exhausted source answers `EXHAUSTED`.
 `a_file_of_the_layouts_five_pages_is_sound_at_the_budget` reads a new spool as five pages with no free page: it
 answers `FILE_FULL` at a budget of five and takes an append at a budget of six.
+`a_page_count_past_the_cutoff_refuses_an_append_under_the_budget` plants 268,386,270 and 268,386,271 pages beside a
+free-list count that leaves 4,194,303 used pages, under the frame bound a handle starts with: at the first count
+an append passes behind one reading of the free-list count, and at the second it answers `FILE_FULL` with no such
+reading and no checkpoint statement.
 `an_acknowledgement_that_widens_the_source_row_on_a_full_leaf_takes_two_pages` is
 the drain's third condition. No case plants a file at the engine's last page with no free page, and no case holds
 a truncation back above 255,852,544 pages.

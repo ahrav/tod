@@ -4643,6 +4643,11 @@ fn a_free_list_count_at_or_above_the_page_count_is_damage() {
 #[test]
 fn the_capped_charge_holds_on_a_plain_file_with_one_row_a_position() {
     let pages = ACK_CUTOFF;
+    assert_ne!(
+        (pages - 2) % 103,
+        0,
+        "the planted page count is no pointer-map page of a file with 512-byte pages"
+    );
     let capped = 255_852_544 + 8_192;
     let log_full = Err(tod_core::port_error::PortError::new(
         PortErrorKind::Unavailable,
@@ -4702,6 +4707,11 @@ fn the_capped_charge_holds_on_a_plain_file_with_one_row_a_position() {
         }
         let sparse = grow(&dir.join(FILE_NAME), pages);
         let mut handle = IntakeSpool::open(&dir).expect("the file opens");
+        assert_eq!(
+            pragma(&handle, "page_count"),
+            u64::from(pages),
+            "{row}: the engine reads the planted count"
+        );
         if !after.is_empty() {
             handle
                 .lock()
@@ -4715,6 +4725,14 @@ fn the_capped_charge_holds_on_a_plain_file_with_one_row_a_position() {
             value,
             "{row}: the handle's connection reads {setting}"
         );
+        if row == "fast secure delete" {
+            handle.frames = capped - 1;
+            assert_eq!(
+                handle.ack(&name, at(BASE + 1)),
+                log_full,
+                "{row}: a frame bound one frame under the capped charge"
+            );
+        }
         handle.frames = capped;
         let answer = handle.ack(&name, at(BASE + 1));
         if row == "a repeated row" {
@@ -4877,6 +4895,11 @@ fn at_the_budget_damage_and_exhausted_answer_ahead_of_file_full() {
         let mut handle = IntakeSpool::open(&dir).expect("open");
         (handle.budget, handle.frames) = (budget, frames);
         assert_eq!(
+            handle.append(&name, &arrival("a")),
+            file_full(),
+            "the {cause}: the second handle answers FILE_FULL for a source with positions left"
+        );
+        assert_eq!(
             handle.append(&done, &arrival("a")),
             answer(PortErrorKind::Refused, super::EXHAUSTED),
             "the {cause}: an exhausted source answers EXHAUSTED ahead of FILE_FULL"
@@ -4889,6 +4912,51 @@ fn at_the_budget_damage_and_exhausted_answer_ahead_of_file_full() {
         drop(handle);
     }
     case.remove();
+}
+
+#[test]
+fn a_page_count_past_the_cutoff_refuses_an_append_under_the_budget() {
+    use std::os::unix::fs::FileExt;
+    for (pages, refused) in [(APPEND_CUTOFF, false), (APPEND_CUTOFF + 1, true)] {
+        let mut case = case("past-cutoff");
+        let (dir, handle) = small_pages(&mut case);
+        let name = source("producer");
+        handle.append(&name, &arrival("a")).expect("append");
+        drop(handle);
+        let sparse = grow(&dir.join(FILE_NAME), pages);
+        sparse
+            .0
+            .write_all_at(&(pages - 4_194_303).to_be_bytes(), 36)
+            .expect("write the header's free-list count");
+        let second = IntakeSpool::open(&dir).expect("the file opens");
+        let counts = (
+            pragma(&second, "page_count"),
+            pragma(&second, "freelist_count"),
+        );
+        assert_eq!(
+            (counts.0, counts.0 - counts.1),
+            (u64::from(pages), 4_194_303),
+            "the used pages stand one under the budget at {pages} pages"
+        );
+        let (hooked, statements) = counted(&dir, Duration::from_millis(20));
+        let answer = hooked.append(&name, &arrival("b"));
+        let read = statements.freelist.load(Ordering::Relaxed);
+        if refused {
+            assert_eq!(
+                (answer, read, statements.counts()),
+                (file_full(), 0, [0, 0, 0]),
+                "the page count alone refuses at {pages} pages: no free-list reading and no checkpoint statement"
+            );
+        } else {
+            assert_eq!(
+                (answer, read),
+                (Ok(at(BASE + 2)), 1),
+                "an append passes at {pages} pages behind one free-list reading"
+            );
+        }
+        drop((hooked, second, sparse));
+        case.remove();
+    }
 }
 
 #[test]
