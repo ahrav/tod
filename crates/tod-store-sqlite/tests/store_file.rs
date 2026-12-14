@@ -740,14 +740,17 @@ fn open_refuses_an_engine_file_with_a_second_link() {
         ),
     ];
     let three_names = ("three_names", "-wal", 0o600, 0o600, 8192, None);
+    let grouped_directory = ("grouped_directory", "-wal", 0o600, 0o600, 8192, None);
     let rows = rows
-        .map(|row| (row, 2))
+        .map(|row| (row, 2, 0o700))
         .into_iter()
-        .chain([(three_names, 3)]);
-    for ((name, suffix, store_mode, mode, length, beside), names) in rows {
+        .chain([(three_names, 3, 0o700), (grouped_directory, 2, 0o750)]);
+    for ((name, suffix, store_mode, mode, length, beside), names, dir_mode) in rows {
         let bytes = vec![0x5a_u8; length];
         let dir = case.store(name);
         drop(SqliteStore::create(&dir, clock()).expect("create"));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(dir_mode))
+            .expect("set the store directory's mode");
         fs::set_permissions(dir.join(FILE_NAME), fs::Permissions::from_mode(store_mode))
             .expect("set the store file's mode");
         if let Some(beside) = beside {
