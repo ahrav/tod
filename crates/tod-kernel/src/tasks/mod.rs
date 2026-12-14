@@ -279,7 +279,7 @@ impl Kernel {
     /// The call returns the state that look settles or finds, or `Open` where the look finds no completion or
     /// its read or commit fails.
     /// Under a lease that holds the task's current fencing token, a repeat by the lease's task returns the stored state.
-    /// Such a repeat ends at its read of the stored wait.
+    /// For a repeat, `answer_under` binds the stored wait state to the task row version read by `leased`.
     /// `register_wait` returns `WrongTask` if another task registered the same `correlation_id`.
     /// A new wait needs a `Running` task.
     pub fn register_wait(
