@@ -455,6 +455,18 @@ const PUT_KINDS: [RecordKind; 5] = [
     RecordKind::SourceCursor,
 ];
 
+/// The held sweep uses `run_puts` as an upper bound on the puts of `kind` across all commits of one call to
+/// `verb`.
+fn run_puts(verb: &str, kind: RecordKind) -> usize {
+    match (verb, kind) {
+        ("reserve_spend" | "settle_spend", RecordKind::Spend) => 1,
+        ("model_call", RecordKind::Spend) => 2,
+        ("begin_run", RecordKind::TraceEntry) => 1,
+        ("model_call", RecordKind::TraceEntry) => 3,
+        _ => 0,
+    }
+}
+
 fn compartment_of(record: &Record) -> CompartmentId {
     match record {
         Record::Scope(record) => record.compartment,
@@ -580,12 +592,25 @@ mod acceptance {
                 let verb = answer.verb;
                 let spends = ["reserve_spend", "settle_spend", "model_call"].contains(&verb);
                 let traces = ["begin_run", "model_call"].contains(&verb);
+                let (mut spend_rows, mut trace_rows) = (0, 0);
                 for kind in applied.by_ref().take(answer.commits as usize).flatten() {
                     let run = (spends && *kind == RecordKind::Spend)
                         || (traces && *kind == RecordKind::TraceEntry);
                     assert!(
                         PUT_KINDS.contains(kind) || *kind == RecordKind::Note || run,
                         "{verb} of the held sweep puts a {kind:?}"
+                    );
+                    spend_rows += usize::from(*kind == RecordKind::Spend);
+                    trace_rows += usize::from(*kind == RecordKind::TraceEntry);
+                }
+                for (kind, rows) in [
+                    (RecordKind::Spend, spend_rows),
+                    (RecordKind::TraceEntry, trace_rows),
+                ] {
+                    let most = run_puts(verb, kind);
+                    assert!(
+                        rows <= most,
+                        "{verb} of the held sweep puts {rows} rows of {kind:?}, and the verb puts {most}"
                     );
                 }
             }
