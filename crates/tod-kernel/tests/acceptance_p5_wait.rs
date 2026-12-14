@@ -1442,6 +1442,42 @@ mod acceptance {
             judged(&mut world, &new, second, &under);
         }
 
+        fn spent_before_the_replacement(seed: u64, route: Route) {
+            let (quotes, charges) = twin(seed, route);
+            let (&[_, q1, q2, _], &[c1, _]) = (&quotes[..], &charges[..]) else {
+                panic!("four quotes and two charges");
+            };
+            assert!(c1 > 0, "the first charge counts in the sum");
+            let budget = c1 + q2 - 1;
+            assert!(q1 <= budget, "the first call fits the budget");
+            let mut world = World::new(seed, cost(budget));
+            let old = world.policy.clone();
+            let new = replacement(&old);
+            let (opening, named) = opening(&mut world, route);
+            world.start(opening);
+            world.sent_under(&old, "the call before the wait");
+            let id = world.stored(route, named);
+            let what = format!("{route:?}: call 1 under the wait and the budget");
+            let answer = world.answered(&what);
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            world.worker = world.worker.with_model(new, cost(u64::MAX));
+            world.quiet(&format!(
+                "{route:?}: call 2 passes what call 1 left of the budget of the run's wake"
+            ));
+            world.settle(id, route);
+            world.sent_under(&old, &format!("{route:?}: call 3, once the wait settled"));
+        }
+
+        /// The test replaces the worker's policy and budget after the run's first charged call. It expects
+        /// `Refused(Quiet)` from the second call, whose quote exceeds the wake's remaining budget.
+        #[test]
+        fn a_run_keeps_its_charged_sum_across_a_replacement() {
+            let seed = tod_seed();
+            for route in ROUTES {
+                spent_before_the_replacement(seed, route);
+            }
+        }
+
         #[test]
         fn a_run_keeps_the_policy_and_budget_of_its_wake() {
             let seed = tod_seed();
