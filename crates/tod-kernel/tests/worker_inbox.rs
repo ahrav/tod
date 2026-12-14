@@ -1066,6 +1066,36 @@ fn an_unread_event_of_another_task_withholds_no_timeout() {
 }
 
 #[test]
+fn an_unread_event_of_another_id_withholds_no_timeout() {
+    let mut fx = Unread::new(|_, _| None);
+    let lease = fx.rig.leased_task("second");
+    let due = fx.rig.correlation();
+    fx.rig
+        .kernel
+        .register_wait(&lease, wait_on(due, START))
+        .unwrap();
+    let unread = fx.rig.event(fx.event);
+    assert_eq!(
+        (unread.task, unread.compartment),
+        (None, fx.rig.wait(due).compartment),
+        "the unread event is unbound and stands in the second wait's compartment"
+    );
+    let took = fx.take_in(1);
+    assert_eq!(
+        (took.offered, took.settled),
+        (0, 1),
+        "an event of the first wait's id withholds the timeout of that wait alone"
+    );
+    assert_eq!(fx.rig.wait(due).state, WaitState::TimedOut);
+    assert_eq!(fx.rig.wait(fx.id).state, WaitState::Open);
+    assert_eq!(
+        fx.rig.event(fx.event),
+        unread,
+        "the unread event stands as stored"
+    );
+}
+
+#[test]
 fn a_completion_behind_a_full_page_is_reached_while_an_event_stays_unread() {
     for behind in [false, true] {
         let mut fx = Unread::new(|_, other| (!behind).then_some(other));
