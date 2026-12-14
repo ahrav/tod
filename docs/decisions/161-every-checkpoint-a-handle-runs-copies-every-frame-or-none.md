@@ -19,13 +19,20 @@ at no other point, the handle reads the log's frame count and copied count with 
 main.wal_checkpoint(NOOP)`, which copies nothing; the commit that carries the log to the threshold runs no
 reading. Where the reading shows the threshold's frames or more and more frames than the copied count, the
 handle runs `PRAGMA main.wal_checkpoint(FULL)`; a held-back attempt is made again behind the next commit
-whose reading shows the same. Where a write finds that the log has no room, it ends without writing, the
-handle runs `PRAGMA main.wal_checkpoint(TRUNCATE)`, and the write runs once more. No other answer of a write
-starts a checkpoint statement or a second run. Each statement runs outside a transaction and names the
+whose reading shows the same. Where a write finds that the log has no room, it rolls its transaction back
+and ends without writing, the handle runs `PRAGMA main.wal_checkpoint(TRUNCATE)`, and where that checkpoint
+completes the write runs once more; a held-back one answers `LOG_FULL`. If rollback leaves the transaction
+open, the call answers `Unavailable` with the same `LOG_FULL` detail and closes the handle. It runs no
+checkpoint and makes no second write attempt on that connection. No other answer of a write starts a
+checkpoint statement or a second run. Each statement runs outside a transaction and names the
 schema; the binding's own checkpoint function needs a feature that the crate's rules exclude. The function
 that runs a call on the handle's connection drives the write, the reading and both checkpoints, since setting
-a busy handler needs the connection mutably; the private function that wrapped a write with the full-log
-checkpoint leaves, and `acked`, `last` and `read` pass their bodies in the new form.
+a busy handler needs the connection mutably; the private function `spare`, which wrapped a write with the
+full-log checkpoint, leaves, `run` takes over its truncation and second run, and `acked`, `last` and `read`
+pass their bodies in the new form. The entries
+`docs/decisions/67-a-write-that-meets-a-full-log-truncates-it-by-a-checkpoint-a.md` and
+`docs/decisions/67-the-frame-bound-stands-at-the-engine-s-unix-index-limit.md` name `spare`; `run` is that
+function now.
 
 **The handler.** For a FULL or TRUNCATE statement, and for no other, the handle replaces the engine's timeout
 handler by a busy handler of its own, whose closure owns an interrupt handle of its connection. At the
@@ -88,20 +95,31 @@ the main file's sync, read from the source (the lost-write case holds the recove
 stays set until the next statement (the case on the busy timeout behind each kind of call); a NOOP reading
 can answer busy, read from the source (the failed-checkpoint case plants a denied reading); the close
 checkpoint leaves the log where it did not pass (no case). A change of the engine's version lands only with
-the cases on a checkpoint beside a reader, on a failed checkpoint and on the busy timeout passing.
+the cases on a checkpoint beside a reader, on a failed checkpoint and on the busy timeout passing. Those cases
+hold a checkpoint back by a reader. A checkpoint that a writer holds back calls the handler at the writer lock,
+falls back to a passive checkpoint as the engine's page states, and reaches the same copy loop; that course was
+read from the source, and no case observes it. The case on the busy timeout shows that a truncation beside a
+reader waits out its busy timeout; no case observes that the threshold checkpoint gives up at the handler's
+first call, since a check of that would need an upper bound on the call's time, nor a checkpoint that meets
+another handle's checkpoint, whose lock the engine answers busy at once without calling the handler.
 
-**Costs.** A held-back attempt builds its page index over the uncopied log and syncs the log before the
-interrupt is seen, so beside a reader that stays in its snapshot each commit past the threshold pays one. One
+**Costs.** Where a reader's snapshot ends above the copied count, a held-back attempt builds its page index
+over the uncopied log and syncs the log before the interrupt is seen, so beside such a reader each commit past
+the threshold pays one; a reader whose mark stands at the copied count, as after a complete checkpoint, holds
+an attempt back at its slot with neither step, and in both cases the attempt copies no frame. One
 writeback error of the main file fails one checkpoint of every open handle, and its dropped answer at the
 threshold is the only report of it before the log is full. On the pinned engine the commit behind a complete
-checkpoint starts the log again where no other connection holds a snapshot in the log, so its reading shows
-that commit's own frames, all uncopied and fewer than the threshold, and no checkpoint runs behind it; while a
-reader that began before the complete checkpoint stays in its snapshot, the commit appends behind the copied
-frames, and its reading starts a checkpoint that the reader holds back. With four producers on one spool the
-99th percentile of `append` rises from about 2 ms to about 200 ms in the pull request's figures, while the
-largest falls from about 5 s to at most about 1.3 s and no append answers a busy lock. Read from the code, a
-write that has just committed makes its first try at once while a waiting handle tries on the 100-microsecond
-step; the figures do not isolate that cause.
+checkpoint starts the log again where no other connection holds a snapshot in the log. The reading behind a
+commit reports the log as it stands when the reading runs, which another handle's commit, checkpoint or
+truncation in between can change, and the write and the reading form no one snapshot. A FULL checkpoint runs
+only where that reading answers one row with busy 0, the threshold's frames or more and more frames than the
+copied count. For the small appends of the case on the threshold, with no other writer, the reading shows the
+commit's own frames, all uncopied and fewer than the threshold, and no checkpoint runs behind it, while a large
+commit on a file of small pages, or other handles' commits ahead of the reading, can reach the threshold
+again. While a reader that began before the complete checkpoint stays in its snapshot, the commit appends
+behind the copied frames, and its reading starts a checkpoint that the reader holds back. With four producers
+on one spool, a writer that has just committed can try again immediately while a waiting writer sleeps between
+tries. The policy does not guarantee an order among writers or an upper bound on a producer's tail latency.
 
 This replaces the sentences of `docs/decisions/67-the-spool-takes-six-file-rules.md` on the automatic
 checkpoint, from "The spool sets no `auto_vacuum`" to "before a checkpoint policy is set", and the entry

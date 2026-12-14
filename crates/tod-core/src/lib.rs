@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod machines;
+pub mod message;
 pub mod port_error;
 pub mod ports;
 pub mod predicates;

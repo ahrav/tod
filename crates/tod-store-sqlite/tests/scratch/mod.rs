@@ -20,6 +20,10 @@
 //! one, and any other failure, fail the case with the path, so an entry the case did not record fails the
 //! teardown at its directory. The check and the removal are separate calls, so the guarantee covers each
 //! directory as it stood at its check.
+//!
+//! `planted` records whether a name in the case directory refers to a symlink or a regular file. Before its
+//! first unlink, `remove` fails the case with the path where the name's entry type differs from the recorded
+//! type.
 #![allow(
     dead_code,
     reason = "each test binary takes the part of the module it needs"
@@ -60,6 +64,8 @@ pub struct Scratch {
     born: Option<SystemTime>,
     /// The case's directory first, then each directory in the order the case recorded it.
     dirs: Vec<Recorded>,
+    /// Each name that `planted` recorded, with the entry type it held then.
+    planted: Vec<(&'static str, fs::FileType)>,
 }
 
 impl Scratch {
@@ -93,6 +99,7 @@ impl Scratch {
                 parent: 0,
                 files: Vec::new(),
             }],
+            planted: Vec::new(),
         }
     }
 
@@ -138,6 +145,24 @@ impl Scratch {
         self.dir_path(dir)
     }
 
+    /// Records whether `name`, in the case directory, refers to a symlink or a regular file, and returns its
+    /// path. `planted` panics on a `symlink_metadata` error or any other entry type.
+    pub fn planted(&mut self, name: &'static str) -> PathBuf {
+        single(&self.root, OsStr::new(name));
+        let path = self.root.join(name);
+        let kind = match fs::symlink_metadata(&path) {
+            Ok(found) if found.is_symlink() || found.is_file() => found.file_type(),
+            Ok(_) => panic!(
+                "the planted entry {} is no link and no regular file",
+                path.display()
+            ),
+            Err(error) => panic!("read the planted entry {}: {error}", path.display()),
+        };
+        self.planted.push((name, kind));
+        self.dirs[0].files.push(name);
+        path
+    }
+
     pub fn remove(self) {
         match fs::symlink_metadata(&self.root) {
             Ok(found) if found.is_dir() && (found.dev(), found.ino()) == self.identity => {}
@@ -146,6 +171,17 @@ impl Scratch {
                 self.root.display()
             ),
             Err(error) => panic!("read the case directory {}: {error}", self.root.display()),
+        }
+        for (name, kind) in &self.planted {
+            let path = self.root.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(found) if found.file_type() == *kind => {}
+                Ok(_) => panic!(
+                    "the planted entry {} no longer stands as the kind of entry the case recorded",
+                    path.display()
+                ),
+                Err(error) => panic!("read the planted entry {}: {error}", path.display()),
+            }
         }
         self.clear(0, &self.root);
         if let Err(error) = fs::remove_dir(&self.root) {
