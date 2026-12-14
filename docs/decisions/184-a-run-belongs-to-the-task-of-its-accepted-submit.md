@@ -111,4 +111,8 @@ refusal, wrong runners among the unit cases of `ports/runner.rs` that each fail 
 request shows them as scratch runs, and a read of a judged file that finds an assertion of step 7 weakened or
 dropped, or a third adapter of the port, brings them forward. An overlap of first submits for two tasks on one
 fresh id in the submit suite, which the review of the pull request found missing: it strengthens the published
-suite for every adapter, and the runner's next cycle takes it with both adapters.
+suite for every adapter, and the runner's next cycle takes it with both adapters. Calls for another task as steps
+of the poll suite in three more places: on a live run with no request, on a run that ended as `Stopped`, and for
+a task whose id differs from the run's in its time alone. The probe of the pull request planted defects there
+that passed both suite functions; each adapter's own cases now fail them, and the suite form needs a sixth armed
+run, so the runner's next cycle or a third adapter of the port brings it forward.
