@@ -2674,23 +2674,36 @@ mod acceptance {
                 "{run}: the first settlement"
             );
             assert!(fx.task().woken, "{run}: the first settlement set the bit");
+            let set = fx.rig.task(fx.lease.task);
             let late = fx.witness;
-            let completion = arrival("late").with_correlation_id(late);
-            let offer = Settlement::Completion(fx.rig.take_in(completion));
+            let completion = fx.rig.take_in(arrival("late").with_correlation_id(late));
+            let offer = Settlement::Completion(completion);
             let (ports, _) = fx.rig.worker_ports();
             let holder = fx.task().lease_holder.expect("the parker's holder");
             let (holder, lease) = (Kernel::new(ports, holder), fx.lease.clone());
             let settling = Hooked::over(fx.rig.worker_store());
             let settler = kernel_on(&fx.rig, settling.clone());
+            let stored = Arc::new(Mutex::new(Vec::new()));
+            let (rows, observer) = (stored.clone(), fx.rig.worker_store());
             settling.before_commit(move || {
+                let keep = |claim: Option<Lease>| {
+                    let row = observer.get(&Key::Task(lease.task)).unwrap();
+                    locked(&rows).push((row.expect("the task's row"), claim));
+                };
                 assert_eq!(holder.commit_step(&lease, bare_park()), Ok(()), "the park");
+                keep(None);
                 let again = holder.claim(lease.task).expect("the holder's claim");
+                keep(Some(again.clone()));
                 assert_eq!(
                     holder.commit_step(&again, bare_park()),
                     Ok(()),
                     "the next park"
                 );
+                keep(None);
             });
+            let committed = Arc::new(Mutex::new(Vec::new()));
+            let record = committed.clone();
+            settling.record_commits(move |applied| locked(&record).push(applied.clone()));
             let settled = settler.settle_wait(late, offer);
             assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}: the settlement");
             assert_eq!(settling.ran().before_commit, 1, "{run}: the parks ran");
@@ -2705,6 +2718,61 @@ mod acceptance {
                 fx.state(),
                 woke,
                 "{run}: the settlement woke the second park"
+            );
+            let rows = locked(&stored).clone();
+            let [(parked, None), (claimed, Some(again)), (waiting, None)] = &rows[..] else {
+                panic!("{run}: the hook read the task's row behind each of its three calls");
+            };
+            let (task, at) = (Key::Task(fx.lease.task), set.1);
+            let first_park = Task {
+                state: TaskState::Pending,
+                woken: false,
+                ..set.0
+            };
+            let running = Task {
+                state: TaskState::Running,
+                fencing_token: again.token,
+                lease_expires_at: Some(again.expires_at),
+                ..first_park.clone()
+            };
+            let second_park = Task {
+                state: TaskState::Waiting,
+                ..running.clone()
+            };
+            let stored_as = |row: &Versioned, want: &Task, step: u64, what: &str| {
+                let want = Versioned::new(Record::Task(want.clone()), at + step);
+                assert_eq!(*row, want, "{run}: {what}");
+            };
+            stored_as(parked, &first_park, 1, "the woken park stores Pending");
+            stored_as(claimed, &running, 2, "the holder's claim stores Running");
+            let what = "the park beside a clear bit stores Waiting";
+            stored_as(waiting, &second_park, 3, what);
+            let puts = |applied: &Transaction| -> Vec<(Record, Expect)> {
+                let own = applied.puts().iter().filter(|put| put.key() == task);
+                let own = own.map(|put| (put.record().clone(), put.expect()));
+                own.collect()
+            };
+            let keys = vec![Key::Event(completion), Key::Wait(late), task.clone()];
+            assert_eq!(
+                put_keys(&committed),
+                vec![keys],
+                "{run}: the settlement's one applied commit puts the event, the wait and the task"
+            );
+            let task_puts: Vec<_> = locked(&committed).iter().map(puts).collect();
+            let woken_again = Task {
+                state: TaskState::Pending,
+                ..second_park
+            };
+            let waking = (Record::Task(woken_again.clone()), Expect::Version(at + 3));
+            assert_eq!(
+                task_puts,
+                vec![vec![waking]],
+                "{run}: the settlement puts the Waiting row Pending under that row's version"
+            );
+            assert_eq!(
+                fx.rig.task(fx.lease.task),
+                (woken_again, at + 4),
+                "{run}: the stored task is the second park's row, woken once"
             );
         }
 
