@@ -1181,6 +1181,49 @@ mod burst {
         }
 
         #[test]
+        fn a_whole_burst_under_an_empty_root_writes_beside_its_one_run() {
+            let case = scratch("burst-alone");
+            let mut out = Looking::new(case.path(), None);
+            let exit = burst::bench_into("oldest_pending_age", case.path(), &mut out);
+            assert_eq!(exit, ExitCode::SUCCESS);
+            let value = one_line(out.bytes, "oldest_pending_age");
+            let stamps = out.stamps.expect("the line is written beside the run");
+            hold("oldest_pending_age", value, stamps);
+            let [(name, mode, blobs)] = &out.runs[..] else {
+                panic!(
+                    "the line is written beside one run directory: {:?}",
+                    out.runs
+                );
+            };
+            let head = format!("oldest_pending_age-0-{}-", std::process::id());
+            let tail = name.strip_prefix(&head).unwrap_or_else(|| {
+                panic!("the measure, the seed and the process id name the run: {name}")
+            });
+            let parts: Vec<&str> = tail.split('-').collect();
+            assert!(
+                parts.len() == 2
+                    && parts
+                        .iter()
+                        .all(|part| !part.is_empty()
+                            && part.bytes().all(|byte| byte.is_ascii_digit())),
+                "the time in nanoseconds and a count end the name: {name}"
+            );
+            assert_eq!(*mode, 0o700, "the run's directory is its owner's alone");
+            for scope in workload().scopes {
+                let file = OsString::from(format!("{}.db", hex(&scope.to_bytes())));
+                assert!(
+                    blobs.contains(&file),
+                    "the blob store holds seed 0's compartment {file:?}: {blobs:?}"
+                );
+            }
+            assert!(
+                names(case.path()).is_empty(),
+                "the bench removed the run it made"
+            );
+            close(&case);
+        }
+
+        #[test]
         fn a_whole_burst_writes_one_line_and_removes_its_run() {
             let case = scratch("burst-whole");
             let prefix = prefix();
