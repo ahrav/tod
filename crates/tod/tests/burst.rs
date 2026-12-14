@@ -506,9 +506,33 @@ mod burst {
             ],
             "each text names its call and its kind alone"
         );
+        let at = Timestamp::from_millis(1_700_000_000_123);
+        let absent = [
+            Key::Task(TaskId::mint(at, 0x5e17_1e7a).expect("a task id")),
+            Key::Event(EventId::mint(at, 0x5e17_1e7b).expect("an event id")),
+            Key::SourceCursor(SourceId::new("another-source-91c4").expect("a source id")),
+        ];
+        for key in absent {
+            for (error, exact) in [
+                (
+                    Error::Intake(KernelError::NotFound(key.clone())),
+                    "an intake call found a record of the source absent",
+                ),
+                (
+                    Error::Health(KernelError::NotFound(key.clone())),
+                    "a health call found a record of the source absent",
+                ),
+            ] {
+                assert_eq!(error.to_string(), exact, "an absent {key:?}");
+            }
+        }
         let fenced = TaskId::mint(Timestamp::from_millis(1_800_000_000_000), 7).expect("a task id");
+        let later = TaskId::mint(at, u128::MAX).expect("a task id");
+        let first = TaskId::mint(Timestamp::from_millis(0), 0).expect("a task id");
         for (error, exact) in [
             (CommitError::Fenced(fenced), "a fence"),
+            (CommitError::Fenced(later), "a fence"),
+            (CommitError::Fenced(first), "a fence"),
             (CommitError::Invalid, "an invalid transaction"),
             (CommitError::Unavailable, "an unavailable store"),
         ] {
@@ -532,8 +556,19 @@ mod burst {
             (PortErrorKind::Refused, "refused"),
             (PortErrorKind::OutcomeUnknown, "outcome unknown"),
         ];
-        for (kind, named) in kinds {
-            let port = PortError::new(kind, "burst-sentinel-7f3a");
+        let long = "spool.db: disk I/O error at /srv/private/".repeat(40);
+        let details = [
+            "burst-sentinel-7f3a",
+            "",
+            "/srv/private/spool.db",
+            "a detail\nof two lines",
+            long.as_str(),
+        ];
+        let cases = kinds
+            .iter()
+            .flat_map(|&kind| details.iter().map(move |&detail| (kind, detail)));
+        for ((kind, named), detail) in cases {
+            let port = PortError::new(kind, detail);
             for (error, call, exact) in [
                 (Error::Push(port.clone()), "a push failed", "a push failed"),
                 (
@@ -557,7 +592,7 @@ mod burst {
                 assert_eq!(
                     text,
                     format!("{exact}: {named}"),
-                    "the call and the kind alone"
+                    "the call and the kind alone, whatever the detail: {detail:?}"
                 );
             }
         }
@@ -1678,6 +1713,49 @@ mod burst {
             case.remove(&sentinels, &dirs)
                 .expect("the sentinels and the directories are removed");
             close(&case);
+        }
+
+        #[test]
+        fn a_refused_removal_prints_its_place_and_its_kind() {
+            let places = [
+                (Place::Root, "Root"),
+                (Place::Run, "Run"),
+                (Place::Records, "Records"),
+                (Place::Blobs, "Blobs"),
+                (Place::Compartment(2), "Compartment(2)"),
+                (Place::Stores, "Stores"),
+                (RECORD_FILE, "Named(4)"),
+                (LAYOUT_FILE, "Named(5)"),
+                (SPOOL_DIR, "Named(6)"),
+            ];
+            let kinds = [
+                ErrorKind::NotADirectory,
+                ErrorKind::PermissionDenied,
+                ErrorKind::DirectoryNotEmpty,
+                ErrorKind::IsADirectory,
+                ErrorKind::InvalidInput,
+            ];
+            let mut texts = Vec::new();
+            for (place, label) in places {
+                for kind in kinds {
+                    let text = Error::Cleanup(Unremoved(place, kind)).to_string();
+                    assert_eq!(text, format!("removing the run's files at {label}: {kind}"));
+                    texts.push(text);
+                }
+            }
+            for kind in kinds {
+                let text = Error::Run(kind).to_string();
+                assert_eq!(text, format!("the run's directory: {kind}"));
+                texts.push(text);
+            }
+            let printed = texts.len();
+            texts.sort();
+            texts.dedup();
+            assert_eq!(
+                texts.len(),
+                printed,
+                "each place and each kind prints a text of its own"
+            );
         }
     }
 }
