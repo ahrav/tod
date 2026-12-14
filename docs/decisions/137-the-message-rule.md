@@ -48,7 +48,10 @@ well-formedness; it compares the row's compartment with the task's ("A scope row
 below). An absent scope row returns `NotFound` with the scope's key and no commit, and a call of one effect, a
 `request_effect` or a step that holds that effect alone, has then put no payload. A step of several effects
 plans them one at a time, so a refusal of a later effect can leave the blob of an earlier one stored under no
-record; planning every effect of a step ahead of its first put stands on the kernel's follow-up list.
+record; planning every effect of a step ahead of its first put stands on the kernel's follow-up list, and until
+that split of `plan_effect` lands a step of several effects departs from the sentence of
+`58-the-staged-finish-a-completion-beside-its-settled-wait-and-a.md` that within one plan every refusal the
+kernel judges stands before the first blob put.
 `request_effect` and a step's effects both call the function, so both paths wrap, and a request that replaces
 the task, the scope or the payload of an `Intended` operation builds the envelope again from the requesting
 task. An operation's id derives from its destination and its compartment, so a stored `Intended` row under the
