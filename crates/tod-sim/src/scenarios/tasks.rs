@@ -92,52 +92,70 @@ mod tests {
     use crate::roles::intake::PUMP;
     use crate::roles::tasks::{
         KIND_BIND, KIND_CANCEL, KIND_HOST_ORDER, KIND_RECEIPT, KIND_ROLE_ORDER, KIND_RUN_ORDER,
-        event_at, lehmer,
+        Slot, event_at, lehmer,
     };
     use crate::roles::{Did, Role};
     use crate::slot::{Attempt, SlotContext};
 
     const NOTES: &str = "the watch's notes";
 
-    /// A slot's role under watch. Ahead of each step it notes whether the host's `bind` is enabled: a first
+    /// `tried` lists the roles in the order tried, each as its index (pump 0, host 1, run 2) with what it did.
+    /// `bindable[k]` tells whether the host's `bind` was enabled when the role at `tried[k]` began: a first
     /// row's event stands unbound and the slot's memory does not hold the attempt.
+    #[derive(Debug, Clone, Default)]
+    struct Noted {
+        tried: Vec<(usize, Did)>,
+        bindable: Vec<bool>,
+        dead: bool,
+    }
+
     struct Watched {
-        role: Box<dyn Role>,
+        slot: Slot,
         tasks: usize,
-        bindable: Arc<Mutex<Vec<bool>>>,
+        notes: Arc<Mutex<Vec<Noted>>>,
     }
 
     impl Role for Watched {
         fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
-            let snapshot = ctx.world().snapshot();
-            let open = |at: usize| {
-                let event = event_at(&snapshot, &delivery(at, 0));
-                event.is_some_and(|event| event.task.is_none())
-                    && !ctx.tried(Attempt("bind", at, 0))
+            let tasks = self.tasks;
+            let enabled = |ctx: &SlotContext| {
+                let snapshot = ctx.world().snapshot();
+                let open = |at: usize| {
+                    let event = event_at(&snapshot, &delivery(at, 0));
+                    event.is_some_and(|event| event.task.is_none())
+                        && !ctx.tried(Attempt("bind", at, 0))
+                };
+                (0..tasks).any(open)
             };
-            hold(&self.bindable, NOTES).push((0..self.tasks).any(open));
-            self.role.step(ctx)
+            let mut note = Noted {
+                bindable: vec![enabled(ctx)],
+                ..Noted::default()
+            };
+            let did = self.slot.step_noting(ctx, |ctx, role, did| {
+                note.tried.push((role, did));
+                note.bindable.push(enabled(ctx));
+            });
+            note.dead = ctx.is_dead();
+            hold(&self.notes, NOTES).push(note);
+            did
         }
     }
 
-    /// Case `sim::i2::` at `seed` with each slot's role under watch: the report and, for each slot, the note
-    /// of each of its steps.
-    fn watched(seed: u64) -> (Report, Vec<Vec<bool>>) {
-        let plan = TaskPlan::new(&I2_SHAPE, I2, seed);
+    /// The second return value groups `Noted` records by slot, then by step in execution order.
+    fn watched(seed: u64) -> (Report, Vec<Vec<Noted>>) {
+        let plan = Arc::new(TaskPlan::new(&I2_SHAPE, I2, seed));
         let mut scenario = scenario(&plan, &I2_SHAPE);
         let mut notes = Vec::new();
-        for roles in &mut scenario.slots {
-            let bindable = Arc::new(Mutex::new(Vec::new()));
-            let watch = |role| -> Box<dyn Role> {
-                Box::new(Watched {
-                    role,
-                    tasks: plan.tasks.len(),
-                    bindable: Arc::clone(&bindable),
-                })
-            };
-            *roles = std::mem::take(roles).into_iter().map(watch).collect();
-            notes.push(bindable);
-        }
+        let watch = |slot| -> Vec<Box<dyn Role>> {
+            let noted = Arc::new(Mutex::new(Vec::new()));
+            notes.push(Arc::clone(&noted));
+            vec![Box::new(Watched {
+                slot,
+                tasks: plan.tasks.len(),
+                notes: noted,
+            })]
+        };
+        scenario.slots = Slot::all(&plan).into_iter().map(watch).collect();
         let report = run(scenario, I2, seed, Oracle::Off);
         let notes = notes.iter().map(|notes| hold(notes, NOTES).clone());
         (report, notes.collect())
@@ -195,6 +213,88 @@ mod tests {
         shown
     }
 
+    /// `note.tried` follows `step.order` until a role acts, the slot dies, or the order ends. The trace shows
+    /// each tried role except an idle pump, and a host pick exactly where the host acted. A host step that
+    /// began with a `bind` enabled acted.
+    fn check(step: &Stepped, note: &Noted) -> Result<(), String> {
+        let roles: Vec<usize> = note.tried.iter().map(|(role, _)| *role).collect();
+        if !step.order.starts_with(&roles) {
+            return Err(format!("tried {roles:?}"));
+        }
+        let acted = note.tried.iter().position(|(_, did)| *did == Did::Acted);
+        let whole = roles.len() == step.order.len() || note.dead;
+        if !acted.map_or(whole, |first| first + 1 == roles.len()) {
+            return Err(format!("the step ended at {:?}", note.tried));
+        }
+        let traced = note
+            .tried
+            .iter()
+            .filter(|(role, did)| *role != 0 || *did == Did::Acted);
+        let traced: Vec<usize> = traced.map(|(role, _)| *role).collect();
+        let host = note.tried.iter().position(|(role, _)| *role == 1);
+        let host_acted = host.is_some_and(|k| note.tried[k].1 == Did::Acted);
+        if step.seen != traced || step.host_acted != host_acted {
+            return Err(format!(
+                "the trace shows {:?} of {:?}",
+                step.seen, note.tried
+            ));
+        }
+        if host.is_some_and(|k| note.bindable[k]) && !host_acted {
+            return Err(format!(
+                "the host idled with a bind enabled: {:?}",
+                note.tried
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_that_departs_from_its_draw_fails_the_check() {
+        let step = |seen: &[usize], host_acted| Stepped {
+            order: vec![2, 1, 0],
+            seen: seen.to_vec(),
+            host_acted,
+        };
+        let note = |tried: &[(usize, Did)], bindable: bool| Noted {
+            tried: tried.to_vec(),
+            bindable: vec![bindable; tried.len() + 1],
+            dead: false,
+        };
+        let (idle, acted) = (Did::Idle, Did::Acted);
+        let held = [
+            (step(&[2], false), note(&[(2, acted)], true)),
+            (step(&[2, 1], true), note(&[(2, idle), (1, acted)], true)),
+            (
+                step(&[2, 1], false),
+                note(&[(2, idle), (1, idle), (0, idle)], false),
+            ),
+        ];
+        for (step, note) in &held {
+            assert_eq!(check(step, note), Ok(()), "{note:?}");
+        }
+        let dead = Noted {
+            dead: true,
+            ..note(&[(2, idle)], false)
+        };
+        assert_eq!(check(&step(&[2], false), &dead), Ok(()));
+        let departs = [
+            (step(&[2], false), note(&[(2, idle)], true)),
+            (step(&[2, 1], false), note(&[(2, idle), (1, idle)], false)),
+            (step(&[2, 1], true), note(&[(2, acted), (1, acted)], true)),
+            (step(&[2, 1], false), note(&[(2, acted), (1, idle)], false)),
+            (step(&[1], true), note(&[(1, acted)], true)),
+            (step(&[2, 1], false), note(&[(2, idle), (1, acted)], true)),
+            (step(&[2], false), note(&[(2, idle), (1, acted)], true)),
+            (
+                step(&[2, 1], false),
+                note(&[(2, idle), (1, idle), (0, idle)], true),
+            ),
+        ];
+        for (step, note) in &departs {
+            assert!(check(step, note).is_err(), "{note:?}");
+        }
+    }
+
     /// Over the seeds 0 to 63 each of the six orders is drawn, every step tries its roles in the order it
     /// drew, and some slot's pump acts in two steps running while its host step was enabled at the second.
     /// A slot that tries its roles in rotation behind the role that acted last gives the host that second
@@ -218,12 +318,13 @@ mod tests {
                 for (n, step) in steps.iter().enumerate() {
                     let at = format!("{at}, step {n}, order {:?}", step.order);
                     assert!(shown(step).starts_with(&step.seen), "{at}: {:?}", step.seen);
-                    if notes[n] && step.order[0] == 1 {
+                    if notes[n].bindable[0] && step.order[0] == 1 {
                         assert!(step.host_acted, "{at}: a bind was enabled");
                     }
+                    assert_eq!(check(step, &notes[n]), Ok(()), "{at}");
                 }
                 let pumped = |n: usize| steps[n].seen.contains(&0);
-                let twice = |n: &usize| pumped(*n - 1) && pumped(*n) && notes[*n];
+                let twice = |n: &usize| pumped(*n - 1) && pumped(*n) && notes[*n].bindable[0];
                 pumped_twice.extend((1..steps.len()).filter(twice).map(|n| (seed, slot, n)));
             }
         }

@@ -200,21 +200,31 @@ impl Slot {
         };
         (0..plan.slots).map(slot).collect()
     }
-}
 
-impl Role for Slot {
-    fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+    /// `tried` identifies roles by fixed index: 0 for `pump`, 1 for `host`, and 2 for `run`.
+    pub(crate) fn step_noting(
+        &mut self,
+        ctx: &mut SlotContext,
+        mut tried: impl FnMut(&SlotContext, usize, Did),
+    ) -> Result<Did, Failure> {
         for at in order(ctx, KIND_ROLE_ORDER, 3) {
             let did = match at {
                 0 => self.pump.step(ctx)?,
                 1 => self.host.step(ctx)?,
                 _ => self.run.step(ctx)?,
             };
+            tried(ctx, at, did);
             if did == Did::Acted || ctx.is_dead() {
                 return Ok(did);
             }
         }
         Ok(Did::Idle)
+    }
+}
+
+impl Role for Slot {
+    fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+        self.step_noting(ctx, |_, _, _| ())
     }
 }
 
