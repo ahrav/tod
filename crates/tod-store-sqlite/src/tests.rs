@@ -3422,11 +3422,11 @@ mod one_path {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
 
     use super::scratch::{Dir, Scratch};
     use super::{clock, store_and_log, subject};
-    use crate::{ErrorClass, FILE_NAME, OpenError, SqliteStore};
+    use crate::{ErrorClass, FILE_NAME, OpenError, Phase, SqliteStore};
 
     fn owner_only(path: &Path, mode: u32) {
         fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
@@ -3561,8 +3561,11 @@ mod one_path {
         case.remove();
     }
 
+    /// When mode 0300 prevents `File::open` from reading the directory, `SqliteStore::open` returns a
+    /// quarantined store handle with a `Phase::DirectorySync` fault. When `File::open` reads the directory, as
+    /// for a privileged process, the handle has no fault.
     #[test]
-    fn a_store_directory_that_cannot_be_opened_is_answered_at_the_resolution() {
+    fn a_store_directory_that_cannot_be_opened_for_reading_gives_a_quarantined_handle() {
         let (mut case, [_, checked, ..]) = fixture("one-path-unreadable");
         let empty = case.store("empty");
         fs::create_dir(&empty).expect("make a directory with no store file");
@@ -3570,19 +3573,27 @@ mod one_path {
         owner_only(&checked, 0o300);
         owner_only(&empty, 0o300);
         let privileged = File::open(&checked).is_ok();
-        let answers = [&checked, &empty].map(|dir| SqliteStore::open(dir, clock()).map(drop));
+        let sound = SqliteStore::open(&checked, clock()).map(|store| {
+            let fault = store.fault();
+            let put = Transaction::new().put(subject(3), Expect::Absent);
+            (
+                fault.map(|fault| (fault.phase(), fault.class(), fault.code())),
+                store.get(&subject(1).key()).map(|found| found.is_some()),
+                store.now().is_ok(),
+                privileged || store.commit(put) == Err(CommitError::Unavailable),
+            )
+        });
+        let lone = SqliteStore::open(&empty, clock()).map(drop);
         owner_only(&checked, 0o700);
         owner_only(&empty, 0o700);
-        let refused = OpenError::Failed {
-            step: "resolve the store directory",
-            class: ErrorClass::Io,
-            code: 13,
-        };
-        let opened = if privileged { Ok(()) } else { Err(refused) };
+        let fault = (!privileged).then_some((Phase::DirectorySync, ErrorClass::Io, 13));
         assert_eq!(
-            answers,
-            [opened, Err(OpenError::NotRegularFile)],
-            "a sound store, and a directory whose earlier check refuses it"
+            (sound, lone),
+            (
+                Ok((fault, Ok(true), true, true)),
+                Err(OpenError::NotRegularFile)
+            ),
+            "a sound store's fault, its record, its clock and its commit; then a directory with no store file"
         );
         assert!(store_and_log(&checked) == before, "the store changed");
         case.remove();

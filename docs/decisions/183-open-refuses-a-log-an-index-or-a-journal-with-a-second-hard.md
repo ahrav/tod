@@ -19,11 +19,15 @@ name of an entry in the directory, to the engine's open, which carries the engin
 link in the name, and to the cleanup at a refused handle's close, so the count above is read in the directory the
 engine opens; `36-one-host-and-the-compiled-in-engine-alone-on-a-live-store.md` had the checks and the engine each
 read the caller's path. Ahead of those checks, `open` behind its read of the directory's own entry and `create`
-once it has made the directory, the call opens a handle at the canonical path and a handle at the caller's path
-and returns `NotRegularFile` where their device and inode numbers differ or the canonical path names no entry,
-`open` with no file changed and `create` with the empty directory it made left in place; where a handle cannot be
-opened, `open` runs its checks by name, whose refusals keep their answers, and then answers `Failed` at "resolve
-the store directory", where it returned a quarantined handle before. The comparison covers the directory alone,
+once it has made the directory, the call reads the metadata of the canonical path and of the caller's path, links
+followed, and returns `NotRegularFile` where either names no directory, where their device and inode numbers
+differ or where the canonical path names no entry, `open` with no file changed and `create` with the empty
+directory it made left in place; where a metadata read fails for another cause, `open` runs its checks by name,
+whose refusals keep their answers, and then answers `Failed` at "resolve the store directory". A metadata read
+needs the search bit of the path's ancestors alone and returns at once for an entry of any kind, a named pipe
+included, so the rule of `160-the-record-store-syncs-its-directory-at-open-and-quarantines.md` stands: for a sound
+store in a directory that the process cannot open for reading, `open` returns the handle quarantined at the
+directory's sync, and its reads answer. The comparison covers the directory alone,
 at its own moment: an entry that a mount covers in one view of the directory and not in the other is read as the
 canonical path shows it, and a directory on the canonical path that is replaced between the comparison and the
 engine's open stays the caller's duty, as that entry states it, where the engine's flag refuses a symbolic link

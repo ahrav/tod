@@ -232,9 +232,8 @@ impl SqliteStore {
     /// grants a group or other permission, and `ApplicationId { found: 0 }` where `store.db` holds 0 or 1
     /// bytes.
     ///
-    /// `open` resolves `dir` once to its canonical path and requires a handle opened at that path and a handle
-    /// opened at `dir` to have the same device and inode numbers. `open` uses the canonical path for its checks
-    /// by name, to open the database, and for cleanup. The engine refuses symbolic links during the open.
+    /// `open` resolves `dir` once and requires `dir` and its canonical path, with links followed, to identify
+    /// directories with matching device and inode numbers.
     ///
     /// The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call and the
     /// life of the returned handle, and lets processes of this binary alone create or replace entries in
@@ -253,8 +252,8 @@ impl SqliteStore {
     ///
     /// `open` refuses a main file without the owner's write bit for every process, a privileged one included.
     ///
-    /// If a handle error prevents directory comparison, `open` returns the first error from the file checks.
-    /// If those checks pass, `open` returns `Failed` at "resolve the store directory".
+    /// If a metadata read fails during the directory comparison, `open` returns the first error from the file
+    /// checks. If those checks pass, `open` returns `Failed` at "resolve the store directory".
     ///
     /// `open` refuses as `Damaged` a main file whose length is no whole number of pages, with or without a log
     /// beside it, also where the engine's own recovery could rebuild the cut page from the log: the adapter
@@ -941,13 +940,11 @@ fn resolve(dir: &Path) -> Result<PathBuf, OpenError> {
 /// Distinct mount views can share a directory's device and inode numbers while exposing different `store.db`
 /// files.
 fn same_directory(named: &Path, resolved: &Path) -> Result<(), OpenError> {
-    let (named, resolved) = (File::open(named), File::open(resolved));
-    let (named, resolved) = (named.map_err(unresolved)?, resolved.map_err(unresolved)?);
-    let identity = |handle: &File| {
-        let found = handle.metadata().map_err(unresolved)?;
-        Ok::<_, OpenError>((found.dev(), found.ino()))
+    let identity = |path: &Path| match fs::metadata(path).map_err(unresolved)? {
+        found if found.is_dir() => Ok((found.dev(), found.ino())),
+        _ => Err(OpenError::NotRegularFile),
     };
-    if identity(&named)? == identity(&resolved)? {
+    if identity(named)? == identity(resolved)? {
         Ok(())
     } else {
         Err(OpenError::NotRegularFile)
