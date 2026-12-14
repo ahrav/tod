@@ -534,6 +534,39 @@ mod tests {
             check_failure(&report, name);
             assert_eq!(report.trace, clean.trace);
         }
+        let covered = |name: &'static str, count: Option<u64>| {
+            let mut report = clean.clone();
+            match count {
+                Some(count) => report.premises.insert(name, count),
+                None => report.premises.remove(name),
+            };
+            check_coverage(&mut report);
+            report.failure_text()
+        };
+        let held = [
+            "i1_a",
+            "i1_b",
+            "i6_c",
+            "i2_a",
+            "i5_e",
+            "commit_step",
+            "end_intake",
+            "end_operations",
+            "end_work",
+        ];
+        for name in held {
+            for count in [Some(0), None] {
+                let text = covered(name, count).unwrap_or_default();
+                let missing = format!("acceptance.coverage: no premise: [\"{name}\"];");
+                assert!(text.contains(&missing), "{name}, {count:?}: {text}");
+            }
+        }
+        for name in ["i3_a", "i3_c", "i3_d", "i6_h", "end_waits"] {
+            let text = covered(name, None).unwrap_or_default();
+            let unjudged = format!("no premise: []; never evaluated: [\"{name}\"];");
+            assert!(text.contains(&unjudged), "{name}: {text}");
+            assert_eq!(covered(name, Some(0)), None, "{name}: evaluated");
+        }
     }
 
     #[test]
