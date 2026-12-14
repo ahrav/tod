@@ -2418,29 +2418,50 @@ mod acceptance {
         #[test]
         fn a_park_over_the_bound_repeats_the_lookup_of_each_new_wait() {
             let (n, mut stream) = seeded(EACH_WAIT);
+            for late in [stream.index(61) + 1, 62] {
+                late_completion_of(n, late);
+            }
+        }
+
+        fn late_completion_of(n: u64, late: usize) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
             let correlations: Vec<_> = (0..63).map(|_| fx.rig.correlation()).collect();
-            let late = stream.index(61) + 1;
             let completion = arrival(&format!("late-{n}")).with_correlation_id(correlations[late]);
             fx.rig.ports.intake().push(&fx.rig.source, completion);
             let (kernel, probe, hooked) = fx.probed(false);
             let (peer, _) = fx.worker();
             let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
             let (handed, source) = (handoff.clone(), fx.rig.source.clone());
-            hooked.after_get(Key::Wait(correlations[late + 1]), move || {
+            let arrive = move || {
                 let taken = peer.intake(&source, 8).map(|outcome| outcome.stored.len());
                 assert_eq!(taken, Ok(1), "the peer takes the completion in");
                 handed.hand(&observer);
-            });
+            };
+            let hooks = match correlations.get(late + 1) {
+                Some(&next) => {
+                    hooked.after_get(Key::Wait(next), arrive);
+                    (1, 0)
+                }
+                None => {
+                    // Queued at the read of the last wait's key, `arrive` runs behind that wait's lookup.
+                    let store = hooked.clone();
+                    hooked.after_get(Key::Wait(correlations[late]), move || {
+                        store.after_read(arrive)
+                    });
+                    (1, 1)
+                }
+            };
             let waits = correlations.iter().map(|&id| wait_on(id, DEADLINE));
             let park = Step::new(vec![], waits.collect(), vec![], StepEnd::Park);
             let call = || kernel.commit_step(&lease, park.clone());
             fx.refused_after_hook(&hooked, &handoff, KernelError::IllegalTransition, call);
+            let ran = hooked.ran();
             assert_eq!(
-                hooked.ran().after_get,
-                1,
-                "the completion of wait {late} arrived at the plan's read of the next wait's key"
+                (ran.after_get, ran.after_read),
+                hooks,
+                "the completion of wait {late} arrived at the plan's read of the next wait's key, or for \
+                 the last wait behind the plan's lookup of it"
             );
             assert_eq!(
                 probe.log().correlation_reads,
@@ -2448,7 +2469,7 @@ mod acceptance {
                 "63 lookups in each plan, and under the size check one for each wait through wait {late}"
             );
             let attempts = hooked.commit_attempts();
-            assert_eq!(attempts, vec![], "no plan reaches a commit");
+            assert_eq!(attempts, vec![], "wait {late}: no plan reaches a commit");
         }
 
         #[test]
@@ -2583,7 +2604,7 @@ mod acceptance {
                 } else {
                     proceed(vec![], effects(&fx, 63))
                 };
-                let (kernel, hooked) = fx.hooked();
+                let (kernel, probe, hooked) = fx.probed(false);
                 let call = || kernel.commit_step(&lease, step.clone());
                 fx.refused_through(&hooked, KernelError::TooLarge, call);
                 let attempts = hooked.commit_attempts();
@@ -2596,6 +2617,12 @@ mod acceptance {
                     hooked.reads(&Key::Task(lease.task)),
                     3,
                     "park: {park}: the plan, the size check and the lease's second acceptance"
+                );
+                let lookups = if park { 63 + 63 } else { 0 };
+                assert_eq!(
+                    probe.log().correlation_reads,
+                    lookups,
+                    "park: {park}: the plan and the size check each look up every new wait"
                 );
             }
         }
