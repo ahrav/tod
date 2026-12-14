@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, DestinationId, Key, Note, Scope, ScopeId, Task,
-    TaskId, TaskState,
+    TaskId,
 };
 use tod_core::verbs::{ChangeRequest, Lease, NOTE_CHAIN_DEPTH};
 
@@ -94,7 +94,8 @@ fn flagged_elsewhere(record: &Record, reader: ScopeId) -> bool {
         | Record::Subject(_)
         | Record::Link(_)
         | Record::SourceCursor(_)
-        | Record::Note(_) => false,
+        | Record::Note(_)
+        | Record::Spend(_) => false,
     }
 }
 
@@ -110,7 +111,8 @@ fn untrusted(record: &Record) -> bool {
         | Record::Subject(_)
         | Record::Link(_)
         | Record::SourceCursor(_)
-        | Record::Note(_) => false,
+        | Record::Note(_)
+        | Record::Spend(_) => false,
     }
 }
 
@@ -128,6 +130,7 @@ fn compartment(record: &Record) -> CompartmentId {
         Record::Claim(record) => record.compartment,
         Record::SourceCursor(record) => record.compartment,
         Record::Note(record) => record.compartment,
+        Record::Spend(record) => record.compartment,
     }
 }
 
@@ -355,14 +358,7 @@ impl Kernel {
         request: ChangeRequest,
     ) -> Result<CorrelationId, KernelError> {
         drop(request);
-        let held = self.fetch::<Task>(Key::Task(lease.task))?;
-        if held.0.state == TaskState::Cancelled {
-            return Err(KernelError::TaskCancelled);
-        }
-        let (task, _) = self.fenced(lease, held)?;
-        if task.state != TaskState::Running {
-            return Err(KernelError::IllegalTransition);
-        }
+        self.running(lease)?;
         Err(KernelError::Denied(DenialKind::Oversight))
     }
 }

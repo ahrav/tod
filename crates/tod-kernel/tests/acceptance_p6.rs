@@ -13,19 +13,24 @@ use tod_core::ports::record_store::{
     CommitError, Expect, Guard, InMemoryRecordStore, Record, RecordKind, RecordStore,
     TRANSACTION_BOUND, Transaction,
 };
+use tod_core::ports::sandbox::COMMAND_V1;
 use tod_core::records::{
     Authority, Budget, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, Cost,
-    DeliveryKey, DestinationId, EffectKind, EventId, EventKind, EventStatus, FencingToken, Key,
-    LinkId, LinkKind, Note, NoteId, OperationId, OperationState, Origin, Receipt, RunId, Scope,
-    ScopeId, Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task,
-    TaskId, TaskState, Timestamp, TraceId, WaitState, WorkerId,
+    DeliveryKey, DestinationId, EffectKind, EventId, EventKind, EventStatus, FencingToken,
+    InstructionVersion, Key, LinkId, LinkKind, ModelVersion, Note, NoteId, OperationId,
+    OperationState, Origin, Receipt, RunId, Scope, ScopeId, Serves, SourceCursor, SourceId, Spend,
+    Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, TraceId,
+    WaitState, WorkerId,
 };
 use tod_core::verbs::{
-    ChangeRequest, DueWait, EffectRequest, HealthState, IntakeHealth, IntakeOutcome, LEASE_TERM_MS,
-    Lease, Question, SettleOutcome, Settlement, Step, StepEnd, ToolRequest, WakeContext, Work,
+    ChangeRequest, DueWait, EffectRequest, HealthState, IntakeHealth, IntakeOutcome, JobOutput,
+    JobReport, LEASE_TERM_MS, Lease, ModelOutcome, ModelPolicy, Question, SettleOutcome,
+    Settlement, Step, StepEnd, ToolRequest, WakeContext, Work,
 };
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
+#[path = "fixtures/logged_workers.rs"]
+mod logged_workers;
 mod support;
 
 use support::*;
@@ -106,6 +111,17 @@ impl World {
         let budget = Budget::capped_at(Cost::from_billionths(1));
         let mut scope = Scope::new(id, authority, budget, CompartmentId::of(id), self.rig.at());
         scope.parent = parent;
+        self.rig.put(Record::Scope(scope));
+    }
+
+    /// The owner's raise of the root scope's cap through the observer handle, which no commit record of the
+    /// hooked store sees, so `every_verb`'s model turn has room for its hold.
+    fn raise_cap(&self) {
+        let Record::Scope(mut scope) = self.rig.row(&Key::Scope(self.rig.scope)).into_record()
+        else {
+            unreachable!("a scope under a scope key")
+        };
+        scope.budget = Budget::capped_at(Cost::from_billionths(1 << 40));
         self.rig.put(Record::Scope(scope));
     }
 
@@ -375,6 +391,10 @@ enum Typed {
     Work(Work),
     Context(Box<WakeContext>),
     Asked(CorrelationId),
+    Jobs(Vec<JobReport>),
+    Log(JobOutput),
+    Began(TraceId),
+    Turn(Box<ModelOutcome>),
 }
 
 macro_rules! typed {
@@ -401,6 +421,10 @@ typed! {
     Work => Typed::Work,
     WakeContext => |context| Typed::Context(Box::new(context)),
     CorrelationId => Typed::Asked,
+    Vec<JobReport> => Typed::Jobs,
+    JobOutput => Typed::Log,
+    TraceId => Typed::Began,
+    ModelOutcome => |turn| Typed::Turn(Box::new(turn)),
 }
 
 /// One verb's answer in `every_verb`, with the commits its call made through the rig kernel's handle.
@@ -411,12 +435,14 @@ struct Answer {
     quiet: bool,
 }
 
-const READ_ONLY: [&str; 3] = ["intake_health", "next_work", "wake_context"];
-const REFUSING: [(&str, KernelError); 3] = [
-    ("propose_change", OVERSIGHT),
-    ("run_tool", KernelError::NotBuilt),
-    ("ask_person", KernelError::NotBuilt),
+const READ_ONLY: [&str; 5] = [
+    "intake_health",
+    "next_work",
+    "wake_context",
+    "jobs",
+    "job_log",
 ];
+const REFUSING: [(&str, KernelError); 1] = [("propose_change", OVERSIGHT)];
 
 struct Sweep<'w> {
     world: &'w World,
@@ -449,7 +475,9 @@ impl Sweep<'_> {
 
 /// Runs every rig kernel verb under `task`, a `Pending` task in the rig's scope and home compartment, and
 /// returns the answers in call order. Each verb takes its success path where the task's state and facts allow
-/// one, so a held task's sends are refused.
+/// one, so a held task's sends are refused. `dispatch` runs before `run_tool` exposes the task, and every read
+/// stays in the task's compartment, so a clean task's sends stay admitted. An arrival for the tool call's id and
+/// one for the question's id settle the two waits those verbs open.
 fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
     let (rig, kernel) = (&world.rig, world.kernel());
     let facts = world.facts(task);
@@ -473,6 +501,22 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
         Ok(lease.clone()),
         "renew answers the claim's token and the expiry of the unmoved store time"
     );
+    let (spent, zero) = (rig.correlation(), Cost::from_billionths(0));
+    let _ = sweep.run("reserve_spend", || {
+        kernel.reserve_spend(&lease, spent, zero)
+    });
+    let _ = sweep.run("settle_spend", || {
+        kernel.settle_spend(rig.scope, spent, zero)
+    });
+    let run = RunId::mint(rig.at(), u128::from(world.draw())).unwrap();
+    let _ = sweep.run("begin_run", || kernel.begin_run(&lease, run, &[]));
+    let model = ModelVersion::new("model-1").unwrap();
+    let rules = InstructionVersion::new("rules-1").unwrap();
+    let policy = ModelPolicy::new(model, rules, b"the host's rules".to_vec(), 8);
+    let no_limit = Cost::from_billionths(u64::MAX);
+    let _ = sweep.run("model_call", || {
+        kernel.model_call(&lease, run, &policy, b"a turn", no_limit)
+    });
     let correlation = rig.correlation();
     let wait = wait_on(correlation, rig.at().as_millis() + 50_000);
     let registered = sweep.run("register_wait", || kernel.register_wait(&lease, wait));
@@ -653,12 +697,34 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
     let change = ChangeRequest::new(Key::Scope(rig.scope), b"widen".to_vec());
     let proposed = sweep.run("propose_change", || kernel.propose_change(&lease, change));
     assert_eq!(proposed, Err(OVERSIGHT));
-    let tool = ToolRequest::new(b"tool input".to_vec());
-    let ran = sweep.run("run_tool", || kernel.run_tool(&lease, tool));
-    assert_eq!(ran, Err(KernelError::NotBuilt));
+    let tool = ToolRequest::new([&[COMMAND_V1][..], b"tool input"].concat());
+    let called = sweep.run("run_tool", || kernel.run_tool(&lease, tool));
+    let called = called.expect("the tool call is admitted");
+    let _ = sweep.run("jobs", || kernel.jobs(task));
+    let _ = sweep.run("job_log", || kernel.job_log(&lease, called, 0, 64));
     let question = Question::new(Statement::new("which build?").unwrap());
     let asked = sweep.run("ask_person", || kernel.ask_person(&lease, question));
-    assert_eq!(asked, Err(KernelError::NotBuilt));
+    let asked = asked.expect("the question is admitted");
+    for (tag, id) in [("result", called), ("answer", asked)] {
+        let kind = EventKind::new("build").unwrap();
+        let answer = Arrival::new(key(tag), kind, vec![], tag.as_bytes().to_vec());
+        rig.ports
+            .intake()
+            .push(&rig.source, answer.with_correlation_id(id));
+        let taken = sweep.run("intake", || kernel.intake(&rig.source, 8));
+        let [event] = taken.expect("intake stores the arrival").stored[..] else {
+            panic!("intake stores one event")
+        };
+        let _ = sweep.run("bind", || kernel.bind(event));
+        let settlement = Settlement::Completion(event);
+        let settled = sweep.run("settle_wait", || kernel.settle_wait(id, settlement));
+        assert_eq!(
+            settled,
+            Ok(SettleOutcome::Settled),
+            "the {tag} settles its wait"
+        );
+        assert_eq!(rig.wait(id).state, WaitState::Completed, "the {tag}'s wait");
+    }
     let made_facts = world.facts(made);
     let cancelled = sweep.run("cancel_task", || kernel.cancel_task(made));
     assert_eq!(cancelled, Ok(()));
@@ -697,6 +763,18 @@ const PUT_KINDS: [RecordKind; 5] = [
     RecordKind::SourceCursor,
 ];
 
+/// The held sweep uses `run_puts` as an upper bound on the puts of `kind` across all commits of one call to
+/// `verb`.
+fn run_puts(verb: &str, kind: RecordKind) -> usize {
+    match (verb, kind) {
+        ("reserve_spend" | "settle_spend", RecordKind::Spend) => 1,
+        ("model_call", RecordKind::Spend) => 2,
+        ("begin_run", RecordKind::TraceEntry) => 1,
+        ("model_call", RecordKind::TraceEntry) => 3,
+        _ => 0,
+    }
+}
+
 fn compartment_of(record: &Record) -> CompartmentId {
     match record {
         Record::Scope(record) => record.compartment,
@@ -710,6 +788,7 @@ fn compartment_of(record: &Record) -> CompartmentId {
         Record::Claim(record) => record.compartment,
         Record::SourceCursor(record) => record.compartment,
         Record::Note(record) => record.compartment,
+        Record::Spend(record) => record.compartment,
     }
 }
 
@@ -779,8 +858,12 @@ mod acceptance {
             let (put_kinds, drops) = (kinds.clone(), dropped.clone());
             let mut raised = vec![(held, (true, true))];
             world.store.record_commits(move |transaction| {
+                let committed = transaction.puts().iter().map(|put| put.record().kind());
+                put_kinds
+                    .lock()
+                    .unwrap()
+                    .push(committed.collect::<Vec<_>>());
                 for put in transaction.puts() {
-                    put_kinds.lock().unwrap().push(put.record().kind());
                     let Record::Task(task) = put.record() else {
                         continue;
                     };
@@ -799,6 +882,7 @@ mod acceptance {
                     }
                 }
             });
+            world.raise_cap();
             let answers = every_verb(&world, held);
             assert!(
                 !lowered.load(Ordering::SeqCst),
@@ -811,12 +895,38 @@ mod acceptance {
             );
             let swept = kinds.lock().unwrap().clone();
             assert!(!swept.is_empty(), "the held sweep puts rows");
-            for kind in &swept {
-                assert!(
-                    PUT_KINDS.contains(kind),
-                    "a verb of the held sweep puts a {kind:?}"
-                );
+            let mut applied = swept.iter();
+            for answer in &answers {
+                let verb = answer.verb;
+                let spends = ["reserve_spend", "settle_spend", "model_call"].contains(&verb);
+                let traces = ["begin_run", "model_call"].contains(&verb);
+                let (mut spend_rows, mut trace_rows) = (0, 0);
+                for kind in applied.by_ref().take(answer.commits as usize).flatten() {
+                    let run = (spends && *kind == RecordKind::Spend)
+                        || (traces && *kind == RecordKind::TraceEntry);
+                    assert!(
+                        PUT_KINDS.contains(kind) || *kind == RecordKind::Note || run,
+                        "{verb} of the held sweep puts a {kind:?}"
+                    );
+                    spend_rows += usize::from(*kind == RecordKind::Spend);
+                    trace_rows += usize::from(*kind == RecordKind::TraceEntry);
+                }
+                for (kind, rows) in [
+                    (RecordKind::Spend, spend_rows),
+                    (RecordKind::TraceEntry, trace_rows),
+                ] {
+                    let most = run_puts(verb, kind);
+                    assert!(
+                        rows <= most,
+                        "{verb} of the held sweep puts {rows} rows of {kind:?}, and the verb puts {most}"
+                    );
+                }
             }
+            assert_eq!(
+                applied.next(),
+                None,
+                "each commit of the held sweep stands in a verb's answer"
+            );
             let dispatches = answers.iter().filter(|answer| answer.verb == "dispatch");
             assert_eq!(dispatches.count(), 4, "the sweep dispatches four times");
             for answer in &answers {
@@ -829,7 +939,9 @@ mod acceptance {
                             "a held send writes nothing and reaches no destination"
                         );
                     }
-                    "claim" | "renew" | "register_wait" | "commit_step" | "request_effect" => {
+                    "claim" | "renew" | "register_wait" | "commit_step" | "request_effect"
+                    | "reserve_spend" | "settle_spend" | "begin_run" | "model_call"
+                    | "run_tool" | "ask_person" => {
                         assert!(answer.answer.is_ok(), "{} succeeds when held", answer.verb);
                         assert!(answer.commits >= 1, "{} commits when held", answer.verb);
                     }
@@ -843,7 +955,7 @@ mod acceptance {
             );
             world.observer().advance(LEASE_TERM_MS * 2);
             let taken = rig
-                .other_worker()
+                .logged_worker()
                 .claim(held)
                 .expect("a takeover past the lease");
             assert_eq!(rig.task(held).0.fencing_token, taken.token);
@@ -876,11 +988,12 @@ mod acceptance {
             assert_eq!(world.kernel().cancel_task(held), Ok(()));
             assert_eq!(world.facts(held), (true, true), "a cancel keeps both facts");
             let parked = kinds.lock().unwrap().clone();
+            let parked: Vec<&RecordKind> = parked[swept.len()..].iter().flatten().collect();
             assert!(
-                parked.len() > swept.len(),
+                !parked.is_empty(),
                 "the held task's park, wake and cancel put rows"
             );
-            for kind in &parked {
+            for kind in parked {
                 assert!(
                     PUT_KINDS.contains(kind),
                     "the held task's park, wake or cancel puts a {kind:?}"
@@ -891,7 +1004,7 @@ mod acceptance {
             for (key, facts) in [(&private, (false, true)), (&seen, (true, false))] {
                 let claimed = world.clean_task();
                 let fired = Arc::new(AtomicBool::new(false));
-                let peer = rig.other_worker();
+                let peer = rig.logged_worker();
                 world
                     .store
                     .before_commit(read_in_hook(peer, claimed, key.clone(), &fired));
@@ -914,7 +1027,7 @@ mod acceptance {
             let kernel = world.kernel();
             let raced = |verb: &str, task: TaskId, key: &Key, call: &dyn Fn()| {
                 let fired = Arc::new(AtomicBool::new(false));
-                let read = read_in_hook(rig.other_worker(), task, key.clone(), &fired);
+                let read = read_in_hook(rig.logged_worker(), task, key.clone(), &fired);
                 world.store.before_commit(read);
                 call();
                 assert!(
@@ -933,7 +1046,7 @@ mod acceptance {
                 let renewed = kernel.claim(world.clean_task()).unwrap();
                 let later = Timestamp::from_millis(renewed.expires_at.as_millis() + 1);
                 let fired = Arc::new(AtomicBool::new(false));
-                let read = read_in_hook(rig.other_worker(), renewed.task, key.clone(), &fired);
+                let read = read_in_hook(rig.logged_worker(), renewed.task, key.clone(), &fired);
                 let clock = rig.worker_store();
                 world.store.before_commit(move || {
                     read();
@@ -1054,7 +1167,7 @@ mod acceptance {
 
             let reading = world.clean_task();
             let fired = Arc::new(AtomicBool::new(false));
-            let exposing_read = read_in_hook(rig.other_worker(), reading, seen.clone(), &fired);
+            let exposing_read = read_in_hook(rig.logged_worker(), reading, seen.clone(), &fired);
             world.store.before_commit(exposing_read);
             let (want, attempts) = (
                 rig.row(&private).into_record(),
@@ -1100,7 +1213,7 @@ mod acceptance {
             );
 
             let reader = world.clean_task();
-            let (ports, stopped) = rig.worker_ports();
+            let (ports, stopped) = rig.logged_ports();
             stopped.records().kill_after(0);
             let dead = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
             let (observer, destination) = (world.observer(), &rig.destination);
@@ -1112,7 +1225,7 @@ mod acceptance {
                 "the stop refused the fact commit"
             );
             let want = rig.row(&private).into_record();
-            assert_eq!(rig.other_worker().read(reader, &private), Ok(want.clone()));
+            assert_eq!(rig.logged_worker().read(reader, &private), Ok(want.clone()));
             assert_eq!(
                 world.facts(reader),
                 (false, true),
@@ -1175,6 +1288,10 @@ mod acceptance {
                 world.trace_of(home),
                 Key::Link(link),
                 Key::SourceCursor(rig.source.clone()),
+                {
+                    rig.put(Record::Spend(Spend::new(rig.scope, world.home(), at)));
+                    Key::Spend(rig.scope)
+                },
             ];
             for key in &rows {
                 let stored = rig.row(key).into_record();
@@ -1668,7 +1785,7 @@ mod acceptance {
             };
             let after_mark = |task: TaskId, id: OperationId| {
                 let fired = Arc::new(AtomicBool::new(false));
-                let read = read_in_hook(rig.other_worker(), task, private.clone(), &fired);
+                let read = read_in_hook(rig.logged_worker(), task, private.clone(), &fired);
                 let read = Mutex::new(Some(read));
                 world.store.record_commits(move |transaction| {
                     let marked = transaction.puts().iter().any(|put| {
@@ -1706,7 +1823,7 @@ mod acceptance {
 
             let (lease, id) = sent("held");
             let (fired, handoff) = (Arc::new(AtomicBool::new(false)), Handoff::new());
-            let read = read_in_hook(rig.other_worker(), lease.task, private.clone(), &fired);
+            let read = read_in_hook(rig.logged_worker(), lease.task, private.clone(), &fired);
             let (hand, observer) = (handoff.clone(), rig.worker_store());
             world.store.before_commit(move || {
                 read();
@@ -1769,7 +1886,7 @@ mod acceptance {
                     .all(|w| w.operation_id() != id)
             );
             let fired = Arc::new(AtomicBool::new(false));
-            let read = read_in_hook(rig.other_worker(), lease.task, private.clone(), &fired);
+            let read = read_in_hook(rig.logged_worker(), lease.task, private.clone(), &fired);
             let behind = Arc::new(Mutex::new(None));
             let (kept, peer_view) = (behind.clone(), rig.worker_store());
             world.store.before_commit(move || {
@@ -2213,6 +2330,10 @@ mod acceptance {
                 world.claim_in(rig.scope, home, false, ClaimState::Verified),
                 Key::SourceCursor(rig.source.clone()),
                 world.note_in(rig.scope, home, vec![finding.clone()]),
+                {
+                    rig.put(Record::Spend(Spend::new(rig.scope, home, at)));
+                    Key::Spend(rig.scope)
+                },
                 absent.clone(),
             ];
             for kind in RecordKind::ALL {
@@ -2434,16 +2555,26 @@ mod acceptance {
             let kept = puts.clone();
             world.store.record_commits(move |transaction| {
                 let kinds = transaction.puts().iter().map(|put| put.record().kind());
-                kept.lock().unwrap().extend(kinds);
+                kept.lock().unwrap().push(kinds.collect::<Vec<_>>());
             });
+            world.raise_cap();
             let swept = world.clean_task();
             let answers = every_verb(&world, swept);
+            let swept_commits = puts.lock().unwrap().len();
             assert_eq!(
                 world.facts(swept),
                 (true, false),
                 "the clean sweep's task holds the exposure of its one read and no private fact"
             );
             let (rig, kernel) = (&world.rig, world.kernel());
+            let lease = kernel.claim(swept).unwrap();
+            let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+            assert_eq!(
+                kernel.commit_step(&lease, finish),
+                Ok(()),
+                "the swept task finishes"
+            );
+            assert_eq!(rig.task(swept).0.state, TaskState::Done);
             let parker = kernel.claim(world.clean_task()).unwrap();
             let correlation = rig.correlation();
             let waits = vec![wait_on(correlation, rig.at().as_millis() + 50_000)];
@@ -2559,6 +2690,12 @@ mod acceptance {
                 "propose_change",
                 "run_tool",
                 "ask_person",
+                "reserve_spend",
+                "settle_spend",
+                "begin_run",
+                "model_call",
+                "jobs",
+                "job_log",
             ];
             for answer in &answers {
                 assert!(verbs.contains(&answer.verb), "{} is listed", answer.verb);
@@ -2600,10 +2737,41 @@ mod acceptance {
                 world.caller().commits(),
                 "the record saw every commit"
             );
+            let allowed = [
+                RecordKind::Task,
+                RecordKind::Event,
+                RecordKind::Wait,
+                RecordKind::Operation,
+                RecordKind::SourceCursor,
+                RecordKind::Spend,
+                RecordKind::TraceEntry,
+            ];
             let puts = puts.lock().unwrap();
             assert!(!puts.is_empty());
-            for kind in puts.iter() {
-                assert!(PUT_KINDS.contains(kind), "a verb puts a {kind:?}");
+            let commits: u64 = answers.iter().map(|answer| answer.commits).sum();
+            assert_eq!(
+                commits as usize, swept_commits,
+                "each commit of the sweep stands in a verb's answer"
+            );
+            let mut applied = puts.iter();
+            for answer in &answers {
+                let verb = answer.verb;
+                let calls = ["run_tool", "ask_person"].contains(&verb);
+                let own = applied.by_ref().take(answer.commits as usize);
+                let own: Vec<&RecordKind> = own.flatten().collect();
+                for kind in &own {
+                    let note = calls && **kind == RecordKind::Note;
+                    assert!(note || allowed.contains(kind), "{verb} puts a {kind:?}");
+                }
+                if calls {
+                    assert!(own.contains(&&RecordKind::Note), "{verb} puts its note");
+                }
+            }
+            for kind in applied.flatten() {
+                assert!(
+                    allowed.contains(kind),
+                    "a verb after the sweep puts a {kind:?}"
+                );
             }
         }
 

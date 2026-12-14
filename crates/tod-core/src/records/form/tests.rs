@@ -8,11 +8,11 @@ use crate::records::{
     Alias, AliasSet, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId,
     CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId,
     EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion,
-    InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note,
-    NoteId, Operation, OperationId, OperationState, Origin, PayloadRef, Position, Purpose, Receipt,
-    RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves, SourceCursor, SourceId,
-    Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, TraceEntry,
-    TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
+    Hold, InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion,
+    Note, NoteId, Operation, OperationId, OperationState, Origin, PayloadRef, Position, Purpose,
+    Receipt, RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves, SourceCursor,
+    SourceId, Spend, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState,
+    Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
 
 fn hex(text: &str) -> Vec<u8> {
@@ -94,6 +94,9 @@ fn worker_id() -> WorkerId {
 }
 fn note_id() -> NoteId {
     NoteId::from_bytes(*b"Note id 00000016")
+}
+fn other_correlation() -> CorrelationId {
+    CorrelationId::from_bytes(*b"Correlation 0018")
 }
 fn operation_id() -> OperationId {
     OperationId::from_bytes(*b"Operation id, 32 bytes, 00000017")
@@ -244,6 +247,13 @@ fn full(kind: RecordKind) -> Record {
                 Key::SourceCursor(text(SourceId::new, "ci")),
             ];
         }
+        Record::Spend(spend) => {
+            spend.settled = Cost::from_billionths(9);
+            spend.holds = vec![
+                Hold::new(correlation(), Cost::from_billionths(5), at(600)),
+                Hold::new(other_correlation(), Cost::from_billionths(7), at(601)),
+            ];
+        }
     }
     record
 }
@@ -349,6 +359,7 @@ fn plain(kind: RecordKind) -> Record {
             compartment,
             created,
         )),
+        RecordKind::Spend => Record::Spend(Spend::new(scope, compartment, created)),
     }
 }
 
@@ -463,11 +474,16 @@ goldens! {
         3030303509026369404142434445464748494a4b4c4d4e4f5051525354555657\
         58595a5b5c5d5e5f53636f70652069642030303030303031436f6d706172746d\
         656e742030303033c80101";
+    spend_plain: Spend, plain, "01000053636f70652069642030303030303031436f6d706172746d656e742030\
+        303033c80101";
+    spend_full: Spend, full, "010902436f7272656c6174696f6e203030303805d804436f7272656c6174696f\
+        6e203030313807d90453636f70652069642030303030303031436f6d70617274\
+        6d656e742030303033c80101";
 }
 
 #[test]
 fn every_shape_of_every_kind_has_a_golden() {
-    assert_eq!(GOLDENS.len(), 21);
+    assert_eq!(GOLDENS.len(), 23);
     for kind in RecordKind::ALL {
         let shapes: Vec<&str> = GOLDENS
             .iter()
@@ -722,6 +738,7 @@ variants!(key_variants: Key {
     Key::Claim(claim_id()) => Key::Claim(_) => "08436c61696d2069642030303030303134",
     Key::SourceCursor(text(SourceId::new, "ci")) => Key::SourceCursor(_) => "09026369",
     Key::Note(note_id()) => Key::Note(_) => "0a4e6f7465206964203030303030303136",
+    Key::Spend(scope_id()) => Key::Spend(_) => "0b53636f70652069642030303030303031",
 });
 
 #[test]
@@ -738,6 +755,7 @@ fn kind_codes_are_the_fixed_table() {
         (RecordKind::Claim, 9),
         (RecordKind::SourceCursor, 10),
         (RecordKind::Note, 11),
+        (RecordKind::Spend, 12),
     ];
     assert_eq!(codes.map(|(kind, _)| kind), RecordKind::ALL);
     for (kind, code) in codes {
@@ -762,6 +780,7 @@ fn key_bytes_of_each_kind() {
         (RecordKind::Claim, "436c61696d2069642030303030303134"),
         (RecordKind::SourceCursor, "6369"),
         (RecordKind::Note, "4e6f7465206964203030303030303136"),
+        (RecordKind::Spend, "53636f70652069642030303030303031"),
     ];
     assert_eq!(goldens.map(|(kind, _)| kind), RecordKind::ALL);
     for (kind, golden) in goldens {
@@ -1125,6 +1144,21 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
             created_at: created,
             schema_version: version,
         }),
+        RecordKind::Spend => Record::Spend(Spend {
+            settled: Cost::from_billionths(d.number()),
+            holds: d.list(|d| {
+                let correlation = d.id();
+                Hold::new(
+                    correlation,
+                    Cost::from_billionths(d.number()),
+                    at(d.number()),
+                )
+            }),
+            scope,
+            compartment,
+            created_at: created,
+            schema_version: version,
+        }),
     }
 }
 
@@ -1302,6 +1336,14 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             created_at: _,
             schema_version: _,
         }) => (vec![], vec![subjects.len(), sources.len()]),
+        Record::Spend(Spend {
+            settled: _,
+            holds,
+            scope: _,
+            compartment: _,
+            created_at: _,
+            schema_version: _,
+        }) => (vec![], vec![holds.len()]),
     }
 }
 
@@ -1512,7 +1554,8 @@ fn an_option_holding_zero_bytes_stays_set() {
             | Record::Subject(_)
             | Record::Link(_)
             | Record::Claim(_)
-            | Record::Note(_) => continue,
+            | Record::Note(_)
+            | Record::Spend(_) => continue,
         }
         let (options, _) = shape(&record);
         assert!(options.iter().all(|set| *set), "{kind:?}");
@@ -1726,6 +1769,7 @@ fn encode_refuses_a_record_off_the_level() {
                 Record::Claim(r) => r.schema_version = schema_version,
                 Record::SourceCursor(r) => r.schema_version = schema_version,
                 Record::Note(r) => r.schema_version = schema_version,
+                Record::Spend(r) => r.schema_version = schema_version,
             }
             assert_eq!(
                 encode(&record),
@@ -2374,6 +2418,7 @@ fn minted_key(kind: RecordKind, bytes: [u8; 16]) -> Key {
         RecordKind::Link => Key::Link(minted(bytes)),
         RecordKind::Claim => Key::Claim(minted(bytes)),
         RecordKind::Note => Key::Note(minted(bytes)),
+        RecordKind::Spend => Key::Spend(minted(bytes)),
         RecordKind::Operation | RecordKind::SourceCursor => {
             unreachable!("{kind:?} has no minted id")
         }
@@ -2725,6 +2770,15 @@ fn records_keep_the_largest_numbers() {
                 *created_at = largest;
                 1
             }
+            Record::Spend(spend) => {
+                spend.settled = Cost::from_billionths(u64::MAX);
+                for hold in &mut spend.holds {
+                    hold.amount = Cost::from_billionths(u64::MAX);
+                    hold.reserved_at = largest;
+                }
+                spend.created_at = largest;
+                6
+            }
         };
         records.push((kind, record, fields));
     }
@@ -2926,6 +2980,12 @@ fn a_record_whose_fields_hold_one_value_decodes_as_stored() {
             Record::Subject(subject) => {
                 subject.aliases = vec![text(Alias::new, subject.kind.as_str()); 2];
             }
+            Record::Spend(spend) => {
+                let correlation = CorrelationId::from_bytes(spend.scope.to_bytes());
+                let amount = Cost::from_billionths(spend.created_at.as_millis());
+                spend.settled = amount;
+                spend.holds = vec![Hold::new(correlation, amount, spend.created_at); 2];
+            }
         }
         records.push((kind, record));
     }
@@ -3008,6 +3068,14 @@ fn every_list_of_128_members_keeps_its_order_and_repeats() {
         1 => Key::SourceCursor(text(SourceId::new, &format!("source {n}"))),
         _ => Key::Operation(OperationId::from_bytes([n; 32])),
     });
+    let spend_holds = members_128(|n| {
+        let correlation = CorrelationId::from_bytes([n; 16]);
+        Hold::new(
+            correlation,
+            Cost::from_billionths(u64::from(n)),
+            at(u64::from(n)),
+        )
+    });
     let mut cases: Vec<(Record, Vec<u8>)> = vec![];
     for kind in RecordKind::ALL {
         let mut record = plain(kind);
@@ -3034,6 +3102,10 @@ fn every_list_of_128_members_keeps_its_order_and_repeats() {
                 cases.push((record.clone(), stored(&subjects)));
                 cases.push((record, stored(&sources)));
             }
+            Record::Spend(spend) => {
+                spend.holds.clone_from(&spend_holds);
+                cases.push((record, stored(&spend_holds)));
+            }
             Record::Scope(_)
             | Record::Task(_)
             | Record::Wait(_)
@@ -3042,7 +3114,7 @@ fn every_list_of_128_members_keeps_its_order_and_repeats() {
             | Record::SourceCursor(_) => {}
         }
     }
-    assert_eq!(cases.len(), 6, "the six lists of the eleven kinds");
+    assert_eq!(cases.len(), 7, "the seven lists of the twelve kinds");
     for (record, list) in cases {
         let kind = record.kind();
         assert_eq!(list[..2], [0x80, 0x01], "{kind:?}: 128 as a two-byte count");

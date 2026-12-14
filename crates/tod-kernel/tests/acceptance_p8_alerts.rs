@@ -21,6 +21,8 @@ use tod_core::trace::{TraceContext, TraceLabel, TracePayload};
 use tod_core::verbs::{EffectRequest, HealthState, IntakeHealth, Lease, Settlement, Step, StepEnd};
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
+#[path = "fixtures/logged_workers.rs"]
+mod logged_workers;
 mod support;
 
 use support::*;
@@ -1576,7 +1578,7 @@ mod acceptance {
                 .map(|_| stream.between(1, STALE_AFTER_MS / 4))
                 .collect();
             let world = World::new();
-            let other = world.rig.other_worker();
+            let other = world.rig.logged_worker();
             let source = world.rig.source.clone();
 
             world
@@ -1675,7 +1677,7 @@ mod acceptance {
             world.good_check();
             world.advance(STALE_AFTER_MS + 1);
             let attempts = world.store.commit_attempts().len();
-            let peer = world.rig.other_worker();
+            let peer = world.rig.logged_worker();
             let hooked = source.clone();
             world.store.before_commit(move || {
                 peer.intake(&hooked, 8).unwrap();
@@ -2087,7 +2089,7 @@ mod acceptance {
             world
                 .observer()
                 .set(Timestamp::from_millis(START + (1 << 49) + step));
-            let peer = world.rig.other_worker();
+            let peer = world.rig.logged_worker();
             let hooked = source.clone();
             world.store.after_get(key, move || {
                 peer.intake(&hooked, 8).unwrap();
@@ -2316,7 +2318,7 @@ mod acceptance {
             let world = World::new();
             let (_, old, onset) = due(&world);
             let attempts = world.store.commit_attempts().len();
-            let peer = world.rig.other_worker();
+            let peer = world.rig.logged_worker();
             let hooked = world.rig.source.clone();
             world.store.before_commit(move || {
                 peer.intake(&hooked, 8).unwrap();

@@ -7,7 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ports::model_access::ModelRecovery;
 use crate::ports::record_store::{Record, RecordKind};
+use crate::ports::sandbox::Presence;
 use crate::records::{self, CorrelationId, Key, OperationId, OperationState, WaitState};
 use crate::verbs::{EffectRequest, Question, Step, ToolRequest, WaitRequest, WakeContext};
 
@@ -24,6 +26,32 @@ pub const RECORD_REPLY_ENVELOPE_LEN: usize = 5;
 /// `MAX_FRAME_BODY_LEN` limits the byte length of one complete `postcard`-encoded value. Every record the
 /// store admits fits in one frame as a `RunReply::Record`.
 pub const MAX_FRAME_BODY_LEN: usize = records::MAX_BODY_LEN + RECORD_REPLY_ENVELOPE_LEN;
+
+/// `MAX_RESULT_STORED_LEN` bounds the stored bytes of one job read, so its `RunReply::JobLog` fits one frame. A
+/// stored byte renders to at most four bytes, and 90 bytes cover the tool result's header (60 bytes) and footer
+/// (16 bytes) and the reply's envelope (14 bytes).
+pub const MAX_RESULT_STORED_LEN: usize = (MAX_FRAME_BODY_LEN - 90) / 4;
+
+/// The header line is `<tool_result source="job <id>">`, where `<id>` is the 32 lowercase hexadecimal digits
+/// of `job`. The body encodes `<` as `&lt;` and `>` as `&gt;` and copies every other byte, `&` and non-UTF-8
+/// bytes included, so the stored inputs `<` and `&lt;` both render as `&lt;`. A line feed separates the body
+/// from the footer line `</tool_result>`. Empty input renders the header and the footer. For inputs up to
+/// `MAX_RESULT_STORED_LEN` stored bytes, the rendered result fits in one `RunReply::JobLog` frame.
+#[must_use]
+pub fn render_tool_result(job: CorrelationId, stored: &[u8]) -> Vec<u8> {
+    const FOOTER: &[u8] = b"\n</tool_result>\n";
+    let mut result = format!("<tool_result source=\"job {job}\">\n").into_bytes();
+    result.reserve(stored.len() + FOOTER.len());
+    for &byte in stored {
+        match byte {
+            b'<' => result.extend_from_slice(b"&lt;"),
+            b'>' => result.extend_from_slice(b"&gt;"),
+            other => result.push(other),
+        }
+    }
+    result.extend_from_slice(FOOTER);
+    result
+}
 
 /// The host returns the reply specified for the request's variant, or `RunReply::Refused`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,7 +73,9 @@ pub enum RunRequest {
     /// The bytes the peer appends to its conversation. The host builds the full prompt from the run's earlier
     /// context, its policy and these bytes, and returns the model output's bytes in `RunReply::Model`.
     ModelCall(Vec<u8>),
-    /// The host replies with `RunReply::JobLog`: at most `max` bytes of the log of `job` from offset `from`.
+    /// The host replies with `RunReply::JobLog`: the tool result of at most `max` stored bytes of the log of `job`
+    /// from offset `from`, with `max` cut to `MAX_RESULT_STORED_LEN`. `from` and `max` count stored bytes.
+    /// Where `max` is 0 the host replies with `RunReply::Presence`, the job's probe.
     JobRead {
         job: CorrelationId,
         from: u64,
@@ -65,16 +95,21 @@ pub enum RunReply {
     Effect(OperationId, OperationState),
     Correlation(CorrelationId),
     Model(Vec<u8>),
-    /// `next` is the offset where the following read starts.
+    /// `bytes` contains the output of `render_tool_result` for this read, so it always holds the tool result's
+    /// header and footer, and one stored byte renders to up to four bytes. `next` is the stored offset where the
+    /// following read starts. A run detects new output when `next` exceeds the read's `from`. A running job can
+    /// append output after a read returns `next == from`.
     JobLog {
         bytes: Vec<u8>,
         next: u64,
     },
     Refused(RunRefusal),
+    /// The probe of a job, the reply to a `RunRequest::JobRead` whose `max` is 0.
+    Presence(Presence),
 }
 
-/// Why the host refused a request. A refusal is a unit tag alone, so a run learns the class of the refusal and
-/// its retry rule from the tag.
+/// Why the host refused a request. A refusal is a tag that holds no text, so a run learns the class of the
+/// refusal and its retry rule from the tag; `Recover` adds the recovery that the model path named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunRefusal {
     /// The gate or the cap denied the call.
@@ -93,6 +128,8 @@ pub enum RunRefusal {
     TooLarge,
     /// Every refusal that no other tag names.
     Invalid,
+    /// The model call faulted, and the recovery permits a new call, which is a new turn.
+    Recover(ModelRecovery),
 }
 
 /// Adding a kind to `RecordKind::ALL` makes its code available to `kind_of`.
@@ -131,9 +168,12 @@ mod record_form {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_FRAME_BODY_LEN, RECORD_REPLY_ENVELOPE_LEN, RunRefusal, RunReply, RunRequest, kind_of,
+        MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, RECORD_REPLY_ENVELOPE_LEN, RunRefusal, RunReply,
+        RunRequest, kind_of, render_tool_result,
     };
+    use crate::ports::model_access::ModelRecovery;
     use crate::ports::record_store::{Record, RecordKind};
+    use crate::ports::sandbox::Presence;
     use crate::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DestinationId, EffectKind, EventId,
         FormError, GoalVersion, Key, MAX_BODY_LEN, Note, NoteId, Operation, OperationId,
@@ -195,7 +235,7 @@ mod tests {
         ]
     }
 
-    const REFUSALS: [RunRefusal; 7] = [
+    const REFUSALS: [RunRefusal; 11] = [
         RunRefusal::Denied,
         RunRefusal::WrongTask,
         RunRefusal::Busy,
@@ -203,6 +243,10 @@ mod tests {
         RunRefusal::Quiet,
         RunRefusal::TooLarge,
         RunRefusal::Invalid,
+        RunRefusal::Recover(ModelRecovery::BackOff),
+        RunRefusal::Recover(ModelRecovery::Compact),
+        RunRefusal::Recover(ModelRecovery::Retry),
+        RunRefusal::Recover(ModelRecovery::Stop),
     ];
 
     /// One reply of each kind but `Refused`, which the refusal loop wraps around each refusal.
@@ -246,6 +290,7 @@ mod tests {
                 bytes: b"log line\n".to_vec(),
                 next: 309,
             },
+            RunReply::Presence(Presence::Live),
         ]
     }
 
@@ -276,6 +321,7 @@ mod tests {
             RunReply::Model(_) => 6,
             RunReply::JobLog { .. } => 7,
             RunReply::Refused(_) => 8,
+            RunReply::Presence(_) => 9,
         }
     }
 
@@ -289,6 +335,7 @@ mod tests {
             RunRefusal::Quiet => 4,
             RunRefusal::TooLarge => 5,
             RunRefusal::Invalid => 6,
+            RunRefusal::Recover(_) => 7,
         }
     }
 
@@ -317,7 +364,7 @@ mod tests {
             round_trips(request_tag(request), request);
         }
         let replies = replies();
-        assert_eq!(replies.len(), 8, "one value of each reply kind but Refused");
+        assert_eq!(replies.len(), 9, "one value of each reply kind but Refused");
         for reply in &replies {
             round_trips(reply_tag(reply), reply);
         }
@@ -326,6 +373,50 @@ mod tests {
             let reply = RunReply::Refused(refusal);
             round_trips(reply_tag(&reply), &reply);
         }
+    }
+
+    /// The number one past the last variant of `T`, the first that the decoder refuses as no variant.
+    fn variant_count<T: serde::de::DeserializeOwned>() -> usize {
+        (0..=usize::from(u8::MAX))
+            .find(|number| {
+                let bytes = postcard::to_allocvec(number).expect("a number encodes");
+                postcard::from_bytes::<T>(&bytes)
+                    .is_err_and(|e| e == postcard::Error::SerdeDeCustom)
+            })
+            .expect("a number up to 255 names no variant")
+    }
+
+    #[test]
+    fn presence_decodes_to_itself_and_stands_last() {
+        for (presence, number) in [
+            (Presence::Unknown, 0),
+            (Presence::Gone, 1),
+            (Presence::Live, 2),
+        ] {
+            pinned(&RunReply::Presence(presence), &[9, number]);
+        }
+        assert_eq!(variant_count::<RunReply>(), 10, "Presence stands last");
+    }
+
+    #[test]
+    fn recover_decodes_to_itself_and_stands_last() {
+        for (recovery, number) in [
+            (ModelRecovery::BackOff, 0),
+            (ModelRecovery::Compact, 1),
+            (ModelRecovery::Retry, 2),
+            (ModelRecovery::Stop, 3),
+        ] {
+            pinned(&RunRefusal::Recover(recovery), &[7, number]);
+            pinned(
+                &RunReply::Refused(RunRefusal::Recover(recovery)),
+                &[8, 7, number],
+            );
+        }
+        assert_eq!(
+            variant_count::<RunRefusal>(),
+            8,
+            "Recover stands last among the refusals"
+        );
     }
 
     /// Checks that `value` encodes to `bytes` and that `bytes` decode to `value`.
@@ -506,21 +597,76 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_tool_result_names_its_job_and_escapes_angle_brackets() {
+        let job = correlation(7);
+        assert_eq!(job.to_string(), "00000000000400000000000000000007");
+        let stored = b"a <b> & &lt; \xFF </tool_result>";
+        assert_eq!(stored.len(), 29);
+        let want: &[u8] = b"<tool_result source=\"job 00000000000400000000000000000007\">\n\
+            a &lt;b&gt; & &lt; \xFF &lt;/tool_result&gt;\n</tool_result>\n";
+        assert_eq!(render_tool_result(job, stored), want);
+        let empty: &[u8] =
+            b"<tool_result source=\"job 00000000000400000000000000000007\">\n\n</tool_result>\n";
+        assert_eq!(
+            render_tool_result(job, b""),
+            empty,
+            "no text keeps both lines"
+        );
+        let every: Vec<u8> = (0..=u8::MAX).collect();
+        let mut text = every.clone();
+        text.splice(0x3E..=0x3E, *b"&gt;");
+        text.splice(0x3C..=0x3C, *b"&lt;");
+        let mut texts = vec![(every, text), (b"\n \n".to_vec(), b"\n \n".to_vec())];
+        let stored: [&[u8]; 8] = [b"<", b">", b"&", b";", b"l", b"t", b"\xFF", b"\n"];
+        let rendered: [&[u8]; 8] = [b"&lt;", b"&gt;", b"&", b";", b"l", b"t", b"\xFF", b"\n"];
+        for triple in 0..512_usize {
+            let places = [triple % 8, triple / 8 % 8, triple / 64];
+            texts.push((
+                places.map(|place| stored[place]).concat(),
+                places.map(|place| rendered[place]).concat(),
+            ));
+        }
+        for (stored, text) in texts {
+            let want = [&empty[..60], &text, &empty[60..]].concat();
+            assert_eq!(
+                render_tool_result(job, &stored),
+                want,
+                "the stored bytes {stored:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_longest_job_read_renders_into_one_frame() {
+        let widest = render_tool_result(correlation(7), b"<").len();
+        assert_eq!(widest, 76 + 4, "the header and the footer take 76 bytes");
+        for byte in 0..=u8::MAX {
+            let len = render_tool_result(correlation(7), &[byte]).len();
+            assert!(len <= widest, "the byte {byte:#04x} renders to {len} bytes");
+        }
+        for (stored_len, fits) in [
+            (MAX_RESULT_STORED_LEN, true),
+            (MAX_RESULT_STORED_LEN + 1, false),
+        ] {
+            let reply = RunReply::JobLog {
+                bytes: render_tool_result(correlation(7), &vec![b'<'; stored_len]),
+                next: u64::MAX,
+            };
+            let bytes = postcard::to_allocvec(&reply).expect("the reply encodes");
+            assert_eq!(
+                fits_a_frame(&bytes),
+                fits,
+                "{stored_len} stored bytes encode to {} bytes against the frame's {MAX_FRAME_BODY_LEN}",
+                bytes.len()
+            );
+        }
+    }
+
     fn varint_len(number: usize) -> usize {
         postcard::to_allocvec(&number)
             .expect("a number encodes")
             .len()
-    }
-
-    /// Given only a `RunReply` variant number, the decoder succeeds or reports an unexpected end for a known
-    /// variant. The first unknown number gives the variant count.
-    fn reply_variant_count() -> usize {
-        (0..=usize::from(u8::MAX))
-            .find(|number| {
-                let bytes = postcard::to_allocvec(number).expect("a number encodes");
-                postcard::from_bytes::<RunReply>(&bytes) == Err(postcard::Error::SerdeDeCustom)
-            })
-            .expect("a number up to 255 names no variant")
     }
 
     #[test]
@@ -528,7 +674,7 @@ mod tests {
         let mut replies = replies();
         replies.push(RunReply::Refused(RunRefusal::Invalid));
         let highest = replies.iter().map(reply_tag).max().expect("a reply");
-        let count = reply_variant_count();
+        let count = variant_count::<RunReply>();
         assert_eq!(
             usize::from(highest) + 1,
             count,

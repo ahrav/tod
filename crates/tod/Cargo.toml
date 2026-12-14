@@ -4,10 +4,24 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 autobenches = false
-description = "Tod's binary, which wires adapters to ports once they exist, and the bench targets of the six measures."
+description = "Tod's binary and library: the operator's commands status, pause, resume and cancel, the wiring of the two stores, the fixed event mix, the footprint it takes in, and the bench targets of the six measures."
 
 [package.metadata.tod]
 layer = "bin"
+
+# The manifest test of `src/lib.rs` counts the bench tables' feature lists by their text, so the lists of
+# the binary and of the test `acceptance_p8` name the two features in the other order.
+[[bin]]
+name = "tod"
+required-features = ["blob-fs", "store-sqlite"]
+
+[[test]]
+name = "acceptance_p8"
+required-features = ["blob-fs", "store-sqlite"]
+
+[[test]]
+name = "start"
+required-features = ["runner-child"]
 
 [[bench]]
 name = "burst_intake"
@@ -24,17 +38,32 @@ harness = false
 [[bench]]
 name = "bytes_per_event"
 harness = false
+required-features = ["store-sqlite", "blob-fs"]
 
 [[bench]]
 name = "hot_bytes"
 harness = false
+required-features = ["store-sqlite", "blob-fs"]
 
 [[bench]]
 name = "cost_per_accepted_report"
 harness = false
 
-[dev-dependencies]
-serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+[features]
+default = ["store-sqlite", "blob-fs", "runner-child"]
+store-sqlite = ["dep:tod-store-sqlite"]
+blob-fs = ["dep:tod-blob-fs"]
+runner-child = ["dep:tod-runner-child"]
+
+[dependencies]
 tod-core = { path = "../tod-core" }
-tod-destination-file = { path = "../tod-destination-file" }
 tod-kernel = { path = "../tod-kernel" }
+tod-store-sqlite = { path = "../tod-store-sqlite", optional = true }
+tod-blob-fs = { path = "../tod-blob-fs", optional = true }
+tod-runner-child = { path = "../tod-runner-child", optional = true }
+
+[dev-dependencies]
+# The row count of a compartment's file in `tests/mix.rs` reads it through a connection of the test's own.
+rusqlite.workspace = true
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+tod-destination-file = { path = "../tod-destination-file" }

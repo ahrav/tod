@@ -1,3 +1,7 @@
+#[path = "fixtures/logged_workers.rs"]
+mod logged_workers;
+#[path = "fixtures/read_log.rs"]
+mod read_log;
 mod support;
 
 use std::sync::{Arc, Mutex};
@@ -38,7 +42,7 @@ fn source(rig: &Rig, name: &str) -> SourceId {
 fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
     let rig = Rig::new();
     let side = source(&rig, "z-side");
-    let store = Hooked::over(rig.worker_store());
+    let store = read_log::ReadLog::over(rig.worker_store());
     let visits = Arc::new(Mutex::new(vec![]));
     for src in [&side, &rig.source] {
         for key in ["held-a", "held-b"] {
@@ -54,9 +58,11 @@ fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
         }
         let log = visits.clone();
         let src = src.clone();
-        store.before_get(Key::SourceCursor(src.clone()), move || {
-            locked(&log).push(src)
-        });
+        store
+            .hooked
+            .before_get(Key::SourceCursor(src.clone()), move || {
+                locked(&log).push(src)
+            });
     }
     let mut ports = rig.ports.worker().ports();
     ports.record_store = store.clone();
@@ -68,7 +74,7 @@ fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
         "each source holds three stored events and binds one, the count of the worker's page"
     );
     assert_eq!(*locked(&visits), [side.clone(), rig.source.clone()]);
-    let mut pages = store.page_reads();
+    let mut pages = locked(&store.pages).clone();
     pages.retain(|(entry, _)| matches!(entry, IndexEntry::PendingSource(_)));
     assert_eq!(
         pages,
@@ -329,7 +335,7 @@ fn a_page_outside_the_ports_contract_binds_nothing_and_keeps_the_cursor() {
         rig.ports.clock().set(Timestamp::from_millis(START + 6));
         rig.ports.intake().push(&side, arrival("foreign"));
         let foreign = rig.kernel.intake(&side, 1).unwrap().stored[0];
-        let mut ports = rig.worker_ports().0;
+        let mut ports = rig.logged_ports().0;
         let store = Arc::new(BentPages {
             store: ports.record_store.clone(),
             foreign: rig.row(&Key::Event(foreign)),
@@ -382,7 +388,7 @@ fn a_page_outside_the_ports_contract_binds_nothing_and_keeps_the_cursor() {
 #[test]
 fn lost_ack_counts_the_durable_event_once() {
     let rig = Rig::new();
-    let mut ports = rig.worker_ports().0;
+    let mut ports = rig.logged_ports().0;
     let intake = Arc::new(FailedAck {
         inner: ports.intake.clone(),
         acks: Mutex::default(),
@@ -432,7 +438,7 @@ fn peer_binding_after_page_read_counts_only_for_peer() {
     let rig = Rig::new();
     let event = rig.take_in(arrival("raced"));
     let store = Hooked::over(rig.worker_store());
-    let peer = rig.other_worker();
+    let peer = rig.logged_worker();
     store.before_get(Key::Event(event), move || {
         assert!(peer.bind(event).unwrap().is_some());
     });
@@ -449,15 +455,15 @@ fn full_pages_after_one_failed_count_revisit_the_paused_event() {
     let mut scope = Scope::store(rig.at());
     scope.paused_at = Some(rig.at());
     rig.put(Record::Scope(scope.clone()));
-    let store = Hooked::over(rig.worker_store());
+    let store = read_log::ReadLog::over(rig.worker_store());
     let mut ports = rig.ports.worker().ports();
     ports.record_store = store.clone();
     let mut worker = worker(ports, vec![rig.source.clone()]);
-    store.fail_next_read(PortErrorKind::Unavailable);
+    store.hooked.fail_next_read(PortErrorKind::Unavailable);
     assert_eq!(worker.take_in().bound, 0);
-    assert_eq!(store.ran().read_faults, 1);
+    assert_eq!(store.hooked.ran().read_faults, 1);
     let entry = IndexEntry::PendingSource(rig.source.clone());
-    let mut pages = store.page_reads();
+    let mut pages = locked(&store.pages).clone();
     pages.retain(|(read, _)| *read == entry);
     assert_eq!(
         pages,
@@ -465,7 +471,7 @@ fn full_pages_after_one_failed_count_revisit_the_paused_event() {
         "the pass whose count failed reads its source's page"
     );
     assert_eq!(
-        store.reads(&Key::Event(first)),
+        store.hooked.reads(&Key::Event(first)),
         1,
         "the pass whose count failed offers the page's event to bind"
     );
@@ -499,7 +505,7 @@ fn a_cancelled_task_row_with_half_a_lease_retires_no_event() {
         (task.lease_holder, task.lease_expires_at) = half;
         assert!(!task.is_well_formed(), "{half:?}");
         rig.put(Record::Task(task.clone()));
-        let mut worker = worker(rig.worker_ports().0, vec![rig.source.clone()]);
+        let mut worker = worker(rig.logged_ports().0, vec![rig.source.clone()]);
         let pending = rig.row(&Key::Event(event));
         assert_eq!(worker.take_in().retired, 0, "{half:?}");
         assert_eq!(
@@ -657,7 +663,7 @@ fn repeated_completion_fault_leaves_other_work_running() {
             .record_store()
             .set(Timestamp::from_millis(START + 1));
         rig.kernel.cancel_task(cancelled).unwrap();
-        let mut ports = rig.worker_ports().0;
+        let mut ports = rig.logged_ports().0;
         let store = Arc::new(KeyFault {
             store: ports.record_store.clone(),
             blocked: Mutex::default(),
@@ -711,7 +717,7 @@ fn fresh_worker_finishes_a_correlation_walk_before_timing_out() {
             row.task = Some(other);
             rig.put(Record::Event(row));
         }
-        let mut worker = worker(rig.worker_ports().0, vec![]);
+        let mut worker = worker(rig.logged_ports().0, vec![]);
         assert_eq!(worker.take_in().settled, 0);
         assert_eq!(rig.wait(id).state, WaitState::Open);
         assert_eq!(worker.take_in().settled, 1);

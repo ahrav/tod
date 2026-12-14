@@ -6,7 +6,7 @@ use std::fmt;
 use crate::port_error::PortError;
 use crate::records::{
     Bounded, CompartmentId, ContentHash, Cost, EvidenceRef, InstructionVersion, Locator,
-    ModelVersion, RunId, ScopeId, TaskId, TraceKind,
+    ModelVersion, RunId, ScopeId, TaskId, Timestamp, TraceId, TraceKind,
 };
 
 /// The format number `Manifest::to_bytes` writes first; `Manifest::from_bytes` refuses a higher one. The number
@@ -22,9 +22,10 @@ pub const MANIFEST_FORMAT: u64 = 1;
 /// [`MANIFEST_FORMAT`] in the same commit, and a reader of the earlier format refuses the new manifests as newer.
 pub const MAX_MANIFEST_LEN: usize = 1 << 20;
 
-/// The three kind labels this unit names. Of them the trace methods act on `request` alone: a rebuild reads only
+/// The five kind labels the kernel names. Of them the trace methods act on `request` alone: a rebuild reads only
 /// an entry of that kind, and `Kernel::record_model_request` writes it. `Kernel::record_trace` takes any valid
-/// `TraceKind`, and an entry of any kind can be a part of a request.
+/// `TraceKind`, and an entry of any kind can be a part of a request. A run's model path writes its entries under
+/// these labels at the ids [`run_entry_id`] derives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceLabel {
     /// A model request, whose payload is a manifest.
@@ -32,8 +33,13 @@ pub enum TraceLabel {
     /// A model's output.
     Output,
     /// A checkpoint. The step's checkpoint entry carries this label through the fenced step commit; a host can
-    /// also record a checkpoint of its own through `Kernel::record_trace`.
+    /// also record a checkpoint of its own through `Kernel::record_trace`, and `Kernel::begin_run` records a
+    /// run's checkpoint at position 0.
     Checkpoint,
+    /// The bytes a run appended for one model turn.
+    Input,
+    /// A model turn's fault: the payload is the fault class's fixed name.
+    Fault,
 }
 
 impl TraceLabel {
@@ -43,6 +49,8 @@ impl TraceLabel {
             Self::Request => "request",
             Self::Output => "output",
             Self::Checkpoint => "checkpoint",
+            Self::Input => "input",
+            Self::Fault => "fault",
         }
     }
 
@@ -53,6 +61,41 @@ impl TraceLabel {
     pub fn kind(self) -> TraceKind {
         TraceKind::new(self.as_str()).expect("each trace label is a valid kind label")
     }
+}
+
+/// The version byte that opens the input of [`run_entry_id`]'s digest. A change of the framing takes a new version.
+const RUN_ENTRY_ENCODING: u8 = 1;
+
+/// The id of `run`'s entry under `label` at `position`: `TraceId::mint(t, draw)`, where `t` is the run id's time
+/// part (its bytes 0 to 5 as big-endian milliseconds) and `draw` the first 16 bytes, as a big-endian number, of
+/// the BLAKE3 digest of the version byte and then each field as its length in 8 little-endian bytes and its
+/// bytes: the label's text, the run id's 16 bytes and `position` in 8 little-endian bytes. The id's bytes 0 to 5
+/// are the run id's, and its bytes 6 to 15 are the digest's. Positions count from 0, and a model turn's entries
+/// share their turn's position, so a second kernel handle finds a run's entries by key.
+///
+/// # Panics
+///
+/// Never: six bytes of milliseconds lie inside the 48-bit time range of an id.
+#[must_use]
+pub fn run_entry_id(run: RunId, label: TraceLabel, position: u64) -> TraceId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&[RUN_ENTRY_ENCODING]);
+    let mut field = |bytes: &[u8]| {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    let run = run.to_bytes();
+    field(label.as_str().as_bytes());
+    field(&run);
+    field(&position.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut head = [0; 16];
+    head.copy_from_slice(&digest.as_bytes()[..16]);
+    let mut millis = [0; 8];
+    millis[2..].copy_from_slice(&run[..6]);
+    let at = Timestamp::from_millis(u64::from_be_bytes(millis));
+    TraceId::mint(at, u128::from_be_bytes(head))
+        .expect("a run id's time part lies inside the id range")
 }
 
 /// The values a trace entry takes from its caller, the host. The kernel copies them into the entry as given:
@@ -825,6 +868,14 @@ mod tests {
             (TraceLabel::Output, "output"),
             (TraceLabel::Checkpoint, "checkpoint"),
         ] {
+            assert_eq!(label.as_str(), text);
+            assert_eq!(label.kind().as_str(), text);
+        }
+    }
+
+    #[test]
+    fn the_run_labels_are_kind_labels() {
+        for (label, text) in [(TraceLabel::Input, "input"), (TraceLabel::Fault, "fault")] {
             assert_eq!(label.as_str(), text);
             assert_eq!(label.kind().as_str(), text);
         }

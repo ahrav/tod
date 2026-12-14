@@ -1,6 +1,6 @@
 //! A slot's port wrappers. For each fallible port call of a live slot, `Engine::before` selects the grant; a
 //! dead slot's wrappers answer fallible calls themselves, under `DEAD_SLOT_BOUND`. `Clock::now` and
-//! `Entropy::next_u128` call their adapters directly.
+//! `Entropy::next_u128` call their adapters directly, and so do `Sandbox` and `Compute`, which no role calls.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -312,6 +312,10 @@ fn wrapped<T: ?Sized>(gate: &Arc<Gate>, inner: Arc<T>) -> Arc<Wrapper<T>> {
 }
 
 impl RecordStore for Wrapper<dyn RecordStore> {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.gate
             .pass(&Call::plain(Method::Now), |_| self.inner.now())
@@ -495,6 +499,9 @@ pub fn slot_ports(
         entropy: wrapped(&gate, inner.entropy),
         intake: wrapped(&gate, inner.intake),
         destination: wrapped(&gate, adapters),
+        model_access: inner.model_access,
+        sandbox: inner.sandbox,
+        compute: inner.compute,
     };
     (ports, gate)
 }
@@ -984,6 +991,7 @@ mod tests {
             }
         });
         let store = &rig.a.record_store;
+        assert_eq!(store.max_version(), raw.record_store.max_version());
         assert_eq!(store.now(), Ok(Timestamp::from_millis(70)));
         let row = store.get(&Key::Task(task.id));
         assert_eq!(row, raw.record_store.get(&Key::Task(task.id)));

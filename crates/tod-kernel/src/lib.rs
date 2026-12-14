@@ -27,22 +27,29 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
+    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Spend, Task, Timestamp,
+    TraceEntry, Wait, WorkerId,
 };
 use tod_core::trace::TraceError;
 
+mod context;
 mod gate;
 mod intake;
 mod leases;
 mod ledger;
+mod model;
 mod operator;
 mod queue;
 mod router;
+mod spend;
 mod tasks;
+mod tools;
 mod trace;
 mod worker;
 
 pub use worker::{EndCause, PassKind, RequestKind, RunLimits, TakeIn, Turn, Worker, WorkerPass};
+
+pub use operator::{FleetStatus, SourceState, SourceStatus, StandingAlert};
 
 /// Each transaction has its own planning budget. Within a plan, each completion lookup has a separate
 /// budget of `ATTEMPTS` walks to confirm a later-page match. Exhausting either budget returns `KernelError::Contended`.
@@ -65,6 +72,8 @@ impl Kernel {
 #[non_exhaustive]
 pub enum KernelError {
     NotBuilt,
+    /// The sandbox refused the call, or would refuse its command.
+    Refused,
     Denied(DenialKind),
     /// A finish whose task fails the named check stage.
     Unproven(CheckStage),
@@ -115,6 +124,7 @@ pub enum DenialKind {
     Publish,
     /// A run's request to change a scope or a judge record.
     Oversight,
+    Budget,
 }
 
 /// The stages a finishing `commit_step` judges from stored records.
@@ -136,9 +146,13 @@ impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotBuilt => f.write_str("the verb is not built"),
+            Self::Refused => {
+                f.write_str("the sandbox refused the call or would refuse its command")
+            }
             Self::Denied(DenialKind::Read) => f.write_str("read denied"),
             Self::Denied(DenialKind::Publish) => f.write_str("publish denied"),
             Self::Denied(DenialKind::Oversight) => f.write_str("the change needs the owner"),
+            Self::Denied(DenialKind::Budget) => f.write_str("budget denied"),
             Self::Unproven(stage) => write!(f, "the finish fails the {stage:?} stage"),
             Self::LeaseLost => f.write_str("the lease is lost"),
             Self::LeaseHeld => f.write_str("another worker holds the lease"),
@@ -152,7 +166,9 @@ impl fmt::Display for KernelError {
             Self::WrongTask => f.write_str("the record is not bound to the call's task"),
             Self::NotCorrelated => f.write_str("the event lacks the wait's correlation id"),
             Self::PayloadMissing => f.write_str("the payload's bytes are missing"),
-            Self::TooLarge => f.write_str("the commit exceeds the transaction bound"),
+            Self::TooLarge => f.write_str(
+                "the commit exceeds the transaction bound or a record's stored body exceeds its bound",
+            ),
             Self::Contended => f.write_str("the records kept changing under the call"),
             Self::OutOfRange => {
                 f.write_str("a clock, a token or an operation's store version is out of range")
@@ -231,7 +247,9 @@ stored!(
     SourceCursor,
     Link,
     Claim,
-    Note
+    Note,
+    Spend,
+    TraceEntry
 );
 
 /// A row of another variant under a key of `T::KIND` breaks the store's contract and ends the verb with
@@ -391,9 +409,9 @@ mod tests {
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
         CompartmentId, ContentHash, FencingToken, IntakeFailure, Key, Position, ScopeId, Serves,
-        SourceCursor, SourceId, Statement, Task, TaskId, Timestamp, WorkerId,
+        SourceCursor, SourceId, Task, TaskId, Timestamp, WorkerId,
     };
-    use tod_core::verbs::{ChangeRequest, Lease, Question, ToolRequest};
+    use tod_core::verbs::{ChangeRequest, Lease};
 
     use super::{DenialKind, Kernel, KernelError};
 
@@ -421,7 +439,7 @@ mod tests {
         assert_eq!(store.commits(), 0);
     }
 
-    /// A crate outside the core builds `Ports` from six trait objects through its public fields.
+    /// A crate outside the core builds `Ports` from nine trait objects through its public fields.
     fn kernel_over(ports: &InMemoryPorts, at: Timestamp) -> Kernel {
         let held = ports.ports();
         let wired = Ports {
@@ -431,31 +449,14 @@ mod tests {
             entropy: held.entropy,
             intake: held.intake,
             destination: held.destination,
+            model_access: held.model_access,
+            sandbox: held.sandbox,
+            compute: held.compute,
         };
         Kernel::new(
             wired,
             WorkerId::mint(at, 1).expect("a time inside the 48-bit range"),
         )
-    }
-
-    #[test]
-    fn a_tool_call_and_a_question_refuse_and_write_nothing() {
-        let ports = InMemoryPorts::new(0);
-        let at = Timestamp::from_millis(1);
-        let kernel = kernel_over(&ports, at);
-        let lease = Lease::new(
-            TaskId::mint(at, 2).expect("a time inside the 48-bit range"),
-            FencingToken::INITIAL,
-            at,
-        );
-        let tool = ToolRequest::new(b"tool input".to_vec());
-        assert_eq!(kernel.run_tool(&lease, tool), Err(KernelError::NotBuilt));
-        let question = Question::new(Statement::new("which build?").unwrap());
-        assert_eq!(
-            kernel.ask_person(&lease, question),
-            Err(KernelError::NotBuilt)
-        );
-        assert_store_empty(&ports);
     }
 
     #[test]
@@ -573,5 +574,20 @@ mod tests {
             Ok(None),
             "the refused payload is absent from the task's compartment"
         );
+    }
+
+    #[test]
+    fn each_source_state_has_its_word() {
+        use crate::SourceState::{Busy, Paused, Quiet, Stale, Unreadable};
+        for state in [Quiet, Busy, Stale, Unreadable, Paused] {
+            let word = match state {
+                Quiet => "quiet",
+                Busy => "busy",
+                Stale => "stale",
+                Unreadable => "unreadable",
+                Paused => "paused",
+            };
+            assert_eq!(state.as_str(), word);
+        }
     }
 }

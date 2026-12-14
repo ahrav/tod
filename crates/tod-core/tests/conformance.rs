@@ -1395,9 +1395,31 @@ mod conformance {
 
         use tod_core::ports::model_access::{
             InMemoryModelAccess, ModelAccess, ModelError, ModelFault, ModelRequest, Sent,
-            conformance, conformance_calls,
+            conformance, conformance_calls, conformance_offsets,
         };
         use tod_core::records::{CorrelationId, InstructionVersion, ModelVersion, Timestamp};
+
+        #[test]
+        fn in_memory_answers_offsets_out_of_shape_within_the_quote() {
+            let model = ModelVersion::new("model-1").unwrap();
+            let instructions = InstructionVersion::new("instructions-1").unwrap();
+            let request = ModelRequest {
+                prompt: b"first\0\xff request",
+                breakpoints: &[5, 10],
+                model: &model,
+                instructions: &instructions,
+                max_output: 8,
+            };
+            let adapter = InMemoryModelAccess::default();
+            conformance_offsets(&adapter, &request, 1);
+            let logged: Vec<Vec<u64>> = adapter
+                .calls()
+                .into_iter()
+                .map(|sent| sent.breakpoints)
+                .collect();
+            let shapes = [vec![], vec![0, 16], vec![15, 0], vec![16, 0]];
+            assert_eq!(logged, shapes, "the suite sent each shape");
+        }
 
         #[test]
         fn in_memory() {
@@ -1622,6 +1644,7 @@ mod conformance {
                 RecordKind::Claim,
                 RecordKind::SourceCursor,
                 RecordKind::Note,
+                RecordKind::Spend,
             ];
             assert_eq!(RecordKind::ALL, kinds, "ALL lists every kind in key order");
             assert!(
