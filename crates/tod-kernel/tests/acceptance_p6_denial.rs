@@ -550,7 +550,10 @@ fn moved_row(row: &Row, stream: &mut Stream) {
     let swap = row.peer(vec![scope_with(low, false), scope_with(high, true)]);
     let moves = vec![(Key::Scope(row.chain[low]), swap)];
     let scope = row.chain[low];
-    let want = Denial::Publish { scope, allowed };
+    let want = Denial::Publish {
+        scope,
+        allowed: allowed.clone(),
+    };
     let rule = "a grant that moves toward the root inside a pass";
     row.assert_read_across(rule, moves, task, &asked, Ok(Some(want)));
 
@@ -567,27 +570,56 @@ fn moved_row(row: &Row, stream: &mut Stream) {
     row.assert_read_across(rule, moves, task, &asked, Ok(Some(Denial::Hold)));
 
     let starved = row.plant((false, false));
-    let stored = Record::Task(row.rig.task(starved).0);
-    let touch = || row.peer(vec![stored.clone()]);
-    let moves = (0..MOVES).map(|_| (Key::Task(starved), touch()));
+    let touch = |id: TaskId| row.peer(vec![Record::Task(row.rig.task(id).0)]);
+    let moves = (0..MOVES).map(|_| (Key::Task(starved), touch(starved)));
     let rule = "a task row that moves inside every pass";
     let contended = Err(KernelError::Contended);
     row.assert_read_across(rule, moves.collect(), starved, &asked, contended);
     let plans = 8;
     let bound = format!("the kernel's {plans} plans, `ATTEMPTS` in crates/tod-kernel/src/lib.rs");
-    let passes = |count: usize| -> Vec<(Key, Hook)> {
+    let passes = |id: TaskId, count: usize| -> Vec<(Key, Hook)> {
         // A pass reads the task row to load it and again to confirm it. The commit lands behind the load and
         // the empty hook takes the confirming read, so each of the `count` commits moves the row in its own pass.
         let still: fn() -> Hook = || Box::new(|| {});
-        let pass = |_| [(Key::Task(starved), touch()), (Key::Task(starved), still())];
+        let pass = |_| [(Key::Task(id), touch(id)), (Key::Task(id), still())];
         (0..count).flat_map(pass).collect()
     };
     let rule = format!("the task row moves in one pass fewer than {bound}");
-    row.assert_read_across(&rule, passes(plans - 1), starved, &asked, Ok(None));
+    row.assert_read_across(&rule, passes(starved, plans - 1), starved, &asked, Ok(None));
     let rule = format!("the task row moves in each of {bound}");
     let contended = Err(KernelError::Contended);
-    row.assert_read_across(&rule, passes(plans), starved, &asked, contended);
+    row.assert_read_across(&rule, passes(starved, plans), starved, &asked, contended);
     row.assert_read("the moves ended", starved, &asked, None);
+
+    let hold = || Ok(Some(Denial::Hold));
+    let rule = format!("the row of a task with both facts moves in one pass fewer than {bound}");
+    row.assert_read_across(&rule, passes(task, plans - 1), task, &asked, hold());
+    let rule = format!("the row of a task with both facts moves in each of {bound}");
+    let contended = Err(KernelError::Contended);
+    row.assert_read_across(&rule, passes(task, plans), task, &asked, contended);
+    let rule = "the moves of the task with both facts ended";
+    row.assert_read(rule, task, &asked, Some(Denial::Hold));
+
+    // Every scope below the root grants `spare`. The racing read's first pass loads `low` ahead of the peer's
+    // commit and the root after it, so the pass sees `spare` in every scope it reads. The chain's publish set
+    // equals `allowed` both before and after the commit.
+    let spare = destination("spare");
+    let scope_and = |index: usize, more: &[&DestinationId]| {
+        let grants = listed.iter().chain(more.iter().copied()).cloned();
+        Record::Scope(row.scope(index, &grants.collect::<Vec<_>>()))
+    };
+    row.rig.put(scope_and(0, &[&spare]));
+    for index in 1..high {
+        row.rig.put(scope_and(index, &[&asked, &spare]));
+    }
+    let scope = row.chain[0];
+    let want = Denial::Publish { scope, allowed };
+    let rule = "the task's own scope lacks the asked grant and the root lacks another";
+    row.assert_read(rule, starved, &asked, Some(want.clone()));
+    let (lowered, raised) = (scope_with(low, true), scope_and(high, &[&asked, &spare]));
+    let moves = vec![(Key::Scope(row.chain[low]), row.peer(vec![lowered, raised]))];
+    let rule = "a grant other than the asked one moves toward the root inside a pass";
+    row.assert_read_across(rule, moves, starved, &asked, Ok(Some(want)));
 }
 
 mod acceptance {
