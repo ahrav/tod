@@ -182,6 +182,7 @@ fn full(kind: RecordKind) -> Record {
             scope.aliases = AliasSet::new(aliases).unwrap();
             scope.purpose = Some(text(Purpose::new, "Keep the build green."));
             scope.state = ScopeState::Archived;
+            scope.paused_at = Some(at(500));
         }
         Record::Event(event) => {
             event.subjects = vec![other_subject(), subject_id()];
@@ -234,6 +235,8 @@ fn full(kind: RecordKind) -> Record {
             cursor.checked_at = Some(at(400));
             let failure = PortError::new(PortErrorKind::OutcomeUnknown, "lost");
             cursor.last_failure = Some(IntakeFailure::new(at(401), failure));
+            cursor.pending_after_ms = 60_001;
+            cursor.pending_alert_at = Some(at(402));
         }
         Record::Note(note) => {
             note.subjects = vec![subject_id(), other_subject()];
@@ -381,14 +384,14 @@ macro_rules! goldens {
 
 goldens! {
     scope_plain: Scope, plain, "0153636f7065206964203030303030303100010000ac02203533363336663730\
-        36353230363936343230333033303330333033303330333100000053636f7065\
-        2069642030303030303031436f6d706172746d656e742030303033c80101";
+        3635323036393634323033303330333033303330333033310000000053636f70\
+        652069642030303030303031436f6d706172746d656e742030303033c80101";
     scope_full: Scope, full, "0153636f706520696420303030303030310153636f7065206964203030303030\
         30320302436f6d706172746d656e742030303033436f6d706172746d656e7420\
         3030303402046d61696c07747261636b6572ac02066275696c64730202434907\
-        6e696768746c7901154b65657020746865206275696c6420677265656e2e0153\
-        636f70652069642030303030303031436f6d706172746d656e742030303033c8\
-        0101";
+        6e696768746c7901154b65657020746865206275696c6420677265656e2e0101\
+        f40353636f70652069642030303030303031436f6d706172746d656e74203030\
+        3033c80101";
     event_plain: Event, plain, "014576656e7420696420303030303030350263690572756e2d37000c6275696c\
         642e6661696c6564101112131415161718191a1b1c1d1e1f2021222324252627\
         28292a2b2c2d2e2f00000053636f70652069642030303030303031436f6d7061\
@@ -449,9 +452,9 @@ goldens! {
         3002004576656e74206964203030303030303501547261636520696420303030\
         30303039010253636f70652069642030303030303031436f6d706172746d656e\
         742030303033c80101";
-    source_cursor_plain: SourceCursor, plain, "01026369000000e0d40353636f70652069642030303030303031436f6d706172\
+    source_cursor_plain: SourceCursor, plain, "01026369000000e0d403e0d4030053636f70652069642030303030303031436f6d706172\
         746d656e742030303033c80101";
-    source_cursor_full: SourceCursor, full, "010263690901900301910302046c6f7374e0d40353636f706520696420303030\
+    source_cursor_full: SourceCursor, full, "010263690901900301910302046c6f7374e0d403e1d40301920353636f706520696420303030\
         30303031436f6d706172746d656e742030303033c80101";
     note_plain: Note, plain, "014e6f74652069642030303030303031360000404142434445464748494a4b4c\
         4d4e4f505152535455565758595a5b5c5d5e5f53636f70652069642030303030\
@@ -496,7 +499,7 @@ fn every_shape_of_every_kind_has_a_golden() {
 /// <https://postcard.rs/wire/1.1/spec.html>.
 #[test]
 fn scope_golden_by_hand() {
-    let fields: [&[u8]; 14] = [
+    let fields: [&[u8]; 15] = [
         &[1],                                      // tag: the varint of level 1
         b"Scope id 0000001",                       // id: 16 bytes, no length
         &[&[1][..], b"Scope id 0000002"].concat(), // parent: Some, then the id
@@ -517,6 +520,7 @@ fn scope_golden_by_hand() {
         &[&[2, 2][..], b"CI", &[7], b"nightly"].concat(), // aliases: 2 members, sorted by their texts
         &[&[1, 21][..], b"Keep the build green."].concat(), // purpose: Some, then the text with its length
         &[1],                                               // state: Archived, variant 1
+        &[1, 0xf4, 0x03],                                   // paused_at: Some(500)
         b"Scope id 0000001",                                // scope
         b"Compartment 0003",                                // compartment
         &[0xc8, 0x01],                                      // created_at: 200
@@ -529,13 +533,15 @@ fn scope_golden_by_hand() {
 /// a port error, which appear in no other hand-written golden.
 #[test]
 fn source_cursor_golden_by_hand() {
-    let fields: [&[u8]; 10] = [
+    let fields: [&[u8]; 12] = [
         &[1],                                            // tag
         &[2, b'c', b'i'],                                // source: a bounded text with its length
         &[9],                                            // position: a varint
         &[1, 0x90, 0x03],                                // checked_at: Some(400)
         &[&[1, 0x91, 0x03, 2, 4][..], b"lost"].concat(), // last_failure: Some, at 401, OutcomeUnknown, detail
         &[0xe0, 0xd4, 0x03], // stale_after_ms: 60000 as a three-byte varint
+        &[0xe1, 0xd4, 0x03], // pending_after_ms: 60001, apart from stale_after_ms
+        &[1, 0x92, 0x03],    // pending_alert_at: Some(402)
         b"Scope id 0000001", // scope
         b"Compartment 0003", // compartment
         &[0xc8, 0x01],       // created_at
@@ -951,6 +957,7 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
                     .expect("at most three aliases"),
                 purpose: set(1).then(|| d.purpose()),
                 state: d.pick(&[ScopeState::Active, ScopeState::Archived]),
+                paused_at: set(2).then(|| at(d.number())),
                 scope,
                 compartment,
                 created_at: created,
@@ -1102,6 +1109,8 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
                 IntakeFailure::new(at(d.number()), PortError::new(kind, &detail))
             }),
             stale_after_ms: d.number(),
+            pending_after_ms: d.number(),
+            pending_alert_at: set(2).then(|| at(d.number())),
             scope,
             compartment,
             created_at: created,
@@ -1136,6 +1145,7 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             aliases,
             purpose,
             state: _,
+            paused_at,
             scope: _,
             compartment: _,
             created_at: _,
@@ -1144,7 +1154,7 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             let (read, publish): (Vec<CompartmentId>, Vec<DestinationId>) =
                 whole(&stored(authority)).expect("an authority's sets read back as two lists");
             (
-                vec![parent.is_some(), purpose.is_some()],
+                vec![parent.is_some(), purpose.is_some(), paused_at.is_some()],
                 vec![read.len(), publish.len(), aliases.iter().count()],
             )
         }
@@ -1269,11 +1279,20 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             checked_at,
             last_failure,
             stale_after_ms: _,
+            pending_after_ms: _,
+            pending_alert_at,
             scope: _,
             compartment: _,
             created_at: _,
             schema_version: _,
-        }) => (vec![checked_at.is_some(), last_failure.is_some()], vec![]),
+        }) => (
+            vec![
+                checked_at.is_some(),
+                last_failure.is_some(),
+                pending_alert_at.is_some(),
+            ],
+            vec![],
+        ),
         Record::Note(Note {
             id: _,
             subjects,
@@ -1470,6 +1489,7 @@ fn an_option_holding_zero_bytes_stays_set() {
             Record::Scope(scope) => {
                 scope.parent = Some(ScopeId::from_bytes([0; 16]));
                 scope.purpose = Some(text(Purpose::new, " "));
+                scope.paused_at = Some(zero);
             }
             Record::Event(event) => {
                 event.task = Some(TaskId::from_bytes([0; 16]));
@@ -1484,6 +1504,7 @@ fn an_option_holding_zero_bytes_stays_set() {
                 cursor.checked_at = Some(zero);
                 let failure = PortError::new(PortErrorKind::Unavailable, "");
                 cursor.last_failure = Some(IntakeFailure::new(zero, failure));
+                cursor.pending_alert_at = Some(zero);
             }
             // A nonempty text contributes a nonzero length prefix to the optional field's encoding.
             Record::Wait(_)
@@ -1501,8 +1522,8 @@ fn an_option_holding_zero_bytes_stays_set() {
         checked += options.len();
     }
     assert_eq!(
-        checked, 9,
-        "the eight optional ids, times and failures, and a purpose of one space"
+        checked, 11,
+        "the ten optional ids, times and failures, and a purpose of one space"
     );
 }
 
@@ -2707,8 +2728,9 @@ fn records_keep_the_largest_numbers() {
             Record::Scope(scope) => {
                 scope.goal_version = GoalVersion::new(u64::MAX).expect("above the start");
                 scope.budget = Budget::capped_at(Cost::from_billionths(u64::MAX));
+                scope.paused_at = Some(largest);
                 scope.created_at = largest;
-                3
+                4
             }
             Record::Task(task) => {
                 task.fencing_token = FencingToken::new(u64::MAX).expect("any number");
@@ -2732,8 +2754,10 @@ fn records_keep_the_largest_numbers() {
                 let failure = PortError::new(PortErrorKind::Refused, "no");
                 cursor.last_failure = Some(IntakeFailure::new(largest, failure));
                 cursor.stale_after_ms = u64::MAX;
+                cursor.pending_after_ms = u64::MAX;
+                cursor.pending_alert_at = Some(largest);
                 cursor.created_at = largest;
-                5
+                7
             }
             Record::Event(Event { created_at, .. })
             | Record::Operation(Operation { created_at, .. })
@@ -2900,6 +2924,7 @@ fn a_record_whose_fields_hold_one_value_decodes_as_stored() {
                 scope.parent = Some(scope.id);
                 scope.compartment = CompartmentId::of(scope.id);
                 scope.authority = Authority::empty().with_read(scope.compartment);
+                scope.paused_at = Some(scope.created_at);
             }
             Record::Task(task) => {
                 task.parent_task = Some(task.id);
@@ -2918,6 +2943,7 @@ fn a_record_whose_fields_hold_one_value_decodes_as_stored() {
                 cursor.checked_at = Some(cursor.created_at);
                 let failure = PortError::new(PortErrorKind::Refused, "ci");
                 cursor.last_failure = Some(IntakeFailure::new(cursor.created_at, failure));
+                cursor.pending_alert_at = Some(cursor.created_at);
             }
             Record::Note(note) => {
                 note.subjects = vec![SubjectId::from_bytes(note.id.to_bytes()); 2];

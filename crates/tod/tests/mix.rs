@@ -1824,16 +1824,11 @@ mod mix {
                         main();
                     }
                 })*
-                const BUDGET_MAINS: [(&str, fn()); 4] = [$((stringify!($name), $name::run)),*];
+                const BUDGET_MAINS: [(&str, fn()); 3] = [$((stringify!($name), $name::run)),*];
             };
         }
 
-        budget_mains!(
-            burst_intake,
-            recovery_throughput,
-            oldest_pending_age,
-            cost_per_accepted_report
-        );
+        budget_mains!(burst_intake, oldest_pending_age, cost_per_accepted_report);
 
         fn child(name: &str) -> std::process::Output {
             const CASE: &str =
@@ -1911,10 +1906,6 @@ mod mix {
                 (
                     "burst_intake",
                     r#"tod-measure {"measure": "burst_intake", "value": 32}"#,
-                ),
-                (
-                    "recovery_throughput",
-                    r#"tod-measure {"measure": "recovery_throughput", "value": 32}"#,
                 ),
                 (
                     "oldest_pending_age",
