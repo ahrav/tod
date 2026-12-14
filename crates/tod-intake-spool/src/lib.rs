@@ -165,12 +165,15 @@ impl IntakeSpool {
     /// of 0 or of 2^43 milliseconds or more before it touches a path, then a path that exists. It makes `dir`
     /// with mode 0700 and `spool.db` empty with mode 0600, whatever the umask, and syncs the file. On the
     /// engine's connection it sets and reads back `synchronous=FULL`, switches to the write-ahead log and reads
-    /// once, which makes the log and its index, then syncs `dir` by path, the handle on `dir` it opened before
-    /// `spool.db` existed, `dir`'s parent by path and the handle on the parent it opened before `dir` existed,
-    /// before the layout transaction commits. Each handle's sync reports a writeback error of its directory
-    /// recorded since that handle's open. One transaction writes
-    /// the application id, the layout step's tables, the base row and the layout number, and a last sync of `dir`
-    /// follows it. `create` holds `dir`'s advisory lock exclusively from its first entry to that last sync.
+    /// once, which makes the log and its index, then syncs the handle on `dir` it opened before `spool.db`
+    /// existed and the handle on the parent it opened before `dir` existed, before the layout transaction
+    /// commits. One transaction writes the application id, the layout step's tables, the base row and the layout
+    /// number, and a last sync of the handle on `dir` follows it. Each of the three syncs runs on a held handle.
+    /// A directory handle's sync reports each writeback error of the directory recorded since the handle's open,
+    /// once. It can also report one recorded before its open that no descriptor had been told of. It never
+    /// reports one that another descriptor was told of before this handle opened. The engine's own directory
+    /// sync is such a descriptor. `create` holds `dir`'s advisory lock exclusively from its first entry to that
+    /// last sync, and on every early return its connection closes before the lock is released.
     ///
     /// A host that replaces a spool makes the new spool through [`IntakeSpool::replacement`] on the old spool's
     /// handle.
@@ -187,16 +190,17 @@ impl IntakeSpool {
     /// what it made. If `create` makes `dir` and then fails before the layout transaction commits, `open`
     /// rejects the incomplete spool; after that commit `open` accepts it, and producers may have appended to
     /// it. The operator removes the directory only where `open` rejects it and no producer has had its path.
+    /// After a failed directory sync the caller removes what the call left only where that call made it and the
+    /// caller has had exclusive access since, and creates again; the layout can already stand.
     pub fn create(dir: &Path, now: Timestamp) -> Result<Self, OpenError> {
-        Self::make(dir, now, |parent: &Path| File::open(parent))
+        Self::make(dir, now, |path| File::open(path))
     }
 
-    /// `make` runs `create` with the function that opens the handle on `dir`'s parent as an argument, so the
-    /// unit tests reach that handle's sync.
+    /// `open_dir` lets tests observe when `make` opens the parent and spool directories.
     fn make(
         dir: &Path,
         now: Timestamp,
-        above: impl FnOnce(&Path) -> std::io::Result<File>,
+        open_dir: impl Fn(&Path) -> std::io::Result<File>,
     ) -> Result<Self, OpenError> {
         let millis = now.as_millis();
         if millis == 0 || millis >= NOW_LIMIT {
@@ -207,7 +211,7 @@ impl IntakeSpool {
         // its error waits for the directory's making, which answers an existing path first.
         let parent = dir.parent().unwrap_or(dir);
         let above = match fs::symlink_metadata(parent) {
-            Ok(found) if found.is_dir() => above(parent),
+            Ok(found) if found.is_dir() => open_dir(parent),
             Ok(_) => Err(ErrorKind::NotADirectory.into()),
             Err(error) => Err(error),
         };
@@ -221,7 +225,7 @@ impl IntakeSpool {
         let above = above.map_err(OpenError::io("open the spool directory's parent"))?;
         fs::set_permissions(dir, Permissions::from_mode(OWNER_DIR))
             .map_err(OpenError::io("set the spool directory's mode"))?;
-        let live = File::open(dir).map_err(OpenError::io("open the spool directory"))?;
+        let live = open_dir(dir).map_err(OpenError::io("open the spool directory"))?;
         live.try_lock()
             .map_err(|error| OpenError::io(LIVE)(error.into()))?;
         let path = dir.join(FILE_NAME);
@@ -241,27 +245,37 @@ impl IntakeSpool {
             connect(&path)?,
             dir,
             base,
-            sync_dir,
+            &File::sync_all,
             Some(live),
             Some(above),
         )
     }
 
     /// `lay` runs `create`'s steps on the engine's connection to the empty file: `synchronous=FULL`, the switch
-    /// to the write-ahead log, a call to `sync` for `dir`, a sync of the directory handle when `live` is `Some`, a
-    /// call to `sync` for `dir`'s parent, a sync of the parent's handle when `above` is `Some`, the layout
-    /// transaction, a last sync of `dir`, and `adopt`. It keeps the connection's hooks and takes `sync` as an argument, so the unit
-    /// tests reach a refused commit of the switch and the order of the syncs around the layout's commit.
+    /// to the write-ahead log, a call to `sync` for the directory's handle `live`, a call to `sync` for the
+    /// parent's handle `above`, the layout transaction, a last call to `sync` for `live`, and `adopt`, which runs
+    /// no further sync; a handle that is `None` is not synced. It keeps the connection's hooks and takes `sync`
+    /// as an argument, so the unit tests reach a refused commit of the switch and the order of the syncs around
+    /// the layout's commit.
     fn lay(
         connection: Connection,
         dir: &Path,
         base: i64,
-        sync: impl Fn(&Path, &'static str) -> Result<(), OpenError>,
+        sync: &dyn Fn(&File) -> std::io::Result<()>,
         live: Option<File>,
         above: Option<File>,
     ) -> Result<Self, OpenError> {
         const WAL: &str = "switch to the write-ahead log";
         const LAYOUT: &str = "write the first layout";
+        // The connection closes before `live` releases the directory's lock on every return.
+        let connection = LiveConnection {
+            db: connection,
+            live,
+        };
+        let synced = |handle: Option<&File>, step| match handle {
+            Some(handle) => sync(handle).map_err(OpenError::io(step)),
+            None => Ok(()),
+        };
         full(&connection)?;
         let mode: String = connection
             .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -276,20 +290,12 @@ impl IntakeSpool {
             })
             .map_err(OpenError::engine(WAL))?;
         // The directory's sync also covers the engine's unlink of the journal that the switch to the log used.
-        sync(dir, DIR_SYNC)?;
-        // `create` propagates any sync error from `live` before committing the layout.
-        if let Some(live) = &live {
-            live.sync_all().map_err(OpenError::io(DIR_SYNC))?;
-        }
-        sync(dir.parent().unwrap_or(dir), PARENT_SYNC)?;
-        if let Some(above) = above {
-            above.sync_all().map_err(OpenError::io(PARENT_SYNC))?;
-        }
+        synced(connection.live.as_ref(), DIR_SYNC)?;
+        synced(above.as_ref(), PARENT_SYNC)?;
         write_layout(&connection, base).map_err(OpenError::engine(LAYOUT))?;
-        sync(dir, DIR_SYNC)?;
-        Self::adopt(connection, &dir.join(FILE_NAME), live, Some(base), &|_| {
-            Ok(())
-        })
+        synced(connection.live.as_ref(), DIR_SYNC)?;
+        let LiveConnection { db, live } = connection;
+        Self::adopt(db, &dir.join(FILE_NAME), live, Some(base), &|_| Ok(()))
     }
 
     /// `open` requires an existing spool at `dir`: a directory with a regular file `spool.db`. Before
@@ -303,8 +309,11 @@ impl IntakeSpool {
     /// answers `Failed` with the engine's busy code 5 once the busy timeout has passed, and changes nothing.
     /// SQLite's `sqlite3WalOpen` opens `spool.db-wal` with `SQLITE_OPEN_CREATE` at the kept connection's first
     /// read. Where that read makes the log under the exclusive lock, the directory sync after it makes the log's
-    /// name durable on storage that honors a directory sync: `open` opened the directory's handle before the read and syncs it once, and the handle
-    /// reports each writeback error recorded since its open. In the window that the limit below names, a
+    /// name durable on storage that honors a directory sync: `open` opened the directory's handle before the read
+    /// and syncs it once. A directory handle's sync reports each writeback error of the directory recorded since
+    /// the handle's open, once. It can also report one recorded before its open that no descriptor had been told
+    /// of. It never reports one that another descriptor was told of before this handle opened. The engine's own
+    /// directory sync is such a descriptor. In the window that the limit below names, a
     /// joiner's passed sync is no evidence for the name of a log that another opener made.
     /// A join under the shared lock keeps only a log that stood before its connection opened and after its read.
     /// A failed shared-lock join releases the lock, allowing the retry to acquire the exclusive lock.
@@ -337,6 +346,23 @@ impl IntakeSpool {
         connect: impl Fn(&Path) -> Result<Connection, OpenError>,
         hold: impl FnOnce(&Path) -> std::io::Result<File>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
+    ) -> Result<Self, OpenError> {
+        Self::enter_then(dir, connect, hold, sync, |started, _| {
+            if started.elapsed() >= BUSY_TIMEOUT {
+                return false;
+            }
+            std::thread::sleep(RETRY);
+            true
+        })
+    }
+
+    /// `retry` receives the loop's start time and the error to return if it declines another attempt.
+    fn enter_then(
+        dir: &Path,
+        connect: impl Fn(&Path) -> Result<Connection, OpenError>,
+        hold: impl FnOnce(&Path) -> std::io::Result<File>,
+        sync: &dyn Fn(&File) -> std::io::Result<()>,
+        mut retry: impl FnMut(std::time::Instant, &OpenError) -> bool,
     ) -> Result<Self, OpenError> {
         let dir = &resolve(dir).map_err(|error| match error.kind() {
             ErrorKind::NotFound | ErrorKind::NotADirectory => OpenError::NoSpoolFile,
@@ -396,10 +422,9 @@ impl IntakeSpool {
                     Err(error) => return Err(error),
                 }
             }
-            if started.elapsed() >= BUSY_TIMEOUT {
+            if !retry(started, &answer) {
                 return Err(answer);
             }
-            std::thread::sleep(RETRY);
         }
     }
 
@@ -455,9 +480,8 @@ impl IntakeSpool {
         if let Some(live) = &connection.live {
             if let Err(error) = sync(live) {
                 if fs::symlink_metadata(sidecar(path, "-wal")).is_ok_and(|log| log.len() == 0) {
-                    connection
-                        .set_db_config(HOLD, false)
-                        .map_err(OpenError::engine(HOLD_STEP))?;
+                    // The sync's error is the answer, also where this release fails.
+                    let _ = connection.set_db_config(HOLD, false);
                 }
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
@@ -1174,12 +1198,6 @@ fn header_page(path: &Path, log: u64) -> Result<Option<u64>, OpenError> {
         && word(4, true) == 3_007_000
         && (first, second) == (word(24, true), word(28, true));
     Ok(accepted.then(|| u64::from(word(8, true))))
-}
-
-fn sync_dir(dir: &Path, step: &'static str) -> Result<(), OpenError> {
-    File::open(dir)
-        .and_then(|handle| handle.sync_all())
-        .map_err(OpenError::io(step))
 }
 
 /// The layout metadata, schema, and base row commit atomically.
