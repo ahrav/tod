@@ -10,7 +10,7 @@ use tod_core::ports::model_access::{
     StopReason,
 };
 use tod_core::ports::record_store::{
-    CommitError, Expect, InMemoryRecordStore, Record, RecordStore, Transaction,
+    CommitError, Expect, InMemoryRecordStore, Record, RecordStore, TRANSACTION_BOUND, Transaction,
 };
 use tod_core::ports::sandbox::Presence;
 use tod_core::ports::secrets::{InMemorySecrets, Secret, Secrets};
@@ -442,6 +442,25 @@ fn plant(case: &Case, label: TraceLabel, position: u64) -> impl FnOnce() + Send 
         let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
         assert_eq!(store.commit(put), Ok(()), "the planted {label:?} commits");
     }
+}
+
+/// Puts ancestors above the chain's root until the task's scope chain holds `depth` scopes, each reading the
+/// task's compartment. `root` is the chain's last scope, and the new last scope is returned.
+fn deepen(case: &Case, mut root: ScopeId, from: usize, depth: usize) -> ScopeId {
+    let rig = &case.rig;
+    for _ in from..depth {
+        let parent = new_scope(rig, &case.observer, ROOMY);
+        let (mut row, _) = p5::scope_of(rig, parent);
+        row.authority = row.authority.with_read(case.compartment());
+        rig.put(Record::Scope(row));
+        let (mut row, version) = p5::scope_of(rig, root);
+        row.parent = Some(parent);
+        let cap = row.budget.cap();
+        rig.put(Record::Scope(row));
+        case.observer.cap(root, version + 1, cap);
+        root = parent;
+    }
+    root
 }
 
 mod acceptance {
@@ -2978,6 +2997,115 @@ mod acceptance {
                 assert_eq!(case.entry(TraceLabel::Input, sent as u64), None);
                 let rule = "each turn ahead of the plant sent once";
                 assert_eq!(case.stand_in().calls().len(), sent, "{rule}");
+            }
+        }
+
+        /// A chain of `DEEPEST` scopes leaves room for the largest input commit of a turn: the fence, the task's
+        /// check, one check a scope, five absence checks and the put.
+        const DEEPEST: usize = TRANSACTION_BOUND - 8;
+
+        #[test]
+        fn a_scope_chain_past_the_input_commit_is_refused_ahead_of_the_quote() {
+            let mut draws =
+                stream("a_scope_chain_past_the_input_commit_is_refused_ahead_of_the_quote");
+            let policy = policy(&mut draws);
+            let appends = [0, 1, 2].map(|n| text(&mut draws, &format!("turn {n}:")));
+            let fault = ModelFault::ALL[draws.index(ModelFault::ALL.len())];
+
+            let case = Case::new(policy.clone(), ROOMY);
+            let rig = &case.rig;
+            let root = deepen(&case, case.scope, 1, DEEPEST);
+            let handle = case.handle();
+            let lease = handle.worker.lease(rig, case.scope);
+            handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+            handle.replies.record_applied();
+            case.stand_in()
+                .fail_next(ModelError::new(fault, "a placed fault"));
+            let outcome = handle.call(&case, &lease, &appends[0]);
+            assert!(
+                matches!(outcome, Ok(ModelOutcome::Faulted { .. })),
+                "the deepest chain's first turn is sent: {outcome:?}"
+            );
+            let outcome = handle.call(&case, &lease, &appends[1]);
+            assert!(
+                matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+                "the deepest chain's turn behind a fault is answered: {outcome:?}"
+            );
+            let applied = handle.replies.take_applied();
+            let inputs: Vec<usize> = [0, 1]
+                .map(|position| {
+                    let key = Key::TraceEntry(run_entry_id(case.run, TraceLabel::Input, position));
+                    let commit = applied.iter().find(|tx| tx.puts()[0].key() == key);
+                    commit.expect("the input's commit").len()
+                })
+                .to_vec();
+            assert_eq!(
+                inputs,
+                [TRANSACTION_BOUND - 1, TRANSACTION_BOUND],
+                "behind a fault the input commit fills the transaction bound"
+            );
+
+            // One scope more: the same run's next turn, behind an answer, and a run's first turn.
+            let _ = deepen(&case, root, DEEPEST, DEEPEST + 1);
+            let fresh = Case::new(policy.clone(), ROOMY);
+            let _ = deepen(&fresh, fresh.scope, 1, DEEPEST + 1);
+            let first = fresh.handle();
+            let fresh_lease = first.worker.lease(&fresh.rig, fresh.scope);
+            let id = run_entry_id(fresh.run, TraceLabel::Checkpoint, 0);
+            for _ in 0..2 {
+                assert_eq!(
+                    first.kernel().begin_run(&fresh_lease, fresh.run, &[]),
+                    Ok(id),
+                    "begin_run and its repeat hold no bound of a turn's commit"
+                );
+            }
+            // A faulted run under the deepest chain, then deepened: a turn behind a fault.
+            let faulted = Case::new(policy, ROOMY);
+            let top = deepen(&faulted, faulted.scope, 1, DEEPEST);
+            let third = faulted.handle();
+            let faulted_lease = third.worker.lease(&faulted.rig, faulted.scope);
+            third
+                .kernel()
+                .begin_run(&faulted_lease, faulted.run, &[])
+                .unwrap();
+            faulted
+                .stand_in()
+                .fail_next(ModelError::new(fault, "a placed fault"));
+            let outcome = third.call(&faulted, &faulted_lease, &appends[0]);
+            assert!(matches!(outcome, Ok(ModelOutcome::Faulted { .. })));
+            let _ = deepen(&faulted, top, DEEPEST, DEEPEST + 1);
+
+            let legs = [
+                (&case, &handle, &lease, "behind an answer", 2, 2),
+                (&fresh, &first, &fresh_lease, "a first turn", 0, 0),
+                (&faulted, &third, &faulted_lease, "behind a fault", 1, 1),
+            ];
+            for (case, handle, lease, leg, position, sent) in legs {
+                let seen = || {
+                    (
+                        handle.draws.drawn(),
+                        handle.blobs.puts().len(),
+                        handle.quotes.seen().len(),
+                        handle.quotes.invoked(),
+                        case.stand_in().calls().len(),
+                        spend_of(&case.rig, case.scope),
+                    )
+                };
+                let before = seen();
+                let (caller, destination) = (handle.records(), &handle.worker.destination);
+                let too_large = KernelError::TooLarge;
+                assert_refused(case.rig.observer(), caller, destination, too_large, || {
+                    handle.call(case, lease, &appends[2])
+                });
+                let rule =
+                    "mints no id, puts no blob, asks no quote, sends nothing and holds nothing";
+                assert_eq!(
+                    seen(),
+                    before,
+                    "{leg}, one scope past the deepest: the turn {rule}"
+                );
+                assert_eq!(case.entry(TraceLabel::Input, position), None, "{leg}");
+                assert_eq!(case.stand_in().calls().len(), sent, "{leg}");
             }
         }
     }

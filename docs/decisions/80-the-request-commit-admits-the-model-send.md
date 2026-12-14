@@ -14,3 +14,11 @@ send. Replacement or revocation before that commit prevents admission; replaceme
 after it does not recall the admitted send. Rebuilding and verifying the recorded prompt can
 still prevent that send. These guards use the existing commits, so a completed turn takes five
 commits. Settlement remains independent of the lease so an admitted turn can account for its cost.
+
+**The chain's depth.** A turn's largest commit is the input commit: the fence, the task's check, one check
+for each scope of the chain, at most five absence checks (the previous position's output and the four siblings
+of its own position) and the put. Right behind the snapshot and ahead of the quote, `model_call` compares that
+worst case with the store's `TRANSACTION_BOUND` of 64 and answers `TooLarge` where it would pass the bound, with
+nothing quoted, minted, reserved or written. A chain of 56 scopes is the deepest that takes a model turn. The
+comparison uses the worst case whatever the run's history holds, so a run's first turn and a turn behind a
+fault get the same answer. `begin_run` makes no such commit and stores a checkpoint under a deeper chain.

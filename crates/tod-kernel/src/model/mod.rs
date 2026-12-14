@@ -3,7 +3,7 @@
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelRequest};
-use tod_core::ports::record_store::{Expect, Transaction};
+use tod_core::ports::record_store::{Expect, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
     ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Key, PayloadRef, RunId, ScopeId,
     Task, TraceEntry, TraceId,
@@ -16,6 +16,10 @@ use crate::trace::{Written, kind_only, stored_hash};
 use crate::{DenialKind, Kernel, KernelError};
 
 const NOTHING: Cost = Cost::from_billionths(0);
+
+/// The most entries an input commit adds to its admission: the absence checks of the previous position's
+/// output and of the four siblings at its own position, and the put.
+const INPUT_ROOM: usize = 6;
 
 struct History {
     position: u64,
@@ -178,6 +182,9 @@ impl Kernel {
     ) -> Result<ModelOutcome, KernelError> {
         let (task, version) = self.running(lease)?;
         let admission = self.reads_own(&task, version)?;
+        if admission.len() + INPUT_ROOM > TRANSACTION_BOUND {
+            return Err(KernelError::TooLarge);
+        }
         let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
         let Some(checkpoint) = self.run_entry(id, &task, run, TraceLabel::Checkpoint)? else {
             return Err(KernelError::NotFound(Key::TraceEntry(id)));
