@@ -119,7 +119,7 @@ pub enum DenialKind {
 #[non_exhaustive]
 pub enum CheckStage {
     /// Each operation of the task, and the stored operation of each effect the finishing step names, loaded by
-    /// its derived id, is `Confirmed`.
+    /// its derived id, is `Confirmed` and stands in the task's compartment.
     Evidence,
     /// A task that serves the goal passes. For a task that serves a finding, the scope chain resolves, and each
     /// owner `judges` link to the finding whose compartment every scope of the chain can read holds exactly one
@@ -387,12 +387,12 @@ mod tests {
     };
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
-        CompartmentId, FencingToken, IntakeFailure, Key, Position, ScopeId, SourceCursor, SourceId,
-        Statement, TaskId, Timestamp, WorkerId,
+        CompartmentId, ContentHash, FencingToken, IntakeFailure, Key, Position, ScopeId, Serves,
+        SourceCursor, SourceId, Statement, Task, TaskId, Timestamp, WorkerId,
     };
     use tod_core::verbs::{ChangeRequest, Lease, Question, ToolRequest};
 
-    use super::{Kernel, KernelError};
+    use super::{DenialKind, Kernel, KernelError};
 
     struct Armed {
         error: PortError,
@@ -523,7 +523,8 @@ mod tests {
         let kernel = kernel_over(&ports, at);
         let task = TaskId::mint(at, 2).expect("a time inside the 48-bit range");
         let lease = Lease::new(task, FencingToken::INITIAL, at);
-        let target = Key::Scope(ScopeId::mint(at, 3).expect("a time inside the 48-bit range"));
+        let scope = ScopeId::mint(at, 3).expect("a time inside the 48-bit range");
+        let target = Key::Scope(scope);
         let request = ChangeRequest::new(target.clone(), b"widen the scope".to_vec());
         assert_eq!(
             (&request.target, &request.payload[..]),
@@ -534,5 +535,40 @@ mod tests {
             Err(KernelError::NotFound(Key::Task(task)))
         );
         assert_store_empty(&ports);
+
+        let home = CompartmentId::of(scope);
+        let stored = Task::new(task, Serves::Goal, scope, home, at);
+        let store = ports.record_store();
+        let put = Transaction::new().put(Record::Task(stored), Expect::Absent);
+        assert_eq!(store.commit(put), Ok(()));
+        let lease = kernel.claim(task).expect("a stored pending task");
+        assert!(
+            store.now().is_ok_and(|now| now <= lease.expires_at),
+            "the claim's lease is live"
+        );
+        let held = || {
+            (
+                RecordKind::ALL.map(|kind| store.scan(kind)),
+                store.commits(),
+            )
+        };
+        let before = held();
+        let request = ChangeRequest::new(target, b"widen the scope".to_vec());
+        assert_eq!(
+            kernel.propose_change(&lease, request),
+            Err(KernelError::Denied(DenialKind::Oversight)),
+            "a stored task under a live lease meets the proposal's refusal"
+        );
+        assert_eq!(
+            held(),
+            before,
+            "the refusal leaves each row at its version and commits nothing"
+        );
+        let payload = ContentHash::of(b"widen the scope");
+        assert_eq!(
+            ports.ports().blob_store.get(home, &payload),
+            Ok(None),
+            "the refused payload is absent from the task's compartment"
+        );
     }
 }

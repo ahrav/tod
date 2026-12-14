@@ -280,9 +280,8 @@ pub(super) mod fixture {
 
     pub fn operation_id(task: u128, to: &str) -> OperationId {
         let kind = EffectKind::new("comment").expect("a valid label");
-        let compartment = CompartmentId::of(scope());
         OperationId::derive(
-            compartment,
+            compartment(),
             task_id(task),
             Serves::Goal,
             &kind,
@@ -537,7 +536,7 @@ pub(super) mod fixture {
     }
 
     fn compartment() -> CompartmentId {
-        CompartmentId::of(scope())
+        CompartmentId::of(ScopeId::mint(IDS_AT, 8).expect(IN_RANGE))
     }
 }
 

@@ -120,7 +120,7 @@ pub fn owner_file(path: &Path, bytes: &[u8]) {
     file.sync_all().expect("sync the fixture's file");
 }
 
-/// A new directory for the case and seed under `CARGO_TARGET_TMPDIR`. commentlint: allow(JUDGE)
+/// A new directory for the case and seed under `CARGO_TARGET_TMPDIR`.
 pub fn case_dir(case: &str, seed: u64) -> Scratch {
     Scratch::new(
         Path::new(env!("CARGO_TARGET_TMPDIR")),
@@ -188,7 +188,7 @@ pub struct Child {
 }
 
 impl Child {
-    /// The child's role, its seed and the case directory stand on its own command. commentlint: allow(JUDGE)
+    /// The child's role, its seed and the case directory stand on its own command.
     pub fn spawn(test: &str, role: &str, seed: u64, dir: &Path) -> Self {
         let exe = std::env::current_exe().expect("the test binary's path");
         let mut process = Command::new(exe)
@@ -320,8 +320,8 @@ impl Child {
     }
 }
 
-/// A parent that fails between a child's start and its kill still ends the child, waiting at most `DEADLINE` commentlint: allow(JUDGE)
-/// for it to end. commentlint: allow(JUDGE)
+/// A parent that fails between a child's start and its kill still ends the child, waiting at most `DEADLINE`
+/// for it to end.
 impl Drop for Child {
     fn drop(&mut self) {
         if let Ok(None) = self.process.try_wait() {
