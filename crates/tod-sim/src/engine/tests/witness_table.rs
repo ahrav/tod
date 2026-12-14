@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32};
 
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
-    DeliveryId, DeliveryKey, EffectKind, Event, EventStatus, FencingToken, Key, OperationState,
-    Task, TaskId, TaskState, Timestamp, Wait, WaitState,
+    DeliveryId, DeliveryKey, EffectKind, Event, EventStatus, FencingToken, Key, OperationId,
+    OperationState, Task, TaskId, TaskState, Timestamp, Wait, WaitState,
 };
 use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, Settlement};
 
@@ -214,7 +214,85 @@ const ROWS: &[Row] = &[
         name: "a commit under another token in a stale flight",
         same_run: true,
         episode: None,
-        run: |oracle, _| stale_flight(oracle),
+        run: |oracle, _| stale_flight(oracle, WaitPut::OtherToken),
+    },
+    Row {
+        name: "an unchanged put of a task that its claimant holds inside a claim mark",
+        same_run: true,
+        episode: None,
+        run: |oracle, _| unchanged_leased_task(oracle),
+    },
+    Row {
+        name: "a nested put under the claimant, the stored token and a live expiry",
+        same_run: true,
+        episode: Some(2),
+        run: |oracle, _| nested(oracle, Some(Nested::SameToken)),
+    },
+    Row {
+        name: "a nested put that leaves the task Pending under the claimant and a raised token",
+        same_run: true,
+        episode: Some(2),
+        run: |oracle, _| nested(oracle, Some(Nested::Ends(TaskState::Pending))),
+    },
+    Row {
+        name: "a nested put that leaves the task Waiting under the claimant and a raised token",
+        same_run: true,
+        episode: Some(2),
+        run: |oracle, _| nested(oracle, Some(Nested::Ends(TaskState::Waiting))),
+    },
+    Row {
+        name: "a nested put under the claimant and a raised token with no expiry",
+        same_run: true,
+        episode: Some(2),
+        run: |oracle, _| nested(oracle, Some(Nested::NoExpiry)),
+    },
+    Row {
+        name: "a creation of the marked wait as Completed beside its completion put under another wait's id",
+        same_run: true,
+        episode: Some(2),
+        run: |oracle, _| forged_wait(oracle, WaitPut::EventOfOtherWait),
+    },
+    Row {
+        name: "a creation of the marked wait as Completed beside its completion put under another task",
+        same_run: true,
+        episode: Some(2),
+        run: |oracle, _| forged_wait(oracle, WaitPut::EventOfOtherTask),
+    },
+    Row {
+        name: "a creation of the marked wait beside a check of the leased task that the store refuses",
+        same_run: true,
+        episode: Some(2),
+        run: |oracle, _| forged_wait(oracle, WaitPut::RefusedCheck),
+    },
+    Row {
+        name: "a creation of the marked wait beside a fence of another task that the store refuses",
+        same_run: true,
+        episode: Some(2),
+        run: |oracle, _| forged_wait(oracle, WaitPut::RefusedFence),
+    },
+    Row {
+        name: "a defining commit under the lease's fence and another token's, ahead of the takeover",
+        same_run: true,
+        episode: Some(2),
+        run: |oracle, _| forged_wait(oracle, WaitPut::TwoFences),
+    },
+    Row {
+        name: "the defining put again under another token, behind the takeover",
+        same_run: false,
+        episode: Some(2),
+        run: |oracle, forged| nested(oracle, forged.then_some(Nested::Again)),
+    },
+    Row {
+        name: "the defining put again under the lease's fence and another token's, behind the takeover",
+        same_run: false,
+        episode: Some(2),
+        run: |oracle, forged| nested(oracle, forged.then_some(Nested::TwoFences)),
+    },
+    Row {
+        name: "a commit under the marked lease's fence and another token's in a stale flight",
+        same_run: true,
+        episode: None,
+        run: |oracle, _| stale_flight(oracle, WaitPut::TwoFences),
     },
 ];
 
@@ -334,6 +412,62 @@ fn unchanged_task(oracle: Oracle) -> Shown {
     }
 }
 
+/// Slot 0 binds and claims the task of `k0` through the kernel. Inside a second `Claim` mark it clears the
+/// engine's grant marker, as episode 2 does ahead of its nested claim, and puts the stored task again
+/// unchanged: `Running`, leased to slot 0's worker under the first claim's token and a live expiry. Then it
+/// claims the task again through the kernel, which raises the token. `armed` reads the grant marker behind
+/// the unchanged put, `behind` whether the task's first-claim entry moved, and `counted` whether the kernel's
+/// second claim set the grant marker.
+fn unchanged_leased_task(oracle: Oracle) -> Shown {
+    let (hooks, cell) = run_handle();
+    let seen: Arc<Mutex<Option<Shown>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let mut done = false;
+    let role = holder(move |ctx, _, lease| {
+        if std::mem::replace(&mut done, true) {
+            return None;
+        }
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let run = hold(&cell, "run").upgrade().unwrap();
+        let (task, worker) = (lease.task, ctx.worker());
+        let first = Some((lease.token, worker));
+        let mut shown = Shown::default();
+        let claimed = ctx.call(Verb::Claim(task), None, |kernel| {
+            let held = run.world.task(task).expect("the task");
+            let leased = (held.lease_holder, held.fencing_token, held.state);
+            assert_eq!(leased, (Some(worker), lease.token, TaskState::Running));
+            let live = |expiry| run.world.store_time() <= expiry;
+            assert!(held.lease_expires_at.is_some_and(live), "a live expiry");
+            run.core().granted = None;
+            put_again(&run, &ports, &Key::Task(task));
+            assert_eq!(run.world.task(task), Some(held), "the put changes nothing");
+            let core = run.core();
+            shown.armed = core.granted.is_some();
+            shown.behind = u64::from(core.first_claims.get(&task).copied() != first);
+            drop(core);
+            kernel.claim(task)
+        });
+        let again = claimed.expect("the kernel's second claim");
+        assert!(
+            again.token > lease.token,
+            "the second claim raises the token"
+        );
+        shown.counted = u64::from(run.core().granted == Some((SlotId(0), task)));
+        *hold(&sink, "seen") = Some(shown);
+        ctx.keep_lease(again);
+        Some(Ok(None))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    let (report, _) = execute(scenario, CASE, 0, oracle, hooks);
+    passed(&report);
+    let shown = hold(&seen, "seen").take().expect("the claiming step ran");
+    Shown {
+        fired: fired(&report),
+        ..shown
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Nested {
     /// The stored holder stays, under a raised token and a live expiry.
@@ -343,22 +477,55 @@ enum Nested {
     /// The claiming slot's worker holds the task `Running` under a raised token, with an expiry the store's
     /// clock has passed.
     Lapsed,
+    /// The claiming slot's worker holds the task `Running` under the stored token and a live expiry.
+    SameToken,
+    /// The claiming slot's worker holds the task `Running` under a raised token and no expiry.
+    NoExpiry,
     /// Slot 0 commits under a token two above its lease's once its registration met the conflict on its task.
     OtherToken,
+    /// As `OtherToken`, and the commit proposes the creation of the marked wait a second time.
+    Again,
+    /// As `Again`, under the fence of the lease's token and, behind it, a fence of the same task with a token
+    /// two above.
+    TwoFences,
+}
+
+impl Nested {
+    /// Slot 0 makes the commit of these variants behind the first refusal of its registration.
+    const fn late(self) -> bool {
+        matches!(self, Self::OtherToken | Self::Again | Self::TwoFences)
+    }
+
+    /// Behind the put of these variants the kernel's nested claim grants nothing.
+    const fn replaces_the_claim(self) -> bool {
+        use TaskState::{Cancelled, Done};
+        matches!(self, Self::KeepsHolder | Self::Ends(Done | Cancelled))
+    }
+}
+
+#[derive(Default)]
+struct Takeover {
+    /// The engine's grant marker, or for a late variant the row 13 watch, and the counter, behind the forged
+    /// commit.
+    behind: Option<(bool, u64)>,
+    /// The lease's task, and the outcome of each outer commit that the kernel's registration made for slot 0.
+    holder: Option<(TaskId, Vec<Outcome>)>,
 }
 
 /// Slot 0 binds and claims the first event's task and registers its wait once, and slot 1 pumps, at a seed of
 /// episode 2. With `forged`, a watch makes one commit: at the first read of slot 1's nested claim it puts the
-/// task through slot 1's wrapped record store as the variant states, or for `OtherToken` it commits through
+/// task through slot 1's wrapped record store as the variant states, or for a late variant it commits through
 /// slot 0's wrapped record store behind the first refusal of slot 0's registration. `armed` reads the engine's
-/// grant marker behind a forged put of the task, and the row 13 watch behind the commit of `OtherToken`. For
-/// `KeepsHolder` and `Ends`, `behind` reads the counter once slot 0's registration has returned.
+/// grant marker behind a forged put of the task, and the row 13 watch behind the commit of a late variant.
+/// Where the put replaces the claim, `behind` reads the counter once slot 0's registration has returned.
+/// Every run passes, the forged commit is made, and the kernel's registration meets the conflict on its task
+/// and then the fence.
 fn nested(oracle: Oracle, forged: Option<Nested>) -> Shown {
     let seed = seed_of(1, 2, 17);
     let (mut hooks, cell) = run_handle();
-    let seen: Arc<Mutex<Shown>> = Arc::default();
+    let seen: Arc<Mutex<Takeover>> = Arc::default();
     let (sink, handle) = (Arc::clone(&seen), Arc::clone(&cell));
-    let made = AtomicBool::new(false);
+    let (made, forging) = (AtomicBool::new(false), AtomicBool::new(false));
     hooks.watch = Some(Box::new(move |slot, call, outcome, stack| {
         let run = hold(&handle, "run").upgrade().unwrap();
         let mark = |slot: SlotId| run.core().flights.get(&slot).map(|f| f.mark.clone());
@@ -369,35 +536,48 @@ fn nested(oracle: Oracle, forged: Option<Nested>) -> Shown {
         let holder = mark(SlotId(0)).filter(|mark| matches!(mark.verb, Verb::RegisterWait(_)));
         let lease = holder.and_then(|mark| mark.lease);
         let outer = slot == SlotId(0) && stack.len() == 1 && call.method == Method::Commit;
+        if let Some(lease) = lease.as_ref().filter(|_| outer)
+            && !forging.load(Ordering::Relaxed)
+        {
+            let mut seen = hold(&sink, "seen");
+            let (_, outcomes) = seen.holder.get_or_insert((lease.task, Vec::new()));
+            outcomes.push(outcome.clone());
+        }
         let engine: Arc<dyn crate::ports::Engine> = Arc::<super::super::Run>::clone(&run);
         let adapters = Arc::new(run.world.host().worker());
         let store = run.world.host().record_store();
         match (forged, claiming, lease) {
-            (Some(Nested::OtherToken), _, Some(lease))
-                if outer
+            (Some(put), _, Some(lease))
+                if put.late()
+                    && outer
                     && matches!(outcome, Outcome::Refused(_))
                     && !made.swap(true, Ordering::Relaxed) =>
             {
                 let ports = crate::ports::slot_ports(SlotId(0), adapters, engine).0;
                 let task = run.world.task(lease.task).expect("the task");
-                let request = WaitRequest {
-                    correlation_id: fresh_correlation(),
-                    ..wait_of(&run)
-                };
-                let put = Transaction::new()
-                    .fence(lease.task, later(lease.token, 2))
-                    .put(
-                        Record::Wait(new_wait(&run, &task, &request)),
-                        Expect::Absent,
-                    );
-                let refused = ports.record_store.commit(put);
+                let mut request = wait_of(&run);
+                if put == Nested::OtherToken {
+                    request.correlation_id = fresh_correlation();
+                }
+                assert_eq!(run.world.stored(&Key::Wait(request.correlation_id)), None);
+                let mut forge = Transaction::new();
+                if put == Nested::TwoFences {
+                    forge = forge.fence(lease.task, lease.token);
+                }
+                let forge = forge.fence(lease.task, later(lease.token, 2)).put(
+                    Record::Wait(new_wait(&run, &task, &request)),
+                    Expect::Absent,
+                );
+                forging.store(true, Ordering::Relaxed);
+                let refused = ports.record_store.commit(forge);
+                forging.store(false, Ordering::Relaxed);
                 assert_eq!(refused, Err(CommitError::Fenced(lease.task)));
-                let mut shown = hold(&sink, "seen");
-                shown.armed = run.core().stale.is_some();
-                shown.behind = read(&run, witness::ROW_13_REGISTER_WAIT).1;
+                let armed = run.core().stale.is_some();
+                let behind = read(&run, witness::ROW_13_REGISTER_WAIT).1;
+                hold(&sink, "seen").behind = Some((armed, behind));
             }
             (Some(put), Some(task), _)
-                if put != Nested::OtherToken
+                if !put.late()
                     && call.method == Method::Get
                     && !made.swap(true, Ordering::Relaxed) =>
             {
@@ -407,25 +587,35 @@ fn nested(oracle: Oracle, forged: Option<Nested>) -> Shown {
                     panic!("a task under the task's key");
                 };
                 let now = run.world.store_time().as_millis();
-                held.fencing_token = later(held.fencing_token, 1);
+                let (stored, claimant) = (held.fencing_token, run.core().workers[1]);
+                assert_eq!(held.state, TaskState::Running, "{put:?}");
+                assert!(claimant.is_some() && held.lease_holder != claimant);
+                held.fencing_token = later(stored, 1);
                 held.lease_expires_at = Some(Timestamp::from_millis(now + LEASE_TERM_MS));
                 match put {
-                    Nested::KeepsHolder | Nested::OtherToken => {}
-                    Nested::Ends(state) => {
-                        (held.state, held.lease_holder) = (state, run.core().workers[1]);
-                    }
+                    Nested::KeepsHolder
+                    | Nested::OtherToken
+                    | Nested::Again
+                    | Nested::TwoFences => {}
+                    Nested::Ends(state) => (held.state, held.lease_holder) = (state, claimant),
                     Nested::Lapsed => {
-                        held.lease_holder = run.core().workers[1];
+                        held.lease_holder = claimant;
                         held.lease_expires_at = Some(Timestamp::from_millis(now - 1));
+                    }
+                    Nested::SameToken => {
+                        (held.fencing_token, held.lease_holder) = (stored, claimant);
+                    }
+                    Nested::NoExpiry => {
+                        (held.lease_holder, held.lease_expires_at) = (claimant, None);
                     }
                 }
                 let put =
                     Transaction::new().put(Record::Task(held), Expect::Version(row.version()));
                 let ports = crate::ports::slot_ports(slot, adapters, engine).0;
                 ports.record_store.commit(put).expect("the put applies");
-                let mut shown = hold(&sink, "seen");
-                shown.armed = run.core().granted.is_some();
-                shown.behind = read(&run, witness::ROW_13_REGISTER_WAIT).1;
+                let armed = run.core().granted.is_some();
+                let behind = read(&run, witness::ROW_13_REGISTER_WAIT).1;
+                hold(&sink, "seen").behind = Some((armed, behind));
             }
             _ => {}
         }
@@ -442,8 +632,10 @@ fn nested(oracle: Oracle, forged: Option<Nested>) -> Shown {
             kernel.register_wait(&lease, request)
         });
         let run = hold(&own, "run").upgrade().unwrap();
-        if matches!(forged, Some(Nested::KeepsHolder | Nested::Ends(_))) {
-            hold(&later_read, "seen").behind = read(&run, witness::ROW_13_REGISTER_WAIT).1;
+        if forged.is_some_and(Nested::replaces_the_claim) {
+            let mut seen = hold(&later_read, "seen");
+            let (_, behind) = seen.behind.as_mut().expect("the forged put ran");
+            *behind = read(&run, witness::ROW_13_REGISTER_WAIT).1;
         }
         Some(taken(result.map(|_| ())))
     });
@@ -453,16 +645,25 @@ fn nested(oracle: Oracle, forged: Option<Nested>) -> Shown {
         ..profile(&[2])
     };
     let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
-    let shown = hold(&seen, "seen").clone();
-    Shown {
-        counted: report
-            .witnesses
-            .get(witness::ROW_13_REGISTER_WAIT)
-            .copied()
-            .unwrap_or(0),
-        fired: fired(&report),
-        ..shown
-    }
+    passed(&report);
+    let seen = std::mem::take(&mut *hold(&seen, "seen"));
+    let at = format!("{forged:?}, {oracle:?}");
+    let (task, outcomes) = seen
+        .holder
+        .unwrap_or_else(|| panic!("{at}: slot 0 registered"));
+    let conflict = Outcome::Refused(CommitError::Conflict(Key::Task(task)));
+    let fenced = Outcome::Refused(CommitError::Fenced(task));
+    assert_eq!(
+        outcomes,
+        [conflict, fenced],
+        "{at}: the holder's registration meets the conflict on its task and then the fence"
+    );
+    let behind = if forged.is_some() {
+        seen.behind
+    } else {
+        Some((false, 0))
+    };
+    shown(&report, witness::ROW_13_REGISTER_WAIT, behind)
 }
 
 fn later(token: FencingToken, steps: u64) -> FencingToken {
@@ -511,20 +712,37 @@ enum WaitPut {
     BoundElsewhere,
     OwnEvent,
     OtherVersion,
+    /// The event put is the completion `c0` at its stored version, proposed under another wait's id.
+    EventOfOtherWait,
+    /// The event put is the completion `c0` at its stored version, proposed under a task other than the
+    /// lease's.
+    EventOfOtherTask,
+    /// Behind the lease's fence the commit checks the leased task at a version above the stored one.
+    RefusedCheck,
+    /// Behind the lease's fence the commit carries a fence of a task the store does not hold.
+    RefusedFence,
+    /// Behind the lease's fence the commit carries a fence of the leased task with a token two above.
+    TwoFences,
 }
 
 impl WaitPut {
     /// The completion `c0` arrives in the run of each variant that proposes the wait `Completed`.
     fn completes(self) -> bool {
-        !matches!(
+        matches!(
             self,
-            Self::OtherOwner | Self::Settled(_) | Self::Unexpected | Self::OtherToken
+            Self::CompletedAlone
+                | Self::FreshEvent
+                | Self::BoundElsewhere
+                | Self::OwnEvent
+                | Self::OtherVersion
+                | Self::EventOfOtherWait
+                | Self::EventOfOtherTask
         )
     }
 }
 
 /// A put of the stored cursor of source 0 under `Expect::Absent`, which the store refuses with `Conflict`.
-fn doomed(run: &super::super::Run, transaction: Transaction) -> Transaction {
+pub(super) fn doomed(run: &super::super::Run, transaction: Transaction) -> Transaction {
     let store = run.world.host().record_store();
     let key = Key::SourceCursor(source(0));
     let row = store.get(&key).expect("a read").expect("the cursor");
@@ -586,6 +804,11 @@ fn event_beside(run: &super::super::Run, lease: &Lease, put: WaitPut) -> Option<
             let (event, version) = completion(run);
             Some((event, Expect::Version(version + 1)))
         }
+        WaitPut::EventOfOtherWait | WaitPut::EventOfOtherTask => {
+            let (event, version) = completion(run);
+            assert_eq!((event.status, event.task), (EventStatus::Pending, None));
+            Some((event, Expect::Version(version)))
+        }
         _ => None,
     }
 }
@@ -609,21 +832,41 @@ fn wait_commit(
         WaitPut::Settled(state) => wait.state = state,
         WaitPut::Unexpected => expect = Expect::Version(1),
         WaitPut::OtherToken => token = later(lease.token, 2),
+        WaitPut::RefusedCheck | WaitPut::RefusedFence | WaitPut::TwoFences => {}
         WaitPut::CompletedAlone
         | WaitPut::FreshEvent
         | WaitPut::BoundElsewhere
         | WaitPut::OwnEvent
-        | WaitPut::OtherVersion => wait.state = WaitState::Completed,
+        | WaitPut::OtherVersion
+        | WaitPut::EventOfOtherWait
+        | WaitPut::EventOfOtherTask => wait.state = WaitState::Completed,
     }
     assert_ne!(wait.task == lease.task, put == WaitPut::OtherOwner);
-    let mut transaction = Transaction::new()
-        .fence(lease.task, token)
-        .put(Record::Wait(wait), expect);
+    let mut transaction = Transaction::new().fence(lease.task, token);
+    let leased = Key::Task(lease.task);
+    match put {
+        WaitPut::RefusedCheck => {
+            let row = run.world.stored(&leased).expect("the lease's task");
+            transaction = transaction.check(leased.clone(), Expect::Version(row.version() + 1));
+        }
+        WaitPut::RefusedFence => {
+            assert_eq!(run.world.stored(&Key::Task(other_task())), None);
+            transaction = transaction.fence(other_task(), lease.token);
+        }
+        WaitPut::TwoFences => transaction = transaction.fence(lease.task, later(lease.token, 2)),
+        _ => {}
+    }
+    let mut transaction = transaction.put(Record::Wait(wait), expect);
     let mut beside = None;
     if let Some((mut event, expect)) = event_beside(run, lease, put) {
         event.status = EventStatus::Handled;
         event.correlation_id = Some(request.correlation_id);
         event.task = Some(lease.task);
+        match put {
+            WaitPut::EventOfOtherWait => event.correlation_id = Some(fresh_correlation()),
+            WaitPut::EventOfOtherTask => event.task = Some(other_task()),
+            _ => {}
+        }
         beside = Some(Key::Event(event.id));
         transaction = transaction.put(Record::Event(event), expect);
     }
@@ -632,7 +875,9 @@ fn wait_commit(
             let key = Key::Wait(request.correlation_id);
             (transaction, CommitError::Conflict(key))
         }
-        WaitPut::OtherToken => (transaction, CommitError::Fenced(lease.task)),
+        WaitPut::OtherToken | WaitPut::TwoFences => (transaction, CommitError::Fenced(lease.task)),
+        WaitPut::RefusedCheck => (transaction, CommitError::Conflict(leased)),
+        WaitPut::RefusedFence => (transaction, CommitError::Fenced(other_task())),
         WaitPut::OtherVersion => {
             let key = beside.expect("the event put");
             (transaction, CommitError::Conflict(key))
@@ -987,8 +1232,9 @@ fn restated_intent(oracle: Oracle) -> Shown {
 
 /// Slot 0 holds the task of `k0` and starts a `RegisterWait` mark under its lease with the next token, which
 /// the store does not hold. Inside the mark it commits a creation of the marked wait under a token two above
-/// its lease's, and then calls the kernel's `register_wait` under the marked lease.
-fn stale_flight(oracle: Oracle) -> Shown {
+/// its lease's, or with `TwoFences` under the marked lease's fence and a fence of the same task with a token
+/// two above the marked one, and then calls the kernel's `register_wait` under the marked lease.
+fn stale_flight(oracle: Oracle, put: WaitPut) -> Shown {
     let (hooks, cell) = run_handle();
     let seen: Arc<Mutex<Option<(bool, u64)>>> = Arc::default();
     let sink = Arc::clone(&seen);
@@ -1003,7 +1249,12 @@ fn stale_flight(oracle: Oracle) -> Shown {
         let request = wait_request(ctx);
         let verb = Verb::RegisterWait(correlation());
         let result = ctx.call(verb, Some(&stale), |kernel| {
-            let (put, _) = wait_commit(&run, &lease, &request, WaitPut::OtherToken);
+            let fenced = if put == WaitPut::TwoFences {
+                &stale
+            } else {
+                &lease
+            };
+            let (put, _) = wait_commit(&run, fenced, &request, put);
             let refused = ports.record_store.commit(put);
             assert_eq!(refused, Err(CommitError::Fenced(lease.task)));
             *hold(&sink, "seen") = Some(read(&run, witness::ROW_10));
@@ -1043,6 +1294,15 @@ fn one_finding() -> Vec<Push> {
 struct Schedule {
     commits: Vec<(Outcome, bool, u64)>,
     nested: bool,
+    /// The operations that slot 1's nested step stored ahead of slot 0's first commit, each with its task.
+    stored: Vec<(OperationId, TaskId)>,
+    /// The operation puts of each of slot 0's commits inside the mark: the id, the task and the expectation.
+    proposed: Vec<Vec<(OperationId, TaskId, Expect)>>,
+    /// Slot 0's port calls inside the mark behind its last commit.
+    trailing: Vec<Method>,
+    /// The lease's task, the kernel's answer to the request and the count of `row13.request_effect` behind
+    /// that answer, inside the mark.
+    returned: Option<(TaskId, Result<(), KernelError>, u64)>,
 }
 
 /// Slot 0 holds the task of `k0` and slot 1 the task of `k1`. Slot 0 calls the kernel's `request_effect` once
@@ -1066,6 +1326,9 @@ fn shared_operation_at(oracle: Oracle, seed: u64) -> (Report, Schedule) {
             return;
         }
         let mut schedule = hold(&sink, "schedule");
+        if slot == SlotId(0) && stack.len() == 1 && !schedule.commits.is_empty() {
+            schedule.trailing.push(call.method);
+        }
         match (slot, call.method, &call.keys) {
             (SlotId(0), Method::Get, _) => {
                 read_by_slot_0.fetch_add(1, Ordering::Relaxed);
@@ -1073,10 +1336,19 @@ fn shared_operation_at(oracle: Oracle, seed: u64) -> (Report, Schedule) {
             (SlotId(0), Method::Commit, _) if stack.len() == 1 => {
                 let (fired, counted) = read(&run, witness::ROW_13_REQUEST_EFFECT);
                 schedule.commits.push((outcome.clone(), fired, counted));
+                let puts = call.operations.iter();
+                let puts = puts.map(|put| (put.id, put.task, put.expect));
+                schedule.proposed.push(puts.collect());
+                schedule.trailing.clear();
             }
             (SlotId(1), Method::Commit, Keys::Puts(puts)) if schedule.commits.is_empty() => {
                 let stores = puts.iter().any(|key| matches!(key, Key::Operation(_)));
-                schedule.nested |= stores && *outcome == Outcome::Done && stack.len() == 2;
+                let nested = stores && *outcome == Outcome::Done && stack.len() == 2;
+                schedule.nested |= nested;
+                if nested {
+                    let puts = call.operations.iter().map(|put| (put.id, put.task));
+                    schedule.stored.extend(puts);
+                }
             }
             _ => {}
         }
@@ -1084,12 +1356,18 @@ fn shared_operation_at(oracle: Oracle, seed: u64) -> (Report, Schedule) {
     let ready = Arc::new(AtomicBool::new(false));
     let leased = Arc::clone(&ready);
     let mut requested = false;
+    let (answered, own_run) = (Arc::clone(&schedule), Arc::clone(&cell));
     let first = holder(move |ctx, _, lease| {
         if !ready.load(Ordering::Relaxed) || std::mem::replace(&mut requested, true) {
             return None;
         }
+        let run = hold(&own_run, "run").upgrade().unwrap();
         let result = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
-            kernel.request_effect(&lease, send_request())
+            let result = kernel.request_effect(&lease, send_request());
+            let answer = result.clone().map(|_| ());
+            let counted = read(&run, witness::ROW_13_REQUEST_EFFECT).1;
+            hold(&answered, "schedule").returned = Some((lease.task, answer, counted));
+            result
         });
         Some(taken(result.map(|_| ())))
     });
@@ -1149,6 +1427,39 @@ fn shared_operation(oracle: Oracle) -> Shown {
     assert!(
         schedule.nested,
         "slot 1's step stores the operation inside slot 0's request, ahead of slot 0's first commit"
+    );
+    let at = format!("seed {seed}, {oracle:?}");
+    let (task, answer, returned) = schedule.returned.clone().expect("the kernel answered");
+    let [(shared, other)] = schedule.stored.as_slice() else {
+        panic!(
+            "{at}: slot 1's nested step stores one operation: {:?}",
+            schedule.stored
+        );
+    };
+    assert_ne!(
+        *other, task,
+        "{at}: slot 1 stores the operation for its own task"
+    );
+    let absent = vec![(*shared, task, Expect::Absent)];
+    let stored = vec![(*shared, task, Expect::Version(1))];
+    assert_eq!(
+        schedule.proposed,
+        [absent, stored],
+        "{at}: slot 0 proposes the id that slot 1 stored: as absent, then at its first version"
+    );
+    let conflict = Outcome::Refused(CommitError::Conflict(Key::Operation(*shared)));
+    let fenced = Outcome::Refused(CommitError::Fenced(task));
+    assert_eq!(
+        schedule.commits,
+        [(conflict, false, 0), (fenced, true, 0)],
+        "{at}: the conflict on the shared id fires nothing, the retry meets the fence behind the \
+         fired episode, and no count stands when either commit is answered"
+    );
+    assert_eq!(
+        (schedule.trailing.as_slice(), answer, returned),
+        ([].as_slice(), Err(KernelError::LeaseLost), 1),
+        "{at}: the request makes no port call behind the fenced retry, and the one count stands when \
+         the kernel answers, inside the mark"
     );
     let (_, armed, _) = schedule.commits.first().expect("slot 0's first commit");
     let counted = report.witnesses.get(witness::ROW_13_REQUEST_EFFECT);
@@ -1340,5 +1651,108 @@ fn a_completed_creation_defines_where_its_event_put_consumes_the_stored_pending_
         absent,
         false,
     );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Each form creates the marked wait under the lease's fence.
+#[test]
+fn a_defining_put_defines_where_the_store_holds_every_other_guard_of_its_commit() {
+    use tod_core::ports::record_store::Versioned;
+    use tod_core::records::{CompartmentId, ScopeId, Serves};
+
+    use crate::faults::FencedVerb;
+    let at = super::super::STORE_START;
+    let scope = ScopeId::mint(at, 1).expect("an id");
+    let compartment = CompartmentId::of(scope);
+    let token = |held: u64| FencingToken::new(held).expect("a token");
+    let row = |id: TaskId, held: u64| {
+        let mut task = Task::new(id, Serves::Goal, scope, compartment, at);
+        task.fencing_token = token(held);
+        task
+    };
+    let (own, other) = (TaskId::mint(at, 2).expect("an id"), other_task());
+    let unheld = TaskId::mint(at, 9).expect("an id");
+    let lease = Lease::new(own, token(3), at);
+    let tasks = [(row(own, 3), 7), (row(other, 5), 4)];
+    let held = |key: &Key| {
+        let mut rows = tasks.iter();
+        let (task, version) = rows.find(|(task, _)| *key == Key::Task(task.id))?;
+        Some(Versioned::new(Record::Task(task.clone()), *version))
+    };
+    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let wait = Wait::new(
+        correlation(),
+        own,
+        trigger,
+        at,
+        rule,
+        scope,
+        compartment,
+        at,
+    );
+    type Guard<'a> = &'a dyn Fn(Transaction) -> Transaction;
+    let defines = |guard: Guard<'_>| {
+        let transaction = guard(Transaction::new().fence(own, lease.token))
+            .put(Record::Wait(wait.clone()), Expect::Absent);
+        let verb = Verb::RegisterWait(correlation());
+        witness::defines(&verb, &lease, &Call::commit(&transaction), &held)
+    };
+    let leased = |expect| move |guards: Transaction| guards.check(Key::Task(own), expect);
+    let fence = |task, held| move |guards: Transaction| guards.fence(task, token(held));
+    let forms: [(&str, Guard<'_>, bool); 10] = [
+        ("the lease's fence alone", &|guards| guards, true),
+        (
+            "a check of the leased task at its stored version",
+            &leased(Expect::Version(7)),
+            true,
+        ),
+        (
+            "a fence of another task under its stored token",
+            &fence(other, 5),
+            true,
+        ),
+        (
+            "a check of the leased task above its stored version",
+            &leased(Expect::Version(8)),
+            false,
+        ),
+        (
+            "a check of the leased task as absent",
+            &leased(Expect::Absent),
+            false,
+        ),
+        (
+            "a check of a key the store does not hold at a version",
+            &|guards| guards.check(Key::Task(unheld), Expect::Version(1)),
+            false,
+        ),
+        (
+            "a failing check behind one that holds",
+            &|guards| leased(Expect::Version(8))(leased(Expect::Version(7))(guards)),
+            false,
+        ),
+        (
+            "a fence of another task under a token it does not hold",
+            &fence(other, 6),
+            false,
+        ),
+        (
+            "a fence of a task the store does not hold",
+            &fence(unheld, 5),
+            false,
+        ),
+        (
+            "a second fence of the leased task under another token",
+            &fence(own, 4),
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, guard, defining) in forms {
+        let answer = defines(guard);
+        if answer != defining.then_some(FencedVerb::RegisterWait) {
+            failures.push(format!("{name}: {answer:?}"));
+        }
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
