@@ -155,6 +155,11 @@ impl Hooked {
             .count()
     }
 
+    /// The key of each read through this handle, in the order of the reads.
+    pub fn gets(&self) -> Vec<Key> {
+        locked(&self.gets).clone()
+    }
+
     /// The result of each commit attempt through this handle, applied or refused, in order.
     pub fn commit_attempts(&self) -> Vec<Result<(), CommitError>> {
         locked(&self.commits).clone()

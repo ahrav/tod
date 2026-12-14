@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use tod_core::message::is_owner_bound;
 use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
 use tod_core::records::{
-    ClaimState, CompartmentId, CorrelationId, DestinationId, Key, Note, Scope, ScopeId, Task,
-    TaskId, TaskState,
+    ClaimState, CompartmentId, ContentHash, CorrelationId, DestinationId, Key, Note, Operation,
+    Scope, ScopeId, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{ChangeRequest, Lease, NOTE_CHAIN_DEPTH};
 
@@ -76,6 +77,13 @@ pub(crate) fn chain_reads(chain: &[(Scope, u64)], compartment: CompartmentId) ->
     chain
         .iter()
         .all(|(scope, _)| scope.authority.can_read(compartment))
+}
+
+pub(crate) fn run_view(mut operation: Operation) -> Operation {
+    if is_owner_bound(&operation.destination) {
+        operation.payload_hash = ContentHash::of(&[]);
+    }
+    operation
 }
 
 /// `true` for a claim with `untrusted_origin` set that is not `Verified` and stands in a scope other than
@@ -171,6 +179,9 @@ impl Kernel {
     /// meet a moved row or a conflict `read` returns `Contended`; any other failure of the put returns
     /// `Unavailable` and serves nothing.
     /// The fact commit conflicts if any judged scope's version differs from the version the pass read.
+    ///
+    /// For an operation to `owner`, the returned row's `payload_hash` is `ContentHash::of(&[])`, and the stored
+    /// row keeps its own.
     pub fn read(&self, actor: TaskId, key: &Key) -> Result<Record, KernelError> {
         let served = self.attempt(|| {
             let mut pass = Pass::default();
@@ -185,6 +196,10 @@ impl Kernel {
                 version,
                 chain,
             } = judged?;
+            let record = match record {
+                Record::Operation(operation) => Record::Operation(run_view(operation)),
+                record => record,
+            };
             let facts = (
                 task.exposed || pass.exposed,
                 task.read_private || pass.read_private,
