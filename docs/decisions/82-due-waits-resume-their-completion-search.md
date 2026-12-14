@@ -43,18 +43,32 @@ that cannot complete the wait, one bound to another task or one of another compa
 goes on from the saved position while that event's read fails, and the wait times out where the search finds no
 completion.
 
-The due walk offers the completion its search finds, with one exception: an event that the same take-in deferred. That
-event had its turn on its source page, so the walk makes no further offer of it on that pass, gives the wait no timeout
-and moves on; a later take-in searches again.
+The due walk offers the completion its search finds, with one exception: an event that the same take-in deferred. The
+walk makes no offer of that event on that pass, gives the wait no timeout and moves on; a later take-in searches again.
+A deferral marks a failed stand-alone bind and a failed settlement alike. An event whose settlement failed had its
+offer on its source page. An unbound event whose stand-alone bind failed had none: its source page offers a settlement
+only behind a bind that succeeds. `settle_event` binds such an event and settles the wait in one commit, so where the
+fault touches the stand-alone bind alone, the walk's offer could have completed the wait on that pass, and this rule
+withholds it. The event is bound and the wait settled on a later pass.
 
 Before, one event of the id whose point read failed on every pass, even one bound to another task, dropped the saved
 position on every second pass and withheld the timeout on every pass. A completion behind a full correlation page with
 no match was then never offered while the fault stood. And where the event whose settlement failed was itself the
 completion the search found, the walk offered it a second time on that pass.
 
-What this leaves: the search returns the first event in key order that could complete the wait. While the read or the
-settlement of that event fails on every pass, the wait stays `Open` and a completion that sorts behind it on a source
-the worker does not list is not offered; one that sorts ahead of it is found and offered.
+What this leaves: two limits of the take-in under a fault that persists on one event (findings C6 and C5 of the sixth
+review round on pull request 151). The decision panel ruled that the code stays and that both stand as stated limits.
+
+- C6: an eligible unbound event whose stand-alone bind failed `Contended` or `Unavailable` gets no settlement offer on
+  that pass. A later pass, where its bind succeeds, binds it and settles the wait.
+- C5: the search returns the first event in key order that could complete the wait. While that event is deferred on
+  every pass, the wait stays `Open`, and a completion that sorts behind it on a source the worker does not list is not
+  offered until the fault clears. One that sorts ahead of it is found and offered.
+
+Neither limit changes a stored row or offers a timeout: the wait stays `Open`, the event stays `Pending`, and the
+take-in counts nothing for them. Each state was measured on this code with its fault held for three take-ins and then
+lifted, the fault being a failed point read of the event or a contended bind: the first take-in behind the fault
+completed the wait by the deferred event and returned the parked task to `Pending`.
 
 The cases stand in `crates/tod-kernel/tests/worker_inbox.rs`. `a_failed_due_walk_keeps_the_observed_completion` saves a
 position behind a full page, makes an event of that page the completion, once its first row and once the row at the
@@ -67,7 +81,10 @@ source the worker lists, in two forms: the event is one of 64 pending events of 
 could complete the wait and sorts behind the completion. In both the completion stands behind the full page on a source
 the worker does not list, and the second take-in completes the wait by it with the fault standing.
 `an_unread_event_of_another_task_withholds_no_timeout` has one such event and no completion: the first take-in times the
-wait out. `a_deferred_id_is_offered_the_completion_its_search_finds` fails every point read of an event that could
+wait out. `an_unread_event_of_another_id_withholds_no_timeout` registers a second due wait of another id in the same
+compartment beside an unbound unread event of the first wait's id: the first take-in times the second wait out and
+leaves the first `Open`.
+`a_deferred_id_is_offered_the_completion_its_search_finds` fails every point read of an event that could
 complete the wait, unbound or bound to the wait's task. Three take-ins count nothing and leave the wait `Open`. The
 fourth finds an event that a peer binds to another task ahead of its offer: the offer is refused and the wait stays
 `Open`. A completion then arrives on a source the worker does not list and sorts ahead of the unread event, and the next
