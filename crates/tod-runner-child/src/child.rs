@@ -383,6 +383,14 @@ mod tests {
         );
     }
 
+    struct HeldClock(u32);
+
+    impl Drop for HeldClock {
+        fn drop(&mut self) {
+            super::set_clock(self.0, None);
+        }
+    }
+
     #[test]
     fn end_kills_a_child_alone_where_the_grace_expires() {
         let guard = Duration::from_secs(20);
@@ -393,6 +401,10 @@ mod tests {
             let (mut child, input, _output) =
                 Launch::new("/bin/sh").start().expect("the shell starts");
             let held = hold_input.then_some(input);
+            let clock = HeldClock(child.id());
+            if !hold_input {
+                super::set_clock(clock.0, Some(Instant::now()));
+            }
             let (done, result) = mpsc::channel();
             thread::spawn(move || {
                 let grace_end = Instant::now() + grace;
@@ -402,6 +414,7 @@ mod tests {
             let ((killed, outcome), mut child) = result
                 .recv_timeout(guard)
                 .expect("end returns inside the hang guard");
+            drop(clock);
             assert!(
                 matches!(outcome, Outcome::Reaped),
                 "end collects the child inside its deadline"
