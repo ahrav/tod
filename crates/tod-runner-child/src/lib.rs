@@ -17,7 +17,7 @@
 //! ```compile_fail
 //! let _ = tod_runner_child::MAX_GRACE;
 //! ```
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod child;
 mod pump;
@@ -28,6 +28,8 @@ mod roles;
 #[cfg(test)]
 #[path = "../tests/support/silence.rs"]
 mod silence;
+#[allow(unsafe_code)]
+mod status;
 pub mod wire;
 
 use std::collections::BTreeMap;
@@ -224,7 +226,7 @@ mod tests {
     }
 
     fn standing(pid: u32) -> bool {
-        !roles::gone(pid) && !child::exited(pid)
+        !roles::gone(pid) && !roles::exited(pid)
     }
 
     #[track_caller]

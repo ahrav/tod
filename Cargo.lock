@@ -316,6 +316,7 @@ dependencies = [
 name = "tod-runner-child"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "postcard",
  "tod-core",
 ]

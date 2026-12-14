@@ -68,6 +68,7 @@ pub(crate) fn asking(witness: &PipeWriter, grace: Duration) -> Launch {
 }
 
 pub(crate) const ASKED: &[u8] = b"asked";
+pub(crate) const WATCH_CODE: i32 = 7;
 
 fn send_request() -> io::Result<()> {
     let frame = wire::request_frame(&request()).expect("the request fits one frame");
@@ -133,7 +134,7 @@ fn play() {
         }
         thread::sleep(PACE);
     }
-    std::process::exit(0);
+    std::process::exit(if role == "watch" { WATCH_CODE } else { 0 });
 }
 
 pub(crate) const HANG_GUARD: Duration = Duration::from_secs(20);
@@ -157,6 +158,14 @@ pub(crate) fn gone(pid: u32) -> bool {
     !Path::new(&format!("/proc/{pid}"))
         .try_exists()
         .expect("the lookup in /proc succeeds")
+}
+
+/// State `Z` in `/proc/<pid>/stat` identifies an exited process that awaits reaping.
+pub(crate) fn exited(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        let close = stat.iter().rposition(|byte| *byte == b')');
+        close.is_some_and(|close| stat[close + 1..].starts_with(b" Z"))
+    })
 }
 
 /// Polling ends when `pid` disappears or after `BOUND` paced waits.

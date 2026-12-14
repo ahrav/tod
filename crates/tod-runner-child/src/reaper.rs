@@ -1,8 +1,14 @@
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::io;
 use std::process::Child;
 #[cfg(test)]
+use std::process::ExitStatus;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
+#[cfg(test)]
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -45,14 +51,17 @@ fn reap(handed: &mpsc::Receiver<Handed>) {
 
 impl Handed {
     fn collect(&mut self) -> bool {
-        if self.kill {
-            match self.signal() {
-                Ok(()) => self.kill = false,
-                Err(_) if child::exited(self.child.id()) => {}
-                Err(_) => return false,
-            }
+        if self.kill && self.signal().is_ok() {
+            self.kill = false;
         }
         let status = child::status(&mut self.child);
+        #[cfg(test)]
+        if matches!(status, Ok(Status::Collected))
+            && let Ok(Some(waited)) = self.child.try_wait()
+        {
+            let mut collected = COLLECTED.lock().unwrap_or_else(PoisonError::into_inner);
+            collected.insert(self.child.id(), waited);
+        }
         self.settle(status)
     }
 
@@ -69,7 +78,7 @@ impl Handed {
     fn settle(&self, status: io::Result<Status>) -> bool {
         match status {
             Ok(Status::Collected) => self.run.collected(),
-            Ok(Status::Stopped) => self.run.stuck(!self.kill),
+            Ok(Status::Stopped) => self.run.stuck(),
             Ok(Status::Running) | Err(_) => return false,
         }
         true
@@ -102,24 +111,26 @@ static UNKILLABLE: AtomicU32 = AtomicU32::new(0);
 static REFUSALS: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(test)]
+static COLLECTED: Mutex<BTreeMap<u32, ExitStatus>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
 mod tests {
     use std::io;
     use std::os::unix::process::ExitStatusExt;
     use std::sync::atomic::Ordering;
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, PoisonError, mpsc};
     use std::thread;
     use std::time::Duration;
 
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::runner::{RunEnd, RunPoll};
 
-    use super::{PACE, REFUSALS, UNKILLABLE};
-    use crate::child::{self, Status};
+    use super::{COLLECTED, PACE, REFUSALS, UNKILLABLE};
+    use crate::child::Status;
     use crate::pump::Run;
     use crate::roles;
 
     const FINAL: &str = "the killed child reported a stop: it is dead or dying, and its process entry stays until the host exits";
-    const AHEAD: &str = "a stop of the child was read ahead of the kill: the standard library signals that child no more, so it stands unkilled and uncollected";
 
     #[test]
     fn a_child_that_exits_behind_a_refused_kill_is_collected_with_no_port_call() {
@@ -143,7 +154,7 @@ mod tests {
             thread::sleep(PACE);
         }
         assert!(
-            !roles::gone(pid) && !child::exited(pid),
+            !roles::gone(pid) && !roles::exited(pid),
             "the child whose kill the system refuses runs on in the reaper's hands"
         );
         let stopped = roles::guarded("the stop of the watched run", move || {
@@ -174,11 +185,21 @@ mod tests {
             RunPoll::Ended(RunEnd::Stopped),
             "a poll behind the reaper's collection reads the run's end"
         );
+        let collected = COLLECTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&pid)
+            .expect("the reaper collected the child's exit status");
+        assert_eq!(
+            (collected.code(), collected.signal()),
+            (Some(roles::WATCH_CODE), None),
+            "the reaper collects the child with the code of its own exit: no signal ended it"
+        );
         UNKILLABLE.store(0, Ordering::SeqCst);
     }
 
     #[test]
-    fn a_stop_read_with_the_kill_owed_leaves_the_result_of_a_stop_ahead_of_the_kill() {
+    fn a_stop_read_with_the_kill_owed_leaves_the_final_result_of_a_stop() {
         let (hand, handed) = mpsc::channel();
         let run = Run::start(&roles::lingering(Duration::ZERO), hand).expect("the shell starts");
         run.close(RunEnd::Stopped);
@@ -202,8 +223,8 @@ mod tests {
             });
             assert!(
                 matches!(&read, Err(error) if error.kind() == PortErrorKind::Unavailable
-                    && error.detail() == AHEAD),
-                "a later {call} reads that the stop came ahead of the kill: {read:?}"
+                    && error.detail() == FINAL),
+                "a later {call} reads the final result of the stop status, as for an entry that owes no kill: {read:?}"
             );
         }
         let status = roles::guarded("the collection", move || {

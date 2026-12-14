@@ -1,16 +1,16 @@
 use std::ffi::OsString;
 use std::fmt;
-use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
-use std::process::{self, Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::verbs::LEASE_TERM_MS;
+
+use crate::status::{self, State};
 
 /// One end attempt of a run takes at most `END_BOUND`, 10,000 ms, a third of the lease term
 /// `tod_core::verbs::LEASE_TERM_MS`: the launch's grace, then `REAP_BOUND` for the kill and the reap.
@@ -137,10 +137,8 @@ pub(crate) enum Outcome {
     Late,
     /// The system refused the kill or a status wait, and the child stays with the caller.
     Failed(io::Error),
-    /// After a sent kill, `status` reported `Status::Stopped`.
+    /// `status` returned `Status::Stopped`.
     Stuck,
-    /// During the grace period, `status` reported `Status::Stopped` before the pending kill.
-    StoppedAhead,
 }
 
 pub(crate) fn end(
@@ -149,19 +147,14 @@ pub(crate) fn end(
     deadline: Instant,
     kill: bool,
 ) -> (Option<Instant>, Outcome) {
+    #[cfg(test)]
     let pid = child.id();
     loop {
-        if exited(pid) {
-            match status(child) {
-                Ok(Status::Collected) => return (None, Outcome::Reaped),
-                // A zombie whose other threads run on reads as running until they end.
-                Ok(Status::Running) => {}
-                // `Child` caches the stopped wait status, so later `Child::kill` calls treat the child as already
-                // exited.
-                Ok(Status::Stopped) if kill => return (None, Outcome::StoppedAhead),
-                Ok(Status::Stopped) => return (None, Outcome::Stuck),
-                Err(error) => return (None, Outcome::Failed(error)),
-            }
+        match status(child) {
+            Ok(Status::Collected) => return (None, Outcome::Reaped),
+            Ok(Status::Running) => {}
+            Ok(Status::Stopped) => return (None, Outcome::Stuck),
+            Err(error) => return (None, Outcome::Failed(error)),
         }
         let now = Instant::now();
         #[cfg(test)]
@@ -193,37 +186,6 @@ pub(crate) fn end(
             Err(error) => return (killed, Outcome::Failed(error)),
         }
     }
-}
-
-/// `exited` holds where `/proc/self` names this process and `/proc/<pid>/stat` names a zombie or a process whose
-/// parent is another than this process. An entry that fails to read counts as a live child.
-pub(crate) fn exited(pid: u32) -> bool {
-    let own = fs::read_link("/proc/self").ok();
-    fs::read(format!("/proc/{pid}/stat"))
-        .is_ok_and(|stat| departed(&stat, own.as_deref(), process::id()))
-}
-
-/// The state letter and the parent's id follow the last `)` of a `stat` line, which closes the command's name.
-/// `own` is the target of `/proc/self`. Where it names another id than `host`, that `/proc` belongs to another PID
-/// namespace. In that case, `departed` returns `false` because `stat` uses that namespace's PIDs.
-fn departed(stat: &[u8], own: Option<&Path>, host: u32) -> bool {
-    let named = own
-        .and_then(Path::to_str)
-        .and_then(|id| id.parse::<u32>().ok());
-    if named != Some(host) {
-        return false;
-    }
-    let Some(close) = stat.iter().rposition(|byte| *byte == b')') else {
-        return false;
-    };
-    let mut fields = stat[close + 1..]
-        .split(|byte| *byte == b' ')
-        .filter(|field| !field.is_empty());
-    let zombie = fields.next() == Some(b"Z".as_slice());
-    let parent = fields
-        .next()
-        .and_then(|field| std::str::from_utf8(field).ok()?.parse::<u32>().ok());
-    zombie || parent.is_some_and(|parent| parent != host)
 }
 
 /// `kill` treats `ESRCH` as success because the target process is already gone.
@@ -261,7 +223,12 @@ pub(crate) fn status(child: &mut Child) -> io::Result<Status> {
     if STOP_READ.with(std::cell::Cell::get) {
         return Ok(Status::Stopped);
     }
-    match child.try_wait() {
+    let waited = match status::read(child.id()) {
+        Ok(State::Exited(_)) => child.try_wait(),
+        Ok(State::Running | State::Other) => Ok(None),
+        Err(error) => Err(error),
+    };
+    match waited {
         Ok(Some(waited)) => Ok(classify(waited)),
         Ok(None) => Ok(Status::Running),
         Err(error) if error.raw_os_error() == Some(ECHILD) => Ok(Status::Collected),
@@ -338,9 +305,7 @@ mod tests {
 
     use tod_core::port_error::PortErrorKind;
 
-    use super::{
-        END_BOUND, Launch, MAX_GRACE, Outcome, REAP_BOUND, Status, classify, departed, end,
-    };
+    use super::{END_BOUND, Launch, MAX_GRACE, Outcome, REAP_BOUND, Status, classify, end};
     use std::process::ExitStatus;
 
     #[test]
@@ -357,48 +322,6 @@ mod tests {
                 classify(ExitStatus::from_raw(raw)),
                 expected,
                 "the wait status {raw:#06x}: an exit code or a terminating signal alone is a collection"
-            );
-        }
-    }
-
-    #[test]
-    fn a_stat_line_shows_an_exit_by_a_zombie_or_by_another_parent() {
-        for (stat, exited) in [
-            ("7 (sh) Z 5 7 7 0", true),
-            ("7 (sh) S 6 7 7 0", true),
-            ("7 (sh) S 5 7 7 0", false),
-            ("7 (sh) t 5 7 7 0", false),
-            ("7 (a) Z 6) R 5 7 7 0", false),
-            ("7 (sh) S x 7 7 0", false),
-            ("7 (sh", false),
-            ("", false),
-        ] {
-            assert_eq!(
-                departed(stat.as_bytes(), Some(Path::new("5")), 5),
-                exited,
-                "the stat line {stat:?} read by the process 5"
-            );
-        }
-    }
-
-    #[test]
-    fn a_proc_whose_self_link_names_another_id_shows_no_exit() {
-        for (own, zombie, other_parent) in [
-            (Some("5"), true, true),
-            (Some("6"), false, false),
-            (Some("50"), false, false),
-            (Some("self"), false, false),
-            (Some(""), false, false),
-            (None, false, false),
-        ] {
-            let own = own.map(Path::new);
-            assert_eq!(
-                (
-                    departed(b"7 (sh) Z 5 7 7 0", own, 5),
-                    departed(b"7 (sh) S 6 7 7 0", own, 5)
-                ),
-                (zombie, other_parent),
-                "a zombie's line and another parent's line show an exit to the process 5 only where /proc/self names 5: it names {own:?}"
             );
         }
     }

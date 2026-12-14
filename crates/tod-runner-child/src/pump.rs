@@ -94,13 +94,6 @@ fn stuck() -> PortError {
     )
 }
 
-fn stopped_ahead() -> PortError {
-    PortError::new(
-        PortErrorKind::Unavailable,
-        "a stop of the child was read ahead of the kill: the standard library signals that child no more, so it stands unkilled and uncollected",
-    )
-}
-
 fn refusal_after_cleanup(reason: &str, cleanup: Result<(), PortError>) -> PortError {
     match cleanup {
         Ok(()) => refused(reason),
@@ -261,8 +254,7 @@ impl Run {
     /// `finish` makes one end attempt, or returns with the attempt at work. The first attempt waits out `grace`
     /// and a later one waits for none; each ends by its deadline, `reap_bound` behind the grace's end, and sends the
     /// kill only where no attempt sent one. A killed child that stands at the deadline goes to the reaper thread,
-    /// and the call returns `Unavailable`. A refused kill or status wait leaves the child with the run. A stop status
-    /// read during the grace period ends the attempt before the kill.
+    /// and the call returns `Unavailable`. A refused kill or status wait leaves the child with the run.
     pub(crate) fn finish(
         self: &Arc<Self>,
         grace: Duration,
@@ -321,7 +313,6 @@ impl Run {
             }
             Outcome::Late => Err(self.hand_over(&mut state, process)),
             Outcome::Stuck => Err(stuck()),
-            Outcome::StoppedAhead => Err(stopped_ahead()),
         };
         state.unended = result.clone().err();
         let _ = attempt.result.set(result.clone());
@@ -400,10 +391,9 @@ impl Run {
         self.changed.notify_all();
     }
 
-    /// If `killed` is true, the reaper thread read `Status::Stopped` after the kill. Otherwise it read the stop
-    /// before the kill.
-    pub(crate) fn stuck(&self, killed: bool) {
-        self.lock().unended = Some(if killed { stuck() } else { stopped_ahead() });
+    /// `status` returned `Status::Stopped` for the child.
+    pub(crate) fn stuck(&self) {
+        self.lock().unended = Some(stuck());
     }
 
     fn read(&self, mut output: ChildStdout) {
@@ -752,16 +742,8 @@ mod tests {
 
     #[test]
     fn a_stop_read_inside_the_grace_sends_no_kill_and_leaves_a_final_result() {
-        for (sent, detail) in [
-            (
-                0,
-                "a stop of the child was read ahead of the kill: the standard library signals that child no more, so it stands unkilled and uncollected",
-            ),
-            (
-                1,
-                "the killed child reported a stop: it is dead or dying, and its process entry stays until the host exits",
-            ),
-        ] {
+        let detail = "the killed child reported a stop: it is dead or dying, and its process entry stays until the host exits";
+        for sent in [0, 1] {
             let launch = Launch::new("/bin/sh")
                 .grace(Duration::from_millis(200))
                 .expect("a grace inside the bound");
@@ -770,7 +752,7 @@ mod tests {
             run.close(RunEnd::Stopped);
             run.preset(sent, sent);
             let mut paces = 0;
-            while !child::exited(pid) {
+            while !roles::exited(pid) {
                 paces += 1;
                 assert!(paces < BOUND, "the shell exits at its input's end");
                 thread::sleep(PACE);
@@ -785,7 +767,7 @@ mod tests {
             assert!(
                 matches!(&ended, Err(error) if error.kind() == PortErrorKind::Unavailable
                     && error.detail() == detail),
-                "a stop status read inside the grace of a run that sent {sent} kills ends the attempt with the result that names it: {ended:?}"
+                "a stop status read inside the grace of a run that sent {sent} kills ends the attempt with the final result of a stop: {ended:?}"
             );
             let attempt = *run.trace().last().expect("the attempt is recorded");
             assert_eq!(
@@ -869,7 +851,7 @@ mod tests {
         for _ in 0..20 {
             thread::sleep(PACE);
             assert!(
-                !roles::gone(pid) && !child::exited(pid) && ended.try_recv().is_err(),
+                !roles::gone(pid) && !roles::exited(pid) && ended.try_recv().is_err(),
                 "one millisecond short of 8,000 ms the child runs on unkilled and the attempt is at work"
             );
         }

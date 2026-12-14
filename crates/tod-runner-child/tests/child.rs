@@ -57,6 +57,11 @@ fn roles(role: &str, _seed: u64) -> Part {
             peer.report();
             peer::stop_traced();
         }),
+        "traced-at-end" => own(|peer| {
+            peer.report();
+            peer.drain();
+            peer::stop_traced();
+        }),
         other => panic!("no role is named {other}"),
     }
 }
@@ -190,6 +195,12 @@ fn a_failed_start_leaves_the_id_free() {
         Vec::new(),
         "the drop reaps the traced child"
     );
+    stop_ends_a_peer_that_replaces_its_image_inside_the_grace(&host);
+    assert_eq!(
+        peer::children(),
+        Vec::new(),
+        "the stop reaps the child that replaced its image"
+    );
     an_exit_ahead_of_the_tracing_stop_names_the_trace_requirement(&host);
     assert_eq!(
         peer::children(),
@@ -242,6 +253,41 @@ fn stop_ends_a_traced_peer(host: &Host) {
     assert!(
         peer::gone(report.pid),
         "the traced peer's id is gone from /proc behind the stop"
+    );
+    assert_eq!(
+        host.poll(run),
+        Ok(RunPoll::Ended(RunEnd::Stopped)),
+        "the run ends as Stopped"
+    );
+}
+
+fn stop_ends_a_peer_that_replaces_its_image_inside_the_grace(host: &Host) {
+    host.0
+        .set_launch(peer::launch(CASE, "traced-at-end", 0, GRACE));
+    let run = run_id(14);
+    let pid = host.started(run).pid;
+    let watch = std::thread::spawn(move || {
+        for _ in 0..IDLE_BOUND {
+            match peer::stat(pid) {
+                Some(('t', _, _)) => return true,
+                None if peer::gone(pid) => return false,
+                _ => std::thread::sleep(PACE),
+            }
+        }
+        false
+    });
+    assert_eq!(
+        host.stop(run),
+        Ok(()),
+        "stop on a traced peer whose image a thread other than its leader replaces at its input's end is Ok: the kill at the grace's end reaps it"
+    );
+    assert!(
+        peer::gone(pid),
+        "the peer's id is gone from the process table behind the stop"
+    );
+    assert!(
+        watch.join().expect("the watch of the peer's entry returns"),
+        "the peer stood in a tracing stop before its id was gone, so its replacement fell inside the stop's grace"
     );
     assert_eq!(
         host.poll(run),

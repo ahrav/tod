@@ -234,15 +234,27 @@ unsafe extern "C" {
 
 const PTRACE_TRACEME: c_int = 0;
 
-/// The parent of this process becomes its tracer, and a shell replaces the peer under the same process id. The
-/// kernel stops the traced shell with `SIGTRAP` at its start, and the tracer's wait reports that tracing stop.
-pub fn stop_traced() {
+/// The parent of this process becomes the calling thread's tracer.
+pub fn trace_me() {
     let null = std::ptr::null_mut::<u8>();
     // SAFETY: The kernel ignores the three trailing arguments for `PTRACE_TRACEME`.
     let traced = unsafe { ptrace(PTRACE_TRACEME, 0, null, null) };
     assert_eq!(traced, 0, "the peer's parent becomes its tracer");
+}
+
+/// The parent of this process becomes its tracer, and a shell replaces the peer under the same process id. The
+/// kernel stops the traced shell with `SIGTRAP` at its start, and the tracer's wait reports that tracing stop.
+pub fn stop_traced() {
+    trace_me();
     let error = Command::new("/bin/sh").args(["-c", ":"]).exec();
     panic!("a shell replaces the traced peer: {error}");
+}
+
+/// `SYS_exit` ends the calling thread; the process's other threads continue.
+pub fn end_thread() -> ! {
+    // SAFETY: `SYS_exit` takes one integer argument, the thread's exit status.
+    unsafe { libc::syscall(libc::SYS_exit, 0) };
+    unreachable!("the system call that ends the thread returns to no caller")
 }
 
 /// `descriptors` pairs each descriptor number in `/proc/self/fd` with its raw link target bytes. It panics if it

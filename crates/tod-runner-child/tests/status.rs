@@ -1,0 +1,259 @@
+//! The cases of `src/status.rs` over real children. `main` dispatches each role on its process's first thread.
+
+#[path = "support/peer.rs"]
+mod peer;
+#[path = "../src/status.rs"]
+mod status;
+
+use std::io::{self, Read};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use peer::{IDLE_BOUND, PACE, Part};
+use status::{Exit, State};
+
+const EXIT_CODE: i32 = 7;
+const ROLE_LIFE: Duration = Duration::from_secs(30);
+const GRACE_PACES: u32 = 200;
+const ECHILD: i32 = 10;
+const SILENT: &str = "the_cases_write_nothing_on_standard_output";
+
+const CASES: [(&str, fn()); 5] = [
+    (
+        "a_child_that_exits_by_itself_reads_as_exited_and_stays_waitable",
+        a_child_that_exits_by_itself_reads_as_exited_and_stays_waitable,
+    ),
+    (
+        "a_child_that_idles_through_a_grace_reads_as_running",
+        a_child_that_idles_through_a_grace_reads_as_running,
+    ),
+    (
+        "a_traced_child_stopped_by_sigstop_reads_as_another_report",
+        a_traced_child_stopped_by_sigstop_reads_as_another_report,
+    ),
+    (
+        "a_leader_that_ended_reads_as_running_while_a_thread_runs_on",
+        a_leader_that_ended_reads_as_running_while_a_thread_runs_on,
+    ),
+    (SILENT, || peer::silent(SILENT)),
+];
+
+fn roles(role: &str, _seed: u64) -> Part {
+    match role {
+        "exit" => Part::Host(Box::new(|| std::process::exit(EXIT_CODE))),
+        "idle" => Part::Host(Box::new(|| thread::sleep(ROLE_LIFE))),
+        "traced" => Part::Host(Box::new(|| {
+            peer::trace_me();
+            println!("traced");
+            thread::sleep(ROLE_LIFE);
+        })),
+        "leader-ends" => Part::Host(Box::new(|| {
+            thread::spawn(|| {
+                let _ = io::stdin().read(&mut [0]);
+                std::process::exit(EXIT_CODE);
+            });
+            peer::end_thread();
+        })),
+        other => panic!("no role is named {other}"),
+    }
+}
+
+/// `main` implements harness-style discovery and selection: `--list` prints each matching case as `<name>: test`,
+/// and `--exact` matches the full case name.
+fn main() {
+    peer::play(roles);
+    let mut args = std::env::args().skip(1);
+    let (mut list, mut exact, mut ignored) = (false, false, false);
+    let (mut named, mut skipped) = (None, Vec::new());
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--list" => list = true,
+            "--exact" => exact = true,
+            "--ignored" => ignored = true,
+            "--skip" => skipped.extend(args.next()),
+            "--format" | "--test-threads" | "--color" | "--logfile" => drop(args.next()),
+            flag if flag.starts_with('-') => (),
+            _ => named = named.or(Some(arg)),
+        }
+    }
+    let chosen = |case: &str| {
+        let hit = |filter: &String| {
+            if exact {
+                case == filter
+            } else {
+                case.contains(filter.as_str())
+            }
+        };
+        !ignored && named.as_ref().is_none_or(hit) && !skipped.iter().any(hit)
+    };
+    for (name, case) in CASES {
+        match (chosen(name), list) {
+            (true, true) => println!("{name}: test"),
+            (true, false) => case(),
+            (false, _) => (),
+        }
+    }
+}
+
+fn start(role: &str) -> Child {
+    Command::new(std::env::current_exe().expect("the test binary's path"))
+        .env(peer::ROLE, role)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the role starts")
+}
+
+fn read(pid: u32) -> io::Result<State> {
+    peer::guarded("the status read", move || status::read(pid))
+}
+
+#[track_caller]
+fn exit_of(pid: u32) -> Exit {
+    for _ in 0..IDLE_BOUND {
+        if let State::Exited(exit) = read(pid).expect("the status read of a child succeeds") {
+            return exit;
+        }
+        thread::sleep(PACE);
+    }
+    panic!("{pid} exits in {IDLE_BOUND} paces");
+}
+
+#[track_caller]
+fn collected(mut child: Child) -> ExitStatus {
+    let pid = child.id();
+    let status =
+        peer::guarded("the wait", move || child.wait()).expect("the wait collects the child");
+    assert!(
+        matches!(read(pid), Err(error) if error.raw_os_error() == Some(ECHILD)),
+        "a read of a collected child returns the call's error, ECHILD"
+    );
+    assert!(
+        peer::gone(pid),
+        "the wait takes the id out of the process table"
+    );
+    status
+}
+
+fn a_child_that_exits_by_itself_reads_as_exited_and_stays_waitable() {
+    let child = start("exit");
+    let pid = child.id();
+    assert_eq!(
+        exit_of(pid),
+        Exit::Code,
+        "a child that calls exit reads as exited by its own code"
+    );
+    assert_eq!(
+        read(pid).ok(),
+        Some(State::Exited(Exit::Code)),
+        "a second read reports the same exit: the first read left the child waitable"
+    );
+    let status = collected(child);
+    assert_eq!(
+        (status.code(), status.signal()),
+        (Some(EXIT_CODE), None),
+        "the wait behind the two reads collects the child's own exit code"
+    );
+}
+
+fn a_child_that_idles_through_a_grace_reads_as_running() {
+    let mut child = start("idle");
+    let pid = child.id();
+    for _ in 0..GRACE_PACES {
+        assert_eq!(
+            read(pid).ok(),
+            Some(State::Running),
+            "each of {GRACE_PACES} paced reads of a child that idles reports it as running"
+        );
+        thread::sleep(PACE);
+    }
+    child.kill().expect("the case kills the idle child");
+    assert_eq!(exit_of(pid), Exit::Killed, "a killed child reads as killed");
+    assert_eq!(
+        collected(child).signal(),
+        Some(9),
+        "the wait behind the reads collects the kill's signal"
+    );
+}
+
+fn a_traced_child_stopped_by_sigstop_reads_as_another_report() {
+    let mut child = start("traced");
+    let pid = child.id();
+    let mut output = child.stdout.take().expect("the role's output is piped");
+    let traced = peer::guarded("the read of the role's line", move || {
+        let mut line = [0; 7];
+        output.read_exact(&mut line).map(|()| line)
+    });
+    assert_eq!(
+        traced.expect("the role's output reads").as_slice(),
+        b"traced\n",
+        "the role made this process its tracer"
+    );
+    let stop = peer::guarded("the stop signal's shell", move || {
+        Command::new("/bin/sh")
+            .args(["-c", "kill -STOP \"$1\"", "sh", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+    });
+    assert!(
+        stop.expect("the shell starts").success(),
+        "the shell sends SIGSTOP to the traced child"
+    );
+    peer::await_tracing_stop(pid);
+    for _ in 0..GRACE_PACES {
+        assert_eq!(
+            read(pid).ok(),
+            Some(State::Other),
+            "each read of a traced child that SIGSTOP stopped reports another event than an exit"
+        );
+    }
+    child.kill().expect("the case kills the stopped child");
+    assert_eq!(
+        exit_of(pid),
+        Exit::Killed,
+        "the kill ends the child that the reads left signalable"
+    );
+    assert_eq!(
+        collected(child).signal(),
+        Some(9),
+        "the wait behind the reads collects the kill's signal"
+    );
+}
+
+fn a_leader_that_ended_reads_as_running_while_a_thread_runs_on() {
+    let mut child = start("leader-ends");
+    let pid = child.id();
+    let mut paces = 0;
+    while !matches!(peer::stat(pid), Some(('Z', _, _))) {
+        paces += 1;
+        assert!(
+            paces < IDLE_BOUND,
+            "the entry of a process whose first thread ended reads Z"
+        );
+        thread::sleep(PACE);
+    }
+    for _ in 0..GRACE_PACES {
+        assert_eq!(
+            read(pid).ok(),
+            Some(State::Running),
+            "each of {GRACE_PACES} paced reads reports as running a child whose first thread ended while another thread runs on, though its entry reads Z"
+        );
+        thread::sleep(PACE);
+    }
+    drop(child.stdin.take());
+    assert_eq!(
+        exit_of(pid),
+        Exit::Code,
+        "the child reads as exited once its last thread exits the process"
+    );
+    let status = collected(child);
+    assert_eq!(
+        (status.code(), status.signal()),
+        (Some(EXIT_CODE), None),
+        "the wait collects the code that the last thread exited with"
+    );
+}
