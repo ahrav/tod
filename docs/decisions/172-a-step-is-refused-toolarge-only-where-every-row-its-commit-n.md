@@ -79,7 +79,8 @@ can arrive behind that read while a later read of the same plan sees a peer's co
 decision panel ruled (`ask:pr179-narrowed-sentences`) that the step repeats each such lookup before its answer
 stands, in place of a narrowing of decision 6 that ordered the arrival after the answer. Where a lookup differs,
 the step plans again from fresh reads; the call's eight plans bound the tries, and behind them the step answers
-`Contended`. Two cases hold it, and each answers `TooLarge` without the repeated lookups.
+`Contended`, as `acceptance::p3::a_step_over_the_bound_whose_lookup_differs_in_each_plan_is_contended` holds. Two
+cases hold the inputs the ruling rests on, and each answers `TooLarge` without the repeated lookups.
 `acceptance::p3::a_park_over_the_bound_beside_a_late_completion_plans_again`: a park of 66 entries with one new
 wait, a peer's `intake` behind the plan's lookup and a peer's `settle_wait` behind that, answers
 `IllegalTransition`, as it does in each state the store held during the call; with a peer's registration of the new
@@ -89,7 +90,10 @@ step beside one peer commit that stores a completion of its first new wait under
 completion of its second answers `WrongTask`, the answer of the state behind that commit. The repeated lookups are
 a cost beyond R19, which gives a step over the bound point reads alone: one lookup for each new wait in each plan
 over the bound, which is one indexed read where the id's pending events fill less than one page. A step that names
-no new wait and a step within the bound make the reads they made before.
+no new wait and a step within the bound make the reads they made before. Two further cases hold the lookup's reach:
+`acceptance::p3::a_park_over_the_bound_repeats_the_lookup_of_each_new_wait` for a wait behind the first, and
+`acceptance::p3::a_step_over_the_bound_finds_a_completion_past_a_page_again` for a completion behind a full page of
+the id's pending events.
 
 The argument does not cover a finish's index reads as a whole: an owner link or a result first committed after the
 finish's walks and, until a registration puts its task's row, a registration that lands after a finish's wait check
