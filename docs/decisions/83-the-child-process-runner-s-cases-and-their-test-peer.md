@@ -32,3 +32,12 @@ Leg 2 of `peer_ignoring_stop_is_killed_and_reaped` is the case that a stop of a 
 of the runner: its peer has written three requests, reply 2 is blocked in the writer, `stop` returns with the
 peer's process id gone from `/proc`, and the poll behind it returns `Ended(Stopped)`, so no request of that run
 is handed over afterwards. The run's processes are the one child, since the shell's `exec` makes it the peer.
+
+The change of the status read (`83-the-child-process-runner-reads-a-child-s-state-by-one-waitid.md`) added four
+things to the cases' support: a receipt pipe of the test process, named to the conformance case's peer that asks
+and hangs by a third pair, `TOD_RUNNER_CHILD_RECEIPT`, to which that peer writes the frame of each reply it
+decoded; a fixed marker that a peer whose launch names the pipe for the rest of its input writes there once its
+copy returned at the input's end, and one that the unit cases' relay role writes to its witness pipe the same
+way; a bound of 200,000 status reads at 1 ms on each run that the silence check starts, behind which the check
+kills and collects the run and fails; and the test binary of the status cases, `tests/status.rs`, which runs with
+`harness = false` and starts each role as its own path under std's `Command`, with no adapter.

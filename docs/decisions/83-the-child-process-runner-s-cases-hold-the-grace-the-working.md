@@ -78,3 +78,13 @@ line that the drop prints fails the comparison with the silent role. The test pe
 as none, so the tidy peer kills and collects its helper before its own check fails. The children of the unit
 cases play their roles from `tests/support/roles.rs`, which `src/lib.rs` includes by path under `cfg(test)`, so
 `src/` holds no role name and no read of the process's environment.
+
+The change of the status read (`83-the-child-process-runner-reads-a-child-s-state-by-one-waitid.md`) added four
+checks to these cases: the conformance case requires, from the receipt pipe of its peer that asks and hangs and
+ahead of the run's stop, the bytes of the accepted reply's frame, since a stop records its cause first and a wrong
+reply delivered late could pass; the three legs behind a refused reply require exactly the marker of the input's
+end on the pipe that witnesses what the peer read, and the unit cases' two reply cases the bytes due with the
+relay's marker behind them, since a peer killed ahead of its copy leaves the same empty pipe as one that read no
+byte; the silence check bounds each run it starts, so a case that hangs outside its own guards fails the check by
+name; and the status read's cases run in the test binary of the status cases, `tests/status.rs`, which names each
+case that fails.
