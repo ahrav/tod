@@ -1015,6 +1015,31 @@ fn the_fault_plan_gets_every_stored_expiry_each_open_deadline_and_every_stalenes
 }
 
 #[test]
+fn the_instants_hook_reads_the_run_s_phase_through_the_run_handle() {
+    let seed = 2;
+    assert_eq!(crate::seed::cohort(seed), 2, "a cohort with delay");
+    let (mut hooks, cell) = super::run_handle();
+    let asked = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&asked);
+    hooks.instants = Some(Box::new(move |_| {
+        let run = hold(&cell, "run").upgrade().expect("the run stands");
+        assert!(
+            !run.in_liveness(),
+            "the engine hands the fault plan its instants in the fault phase"
+        );
+        count.fetch_add(1, Ordering::Relaxed);
+    }));
+    let scenario = working(vec![PLAIN, IDLE], &[], false);
+    let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
+    passed(&report);
+    assert!(
+        asked.load(Ordering::Relaxed) > 0,
+        "some call of the fault phase hands the plan its instants: {}",
+        report.line()
+    );
+}
+
+#[test]
 fn a_dispatch_that_starts_behind_its_send_mark_fires_no_episode_2() {
     let marked = |ctx: &mut SlotContext| {
         let snapshot = ctx.world().snapshot();

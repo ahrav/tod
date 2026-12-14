@@ -1165,6 +1165,8 @@ impl Engine for Run {
         } else {
             Vec::new()
         };
+        #[cfg(test)]
+        let mut handed = None;
         let answer = {
             let mut core = self.core();
             let at = slot_index(slot);
@@ -1205,8 +1207,8 @@ impl Engine for Run {
                     instants: &instants,
                 };
                 #[cfg(test)]
-                if let Some(seen) = self.hooks.instants.as_ref().filter(|_| faulting && delay) {
-                    seen(ctx.instants);
+                if faulting && delay {
+                    handed = Some(ctx.instants.to_vec());
                 }
                 let fired = plan.fired();
                 let answer = plan.choose(&ctx);
@@ -1222,6 +1224,10 @@ impl Engine for Run {
                 answer
             }
         };
+        #[cfg(test)]
+        if let (Some(seen), Some(instants)) = (&self.hooks.instants, &handed) {
+            seen(instants);
+        }
         if let Some(at) = answer.clock {
             self.move_store(at);
         }
