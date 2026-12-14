@@ -6,24 +6,29 @@
 //! and `dispatch` commits its mark before the destination call and the outcome after it; an error in
 //! one phase keeps the commits of the phases before it. `commit_step` and `register_wait` recheck each wait
 //! their first commit stored as `Open`. If the recheck read or settling commit fails, the call answers from
-//! what its first commit stored, and the host's poll settles the wait. On `Conflict`, or where the rows a verb
-//! read changed
-//! under it, the verb plans that transaction again from fresh reads; `ATTEMPTS` counts every plan of one
-//! transaction. A failure the verb cannot store as an outcome ends it with an error. `dispatch` stores a
-//! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
-//! unless the cursor holds newer evidence, and returns `SourceUnreadable`; an error of that storing commit
-//! takes its place.
+//! what the verb's first commit stored.
+//! On `Conflict`, or where the rows a verb read changed under it, the verb plans that transaction again from fresh reads.
+//! `ATTEMPTS` counts every plan of one transaction.
+//! A failure the verb cannot store as an outcome ends it with an error.
+//! `dispatch` stores a destination's refusal or unknown outcome and returns the stored state.
+//! `intake` stores a failed read and returns every chunk it knows was committed.
+//!
+//! `commit_step` and `register_wait` use the verb's lease to fence each recheck's settlement commit.
+//! Lease loss aborts that commit.
+//! A recheck commit that answers `Unavailable` may still have applied.
+//! `next_work` lists a due `Open` wait with the settlement a host can offer to `settle_wait`.
 //!
 //! `cancel_task` visits the named task and its descendants in parent-first order through `IndexEntry::ChildOf`.
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Borrow;
 use std::fmt;
 
 use tod_core::machines;
 use tod_core::port_error::PortError;
 use tod_core::ports::record_store::{
-    CommitError, IndexEntry, PageLimit, Record, RecordKind, Transaction, Versioned,
+    CommitError, Expect, Guard, IndexEntry, PageLimit, Record, RecordKind, Transaction, Versioned,
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
@@ -102,8 +107,10 @@ pub enum KernelError {
     NotCorrelated,
     /// The blob store holds no bytes for the payload hash an operation names.
     PayloadMissing,
-    /// The call's commit holds more guards and puts than the transaction bound or a body past `MAX_BODY_LEN`,
-    /// or intake met an unbound arrival whose event would pass `MAX_BODY_LEN` once a task is bound to it.
+    /// A step's planned transaction exceeds `TRANSACTION_BOUND` while each check and put expectation in it, and
+    /// each counted row of a finish, holds; a submitted commit exceeds `TRANSACTION_BOUND` or holds a body past
+    /// `MAX_BODY_LEN`; or intake met an unbound arrival whose event would pass `MAX_BODY_LEN` once a task is
+    /// bound to it.
     TooLarge,
     /// Other handles changed the records the call read on each of its attempts.
     Contended,
@@ -278,12 +285,37 @@ impl Kernel {
     /// Store versions only rise, so equal versions show that the rows held those values together at one
     /// instant between the reads and this check.
     fn unchanged(&self, rows: &[(Key, Option<u64>)]) -> Result<bool, KernelError> {
-        for (key, version) in rows {
-            if self.get(key)?.map(|row| row.version()) != *version {
+        let expect = |version: Option<u64>| version.map_or(Expect::Absent, Expect::Version);
+        self.hold(rows.iter().map(|(key, version)| (key, expect(*version))))
+    }
+
+    /// `hold` tests expectations in iteration order, each against the state at that key's own read, and stops
+    /// at the first that misses.
+    fn hold<K: Borrow<Key>>(
+        &self,
+        rows: impl IntoIterator<Item = (K, Expect)>,
+    ) -> Result<bool, KernelError> {
+        for (key, expect) in rows {
+            if !expect.holds(self.get(key.borrow())?.map(|row| row.version())) {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// Reads again, by key, each row that `transaction` checks and then each row it puts, and answers `Ok(true)`
+    /// when each row meets its entry's expectation, a version or absence, at the time of its own read. The step's
+    /// task put carries the version read with the lease's token, so a moved token fails that put's expectation.
+    fn stands(&self, transaction: &Transaction) -> Result<bool, KernelError> {
+        let checks = transaction.guards().iter().filter_map(|guard| match guard {
+            Guard::Check(key, expect) => Some((key.clone(), *expect)),
+            Guard::Fence(..) => None,
+        });
+        let puts = transaction
+            .puts()
+            .iter()
+            .map(|put| (put.key(), put.expect()));
+        self.hold(checks.chain(puts))
     }
 
     /// `visit_holding` hands every record that holds `entry` to `visit` in key order with its store version, as

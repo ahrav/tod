@@ -300,6 +300,7 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "tod-core",
  "tod-kernel",
 ]
 

@@ -748,6 +748,7 @@ impl InMemoryRecordStore {
 
     /// `set_version` sets the version of the row at `key` to `version` and returns `true` when the row exists and
     /// `version` is at or above the row's version; otherwise it changes nothing and returns `false`.
+    #[cfg(feature = "fixtures")]
     pub fn set_version(&self, key: &Key, version: u64) -> bool {
         let mut state = self.lock();
         let row = state.rows.get_mut(key).filter(|row| row.version <= version);
