@@ -3243,44 +3243,38 @@ fn beside_a_shared_holder_a_failed_check_reads_again_until_the_busy_timeout() {
     case.remove();
 }
 
-/// With the directory locked for sharing, `replace` forces a log identity change before each call to `connect`,
-/// so each join gets no handle and `open` reads again. `open`'s own retry rule ends the reads at the busy
-/// timeout: each further read follows a sleep of `RETRY`, so `replace` runs at most
-/// `BUSY_TIMEOUT / RETRY + 1` times.
+/// While a peer holds the shared directory lock, a missing log makes `open` retry the join. `wait_to_retry`
+/// ends retries at `BUSY_TIMEOUT`: a sleep of `RETRY` precedes each retry, which bounds the retry decisions
+/// at `BUSY_TIMEOUT / RETRY + 1`.
 #[test]
-fn a_join_that_meets_another_log_at_each_read_reads_again_until_the_busy_timeout() {
-    use std::cell::Cell;
+fn a_join_that_finds_no_log_at_each_try_reads_again_until_the_busy_timeout() {
     let mut case = case("join-retry-count");
     let (dir, created) = spool(&mut case);
     drop(created);
     let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
-    let spare = case.file(dir.join("spare-log"));
-    let empty = |at: &Path| {
-        let made = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(at);
-        drop(made.expect("make an empty log"));
-    };
-    empty(&log);
+    assert!(super::absent(&log), "a clean close removes the log");
     let held = File::open(&dir).expect("open the spool directory");
     held.lock_shared()
         .expect("hold the lock that live handles hold");
     let most = super::BUSY_TIMEOUT.as_millis() / super::RETRY.as_millis() + 1;
-    let reads = Cell::new(0);
-    let replace = |at: &Path| {
-        reads.set(reads.get() + 1);
-        assert!(
-            reads.get() <= most,
-            "the reads end at the busy timeout, within {most} reads"
-        );
-        empty(&spare);
-        std::fs::rename(&spare, &log).expect("move another log to the log's name");
-        connect(at)
-    };
+    let mut decisions = 0;
     let started = std::time::Instant::now();
-    let refused =
-        IntakeSpool::enter(&dir, replace, |at: &Path| File::open(at), &File::sync_all).map(drop);
+    let refused = IntakeSpool::enter_then(
+        &dir,
+        connect,
+        |at: &Path| File::open(at),
+        &File::sync_all,
+        std::time::Instant::now,
+        |elapsed, _| {
+            decisions += 1;
+            assert!(
+                decisions <= most,
+                "the retry decisions end at the busy timeout, within {most} decisions"
+            );
+            super::wait_to_retry(elapsed, std::thread::sleep)
+        },
+    )
+    .map(drop);
     let took = started.elapsed();
     assert_eq!(
         refused,
@@ -3288,17 +3282,41 @@ fn a_join_that_meets_another_log_at_each_read_reads_again_until_the_busy_timeout
             step: super::LIVE,
             code: 0
         }),
-        "a join that never keeps its log gets no handle"
+        "a join that finds no log at any try gets no handle"
     );
     assert!(took >= super::BUSY_TIMEOUT, "early timeout: {took:?}");
     assert!(
-        (2..=most).contains(&reads.get()),
-        "open reads again after a join that kept no log, and stops within {most} reads: {} reads. A count of \
-         1 has one innocent cause: a run stalled for the busy timeout or longer between the loop's start and \
-         its first retry decision",
-        reads.get()
+        (2..=most).contains(&decisions),
+        "open reads again after a join that found no log, and stops within {most} retry decisions: \
+         {decisions} decisions. A count below 2 has one innocent cause: a run stalled until the busy timeout \
+         had passed before the loop's second pass read the clock"
     );
-    drop(held);
+    let mut asked = 0;
+    let joined = IntakeSpool::enter_then(
+        &dir,
+        connect,
+        |at: &Path| File::open(at),
+        &File::sync_all,
+        std::time::Instant::now,
+        |_, _| {
+            asked += 1;
+            assert_eq!(asked, 1, "the pass behind the refused join finds the log");
+            let made = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&log);
+            drop(made.expect("make an empty log"));
+            true
+        },
+    )
+    .expect("the pass behind a refused join tries the join again");
+    assert_eq!(asked, 1, "one join was refused ahead of the log");
+    assert_eq!(
+        joined.last(&source("idle")),
+        Ok(at(BASE)),
+        "the joined handle serves"
+    );
+    drop((joined, held));
     case.remove();
 }
 
