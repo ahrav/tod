@@ -988,6 +988,56 @@ mod acceptance {
         }
 
         #[test]
+        fn a_settled_charge_counts_against_the_cap() {
+            let mut draws = stream("a_settled_charge_counts_against_the_cap");
+            let cap = draws.between(10, 1_000);
+            let charged = draws.between(1, cap - 2);
+            let held = draws.between(1, cap - charged - 1);
+            let reserved = draws.between(charged, cap);
+
+            let case = Case::new();
+            let rig = &case.rig;
+            let mut runs = 0;
+            for (cap, reserved, charged, held) in [(10, 8, 8, 1), (cap, reserved, charged, held)] {
+                let room = cap - charged - held;
+                let rule = "the refused request fits the cap beside the hold alone";
+                assert!(held + room < cap, "{rule}");
+                let scope = new_scope(rig, &case.observer, cap);
+                let w = case.worker();
+                let lease = w.lease(rig, scope);
+                let reserve = |id, amount| w.kernel.reserve_spend(&lease, id, cost(amount));
+                let (first, standing) = (rig.correlation(), rig.correlation());
+                assert_eq!(reserve(first, reserved), Ok(()), "the first request fits");
+                assert_eq!(w.kernel.settle_spend(scope, first, cost(charged)), Ok(()));
+                assert_eq!(reserve(standing, held), Ok(()), "a hold beside the charge");
+                let before = spend_of(rig, scope).expect("the row stands");
+                let rule = "the row holds the settled charge and one hold";
+                assert_eq!(before.0.settled, cost(charged), "{rule}");
+                assert_eq!(pairs(&before.0.holds), [(standing, held)], "{rule}");
+                let over = reserve(rig.correlation(), room + 1);
+                let rule = "the settled charge, the hold and the request pass the cap";
+                assert_eq!(over, Err(DENIED), "{rule}");
+                assert_eq!(
+                    spend_of(rig, scope),
+                    Some(before),
+                    "the refusal puts no hold"
+                );
+                let fits = rig.correlation();
+                let rule = "a request of exactly the room is admitted";
+                assert_eq!(reserve(fits, room), Ok(()), "{rule}");
+                let row = case.spend(scope);
+                assert_eq!(row.settled, cost(charged), "a reservation settles nothing");
+                assert_eq!(
+                    pairs(&row.holds),
+                    [(standing, held), (fits, room)],
+                    "{rule}"
+                );
+                runs += 4;
+            }
+            assert_eq!(case.observer.runs(), runs);
+        }
+
+        #[test]
         fn moving_a_scope_preserves_the_old_ledger_and_refuses_new_holds() {
             let mut draws = stream("moving_a_scope_preserves_the_old_ledger_and_refuses_new_holds");
             let cap = draws.between(2, 1_000);
