@@ -7068,9 +7068,7 @@ mod tests {
             self.own.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
-        /// `None` indicates that `first_suite_commit` leaves the transaction unhandled. A `Some` outcome returns from
-        /// `commit` ahead of its bookkeeping: the `puts`, `firsts`, `left`, `times`, `dead`, `frozen` and `answers`
-        /// logs.
+        /// When `bound_commit` returns `None`, `commit` passes the transaction to `first_suite_commit`.
         fn bound_commit(&self, transaction: &Transaction) -> Option<Result<(), CommitError>> {
             let top = self.inner.max_version();
             let conflict = |put: &Put| Some(Err(CommitError::Conflict(put.key())));
@@ -7110,6 +7108,9 @@ mod tests {
             }
         }
 
+        /// `None` indicates that `first_suite_commit` leaves the transaction unhandled. A `Some` outcome returns from
+        /// `commit` ahead of its bookkeeping: the `puts`, `firsts`, `left`, `times`, `dead`, `frozen` and `answers`
+        /// logs.
         fn first_suite_commit(&self, transaction: &Transaction) -> Option<Result<(), CommitError>> {
             let held = |key: &Key| self.inner.get(key).ok().flatten();
             let (guards, puts) = (&transaction.guards, &transaction.puts);
