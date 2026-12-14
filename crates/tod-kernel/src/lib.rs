@@ -87,8 +87,7 @@ pub enum KernelError {
     /// The blob store holds no bytes for the payload hash an operation names.
     PayloadMissing,
     /// The call's commit holds more guards and puts than the transaction bound or a body past `MAX_BODY_LEN`,
-    /// or intake refused an arrival too large to store or to bind and stored that refusal on the source's cursor
-    /// unless the cursor holds newer evidence.
+    /// or intake refused an arrival too large to store or to bind and stored that refusal on the source's cursor.
     TooLarge,
     /// Other handles changed the records the call read on each of its attempts.
     Contended,
