@@ -5,9 +5,12 @@ After a send that the gate denies, `dispatch` returns `Denied(DenialKind::Publis
 that was denied a send can stay stuck. Ticket 138 adds one value of the core, `tod_core::verbs::Denial`, and one
 read of the kernel, `Kernel::publish_denial(task, to)`, which names the rule that denies a send of `task` to `to`.
 It builds decision 11 of the scopes specification and the build plan's test N2: "A denied action returns the rule
-and what is allowed, and it is never dispatched." This entry extends "Fifteen verbs on one handle, split between
-the run and the host" by the host verb `publish_denial` in the gate module, and "The verbs' types are plain values
-in `tod_core::verbs`" by the type `Denial`.
+and what is allowed, and it is never dispatched." This entry extends four entries:
+"Fifteen verbs on one handle, split between the run and the host" by the host verb `publish_denial` in the gate
+module, "The verbs' types are plain values in `tod_core::verbs`" by the type `Denial`,
+"What the other supporting values hold" by `Authority::publish_set`, a reader of `Authority` beside the `can_read`
+and `can_publish` it lists, and "Allow, block and defer at `dispatch`" by a read that reports its block as
+`Denial::Publish` or `Denial::Chain` and its defer as `Denial::Hold`, with the admission of `dispatch` unchanged.
 
 - **The answer travels beside the unchanged error.** `dispatch` returns what it returned before, and `KernelError`
   and `DenialKind` keep every variant. The two sealed test files build the denial errors as unit values and compare
