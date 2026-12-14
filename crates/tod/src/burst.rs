@@ -550,6 +550,7 @@ mod disk {
     use tod_core::ports::clock::InMemoryClock;
     use tod_core::ports::destination::InMemoryDestination;
     use tod_core::ports::entropy::InMemoryEntropy;
+    use tod_core::ports::model_access::InMemoryModelAccess;
     use tod_core::ports::wiring::Ports;
     use tod_core::records::CompartmentId;
     use tod_intake_spool::IntakeSpool;
@@ -589,6 +590,7 @@ mod disk {
             entropy: Arc::new(InMemoryEntropy::new(SEED)),
             intake: Arc::clone(&spool) as _,
             destination: Arc::new(InMemoryDestination::new()),
+            model_access: Arc::new(InMemoryModelAccess::default()),
         };
         let origin = Instant::now();
         let push = |source: &_, arrival: &_| spool.append(source, arrival);
