@@ -102,17 +102,36 @@ a bound on the pages its delete and the engine's vacuum can change. At or below
 255,852,544 pages the charge is the page count and 8,192, which bounds every write, and the acknowledgement runs
 no added statement.
 
-**Auto-vacuum above the page-count cutoff.** Charge every pointer-map page in the largest SQLite database:
-at 480 usable bytes each map holds at least 96 five-byte entries. For non-map pages charge 8,192 per covered
-delivery plus 8,192 for the source update. This bounds the delivery and index overflow, the tree balances and
-the freelist changes counted above even if each freed page is written. Full vacuum at commit can also move one
-live page for each available free slot, including slots already free before the delete. Incremental vacuum does
-not move pages at commit. Count eight non-map pages for each charged page or pre-existing full-vacuum free slot:
-this covers the original change, the relocated page, its parent's pointer and freelist trunk changes. Child
-back-pointers are in the separately charged maps. Keep the result between the plain-file cap and the file's page
-count and add the ordinary commit margin. A large full-vacuum freelist or a large single acknowledgement can
-still require more than the frame bound; the check continues to refuse those writes. The sparse regression
-checks a single readable delivery, both vacuum modes and the durable cursor. It does not measure the worst case.
+**Auto-vacuum above the page-count cutoff.** A file with auto-vacuum above 268,394,462 pages takes a derived charge
+in place of its page count. With n the count of delivery rows the acknowledgement covers, and f the header's
+free-list count under full vacuum and 0 under incremental vacuum, the charge is 44,739,243 + 8 * (f + (n + 1) *
+8,192), kept between 255,852,544 and the file's page count, and the acknowledgement reserves it and 8,192 frames.
+The derivation: charge every pointer-map page in the largest SQLite database, 4,294,967,294 pages: at 480 usable
+bytes each map holds at least 96 five-byte entries, which gives 44,739,243 maps. For non-map pages charge 8,192 per
+covered delivery plus 8,192 for the source update. This bounds the delivery and index overflow, the tree balances
+and the freelist changes counted above even if each freed page is written. Full vacuum at commit can also move one
+live page for each available free slot, including slots already free before the delete. Incremental vacuum does not
+move pages at commit. Count eight non-map pages for each charged page or pre-existing full-vacuum free slot: this
+covers the original change, the relocated page, its parent's pointer and freelist trunk changes. Child back-pointers
+are in the separately charged maps. Keep the result between the plain-file cap and the file's page count and add the
+ordinary commit margin. The factor of eight is argued from the engine's code, and no case measures its worst case.
+
+**The derived charge's limit.** The drain's promise below is stated over a plain file. For a file with auto-vacuum
+above 268,394,462 pages the reserve fits beside an empty log while the derived charge stands at or under
+268,394,462, the frame bound less 8,192 frames: while f + (n + 1) * 8,192 stands at or under 27,956,902. Past that
+the acknowledgement answers `LOG_FULL` beside an empty log and moves no position. So a full-vacuum file whose
+free-list count stands at 27,940,519 or more refuses the acknowledgement of one delivery, and a file in either
+vacuum mode refuses one acknowledgement of 3,412 deliveries or more. A seat of the decision panel measured both
+figures at `f0ef6da1`. The same kind of plant on this ticket's branch, behind its merges of ticket 161 and the
+default branch, reads the same figures on files past 268,394,462 pages beside an empty log: under full vacuum a
+planted free-list count of 27,940,519 answers `LOG_FULL` and 27,940,518 passes the room check, where the planted
+count stands for no free list and the commit behind it shows nothing, and in each vacuum mode one acknowledgement
+of 3,412 deliveries answers `LOG_FULL` and one of 3,411 commits. `open` goes on admitting such a file, and its
+stored deliveries read. An acknowledgement of fewer deliveries passes the second figure, and the kernel's `intake`
+acknowledges behind each chunk of at most 30. The first figure has no such way out through the spool: an append
+to that file answers `FILE_FULL` and the acknowledgement `LOG_FULL`, so no commit of the spool lowers the
+free-list count. The engine's full vacuum empties the free list at each commit, so such a count stands at rest
+only in a file that something other than a full-vacuum commit wrote.
 
 **The drain's promise.** So, on a handle the crate makes over a plain file with one row a position, no write
 answers `LOG_FULL` for want of room beside an empty log, and each stored delivery that is read can be acknowledged
@@ -188,6 +207,18 @@ no unique index: the first three answer `LOG_FULL` beside a frame bound of the c
 frame under the page count's charge, and pass at that charge; the file with fast secure delete answers `LOG_FULL`
 one frame under the capped charge and passes at it; and the last answers damage with its cursor and rows
 unchanged. Each file reads its planted page count back.
+`a_large_auto_vacuum_file_acknowledges_its_next_delivery` plants 268,394,463 pages under full and under
+incremental auto-vacuum: the acknowledgement of one delivery answers `LOG_FULL` one frame under a bound of
+255,860,736 frames and commits at the bound a handle starts with, and a new `open` keeps the cursor. Its
+full-vacuum half has a control with 118 free pages at rest, freed under incremental vacuum before the header's
+mode word is set to full, and a live delivery's pages behind them. There the commit of one acknowledged delivery,
+taken at a bound of 255,860,736 frames, moves the live pages into the free slots, empties the free list, cuts the
+file by the free pages and leaves 124 frames in the log. The control holds those frames above one and at or under
+eight for each free page, the derived charge's count for a free slot, which it states as a literal: beside so
+few free pages the charge stands at its floor of 255,852,544. The moved delivery reads back behind a new `open`.
+`an_append_at_the_budget_answers_the_public_file_full`, in the crate's integration tests, names the constant by
+the path `tod_intake_spool::FILE_FULL`: on a spool that `create` made, an append passes at 4,194,303 used pages
+and answers `Unavailable` with the constant at 4,194,304.
 `an_acknowledgement_runs_its_added_statements_only_above_the_constant` plants 255,852,544 and 255,852,545 pages
 under a hooked handle: at the first count the acknowledgement reads the page count alone behind its `BEGIN`, and
 at the second it reads `auto_vacuum` and `secure_delete` too and prepares more `SELECT` statements.
