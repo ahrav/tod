@@ -970,7 +970,11 @@ mod tests {
 
     #[test]
     fn the_run_labels_are_kind_labels() {
-        for (label, text) in [(TraceLabel::Input, "input"), (TraceLabel::Fault, "fault")] {
+        for (label, text) in [
+            (TraceLabel::Input, "input"),
+            (TraceLabel::Fault, "fault"),
+            (TraceLabel::LateOutput, "late-output"),
+        ] {
             assert_eq!(label.as_str(), text);
             assert_eq!(label.kind().as_str(), text);
         }
