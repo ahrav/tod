@@ -25,6 +25,8 @@ pub struct Ran {
     pub repeated: usize,
     /// Applied commits handed to the commit record.
     pub recorded: usize,
+    /// The count includes calls to `Hooked::now` that return `Err`.
+    pub now: usize,
 }
 
 /// The function a hooked store calls with each transaction after that commit applied.
@@ -41,6 +43,9 @@ pub struct Hooked {
     after_get: Mutex<Vec<(Key, Hook)>>,
     get_fault: Mutex<Option<(Key, PortErrorKind)>>,
     gets: Mutex<Vec<Key>>,
+    page_reads: Mutex<Vec<(IndexEntry, usize)>>,
+    lookups: Mutex<Vec<DeliveryId>>,
+    clock_reads: Mutex<usize>,
     commits: Mutex<Vec<Result<(), CommitError>>>,
     replies_before_loss: Mutex<Option<usize>>,
     before_read: Mutex<Vec<Hook>>,
@@ -75,6 +80,9 @@ impl Hooked {
             after_get: Mutex::new(vec![]),
             get_fault: Mutex::new(None),
             gets: Mutex::new(vec![]),
+            page_reads: Mutex::new(vec![]),
+            lookups: Mutex::new(vec![]),
+            clock_reads: Mutex::new(0),
             commits: Mutex::new(vec![]),
             replies_before_loss: Mutex::default(),
             before_read: Mutex::new(vec![]),
@@ -162,6 +170,22 @@ impl Hooked {
         locked(&self.gets).clone()
     }
 
+    /// `page_reads` returns each `records_with` call's entry and limit in call order. The list includes a call
+    /// that a queued fault fails.
+    pub fn page_reads(&self) -> Vec<(IndexEntry, usize)> {
+        locked(&self.page_reads).clone()
+    }
+
+    /// `event_by_delivery` records each `DeliveryId` before `read_hook` can return an error.
+    pub fn lookups(&self) -> Vec<DeliveryId> {
+        locked(&self.lookups).clone()
+    }
+
+    /// `clock_reads` includes calls that return `PortError`.
+    pub fn clock_reads(&self) -> usize {
+        *locked(&self.clock_reads)
+    }
+
     /// The result of each commit attempt through this handle, applied or refused, in order.
     pub fn commit_attempts(&self) -> Vec<Result<(), CommitError>> {
         locked(&self.commits).clone()
@@ -246,7 +270,13 @@ fn hook_for(hooks: &Mutex<Vec<(Key, Hook)>>, key: &Key) -> Option<Hook> {
 }
 
 impl RecordStore for Hooked {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
+        locked(&self.ran).now += 1;
+        *locked(&self.clock_reads) += 1;
         self.inner.now()
     }
 
@@ -276,6 +306,7 @@ impl RecordStore for Hooked {
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        locked(&self.lookups).push(delivery.clone());
         self.read_hook()?;
         self.read_done(self.inner.event_by_delivery(delivery))
     }
@@ -316,6 +347,7 @@ impl RecordStore for Hooked {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        locked(&self.page_reads).push((entry.clone(), limit.get()));
         self.read_hook()?;
         let fault = {
             let mut faults = locked(&self.entry_faults);
@@ -389,6 +421,10 @@ impl NoScan {
 }
 
 impl RecordStore for NoScan {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.inner.now()
     }

@@ -1824,11 +1824,11 @@ mod mix {
                         main();
                     }
                 })*
-                const BUDGET_MAINS: [(&str, fn()); 3] = [$((stringify!($name), $name::run)),*];
+                const BUDGET_MAINS: [(&str, fn()); 1] = [$((stringify!($name), $name::run)),*];
             };
         }
 
-        budget_mains!(burst_intake, oldest_pending_age, cost_per_accepted_report);
+        budget_mains!(cost_per_accepted_report);
 
         fn child(name: &str) -> std::process::Output {
             const CASE: &str =
@@ -1902,20 +1902,10 @@ mod mix {
 
         #[test]
         fn a_budget_bench_prints_its_one_line() {
-            let lines = [
-                (
-                    "burst_intake",
-                    r#"tod-measure {"measure": "burst_intake", "value": 32}"#,
-                ),
-                (
-                    "oldest_pending_age",
-                    r#"tod-measure {"measure": "oldest_pending_age", "value": 60}"#,
-                ),
-                (
-                    "cost_per_accepted_report",
-                    r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
-                ),
-            ];
+            let lines = [(
+                "cost_per_accepted_report",
+                r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
+            )];
             let budgets = tod::BUDGETS.map(|(name, _)| name);
             assert_eq!(
                 lines.map(|(name, _)| name),
@@ -2279,6 +2269,10 @@ mod mix {
         }
 
         impl RecordStore for Watched {
+            fn max_version(&self) -> u64 {
+                self.records.max_version()
+            }
+
             fn now(&self) -> Result<Timestamp, PortError> {
                 let nth = self.log(Call::Now);
                 if self.refuse == Refuse::Now(nth) {

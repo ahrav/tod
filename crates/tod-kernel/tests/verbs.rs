@@ -1089,6 +1089,71 @@ fn a_cancel_refuses_an_absent_root_and_a_live_task_at_the_last_token() {
     refused(KernelError::OutOfRange, root);
 }
 
+/// A parent cycle that stored rows hold, a task that is its own parent and two tasks that are each other's
+/// parent, ends the cancel walk with every reached task `Cancelled`. The second read of a root's row panics, so
+/// a walk that comes back to a node fails the case at once, and so does a seventh indexed read: each of the three
+/// tasks has its children listed once and its open waits read once, so a walk that lists the children of a
+/// task it met again fails the case where it would otherwise run on.
+#[test]
+fn a_cancel_ends_on_a_stored_parent_cycle() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let created = rig.observer().now().unwrap();
+    let compartment = CompartmentId::of(rig.scope);
+    let mint = || TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let (own, first, second) = (mint(), mint(), mint());
+    let task = |id: TaskId, parent: TaskId| {
+        let mut task = Task::new(id, Serves::Goal, rig.scope, compartment, created);
+        task.parent_task = Some(parent);
+        Record::Task(task)
+    };
+    rig.put(task(own, own));
+    rig.put(task(first, second));
+    rig.put(task(second, first));
+    store.before_read(|| panic!("the walks make a seventh indexed read"));
+    for _ in 0..6 {
+        store.before_read(|| {});
+    }
+    for root in [own, first] {
+        let key = Key::Task(root);
+        store.before_get(key.clone(), || {});
+        store.before_get(key, move || panic!("the walk reads {root} a second time"));
+        assert_eq!(rig.kernel.cancel_task(root), Ok(()));
+    }
+    for id in [own, first, second] {
+        assert_eq!(rig.task(id).0.state, TaskState::Cancelled, "{id}");
+    }
+    assert_eq!(
+        store.ran().before_read,
+        6,
+        "six indexed reads in the two walks"
+    );
+}
+
+#[test]
+fn a_cancel_past_a_stored_parent_cycle_reaches_every_task_it_holds() {
+    let (rig, _) = Rig::over(NoScan::over);
+    let created = rig.observer().now().unwrap();
+    let compartment = CompartmentId::of(rig.scope);
+    let [second, low, first, high] = [1, 2, 3, 4]
+        .map(|millis| TaskId::mint(Timestamp::from_millis(millis), rig.draw()).unwrap());
+    let task = |id: TaskId, parent: TaskId| {
+        let mut task = Task::new(id, Serves::Goal, rig.scope, compartment, created);
+        task.parent_task = Some(parent);
+        Record::Task(task)
+    };
+    rig.put(task(first, second));
+    for child in [second, low, high] {
+        let parent = if child == second { first } else { second };
+        rig.put(task(child, parent));
+    }
+    assert_eq!(rig.kernel.cancel_task(first), Ok(()));
+    let rule = "the walk meets the task it began at between a child whose id sorts before that task and \
+                one whose id sorts after it, skips it and goes on";
+    for id in [first, second, low, high] {
+        assert_eq!(rig.task(id).0.state, TaskState::Cancelled, "{rule}: {id}");
+    }
+}
+
 #[test]
 fn a_token_that_no_claim_granted_is_refused() {
     let rig = Rig::new();
@@ -3341,6 +3406,88 @@ fn a_park_that_lists_the_completion_of_a_witness_wait_it_also_puts_plans_again()
 }
 
 #[test]
+fn a_park_that_lists_the_completion_of_a_witness_it_also_puts_conflicts_on_the_wait() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let correlation = rig.correlation();
+    let early = rig.take_in(arrival("early").with_correlation_id(correlation));
+    let store = Hooked::over(rig.worker_store());
+    let kernel = kernel_on(&rig, store.clone());
+    // After the step finds no wait under the id, a peer commits an open one for the same task.
+    let open = Wait::new(
+        correlation,
+        lease.task,
+        Trigger::CompletionEvent,
+        Timestamp::from_millis(START + 50),
+        CancelRule::WithTask,
+        rig.scope,
+        CompartmentId::of(rig.scope),
+        rig.at(),
+    );
+    store.after_get(Key::Wait(correlation), peer_put(&rig, Record::Wait(open)));
+    let park = Step::new(
+        vec![early],
+        vec![wait_on(correlation, START + 50)],
+        vec![],
+        StepEnd::Park,
+    );
+    let task = rig.task(lease.task);
+    let attempts = store.commit_attempts().len();
+    assert_eq!(
+        kernel.commit_step(&lease, park),
+        Err(KernelError::WrongTask),
+        "the second plan reads the peer's open wait and the listed completion unbound"
+    );
+    assert_eq!(store.ran().after_get, 1, "the peer's put ran");
+    assert_eq!(
+        store.commit_attempts()[attempts..],
+        [Err(CommitError::Conflict(Key::Wait(correlation)))],
+        "the first plan puts the wait it read as absent, and its one commit conflicts there"
+    );
+    assert_eq!(rig.task(lease.task), task, "the task's row stands equal");
+    assert_eq!(rig.wait(correlation).state, WaitState::Open);
+    assert_eq!(rig.event_status(early), EventStatus::Pending);
+}
+
+#[test]
+fn a_finish_that_fills_the_transaction_bound_commits_after_one_read_of_its_scope() {
+    for handled in [TRANSACTION_BOUND - 4, TRANSACTION_BOUND - 3] {
+        let rig = Rig::new();
+        let compartment = CompartmentId::of(rig.scope);
+        let finding = SubjectId::mint(rig.at(), rig.draw()).unwrap();
+        let kind = SubjectKind::new("finding").unwrap();
+        let subject = Subject::new(finding, kind, rig.scope, compartment, rig.at());
+        rig.put(Record::Subject(subject));
+        let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+        let serves = Serves::Finding(finding);
+        let task = Task::new(id, serves, rig.scope, compartment, rig.at());
+        rig.put(Record::Task(task));
+        let lease = rig.kernel.claim(id).unwrap();
+        let events: Vec<EventId> = (0..handled)
+            .map(|n| rig.take_in(arrival(&format!("held-{n}")).with_task(id)))
+            .collect();
+        let store = Hooked::over(rig.worker_store());
+        let kernel = kernel_on(&rig, store.clone());
+        let sizes = Arc::new(Mutex::new(vec![]));
+        let seen = sizes.clone();
+        store.record_commits(move |transaction| locked(&seen).push(transaction.len()));
+        let finish = Step::new(events, vec![], vec![], StepEnd::Finish);
+        assert_eq!(kernel.commit_step(&lease, finish), Ok(()), "{handled}");
+        assert_eq!(
+            *locked(&sizes),
+            [handled + 3],
+            "one commit of the fence, the scope's check, each listed event and the task"
+        );
+        assert_eq!(
+            store.reads(&Key::Scope(rig.scope)),
+            1,
+            "a finish within the bound reads its scope's row once: {handled}"
+        );
+        assert_eq!(rig.task(id).0.state, TaskState::Done);
+    }
+}
+
+#[test]
 fn an_ill_formed_scope_or_lease_grants_nothing() {
     let rig = Rig::new();
     let lease = rig.leased_task("start");
@@ -3365,6 +3512,47 @@ fn an_ill_formed_scope_or_lease_grants_nothing() {
     assert_eq!(
         rig.kernel.commit_step(&lease, step),
         Err(KernelError::NotLeased)
+    );
+}
+
+#[test]
+fn a_claim_over_half_a_lease_is_refused_and_writes_nothing() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let lease = rig.leased_task("start");
+    let rival_store = Hooked::over(rig.worker_store());
+    let rival = kernel_on(&rig, rival_store.clone());
+    let whole = rig.task(lease.task).0;
+    let (mut holder_alone, mut expiry_alone) = (whole.clone(), whole.clone());
+    holder_alone.lease_expires_at = None;
+    expiry_alone.lease_holder = None;
+    for half in [holder_alone, expiry_alone] {
+        let form = (half.lease_holder, half.lease_expires_at);
+        rig.put(Record::Task(half));
+        let claims = [
+            (&rig.kernel, store.records()),
+            (&rival, rival_store.records()),
+        ];
+        for (kernel, caller) in claims {
+            assert_refused(
+                rig.observer(),
+                caller,
+                &rig.destination,
+                KernelError::NotLeased,
+                || kernel.claim(lease.task),
+            );
+        }
+        assert_eq!(
+            rig.task(lease.task).0.fencing_token,
+            lease.token,
+            "{form:?}"
+        );
+    }
+    rig.put(Record::Task(whole));
+    let again = rig.kernel.claim(lease.task).unwrap();
+    assert_eq!(
+        Some(again.token),
+        lease.token.successor(),
+        "the holder claims the row again once both lease fields stand"
     );
 }
 
@@ -4853,64 +5041,36 @@ fn a_failure_queued_after_construction_answers_the_next_delivery_of_its_handle()
     assert_eq!(rig.destination.log().len(), 1, "one shared log");
 }
 
-/// A store handle over the rig's records that shows the rows of one key `offset` store versions above the
-/// stored ones, so a test puts an operation near the largest version. A put on that key under
-/// `Version(u64::MAX)` conflicts, as the store's contract has it for every key. Its `scan` panics, as `NoScan`'s
-/// does, so a version-edge case fails a verb that scans.
+/// `Shifted` makes a version-edge test panic if the kernel verb calls `scan`.
 struct Shifted {
     inner: tod_core::ports::record_store::InMemoryRecordStore,
     key: Key,
-    offset: u64,
 }
 
 impl Shifted {
-    /// A handle that shows `key`, which stands at its stored version now, at `version`.
     fn at(rig: &Rig, key: Key, version: u64) -> Arc<Self> {
-        let stored = rig.row(&key).version();
-        Arc::new(Self {
-            inner: rig.ports.record_store().worker(),
-            key,
-            offset: version - stored,
-        })
+        assert!(rig.ports.record_store().set_version(&key, version));
+        let inner = rig.ports.record_store().worker();
+        Arc::new(Self { inner, key })
     }
 
     /// The version this handle shows for its key.
     fn version(&self) -> u64 {
         self.get(&self.key).unwrap().unwrap().version()
     }
-
-    fn shown(&self, row: Versioned) -> Versioned {
-        if row.record().key() != self.key {
-            return row;
-        }
-        let version = row.version() + self.offset;
-        Versioned::new(row.into_record(), version)
-    }
-
-    /// The stored expectation for a shown one. `u64::MAX` is a version no stored row of the inner handle
-    /// holds, so a put under it, and a check below the offset, conflict there.
-    fn stored(&self, key: &Key, expect: Expect, put: bool) -> Expect {
-        match expect {
-            Expect::Version(version) if *key == self.key => {
-                let below = version.checked_sub(self.offset);
-                Expect::Version(
-                    below
-                        .filter(|_| !put || version < u64::MAX)
-                        .unwrap_or(u64::MAX),
-                )
-            }
-            expect => expect,
-        }
-    }
 }
 
 impl RecordStore for Shifted {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.inner.now()
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-        Ok(self.inner.get(key)?.map(|row| self.shown(row)))
+        self.inner.get(key)
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -4918,20 +5078,7 @@ impl RecordStore for Shifted {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-        let mut stored = Transaction::new();
-        for guard in transaction.guards() {
-            stored = match guard {
-                Guard::Check(key, expect) => {
-                    stored.check(key.clone(), self.stored(key, *expect, false))
-                }
-                Guard::Fence(task, token) => stored.fence(*task, *token),
-            };
-        }
-        for put in transaction.puts() {
-            let expect = self.stored(&put.key(), put.expect(), true);
-            stored = stored.put(put.record().clone(), expect);
-        }
-        self.inner.commit(stored)
+        self.inner.commit(transaction)
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
@@ -5408,6 +5555,135 @@ fn a_payload_replacement_that_leaves_a_send_three_versions_is_sent() {
         let writes = rig.ports.destination().writes(&tracker());
         assert_eq!(writes.len(), 1, "by step: {by_step}");
         assert_eq!(writes[0].payload(), b"y", "by step: {by_step}");
+    }
+}
+
+/// `commit_step` validates all effects before storing any payload.
+#[test]
+fn a_step_whose_later_effect_is_refused_stores_no_payload_of_an_earlier_one() {
+    for below in [3, 4] {
+        let rig = Rig::new();
+        let lease = rig.leased_task("start");
+        let effect = |kind: &str, body: &[u8]| {
+            EffectRequest::new(EffectKind::new(kind).unwrap(), tracker(), body.to_vec())
+        };
+        let mut intents = ["comment", "label"].map(|kind| {
+            let intent = rig.kernel.request_effect(&lease, effect(kind, b"x"));
+            (intent.unwrap(), kind)
+        });
+        // A step's plan walks its effects in the order of their operation ids.
+        intents.sort_unstable();
+        let [(first, earlier), (last, later)] = intents;
+        let (store, _, kernel) = near_the_top(&rig, last, u64::MAX - below);
+        let (one, two) = (b"an earlier rewording", b"a later rewording");
+        let effects = vec![effect(later, two), effect(earlier, one)];
+        let step = Step::new(vec![], vec![], effects, StepEnd::Continue);
+        let before = snapshot(rig.observer());
+        let stepped = kernel.commit_step(&lease, step);
+        let blobs = rig.ports.ports().blob_store;
+        let stored = |body: &[u8]| {
+            let held = blobs.get(CompartmentId::of(rig.scope), &ContentHash::of(body));
+            held.unwrap().is_some()
+        };
+        if below == 3 {
+            assert_eq!(stepped, Err(KernelError::OutOfRange));
+            assert_eq!(
+                snapshot(rig.observer()),
+                before,
+                "the refused step writes no record"
+            );
+            assert!(!stored(one), "the earlier effect's payload stays unstored");
+            assert!(!stored(two), "the refused effect's payload stays unstored");
+        } else {
+            assert_eq!(stepped, Ok(()));
+            assert_eq!(rig.operation(first).payload_hash, ContentHash::of(one));
+            assert_eq!(rig.operation(last).payload_hash, ContentHash::of(two));
+            assert_eq!(store.version(), u64::MAX - 3);
+            assert!(stored(one) && stored(two), "a step that fits stores both");
+        }
+    }
+}
+
+/// The lower operation id names a replacement out of its version range, and the higher one names a stored
+/// operation of another compartment. `commit_step` loads both rows before it checks a store version.
+#[test]
+fn a_step_refuses_a_row_of_another_compartment_behind_a_replacement_out_of_range() {
+    refuses_a_row_apart_beside_a_replacement_out_of_range(false);
+}
+
+/// `commit_step` returns `WrongTask` for the foreign row before checking the replacement's store version.
+#[test]
+fn a_step_refuses_a_row_of_another_compartment_ahead_of_a_replacement_out_of_range() {
+    refuses_a_row_apart_beside_a_replacement_out_of_range(true);
+}
+
+fn refuses_a_row_apart_beside_a_replacement_out_of_range(apart_first: bool) {
+    let rig = Rig::new();
+    let (lease, child) = rig.leased_apart();
+    let (task, _) = rig.task(lease.task);
+    let derived = |kind: &EffectKind| {
+        OperationId::derive(task.compartment, task.id, task.serves, kind, &tracker())
+    };
+    let effect =
+        |kind: &EffectKind, body: &[u8]| EffectRequest::new(kind.clone(), tracker(), body.to_vec());
+    let mut kinds = ["comment", "label"].map(|kind| EffectKind::new(kind).unwrap());
+    kinds.sort_by_key(|kind| derived(kind));
+    if apart_first {
+        kinds.reverse();
+    }
+    let [replaced, foreign] = kinds;
+    let intent = rig.kernel.request_effect(&lease, effect(&replaced, b"x"));
+    let (exhausted, apart) = (derived(&replaced), derived(&foreign));
+    assert_eq!(intent, Ok(exhausted));
+    let (first, second) = if apart_first {
+        (apart, exhausted)
+    } else {
+        (exhausted, apart)
+    };
+    assert!(
+        first < second,
+        "the plan reaches the row of another compartment first: {apart_first}"
+    );
+    let elsewhere = CompartmentId::of(child);
+    assert_ne!(task.compartment, elsewhere);
+    let hash = rig.ports.ports().blob_store.put(elsewhere, b"old").unwrap();
+    let mut row = Operation::new(apart, task.id, hash, tracker(), child, elsewhere, rig.at());
+    rig.put(Record::Operation(row.clone()));
+    // At three below the largest version a replacement's put would leave two, and a send needs three.
+    let store = Shifted::at(&rig, Key::Operation(exhausted), u64::MAX - 3);
+    let (blobs, destination) = (BlobLog::over(&rig), Scripted::over(&rig, vec![]));
+    let mut ports: Ports = rig.ports.worker().ports();
+    ports.record_store = store.clone();
+    ports.blob_store = blobs.clone();
+    ports.destination = destination.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    let stepping = |park: bool, effects| {
+        let (waits, then) = if park {
+            let wait = wait_on(rig.correlation(), START + 50_000);
+            (vec![wait], StepEnd::Park)
+        } else {
+            (vec![], StepEnd::Continue)
+        };
+        Step::new(vec![], waits, effects, then)
+    };
+    let refused = |want: KernelError, park: bool, effects: Vec<EffectRequest>| {
+        let step = || kernel.commit_step(&lease, stepping(park, effects));
+        assert_refused(rig.observer(), &store.inner, &destination, want, step);
+        assert_eq!(blobs.stored(), vec![], "park: {park}: no payload put");
+    };
+    for park in [false, true] {
+        let alone = vec![effect(&replaced, b"y")];
+        refused(KernelError::OutOfRange, park, alone);
+        let both = vec![effect(&foreign, b"z"), effect(&replaced, b"y")];
+        refused(KernelError::WrongTask, park, both);
+    }
+    // When the row at `apart` belongs to `task.compartment`, `commit_step` returns `OutOfRange` for the
+    // replacement at `exhausted`.
+    row.compartment = task.compartment;
+    rig.put(Record::Operation(row));
+    for park in [false, true] {
+        let both = vec![effect(&foreign, b"z"), effect(&replaced, b"y")];
+        refused(KernelError::OutOfRange, park, both);
     }
 }
 
