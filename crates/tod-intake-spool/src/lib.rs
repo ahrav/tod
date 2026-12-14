@@ -1076,7 +1076,7 @@ fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
     }
     match optional_metadata(&sidecar(path, "-wal"))? {
         None => Ok((length, 0)),
-        Some(log) if log.is_file() && log.nlink() == 1 => Ok((length, log.len())),
+        Some(log) if log.is_file() && log.nlink() <= 1 => Ok((length, log.len())),
         Some(_) => Err(OpenError::Failed { step: LOG, code: 0 }),
     }
 }

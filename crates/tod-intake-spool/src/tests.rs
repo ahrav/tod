@@ -3986,7 +3986,7 @@ fn open_refuses_a_log_that_is_no_regular_file_at_once() {
 /// bytes in the spool's directory.
 #[test]
 fn open_refuses_a_log_or_an_index_with_a_second_link() {
-    let read = |dir: &Path| {
+    let listing = |dir: &Path| {
         let mut found: Vec<_> = std::fs::read_dir(dir)
             .expect("list the spool directory")
             .map(|entry| {
@@ -4007,7 +4007,7 @@ fn open_refuses_a_log_or_an_index_with_a_second_link() {
         std::fs::write(&linked, &bytes).expect("write the linked file");
         std::fs::hard_link(&linked, super::sidecar(&dir.join(FILE_NAME), suffix))
             .expect("link the engine file's name");
-        let before = read(&dir);
+        let before = listing(&dir);
         let opened = IntakeSpool::open(&dir);
         let found = std::fs::read(&linked).expect("read the linked file");
         assert!(
@@ -4020,7 +4020,7 @@ fn open_refuses_a_log_or_an_index_with_a_second_link() {
             code: 0,
         };
         assert_eq!(opened.map(drop), Err(refused), "{name}");
-        assert_eq!(read(&dir), before, "{name}");
+        assert_eq!(listing(&dir), before, "{name}");
     }
     case.remove();
 }
