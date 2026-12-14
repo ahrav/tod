@@ -13,8 +13,8 @@ use super::*;
 use crate::roles::step_verb;
 
 /// `Commit` records the calling slot, outcome, stack, and put keys of one answered commit.
-type Commit = (SlotId, Outcome, Vec<SlotId>, Vec<Key>);
-type Commits = Arc<Mutex<Vec<Commit>>>;
+pub(super) type Commit = (SlotId, Outcome, Vec<SlotId>, Vec<Key>);
+pub(super) type Commits = Arc<Mutex<Vec<Commit>>>;
 
 /// The watch records each commit answered while `of` matches slot 0's marked verb.
 fn commits_during(
@@ -43,13 +43,15 @@ fn commits_during(
 
 /// `Ahead` records the lease's task, the dispatched operation, the cursor commit's result, and whether the
 /// task's fencing token matched `lease.token` after that commit.
-type Ahead = (TaskId, OperationId, Result<(), CommitError>, bool);
+pub(super) type Ahead = (TaskId, OperationId, Result<(), CommitError>, bool);
 
 #[derive(Default)]
-struct Sends {
-    ahead: Option<Ahead>,
+pub(super) struct Sends {
+    pub(super) ahead: Option<Ahead>,
     /// The stored state of the operation and the count of `row13.dispatch` after the commit ahead of the send.
-    early: Option<(Option<OperationState>, Option<u64>)>,
+    pub(super) early: Option<(Option<OperationState>, Option<u64>)>,
+    /// Whether the plan's episode had fired after the commit ahead of the send.
+    pub(super) fired: Option<bool>,
     successor: Option<Result<OperationState, KernelError>>,
 }
 
@@ -58,7 +60,9 @@ struct Sends {
 /// record store whose only put is a stored row at its version: source 0's cursor, or with `rewrites` the
 /// `Intended` operation under the lease's fence. Slot 1 pumps and dispatches the intent when slot 1 holds the
 /// task's lease and the operation is `Intended`.
-fn sends_behind_a_commit(rewrites: bool) -> (Scenario, Hooks, Arc<Mutex<Sends>>, Commits) {
+pub(super) fn sends_behind_a_commit(
+    rewrites: bool,
+) -> (Scenario, Hooks, Arc<Mutex<Sends>>, Commits) {
     let (mut hooks, cell) = run_handle();
     let sends: Arc<Mutex<Sends>> = Arc::default();
     let (recorded, later) = (Arc::clone(&sends), Arc::clone(&sends));
@@ -109,7 +113,9 @@ fn sends_behind_a_commit(rewrites: bool) -> (Scenario, Hooks, Arc<Mutex<Sends>>,
                 .witnesses
                 .get(witness::ROW_13_DISPATCH)
                 .copied();
+            let fired = run.core().plan.fired();
             let mut sends = hold(&recorded, "sends");
+            sends.fired = Some(fired);
             sends.early = Some((state, counted));
             sends.ahead = Some((lease.task, intent.id, answer, held));
             drop(sends);
@@ -584,7 +590,7 @@ fn row_2_counts_a_step_whose_intent_the_store_first_holds_after_its_commit() {
 }
 
 /// The stored event of source 0's delivery `key`, with the task it is bound to.
-fn event_of(ctx: &SlotContext, key: &str) -> Option<(EventId, Option<TaskId>)> {
+pub(super) fn event_of(ctx: &SlotContext, key: &str) -> Option<(EventId, Option<TaskId>)> {
     use tod_core::records::{DeliveryId, DeliveryKey};
     let delivery = DeliveryId::new(source(0), DeliveryKey::new(key).expect("a valid key"));
     let event = ctx.world().unique_event(&delivery)?;
@@ -592,8 +598,9 @@ fn event_of(ctx: &SlotContext, key: &str) -> Option<(EventId, Option<TaskId>)> {
 }
 
 /// What slot 0 read behind its commit ahead of the kernel's call: the lease's task, the commit's answer, whether
-/// the store then held the lease's token for that task, and the count of the mark's row 13.
-type Decoy = (TaskId, Result<(), CommitError>, bool, Option<u64>);
+/// the store then held the lease's token for that task, the count of the mark's row 13, and whether the plan's
+/// episode had fired.
+pub(super) type Decoy = (TaskId, Result<(), CommitError>, bool, Option<u64>, bool);
 
 fn read_behind(
     run: &super::super::Run,
@@ -603,7 +610,14 @@ fn read_behind(
 ) -> Decoy {
     let token = run.world.task(lease.task).map(|held| held.fencing_token);
     let counted = run.core().report.witnesses.get(counter).copied();
-    (lease.task, answer, token == Some(lease.token), counted)
+    let fired = run.core().plan.fired();
+    (
+        lease.task,
+        answer,
+        token == Some(lease.token),
+        counted,
+        fired,
+    )
 }
 
 /// One commit through `ports` under the lease's fence that puts the stored record of `key` again at its
@@ -677,8 +691,8 @@ fn two_tasks() -> Vec<Push> {
 /// destination in a step and cancels that task. Then, inside one `RequestEffect` mark under the lease of
 /// `k0`'s task, it puts the other task's `Intended` operation again under that lease's fence and calls the
 /// kernel's `request_effect`.
-fn requests_behind_another_task_s_intent() -> (Scenario, Hooks, Arc<Mutex<Option<Decoy>>>, Commits)
-{
+pub(super) fn requests_behind_another_task_s_intent()
+-> (Scenario, Hooks, Arc<Mutex<Option<Decoy>>>, Commits) {
     let (mut hooks, cell) = run_handle();
     let decoy: Arc<Mutex<Option<Decoy>>> = Arc::default();
     let recorded = Arc::clone(&decoy);
@@ -759,7 +773,7 @@ fn episode_2_passes_a_fenced_put_of_another_task_s_intent_at_the_marked_destinat
         let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
         let commits = hold(&commits, "commits").clone();
         let decoy = hold(&decoy, "decoy").clone();
-        let (task, answer, held, counted) = decoy.expect("the requesting step ran");
+        let (task, answer, held, counted, _) = decoy.expect("the requesting step ran");
         assert_eq!(
             (answer, held, counted),
             (Ok(()), true, None),
@@ -790,7 +804,7 @@ fn episode_2_passes_a_fenced_put_of_another_task_s_intent_at_the_marked_destinat
     }
 }
 
-fn fresh_correlation() -> CorrelationId {
+pub(super) fn fresh_correlation() -> CorrelationId {
     CorrelationId::mint(super::super::STORE_START, 78).expect("a time inside the id range")
 }
 
@@ -798,7 +812,8 @@ fn fresh_correlation() -> CorrelationId {
 /// for that stored wait it puts the wait again under its lease's fence and calls the kernel's `register_wait`,
 /// which finds the wait. In a later step it registers `fresh_correlation()`. It settles a wait that stands
 /// `Open` by its timeout once the store's time reaches the deadline.
-fn registers_behind_a_rewrite() -> (Scenario, Hooks, Arc<Mutex<Option<Decoy>>>, Commits) {
+pub(super) fn registers_behind_a_rewrite() -> (Scenario, Hooks, Arc<Mutex<Option<Decoy>>>, Commits)
+{
     use tod_core::verbs::Settlement;
     let (mut hooks, cell) = run_handle();
     let decoy: Arc<Mutex<Option<Decoy>>> = Arc::default();
@@ -880,7 +895,7 @@ fn episode_2_passes_a_fenced_rewrite_of_a_stored_marked_wait() {
         let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
         let commits = hold(&commits, "commits").clone();
         let decoy = hold(&decoy, "decoy").clone();
-        let (task, answer, held, counted) = decoy.expect("the step of the stored wait ran");
+        let (task, answer, held, counted, _) = decoy.expect("the step of the stored wait ran");
         assert_eq!(
             (answer, held, counted),
             (Ok(()), true, None),
@@ -1022,7 +1037,7 @@ fn episode_2_passes_a_send_mark_whose_operation_another_task_owns() {
         };
         let task = first.0;
         assert_eq!(decoys.len(), 3, "{row}: {decoys:?}");
-        for (_, answer, held, counted) in &decoys {
+        for (_, answer, held, counted, _) in &decoys {
             assert!(
                 matches!(answer, Err(CommitError::Conflict(Key::Operation(_)))),
                 "{row}: the store refuses the put of a stored operation as absent: {decoys:?}"
