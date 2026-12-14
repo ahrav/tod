@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::params;
@@ -6,7 +8,7 @@ use tod_core::port_error::PortErrorKind;
 use tod_core::ports::intake::Intake;
 use tod_core::records::{SourceId, Timestamp};
 
-use super::{BASE, NOW, arrival, at, case, other, source, spool, stored_rows};
+use super::{BASE, NOW, Scratch, arrival, at, case, other, source, spool, stored_rows};
 use crate::{EXHAUSTED, FILE_NAME, IntakeSpool, OpenError, absent, sidecar};
 
 const CEILING: u64 = BASE + (1 << 20);
@@ -51,6 +53,90 @@ fn reopened(dir: &Path, live: IntakeSpool, millis: u64) -> IntakeSpool {
     again
 }
 
+/// `last_failure` reads the calling thread's `errno`, an OS error code. A system call that fails stores its
+/// code there. A successful call can leave an earlier error code in `errno`.
+fn last_failure() -> Option<i32> {
+    std::io::Error::last_os_error().raw_os_error()
+}
+
+/// `Times` holds an entry's modification time and change time, each as seconds and nanoseconds. Creating or
+/// removing an entry in a directory updates both times of that directory.
+type Times = [i64; 4];
+
+fn times(path: &Path) -> Times {
+    let found = std::fs::metadata(path).expect("read the entry's times");
+    let (modified, changed) = (found.mtime(), found.ctime());
+    [modified, found.mtime_nsec(), changed, found.ctime_nsec()]
+}
+
+/// A `Watch` preserves one directory timestamp baseline across calls that should refuse a path before lookup.
+struct Watch {
+    dirs: Vec<PathBuf>,
+    stood: Vec<Times>,
+}
+
+impl Watch {
+    /// `over` waits until `tick`'s mtime exceeds every watched directory's baseline mtime and ctime. A later
+    /// creation in a watched directory then changes that directory's times.
+    fn over(case: &mut Scratch, dirs: &[&Path]) -> Self {
+        let tick = case.file(case.path().join("tick"));
+        File::create_new(&tick).expect("make the tick file");
+        let mut watched = vec![case.path().to_owned()];
+        watched.extend(dirs.iter().map(|dir| dir.to_path_buf()));
+        let stood: Vec<Times> = watched.iter().map(|dir| times(dir)).collect();
+        loop {
+            std::fs::write(&tick, [0]).expect("write the tick file");
+            let [seconds, nanos, ..] = times(&tick);
+            let later = |&[modified, modified_nanos, changed, changed_nanos]: &Times| {
+                (modified, modified_nanos) < (seconds, nanos)
+                    && (changed, changed_nanos) < (seconds, nanos)
+            };
+            if stood.iter().all(later) {
+                return Self {
+                    dirs: watched,
+                    stood,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// `failure` seeds `errno` with the directory-open error for comparison after `replacement`.
+    fn failure(&self) -> Option<i32> {
+        let own = File::create(&self.dirs[0]).expect_err("a directory opens for no write");
+        assert_eq!(
+            last_failure(),
+            own.raw_os_error(),
+            "errno holds the watch's own failure"
+        );
+        own.raw_os_error()
+    }
+
+    fn times(&self) -> Vec<Times> {
+        self.dirs.iter().map(|dir| times(dir)).collect()
+    }
+
+    /// A lookup, creation or open under an absent parent fails and changes `errno`. An entry created in a
+    /// watched directory changes that directory's times even when the call removes the entry before returning.
+    fn refused(
+        &self,
+        handle: &IntakeSpool,
+        path: &Path,
+        millis: u64,
+    ) -> Result<IntakeSpool, OpenError> {
+        let own = self.failure();
+        let answer = handle.replacement(path, Timestamp::from_millis(millis));
+        let last = last_failure();
+        assert_eq!(last, own, "the call at {millis} ms fails no system call");
+        assert_eq!(
+            self.times(),
+            self.stood,
+            "the call at {millis} ms makes no entry in a watched directory"
+        );
+        answer
+    }
+}
+
 #[test]
 fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path() {
     let mut case = case("replacement-floor");
@@ -73,14 +159,29 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
         (NOW, not_later.clone()),
         (NOW + 1, not_later.clone()),
     ];
+    let watch = Watch::over(&mut case, &[&dir]);
     for (millis, refusal) in refusals {
         for path in [&free, &dir, &orphan] {
-            let answer = old.replacement(path, Timestamp::from_millis(millis));
+            let answer = watch.refused(&old, path, millis);
             assert_eq!(answer.expect_err("refused"), refusal, "at {millis} ms");
             assert!(absent(&free), "no entry at the free path");
             assert!(absent(&lost), "no entry for the absent parent");
         }
     }
+    let own = watch.failure();
+    assert!(absent(&orphan), "the control's lookup fails");
+    assert_ne!(
+        last_failure(),
+        own,
+        "a failed lookup under the absent parent changes errno"
+    );
+    std::fs::create_dir(&free).expect("make the control's entry");
+    std::fs::remove_dir(&free).expect("remove the control's entry");
+    assert_ne!(
+        watch.times()[0],
+        watch.stood[0],
+        "an entry made and removed changes its directory's times"
+    );
     let next_dir = case.spool("next");
     let next = old
         .replacement(&next_dir, Timestamp::from_millis(NOW + 2))
@@ -369,6 +470,8 @@ fn a_failed_handle_answers_the_reading_as_last_does_and_makes_the_replacement() 
     assert_eq!(closed.kind(), PortErrorKind::Unavailable);
     assert_eq!(old.left(&fresh), Err(closed), "left on the failed handle");
     let free = case.path().join("free");
+    let lost = case.path().join("absent");
+    let orphan = lost.join("spool");
     let refusals = [
         (0, OpenError::NowOutOfRange),
         (
@@ -378,14 +481,18 @@ fn a_failed_handle_answers_the_reading_as_last_does_and_makes_the_replacement() 
             },
         ),
     ];
-    for (millis, refusal) in refusals {
-        let answer = old.replacement(&free, Timestamp::from_millis(millis));
-        assert_eq!(
-            answer.err(),
-            Some(refusal),
-            "the failed handle at {millis} ms"
-        );
-        assert!(absent(&free), "no entry at the free path");
+    let watch = Watch::over(&mut case, &[&dir]);
+    for path in [&free, &orphan] {
+        for (millis, refusal) in refusals.clone() {
+            let answer = watch.refused(&old, path, millis);
+            assert_eq!(
+                answer.err(),
+                Some(refusal),
+                "the failed handle at {millis} ms"
+            );
+            assert!(absent(&free), "no entry at the free path");
+            assert!(absent(&lost), "no entry for the absent parent");
+        }
     }
     let next_dir = case.spool("next");
     let next = old
