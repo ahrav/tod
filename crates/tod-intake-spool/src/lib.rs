@@ -35,11 +35,14 @@ use error::{busy, code, port};
 
 /// The name of the spool's file inside its directory.
 pub const FILE_NAME: &str = "spool.db";
+/// Paths using `LOCK_FILE` resolve relative to the spool directory.
+pub const LOCK_FILE: &str = "spool.lock";
 /// `append` accepts at most `MAX_SUBJECTS` subjects per arrival; at 16 bytes a subject the bound leaves 4,096
 /// bytes of an event's 1,048,576-byte stored body for the event's other fields.
 pub const MAX_SUBJECTS: usize = 65_280;
-/// The detail of the `Refused` that `append` answers for a source whose position range is full. It is a state
-/// of the spool, not of the arrival: the producer keeps the arrival and appends it to the replacement spool.
+/// `append` returns `Refused` with this detail where the arrival passes the payload and subject bounds and the
+/// source's position range is full. The producer retains the arrival for the spool that
+/// [`IntakeSpool::replacement`] creates.
 pub const EXHAUSTED: &str = "the source has exhausted its position range";
 /// The detail of the `Unavailable` that `append` and an advancing `ack` answer where the log, with the file's
 /// page count and the write's reserve, would pass the count of frames that `open` admits. Before it answers, the
@@ -72,7 +75,6 @@ const LIVE: &str = "hold the live spool";
 const LOG: &str = "find the spool's log as a regular file";
 const HEADER: &str = "read the log's header";
 const TIMEOUT: &str = "set the busy timeout";
-const LOCK_FILE: &str = "spool.lock";
 const THRESHOLD: u64 = 1_000;
 const STEP: Duration = Duration::from_micros(100);
 /// The pinned engine's Unix index stores its count of mapped 32 KiB regions in the 16-bit `nRegion` field.
@@ -89,9 +91,12 @@ const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 /// A handle on one spool file. After an engine error other than a busy lock, after damage, after a failed read
-/// of the log's metadata or header and after an error of a commit, every call answers `Unavailable`, and the
-/// caller opens a new handle; after a busy lock or [`LOG_FULL`] the same handle goes on. Calls on one handle run one at a time: the busy timeout bounds each call's wait for the
-/// engine's lock and leaves out its wait for the handle, so each producer thread takes a handle of its own.
+/// of the log's metadata or header, or after a commit failure, every call that uses the handle's connection
+/// answers `Unavailable`, and the caller opens a new handle; [`IntakeSpool::replacement`] uses the base the
+/// handle holds in memory. A busy lock or [`LOG_FULL`] leaves the handle usable if its transaction ended.
+/// Calls that use the same connection run one at a time. The busy timeout starts after the call acquires the
+/// handle and begins waiting for the engine's lock. Use a separate handle per producer thread to avoid waiting
+/// for the handle.
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
     base: i64,
@@ -182,10 +187,8 @@ impl IntakeSpool {
     /// sync is such a descriptor. `create` holds `dir`'s advisory lock exclusively from its first entry to that
     /// last sync, and on every early return its connection closes before the lock is released.
     ///
-    /// A later spool replaces this one for producers once no producer appends here and every source is
-    /// acknowledged through its last position; its `now` must be later than this one's, so its base stands at
-    /// or above every position this spool issued and every cursor a kernel kept from it, and its first
-    /// delivery stands past each.
+    /// A host that replaces a spool makes the new spool through [`IntakeSpool::replacement`] on the old spool's
+    /// handle.
     ///
     /// Use a separate, non-nested spool directory with one physical parent. The spool reserves the advisory
     /// lock on `dir`. Close other SQLite clients before opening the first handle or upgrading the adapter.
@@ -356,22 +359,24 @@ impl IntakeSpool {
         hold: impl FnOnce(&Path) -> std::io::Result<File>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
     ) -> Result<Self, OpenError> {
-        Self::enter_then(dir, connect, hold, sync, |started, _| {
-            if started.elapsed() >= BUSY_TIMEOUT {
-                return false;
-            }
-            std::thread::sleep(RETRY);
-            true
-        })
+        Self::enter_then(
+            dir,
+            connect,
+            hold,
+            sync,
+            std::time::Instant::now,
+            sleep_to_retry,
+        )
     }
 
-    /// `retry` receives the loop's start time and the error to return if it declines another attempt.
+    /// `retry` receives the shared elapsed-time clock and the error to return if it declines another attempt.
     fn enter_then(
         dir: &Path,
         connect: impl Fn(&Path) -> Result<Connection, OpenError>,
         hold: impl FnOnce(&Path) -> std::io::Result<File>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
-        mut retry: impl FnMut(std::time::Instant, &OpenError) -> bool,
+        now: impl Fn() -> std::time::Instant,
+        mut retry: impl FnMut(&dyn Fn() -> Duration, &OpenError) -> bool,
     ) -> Result<Self, OpenError> {
         let dir = &resolve(dir).map_err(|error| match error.kind() {
             ErrorKind::NotFound | ErrorKind::NotADirectory => OpenError::NoSpoolFile,
@@ -389,9 +394,10 @@ impl IntakeSpool {
         sound(&path)?;
         let gate = gate(dir);
         let live = hold(dir).map_err(OpenError::io("open the spool directory"))?;
-        let started = std::time::Instant::now();
+        let started = now();
+        let elapsed = || now() - started;
         if let Some(gate) = &gate {
-            until(started, || gate.try_lock())?;
+            until(elapsed, || gate.try_lock())?;
         }
         let gated = gate.is_some();
         let mut answer = OpenError::io(LIVE)(TryLockError::WouldBlock.into());
@@ -408,6 +414,9 @@ impl IntakeSpool {
                 Err(TryLockError::Error(error)) => return Err(OpenError::io(LIVE)(error)),
             };
             if let Some(exclusive) = exclusive {
+                if elapsed() >= BUSY_TIMEOUT {
+                    return Err(answer);
+                }
                 match check_quiescent(&path) {
                     Ok(base) if exclusive => {
                         let kept = kept(&connect, &path)?;
@@ -437,7 +446,7 @@ impl IntakeSpool {
                     Err(error) => return Err(error),
                 }
             }
-            if !retry(started, &answer) {
+            if !retry(&elapsed, &answer) {
                 return Err(answer);
             }
         }
@@ -512,7 +521,8 @@ impl IntakeSpool {
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
             if share {
-                until(std::time::Instant::now(), || live.try_lock_shared())?;
+                let started = std::time::Instant::now();
+                until(|| started.elapsed(), || live.try_lock_shared())?;
             }
         }
         connection
@@ -541,8 +551,8 @@ impl IntakeSpool {
     /// The bound leaves every later millisecond's delivery positions free; a stored row above it is damage.
     /// Refusal leaves storage unchanged.
     /// `Unavailable` with the detail [`LOG_FULL`] where the log has no room for the write, and for a write lock
-    /// that stays held past the busy timeout; both leave the handle usable and the spool's deliveries and positions
-    /// unchanged.
+    /// that stays held past the busy timeout. A full log or busy lock leaves deliveries and positions unchanged.
+    /// If rollback leaves the transaction open, the handle closes.
     /// `Unavailable` also for another engine error before the commit, for a failed read of the log's metadata
     /// or header, and on a failed handle. `OutcomeUnknown` for an error of the
     /// commit itself, after which the handle has failed.
@@ -565,13 +575,7 @@ impl IntakeSpool {
                 return Err(Fault::Refused(EXHAUSTED));
             }
             let (name, last) = (source.as_str().as_bytes(), last + 1);
-            let long = match self.room(&write, 2 * GROWTH) {
-                Err(Fault::Full) => {
-                    write.rollback().map_err(Fault::engine("roll the append back"))?;
-                    return Err(Fault::Full);
-                }
-                long => long?,
-            };
+            let long = self.room(&write, 2 * GROWTH)?;
             write
                 .execute(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)
@@ -610,6 +614,84 @@ impl IntakeSpool {
         self.run(|connection| {
             let (_, acked) = self.range(connection, source)?;
             Ok((position(acked)?, false))
+        })
+    }
+
+    /// `replacement` creates the successor spool at `dir` with the creation time `now` and returns its handle.
+    /// It answers [`OpenError::NowOutOfRange`] for a `now` of 0 or of 2^43 milliseconds or more, then
+    /// [`OpenError::NowNotLater`] for a `now` less than 2 milliseconds after this spool's creation time, which
+    /// it takes from the base this handle holds in memory. Both answers come before any path is resolved, also
+    /// on a failed handle. Otherwise `replacement` returns the result of [`IntakeSpool::create`]`(dir, now)`,
+    /// on a failed handle too. The host passes a `dir` that follows `create`'s rules for a spool directory and
+    /// lies outside this spool's directory.
+    /// A passed call gives a base of this spool's base plus 2^21 or more, above this spool's ceiling, so each
+    /// position of the successor stands above every position this spool issued and every cursor a kernel kept
+    /// from it. For a spool created in the last two milliseconds under 2^43 the call refuses every `now`.
+    ///
+    /// # The host's order
+    ///
+    /// 1. The host watches [`IntakeSpool::left`] of each source it feeds, or meets a producer's [`EXHAUSTED`],
+    ///    or meets a persistent, size-based `append` refusal ([`LOG_FULL`]).
+    /// 2. It calls `replacement` on a handle of the newest spool.
+    /// 3. It points every producer at the new spool, and each producer appends its kept arrival there under
+    ///    the same key, so that every later append goes to the new spool.
+    /// 4. The kernel drains the old spool through `intake`, which commits each chunk before acknowledging it.
+    ///    After every append routed to the old spool has returned, the host checks `acked` and `last` for each
+    ///    source it feeds and continues the drain until the two positions match for every source.
+    /// 5. The host stops scheduling `intake` on the old spool, waits for its running `intake` calls to return,
+    ///    and builds a new kernel value over a handle on the new spool.
+    ///
+    /// # The host's rules
+    ///
+    /// - Every producer moves at step (3). If a producer appends through the old handle after the kernel
+    ///   finishes draining the old spool, the delivery stays unread.
+    /// - The kernel moves at step (5). A kernel built over the new handle before the drain passes over the old
+    ///   spool's unread deliveries, which stay stored and readable through the old handle; a read of the old
+    ///   spool after a position of the new one answers `Refused`.
+    /// - The host creates at most one successor per spool, using a handle to the newest spool. For two
+    ///   successors created from the same handle, equal `now` values give identical position ranges, and `now`
+    ///   values one millisecond apart give adjacent ranges.
+    /// - The host names every source it feeds; step (1) watches and step (4) waits for the named sources.
+    ///
+    /// If the call's [`IntakeSpool::create`] fails, the host retries at a fresh path with `now` at least two
+    /// milliseconds greater than the failed call's `now`. The host leaves any directory the failed call
+    /// created unused and continues to use pre-existing directories as before.
+    ///
+    /// # Errors
+    ///
+    /// `NowOutOfRange`, then `NowNotLater` with this spool's creation time as `earlier`, then each answer of
+    /// [`IntakeSpool::create`].
+    pub fn replacement(&self, dir: &Path, now: Timestamp) -> Result<IntakeSpool, OpenError> {
+        let millis = now.as_millis();
+        if millis == 0 || millis >= NOW_LIMIT {
+            return Err(OpenError::NowOutOfRange);
+        }
+        let earlier = self.base.unsigned_abs() >> BASE_SHIFT;
+        if millis < earlier.saturating_add(2) {
+            return Err(OpenError::NowNotLater {
+                earlier: Timestamp::from_millis(earlier),
+            });
+        }
+        Self::create(dir, now)
+    }
+
+    /// `left` returns the count of positions `source` has left in this spool: its ceiling, the lesser of
+    /// B + 2^20 and 2^63 - 1, less its last position. A source the spool never saw reads the whole range, 2^20,
+    /// or 2^20 - 1 in a spool created in the last millisecond under 2^43. Each accepted append lowers the count
+    /// by one, and a refused append and an acknowledgement preserve it. `left` measures the remaining capacity
+    /// for `source` at the time of the call. A source is drained where `acked` equals `last`, and exhausted
+    /// where `left` is 0.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` for a failed read or a failed handle.
+    pub fn left(&self, source: &SourceId) -> Result<u64, PortError> {
+        self.run(|connection| {
+            let (last, _) = self.range(connection, source)?;
+            Ok((
+                self.base.saturating_add(1 << BASE_SHIFT).abs_diff(last),
+                false,
+            ))
         })
     }
 
@@ -803,8 +885,8 @@ impl Intake for IntakeSpool {
     /// at or below it, so a repeat takes no write lock. Otherwise one write transaction reads the positions
     /// again, refuses a `through` past the last position, and sets the acknowledged position and deletes the
     /// deliveries at or below it. Where the log has no room for the write after a checkpoint that truncates it,
-    /// it answers `Unavailable` with the detail [`LOG_FULL`], moves no position and keeps the handle; a failed
-    /// read of the log's metadata or header answers `Unavailable` and fails the handle.
+    /// `ack` returns `Unavailable` with detail [`LOG_FULL`] and leaves positions unchanged.
+    /// The handle closes if rollback leaves the transaction open.
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
         const SET: &str = "set the acknowledged position";
         const UNDO: &str = "roll the acknowledgement back";
@@ -825,13 +907,7 @@ impl Intake for IntakeSpool {
                 return Ok(((), false));
             }
             let name = source.as_str().as_bytes();
-            let long = match self.room(&write, GROWTH) {
-                Err(Fault::Full) => {
-                    write.rollback().map_err(Fault::engine(UNDO))?;
-                    return Err(Fault::Full);
-                }
-                long => long?,
-            };
+            let long = self.room(&write, GROWTH)?;
             write
                 .execute(
                     "UPDATE source SET acked = ?2 WHERE name = ?1",
@@ -1281,27 +1357,42 @@ fn resolve(dir: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-/// `until` waits for another holder's lock until the busy timeout measured from `started`.
+/// `until` counts time already elapsed on the supplied clock toward the lock retry timeout.
 fn until(
-    started: std::time::Instant,
+    elapsed: impl Fn() -> Duration,
     try_lock: impl Fn() -> Result<(), TryLockError>,
 ) -> Result<(), OpenError> {
     loop {
         match try_lock() {
-            Err(TryLockError::WouldBlock) if started.elapsed() < BUSY_TIMEOUT => {
-                std::thread::sleep(RETRY);
+            Ok(()) if elapsed() >= BUSY_TIMEOUT => {
+                return Err(OpenError::io(LIVE)(TryLockError::WouldBlock.into()));
             }
+            Err(TryLockError::WouldBlock) if wait_to_retry(&elapsed, std::thread::sleep) => {}
             answer => return answer.map_err(|error| OpenError::io(LIVE)(error.into())),
         }
     }
 }
 
-/// `gate` opens `dir/LOCK_FILE` only when the directory entry itself is a regular file, and answers `None` for
-/// any other entry, a failed metadata lookup, or a failed open.
+/// `sleep_to_retry` caps the `RETRY` sleep at the time remaining before `BUSY_TIMEOUT` and returns `true` only
+/// if time remains afterward.
+fn sleep_to_retry(elapsed: &dyn Fn() -> Duration, _answer: &OpenError) -> bool {
+    wait_to_retry(elapsed, std::thread::sleep)
+}
+
+fn wait_to_retry(elapsed: impl Fn() -> Duration, sleep: impl FnOnce(Duration)) -> bool {
+    let remaining = BUSY_TIMEOUT.saturating_sub(elapsed());
+    if remaining.is_zero() {
+        return false;
+    }
+    sleep(RETRY.min(remaining));
+    elapsed() < BUSY_TIMEOUT
+}
+
 fn gate(dir: &Path) -> Option<File> {
+    use std::os::unix::fs::MetadataExt;
     let path = dir.join(LOCK_FILE);
     match fs::symlink_metadata(&path) {
-        Ok(found) if found.is_file() => File::open(&path).ok(),
+        Ok(found) if found.is_file() && found.nlink() <= 1 => File::open(&path).ok(),
         _ => None,
     }
 }

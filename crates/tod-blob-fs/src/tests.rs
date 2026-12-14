@@ -2304,7 +2304,8 @@ mod directory_sync {
 
     /// A first put that the root's sync refuses: it returns `Unavailable` with `detail`, quarantines the
     /// handle at "sync the root" with `class` and `code`, and stores nothing, its hash absent through the same
-    /// handle.
+    /// handle. The refused `put` leaves `total_changes()` at its baseline on the connection for `at`, with the
+    /// connection outside a transaction.
     fn refused_first_put(
         store: &FsBlobStore,
         at: tod_core::records::CompartmentId,
@@ -2312,6 +2313,7 @@ mod directory_sync {
         detail: &str,
         (class, code): (ErrorClass, i32),
     ) {
+        let before = changes(store, at).map_or(0, |(rows, _)| rows);
         let refused = store
             .put(at, bytes)
             .expect_err("the root's sync refuses the put");
@@ -2325,10 +2327,24 @@ mod directory_sync {
             (ROOT_SYNC, class, code)
         );
         assert_eq!(
+            changes(store, at),
+            Some((before, true)),
+            "the refused put left the connection's count of changed rows, which counts a write that was \
+             rolled back, where it stood, and the connection outside a transaction"
+        );
+        assert_eq!(
             store.get(at, &ContentHash::of(bytes)),
             Ok(None),
             "the refused put stored nothing"
         );
+    }
+
+    /// `total_changes()` counts row changes over the lifetime of the connection for `at`, rolled-back ones
+    /// included; the flag is true outside a transaction. `None` before the handle opens `at`.
+    fn changes(store: &FsBlobStore, at: tod_core::records::CompartmentId) -> Option<(u64, bool)> {
+        let state = store.lock();
+        let connection = &state.open.get(&at)?.connection;
+        Some((connection.total_changes(), connection.is_autocommit()))
     }
 
     /// A path that `create` opened, whether the directory it makes and an entry inside it stood then, and the
@@ -2696,6 +2712,103 @@ mod directory_sync {
         dir.planted(&root);
         let detail = "sync the root failed: other error, code 0";
         refused_first_put(&store, target, b"n", detail, (ErrorClass::Other, 0));
+        drop(store);
+        dir.finish();
+    }
+
+    /// `posix_rows` returns `TYPE START END` for each row of `table`, a text in the `/proc/locks` format, that is
+    /// a POSIX lock of the process `owner` on the inode `inode` of the device `major:minor`.
+    #[cfg(target_os = "linux")]
+    fn posix_rows(table: &str, owner: u32, (major, minor, inode): (u64, u64, u64)) -> Vec<String> {
+        let (owner, file) = (
+            owner.to_string(),
+            format!("{major:02x}:{minor:02x}:{inode}"),
+        );
+        table
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .filter(|row| row.len() == 8 && row[1] == "POSIX" && row[4] == owner && row[5] == file)
+            .map(|row| [row[3], row[6], row[7]].join(" "))
+            .collect()
+    }
+
+    /// `posix_locks` returns `TYPE START END` for each POSIX lock of this process on `path`'s device and inode,
+    /// from two reads of `/proc/locks` in a row that list the same locks, each once. `posix_locks` panics when
+    /// `READS` reads hold no such pair.
+    #[cfg(target_os = "linux")]
+    fn posix_locks(path: &Path) -> Vec<String> {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        const READS: usize = 32;
+        let found = fs::metadata(path).expect("read the file's metadata");
+        // `st_dev` holds the major's low 12 bits above the minor's low 8, and the higher bits of both above.
+        let device = found.dev();
+        let major = ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0xfff);
+        let minor = ((device >> 12) & 0xffff_ff00) | (device & 0xff);
+        let read = || {
+            let mut file = File::open("/proc/locks").expect("open the system's lock listing");
+            let (mut table, mut buffer) = (Vec::new(), vec![0; 65536]);
+            loop {
+                let count = file.read(&mut buffer).expect("read the lock listing");
+                if count == 0 {
+                    break;
+                }
+                table.extend_from_slice(&buffer[..count]);
+            }
+            let table = String::from_utf8(table).expect("the lock listing is text");
+            posix_rows(&table, std::process::id(), (major, minor, found.ino()))
+        };
+        let mut last = read();
+        for _ in 1..READS {
+            let next = read();
+            let once = (1..next.len()).all(|at| !next[..at].contains(&next[at]));
+            if once && next == last {
+                return next;
+            }
+            last = next;
+        }
+        panic!(
+            "no two of {READS} reads of /proc/locks in a row list the same locks on {path:?}, each once; the \
+             last read lists {last:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_put_refused_under_a_replaced_root_returns_ahead_of_the_logs_sync() {
+        let (_, target) = pair();
+        let (dir, root, store) = moved("replaced-root-log", Durability::Full, true);
+        dir.owner_dir(&root);
+        let log = root.join(crate::hex(target) + ".db-wal");
+        let planted = rusqlite::Connection::open(&log).expect("make a database at the log's name");
+        planted
+            .execute_batch("CREATE TABLE held (id INTEGER PRIMARY KEY); BEGIN IMMEDIATE")
+            .expect("hold the engine's write lock on the planted file");
+        let held = posix_locks(&log);
+        assert!(
+            !held.is_empty(),
+            "/proc/locks lists the engine's POSIX locks on the database planted at the log's name, under the \
+             device and inode numbers of the file's metadata"
+        );
+        let detail = "sync the root failed: other error, code 0";
+        refused_first_put(&store, target, b"n", detail, (ErrorClass::Other, 0));
+        assert_eq!(
+            posix_locks(&log),
+            held,
+            "the refused put returned before the log's sync: that sync opens the log by its name and closes \
+             it, and a descriptor of a file that closes releases the process's POSIX locks on the file"
+        );
+        drop(File::open(&log).expect("open the file at the log's name"));
+        assert_eq!(
+            posix_locks(&log),
+            Vec::<String>::new(),
+            "the listing is empty once the case has closed a descriptor of the planted file, so the listing \
+             above shows each such close"
+        );
+        planted
+            .execute_batch("ROLLBACK")
+            .expect("end the planted file's transaction");
+        drop(planted);
         drop(store);
         dir.finish();
     }
