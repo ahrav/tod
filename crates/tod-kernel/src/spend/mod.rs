@@ -25,6 +25,9 @@ impl Kernel {
     /// `IllegalTransition` if a hold already uses `correlation`, and `Denied(Budget)` above the cap. An
     /// over-cap request returns `OutOfRange` if `alert.note(...)` returns `None`, propagates errors from the
     /// note lookup, and maps a blob put error through `unavailable`.
+    ///
+    /// An admitted request returns `OutOfRange` if its put would leave the spend row fewer store versions, up to
+    /// `u64::MAX`, than its holds need to settle, one version for each hold.
     pub fn reserve_spend(
         &self,
         lease: &Lease,
@@ -68,8 +71,17 @@ impl Kernel {
             let refusal = match row.admit(scope.budget.cap(), Hold::new(correlation, amount, now)) {
                 Admit::Held => KernelError::IllegalTransition,
                 Admit::Admitted(grown) => {
-                    let put = fenced.put(Record::Spend(grown), expect);
-                    return Ok(Plan::Commit(put, Ok(())));
+                    // The put takes one store version of the row, and each hold's settle takes one more.
+                    let holds = u64::try_from(grown.holds.len()).ok();
+                    let last = expect
+                        .next()
+                        .zip(holds)
+                        .and_then(|(put, n)| put.checked_add(n));
+                    if last.is_some() {
+                        let put = fenced.put(Record::Spend(grown), expect);
+                        return Ok(Plan::Commit(put, Ok(())));
+                    }
+                    KernelError::OutOfRange
                 }
                 Admit::OverCap => {
                     let alert = Alert::Budget {

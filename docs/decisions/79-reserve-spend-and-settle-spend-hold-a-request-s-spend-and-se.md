@@ -46,6 +46,19 @@ fresh reads, so a lost lease or a cancellation answers by rows 1 to 5 and a rais
 versions show that the task, the cap and the spend row stood together when the spend row was read. A renewal moves
 the task row too and costs one more plan.
 
+An admitted request of row 8 keeps a store version of the spend row for each hold to settle. The put takes one
+version and each hold's settle one more, so the plan commits the put of the row at `v` (or of an absent row) only
+where the version the put stores, `v + 1` or 1, plus the count of the grown row's holds, the new one among them,
+stays at most `u64::MAX`; otherwise it answers `OutOfRange` with nothing written and no commit, after the second
+read of the task row and the scope row that every answer that commits nothing takes. The ceiling is the record
+store port's largest version, `u64::MAX`, past which `Expect::next` gives no version: the ceiling against which
+`dispatch` keeps an operation the store versions its send needs (the ledger's `SEND_VERSIONS`). So every hold that
+a reservation puts can settle, where a reservation that took the row's last version would leave each later settle a
+conflict on every plan and its hold standing for good. The rule leaves one case: an adapter whose own ceiling
+stands below the port's (the SQLite store's row version is a signed 64-bit number) is not known to the kernel,
+and on it a row near that ceiling can still take its last version; a port item for a store's version ceiling is on
+the lead's list for the contract's next freeze.
+
 `settle_spend` takes no lease, and its one put of the settled row under `Version(v)` carries no fence and no
 guard, so the worker that answered a request settles its hold after another worker's claim raised the task's
 token. `scope` is the scope its reservation read. An absent row and a correlation id that matches no hold (a

@@ -4,14 +4,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{
-    CommitError, Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+    CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
+    PendingSummary, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::records::{
-    Budget, CompartmentId, ContentHash, CorrelationId, Cost, EffectKind, FencingToken, Hold, Key,
-    Scope, ScopeId, Serves, Spend, Task, TaskId, TaskState, Timestamp, WorkerId,
+    Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EffectKind, EventId,
+    FencingToken, Hold, Key, Scope, ScopeId, Serves, SourceId, Spend, Task, TaskId, TaskState,
+    Timestamp, WorkerId,
 };
 use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, Lease};
-use tod_kernel::{DenialKind, KernelError};
+use tod_kernel::{DenialKind, Kernel, KernelError};
 
 mod support;
 
@@ -153,6 +155,140 @@ impl BlobStore for CountPuts {
     ) -> Result<Option<Vec<u8>>, PortError> {
         self.inner.get(compartment, hash)
     }
+}
+
+/// `Raised::get` adds `offset` to the stored version for `key` so tests can exercise spend rows near `u64::MAX`.
+/// A put for `key` with `Expect::Version(u64::MAX)` conflicts because a successful put would advance the shown
+/// version past `u64::MAX`.
+struct Raised {
+    inner: InMemoryRecordStore,
+    key: Key,
+    offset: u64,
+    tried: AtomicUsize,
+}
+
+impl Raised {
+    fn at(rig: &Rig, key: Key, version: u64) -> Arc<Self> {
+        let stored = rig.row(&key).version();
+        Arc::new(Self {
+            inner: rig.worker_store(),
+            key,
+            offset: version - stored,
+            tried: AtomicUsize::new(0),
+        })
+    }
+
+    fn version(&self) -> u64 {
+        self.get(&self.key).unwrap().unwrap().version()
+    }
+
+    fn tried(&self) -> usize {
+        self.tried.load(Ordering::SeqCst)
+    }
+
+    fn stored(&self, key: &Key, expect: Expect, put: bool) -> Expect {
+        match expect {
+            Expect::Version(version) if *key == self.key => {
+                let below = version.checked_sub(self.offset);
+                let below = below.filter(|_| !put || version < u64::MAX);
+                Expect::Version(below.unwrap_or(u64::MAX))
+            }
+            expect => expect,
+        }
+    }
+}
+
+impl RecordStore for Raised {
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.inner.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        let shown = |row: Versioned| {
+            if row.record().key() != self.key {
+                return row;
+            }
+            let version = row.version() + self.offset;
+            Versioned::new(row.into_record(), version)
+        };
+        Ok(self.inner.get(key)?.map(shown))
+    }
+
+    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        panic!("a spend verb scans the {kind:?} records")
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.inner.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.inner.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.open_waits_of_task(task, after, limit)
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.records_with(entry, after, limit)
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.records_due(index, through, after, limit)
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        self.tried.fetch_add(1, Ordering::SeqCst);
+        let mut stored = Transaction::new();
+        for guard in transaction.guards() {
+            stored = match guard {
+                Guard::Check(key, expect) => {
+                    stored.check(key.clone(), self.stored(key, *expect, false))
+                }
+                Guard::Fence(task, token) => stored.fence(*task, *token),
+            };
+        }
+        for put in transaction.puts() {
+            let expect = self.stored(&put.key(), put.expect(), true);
+            stored = stored.put(put.record().clone(), expect);
+        }
+        self.inner.commit(stored)
+    }
+}
+
+fn near_the_ceiling(rig: &Rig, scope: ScopeId, version: u64) -> (Arc<Raised>, Kernel) {
+    let store = Raised::at(rig, Key::Spend(scope), version);
+    let mut ports = rig.ports.worker().ports();
+    ports.record_store = store.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    (store, kernel)
 }
 
 fn first_attempt(store: &support::Hooked, from: usize) -> Result<(), CommitError> {
@@ -1084,12 +1220,14 @@ mod acceptance {
             let unleased = Lease::new(bare_task, FencingToken::INITIAL, at);
             refuse(&unleased, KernelError::NotLeased);
             let orphan = ScopeId::mint(at, rig.draw()).unwrap();
+            let granted = FencingToken::INITIAL.successor().unwrap();
             let waiting = task_in(orphan, |task| {
                 task.state = TaskState::Waiting;
+                task.fencing_token = FencingToken::INITIAL.successor().unwrap();
                 task.lease_holder = Some(WorkerId::mint(task.created_at, 7).unwrap());
                 task.lease_expires_at = Some(task.created_at);
             });
-            let waiting = Lease::new(waiting, FencingToken::INITIAL, at);
+            let waiting = Lease::new(waiting, granted, at);
             refuse(&waiting, KernelError::IllegalTransition);
             let orphaned = other.kernel.claim(task_in(orphan, |_| {})).unwrap();
             refuse(&orphaned, KernelError::NotFound(Key::Scope(orphan)));
@@ -1323,6 +1461,63 @@ mod acceptance {
             assert_eq!(w.kernel.settle_spend(scope, standing, cost(charge)), Ok(()));
             assert!(case.sum(scope) < sum, "the settle lowers the sum");
             assert_eq!(case.observer.runs(), 2);
+        }
+
+        #[test]
+        fn a_reservation_leaves_a_store_version_for_each_hold() {
+            let mut draws = stream("a_reservation_leaves_a_store_version_for_each_hold");
+            let holds = draws.index(8) + 1;
+            let amounts: Vec<u64> = (0..=holds).map(|_| draws.between(0, 1_000)).collect();
+            let charges: Vec<u64> = amounts.iter().map(|&at| draws.between(0, at)).collect();
+            let cap = amounts.iter().sum();
+            let top = u64::MAX - 1 - u64::try_from(holds).unwrap();
+
+            let case = Case::new();
+            let rig = &case.rig;
+            let stand = |count: usize| {
+                let scope = new_scope(rig, &case.observer, cap);
+                let ids: Vec<CorrelationId> = (0..count).map(|_| rig.correlation()).collect();
+                let mut row = Spend::new(scope, CompartmentId::of(scope), rig.at());
+                let standing = ids[..count - 1].iter().zip(&amounts);
+                let hold =
+                    |(&id, &amount): (&CorrelationId, &u64)| Hold::new(id, cost(amount), rig.at());
+                row.holds = standing.map(hold).collect();
+                rig.put(Record::Spend(row));
+                let (store, kernel) = near_the_ceiling(rig, scope, top);
+                let lease = case.worker().lease(rig, scope);
+                (scope, ids, store, kernel, lease)
+            };
+
+            let (fits, ids, store, kernel, lease) = stand(holds);
+            let id = ids[holds - 1];
+            let answer = kernel.reserve_spend(&lease, id, cost(amounts[holds - 1]));
+            let rule = "a reservation that leaves a version for each hold is taken";
+            assert_eq!(answer, Ok(()), "{rule}");
+            assert_eq!(store.version(), top + 1, "{rule}");
+            assert_eq!(case.spend(fits).holds.len(), holds, "{rule}");
+            for (n, &id) in ids.iter().enumerate().rev() {
+                let settle = kernel.settle_spend(fits, id, cost(charges[n]));
+                assert_eq!(settle, Ok(()), "each hold settles, the new one first");
+            }
+            let row = case.spend(fits);
+            assert!(row.holds.is_empty(), "every hold is settled");
+            assert_eq!(row.settled, cost(charges[..holds].iter().sum()));
+            let rule = "the last settle takes the largest version";
+            assert_eq!(store.version(), u64::MAX, "{rule}");
+
+            let (short, ids, store, kernel, lease) = stand(holds + 1);
+            let (caller, tried) = (&store.inner, store.tried());
+            let call = || kernel.reserve_spend(&lease, ids[holds], cost(amounts[holds]));
+            let want = KernelError::OutOfRange;
+            assert_refused(rig.observer(), caller, &rig.destination, want, call);
+            assert_eq!(store.tried(), tried, "the refusal attempts no commit");
+            assert_eq!(store.version(), top, "the row keeps its version");
+            for (n, &id) in ids[..holds].iter().enumerate() {
+                let settle = kernel.settle_spend(short, id, cost(charges[n]));
+                assert_eq!(settle, Ok(()), "each standing hold settles");
+            }
+            assert!(case.spend(short).holds.is_empty(), "every hold is settled");
+            assert_eq!(store.version(), u64::MAX - 1, "one version stays");
         }
     }
 }
