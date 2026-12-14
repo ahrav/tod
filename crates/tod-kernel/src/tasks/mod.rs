@@ -89,8 +89,8 @@ impl Kernel {
     /// further look for its completion after the commit. A continuing or parking step and `request_effect`
     /// share the checks in `plan_effect`. An effect whose stored operation is past `Intended` keeps the stored
     /// operation. A replacement of an `Intended` operation returns `Unavailable` after the `OutOfRange` check
-    /// where exactly one of the effect and the stored operation names `owner`, or both name `owner` and the
-    /// stored compartment differs from the task's. A new or replacement intent to `owner` then reads the scope
+    /// where exactly one of the effect and the stored operation names `owner`. A new or replacement intent to
+    /// `owner` then reads the scope
     /// row keyed by `task.scope`: the read returns `NotFound` with that key for an absent row, and a row whose
     /// compartment differs from the task's returns `Unavailable`.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {

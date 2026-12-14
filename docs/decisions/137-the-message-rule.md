@@ -56,13 +56,13 @@ kernel judges stands before the first blob put.
 the task, the scope or the payload of an `Intended` operation builds the envelope again from the requesting
 task. An operation's id derives from its destination and its compartment, so a stored `Intended` row under the
 id with another destination or another compartment is one that no verb writes. Where the stored row and the
-request stand on two sides of `owner`, or an owner row's compartment differs from the task's, the replacement
-returns `Unavailable` before this call puts its payload, since the wrap or the put would follow one side and the
-send the other; the answer repeats on each call that reaches this check over the same rows. Since ticket 63's
-gate, the row load that both verbs share answers `WrongTask` for a stored operation of another compartment ahead
-of this function (`63-a-stored-operation-of-another-compartment-takes-no-intent-an.md`), so through the verbs an
-owner row of another compartment answers `WrongTask`, and this function's comparison of the two compartments
-stands behind that answer.
+request stand on two sides of `owner`, the replacement returns `Unavailable` before this call puts its payload,
+since the wrap would follow one side and the send the other; the answer repeats on each call that reaches this
+check over the same rows. A stored operation of another compartment than the
+task's answers `WrongTask`, a kind a caller does not retry, in the row load that both verbs share, ahead of this
+function and for every destination (`63-a-stored-operation-of-another-compartment-takes-no-intent-an.md`); the
+lead ruled that kind for the row where this ticket met ticket 63's gate. The function's own comparison of an
+owner row's compartment, which no verb reaches behind that load, stands on the kernel's follow-up list.
 `61-the-publisher-s-rules-one-write-across-holders-unknown-as-a.md` left out a refusal inside `plan_effect`
 because both callers load the row by the id they derive; this check judges the row's destination and compartment
 fields under that id, which since this rule decide the payload's form and its place. A replacement where neither
@@ -94,9 +94,9 @@ stays in the blob store of the task's compartment, and its send goes on. The int
 compartment fields and walks no chain. The kind was taken as `Unavailable` because this branch's mark then
 answered it for an owner operation whose compartment differs from its task's, and the intent for a stored owner
 row of another compartment. Ticket 63's gate, which landed first, answers `WrongTask` for an operation row of
-another compartment at the mark and at the intent, ahead of both, so `Unavailable` names the mismatch of a task
-and its scope row and `WrongTask` that of an operation row and its task; one kind for both stands on the
-kernel's follow-up list. The limit: the answer repeats
+another compartment at the mark and at the intent, ahead of both, so `Unavailable` names one mismatch alone,
+that of a task and its scope row, and `WrongTask` names that of an operation row and its task. The limit, for
+that one check of the scope row: the answer repeats
 on each call that reaches this check over the same rows, since no verb moves a task or a scope row to another
 compartment, and a caller that retries `Unavailable` retries it. Weighed: `Denied(Read)`, the gate's kind, which
 a caller does not retry; the check compares two fields and judges no read set, so a task whose chain reads both
