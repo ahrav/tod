@@ -8,7 +8,9 @@ use tod_core::records::{
     ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Key, PayloadRef, RunId, ScopeId,
     Task, TaskState, TraceEntry, TraceId,
 };
-use tod_core::trace::{Manifest, TraceContext, TraceError, TraceLabel, run_entry_id};
+use tod_core::trace::{
+    MAX_MANIFEST_LEN, Manifest, ManifestError, TraceContext, TraceError, TraceLabel, run_entry_id,
+};
 use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy};
 
 use crate::gate::chain_reads;
@@ -19,6 +21,10 @@ const NOTHING: Cost = Cost::from_billionths(0);
 
 /// An input commit adds at most six entries (`INPUT_ROOM`) to its admission: five absence checks and one put.
 const INPUT_ROOM: usize = 6;
+
+/// A turn's manifest reserves 84 bytes of `MAX_MANIFEST_LEN` for its frame and allows 17 bytes for each trace
+/// part.
+const MOST_PARTS: usize = (MAX_MANIFEST_LEN - 84) / 17;
 
 struct History {
     position: u64,
@@ -131,6 +137,10 @@ impl Kernel {
         let compartment = task.compartment;
         let keep = |history: &mut History, entry: &TraceEntry| -> Result<(), KernelError> {
             let index = history.payloads.len() + 1;
+            if index >= MOST_PARTS {
+                let long = TraceError::MalformedManifest(ManifestError::TooLong);
+                return Err(KernelError::Trace(long));
+            }
             let hash = stored_hash(entry, compartment, index).map_err(kind_only)?;
             history.payloads.push(hash);
             Ok(())
