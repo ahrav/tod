@@ -1947,6 +1947,45 @@ mod acceptance {
         }
 
         #[test]
+        fn a_failed_read_cannot_clear_an_observed_head_refusal() {
+            run(
+                "a_failed_read_cannot_clear_an_observed_head_refusal",
+                |stream| {
+                    let (start, skew) = clocks(stream);
+                    let world = World::new(start, skew);
+                    let ci = source("ci");
+                    world.register(&ci, BOUND);
+                    world.push(&ci, oversized("refused", world.now()));
+                    assert_eq!(world.kernel.intake(&ci, 1), Err(KernelError::TooLarge));
+                    let error = port_error(stream, PortErrorKind::Unavailable, 1);
+
+                    for width in [0, 1] {
+                        world.advance(1);
+                        let failed_at = world.now();
+                        world.intake.fail_next_read(&ci, error.clone());
+                        world.intake.forget_calls();
+                        assert_eq!(
+                            world.kernel.intake(&ci, width),
+                            Err(KernelError::SourceUnreadable)
+                        );
+                        assert_eq!(world.intake.calls(), [read_at(&ci, Position::START, width)]);
+                        world.advance(1);
+                        let empty = IntakeOutcome::new(vec![], 0, Position::START);
+                        assert_eq!(world.kernel.intake(&ci, 0), Ok(empty));
+                        let health = world.health(&ci);
+                        assert_eq!(health.checked_at, Some(world.now()));
+                        assert_eq!(
+                            health.state,
+                            HealthState::Unreadable,
+                            "failed width {width}"
+                        );
+                        assert_eq!(health.last_failure, Some(refusal(failed_at)));
+                    }
+                },
+            );
+        }
+
+        #[test]
         fn repeats_ahead_of_a_refused_arrival() {
             run("repeats_ahead_of_a_refused_arrival", |stream| {
                 let (start, skew) = clocks(stream);
@@ -2663,6 +2702,106 @@ mod acceptance {
                     assert_eq!(reader.pending_events(&unknown), Err(missing));
                 },
             );
+        }
+
+        #[test]
+        fn dated_prefix_survives_a_duplicate_guard_conflict() {
+            run(
+                "dated_prefix_survives_a_duplicate_guard_conflict",
+                |stream| {
+                    let world = World::new(WIDER - 1, stream.between(1 << 22, 1 << 30));
+                    let ci = source("ci");
+                    world.register(&ci, BOUND);
+                    let repeat = arrival("repeat", b"repeat");
+                    world.push(&ci, repeat.clone());
+                    let prior = world.kernel.intake(&ci, 1).unwrap().stored[0];
+                    let before = world.now();
+                    world.push(&ci, repeat);
+                    let end = world.push(&ci, at_limit(&world, &ci, "edge-", before));
+                    world.push(&ci, oversized("refused", before));
+
+                    let store = world.hooked();
+                    let kernel = world.kernel_over(store.clone(), 4);
+                    let peer = world.kernel_over(world.no_scan(), 5);
+                    let clock = world.ports.record_store().worker();
+                    store.before_commit(move || {
+                        assert!(peer.bind(prior).unwrap().is_some());
+                        clock.set(Timestamp::from_millis(WIDER));
+                    });
+                    let got = kernel.intake(&ci, COMMIT).unwrap();
+                    assert_eq!(
+                        store.commit_attempts()[0],
+                        Err(CommitError::Conflict(Key::Event(prior)))
+                    );
+                    assert_eq!(
+                        got.position, end,
+                        "retry commits the entire admitted prefix"
+                    );
+                    assert_eq!(got.duplicates, 1);
+                    assert_eq!(world.event(got.stored[0]).created_at, before);
+                    assert_eq!(world.positions(&ci), [end; 2]);
+                    assert_eq!(world.cursor(&ci).last_failure, Some(refusal(world.now())));
+                },
+            );
+        }
+
+        #[test]
+        fn dated_prefix_survives_a_short_narrowed_read() {
+            run("dated_prefix_survives_a_short_narrowed_read", |stream| {
+                let skew = stream.between(1 << 22, 1 << 30);
+                for peer_writes in [false, true] {
+                    let world = World::new(WIDER - 1, skew);
+                    let ci = source("ci");
+                    world.register(&ci, BOUND);
+                    let before = world.now();
+                    let first = world.push(&ci, arrival("small", b"small"));
+                    let end = world.push(&ci, at_limit(&world, &ci, "edge-", before));
+                    world.push(&ci, oversized("refused", before));
+
+                    let short = world.ports.intake().read(&ci, Position::START, 1).unwrap();
+                    let store = world.hooked();
+                    let kernel = world.kernel_over(store.clone(), 4);
+                    let clock = world.ports.record_store().worker();
+                    let intake = world.intake.clone();
+                    let key = Key::SourceCursor(ci.clone());
+                    store.before_get(key.clone(), || {});
+                    store.before_get(key.clone(), move || {
+                        intake.reply_next_read(short);
+                        clock.set(Timestamp::from_millis(WIDER));
+                    });
+                    if peer_writes {
+                        store.before_get(key, world.peer_put_of_cursor(&ci));
+                    }
+                    let got = kernel.intake(&ci, COMMIT).unwrap();
+                    let expected = if peer_writes { first } else { end };
+                    assert_eq!(
+                        got.position, expected,
+                        "only an unbroken prefix keeps its date"
+                    );
+                    assert_eq!(got.stored.len(), if peer_writes { 1 } else { 2 });
+                    assert!(
+                        got.stored
+                            .iter()
+                            .all(|id| world.event(*id).created_at == before)
+                    );
+                    let mut calls = vec![
+                        read_of(&ci, Position::START),
+                        read_at(&ci, Position::START, 2),
+                        ack_of(&ci, first),
+                    ];
+                    if peer_writes {
+                        calls.push(read_at(&ci, first, COMMIT - 1));
+                    } else {
+                        calls.extend([
+                            read_at(&ci, first, 1),
+                            ack_of(&ci, end),
+                            read_at(&ci, end, COMMIT - 2),
+                        ]);
+                    }
+                    assert_eq!(world.intake.calls(), calls);
+                    assert_eq!(world.cursor(&ci).last_failure, Some(refusal(world.now())));
+                }
+            });
         }
     }
 }

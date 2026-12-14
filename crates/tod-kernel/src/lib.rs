@@ -89,7 +89,7 @@ pub enum KernelError {
     /// The call's commit holds more guards and puts than the transaction bound or a body past `MAX_BODY_LEN`,
     /// or intake refused an arrival too large to store or to bind and stored that refusal on the source's cursor.
     TooLarge,
-    /// Other handles changed the records the call read on each of its attempts.
+    /// The call exhausted its plan attempts. Conflicts, changed reads, and narrowing an intake prefix count.
     Contended,
     /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, a lease
     /// expiry leaves no later store time, or an operation's store version leaves too few versions for

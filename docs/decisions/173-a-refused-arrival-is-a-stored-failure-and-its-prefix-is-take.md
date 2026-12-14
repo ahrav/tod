@@ -46,7 +46,10 @@ arrival now. The rustdoc of `Kernel::intake` in `crates/tod-kernel/src/intake/mo
    the refused one: duplicates of stored keys and repeats of a key inside the read count with the new ones. A
    narrowed plan that reads the cursor at the version the narrowing plan read dates its events by the narrowing
    plan's store reading, taken behind the payload puts of the same arrivals, so every arrival ahead stays
-   admitted. A narrowed plan that reads another version, behind a peer's commit, judges its arrivals by its own
+   admitted. A conflict on a duplicate event leaves this date in place if the cursor version is unchanged.
+   A short read commits and acknowledges the arrivals it returned. The next chunk reads at most the number
+   still in the prefix and keeps its date if the cursor has the version written by this call. Once the prefix
+   is exhausted, the next chunk takes a fresh reading. A plan that reads another cursor version judges by its own
    store reading, and an arrival ahead whose event fits the bound only at the earlier reading is refused by it:
    the plan narrows again or stores the refusal.
 3. **R8.** The way past a refused arrival is stated and exercised where it is enforced: an adapter refuses at
@@ -57,8 +60,11 @@ arrival now. The rustdoc of `Kernel::intake` in `crates/tod-kernel/src/intake/mo
 
 One judge stands where the test of unbound arrivals stood, behind the chunk's payload puts. It runs on each
 arrival that is the first of its key in the read and whose delivery lookup missed, so no duplicate is judged. It
-builds the event as the commit would store it, binds a stand-in task where the event names none, and encodes
-it; it refuses and admits at the same byte as the test it replaces.
+builds the event as the commit would store it and checks that its body fits with a task bound. Each subject
+encodes in 16 bytes. After reserving the maximum lengths of the source, delivery key and event kind, plus 256
+bytes for the remaining fields and length prefixes, an event whose subjects fit the remaining space needs no
+extra encoding. Above that conservative threshold, the judge uses the stored encoder with a stand-in task
+where the event names none. The encoder decides the exact boundary; an event at the limit is admitted.
 
 - **A refused arrival first in the read (`k` of 0).** The chunk's plan commits the failure on the cursor,
   dated by the store reading that dates the chunk's events, under the cursor version the plan read ahead of
@@ -81,14 +87,14 @@ it; it refuses and admits at the same byte as the test it replaces.
   within the contract meets the check at no extra port call.
 - **Arrivals ahead of a refused one (`k` of 1 or more).** The chunk narrows its read to `k` and plans again. The
   plan that narrows counts among the chunk's eight, and the width `k` holds for the later plans of the same
-  chunk. The prefix commits as an ordinary chunk, with its acknowledgement. The next chunk of the call asks the
+  chunk. Each page of the prefix commits before its acknowledgement. After the last page the call asks the
   lesser of `max` less what the call consumed and `COMMIT_BOUND`, and meets the refused arrival first. A call
   whose `max` equals `k` reads no refused arrival: it consumes the `k` deliveries, returns the new ids among
   them and counts the others as duplicates, and stores no failure; the next call stores it.
 - **A call with `max` of 0.** A chunk that reads with a bound of 0 keeps a stored failure whose kind is
   `Refused` and whose detail is the text below, an adapter's failure of that kind and text included, and
-  clears every other failure, as before. A chunk that reads with a bound of one arrival or more clears the
-  stored failure as before. Such a chunk still commits a good check and acknowledges through the stored
+  clears every other failure, as before. A successful chunk that reads with a bound of one arrival or more
+  clears the stored failure as before. Such a chunk still commits a good check and acknowledges through the stored
   position, so it still repairs a lost acknowledgement.
 
 ## The detail text
@@ -112,8 +118,11 @@ every committed chunk cleared the stored failure, so a call with `max` of 0, whi
 the refusal and show a stopped source as `Quiet` or `Busy`. The rule keeps the refusal there. It reads the
 stored kind and text because no rule by kind alone can tell the kernel's refusal from an adapter's refused
 read, and a new field of the cursor's failure would grow the public surface and a stored form beyond what this
-increment's surface rule allows. The comparison stands in the chunk's plan, where every committed chunk cleared
-the stored failure before, and needs no new field.
+increment's surface rule allows. If a read fails while the refusal stands, `intake` returns `SourceUnreadable`
+when it has consumed nothing. When that failure is current, the cursor records the time of the failed read but
+keeps the refusal reason: the adapter supplied no delivery that could establish that the head changed. A later
+successful read of width zero can refresh the good check without reporting a blocked source as healthy. For a
+cursor without this refusal, the adapter's error remains the stored reason.
 
 ## The way past a refused arrival
 
@@ -131,8 +140,9 @@ the refusal and its time while the newer of the cursor's good check and stored f
 `stale_after_ms`, and `Stale` after that, with the refusal still in `last_failure`. A call with `max` of 0
 refreshes the good check and keeps the refusal, and checks no delivery. A host learns that the head delivery
 changed from outside the kernel, or from a later `intake` with `max` of 1 or more, which reads the head again:
-it renews the refusal, clears it with a committed chunk, or stores a failed read. Each such call repeats the
-chunk's lookups, payload puts and commit.
+it renews the refusal or clears it with a committed chunk. A failed read retains the refusal reason and
+updates the time subject to the existing newer-evidence check. A read that returns the refused delivery
+repeats the chunk's lookups, payload puts and commit.
 
 ## What else holds
 
