@@ -1,6 +1,7 @@
 //! `create` makes a new store directory containing `store.db`. `open` requires an existing store.
 //! `from_connection` validates a store on a connection the caller opened. Each returns a handle once the
-//! checks pass and any pending layout steps have run. `now` reads the store's clock.
+//! checks pass, any pending layout steps have run and a store below this binary's form level stands at it.
+//! `now` reads the store's clock.
 //!
 //! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed
 //! reads use the index columns that every put writes. A handle is quarantined when its commit meets an engine
@@ -11,7 +12,7 @@
 //! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads,
 //! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the
 //! transaction open, the handle closed its connection, and every later read and `now` on it returns
-//! `Unavailable`; a caller reads through another handle. A read of a row above this binary's form level
+//! `Unavailable`; a caller reads through another handle. A read of a row above its kind's level
 //! returns `Refused` and quarantines nothing. `put` refuses a body above `MAX_BODY_LEN`, and a stored cell above
 //! it, which only a writer outside the adapter can make, is loaded by the engine up to the engine's own bound
 //! before the adapter refuses it. `docs/decisions/` records the rules under "SQLite record store", and the second
@@ -118,7 +119,7 @@ impl SqliteStore {
     /// In order, `create` makes `dir` with mode 0700, creates `store.db` empty with mode 0600, syncs and closes
     /// it, opens the existing file read-write, sets a 5-second busy timeout and `synchronous=FULL`, switches to
     /// the write-ahead log, runs one `BEGIN IMMEDIATE` transaction that sets the application id, runs every
-    /// layout step, inserts the `meta` row at the layout the steps reach, `(1, 2, 1, 0)` at layout 2, and sets
+    /// layout step, inserts the `meta` row at the layout the steps reach, `(1, 2, 2, 0)` at layout 2, and sets
     /// `user_version`, and syncs `dir`, then its
     /// parent. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
     /// and the life of the returned handle.
@@ -253,7 +254,8 @@ impl SqliteStore {
     /// the step failed; recovery reads past them.
     ///
     /// `open` opens the store directory's handle behind its checks by name and mode and before its first read
-    /// of the file, and syncs it once after its checks and every pending layout step have passed, behind the
+    /// of the file, and syncs it once after its checks, every pending layout step and the raise of a lower form
+    /// level have passed, behind the
     /// restore of the close checkpoint. The sync covers the entries the call made in the store directory, the
     /// log's name where the call's first read made the log; a passed sync is no evidence for an entry that stood
     /// before the handle opened, an `open` beside a quarantined handle included, and the directory's own name rests
@@ -340,9 +342,12 @@ impl SqliteStore {
     /// Validation rejects `query_only`, sets and verifies `read_uncommitted=OFF` and `count_changes=OFF`, and requires an empty `temp` schema.
     /// A read transaction checks the schema, file length against page size and count, header, and `meta` row in order.
     /// Validation then rejects a store SQLite marks read-only.
-    /// Migration repeats validation under the write lock acquired by `BEGIN IMMEDIATE`.
+    /// Where a layout step is pending or the `meta` row's form level is below this binary's, migration repeats
+    /// validation under the write lock acquired by `BEGIN IMMEDIATE`, runs the pending steps, raises the form level
+    /// with one statement and validates again before its `COMMIT`.
     /// For layouts below 2, `SELECT EXISTS` checks the record table. A populated table yields `PopulatedOlderLayout` before any migration step runs.
-    /// An error from the migration's `COMMIT` can come after the new layout became durable, and the caller reopens
+    /// An error from the migration's `COMMIT` can come after the new layout or form level became durable, and the
+    /// caller reopens
     /// the store to learn its layout.
     ///
     /// A refused connection keeps its close checkpoint disabled for every database, including attachments.
@@ -352,7 +357,7 @@ impl SqliteStore {
     /// `from_connection` takes the store directory as the parent of the connection's path, as the engine names
     /// it, opens that directory's handle before its first read of the file and syncs it at the same point as
     /// `open`, with `open`'s answers: the call can return a handle whose `fault()` is set, and the caller leaves
-    /// that state as `open` states. Pending layout steps commit before the sync.
+    /// that state as `open` states. Pending layout steps and the raise commit before the sync.
     ///
     /// `from_connection` is for a connection opened on the file that stands at the path. From the connection's
     /// open to the call's return, the caller keeps the store's directory and its entries as they are. Before the
@@ -635,7 +640,9 @@ fn check(
 
 /// `migrate` rechecks the store under the write lock, so it applies only the steps that are still pending
 /// and refuses a store that another process moved past this binary's layout. It then refuses a store below
-/// `layout::LEAST_POPULATED` that holds a record, before any step runs.
+/// `layout::LEAST_POPULATED` that holds a record, before any step runs. In the same transaction, after any step,
+/// it raises a `meta` row below this binary's form level with one statement, and the last check commits only a
+/// store at this binary's layout and form level. A store already at both commits no write.
 fn migrate(
     connection: &Connection,
     steps: &[&str],

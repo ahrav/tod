@@ -112,7 +112,7 @@ pub trait RecordStore: Send + Sync {
     /// `commit` judges the transaction and applies its puts in one atomic step against every other commit, so each
     /// guard and put expectation still holds when the puts land. An available store returns
     /// [`CommitError::Invalid`] when [`Transaction::is_valid`] returns `false` or when a put's record holds a
-    /// `schema_version` other than the one the record constructors stamp, [`SchemaVersion::INITIAL`], or a
+    /// `schema_version` that differs from its [`RecordKind::level`], or a
     /// stored body longer than [`MAX_BODY_LEN`], both of which [`encode`] refuses, then judges
     /// the guards in list order, then each put's expectation in list order, against the state before the commit,
     /// and returns the first failure. Each put stores the version [`Expect::next`] gives, so a put under `Version(u64::MAX)`
@@ -383,9 +383,8 @@ pub enum CommitError {
     Conflict(Key),
     /// The fenced task is absent or holds a different fencing token.
     Fenced(TaskId),
-    /// [`Transaction::is_valid`] returned `false`, or a put's record holds a `schema_version` other than
-    /// the one the record constructors stamp, [`SchemaVersion::INITIAL`], or a stored body longer than
-    /// [`MAX_BODY_LEN`].
+    /// [`Transaction::is_valid`] returned `false`, or a put's record holds a `schema_version` that differs from
+    /// its [`RecordKind::level`], or a stored body longer than [`MAX_BODY_LEN`].
     Invalid,
     /// The store could not take the commit, or lost the answer to a commit that may have applied, so the
     /// outcome can be unknown. A later read shows the current state and names no attempt that wrote it, and a
@@ -3964,8 +3963,7 @@ fn applies_nothing(store: &dyn RecordStore, records: [&Record; 2]) {
     }
 }
 
-/// The versions refused for each kind are each version below the kind's level, the level's successor, a version
-/// whose low 32 bits equal the level, and the largest version.
+/// Each record kind requires a `schema_version` equal to its [`RecordKind::level`].
 fn unknown_schema_version_is_invalid(store: &dyn RecordStore, mint: &mut Mint) {
     let held = Record::Subject(mint.subject());
     put_new(store, &held);

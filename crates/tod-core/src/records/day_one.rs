@@ -67,6 +67,10 @@ pub struct Scope {
 /// `delivery_id` is the source and the source's own key, by which a redelivery is recognized. `subjects` are
 /// the subjects the event concerns. `payload_hash` is the hash of the delivered bytes. `task` is the task the
 /// event is bound to, and `correlation_id` the wait correlation the event completes, where it carries one.
+///
+/// `delivered_by` records the event's delivery origin. `DeliveredBy::Unrecorded` leaves open whether a
+/// connection delivered the event. The level 1 body reader and [`Event::new`] set `delivered_by` to
+/// `DeliveredBy::Unrecorded`. `DeliveredBy::Internal` records an internal origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub id: EventId,
@@ -157,6 +161,33 @@ pub struct Operation {
 /// `run` is the run that took the step and `kind` the step's label. `model_version` and
 /// `instruction_version` name the model and the instructions where the step used them. `payload_ref` points to
 /// the step's bytes and `cost` is what the step spent.
+///
+/// `trace` is the id of the first entry of the logical trace this step belongs to; the entry's own `id` stays its
+/// identity. `cause` is the step's primary cause: `Cause::By` holds the key of the trace entry that caused this
+/// one, or of the stored record the entry's path starts at. `inputs` holds the keys of additional records the
+/// step joined or acted on. `started_at` and `ended_at` use milliseconds. A `None` in `trace`, `started_at`,
+/// `ended_at`, `component` or `outcome`, and an empty `inputs`, each mean that this entry leaves that value
+/// unrecorded.
+///
+/// `Cause::Legacy` marks an entry read from a level 1 body, and only that reader assigns it.
+/// [`TraceEntry::new`] sets `cause` to `Cause::Unrecorded`, the level 2 marker for an unspecified cause. Trace
+/// writers follow these rules:
+///
+/// - W1. A verb writes `Cause::Unrecorded` or `Cause::By`.
+/// - W2. Every entry a verb writes names its primary cause in `cause`: the key of an earlier trace entry, or the
+///   key of the stored record the path starts at.
+/// - W3. Every key in `cause` and `inputs` names a record that is stored when the entry commits, and each
+///   `cause` path visits each entry on that path once.
+/// - W4. A path starts at a stored `Event`.
+/// - W5. For each receipt stored on an operation, an entry has the kind label `receipt` and an outcome other
+///   than `Failed`, names that operation in `inputs`, and has the operation's task as its `task`.
+/// - W6. For each operation that enters `Failed` or `Unknown`, and for each operation that a call left
+///   `Dispatched` and a later call settles, an entry has an `outcome` of `Failed`, names that operation in
+///   `inputs`, and has the operation's task as its `task`. The call that stores the operation's outcome writes
+///   the trace entry; for an attempt left open, the call that settles the attempt writes the trace entry.
+/// - W7. Following `cause` from an entry that stands for a receipt or an error ends at the stored event that
+///   started the operation's task. The terminal event's id matches the id of the event `bind` used to create
+///   the task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceEntry {
     pub id: TraceId,
@@ -294,7 +325,8 @@ impl Scope {
 }
 
 impl Event {
-    /// Builds a `Pending` event with no subjects, no task and no correlation id.
+    /// Builds a `Pending` event at `RecordKind::Event.level()` with an empty subject list, `None` for the task
+    /// and the correlation id, and `delivered_by` set to `DeliveredBy::Unrecorded`.
     #[must_use]
     pub fn new(
         id: EventId,
@@ -414,7 +446,9 @@ impl Operation {
 }
 
 impl TraceEntry {
-    /// Builds a trace entry with no model version and no instruction version.
+    /// Builds a trace entry at `RecordKind::TraceEntry.level()` with `None` for the model version and the
+    /// instruction version, `cause` set to `Cause::Unrecorded`, `inputs` empty, and `None` for `trace`,
+    /// `started_at`, `ended_at`, `component` and `outcome`.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(

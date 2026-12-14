@@ -223,9 +223,9 @@ fn body<T: Serialize, F: Flavor>(
     })
 }
 
-/// The stored body of `record`: its tag, then its struct. Equal records give equal bytes. A record whose
-/// `schema_version` is not `SchemaVersion::INITIAL` has no body and gives `NotCurrent`, and a record whose body
-/// would be longer than `MAX_BODY_LEN` gives `TooLarge`.
+/// `encode` serializes `record.schema_version.get()` followed by the record struct. Equal records produce equal
+/// bytes. `encode` returns `NotCurrent` when `record.schema_version` differs from the record kind's level and
+/// `TooLarge` when the encoded body would exceed `MAX_BODY_LEN`.
 pub fn encode(record: &Record) -> Result<Vec<u8>, FormError> {
     serialize_body(record, Bounded::new(MAX_BODY_LEN))
 }
@@ -255,10 +255,12 @@ fn serialize_body<F: Flavor>(record: &Record, output: F) -> Result<F::Output, Fo
 /// The record of `kind` that `bytes` hold, read as the shape of `kind`.
 ///
 /// `kind` alone selects the shape, and a body holds no kind code, so bytes written for one kind may decode as
-/// another; a store reads `kind` from its row and compares the decoded record's key with the row's key. On
-/// success the record is the one value whose `encode` gives `bytes`. The refusals, in the order `decode` makes
+/// another; a store reads `kind` from its row and compares the decoded record's key with the row's key. For a
+/// body at the kind's level, the record is the one value whose `encode` gives `bytes`. For an `Event` or
+/// `TraceEntry` with a tag below `kind.level()`, `decode` returns a record with `schema_version` set to
+/// `kind.level()`. The refusals, in the order `decode` makes
 /// them: `Truncated` for bytes that end inside the tag, and `Malformed` for a tag varint longer than a `u64`;
-/// `ZeroTag` for a tag of 0; for a tag above `SchemaVersion::INITIAL`, `NotCanonical` where the tag carries a
+/// `ZeroTag` for a tag of 0; for a tag above `kind.level()`, `NotCanonical` where the tag carries a
 /// needless byte and `NewerThanReader` otherwise; `TooLarge` for more than `MAX_BODY_LEN` bytes; `Truncated` for
 /// bytes that end inside a field, `Malformed` for a field whose bytes break the wire format and `InvalidValue`
 /// for a field value its type refuses; `TrailingBytes` for bytes after the body; `TagMismatch` for a whole body
@@ -307,7 +309,7 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
     match encode(&record) {
         Ok(again) if again == bytes => Ok(record),
         Ok(_) => Err(FormError::NotCanonical),
-        // At level 1 the tag equals `SchemaVersion::INITIAL`, so `NotCurrent` means the body's own
+        // On this path the tag equals `kind.level()`, so `NotCurrent` means the body's own
         // `schema_version` differs from the tag.
         Err(FormError::NotCurrent { version, .. }) => Err(FormError::TagMismatch {
             kind,

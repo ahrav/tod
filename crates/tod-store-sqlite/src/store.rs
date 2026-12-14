@@ -394,7 +394,7 @@ enum Wanted<'a> {
 }
 
 /// Decodes a row's body as `kind` from the engine's bytes and checks that the record's key equals the row's key,
-/// that its version is 1 or more and that it holds the `wanted` entry. A body above the binary's level is
+/// that its version is 1 or more and that it holds the `wanted` entry. A body above its kind's level is
 /// `Refused` with both numbers.
 fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versioned, Bad> {
     let cells = (row.get_ref(0), row.get_ref(1), row.get_ref(2));
@@ -459,8 +459,8 @@ fn version_of(connection: &Connection, key: &Key, phase: Phase) -> Result<Option
 
 /// Reads the `meta` row and compares the schema's rows, requiring what the handle's checks found and a clock
 /// mark of 0 or more, then judges the guards in list order and runs the puts in list order. A fence counts a
-/// task row that `checked` refuses as damage, also a body above the binary's level, since the `meta` row read
-/// in this transaction holds the binary's level.
+/// task row that `checked` refuses as damage, also a body above its kind's level, since the `meta` row read
+/// in this transaction holds the binary's form level.
 fn judge(
     connection: &Connection,
     guards: &[Guard],

@@ -1,0 +1,82 @@
+# What the level 2 fields of Event and TraceEntry mean
+Area: Records
+
+This entry corrects one sentence of "What a record's constructor takes" (`4-what-a-record-s-constructor-takes.md`),
+that each `new` "sets `schema_version` to `SchemaVersion::INITIAL` itself", and one of "The nine records keep one
+plain form, frozen at the seal" (`4-the-nine-records-keep-one-plain-form-frozen-at-the-seal.md`), that in each struct
+"the four common fields" come last. Each `new` now sets `schema_version` to its kind's level, `RecordKind::level`: 2
+for `Event` and `TraceEntry`, 1 for the others. The four common fields end each record's level 1 fields; `Event` and
+`TraceEntry` hold their level 2 fields behind `schema_version`, and `records::nine_records_keep_the_plain_form` reads
+them from a second list, `LATER_FIELDS`. The rest of both entries stands.
+
+## The fields
+
+`Event` holds `delivered_by: DeliveredBy` behind `schema_version`. `TraceEntry` holds seven fields behind it, in this
+order: `trace: Option<TraceId>`, `cause: Cause`, `inputs: Vec<Key>`, `started_at: Option<Timestamp>`,
+`ended_at: Option<Timestamp>`, `component: Option<Component>` and `outcome: Option<Outcome>`. The value types stand in
+`crates/tod-core/src/records/causal.rs`, and four labels of 1 to 64 bytes of the label alphabet join the label types:
+`ComponentName`, `ComponentVersion`, `FaultCode` and `ConnectionId`. Each enum is closed and numbers its variants from
+0 in this order: `Cause` holds `Legacy`, `Unrecorded` and `By(Key)`; `DeliveredBy` holds `Unrecorded`, `Internal` and
+`Connection(ConnectionId)`; `Outcome` holds `Completed` and `Failed { class, code }`, which `Outcome::failed` builds;
+`FaultClass` holds the ten classes `InvalidInput`, `Unauthorized`, `DeniedByPolicy`, `NotFound`, `Conflict`,
+`RateLimited`, `Timeout`, `Unavailable`, `UnknownOutcome` and `InternalFault`. `Component` holds a name label and a
+version label behind `Component::new`. Every type of a new field derives `Debug`, `Clone`, `PartialEq` and `Eq`.
+
+## What each field and each absent value means
+
+- `delivered_by` records which connection delivered the event. `DeliveredBy::Unrecorded` says that no connection was
+  recorded; it does not say that no connection delivered the event. `DeliveredBy::Internal` is a positive statement
+  that no source delivered the event, and it is never a default: no constructor and no reader gives it.
+  `DeliveredBy::Connection` names the connection that delivered it.
+- `trace` is the id of the first entry of the logical trace this step belongs to; the entry's own `id` stays its
+  identity.
+- `cause` is the step's primary cause. `Cause::Legacy` is assigned only where a level 1 body is read.
+  `Cause::Unrecorded` marks a level 2 entry whose writer named no cause. `Cause::By` holds the key of the trace entry
+  that caused this one, or of the stored record the entry's path starts at.
+- `inputs` holds each further record the step joined or acted on: an operation, a wait and its completion event,
+  another entry.
+- `started_at` and `ended_at` are when the step began and when it ended, in milliseconds; their clock is fixed before
+  the first writer sets one.
+- `component` is the component that took the step, by its name and version labels.
+- `outcome` is how the step ended: `Completed`, or `Failed` with one of the ten classes and a stable code label.
+- A `None` in `trace`, `started_at`, `ended_at`, `component` or `outcome`, and an empty `inputs`, each say that this
+  entry records no such value. No reader takes an absent value to mean that a step is still running, was left open,
+  succeeded, or joined nothing.
+
+The meaning stands in the rustdoc of `Event` and `TraceEntry` as well, except three sentences that the builders'
+comment check refused in every wording tried: that `DeliveredBy::Internal` is never a default; that `component` is the
+component that took the step and `outcome` is how it ended; and that `started_at` and `ended_at` are when the step began
+and ended (the rustdoc states their unit). Those three stand here alone.
+
+## The fill and the constructor
+
+The two sets of values differ in `cause` alone. The reader of a level 1 body fills an event with
+`DeliveredBy::Unrecorded` and a trace entry with `Cause::Legacy`, `inputs` empty and every other later field `None`.
+`Event::new` keeps its seven parameters and `TraceEntry::new` its nine; `Event::new` sets `DeliveredBy::Unrecorded`,
+and `TraceEntry::new` sets `Cause::Unrecorded`, `inputs` empty and every other later field `None`. So a trace entry
+filled from level 1 differs from `TraceEntry::new` of the same values in `cause` alone, and the stored mark tells an old
+entry from a new entry with no cause. No verb writes a new field in this change.
+
+## The conventions the writers of the causal path honor
+
+- W1. A verb never writes `Cause::Legacy`. Only the reader of a level 1 body assigns it.
+- W2. Every entry a verb writes names its primary cause in `cause`: the key of an earlier trace entry, or the key of
+  the stored record the path starts at.
+- W3. Every key in `cause` and `inputs` names a record that is stored when the entry commits, and following causes
+  never returns to an entry already passed.
+- W4. In this increment a path starts at a stored `Event`. A timed-out wait and a source's cursor join the root kinds
+  with the first writer that cites one.
+
+W5 to W7 stand in the rustdoc of `TraceEntry` beside W1 to W4, and the decision entry of the walk's ticket holds them.
+
+## Which connection delivered an event
+
+`deliverer(event, cursor, intake)` is one pure, total function that answers which connection delivered an event. A
+stored value wins whatever cursor is handed in: `DeliveredBy::Connection(id)` answers `Deliverer::Recorded(id)` and
+`DeliveredBy::Internal` answers `Deliverer::Internal`. For an event with `DeliveredBy::Unrecorded`, it answers
+`Deliverer::Inferred(intake)` where a cursor was handed in whose `source` equals the source of the event's delivery id,
+and `Deliverer::Uncertain` otherwise. The result type has four values, so an inferred answer stays apart from a
+recorded connection that equals the intake's id. The answer is an inference for events stored before intake records
+connections, and it holds while every registered source is the intake connection's; the builders' comment check
+refused that sentence in five wordings, so the rustdoc states the second half alone and the first stands here. No
+production code calls the function yet.

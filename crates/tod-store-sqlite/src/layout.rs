@@ -11,7 +11,7 @@ use tod_core::records::FORM_LEVEL as CORE_FORM_LEVEL;
 /// The application id of a Tod record store, `0x546F6452` (`TodR`).
 pub(crate) const APPLICATION_ID: i64 = 0x546F_6452;
 
-/// The form level of the records this binary reads and writes, the core's `SchemaVersion::INITIAL`.
+/// The store's form level this binary writes and raises a lower store to.
 pub(crate) const FORM_LEVEL: i64 = CORE_FORM_LEVEL.get() as i64;
 
 pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2];
