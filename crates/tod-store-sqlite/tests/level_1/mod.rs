@@ -1,8 +1,3 @@
-#![allow(
-    dead_code,
-    reason = "each test binary takes the part of the module it needs"
-)]
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -56,7 +51,7 @@ impl Fixture {
     }
 }
 
-pub fn records() -> Fixture {
+pub fn decoded() -> Fixture {
     let event_body = hex(EVENT_PLAIN);
     let entry_body = hex(TRACE_ENTRY_FULL);
     let Ok(Record::Event(event)) = decode(RecordKind::Event, &event_body) else {
@@ -82,7 +77,7 @@ pub fn records() -> Fixture {
 }
 
 pub fn build(dir: &Path) -> Fixture {
-    let fixture = records();
+    let fixture = decoded();
     let store = SqliteStore::create(dir, clock()).expect("create the store");
     let transaction = fixture
         .records()
@@ -132,9 +127,7 @@ pub fn cells(connection: &Connection) -> Vec<Vec<Value>> {
 }
 
 pub fn form_level(connection: &Connection) -> i64 {
-    connection
-        .query_row("SELECT form_level FROM meta", [], |row| row.get(0))
-        .expect("read the form level")
+    meta(connection)[2]
 }
 
 pub fn meta(connection: &Connection) -> [i64; 4] {

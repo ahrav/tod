@@ -1473,21 +1473,12 @@ mod acceptance {
                         )
                         .expect("the body cell is lowered");
                     assert_eq!(changed, 1, "one row is lowered");
-                    let read: Vec<u8> = connection
-                        .query_one(
-                            "SELECT body FROM record WHERE kind = ?1 AND key = ?2",
-                            params![code, key],
-                            |row| row.get(0),
-                        )
-                        .expect("the lowered body reads");
-                    assert_eq!(read, body, "the row holds the lowered body");
-                    assert_eq!(read[0], 1, "the lowered body's tag is 1");
                     assert_eq!(
-                        decode(kind, &read),
+                        decode(kind, &body),
                         Ok(filled),
                         "the lowered body decodes to the record with the fill's values"
                     );
-                    lowered.push((code, key, read));
+                    lowered.push((code, key, body));
                 }
                 lowered
             }

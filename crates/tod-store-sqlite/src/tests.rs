@@ -29,6 +29,10 @@ const THIRD_STEP: &str = "CREATE INDEX later_id ON later (id);";
 const IGNORING_STEP: &str =
     "CREATE TRIGGER meta_kept BEFORE UPDATE ON meta BEGIN SELECT RAISE(IGNORE); END;";
 
+const LEVEL_KEEPING_STEP: &str =
+    "CREATE TRIGGER meta_level_kept BEFORE UPDATE OF form_level ON meta
+WHEN NEW.form_level > OLD.form_level BEGIN SELECT RAISE(IGNORE); END;";
+
 const DEFERRED_VIOLATION: &str = "CREATE TABLE parent (id INTEGER PRIMARY KEY) STRICT;
 CREATE TABLE child (parent INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED) STRICT;
 INSERT INTO child SELECT kind FROM record;";
@@ -641,9 +645,16 @@ fn the_raise_runs_inside_the_migration_s_write_transaction() {
             .position(|sql| sql == "COMMIT")
             .unwrap_or_else(|| panic!("a commit follows the raise: {seen:#?}"));
     let reads_meta = |sql: &String| sql.contains("FROM main.meta");
+    let controls = |sql: &String| {
+        let word = sql.split_whitespace().next().unwrap_or_default();
+        ["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"]
+            .iter()
+            .any(|control| word.eq_ignore_ascii_case(control))
+    };
     assert!(
-        !seen[begin..raise].iter().any(|sql| sql == "COMMIT"),
-        "the raise stands in the transaction that begins at {begin}: {seen:#?}"
+        !seen[begin + 1..commit].iter().any(controls),
+        "the checks, the raise and the checks again stand in the one transaction from {begin} to {commit}: \
+         {seen:#?}"
     );
     assert!(
         seen[begin..raise].iter().any(reads_meta),
@@ -655,6 +666,43 @@ fn the_raise_runs_inside_the_migration_s_write_transaction() {
     );
     drop(store);
     assert_eq!(state(&connect(&dir)).2.2, 2, "the store stands raised");
+    remove(&dir);
+}
+
+#[test]
+fn a_raise_that_leaves_the_level_below_this_binary_s_rolls_back() {
+    let (dir, held) = store_with_rows("level-kept");
+    let steps = after_steps(&[LEVEL_KEEPING_STEP]);
+    drop(SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 3"));
+    connect(&dir)
+        .execute_batch("UPDATE meta SET form_level = 1")
+        .expect("lower the form level");
+    let before = state(&connect(&dir));
+    assert_eq!(before.2, (1, 3, 1, MARK));
+    let ignored = connect(&dir)
+        .execute(
+            "UPDATE main.meta SET form_level = ?1 WHERE id = 1 AND form_level < ?1",
+            [layout::FORM_LEVEL],
+        )
+        .expect("an ignored raise");
+    assert_eq!(ignored, 0, "the step's trigger keeps the level");
+    assert_eq!(state(&connect(&dir)), before);
+    let connection = connect(&dir);
+    assert_eq!(
+        migrate(&connection, &steps, &dir.join(FILE_NAME)),
+        Err(OpenError::setting(PENDING_STEPS)),
+        "the last check finds the level below this binary's and commits nothing"
+    );
+    assert!(connection.is_autocommit());
+    drop(connection);
+    assert_eq!(
+        SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a kept level"),
+        OpenError::setting(PENDING_STEPS)
+    );
+    let peer = connect(&dir);
+    assert_eq!(state(&peer), before);
+    assert_eq!(rows(&peer), held);
+    drop(peer);
     remove(&dir);
 }
 

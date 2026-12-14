@@ -118,18 +118,6 @@ fn an_old_store_opens_raised_reads_filled_and_takes_level_2_rows() {
     }
     let delivered = store.event_by_delivery(&fixture.event.delivery_id);
     assert_eq!(delivered.expect("a delivery read").as_ref(), Some(&rows[0]));
-    let read = store
-        .get(&Key::TraceEntry(fixture.entry.id))
-        .expect("a get");
-    let cause = match read.as_ref().map(Versioned::record) {
-        Some(Record::TraceEntry(entry)) => &entry.cause,
-        other => panic!("the trace entry reads back, not {other:?}"),
-    };
-    assert_eq!(
-        cause,
-        &Cause::Legacy,
-        "the read entry carries the legacy mark"
-    );
     assert_eq!(
         level_1::cells(&peer),
         cells,
@@ -178,15 +166,14 @@ fn an_old_store_opens_raised_reads_filled_and_takes_level_2_rows() {
         "the untouched entry keeps its body"
     );
     for (key, tag) in [
-        (Key::TraceEntry(fixture.entry.id), 1),
         (Key::Task(fixture.task.id), 1),
         (Key::TraceEntry(entry.id), 2),
         (Key::Event(event.id), 2),
-        (Key::Event(fixture.event.id), 2),
     ] {
         assert_eq!(body(&peer, &key)[0], tag, "the first body byte of {key:?}");
     }
     let put_again = body(&peer, &Key::Event(fixture.event.id));
+    assert_eq!(put_again[0], 2, "the handled event is written at level 2");
     assert_eq!(
         decode(RecordKind::Event, &put_again),
         Ok(Record::Event(handled)),

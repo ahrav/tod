@@ -236,7 +236,8 @@ impl SqliteStore {
     /// owner's write bit of the main file and of each engine file, and the main file's access. A store whose
     /// log or index is read-only for a cause the owner bit does not show (an immutable attribute, a read-only
     /// mount) opens, since the engine opens such a file read-only, and the engine refuses the handle's first
-    /// write.
+    /// write. If a pending layout step or form-level raise requires a write, `open` fails when the engine refuses
+    /// the write.
     ///
     /// `open` refuses a main file without the owner's write bit for every process, a privileged one included.
     ///
@@ -372,6 +373,8 @@ impl SqliteStore {
     /// normal. The read-only checks read the main file's access, which a read-only log index leaves writable:
     /// a store whose log or index is read-only for a cause the owner bit does not show (an immutable attribute, a
     /// read-only mount) opens, and the engine refuses the handle's first write.
+    /// If a pending layout step or form-level raise requires a write, `from_connection` fails when the engine
+    /// refuses the write.
     /// A recovery that the caller ran before adoption stands. The caller hands over a connection with no
     /// authorizer of its own, as the record store's transaction unit states it: an authorizer that ignores the
     /// schema reset keeps a schema cached in repair mode. The journal-mode check judges the mode the engine
@@ -563,7 +566,7 @@ fn validate(
     )?;
     // The engine marks the store read-only at its first read where the header's write version is above 2.
     writable(connection, "check that the store file writes")?;
-    if !settled(current, steps, meta) {
+    if !up_to_date(current, steps, meta) {
         (meta, schema) = migrate(connection, steps, main)?;
     }
     Ok((meta, schema))
@@ -654,7 +657,7 @@ fn migrate(
         PENDING_STEPS,
         |guard| {
             let (current, meta, schema) = check(guard, steps, main)?;
-            if settled(current, steps, meta) {
+            if up_to_date(current, steps, meta) {
                 return Ok((meta, schema));
             }
             if current < steps.len() {
@@ -674,14 +677,14 @@ fn migrate(
             // `migrate` requires `check` to confirm completion before `COMMIT`, even when `apply` succeeds.
             // The steps' pages stand in the cache, so the length check reads no whole file here.
             match check(guard, steps, Path::new(""))? {
-                (current, meta, schema) if settled(current, steps, meta) => Ok((meta, schema)),
+                (current, meta, schema) if up_to_date(current, steps, meta) => Ok((meta, schema)),
                 _ => Err(OpenError::setting(PENDING_STEPS)),
             }
         },
     )
 }
 
-fn settled(current: usize, steps: &[&str], meta: Meta) -> bool {
+fn up_to_date(current: usize, steps: &[&str], meta: Meta) -> bool {
     current == steps.len() && meta.level == layout::FORM_LEVEL
 }
 

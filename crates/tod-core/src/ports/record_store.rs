@@ -1213,7 +1213,7 @@ impl Mint {
                         EventId::mint(ids, self.draw()).expect("an id time inside the id range");
                     entry.trace = Some(first);
                     entry.cause = Cause::By(Key::TraceEntry(cause));
-                    entry.inputs = vec![Key::Event(event), Key::TraceEntry(joined)];
+                    entry.inputs = vec![Key::TraceEntry(joined), Key::Event(event)];
                     entry.started_at = Some(Timestamp::from_millis(u64::MAX - 1));
                     entry.ended_at = Some(Timestamp::from_millis(u64::MAX));
                     entry.component = Some(Component::new(
@@ -4261,7 +4261,8 @@ fn stopped_handle_refuses_commits(
     );
     let first_reading = stopped.now().expect("the stopped handle reads the clock");
     let missing = mint.task().id;
-    let later = SchemaVersion::INITIAL
+    let later = RecordKind::Subject
+        .level()
         .successor()
         .expect("a later schema version");
     let duplicate = put_all([&fresh, &fresh]);

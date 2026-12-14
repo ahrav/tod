@@ -170,10 +170,9 @@ pub struct Operation {
 /// unrecorded.
 ///
 /// `Cause::Legacy` marks an entry read from a level 1 body, and only that reader assigns it.
-/// [`TraceEntry::new`] sets `cause` to `Cause::Unrecorded`, the level 2 marker for an unspecified cause. Trace
-/// writers follow these rules:
+/// [`TraceEntry::new`] sets `cause` to `Cause::Unrecorded`, the level 2 marker for an unspecified cause. A writer
+/// that records the causal path follows these rules:
 ///
-/// - W1. A verb writes `Cause::Unrecorded` or `Cause::By`.
 /// - W2. Every entry a verb writes names its primary cause in `cause`: the key of an earlier trace entry, or the
 ///   key of the stored record the path starts at.
 /// - W3. Every key in `cause` and `inputs` names a record that is stored when the entry commits, and each
@@ -293,7 +292,7 @@ impl Scope {
             scope: id,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Scope.level(),
         }
     }
 
@@ -379,7 +378,7 @@ impl Task {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Task.level(),
         }
     }
 
@@ -414,7 +413,7 @@ impl Wait {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Wait.level(),
         }
     }
 }
@@ -441,7 +440,7 @@ impl Operation {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Operation.level(),
         }
     }
 }
@@ -504,7 +503,7 @@ impl Subject {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Subject.level(),
         }
     }
 }
@@ -534,7 +533,7 @@ impl Link {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Link.level(),
         }
     }
 }
@@ -564,7 +563,7 @@ impl Claim {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Claim.level(),
         }
     }
 }
