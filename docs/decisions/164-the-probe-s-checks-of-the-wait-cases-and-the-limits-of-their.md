@@ -32,8 +32,11 @@ before and after the split.
 first read and ahead of its commit, is refused, the task stays `Running` and the slot keeps its lease value. The
 run step parks through `Run::step` once its rows are handled behind an open wait. An early timeout is offered in
 the fault phase alone, and one answered `Unavailable` counts no row 12. A completion that settles its wait, and one
-that meets its wait completed by another settler, count no witness of rows 5 and 6. A repeated registration beside
-its pending completion counts no row 5. The recorded value of each settle pick names the offer's form.
+that meets its wait completed by another settler, count no witness of rows 5 and 6 that a role writes. Since
+8022059 the engine alone writes `row5.early`, `row5.register` and the `reorder` word of an intake, so two cases of
+`engine/tests/work.rs` read them from the run's report: a step that creates its wait beside a pending completion
+counts `row5.early` once at the intake and no `row5.register`, and a repeated registration of a stored wait beside
+its pending completion counts neither. The recorded value of each settle pick names the offer's form.
 
 **What the wait cases leave unjudged.** Each line is a planted kernel defect that the graded cases pass at every
 seed of 0 to 63.

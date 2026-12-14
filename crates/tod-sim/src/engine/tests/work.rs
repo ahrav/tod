@@ -35,6 +35,11 @@ enum When {
 struct Work {
     claims: bool,
     registers: When,
+    /// The worker registers the wait through a `commit_step` with the wait's request and `StepEnd::Continue`.
+    inline: bool,
+    /// While the worker holds a lease and the open wait has a pending completion, the worker retries
+    /// registration until `register_wait` returns `WaitState::Open`.
+    repeats: bool,
     /// The registration and the request wait until the store holds an event with the wait's correlation id.
     behind_completion: bool,
     sends: When,
@@ -44,6 +49,8 @@ struct Work {
 const PLAIN: Work = Work {
     claims: true,
     registers: When::Never,
+    inline: false,
+    repeats: false,
     behind_completion: false,
     sends: When::Never,
     finish: When::Always,
@@ -89,6 +96,11 @@ fn worker(work: Work) -> Box<dyn Role> {
 
 /// `worker`, which stores in `unmet` whether the registration that succeeded began with no completion stored.
 fn worker_seen(work: Work, unmet: Arc<AtomicBool>) -> Box<dyn Role> {
+    worker_told(work, unmet, Arc::default())
+}
+
+/// The worker increments `again` when a repeated registration returns `WaitState::Open`.
+fn worker_told(work: Work, unmet: Arc<AtomicBool>, again: Arc<AtomicU64>) -> Box<dyn Role> {
     let mut leases = 0_u32;
     super::script(move |ctx: &mut SlotContext| {
         let snapshot = ctx.world().snapshot();
@@ -114,6 +126,19 @@ fn worker_seen(work: Work, unmet: Arc<AtomicBool>) -> Box<dyn Role> {
             .filter(|held| held.state == WaitState::Open)
         {
             let pending = completion.filter(|event| event.status == EventStatus::Pending);
+            let first = again.load(Ordering::Relaxed) == 0;
+            if work.repeats && first && pending.is_some() && ctx.lease().is_some() {
+                return named(ctx, "again", |ctx| {
+                    let request = super::wait_request(ctx);
+                    let repeated = fenced(ctx, Verb::RegisterWait(wait), |kernel, lease| {
+                        kernel.register_wait(lease, request)
+                    });
+                    if matches!(repeated, Some(Ok(WaitState::Open))) {
+                        again.fetch_add(1, Ordering::Relaxed);
+                    }
+                    judged(repeated)
+                });
+            }
             let due = ctx.world().store_time() >= open.deadline;
             let settlement = pending
                 .map(|event| Settlement::Completion(event.id))
@@ -155,10 +180,17 @@ fn worker_seen(work: Work, unmet: Arc<AtomicBool>) -> Box<dyn Role> {
         if due(work.registers) && ready && snapshot.wait(wait).is_none() {
             return named(ctx, "register", |ctx| {
                 let request = super::wait_request(ctx);
-                let registered = fenced(ctx, Verb::RegisterWait(wait), |kernel, lease| {
-                    kernel.register_wait(lease, request)
-                });
-                if matches!(registered, Some(Ok(_))) {
+                let registered = if work.inline {
+                    let step = Step::new(Vec::new(), vec![request], Vec::new(), StepEnd::Continue);
+                    let verb = crate::roles::step_verb(&step);
+                    fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step))
+                } else {
+                    let registered = fenced(ctx, Verb::RegisterWait(wait), |kernel, lease| {
+                        kernel.register_wait(lease, request)
+                    });
+                    registered.map(|answer| answer.map(|_| ()))
+                };
+                if matches!(registered, Some(Ok(()))) {
                     unmet.store(completion.is_none(), Ordering::Relaxed);
                 }
                 judged(registered)
@@ -485,6 +517,84 @@ fn row_5_counts_the_applied_commits_whose_replies_are_lost() {
         assert_eq!(count(&report, ROW_5_REGISTER), 1, "{}", report.line());
         assert_eq!(premises(&report, "registration"), 1, "{}", report.line());
         assert_eq!(report.words.contains(&Word::Reorder), seed == 1);
+    }
+}
+
+#[test]
+fn a_step_that_creates_its_wait_beside_a_pending_completion_counts_row_5_at_the_intake_alone() {
+    use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
+
+    let inline = Work {
+        behind_completion: true,
+        inline: true,
+        ..REGISTERS
+    };
+    for seed in [0, 1] {
+        let mut counted = Vec::new();
+        for oracle in [Oracle::On, Oracle::Off] {
+            let created = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&created);
+            let watch: crate::engine::TestWatch = Box::new(move |_, call: &Call, outcome, _| {
+                if let Keys::Puts(puts) = &call.keys
+                    && puts.contains(&Key::Wait(super::correlation()))
+                    && *outcome == Outcome::Done
+                {
+                    let task = puts.iter().any(|key| matches!(key, Key::Task(_)));
+                    let event = puts.iter().any(|key| matches!(key, Key::Event(_)));
+                    hold(&sink, "created").push((task, event));
+                }
+            });
+            let hooks = Hooks {
+                watch: Some(watch),
+                ..Hooks::default()
+            };
+            let scenario = completed(vec![inline, IDLE], Box::new(|_| true));
+            let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
+            passed(&report);
+            assert_eq!(
+                *hold(&created, "created"),
+                [(true, true)],
+                "seed {seed}: one applied commit puts the wait, with the task record of a step and the \
+                 completion it takes"
+            );
+            assert_eq!(count(&report, ROW_5_EARLY), 1, "{}", report.line());
+            assert_eq!(count(&report, ROW_5_REGISTER), 0, "{}", report.line());
+            counted.push(report.witnesses);
+        }
+        assert_eq!(counted[0], counted[1], "seed {seed}: the oracle switch");
+    }
+}
+
+#[test]
+fn a_repeated_registration_of_a_stored_wait_beside_its_pending_completion_counts_no_row_5() {
+    use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
+
+    let repeats = Work {
+        repeats: true,
+        ..REGISTERS
+    };
+    for seed in [0, 1] {
+        let mut counted = Vec::new();
+        for oracle in [Oracle::On, Oracle::Off] {
+            let again = Arc::new(AtomicU64::new(0));
+            let open = Box::new(|view: &crate::scenarios::View<'_>| {
+                let wait = view.world.read(&Key::Wait(super::correlation()));
+                matches!(wait, Some(Record::Wait(wait)) if wait.state == WaitState::Open)
+            });
+            let mut scenario = completed(vec![IDLE], open);
+            scenario.slots[0][1] = worker_told(repeats, Arc::default(), Arc::clone(&again));
+            let report = run(scenario, CASE, seed, oracle);
+            passed(&report);
+            assert_eq!(
+                again.load(Ordering::Relaxed),
+                1,
+                "seed {seed}: one registration of the stored wait beside its pending completion"
+            );
+            assert_eq!(count(&report, ROW_5_EARLY), 0, "{}", report.line());
+            assert_eq!(count(&report, ROW_5_REGISTER), 0, "{}", report.line());
+            counted.push(report.witnesses);
+        }
+        assert_eq!(counted[0], counted[1], "seed {seed}: the oracle switch");
     }
 }
 

@@ -454,7 +454,6 @@ mod tests {
         let view = held(&slot);
         assert_eq!(step_row(&mut slot, &view, 0, wait, event), Ok(Did::Idle));
         complete(&rig, &mut slot, task);
-        let _ = slot.take_changed();
         let view = held(&slot);
         assert_eq!(step_row(&mut slot, &view, 0, wait, event), Ok(Did::Acted));
         assert_eq!(stored_state(&slot), Some(WaitState::Completed));
@@ -463,19 +462,11 @@ mod tests {
             Some((EventStatus::Handled, Some(task))),
             "the registration takes the completion"
         );
-        assert_eq!(count(&slot, witness::ROW_5_EARLY), 0);
-        assert_eq!(count(&slot, witness::ROW_5_REGISTER), 0);
-        assert!(slot.take_changed().is_empty());
         let view = held(&slot);
         assert_eq!(
             step_row(&mut slot, &view, 0, wait, event),
             Ok(Did::Acted),
             "the step names the wait"
-        );
-        assert_eq!(
-            count(&slot, witness::ROW_5_EARLY),
-            0,
-            "the wait was stored before the step"
         );
         assert_eq!(row_status(&slot), Some(EventStatus::Handled));
         rig.engine.release();
@@ -487,7 +478,6 @@ mod tests {
         let (rig, mut slot, plan, task) = planned(wait, 0);
         assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
         complete(&rig, &mut slot, task);
-        let _ = slot.take_changed();
         let (view, event) = (held(&slot), row_event(&slot));
         assert_eq!(stored_state(&slot), None);
         assert_eq!(
@@ -495,12 +485,6 @@ mod tests {
             Ok(Did::Acted)
         );
         assert_eq!(stored_state(&slot), Some(WaitState::Completed));
-        assert_eq!(count(&slot, witness::ROW_5_EARLY), 0);
-        assert_eq!(count(&slot, witness::ROW_5_REGISTER), 0);
-        assert!(
-            slot.take_changed().is_empty(),
-            "a run without reorder reports no reorder"
-        );
         rig.engine.release();
     }
 
@@ -537,11 +521,9 @@ mod tests {
         assert_eq!(settle(&mut host, &mut slot), Ok(Did::Acted));
         assert_eq!(stored_state(&slot), Some(WaitState::TimedOut));
         complete(&rig, &mut slot, task);
-        let _ = slot.take_changed();
         assert_eq!(settle(&mut host, &mut slot), Ok(Did::Acted));
         assert_eq!(stored_state(&slot), Some(WaitState::TimedOut));
         assert_eq!(count(&slot, witness::ROW_6_AFTER_TIMEOUT), 1);
-        assert!(slot.take_changed().is_empty());
         assert_eq!(
             settles(&rig),
             [(1 << 32) | 2, (1 << 32) | 1, 1 << 32],
@@ -861,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_registration_beside_its_pending_completion_counts_no_row_5() {
+    fn a_repeated_registration_beside_its_pending_completion_leaves_the_wait_open() {
         let wait = wait_row(Class::Late, 20_000, true);
         let (rig, mut slot, plan, task) = planned(wait, 0);
         assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
@@ -876,8 +858,6 @@ mod tests {
         let repeated = register(&mut slot, &view, 0, wait, None, Some(&mut again));
         assert_eq!(repeated, Ok(Did::Acted));
         assert_eq!(stored_state(&slot), Some(WaitState::Open));
-        assert_eq!(count(&slot, witness::ROW_5_EARLY), 0);
-        assert_eq!(count(&slot, witness::ROW_5_REGISTER), 0);
         rig.engine.release();
     }
 
@@ -949,7 +929,6 @@ mod tests {
             Ok(Did::Acted)
         );
         complete(&rig, &mut slot, task);
-        let _ = slot.take_changed();
         let world = Arc::clone(&rig.shared.world);
         rig.engine.nest(A, before_calls(&rig, A), move || {
             let view = world.snapshot();
@@ -970,7 +949,6 @@ mod tests {
         ] {
             assert_eq!(count(&slot, name), 0, "{name}");
         }
-        assert!(slot.take_changed().is_empty(), "no word");
         rig.engine.release();
     }
 }
