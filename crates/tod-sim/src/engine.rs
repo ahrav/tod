@@ -1051,7 +1051,7 @@ impl Engine for Run {
         if self.failed() {
             return Grant::Crash;
         }
-        let ahead = witness::Ahead::read(&self.world, mark.as_ref(), call);
+        let ahead = witness::Ahead::read(&self.world, mark.as_ref(), call, now);
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant);
         core.ahead[slot_index(slot)] = ahead;
