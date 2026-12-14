@@ -718,6 +718,7 @@ fn open_refuses_an_engine_file_with_a_second_link() {
         ("journal", "-journal", 0o600, 0o600, 8192, None),
         ("grouped_log", "-wal", 0o600, 0o640, 8192, None),
         ("grouped_store", "-wal", 0o640, 0o600, 8192, None),
+        ("grouped_both", "-wal", 0o640, 0o640, 8192, None),
         ("empty_log", "-wal", 0o600, 0o600, 0, None),
         ("empty_index", "-shm", 0o600, 0o600, 0, None),
         ("empty_journal", "-journal", 0o600, 0o600, 0, None),
