@@ -644,6 +644,7 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     }
     let lease = row.task((false, false));
     let id = row.intend(&lease, &asked);
+    let blobs = locked(&row.rig.blobs.puts).len();
     let (own, root) = (row.chain[0], row.chain[row.chain.len() - 1]);
     let ancestor = row.chain[row.ancestor(stream)];
     let pause = |scope| row.change_scope(scope, |record| record.paused_at = Some(row.rig.at()));
@@ -687,6 +688,7 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     };
     placement(own);
     placement(ancestor);
+    placement(root);
     let absent = row.rig.observer().get(&Key::Scope(ScopeId::STORE)).unwrap();
     let rule = "the store's row is absent ahead of the first key list";
     assert!(absent.is_none(), "{}: {rule}: {absent:?}", row.at());
@@ -711,6 +713,30 @@ fn paused_row(row: &Row, stream: &mut Stream) {
         resume(near);
         resume(far);
     }
+
+    let lands = |scope: ScopeId, paused_at: Option<Timestamp>| {
+        let Record::Scope(mut record) = row.rig.row(&Key::Scope(scope)).into_record() else {
+            panic!("{}: the key of {scope:?} holds another record", row.at());
+        };
+        record.paused_at = paused_at;
+        vec![(Key::Scope(scope), row.peer(vec![Record::Scope(record)]))]
+    };
+    for scope in [ScopeId::STORE, ancestor] {
+        let rule = "a pause time of zero stored behind the read's sample of its scope";
+        let paused = lands(scope, Some(Timestamp::from_millis(0)));
+        row.assert_read_across(rule, paused, lease.task, &asked, Ok(pause_of(scope)));
+        let rule = "a resume stored behind the read's sample of its scope";
+        row.assert_read_across(rule, lands(scope, None), lease.task, &asked, Ok(None));
+    }
+    let store_key = Key::Scope(ScopeId::STORE);
+    let touch = || row.peer(vec![row.rig.row(&store_key).into_record()]);
+    let moves = (0..MOVES).map(|_| (store_key.clone(), touch())).collect();
+    let rule = "the store's scope moves inside every pass";
+    let contended = Err(KernelError::Contended);
+    row.assert_read_across(rule, moves, lease.task, &asked, contended);
+    row.store.fail_get_of(store_key, PortErrorKind::Unavailable);
+    let rule = "a failed get of the store's scope";
+    row.assert_answer(rule, lease.task, &asked, Err(KernelError::Unavailable));
 
     pause(ancestor);
     pause(own);
@@ -753,6 +779,9 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     resume(ancestor);
     let rule = "every pause resumed and the chain repaired";
     row.assert_read(rule, lease.task, &asked, None);
+    let seen = locked(&row.rig.blobs.puts).len();
+    let held = "the row's reads and denied sends put no blob";
+    assert_eq!(seen, blobs, "{}: {held}: {seen} puts seen", row.at());
     row.assert_sent(rule, &lease, id, &asked);
 }
 
