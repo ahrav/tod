@@ -1361,6 +1361,7 @@ mod acceptance {
                 Ask::Own { from, max },
                 Ask::Own { from, max: 1 },
                 Ask::Own { from: 0, max: 0 },
+                Ask::Own { from: 0, max: 0 },
             ]);
             asks.extend([Ask::Own { from: 0, max: 0 }, Ask::Own { from, max }]);
             let mut hand = world.plain(64);
@@ -1445,6 +1446,29 @@ mod acceptance {
                 .collect();
             let own_reads = [(seq - 1, result), (seq, one)];
             assert_eq!(logs, own_reads, "the run's own reads alone carry log bytes");
+            let rig = &world.rig;
+            let revoked = Record::Scope(rig.scope_record(rig.scope, None, &[]));
+            hand.store
+                .after_get(Key::Scope(rig.scope), peer_put(rig, revoked));
+            seq += 1;
+            let raced = turn(hand.did(), RequestKind::JobRead).refused;
+            let ran = hand.store.ran().after_get;
+            assert_eq!(
+                ran, 1,
+                "the grant left behind the presence read's scope read"
+            );
+            assert_eq!(raced, Some(KernelError::Denied(DenialKind::Read)));
+            let denied = RunReply::Refused(RunRefusal::Denied);
+            assert_eq!(
+                hand.answered(seq),
+                denied,
+                "a grant that left inside the read"
+            );
+            rig.put(Record::Scope(rig.scope_record(
+                rig.scope,
+                None,
+                &[rig.scope],
+            )));
             world.push(world.rig.ports.sandbox().finish(own, b"the job's result"));
             let done = hand.worker.take_in();
             assert_eq!(
