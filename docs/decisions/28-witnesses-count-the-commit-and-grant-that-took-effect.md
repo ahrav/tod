@@ -86,11 +86,21 @@ behind the applied call and answers for each row.
 
 An applied put of the marked task inside a `claim` mark is a grant only where the stored task then names the
 claiming slot's worker, its token stands above the token read just before the commit, its state is `Running`,
-and its lease expiry is present and at or after the store's time. `witness::grants` gives that one answer. The
+and its lease expiry is present and live on the store's clock. `witness::grants` gives that one answer. The
 watch of row 13, the claimant and the first holder of row 9, `first_claims`, `taken_over` and the first holder
 that episode 3 aims at all read it. A put that leaves the token and the holder as stored, one that raises the
 token and keeps the stored holder, one that leaves the task `Done` or `Cancelled` under the claimant, and one
 whose expiry the store's clock has passed are no grant.
+
+The engine reads the store's clock for that judgment when the commit enters `Run::before`, ahead of the fault
+plan's answer to the call. The kernel reads the store's time and then commits its claim with no port call
+between the two, so its lease is live on that reading. Where the plan answers the commit itself with a clock
+move past the new expiry, the store's clock stands past the expiry behind the commit, and the claim is still
+the grant: the claiming worker holds the stored token, and its fenced commits apply. A reading behind the
+commit took such a claim for no grant. Measured on the stack's fixtures at the seeds 0 to 511, that reading
+left the task's first claim unrecorded in runs of the cohorts that move the clock, so a later holder stood as
+the first, episode 3 aimed at it, and row 9 moved in twelve runs, up in seven and down in five.
+`a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant` holds the case at two seeds.
 
 `witness::refusal` reads the store's refusal of a holder's commit for the watch of row 13 and for row 10. The
 store names the task alone in a `Fenced` answer, and it answers `Fenced` for every token that is not the stored

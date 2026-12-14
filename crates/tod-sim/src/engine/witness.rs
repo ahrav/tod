@@ -145,14 +145,23 @@ pub(crate) fn refusal(
 #[derive(Debug, Default)]
 pub(crate) struct Ahead {
     holder: Option<(Option<WorkerId>, FencingToken)>,
+    entered: Option<Timestamp>,
     live: bool,
     free: Vec<DestinationId>,
     positions: Vec<(SourceId, u64)>,
 }
 
 impl Ahead {
-    pub(crate) fn read(world: &World, mark: Option<&Mark>, call: &Call) -> Self {
-        let mut ahead = Self::default();
+    pub(crate) fn read(
+        world: &World,
+        mark: Option<&Mark>,
+        call: &Call,
+        entered: Timestamp,
+    ) -> Self {
+        let mut ahead = Self {
+            entered: Some(entered),
+            ..Self::default()
+        };
         let source = |source: &SourceId| (source.clone(), position(world, source, call.method));
         let puts = match &call.keys {
             Keys::Puts(puts) if call.method == Method::Commit => puts,
@@ -241,8 +250,9 @@ impl Applied {
         match &mark.verb {
             Verb::Claim(task) => {
                 let held = world.task(*task).zip(worker).zip(ahead.holder);
-                shown.grant = held.and_then(|((held, worker), (predecessor, token))| {
-                    let granted = grants(&held, worker, token, world.store_time());
+                let read = held.zip(ahead.entered);
+                shown.grant = read.and_then(|(((held, worker), (predecessor, token)), entered)| {
+                    let granted = grants(&held, worker, token, entered);
                     granted.then_some((held, worker, predecessor))
                 });
             }
