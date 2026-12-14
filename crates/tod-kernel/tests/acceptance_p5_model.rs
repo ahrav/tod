@@ -2221,7 +2221,7 @@ mod acceptance {
             }
 
             // A failed fault write behind the send settles by the outcome, then returns the write's error.
-            for fault in [ModelFault::Server, ModelFault::Throttled] {
+            for (fault, whole) in [(ModelFault::Server, true), (ModelFault::Throttled, false)] {
                 let case = Case::new(policy.clone(), ROOMY);
                 let handle = case.handle();
                 let lease = handle.worker.lease(&case.rig, case.scope);
@@ -2247,11 +2247,13 @@ mod acceptance {
                 let calls = case.stand_in().calls();
                 assert_eq!(calls.len(), 1, "the turn was sent once");
                 let hold = case.quote(calls[0].prompt.len());
+                assert!(NOTHING < hold, "the hold is above nothing");
+                let charge = if whole { hold } else { NOTHING };
                 let spend = case.spend();
                 assert_eq!(
                     (spend.holds.len(), spend.settled),
-                    (0, fault.charge(hold)),
-                    "{fault:?} settles at its charge"
+                    (0, charge),
+                    "{fault:?} settles at its charge: the whole hold for `Server`, nothing for `Throttled`"
                 );
                 let stands = [TraceLabel::Input, TraceLabel::Request, TraceLabel::Fault]
                     .map(|label| case.entry(label, 0).is_some());
