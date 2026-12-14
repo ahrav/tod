@@ -6455,6 +6455,7 @@ mod tests {
         CheckPassesTheVersionBefore,
         KeepsADeadlineOfMax,
         KeepsADeadlineOfZero,
+        SettledHeldAsADouble,
         ScanStopsAtAThousand,
         RefusesABodyAtTheBound,
         OversizedAppliesTheRest,
@@ -6968,6 +6969,20 @@ mod tests {
                     Some(commit(
                         guards,
                         &puts.iter().map(keeping).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::SettledHeldAsADouble => {
+                    let rounding = |put: &Put| {
+                        let mut put = put.clone();
+                        if let Record::Spend(spend) = &mut put.record {
+                            let double = spend.settled.billionths() as f64;
+                            spend.settled = crate::records::Cost::from_billionths(double as u64);
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(rounding).collect::<Vec<_>>(),
                     ))
                 }
                 Fault::TaskKeepsItsFirst(kept) => {
@@ -7897,6 +7912,15 @@ mod tests {
     // Two rules share this panic text. Only the unfenced-put rule replaces a held lease deadline of 0.
     fn the_first_suite_catches_a_kept_deadline_of_zero() {
         run_first_faulty(Fault::KeepsADeadlineOfZero);
+    }
+
+    /// `Fault::SettledHeldAsADouble` models a store with an `f64` column for `settled`. When `settled` equals
+    /// `u64::MAX - 1`, the `f64` cast rounds it to 2^64. The cast back saturates to `u64::MAX`, changing the
+    /// stored value. A `settled` of `u64::MAX` returns from the two casts unchanged.
+    #[test]
+    #[should_panic(expected = "each Spend landed")]
+    fn the_first_suite_catches_a_settled_sum_held_as_a_double() {
+        run_first_faulty(Fault::SettledHeldAsADouble);
     }
 
     /// Under `Fault::TaskKeepsItsFirst`, updates to a held task preserve the selected field's first stored value.
