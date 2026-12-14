@@ -524,6 +524,21 @@ mod tests {
         panic!("the child's request arrives in {BOUND} paces");
     }
 
+    struct HeldClock(u32);
+
+    impl HeldClock {
+        fn now(pid: u32) -> Self {
+            child::set_clock(pid, Some(Instant::now()));
+            Self(pid)
+        }
+    }
+
+    impl Drop for HeldClock {
+        fn drop(&mut self) {
+            child::set_clock(self.0, None);
+        }
+    }
+
     fn read_to_end(mut witness: io::PipeReader) -> Vec<u8> {
         roles::guarded("the witness read", move || {
             let mut seen = Vec::new();
@@ -579,7 +594,8 @@ mod tests {
 
     #[test]
     fn a_caller_behind_an_end_attempt_returns_with_it() {
-        let (run, _) = lingering(Duration::from_millis(200));
+        let (run, pid) = lingering(Duration::from_millis(200));
+        let held = HeldClock::now(pid);
         run.close(RunEnd::Stopped);
         let (done, first) = mpsc::channel();
         let leader = Arc::clone(&run);
@@ -592,11 +608,27 @@ mod tests {
             assert!(paces < BOUND, "the first attempt begins");
             thread::sleep(PACE);
         }
+        let (done, second) = mpsc::channel();
         let joiner = Arc::clone(&run);
-        let second = roles::guarded("the second caller", move || joiner.end(RunEnd::Stopped));
+        thread::spawn(move || {
+            let _ = done.send(joiner.end(RunEnd::Stopped));
+        });
+        let mut paces = 0;
+        while run.lock().behind == 0 {
+            paces += 1;
+            assert!(
+                paces < BOUND,
+                "the second caller enters the wait behind the first attempt, whose clock stands inside its grace"
+            );
+            thread::sleep(PACE);
+        }
+        drop(held);
         let first = first
             .recv_timeout(roles::HANG_GUARD)
             .expect("the first caller returns inside the hang guard");
+        let second = second
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("the second caller returns inside the hang guard");
         assert!(
             matches!(&first, Err(error) if error.kind() == PortErrorKind::Unavailable),
             "a reap bound of zero leaves the killed child to the thread: {first:?}"
@@ -924,27 +956,33 @@ mod tests {
             let pid = run.pid().expect("the run holds its child");
             asked(&run);
             drop(writer);
+            let held = HeldClock::now(pid);
             {
                 let mut state = run.lock();
                 state.outstanding = None;
                 state.reply = Some(reply.clone());
                 run.record(&mut state, cause);
             }
-            let ended = {
-                let run = Arc::clone(&run);
-                roles::guarded("the attempt", move || run.finish(run.grace(), REAP_BOUND))
-            };
-            assert_eq!(
-                ended,
-                Ok(()),
-                "the child exits at its input's end and the attempt reaps it"
-            );
+            let (done, ended) = mpsc::channel();
+            let ending = Arc::clone(&run);
+            thread::spawn(move || {
+                let _ = done.send(ending.finish(ending.grace(), REAP_BOUND));
+            });
             let seen = read_to_end(witness);
+            drop(held);
             assert!(
                 seen == due,
                 "behind {cause:?} the child reads {} bytes of the accepted reply that the writer had yet to take, and {} are due",
                 seen.len(),
                 due.len()
+            );
+            let ended = ended
+                .recv_timeout(roles::HANG_GUARD)
+                .expect("the attempt returns inside the hang guard");
+            assert_eq!(
+                ended,
+                Ok(()),
+                "the child exits at its input's end and the attempt reaps it"
             );
             assert!(roles::gone(pid), "the attempt reaps the child");
         }
@@ -976,6 +1014,7 @@ mod tests {
             );
             thread::sleep(PACE);
         }
+        let held = HeldClock::now(pid);
         let (done, stopped) = mpsc::channel();
         let stopping = Arc::clone(&run);
         thread::spawn(move || {
@@ -991,6 +1030,7 @@ mod tests {
         }
         drop(gate);
         let seen = read_to_end(witness);
+        drop(held);
         assert!(
             seen == frame,
             "the child reads {} bytes of the reply that the stop found inside the writer's write, and {} are due",
