@@ -5638,19 +5638,40 @@ fn a_page_count_past_the_cutoff_refuses_an_append_under_the_budget() {
             "the used pages stand one under the budget at {pages} pages"
         );
         let (hooked, statements) = counted(&dir, Duration::from_millis(20));
+        let before = stored_rows(&dir);
         let answer = hooked.append(&name, &arrival("b"));
         let read = statements.freelist.load(Ordering::Relaxed);
+        let writes = statements.writes.load(Ordering::Relaxed);
         if refused {
             assert_eq!(
                 (answer, read, statements.counts()),
                 (file_full(), 0, [0, 0, 0]),
                 "the page count alone refuses at {pages} pages: no free-list reading and no checkpoint statement"
             );
+            assert_eq!(
+                (
+                    writes,
+                    hooked.last(&name),
+                    second.last(&name),
+                    stored_rows(&dir) == before
+                ),
+                (0, Ok(at(BASE + 1)), Ok(at(BASE + 1)), true),
+                "the refused append at {pages} pages ran no write statement, issued no position on either handle and left the stored rows as they stood"
+            );
         } else {
             assert_eq!(
                 (answer, read),
                 (Ok(at(BASE + 2)), 1),
                 "an append passes at {pages} pages behind one free-list reading"
+            );
+            assert!(
+                writes > 0,
+                "the control row: the hook counts the passing append's write statements at {pages} pages"
+            );
+            assert_ne!(
+                stored_rows(&dir),
+                before,
+                "the control row: the passing append changed the stored rows at {pages} pages"
             );
         }
         drop((hooked, second, sparse));
