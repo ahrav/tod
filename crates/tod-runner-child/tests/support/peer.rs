@@ -433,19 +433,20 @@ fn parse_stat(stat: io::Result<Vec<u8>>) -> io::Result<Option<(char, u32, u32)>>
         .next()
         .and_then(|field| field.chars().next())
         .expect("a stat line holds a state");
-    // An `X` stat line can report process group `-1`, which falls outside the `u32` range.
-    if state == 'X' {
-        return Ok(None);
-    }
     let parent = fields
         .next()
         .and_then(|field| field.parse().ok())
         .expect("a stat line holds a parent");
     let group = fields
         .next()
-        .and_then(|field| field.parse().ok())
+        .and_then(|field| field.parse::<i64>().ok())
         .expect("a stat line holds a process group");
-    Ok(Some((state, parent, group)))
+    // A stat line can report process group `-1`, which falls outside the `u32` range. Such a line and an `X` line
+    // read as no process.
+    match u32::try_from(group) {
+        Ok(group) if state != 'X' => Ok(Some((state, parent, group))),
+        _ => Ok(None),
+    }
 }
 
 #[track_caller]

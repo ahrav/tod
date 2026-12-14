@@ -628,6 +628,7 @@ fn the_tracing_wait_paces_on_through_a_dead_line_and_a_failed_read_while_the_ent
     let dead_line = || Ok(b"7 (sh) X 0 -1 -1 0".to_vec());
     let mut reads = vec![
         Ok(b"7 (sh) t 5 7 7 0".to_vec()),
+        Ok(b"7 (sh) Z 0 -1 -1 0".to_vec()),
         failed(3),
         failed(2),
         dead_line(),
@@ -639,7 +640,7 @@ fn the_tracing_wait_paces_on_through_a_dead_line_and_a_failed_read_while_the_ent
     );
     assert!(
         reads.is_empty(),
-        "the wait paces on through an X line and two failed reads while the entry stands, and returns at t"
+        "the wait paces on through an X line, two failed reads and a Z line of process group -1 while the entry stands, and returns at t"
     );
 
     for (stands, due) in [(false, 1), (true, ZOMBIE_PACES + 1)] {
