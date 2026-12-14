@@ -944,10 +944,26 @@ fn episode_2_s_claim_of_a_finished_task_reads_as_moved_and_the_run_passes() {
                 let run = hold(&cell, "run").upgrade().unwrap();
                 let verb = Verb::RegisterWait(correlation());
                 let put = ctx.call(verb, Some(&lease), |_| {
-                    let version = tod_core::ports::record_store::Expect::Version(1);
-                    let refused = put_wait(&run.world, &ports, &lease, &request, false, version);
-                    let absent = CommitError::Conflict(Key::Wait(correlation()));
-                    assert_eq!(refused, Err(absent), "the store holds no such wait");
+                    use tod_core::ports::record_store::{Expect, Record, Transaction};
+                    let task = run.world.task(lease.task).expect("the lease's task");
+                    let wait = tod_core::records::Wait::new(
+                        request.correlation_id,
+                        task.id,
+                        request.trigger,
+                        request.deadline,
+                        request.cancel_rule,
+                        task.scope,
+                        task.compartment,
+                        run.world.store_time(),
+                    );
+                    let cursor = Key::SourceCursor(source(0));
+                    let stored = run.world.read(&cursor).expect("the stored cursor");
+                    let planted = Transaction::new()
+                        .put(Record::Wait(wait), Expect::Absent)
+                        .put(stored, Expect::Absent);
+                    let refused = ports.record_store.commit(planted);
+                    let held = CommitError::Conflict(cursor);
+                    assert_eq!(refused, Err(held), "the store holds the cursor");
                     Ok(())
                 });
                 Some(taken(put))
