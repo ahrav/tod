@@ -13,6 +13,10 @@
 //! a recorded directory, on the same device or another, changes its inode. A parent of a recorded name below
 //! the case's directory that stands at its name and that the case never recorded is refused, one absent at its
 //! name passes, and a replacement made between the check and an unlink stays outside the check.
+//!
+//! `planted` records whether a name holds a link or a regular file that the case made. Before its first
+//! unlink, `finish` checks that each planted name's entry type matches the type `planted` recorded, and it
+//! unlinks the entry by name.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +38,7 @@ pub struct Scratch {
     identity: (u64, u64),
     files: RefCell<BTreeSet<PathBuf>>,
     dirs: RefCell<BTreeMap<PathBuf, Option<(u64, u64)>>>,
+    planted: RefCell<BTreeMap<PathBuf, fs::FileType>>,
     finished: bool,
 }
 
@@ -78,6 +83,7 @@ impl Scratch {
             identity,
             files: RefCell::default(),
             dirs: RefCell::default(),
+            planted: RefCell::default(),
             finished: false,
         }
     }
@@ -139,10 +145,33 @@ impl Scratch {
         path
     }
 
+    /// `planted` records whether `path` names a link or a regular file, and panics where it names neither.
+    pub fn planted(&self, path: impl Into<PathBuf>) -> PathBuf {
+        let path = self.inside(path.into());
+        let kind = fs::symlink_metadata(&path)
+            .unwrap_or_else(|error| panic!("read the planted entry {path:?}: {error}"))
+            .file_type();
+        assert!(
+            kind.is_symlink() || kind.is_file(),
+            "{path:?} holds a link or a regular file"
+        );
+        self.dirs
+            .borrow_mut()
+            .retain(|dir, _| !dir.starts_with(&path));
+        let mut files = self.files.borrow_mut();
+        files.retain(|file| !file.starts_with(&path));
+        files.insert(path.clone());
+        let mut planted = self.planted.borrow_mut();
+        planted.retain(|entry, _| !entry.starts_with(&path));
+        planted.insert(path.clone(), kind);
+        path
+    }
+
     /// `checked` panics, before any removal, on a recorded directory that a link, a mount or another
     /// directory replaced, on a recorded directory that stands at its name with no device and inode recorded
     /// after it existed, on an existing parent of a recorded name that the case never recorded, and on a
     /// lookup error other than `NotFound`. A recorded directory or a parent absent at its name passes.
+    /// `checked` panics if a planted path is absent or its entry type differs from the type `planted` recorded.
     fn checked(&self) {
         let dirs = self.dirs.borrow();
         let known = std::iter::once((&self.dir, Some(self.identity)))
@@ -177,6 +206,13 @@ impl Scratch {
                 }
             }
         }
+        for (path, kind) in self.planted.borrow().iter() {
+            let found = fs::symlink_metadata(path).map(|found| found.file_type());
+            assert!(
+                found.as_ref().is_ok_and(|found| found == kind),
+                "the teardown found the planted entry {path:?} absent or replaced by an entry of another kind, so the case stays: {found:?}"
+            );
+        }
     }
 
     pub fn made_database(&self, path: impl Into<PathBuf>) -> PathBuf {
@@ -197,6 +233,8 @@ impl Scratch {
     /// `finish` panics with the path, before any removal, where `checked` refuses a recorded directory or a
     /// parent of a recorded name. It treats `NotFound` as success. On the first other removal error, it
     /// panics with the path and error.
+    /// If a planted entry's type differs from the type `planted` recorded, `finish` panics before unlinking
+    /// that entry.
     pub fn finish(mut self) {
         self.finished = true;
         self.checked();

@@ -6,7 +6,6 @@ use tod_core::records::{CompartmentId, ContentHash};
 
 use crate::error::{Failure, Fault, settle, write_failure};
 use crate::file::sidecar;
-use crate::root::sync_dir;
 use crate::{Durability, FsBlobStore, State};
 
 const PROBE: &str = "SELECT data = ?2 FROM blob WHERE hash = ?1;";
@@ -53,9 +52,8 @@ impl FsBlobStore {
             .opened(state, compartment)?
             .ok_or_else(|| Fault::other("find the built compartment's file").usable())?;
         if !entry.synced {
-            sync_dir(&self.root).map_err(|error| {
-                Fault::io("sync the root", &error).quarantine(PortErrorKind::Unavailable)
-            })?;
+            self.sync_root()
+                .map_err(|fault| fault.quarantine(PortErrorKind::Unavailable))?;
             if self.durability == Durability::Full {
                 File::open(sidecar(&self.path(compartment), "-wal"))
                     .and_then(|log| log.sync_all())
