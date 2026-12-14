@@ -73,6 +73,8 @@ fn charges_at_or_below_their_holds_keep_the_sum_under_the_cap() {
                     }
                     Admit::OverCap => {
                         let sum = total(&spend);
+                        let carried = Some(cost(sum));
+                        assert_eq!(spend.sum(), carried, "seed {seed}: sum of a refusing row");
                         assert!(sum + amount > cap, "seed {seed}: a refused hold fits");
                     }
                     Admit::Held => panic!("seed {seed}: a fresh id is held"),
@@ -85,6 +87,8 @@ fn charges_at_or_below_their_holds_keep_the_sum_under_the_cap() {
                 assert_eq!(spend.settled.billionths(), before + charge);
             }
             let sum = total(&spend);
+            let row = Some(cost(sum));
+            assert_eq!(spend.sum(), row, "seed {seed}: sum of the step's row");
             assert!(
                 sum <= cap,
                 "seed {seed}: the sum {sum} passes the cap {cap}"
@@ -93,8 +97,6 @@ fn charges_at_or_below_their_holds_keep_the_sum_under_the_cap() {
             let got: Vec<_> = spend.holds.iter().map(|kept| kept.correlation).collect();
             assert_eq!(got, want, "seed {seed}: holds keep their commit order");
         }
-        let sum = Some(cost(total(&spend)));
-        assert_eq!(spend.sum(), sum, "seed {seed}: sum of the walk's last row");
     }
 }
 
