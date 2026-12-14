@@ -13,7 +13,7 @@ use crate::plan_tasks::{
 };
 use crate::ports::Verb;
 use crate::scenarios::{Push, View};
-use crate::seed::below;
+use crate::seed::{below, index};
 
 /// A `KIND_PLAN` record encodes the plan's slot count in the high 32 bits and its closing verb in the low 32
 /// bits (1 for `reconcile`).
@@ -83,7 +83,12 @@ pub const EFFECTS_ONLY: Waits = Waits {
 
 #[must_use]
 pub fn correlation(task: usize, row: usize) -> CorrelationId {
-    let ordinal = u128::try_from(task * MAX_ROWS + row).expect("a small ordinal");
+    assert!(row < MAX_ROWS, "row {row} outside {MAX_ROWS} rows");
+    let ordinal = task
+        .checked_mul(MAX_ROWS)
+        .and_then(|base| base.checked_add(row));
+    let ordinal =
+        u128::try_from(ordinal.expect("a task ordinal inside usize")).expect("a small ordinal");
     CorrelationId::mint(Timestamp::from_millis(1), ordinal).expect("an id inside the range")
 }
 
@@ -94,8 +99,7 @@ pub fn completion(task: usize, row: usize) -> DeliveryId {
 }
 
 fn draw_index(params: &InMemoryEntropy, len: usize) -> usize {
-    let len = u64::try_from(len).expect("a small count");
-    usize::try_from(below(params, len)).expect("below a small count")
+    index(below(params, wide(len)))
 }
 
 fn wide(value: usize) -> u64 {
@@ -138,7 +142,7 @@ pub(crate) fn rows(
             &DEADLINES_MS[..]
         };
         let deadline_ms = deadlines[draw_index(params, deadlines.len())];
-        let early = waits.early_first && first && row == 0;
+        let early = waits.early_first && reorder && first && row == 0;
         rows.push(RowPlan::Wait(WaitRow {
             correlation: correlation(task, row),
             class: if early { Class::Early } else { class },
@@ -212,8 +216,12 @@ impl TaskPlan {
                 match *kind {
                     RowPlan::Effect(to) => decisions.push((KIND_PLAN_ROW, place | wide(to))),
                     RowPlan::Wait(wait) => {
-                        let class =
-                            wide(CLASSES.iter().position(|c| *c == wait.class).unwrap_or(0));
+                        let class = match wait.class {
+                            Class::Early => 0,
+                            Class::Racing => 1,
+                            Class::Late => 2,
+                            Class::Never => 3,
+                        };
                         let value = place | (1 << 31) | (class << 8) | u64::from(wait.ahead);
                         decisions.push((KIND_PLAN_ROW, value));
                         decisions.push((KIND_PLAN_DEADLINE, wait.deadline_ms));
@@ -282,6 +290,91 @@ mod tests {
                 "task 1 is not stored"
             );
         }
+        rig.engine.release();
+    }
+
+    fn view<'a>(rig: &'a crate::world::testing::Rig, flight: &'a [Mark]) -> View<'a> {
+        View {
+            world: &rig.shared.world,
+            pushed: 0,
+            in_flight: flight,
+        }
+    }
+
+    fn wait(class: Class) -> WaitRow {
+        WaitRow {
+            correlation: correlation(0, 0),
+            class,
+            deadline_ms: 20_000,
+            ahead: false,
+        }
+    }
+
+    #[test]
+    fn a_stored_wait_or_a_cancelled_task_releases_racing_and_late_completions() {
+        use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
+
+        use crate::plan_tasks::delivery;
+        use crate::roles::claim;
+        use crate::roles::fixture::park;
+
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (_, task) = another(&rig, &mut slot, "t0r0", 0);
+        let row = Row::new(delivery(0, 0), RowKind::Wait(correlation(0, 0)));
+        let expected = ExpectedWork::new(vec![PlannedTask::new(vec![row.clone()], false)]);
+        assert_eq!(claim(&mut slot, &expected), Ok(crate::roles::Did::Acted));
+        let held = |class| released(&view(&rig, &[]), 0, wait(class));
+        assert!(!held(Class::Racing) && !held(Class::Late), "no wait stored");
+        let deadline = Timestamp::from_millis(slot.world().store_time().as_millis() + 20_000);
+        park(&rig, &mut slot, &row, deadline);
+        assert_eq!(
+            rig.shared.world.task(task).map(|held| held.state),
+            Some(TaskState::Waiting)
+        );
+        assert!(
+            held(Class::Racing) && held(Class::Late),
+            "the wait is stored"
+        );
+        assert!(!held(Class::Never));
+        rig.engine.release();
+
+        let rig = crate::world::testing::rig();
+        let mut slot = rig.slot(A, 0);
+        let (_, task) = another(&rig, &mut slot, "t0r0", 0);
+        let cancelled = slot.call(Verb::CancelTask(task), None, |k| k.cancel_task(task));
+        assert!(cancelled.is_ok(), "{cancelled:?}");
+        assert!(
+            rig.shared
+                .world
+                .read(&Key::Wait(correlation(0, 0)))
+                .is_none()
+        );
+        let held = |class| released(&view(&rig, &[]), 0, wait(class));
+        assert!(
+            held(Class::Racing) && held(Class::Late),
+            "the task is cancelled"
+        );
+        assert!(!held(Class::Never));
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_correlated_first_row_event_names_no_stored_task() {
+        use crate::world::testing::{arrival, source};
+
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (_, task) = another(&rig, &mut slot, "other", 0);
+        let first = arrival("t0r0")
+            .with_correlation_id(correlation(0, 1))
+            .with_task(task);
+        rig.shared.world.push(0, first);
+        let taken = slot.call(Verb::Intake(source(0)), None, |k| k.intake(&source(0), 4));
+        assert_eq!(taken.expect("an intake").stored.len(), 1);
+        let view = view(&rig, &[]);
+        assert_eq!(stored_task(&view, 0), None);
+        assert!(!released(&view, 0, wait(Class::Early)));
         rig.engine.release();
     }
 }

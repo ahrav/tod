@@ -10,6 +10,7 @@ pub const I3: &str = "sim::i3::waits_settle_once_under_racing_settlers";
 pub const I6_CRASH: &str = "sim::i6::two_workers_crash_one_other_finishes";
 pub const I6_STALE: &str = "sim::i6::stale_holder_is_fenced_inside_a_verb";
 
+/// I3 exercises wait rows with two to three slots and drawn crashes.
 pub const I3_SHAPE: Shape = Shape {
     slots: (2, 3),
     tasks: (1, 4),

@@ -543,8 +543,9 @@ mod tests {
             },
             ..ALL_WORDS_SHAPE
         };
-        let mut report = run_shape(&probing, ALL_WORDS, 0, Oracle::On);
+        let mut report = run_shape(&probing, ALL_WORDS, 1, Oracle::On);
         assert!(report.failure.is_none());
+        assert_eq!(report.enabled_words, [Word::Crash, Word::Reorder].into());
         check_coverage(&mut report);
         let text = report.failure_text().expect("missing enabled words");
         let premises_held = "no premise: []; never evaluated: []; enabled words:";

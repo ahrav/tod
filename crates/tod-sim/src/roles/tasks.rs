@@ -167,6 +167,20 @@ pub(crate) fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
     move |snapshot| matches!(snapshot.task(task), Some(held) if held.state != Running)
 }
 
+/// `Some(Some(event))` selects the step; `Some(None)` selects the call ahead of the step under attempt `name`.
+pub(crate) fn step_form(
+    ctx: &mut SlotContext,
+    (at, row): (usize, usize),
+    event: EventId,
+    (name, required): (&'static str, bool),
+    stored: bool,
+) -> Option<Option<EventId>> {
+    let step = !ctx.tried(Attempt("step", at, row)) && (stored || !required);
+    let step = step.then_some((0, Some(event)));
+    let ahead = (!stored && !ctx.tried(Attempt(name, at, row))).then_some((1, None));
+    ctx.pick(KIND_AHEAD, step.into_iter().chain(ahead).collect())
+}
+
 fn done(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
     move |snapshot| matches!(snapshot.task(task), Some(held) if held.state == TaskState::Done)
 }
@@ -505,10 +519,8 @@ impl Run {
             RowPlan::Wait(wait) => return waits::step_row(ctx, &held, row, wait, event.id),
         };
         let stored = operation_at(&held.view, held.lease.task, to).is_some();
-        let step = !ctx.tried(Attempt("step", held.at, row)) && (stored || !self.plan.ahead);
-        let step = step.then_some((0, Some(event.id)));
-        let ahead = (!stored && !ctx.tried(Attempt("request", held.at, row))).then_some((1, None));
-        let Some(step) = ctx.pick(KIND_AHEAD, step.into_iter().chain(ahead).collect()) else {
+        let ahead = ("request", self.plan.ahead);
+        let Some(step) = step_form(ctx, (held.at, row), event.id, ahead, stored) else {
             return Ok(Did::Idle);
         };
         self.request(ctx, &held, row, to, step)
@@ -1061,5 +1073,109 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_stored_wait_is_registered_again_once_where_duplicate_is_on() {
+        use tod_core::predicates::{PlannedTask, Row, RowKind};
+
+        use crate::plan_waits::{Class, WaitRow, correlation};
+        use crate::roles::fixture::starts;
+        use crate::slot::Phase;
+
+        let wait = WaitRow {
+            correlation: correlation(0, 0),
+            class: Class::Late,
+            deadline_ms: 20_000,
+            ahead: true,
+        };
+        for duplicate in [true, false] {
+            let mut rig = rig();
+            if duplicate {
+                rig.shared.words = [Word::Duplicate].into();
+            }
+            let mut slot = rig.slot(A, 0);
+            let _ = another(&rig, &mut slot, "t0r0", 0);
+            let row = Row::new(delivery(0, 0), RowKind::Wait(wait.correlation));
+            let expected = ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]);
+            let plan = Arc::new(TaskPlan {
+                slots: 2,
+                tasks: vec![PlanTask {
+                    finding: None,
+                    rows: vec![RowPlan::Wait(wait)],
+                    cancelled: false,
+                }],
+                closing: Closing::Reconcile,
+                findings: 0,
+                expected: expected.clone(),
+                ahead: true,
+            });
+            let mut run = Run::new(plan, Sending::default());
+            assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+            assert_eq!(run.again(&mut slot), Ok(Did::Idle), "no wait is stored");
+            let held = run.held(&slot).expect("a lease value on the planned task");
+            let first = waits::register(&mut slot, &held, 0, wait, None, None);
+            assert_eq!(first, Ok(Did::Acted));
+            let key = Key::Wait(wait.correlation);
+            let stored = (version(&slot, &key), slot.world().read(&key));
+            let registering = |verb: &Verb| matches!(verb, Verb::RegisterWait(_));
+            let before = starts(&rig, A, registering);
+            slot.set_phase(Phase::Liveness);
+            assert_eq!(run.again(&mut slot), Ok(Did::Idle), "the liveness phase");
+            slot.set_phase(Phase::Fault);
+            let repeated = if duplicate { Did::Acted } else { Did::Idle };
+            assert_eq!(run.again(&mut slot), Ok(repeated), "duplicate {duplicate}");
+            let calls = starts(&rig, A, registering) - before;
+            assert_eq!(calls, usize::from(duplicate), "duplicate {duplicate}");
+            assert_eq!((version(&slot, &key), slot.world().read(&key)), stored);
+            assert_eq!(run.again(&mut slot), Ok(Did::Idle), "once a row");
+            let marked: BTreeSet<(usize, usize)> = if duplicate {
+                [(0, 0)].into()
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(run.again, marked);
+            rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn an_ahead_plan_requests_an_effect_row_s_intent_before_its_step() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+        let expected = ExpectedWork::new(vec![planned]);
+        let plan = Arc::new(TaskPlan {
+            ahead: true,
+            ..(*plan(expected.clone(), None)).clone()
+        });
+        let mut run = Run::new(plan, Sending::default());
+        assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+        let row = &expected.tasks[0].rows[0];
+        let status = |slot: &SlotContext| {
+            let view = slot.world().snapshot();
+            let event = view.events().find(|e| e.delivery_id == row.delivery);
+            event.map(|e| e.status)
+        };
+        assert_eq!(run.step_row(&mut slot), Ok(Did::Acted));
+        assert_eq!(slot.world().task_operations(task).len(), 1, "the intent");
+        assert_eq!(status(&slot), Some(EventStatus::Pending), "no step yet");
+        assert_eq!(run.step_row(&mut slot), Ok(Did::Acted));
+        assert_eq!(status(&slot), Some(EventStatus::Handled));
+        assert_eq!(slot.world().task_operations(task).len(), 1);
+        let named = slot.counters().get(witness::NAMED_STORED).copied();
+        assert_eq!(named, Some(1));
+        let forms: Vec<u64> = rig
+            .decisions()
+            .into_iter()
+            .filter(|decision| decision.1 == KIND_AHEAD)
+            .map(|decision| decision.2)
+            .collect();
+        assert_eq!(
+            forms,
+            [(1 << 32) | 1, 1 << 32],
+            "one form stands at each pick"
+        );
+        rig.engine.release();
     }
 }

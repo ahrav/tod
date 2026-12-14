@@ -2,9 +2,10 @@
 
 use std::collections::BTreeSet;
 
+use tod_core::ports::record_store::Record;
 use tod_core::predicates::Snapshot;
 use tod_core::records::{
-    CancelRule, CorrelationId, EventId, EventStatus, Timestamp, Trigger, WaitState,
+    CancelRule, CorrelationId, EventId, EventStatus, Key, Timestamp, Trigger, WaitState,
 };
 use tod_core::verbs::{SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 use tod_kernel::KernelError;
@@ -12,11 +13,13 @@ use tod_kernel::KernelError;
 use crate::plan_tasks::{MAX_ROWS, RowPlan};
 use crate::plan_waits::{Class, WaitRow, completion};
 use crate::ports::Verb;
-use crate::report::{Failure, Word};
-use crate::roles::tasks::{Held, Host, KIND_AHEAD, class_after, event_at, not_running};
+use crate::report::{Failure, FailureId, Word};
+use crate::roles::tasks::{Held, Host, class_after, event_at, not_running, step_form};
 use crate::roles::{Did, attempt, classify, fenced, step_verb};
 use crate::slot::{Attempt, Phase, SlotContext};
 
+/// Settle form 0 offers the row's completion, 1 a due timeout, 2 a timeout one millisecond before the
+/// deadline, and 3 a due timeout to a completed wait.
 pub const KIND_SETTLE: u16 = 0x0510;
 
 pub mod witness {
@@ -33,7 +36,8 @@ pub mod witness {
 enum Offer {
     Completion(EventId),
     Due,
-    Early,
+    /// A timeout offered one millisecond before the wait's deadline, which the variant holds.
+    Early(Timestamp),
     Settled,
 }
 
@@ -44,7 +48,7 @@ impl Offer {
         match self {
             Self::Completion(_) => (0, "complete"),
             Self::Due => (1, "timeout"),
-            Self::Early => (2, "early"),
+            Self::Early(_) => (2, "early"),
             Self::Settled => (3, "settled"),
         }
     }
@@ -55,62 +59,81 @@ fn pending(view: &Snapshot, at: usize, row: usize) -> Option<&tod_core::records:
     event.filter(|event| event.status == EventStatus::Pending)
 }
 
-fn offers(
-    view: &Snapshot,
-    at: usize,
-    row: usize,
-    wait: &WaitRow,
-    fault: bool,
-) -> Vec<(Offer, Timestamp)> {
+fn offers(view: &Snapshot, at: usize, row: usize, wait: &WaitRow, fault: bool) -> Vec<Offer> {
     let now = view.at().as_millis();
     let stored = view.wait(wait.correlation);
     let mut offers = Vec::new();
     if let Some(event) = pending(view, at, row).filter(|_| stored.is_some() || fault) {
-        offers.push((Offer::Completion(event.id), Timestamp::from_millis(0)));
+        offers.push(Offer::Completion(event.id));
     }
     if let Some(held) = stored {
         let (deadline, due) = (held.deadline, now >= held.deadline.as_millis());
         match held.state {
-            WaitState::Open if due => offers.push((Offer::Due, deadline)),
+            WaitState::Open if due => offers.push(Offer::Due),
             WaitState::Open if fault && now.checked_add(1) == Some(deadline.as_millis()) => {
-                offers.push((Offer::Early, deadline));
+                offers.push(Offer::Early(deadline));
             }
-            WaitState::Completed if fault && due => offers.push((Offer::Settled, deadline)),
+            WaitState::Completed if fault && due => offers.push(Offer::Settled),
             _ => {}
         }
     }
     offers
 }
 
+fn not_due(offer: Offer, key: Attempt, error: &KernelError) -> Result<(), Failure> {
+    if matches!(error, KernelError::NotDue) && !matches!(offer, Offer::Early(_)) {
+        return Err(Failure {
+            id: FailureId::UnclassifiedError,
+            detail: format!("NotDue to {key:?}, a completion or a timeout due at the pick"),
+        });
+    }
+    Ok(())
+}
+
+fn reorder(ctx: &mut SlotContext) {
+    if ctx.run_enables(Word::Reorder) {
+        ctx.changed(Word::Reorder);
+    }
+}
+
+fn has_waits(host: &Host) -> bool {
+    let mut rows = host.plan.tasks.iter().flat_map(|task| &task.rows);
+    rows.any(|kind| matches!(kind, RowPlan::Wait(_)))
+}
+
 pub(crate) fn settle(host: &mut Host, ctx: &mut SlotContext) -> Result<Did, Failure> {
+    if !has_waits(host) {
+        return Ok(Did::Idle);
+    }
     let snapshot = ctx.world().snapshot();
     let fault = ctx.phase() == Phase::Fault;
     let mut candidates = Vec::new();
     for (at, planned) in host.plan.tasks.iter().enumerate() {
         for (row, kind) in planned.rows.iter().enumerate() {
             let RowPlan::Wait(wait) = *kind else { continue };
-            for (offer, deadline) in offers(&snapshot, at, row, &wait, fault) {
+            for offer in offers(&snapshot, at, row, &wait, fault) {
                 let (form, name) = offer.form();
                 let key = Attempt(name, at, row);
                 if !ctx.tried(key) {
                     let ordinal = (at * MAX_ROWS + row) * FORMS + form;
-                    candidates.push((ordinal, (key, wait.correlation, offer, deadline)));
+                    candidates.push((ordinal, (key, wait.correlation, offer)));
                 }
             }
         }
     }
-    let Some((key, id, offer, deadline)) = ctx.pick(KIND_SETTLE, candidates) else {
+    let Some((key, id, offer)) = ctx.pick(KIND_SETTLE, candidates) else {
         return Ok(Did::Idle);
     };
     let clock = ctx.clock();
     attempt(ctx, key, |ctx| {
         let settlement = match offer {
             Offer::Completion(event) => Settlement::Completion(event),
-            Offer::Due | Offer::Early | Offer::Settled => Settlement::Timeout,
+            Offer::Due | Offer::Early(_) | Offer::Settled => Settlement::Timeout,
         };
         let verb = Verb::SettleWait(id, settlement);
         let answer = ctx.call(verb, None, |kernel| kernel.settle_wait(id, settlement));
         let completing = matches!(offer, Offer::Completion(_));
+        let due = matches!(offer, Offer::Due | Offer::Settled);
         let error = match answer {
             Ok(SettleOutcome::NotRegistered) if completing => {
                 ctx.count(witness::ROW_5_NO_WAIT);
@@ -118,18 +141,22 @@ pub(crate) fn settle(host: &mut Host, ctx: &mut SlotContext) -> Result<Did, Fail
             }
             Ok(SettleOutcome::AlreadySettled(WaitState::TimedOut)) if completing => {
                 ctx.count(witness::ROW_6_AFTER_TIMEOUT);
-                ctx.changed(Word::Reorder);
+                reorder(ctx);
                 return Ok(None);
             }
-            Ok(SettleOutcome::AlreadySettled(WaitState::Completed)) if !completing => {
+            Ok(SettleOutcome::AlreadySettled(WaitState::Completed)) if due => {
                 ctx.count(witness::ROW_6_AFTER_COMPLETION);
                 return Ok(None);
             }
             Ok(_) => return Ok(None),
             Err(error) => error,
         };
+        not_due(offer, key, &error)?;
+        let Offer::Early(deadline) = offer else {
+            return classify(&error, false).map(Some);
+        };
         let below = ctx.world().store_time() < deadline;
-        if matches!(error, KernelError::NotDue) && offer == Offer::Early && below {
+        if matches!(error, KernelError::NotDue) && below {
             ctx.count(witness::ROW_12_STORE);
             if clock >= deadline {
                 ctx.count(witness::ROW_12_SLOT_CLOCK);
@@ -170,13 +197,17 @@ pub(crate) fn step_row(
     if wait.class == Class::Early && !stored && !arrived {
         return Ok(Did::Idle);
     }
-    let step = !ctx.tried(Attempt("step", at, row)) && (stored || !wait.ahead);
-    let step = step.then_some((0, Some(event)));
-    let ahead = (!stored && !ctx.tried(Attempt("register", at, row))).then_some((1, None));
-    let Some(step) = ctx.pick(KIND_AHEAD, step.into_iter().chain(ahead).collect()) else {
+    let Some(step) = step_form(ctx, (at, row), event, ("register", wait.ahead), stored) else {
         return Ok(Did::Idle);
     };
     register(ctx, held, row, wait, step, None)
+}
+
+fn deadline_of(ctx: &SlotContext, id: CorrelationId) -> Option<Timestamp> {
+    match ctx.world().read(&Key::Wait(id)) {
+        Some(Record::Wait(wait)) => Some(wait.deadline),
+        _ => None,
+    }
 }
 
 pub(crate) fn register(
@@ -190,11 +221,10 @@ pub(crate) fn register(
     let (at, task) = (held.at, held.lease.task);
     let request = request(ctx, &wait, again.is_some());
     let early = early(&held.view, at, row, wait.correlation);
-    let deadline = |ctx: &SlotContext| {
-        let snapshot = ctx.world().snapshot();
-        snapshot.wait(wait.correlation).map(|held| held.deadline)
-    };
-    let before = deadline(ctx);
+    let before = held
+        .view
+        .wait(wait.correlation)
+        .map(|stored| stored.deadline);
     let name = if step.is_some() { "step" } else { "register" };
     attempt(ctx, Attempt(name, at, row), |ctx| {
         let answer = match step {
@@ -218,14 +248,12 @@ pub(crate) fn register(
                     if step.is_none() {
                         ctx.count(witness::ROW_5_REGISTER);
                     }
-                }
-                if early {
-                    ctx.changed(Word::Reorder);
-                }
-                if again.is_some() && deadline(ctx) != before {
-                    ctx.changed(Word::Duplicate);
+                    reorder(ctx);
                 }
                 if let Some(again) = again {
+                    if deadline_of(ctx, wait.correlation) != before {
+                        ctx.changed(Word::Duplicate);
+                    }
                     again.insert((at, row));
                 }
                 Ok(None)
@@ -238,19 +266,13 @@ pub(crate) fn register(
 
 pub(crate) fn park(ctx: &mut SlotContext, held: &Held, rows: &[RowPlan]) -> Result<Did, Failure> {
     let task = held.lease.task;
-    let waits: Vec<CorrelationId> = rows
-        .iter()
-        .filter_map(|kind| match kind {
-            RowPlan::Wait(wait) => Some(wait.correlation),
-            RowPlan::Effect(_) => None,
-        })
-        .collect();
     let open = |view: &Snapshot| {
-        let open = |id: &CorrelationId| {
-            view.wait(*id)
-                .is_some_and(|wait| wait.task == task && wait.state == WaitState::Open)
-        };
-        waits.iter().any(open)
+        rows.iter().any(|kind| match kind {
+            RowPlan::Wait(wait) => view
+                .wait(wait.correlation)
+                .is_some_and(|wait| wait.task == task && wait.state == WaitState::Open),
+            RowPlan::Effect(_) => false,
+        })
     };
     if !open(&held.view) {
         return Ok(Did::Idle);
@@ -297,7 +319,16 @@ mod tests {
     }
 
     fn planned(wait: WaitRow, offset: i64) -> (Rig, SlotContext, Arc<TaskPlan>, TaskId) {
-        let rig = rig();
+        planned_with(wait, offset, &[])
+    }
+
+    fn planned_with(
+        wait: WaitRow,
+        offset: i64,
+        words: &[Word],
+    ) -> (Rig, SlotContext, Arc<TaskPlan>, TaskId) {
+        let mut rig = rig();
+        rig.shared.words = words.iter().copied().collect();
         let mut slot = rig.slot(A, offset);
         let (_, task) = another(&rig, &mut slot, "t0r0", 0);
         let row = Row::new(delivery(0, 0), RowKind::Wait(wait.correlation));
@@ -359,26 +390,33 @@ mod tests {
         })
     }
 
+    fn completion_of(slot: &SlotContext) -> Option<(EventStatus, Option<TaskId>)> {
+        let view = slot.world().snapshot();
+        let event = view.events().find(|e| e.delivery_id == completion(0, 0));
+        event.map(|e| (e.status, e.task))
+    }
+
     #[test]
     fn an_early_registration_ahead_finds_its_pending_completion() {
-        let (rig, mut slot, plan, task) = planned(wait_row(Class::Early, 20_000, true), 0);
-        assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
-        let event = held(&slot)
-            .view
-            .events()
-            .find(|e| e.delivery_id == delivery(0, 0))
-            .map(|e| e.id);
-        let event = event.expect("the row's event");
-        let view = held(&slot);
-        let early = wait_row(Class::Early, 20_000, true);
-        assert_eq!(step_row(&mut slot, &view, 0, early, event), Ok(Did::Idle));
-        complete(&rig, &mut slot, task);
         let wait = wait_row(Class::Early, 20_000, true);
+        let (rig, mut slot, plan, task) = planned_with(wait, 0, &[Word::Reorder]);
+        assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
+        let event = row_event(&slot);
+        let view = held(&slot);
+        assert_eq!(step_row(&mut slot, &view, 0, wait, event), Ok(Did::Idle));
+        complete(&rig, &mut slot, task);
+        let _ = slot.take_changed();
         let view = held(&slot);
         assert_eq!(step_row(&mut slot, &view, 0, wait, event), Ok(Did::Acted));
         assert_eq!(stored_state(&slot), Some(WaitState::Completed));
+        assert_eq!(
+            completion_of(&slot),
+            Some((EventStatus::Handled, Some(task))),
+            "the registration takes the completion"
+        );
         assert_eq!(count(&slot, witness::ROW_5_EARLY), 1);
         assert_eq!(count(&slot, witness::ROW_5_REGISTER), 1);
+        assert_eq!(slot.take_changed(), [Word::Reorder].into());
         let view = held(&slot);
         assert_eq!(
             step_row(&mut slot, &view, 0, wait, event),
@@ -395,9 +433,32 @@ mod tests {
     }
 
     #[test]
+    fn an_early_registration_inside_the_step_counts_row_5_early_alone() {
+        let wait = wait_row(Class::Early, 20_000, false);
+        let (rig, mut slot, plan, task) = planned(wait, 0);
+        assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
+        complete(&rig, &mut slot, task);
+        let _ = slot.take_changed();
+        let (view, event) = (held(&slot), row_event(&slot));
+        assert_eq!(stored_state(&slot), None);
+        assert_eq!(
+            register(&mut slot, &view, 0, wait, Some(event), None),
+            Ok(Did::Acted)
+        );
+        assert_eq!(stored_state(&slot), Some(WaitState::Completed));
+        assert_eq!(count(&slot, witness::ROW_5_EARLY), 1);
+        assert_eq!(count(&slot, witness::ROW_5_REGISTER), 0);
+        assert!(
+            slot.take_changed().is_empty(),
+            "a run without reorder reports no reorder"
+        );
+        rig.engine.release();
+    }
+
+    #[test]
     fn a_timeout_before_its_deadline_is_refused_and_a_late_completion_finds_it_settled() {
         let wait = wait_row(Class::Late, 1, true);
-        let (rig, mut slot, plan, task) = planned(wait, 10_000);
+        let (rig, mut slot, plan, task) = planned_with(wait, 10_000, &[Word::Reorder]);
         assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
         let view = held(&slot);
         assert_eq!(
@@ -420,9 +481,11 @@ mod tests {
         assert_eq!(settle(&mut host, &mut slot), Ok(Did::Acted));
         assert_eq!(stored_state(&slot), Some(WaitState::TimedOut));
         complete(&rig, &mut slot, task);
+        let _ = slot.take_changed();
         assert_eq!(settle(&mut host, &mut slot), Ok(Did::Acted));
         assert_eq!(stored_state(&slot), Some(WaitState::TimedOut));
         assert_eq!(count(&slot, witness::ROW_6_AFTER_TIMEOUT), 1);
+        assert_eq!(slot.take_changed(), [Word::Reorder].into());
         let handled = slot
             .world()
             .snapshot()
@@ -430,6 +493,81 @@ mod tests {
             .any(|e| e.delivery_id == completion(0, 0) && e.status == EventStatus::Handled);
         assert!(handled, "the late completion ends handled");
         rig.engine.release();
+    }
+
+    #[test]
+    fn a_timeout_refused_to_a_slot_whose_clock_is_short_counts_the_store_witness_alone() {
+        let wait = wait_row(Class::Late, 1, true);
+        let (rig, mut slot, plan, _) = planned(wait, 0);
+        assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
+        let view = held(&slot);
+        assert_eq!(
+            register(&mut slot, &view, 0, wait, None, None),
+            Ok(Did::Acted)
+        );
+        let mut host = Host::new(Arc::clone(&plan));
+        assert_eq!(settle(&mut host, &mut slot), Ok(Did::Acted));
+        assert_eq!(stored_state(&slot), Some(WaitState::Open));
+        assert_eq!(count(&slot, witness::ROW_12_STORE), 1);
+        assert_eq!(count(&slot, witness::ROW_12_SLOT_CLOCK), 0);
+        rig.engine.release();
+    }
+
+    #[test]
+    fn an_early_timeout_that_meets_a_completed_wait_counts_no_row_6() {
+        use tod_core::records::WorkerId;
+        use tod_kernel::Kernel;
+
+        use crate::roles::fixture::before_calls;
+        use crate::world::testing::START;
+
+        let wait = wait_row(Class::Late, 1, true);
+        let (rig, mut slot, plan, task) = planned(wait, 0);
+        assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
+        let view = held(&slot);
+        assert_eq!(
+            register(&mut slot, &view, 0, wait, None, None),
+            Ok(Did::Acted)
+        );
+        let key = completion(0, 0).key().as_str().to_owned();
+        let late = arrival(&key)
+            .with_correlation_id(correlation(0, 0))
+            .with_task(task);
+        rig.shared.world.push(0, late);
+        let world = Arc::clone(&rig.shared.world);
+        rig.engine.nest(A, before_calls(&rig, A), move || {
+            let worker = WorkerId::mint(START, 99).expect("an id");
+            let kernel = Kernel::new(world.host().ports(), worker);
+            assert!(kernel.intake(&source(0), 4).is_ok());
+            let view = world.snapshot();
+            let event = view.events().find(|e| e.delivery_id == completion(0, 0));
+            let event = event.expect("the completion").id;
+            let settled = kernel.settle_wait(correlation(0, 0), Settlement::Completion(event));
+            assert_eq!(settled, Ok(SettleOutcome::Settled));
+        });
+        let mut host = Host::new(Arc::clone(&plan));
+        assert_eq!(settle(&mut host, &mut slot), Ok(Did::Acted));
+        assert!(rig.engine.unused().is_empty(), "the nested completion ran");
+        assert_eq!(stored_state(&slot), Some(WaitState::Completed));
+        assert_eq!(count(&slot, witness::ROW_6_AFTER_COMPLETION), 0);
+        assert_eq!(count(&slot, witness::ROW_12_STORE), 0);
+        rig.engine.release();
+    }
+
+    #[test]
+    fn not_due_fails_each_offer_but_the_early_timeout() {
+        let event = EventId::mint(Timestamp::from_millis(1), 1).expect("an id");
+        let deadline = Timestamp::from_millis(5);
+        for offer in [Offer::Completion(event), Offer::Due, Offer::Settled] {
+            let key = Attempt(offer.form().1, 0, 0);
+            let failed = not_due(offer, key, &KernelError::NotDue).expect_err("NotDue");
+            assert_eq!(failed.id, FailureId::UnclassifiedError, "{offer:?}");
+            assert!(failed.detail.contains(offer.form().1), "{}", failed.detail);
+            assert_eq!(not_due(offer, key, &KernelError::Unavailable), Ok(()));
+        }
+        let early = Offer::Early(deadline);
+        let key = Attempt("early", 0, 0);
+        assert_eq!(not_due(early, key, &KernelError::NotDue), Ok(()));
     }
 
     #[test]
@@ -497,6 +635,8 @@ mod tests {
         let (before, stored) = (version(&slot, &key), slot.world().read(&key));
         let _ = slot.take_changed();
         let mut again = BTreeSet::new();
+        let first = request(&slot, &wait, false).deadline.as_millis();
+        assert_eq!(request(&slot, &wait, true).deadline.as_millis(), first + 1);
         let view = held(&slot);
         let repeated = register(&mut slot, &view, 0, wait, None, Some(&mut again));
         assert_eq!(repeated, Ok(Did::Acted));
