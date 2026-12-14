@@ -854,27 +854,35 @@ fn refused_through_a_covered_directory(case: &Path) {
     let stores = [
         through.join("store"),
         through.join("linked"),
+        through.join("piped"),
         covered.join("store"),
         covered.join("linked"),
         covered.join("made"),
     ];
     let before = stores.each_ref().map(|dir| listing(dir));
+    let pipes = || ["piped", "pipe_made"].map(|name| entry(&covered.join(name)));
+    let fifo = Entry::Other(0o010_000);
+    assert_eq!(pipes(), [fifo.clone(), fifo.clone()]);
     let refusals = [
         SqliteStore::open(&through.join("store"), clock()).map(drop),
         SqliteStore::open(&through.join("linked"), clock()).map(drop),
         SqliteStore::create(&through.join("made"), clock()).map(drop),
         SqliteStore::create(&through.join("lone"), clock()).map(drop),
         SqliteStore::open(&through.join("made"), clock()).map(drop),
+        SqliteStore::open(&through.join("piped"), clock()).map(drop),
+        SqliteStore::create(&through.join("pipe_made"), clock()).map(drop),
     ];
     assert_eq!(
         refusals,
-        [(); 5].map(|()| Err(OpenError::NotRegularFile)),
+        [(); 7].map(|()| Err(OpenError::NotRegularFile)),
         "open where the mounted store is sound and where its log is linked, create at a name the mounted \
-         directory holds and at one it lacks, and open where the mounted store file is empty"
+         directory holds and at one it lacks, open where the mounted store file is empty, and open and \
+         create where the mounted directory holds a FIFO with no writer at the name"
     );
     assert_eq!(stores.each_ref().map(|dir| listing(dir)), before);
+    assert_eq!(pipes(), [fifo.clone(), fifo]);
     assert!(!covered.join("lone").exists());
-    for made in ["made", "lone"] {
+    for made in ["made", "lone", "pipe_made"] {
         assert_eq!(
             listing(&through.join(made)),
             [(".".into(), Entry::Directory(0o700))],
@@ -944,13 +952,18 @@ fn open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name() {
         fs::set_permissions(case.dir_path(above), fs::Permissions::from_mode(0o700))
             .expect("set 0700");
         let inside = ["store", "made", "lone", "linked"].map(|store| case.store_in(above, store));
-        (case.dir_path(above), inside)
+        (case.dir_path(above), inside, above)
     });
     store_beside_log(&covered.1[0], &main, 0, &log);
     owner_store(&mounted.1[0], &main);
     owner_store(&mounted.1[1], &[]);
     owner_store(&covered.1[3], &main);
     owner_store(&mounted.1[3], &main);
+    let [piped, pipe_made] = ["piped", "pipe_made"].map(|name| {
+        case.fifo(mounted.2, name);
+        case.store_in(covered.2, name)
+    });
+    owner_store(&piped, &main);
     let outside = case.store("outside");
     owner_store(&outside, &[0x5a; 8192]);
     fs::hard_link(
@@ -966,6 +979,7 @@ fn open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name() {
     let stores = [
         &covered.1[0],
         &covered.1[3],
+        &piped,
         &mounted.1[0],
         &mounted.1[1],
         &mounted.1[3],
@@ -1008,7 +1022,7 @@ fn open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name() {
             assert_eq!(child, Ok(()), "the case in the namespace");
             case.planted("refused");
             assert_eq!(stores.map(|dir| listing(dir)), before);
-            for made in &covered.1[1..3] {
+            for made in covered.1[1..3].iter().chain([&pipe_made]) {
                 assert_eq!(listing(made), [(".".into(), Entry::Directory(0o700))]);
             }
             assert!(!mounted.1[2].exists());
