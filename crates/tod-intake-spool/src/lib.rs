@@ -35,8 +35,9 @@ pub const FILE_NAME: &str = "spool.db";
 /// `append` accepts at most `MAX_SUBJECTS` subjects per arrival; at 16 bytes a subject the bound leaves 4,096
 /// bytes of an event's 1,048,576-byte stored body for the event's other fields.
 pub const MAX_SUBJECTS: usize = 65_280;
-/// The detail of the `Refused` that `append` answers for a source whose position range is full. It is a state
-/// of the spool, not of the arrival: the producer keeps the arrival and appends it to the replacement spool.
+/// `append` returns `Refused` with this detail where the arrival passes the payload and subject bounds and the
+/// source's position range is full. The producer retains the arrival for the spool that
+/// [`IntakeSpool::replacement`] creates.
 pub const EXHAUSTED: &str = "the source has exhausted its position range";
 /// The detail of the `Unavailable` that `append` and an advancing `ack` answer where the log, with the file's
 /// page count and the write's reserve, would pass the count of frames that `open` admits. Before it answers, the
@@ -82,9 +83,11 @@ const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 /// A handle on one spool file. After an engine error other than a busy lock, after damage, after a failed read
-/// of the log's metadata or header and after an error of a commit, every call answers `Unavailable`, and the
-/// caller opens a new handle; after a busy lock or [`LOG_FULL`] the same handle goes on. Calls on one handle run one at a time: the busy timeout bounds each call's wait for the
-/// engine's lock and leaves out its wait for the handle, so each producer thread takes a handle of its own.
+/// of the log's metadata or header, or after a commit failure, every call that uses the handle's connection
+/// answers `Unavailable`, and the caller opens a new handle; [`IntakeSpool::replacement`] uses the base the
+/// handle holds in memory. After a busy lock or [`LOG_FULL`], the handle remains usable. Calls that use the
+/// same connection run one at a time. The busy timeout bounds the wait for the engine's lock, so each producer
+/// thread takes a handle of its own.
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
     base: i64,
@@ -172,10 +175,8 @@ impl IntakeSpool {
     /// sync is such a descriptor. `create` holds `dir`'s advisory lock exclusively from its first entry to that
     /// last sync, and on every early return its connection closes before the lock is released.
     ///
-    /// A later spool replaces this one for producers once no producer appends here and every source is
-    /// acknowledged through its last position; its `now` must be later than this one's, so its base stands at
-    /// or above every position this spool issued and every cursor a kernel kept from it, and its first
-    /// delivery stands past each.
+    /// A host that replaces a spool makes the new spool through [`IntakeSpool::replacement`] on the old spool's
+    /// handle.
     ///
     /// Use a separate, non-nested spool directory with one physical parent. The spool reserves the advisory
     /// lock on `dir`. Close other SQLite clients before opening the first handle or upgrading the adapter.
@@ -574,6 +575,81 @@ impl IntakeSpool {
         self.run(|connection| {
             let (_, acked) = self.range(connection, source)?;
             position(acked)
+        })
+    }
+
+    /// `replacement` creates the successor spool at `dir` with the creation time `now` and returns its handle.
+    /// It answers [`OpenError::NowOutOfRange`] for a `now` of 0 or of 2^43 milliseconds or more, then
+    /// [`OpenError::NowNotLater`] for a `now` less than 2 milliseconds after this spool's creation time, which
+    /// it takes from the base this handle holds in memory. Both answers come before any path is resolved, also
+    /// on a failed handle. Otherwise `replacement` returns the result of [`IntakeSpool::create`]`(dir, now)`,
+    /// on a failed handle too. The host passes a `dir` that follows `create`'s rules for a spool directory and
+    /// lies outside this spool's directory.
+    /// A passed call gives a base of this spool's base plus 2^21 or more, above this spool's ceiling, so each
+    /// position of the successor stands above every position this spool issued and every cursor a kernel kept
+    /// from it. For a spool created in the last two milliseconds under 2^43 the call refuses every `now`.
+    ///
+    /// # The host's order
+    ///
+    /// 1. The host watches [`IntakeSpool::left`] of each source it feeds, or meets a producer's [`EXHAUSTED`],
+    ///    or meets a persistent, size-based `append` refusal ([`LOG_FULL`]).
+    /// 2. It calls `replacement` on a handle of the newest spool.
+    /// 3. It points every producer at the new spool, and each producer appends its kept arrival there under
+    ///    the same key, so that every later append goes to the new spool.
+    /// 4. The kernel drains the old spool through `intake`, which commits each chunk before acknowledging it.
+    ///    After every append routed to the old spool has returned, the host checks `acked` and `last` for each
+    ///    source it feeds and continues the drain until the two positions match for every source.
+    /// 5. The host stops scheduling `intake` on the old spool, waits for its running `intake` calls to return,
+    ///    and builds a new kernel value over a handle on the new spool.
+    ///
+    /// # The host's rules
+    ///
+    /// - Every producer moves at step (3). If a producer appends through the old handle after the kernel
+    ///   finishes draining the old spool, the delivery stays unread.
+    /// - The kernel moves at step (5). A kernel built over the new handle before the drain passes over the old
+    ///   spool's unread deliveries, which stay stored and readable through the old handle; a read of the old
+    ///   spool after a position of the new one answers `Refused`.
+    /// - The host creates at most one successor per spool, using a handle to the newest spool. For two
+    ///   successors created from the same handle, equal `now` values give identical position ranges, and `now`
+    ///   values one millisecond apart give adjacent ranges.
+    /// - The host names every source it feeds; step (1) watches and step (4) waits for the named sources.
+    ///
+    /// If the call's [`IntakeSpool::create`] fails, the host retries at a fresh path with `now` at least two
+    /// milliseconds greater than the failed call's `now`. The host leaves any directory the failed call
+    /// created unused and continues to use pre-existing directories as before.
+    ///
+    /// # Errors
+    ///
+    /// `NowOutOfRange`, then `NowNotLater` with this spool's creation time as `earlier`, then each answer of
+    /// [`IntakeSpool::create`].
+    pub fn replacement(&self, dir: &Path, now: Timestamp) -> Result<IntakeSpool, OpenError> {
+        let millis = now.as_millis();
+        if millis == 0 || millis >= NOW_LIMIT {
+            return Err(OpenError::NowOutOfRange);
+        }
+        let earlier = self.base.unsigned_abs() >> BASE_SHIFT;
+        if millis < earlier.saturating_add(2) {
+            return Err(OpenError::NowNotLater {
+                earlier: Timestamp::from_millis(earlier),
+            });
+        }
+        Self::create(dir, now)
+    }
+
+    /// `left` returns the count of positions `source` has left in this spool: its ceiling, the lesser of
+    /// B + 2^20 and 2^63 - 1, less its last position. A source the spool never saw reads the whole range, 2^20,
+    /// or 2^20 - 1 in a spool created in the last millisecond under 2^43. Each accepted append lowers the count
+    /// by one, and a refused append and an acknowledgement preserve it. `left` measures the remaining capacity
+    /// for `source` at the time of the call. A source is drained where `acked` equals `last`, and exhausted
+    /// where `left` is 0.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` for a failed read or a failed handle.
+    pub fn left(&self, source: &SourceId) -> Result<u64, PortError> {
+        self.run(|connection| {
+            let (last, _) = self.range(connection, source)?;
+            Ok(self.base.saturating_add(1 << BASE_SHIFT).abs_diff(last))
         })
     }
 

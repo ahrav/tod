@@ -4,6 +4,7 @@
 use super::{FormError, decode, encode, whole};
 use crate::port_error::{PortError, PortErrorKind};
 use crate::ports::record_store::{Record, RecordKind};
+use crate::records::text::tests::HIDDEN;
 use crate::records::{
     Alias, AliasSet, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId,
     CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId,
@@ -195,6 +196,8 @@ fn full(kind: RecordKind) -> Record {
             task.fencing_token = FencingToken::new(4).unwrap();
             task.state = TaskState::Running;
             task.lease_expires_at = Some(at(300));
+            task.exposed = true;
+            task.read_private = true;
         }
         Record::Wait(_) => unreachable!("a wait has no optional field and no list"),
         Record::Operation(operation) => {
@@ -396,12 +399,12 @@ goldens! {
         28292a2b2c2d2e2f01015461736b20696420303030303030303601436f727265\
         6c6174696f6e203030303853636f70652069642030303030303031436f6d7061\
         72746d656e742030303033c80101";
-    task_plain: Task, plain, "015461736b20696420303030303030303600000000000053636f706520696420\
-        30303030303031436f6d706172746d656e742030303033c80101";
+    task_plain: Task, plain, "015461736b206964203030303030303036000000000000000053636f70652069\
+        642030303030303031436f6d706172746d656e742030303033c80101";
     task_full: Task, full, "015461736b206964203030303030303036015461736b20696420303030303030\
         3037015375626a65637420696420303030313101576f726b6572206964203030\
-        30303135040101ac0253636f70652069642030303030303031436f6d70617274\
-        6d656e742030303033c80101";
+        30303135040101ac02010153636f70652069642030303030303031436f6d7061\
+        72746d656e742030303033c80101";
     wait_plain: Wait, plain, "01436f7272656c6174696f6e20303030385461736b2069642030303030303030\
         3600f403000053636f70652069642030303030303031436f6d706172746d656e\
         742030303033c80101";
@@ -986,6 +989,8 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
                 TaskState::Cancelled,
             ]),
             lease_expires_at: set(2).then(|| at(d.number())),
+            exposed: d.below(2) == 1,
+            read_private: d.below(2) == 1,
             scope,
             compartment,
             created_at: created,
@@ -1168,6 +1173,8 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             fencing_token: _,
             state: _,
             lease_expires_at,
+            exposed: _,
+            read_private: _,
             scope: _,
             compartment: _,
             created_at: _,
@@ -2229,6 +2236,48 @@ fn a_stored_purpose_reads_as_its_type_judges_it() {
     assert_eq!(
         decode(RecordKind::Scope, &one_line),
         Ok(Record::Scope(expected))
+    );
+}
+
+#[test]
+fn a_stored_purpose_refuses_each_bound_of_the_hidden_ranges() {
+    let Record::Scope(plain_scope) = plain(RecordKind::Scope) else {
+        unreachable!("plain(Scope) is a scope");
+    };
+    let listed = |code: u32| {
+        HIDDEN
+            .iter()
+            .any(|&(low, high)| (low..=high).contains(&code))
+    };
+    let mut judged = 0;
+    for &(low, high) in &HIDDEN {
+        let sides = [
+            low.checked_sub(1),
+            Some(low),
+            Some(high),
+            high.checked_add(1),
+        ];
+        for code in sides.into_iter().flatten() {
+            let c = char::from_u32(code).expect("each bound and neighbour is a scalar value");
+            let written = format!("a{c}b");
+            let purpose = [&[1][..], &stored(written.as_str())].concat();
+            let body = plain_scope_with(&[0], &purpose);
+            let want = if listed(code) {
+                Err(FormError::InvalidValue)
+            } else {
+                let mut kept = plain_scope.clone();
+                kept.purpose = Some(text(Purpose::new, &written));
+                Ok(Record::Scope(kept))
+            };
+            let read = decode(RecordKind::Scope, &body);
+            assert_eq!(read, want, "a stored purpose with U+{code:04X}");
+            judged += 1;
+        }
+    }
+    assert_eq!(
+        judged,
+        HIDDEN.len() * 4 - 1,
+        "U+0000 alone has no scalar below it"
     );
 }
 
