@@ -2636,6 +2636,90 @@ fn a_lock_held_on_the_parent_stops_no_create_or_open() {
     case.remove();
 }
 
+/// `open` acquires the spool directory lock on its first attempt even when another descriptor holds the parent
+/// lock.
+#[test]
+fn open_beside_a_lock_held_on_the_parent_asks_for_no_further_try() {
+    let mut case = case("parent-lock-tries");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let held = File::open(case.path()).expect("open the parent");
+    held.lock()
+        .expect("hold the parent's lock from another descriptor");
+    let mut asked = 0;
+    let opened = IntakeSpool::enter_then(
+        &dir,
+        connect,
+        |at: &Path| File::open(at),
+        &File::sync_all,
+        |_, _| {
+            asked += 1;
+            false
+        },
+    )
+    .expect("open beside the held parent lock");
+    assert_eq!(
+        asked, 0,
+        "open took the directory's lock at its first try and asked for no further one"
+    );
+    drop((opened, held));
+    case.remove();
+}
+
+/// A second descriptor can acquire the parent's exclusive lock at each callback in `make` and `enter` and
+/// immediately after each call returns with a live handle.
+#[test]
+fn a_second_descriptor_takes_the_parents_lock_at_each_step_of_create_and_open() {
+    use std::cell::RefCell;
+    let mut case = case("parent-lock-free");
+    let dir = case.spool("spool");
+    let parent = case.path().to_path_buf();
+    let seen = RefCell::new(Vec::new());
+    let free = |at: &'static str| {
+        let probe = File::open(&parent).expect("open the parent");
+        seen.borrow_mut().push((at, probe.try_lock().is_ok()));
+    };
+    let created = IntakeSpool::make(&dir, Timestamp::from_millis(NOW), |path| {
+        free("create opens a directory");
+        File::open(path)
+    })
+    .expect("create");
+    free("create returned");
+    drop(created);
+    let opened = IntakeSpool::enter(
+        &dir,
+        |path: &Path| {
+            free("open connects");
+            connect(path)
+        },
+        |at: &Path| {
+            free("open opens the directory");
+            File::open(at)
+        },
+        &|handle: &File| {
+            free("open syncs the directory");
+            handle.sync_all()
+        },
+    )
+    .expect("open");
+    free("open returned");
+    assert_eq!(
+        *seen.borrow(),
+        [
+            ("create opens a directory", true),
+            ("create opens a directory", true),
+            ("create returned", true),
+            ("open opens the directory", true),
+            ("open connects", true),
+            ("open syncs the directory", true),
+            ("open returned", true),
+        ],
+        "each probe took the parent's exclusive lock, so neither call held it"
+    );
+    drop(opened);
+    case.remove();
+}
+
 #[test]
 fn a_spool_reopens_through_a_parent_it_cannot_read() {
     use std::os::unix::fs::PermissionsExt;
@@ -3136,6 +3220,63 @@ fn beside_a_shared_holder_a_failed_check_reads_again_until_the_busy_timeout() {
     assert!(mended, "the check must fail before the repair");
     assert_eq!(handle.last(&source("idle")), Ok(at(BASE)));
     drop((handle, held));
+    case.remove();
+}
+
+/// With the directory locked for sharing, `replace` forces a log identity change before each call to `connect`,
+/// so each join gets no handle and `open` reads again. `open`'s own retry rule ends the reads at the busy
+/// timeout: each further read follows a sleep of `RETRY`, so `replace` runs at most
+/// `BUSY_TIMEOUT / RETRY + 1` times.
+#[test]
+fn a_join_that_meets_another_log_at_each_read_reads_again_until_the_busy_timeout() {
+    use std::cell::Cell;
+    let mut case = case("join-retry-count");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    let spare = case.file(dir.join("spare-log"));
+    let empty = |at: &Path| {
+        let made = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(at);
+        drop(made.expect("make an empty log"));
+    };
+    empty(&log);
+    let held = File::open(&dir).expect("open the spool directory");
+    held.lock_shared()
+        .expect("hold the lock that live handles hold");
+    let most = super::BUSY_TIMEOUT.as_millis() / super::RETRY.as_millis() + 1;
+    let reads = Cell::new(0);
+    let replace = |at: &Path| {
+        reads.set(reads.get() + 1);
+        assert!(
+            reads.get() <= most,
+            "the reads end at the busy timeout, within {most} reads"
+        );
+        empty(&spare);
+        std::fs::rename(&spare, &log).expect("move another log to the log's name");
+        connect(at)
+    };
+    let started = std::time::Instant::now();
+    let refused =
+        IntakeSpool::enter(&dir, replace, |at: &Path| File::open(at), &File::sync_all).map(drop);
+    let took = started.elapsed();
+    assert_eq!(
+        refused,
+        Err(OpenError::Failed {
+            step: super::LIVE,
+            code: 0
+        }),
+        "a join that never keeps its log gets no handle"
+    );
+    assert!(took >= super::BUSY_TIMEOUT, "early timeout: {took:?}");
+    assert!(
+        (2..=most).contains(&reads.get()),
+        "open reads again after a join that kept no log, and stops within {most} reads: {} reads",
+        reads.get()
+    );
+    drop(held);
     case.remove();
 }
 
