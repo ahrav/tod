@@ -1754,7 +1754,7 @@ mod acceptance {
                 let wait = script::wait_at(seed, place, Timestamp::from_millis(START + LONG));
                 asks.push(Ask::Fixed(RunRequest::RegisterWait(wait)));
             }
-            asks.extend([context.clone(), context.clone()]);
+            asks.extend([context.clone(), context.clone(), context.clone()]);
             let (mut hand, store) = paged_hand(&world, 64);
             hand.play_with(reader(asks));
             assert_eq!(hand.did(), PassKind::Claimed);
@@ -1851,6 +1851,23 @@ mod acceptance {
                 }),
                 "the refused read leaves the task's pending event unread: {read:?}"
             );
+            let scope = world.rig.scope;
+            let same = world.rig.scope_record(scope, None, &[scope]);
+            hand.store
+                .before_read(peer_put(&world.rig, Record::Scope(same)));
+            let moved = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                hand.store.ran().before_read,
+                1,
+                "the scope's put ran inside the read"
+            );
+            assert_eq!(
+                moved.refused,
+                Some(KernelError::Contended),
+                "a context past the bound whose scope moved under the read is no answer on its size"
+            );
+            let busy = RunReply::Refused(RunRefusal::Busy);
+            assert_eq!(hand.answered(grown + 3), busy);
             hand.store.repeat_pages();
             let repeated = turn(hand.did(), RequestKind::WakeContext);
             assert_eq!(hand.store.ran().repeated, 1, "one page came back again");
@@ -1860,7 +1877,7 @@ mod acceptance {
                 "a page whose first key stands at or before the last key read ends the read"
             );
             let unknown = RunReply::Refused(RunRefusal::OutcomeUnknown);
-            assert_eq!(hand.answered(grown + 3), unknown);
+            assert_eq!(hand.answered(grown + 4), unknown);
 
             let world = World::new();
             let task = world.task("small");
