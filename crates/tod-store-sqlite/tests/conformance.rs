@@ -26,7 +26,7 @@ mod conformance {
         /// The extended code of a commit that the engine's commit hook refused.
         const COMMIT_HOOK: i32 = 531;
 
-        /// A new case directory that holds the store directory `store`. commentlint: allow(JUDGE)
+        /// A new case directory that holds the store directory `store`.
         fn fresh(name: &str) -> Scratch {
             let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), name);
             case.store("store");
