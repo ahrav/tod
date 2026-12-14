@@ -1396,7 +1396,7 @@ mod acceptance {
                         "the chunk's events stand"
                     );
                     assert_eq!(world.acked(&ci), Position::START);
-                    world.push_keys(&ci, &waiting);
+                    let waiting_at = world.push_keys(&ci, &waiting);
                     world.fail(&ci, &error);
                     assert!(world.cursor(&ci).last_failure.is_some());
                     world.advance(gap);
@@ -1429,6 +1429,15 @@ mod acceptance {
                         world.acked(&ci),
                         position,
                         "the empty read's acknowledgement stands in for the lost one"
+                    );
+                    // The source holds each waiting delivery behind the repaired position, in push order.
+                    let arrivals = waiting.iter().map(|key| arrival(key, key.as_bytes()));
+                    let retained =
+                        Batch::new(position, waiting_at.into_iter().zip(arrivals).collect());
+                    assert_eq!(
+                        world.ports.intake().read(&ci, position, waiting.len() + 1),
+                        Ok(retained.expect("positions that rise from the repair")),
+                        "the repair keeps the waiting deliveries"
                     );
                 },
             );
