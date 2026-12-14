@@ -783,6 +783,12 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     let held = "the row's reads and denied sends put no blob";
     assert_eq!(seen, blobs, "{}: {held}: {seen} puts seen", row.at());
     row.assert_sent(rule, &lease, id, &asked);
+    let cancelled = row.rig.kernel.cancel_task(lease.task);
+    let (at, task) = (row.at(), lease.task);
+    assert_eq!(cancelled, Ok(()), "{at}: the cancel of {task:?}");
+    pause(own);
+    let rule = "a cancelled task's read names the pause";
+    row.assert_read(rule, lease.task, &asked, pause_of(own));
 }
 
 mod acceptance {
