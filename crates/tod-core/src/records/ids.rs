@@ -83,6 +83,12 @@ minted_id! {
     NoteId;
 }
 
+impl ScopeId {
+    /// The store's own scope: all 128 bits set, the last value of the id's range. Its record holds the store's
+    /// pause.
+    pub const STORE: Self = Self(u128::MAX);
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 /// The id of a compartment, derived from the id of the scope that bounds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

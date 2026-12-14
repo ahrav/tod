@@ -3,8 +3,9 @@
 //! holds the entry the read selected it by. The pending summary uses the index alone to count matching rows and
 //! find the earliest `pending_since`. A busy `BEGIN IMMEDIATE` leaves the handle usable. Any other engine error
 //! of a commit, a transaction-control statement that leaves the transaction state as it was, or damage a read
-//! meets, makes the handle refuse every later commit. A last clock reading above `i64::MAX` makes every later
-//! valid commit on the handle return `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/decisions/` records the rules
+//! meets, makes the handle refuse every later commit, as does a failed directory sync at `open` or
+//! `from_connection`. A last clock reading above `i64::MAX` makes every later valid commit on the handle return
+//! `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/decisions/` records the rules
 //! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate".
 
 use rusqlite::types::ValueRef;
@@ -204,9 +205,9 @@ enum Bad {
 
 impl SqliteStore {
     /// `fault()` returns the first fault that quarantined the handle. A busy `BEGIN IMMEDIATE` leaves the handle
-    /// usable only if SQLite remains in autocommit mode; any other engine error of a commit, or damage a read
-    /// meets, sets the fault for good. The crate's documentation lists every cause and the reads a quarantined
-    /// handle still answers.
+    /// usable only if SQLite remains in autocommit mode; any other engine error of a commit, damage a read
+    /// meets, or a failed directory sync at `open` or `from_connection` sets the fault for good. The crate's
+    /// documentation lists every cause and the reads a quarantined handle still answers.
     #[must_use]
     pub fn fault(&self) -> Option<Fault> {
         self.raw().fault
