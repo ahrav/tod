@@ -1034,17 +1034,26 @@ impl Engine for Run {
             Keys::Puts(puts) => puts,
             _ => &[],
         };
-        let from_intended = match verb {
-            Some(Verb::Dispatch(operation)) if call.method == Method::Commit => {
-                let sends = (*operation, OperationState::Dispatched);
+        let from_intended = match (verb, lease) {
+            (Some(Verb::Dispatch(operation)), Some(lease)) if call.method == Method::Commit => {
+                let sends = (*operation, lease.task, OperationState::Dispatched);
                 let proposed = call.operations.iter();
                 proposed
-                    .map(|(id, state, _)| (*id, *state))
+                    .map(|(id, task, state, _)| (*id, *task, *state))
                     .any(|put| put == sends)
                     && matches!(
                         self.world.read(&Key::Operation(*operation)),
-                        Some(Record::Operation(held)) if held.state == OperationState::Intended
+                        Some(Record::Operation(held))
+                            if held.state == OperationState::Intended && held.task == lease.task
                     )
+            }
+            _ => false,
+        };
+        let wait_absent = match verb {
+            Some(Verb::RegisterWait(wait))
+                if call.method == Method::Commit && puts.contains(&Key::Wait(*wait)) =>
+            {
+                self.world.read(&Key::Wait(*wait)).is_none()
             }
             _ => false,
         };
@@ -1083,6 +1092,7 @@ impl Engine for Run {
                     holder,
                     cancel_planned,
                     from_intended,
+                    wait_absent,
                     stack,
                     now,
                     instants: &instants,

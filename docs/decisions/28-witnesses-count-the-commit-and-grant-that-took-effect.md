@@ -4,9 +4,10 @@ Area: Simulation rig
 This decision replaces the rules for rows 1 (stored), 2, 9 and 14 in `28-the-engine-s-witness-counters.md`
 and the engine's grant-word timing in `26-the-fault-plan-answers-at-each-port-call-between-steps-and-a.md`,
 and it narrows episode 2's triggers at `register_wait` and `request_effect` in
-`26-how-each-episode-meets-its-trigger.md` from any writing commit under the mark to the commit that puts the
-verb's record. The remaining rules in the three decisions stand. These counters supply evidence for a run even
-when its oracle is off, so each one must distinguish the required outcome from a request or a later retry.
+`26-how-each-episode-meets-its-trigger.md` from any writing commit under the mark to the defining write of the
+lease's task, as rule 1 below states it. The remaining rules in the three decisions stand. These counters supply
+evidence for a run even when its oracle is off, so each one must distinguish the required outcome from a request
+or a later retry.
 
 | Counter | Evidence |
 |---|---|
@@ -26,17 +27,21 @@ are one action.
 
 The engine takes a verb's defining commit from what the commit proposes, since the mark, the method and the
 put keys also fit an earlier commit inside the same mark. The port wrapper hands the engine, beside a commit's
-put keys, the id, the proposed state and the destination of each operation the commit puts
+put keys, the id, the task, the proposed state and the destination of each operation the commit puts
 (`ports::Call::operations`). Three rules follow.
 
-1. Episode 2's trigger (`26-how-each-episode-meets-its-trigger.md`) reads the state a commit proposes. For
-   `dispatch` it is met at a commit that proposes `Dispatched` for the marked operation while the store holds
-   that operation `Intended`; the trigger asks for no fence, so a send mark that carries none still meets it.
-   For `register_wait` it is met at a commit that puts the marked wait, and for `request_effect` at a commit
-   that puts an `Intended` operation at the marked destination. A commit inside the mark that puts the marked
-   operation again as `Intended`, or that puts another record, uses up no episode: a kernel that makes such a
-   commit ahead of the defining one meets the episode at its send mark, and `row13.dispatch` counts behind that
-   mark's refusal.
+1. Episode 2's trigger (`26-how-each-episode-meets-its-trigger.md`) is the defining write of the lease's task.
+   It reads what a commit proposes, whose record that is and whether the store holds it already. For `dispatch`
+   it is met at a commit that proposes `Dispatched` for the marked operation under the lease's task while the
+   store holds that operation `Intended` under the same task. For `register_wait` it is met at a commit that
+   puts the marked wait while the store holds no wait under that key; the engine reads the key just before the
+   call, outside its lock, with the oracle on and off alike. For `request_effect` it is met at a commit that
+   puts an `Intended` operation of the lease's task at the marked destination. No trigger asks for a fence, so
+   a defining write that carries none still meets the takeover. A commit inside the mark uses up no episode
+   where it puts the marked operation again as `Intended`, puts the marked wait over a stored one, puts an
+   operation that another task owns in the store or in the proposal, or puts another record. A kernel that
+   makes such a commit ahead of the defining one meets the episode at the defining one, and row 13 counts
+   behind that commit's refusal.
 2. A claim is the commit that raises the token. The engine reads the stored holder and token just before a
    commit of `claim` that puts the marked task, and it takes the commit as the claim only where the stored task
    then names the claiming slot's worker under a token above the one read before. Both reads stand outside the
@@ -45,6 +50,7 @@ put keys, the id, the proposed state and the destination of each operation the c
    records no first claim.
 3. Row 2 credits a destination the task held no operation at, as the table states.
 
-One limit stands. A fenced put of the stored intent, unchanged, inside a `request_effect` mark ahead of the
-kernel's call still takes the episode and counts `row13.request_effect`: the reference kernel's own repeated
-request puts an `Intended` operation over an `Intended` one, and the engine cannot tell the two by state.
+One limit stands. A fenced put of the lease's task's own stored intent, unchanged, inside a `request_effect`
+mark ahead of the kernel's call still takes the episode and counts `row13.request_effect`: the reference
+kernel's own repeated request puts an `Intended` operation over an `Intended` one, and the engine cannot tell
+the two by state.

@@ -141,13 +141,13 @@ pub enum Keys {
 
 /// `fences` holds a commit's fence guards in the transaction's order, so the engine reads which lease's task and
 /// token the forwarded transaction carries; every other call holds none. `operations` holds, for each operation
-/// a commit puts, the id, the state and the destination the put proposes, in the transaction's order.
+/// a commit puts, the id, the task, the state and the destination the put proposes, in the transaction's order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
     pub method: Method,
     pub keys: Keys,
     pub fences: Vec<(TaskId, FencingToken)>,
-    pub operations: Vec<(OperationId, OperationState, DestinationId)>,
+    pub operations: Vec<(OperationId, TaskId, OperationState, DestinationId)>,
 }
 
 impl Call {
@@ -179,7 +179,9 @@ impl Call {
             .puts()
             .iter()
             .filter_map(|put| match put.record() {
-                Record::Operation(held) => Some((held.id, held.state, held.destination.clone())),
+                Record::Operation(held) => {
+                    Some((held.id, held.task, held.state, held.destination.clone()))
+                }
                 _ => None,
             });
         Self {
@@ -2308,7 +2310,7 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_s_call_holds_each_operation_put_with_its_proposed_state_and_destination() {
+    fn a_commit_s_call_holds_each_operation_put_with_its_proposed_task_state_and_destination() {
         let (task, intended, mut sent) = (task(2), operation(3, b"a"), operation(4, b"b"));
         sent.state = OperationState::Dispatched;
         let transaction = Transaction::new()
@@ -2322,9 +2324,10 @@ mod tests {
             Key::Operation(intended.id),
         ];
         assert_eq!(call.keys, Keys::Puts(keys));
+        assert_ne!(sent.task, intended.task, "each put names its own task");
         let proposed = vec![
-            (sent.id, OperationState::Dispatched, to()),
-            (intended.id, OperationState::Intended, to()),
+            (sent.id, sent.task, OperationState::Dispatched, to()),
+            (intended.id, intended.task, OperationState::Intended, to()),
         ];
         assert_eq!(call.operations, proposed, "in the transaction's order");
         assert_eq!(Call::commit(&put(&task)).operations, Vec::new());
