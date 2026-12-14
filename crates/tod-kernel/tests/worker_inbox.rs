@@ -214,7 +214,8 @@ struct BentDue {
     store: Arc<dyn RecordStore>,
     bend: Mutex<Option<DueBend>>,
     cursors: Mutex<Vec<Option<(Timestamp, Key)>>>,
-    correlated: Mutex<Option<Vec<Versioned>>>,
+    /// The page that answers the next correlation read whose `after` equals the cursor beside it.
+    correlated: Mutex<Option<(Option<EventId>, Vec<Versioned>)>>,
 }
 
 impl RecordStore for BentDue {
@@ -290,8 +291,9 @@ impl RecordStore for BentDue {
         after: Option<EventId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        match locked(&self.correlated).take() {
-            Some(page) => Ok(page),
+        let asked = |(cursor, _): &mut (Option<EventId>, Vec<Versioned>)| *cursor == after;
+        match locked(&self.correlated).take_if(asked) {
+            Some((_, page)) => Ok(page),
             None => self.store.pending_events_by_correlation(id, after, limit),
         }
     }
@@ -517,13 +519,19 @@ fn a_cancelled_task_row_with_half_a_lease_retires_no_event() {
 }
 
 fn hidden_completion(rig: &Rig) -> (SourceId, CorrelationId, EventId, TaskId) {
+    hidden_behind(rig, 1)
+}
+
+/// A due wait of a leased task. Its one eligible completion sorts behind `pages` full correlation pages of
+/// pending events bound to another task.
+fn hidden_behind(rig: &Rig, pages: usize) -> (SourceId, CorrelationId, EventId, TaskId) {
     let lease = rig.leased_task("waiting");
     let other = rig.leased_task("other");
     let id = rig.correlation();
     rig.kernel
         .register_wait(&lease, wait_on(id, START))
         .unwrap();
-    let (side, event) = hide_completion(rig, id, lease.task, other.task);
+    let (side, event) = hide_completion(rig, id, lease.task, other.task, pages);
     (side, id, event, other.task)
 }
 
@@ -532,8 +540,9 @@ fn hide_completion(
     id: CorrelationId,
     waiting: TaskId,
     other: TaskId,
+    pages: usize,
 ) -> (SourceId, EventId) {
-    for n in 0..PageLimit::MAX.get() {
+    for n in 0..pages * PageLimit::MAX.get() {
         rig.take_in(
             arrival(&format!("wrong-{n}"))
                 .with_correlation_id(id)
@@ -550,25 +559,42 @@ fn hide_completion(
     (side, event)
 }
 
-fn long_page(rig: &Rig, id: CorrelationId, completion: EventId) -> Vec<Versioned> {
+/// The page contains `PageLimit::MAX.get() + 1` rows in ascending key order. Its cursor is `None`, or with
+/// `behind` the last key of the id's full first page.
+fn long_page(
+    rig: &Rig,
+    id: CorrelationId,
+    completion: EventId,
+    behind: bool,
+) -> (Option<EventId>, Vec<Versioned>) {
     let read = |after| {
         let page = rig
             .observer()
             .pending_events_by_correlation(id, after, PageLimit::MAX);
         page.unwrap()
     };
-    let mut long = read(None);
-    let Some(Key::Event(full)) = long.last().map(|row| row.record().key()) else {
-        panic!("a full page of the id's pending events")
+    let last_of = |page: &[Versioned]| match page.last().map(|row| row.record().key()) {
+        Some(Key::Event(last)) => last,
+        other => panic!("{other:?} ends a full page of the id's pending events"),
     };
-    long.extend(read(Some(full)));
+    let cursor = behind.then(|| {
+        let first = read(None);
+        assert_eq!(
+            first.len(),
+            PageLimit::MAX.get(),
+            "the id's first page is full"
+        );
+        last_of(&first)
+    });
+    let mut long = read(cursor);
+    long.extend(read(Some(last_of(&long))));
     assert_eq!(long.len(), PageLimit::MAX.get() + 1);
     assert_eq!(
         long.last().map(|row| row.record().key()),
         Some(Key::Event(completion)),
         "the page's one eligible completion stands last"
     );
-    long
+    (cursor, long)
 }
 
 fn hidden_first(rig: &Rig, id: CorrelationId) -> EventId {
@@ -1239,7 +1265,7 @@ fn a_correlation_page_outside_the_ports_contract_offers_nothing() {
         let mut ports = rig.worker_ports().0;
         let store = bent_due(&mut ports);
         let mut worker = worker(ports, vec![]);
-        *locked(&store.correlated) = Some(page);
+        *locked(&store.correlated) = Some((None, page));
         let rows = || {
             let kinds = [RecordKind::Event, RecordKind::Wait];
             kinds.map(|kind| rig.observer().scan(kind).unwrap())
@@ -1282,44 +1308,76 @@ fn a_correlation_page_outside_the_ports_contract_offers_nothing() {
 
 #[test]
 fn a_correlation_page_longer_than_its_limit_is_refused() {
-    let rig = Rig::new();
-    let (_, id, completion, _) = hidden_completion(&rig);
-    let long = long_page(&rig, id, completion);
-    let mut ports = rig.worker_ports().0;
-    let store = bent_due(&mut ports);
-    let peer = kernel_of(&rig, store.clone(), rig.destination.clone());
-    let mut worker = worker(ports, vec![]);
-    let rows = || {
-        let kinds = [RecordKind::Event, RecordKind::Wait, RecordKind::Task];
-        kinds.map(|kind| rig.observer().scan(kind).unwrap())
-    };
-    let before = rows();
-    *locked(&store.correlated) = Some(long.clone());
-    assert_eq!(
-        peer.next_work(PageLimit::MAX),
-        Err(KernelError::Unavailable),
-        "the search refuses the page and offers no row of it"
-    );
-    assert!(locked(&store.correlated).is_none(), "the page was read");
-    *locked(&store.correlated) = Some(long);
-    assert_eq!(
-        worker.take_in(),
-        TakeIn::default(),
-        "the take-in offers no row of the page and times out no wait"
-    );
-    assert!(locked(&store.correlated).is_none(), "the page was read");
-    assert_eq!(
-        rows(),
-        before,
-        "every event, wait and task stands as it was"
-    );
-    for walk in ["the due walk ends", "the first page holds no match"] {
-        assert_eq!(worker.take_in(), TakeIn::default(), "{walk}");
+    for behind in [false, true] {
+        let leg = if behind {
+            "behind a full first page"
+        } else {
+            "the first read"
+        };
+        let rig = Rig::new();
+        let (_, id, completion, _) = hidden_behind(&rig, 1 + usize::from(behind));
+        let (cursor, long) = long_page(&rig, id, completion, behind);
+        let mut ports = rig.worker_ports().0;
+        let store = bent_due(&mut ports);
+        let peer = kernel_of(&rig, store.clone(), rig.destination.clone());
+        let mut worker = worker(ports, vec![]);
+        let rows = || {
+            let kinds = [RecordKind::Event, RecordKind::Wait, RecordKind::Task];
+            kinds.map(|kind| rig.observer().scan(kind).unwrap())
+        };
+        let before = rows();
+        *locked(&store.correlated) = Some((cursor, long.clone()));
+        if behind {
+            assert_eq!(
+                worker.take_in(),
+                TakeIn::default(),
+                "the walk saves its position behind a full first page with no match"
+            );
+            assert!(
+                locked(&store.correlated).is_some(),
+                "the store answered the first read, and the page stands for the read at its cursor"
+            );
+        } else {
+            assert_eq!(
+                peer.next_work(PageLimit::MAX),
+                Err(KernelError::Unavailable),
+                "the search refuses the page and offers no row of it"
+            );
+            assert!(locked(&store.correlated).is_none(), "the page was read");
+            *locked(&store.correlated) = Some((cursor, long));
+        }
+        assert_eq!(
+            worker.take_in(),
+            TakeIn::default(),
+            "{leg}: the take-in offers no row of the page and times out no wait"
+        );
+        assert!(
+            locked(&store.correlated).is_none(),
+            "{leg}: the page was read at its cursor"
+        );
+        assert_eq!(
+            rows(),
+            before,
+            "{leg}: every event, wait and task stands as it was"
+        );
+        assert_eq!(
+            (rig.wait(id).state, rig.event(completion).status),
+            (WaitState::Open, EventStatus::Pending),
+            "{leg}"
+        );
+        let walks = [
+            "the due walk ends",
+            "the first page holds no match",
+            "the second page holds no match",
+        ];
+        for walk in &walks[..2 + usize::from(behind)] {
+            assert_eq!(worker.take_in(), TakeIn::default(), "{leg}: {walk}");
+        }
+        let took = worker.take_in();
+        assert_eq!((took.offered, took.settled), (1, 1), "{leg}");
+        assert_eq!(rig.wait(id).state, WaitState::Completed, "{leg}");
+        assert_eq!(rig.event(completion).status, EventStatus::Handled, "{leg}");
     }
-    let took = worker.take_in();
-    assert_eq!((took.offered, took.settled), (1, 1));
-    assert_eq!(rig.wait(id).state, WaitState::Completed);
-    assert_eq!(rig.event(completion).status, EventStatus::Handled);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1330,13 +1388,21 @@ enum NewWait {
 
 #[test]
 fn a_correlation_page_longer_than_its_limit_stores_no_wait() {
-    for reach in [NewWait::Registered, NewWait::Stepped] {
+    let legs = [
+        (NewWait::Registered, false),
+        (NewWait::Stepped, false),
+        (NewWait::Registered, true),
+        (NewWait::Stepped, true),
+    ];
+    for leg in legs {
+        let (reach, behind) = leg;
         let rig = Rig::new();
         let lease = rig.leased_task("waiting");
         let other = rig.leased_task("other");
         let id = rig.correlation();
-        let (_, completion) = hide_completion(&rig, id, lease.task, other.task);
-        let long = long_page(&rig, id, completion);
+        let pages = 1 + usize::from(behind);
+        let (_, completion) = hide_completion(&rig, id, lease.task, other.task, pages);
+        let long = long_page(&rig, id, completion, behind);
         let mut ports = rig.worker_ports().0;
         let store = bent_due(&mut ports);
         let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
@@ -1355,34 +1421,34 @@ fn a_correlation_page_longer_than_its_limit_stores_no_wait() {
         let before = rows();
         assert!(
             before[0].is_empty(),
-            "{reach:?}: no wait is stored before the call"
+            "{leg:?}: no wait is stored before the call"
         );
         *locked(&store.correlated) = Some(long);
         assert_eq!(
             create(),
             Err(KernelError::Unavailable),
-            "{reach:?}: the search refuses the page, and the call completes no wait by its last row"
+            "{leg:?}: the search refuses the page, and the call completes no wait by its last row"
         );
         assert!(
             locked(&store.correlated).is_none(),
-            "{reach:?}: the page was read"
+            "{leg:?}: the page was read at its cursor"
         );
         assert_eq!(
             rows(),
             before,
-            "{reach:?}: no wait is stored, and every event and task stands at its version"
+            "{leg:?}: no wait is stored, and every event and task stands at its version"
         );
         assert_eq!(
             create(),
             Ok(WaitState::Completed),
-            "{reach:?}: over pages within the limit the same call stores the wait completed"
+            "{leg:?}: over pages within the limit the same call stores the wait completed"
         );
-        assert_eq!(rig.wait(id).state, WaitState::Completed, "{reach:?}");
+        assert_eq!(rig.wait(id).state, WaitState::Completed, "{leg:?}");
         let handled = rig.event(completion);
         assert_eq!(
             (handled.status, handled.task),
             (EventStatus::Handled, Some(lease.task)),
-            "{reach:?}"
+            "{leg:?}"
         );
     }
 }
