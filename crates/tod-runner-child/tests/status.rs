@@ -88,12 +88,21 @@ fn main() {
         };
         !ignored && named.as_ref().is_none_or(hit) && !skipped.iter().any(hit)
     };
+    let mut failed = false;
     for (name, case) in CASES {
         match (chosen(name), list) {
             (true, true) => println!("{name}: test"),
-            (true, false) => case(),
+            (true, false) => {
+                if std::panic::catch_unwind(case).is_err() {
+                    eprintln!("test {name} ... FAILED");
+                    failed = true;
+                }
+            }
             (false, _) => (),
         }
+    }
+    if failed {
+        std::process::exit(101);
     }
 }
 
