@@ -249,6 +249,15 @@ struct Logged {
     panic_stop: AtomicBool,
 }
 
+impl Logged {
+    fn named(&self, run: CorrelationId, task: TaskId) {
+        assert!(
+            locked(&self.submits).contains(&(run, task)),
+            "a poll, an answer and a stop name the task of the worker's submit under the id"
+        );
+    }
+}
+
 impl Runner for Logged {
     fn submit(&self, run: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
         if let Some(hook) = locked(&self.on_submit).take() {
@@ -259,6 +268,7 @@ impl Runner for Logged {
     }
 
     fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError> {
+        self.named(run, task);
         self.polls.fetch_add(1, Ordering::SeqCst);
         if let Some(kind) = locked(&self.fail_poll).take() {
             return Err(PortError::new(kind, "an armed poll failure"));
@@ -277,12 +287,14 @@ impl Runner for Logged {
         seq: u64,
         reply: RunReply,
     ) -> Result<(), PortError> {
+        self.named(run, task);
         locked(&self.answers).push((run, seq));
         self.inner.answer(run, task, seq, reply)
     }
 
     fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
         locked(&self.stops).push(run);
+        self.named(run, task);
         assert!(
             !self.panic_stop.load(Ordering::SeqCst),
             "an armed stop panic"

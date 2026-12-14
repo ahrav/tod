@@ -623,6 +623,10 @@ mod tests {
             );
         };
         for another in others() {
+            let submitted = call(&runner, "a submit for another task", move |runner| {
+                runner.submit(id, another).map(drop)
+            });
+            refused("a submit", submitted);
             let polled = call(&runner, "a poll for another task", move |runner| {
                 runner.poll(id, another).map(drop)
             });
@@ -707,56 +711,117 @@ mod tests {
     }
 
     #[test]
-    fn a_live_child_with_no_request_refuses_each_call_for_another_task() {
+    fn a_child_with_no_request_refuses_each_call_for_another_task_live_and_reaped() {
         let runner = Arc::new(ChildRunner::new(roles::lingering(GRACE)));
         let id = run_id(3);
-        let submitted = call(&runner, "the submit", move |runner| {
-            runner.submit(id, task())
+        let (run, pid, witness) = asking_run(&runner, id);
+        let answered = call(&runner, "answer 1", move |runner| {
+            runner.answer(id, task(), 1, RunReply::Stepped)
         });
-        assert_eq!(submitted, Ok(Submitted::New));
-        let run = runner.run(id, task()).expect("the accepted run");
-        let pid = run.pid().expect("the run holds its child");
+        assert_eq!(answered, Ok(()), "answer 1 is accepted");
         type Made = Box<dyn FnOnce(&ChildRunner) -> Result<(), PortError> + Send>;
-        for another in others() {
-            let calls: [(&str, Made); 4] = [
-                (
-                    "a submit",
-                    Box::new(move |runner| runner.submit(id, another).map(drop)),
-                ),
-                (
-                    "a poll",
-                    Box::new(move |runner| runner.poll(id, another).map(drop)),
-                ),
-                (
-                    "an answer",
-                    Box::new(move |runner| runner.answer(id, another, 1, RunReply::Stepped)),
-                ),
-                ("a stop", Box::new(move |runner| runner.stop(id, another))),
-            ];
-            for (what, made) in calls {
-                let made = call(&runner, what, made);
-                assert!(
-                    matches!(&made, Err(error) if error.kind() == PortErrorKind::Refused),
-                    "{what} for another task of a live run with no request is Refused: {made:?}"
-                );
-                assert_eq!(
-                    run.trace().len(),
-                    0,
-                    "{what} for another task makes no end attempt"
-                );
-                assert!(
-                    standing(pid),
-                    "{what} for another task leaves the child standing"
-                );
+        let refused_for_others = |state: &str, attempts: usize, stands: bool| {
+            for another in others() {
+                let calls: [(&str, Made); 4] = [
+                    (
+                        "a submit",
+                        Box::new(move |runner| runner.submit(id, another).map(drop)),
+                    ),
+                    (
+                        "a poll",
+                        Box::new(move |runner| runner.poll(id, another).map(drop)),
+                    ),
+                    (
+                        "an answer",
+                        Box::new(move |runner| runner.answer(id, another, 1, RunReply::Stepped)),
+                    ),
+                    ("a stop", Box::new(move |runner| runner.stop(id, another))),
+                ];
+                for (what, made) in calls {
+                    let made = call(&runner, what, made);
+                    assert!(
+                        matches!(&made, Err(error) if error.kind() == PortErrorKind::Refused),
+                        "{what} for another task of {state} is Refused: {made:?}"
+                    );
+                    assert_eq!(
+                        run.trace().len(),
+                        attempts,
+                        "{what} for another task of {state} makes no end attempt"
+                    );
+                    assert_eq!(
+                        standing(pid),
+                        stands,
+                        "{what} for another task of {state} leaves the child as it was"
+                    );
+                }
             }
-        }
-        let polled = call(&runner, "the poll", move |runner| runner.poll(id, task()));
+        };
+        let idle = move |runner: &ChildRunner| runner.poll(id, task());
         assert_eq!(
-            polled,
+            call(&runner, "the poll", idle),
+            Ok(RunPoll::Idle),
+            "the run lives with no request behind answer 1"
+        );
+        refused_for_others("a live run with no request", 0, true);
+        assert_eq!(
+            call(&runner, "the poll", idle),
             Ok(RunPoll::Idle),
             "the run lives on with no request for its own task"
         );
         let stopped = call(&runner, "the stop", move |runner| runner.stop(id, task()));
+        assert_eq!(stopped, Ok(()), "stop on the live run is Ok");
+        assert!(roles::gone(pid), "the stop reaps the child");
+        let attempts = run.trace().len();
+        refused_for_others(
+            "a run that ended as Stopped and was reaped",
+            attempts,
+            false,
+        );
+        let polled = call(&runner, "the poll", move |runner| runner.poll(id, task()));
+        assert_eq!(
+            polled,
+            Ok(RunPoll::Ended(RunEnd::Stopped)),
+            "the first cause stays for the run's own task"
+        );
+        drop(witness);
+    }
+
+    #[test]
+    fn a_failed_start_binds_its_id_to_no_task() {
+        let runner = Arc::new(ChildRunner::new(Launch::new(
+            "/nonexistent/tod-runner-child-program",
+        )));
+        let id = run_id(6);
+        let failed = call(&runner, "the submit of a program that names no file", {
+            move |runner| runner.submit(id, task())
+        });
+        assert!(
+            matches!(&failed, Err(error) if error.kind() == PortErrorKind::Unavailable),
+            "a start whose program names no file is Unavailable: {failed:?}"
+        );
+        let [another, _] = others();
+        runner.set_launch(roles::lingering(Duration::ZERO));
+        let submitted = call(&runner, "the submit for another task", move |runner| {
+            runner.submit(id, another)
+        });
+        assert_eq!(
+            submitted,
+            Ok(Submitted::New),
+            "the failed start accepted nothing, so the id is new to another task"
+        );
+        let repeated = call(&runner, "the first task's repeat", move |runner| {
+            runner.submit(id, task())
+        });
+        assert!(
+            matches!(&repeated, Err(error) if error.kind() == PortErrorKind::Refused),
+            "the run belongs to the task of its accepted submit: {repeated:?}"
+        );
+        let pid = runner
+            .run(id, another)
+            .expect("the accepted run")
+            .pid()
+            .expect("the run holds its child");
+        let stopped = call(&runner, "the stop", move |runner| runner.stop(id, another));
         assert_eq!(stopped, Ok(()), "stop on the live run is Ok");
         assert!(roles::gone(pid), "the stop reaps the child");
     }

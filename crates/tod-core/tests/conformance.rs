@@ -2388,6 +2388,7 @@ mod conformance {
             an_exit_logs_one_end_and_runs_keep_their_order();
             a_panicking_factory_or_peer_leaves_its_run_idle();
             a_call_for_another_task_is_refused_in_each_state_of_a_run();
+            a_dropped_submission_binds_its_id_to_no_task();
 
             fn peer(script: SuiteScript) -> Box<dyn ScriptedPeer> {
                 match script {
@@ -2562,6 +2563,11 @@ mod conformance {
                     runner.submit(run, task(1)),
                     Ok(Submitted::Duplicate),
                     "a Duplicate applies nothing and leaves the failure armed"
+                );
+                assert_eq!(
+                    runner.submit(run, task(2)).map_err(|error| error.kind()),
+                    Err(PortErrorKind::Refused),
+                    "a refused submit for another task applies nothing and leaves the failure armed"
                 );
                 let (higher, lower) = (run_id(8), run_id(7));
                 assert_eq!(
@@ -3025,7 +3031,7 @@ mod conformance {
 
             fn a_call_for_another_task_is_refused_in_each_state_of_a_run() {
                 type Call<'a> = (&'a str, &'a dyn Fn() -> Result<(), PortError>);
-                let (runner, replies) = recording(1);
+                let (runner, replies) = recording(3);
                 let run = run_id(27);
                 let (reply, late) = (
                     RunReply::Correlation(run_id(28)),
@@ -3069,8 +3075,22 @@ mod conformance {
                     Err(PortErrorKind::Refused),
                     "no poll for the run's task handed request 1 over"
                 );
-                assert_eq!(runner.poll(run), Ok(first_request()), "the first hand-over");
-                assert_eq!(runner.answer(run, 1, reply.clone()), Ok(()), "answer 1");
+                for seq in 1..=3_u8 {
+                    let asked = RunPoll::Asked {
+                        seq: u64::from(seq),
+                        request: recorded_request(usize::from(seq)),
+                    };
+                    assert_eq!(
+                        runner.poll(run),
+                        Ok(asked),
+                        "the hand-over of request {seq}"
+                    );
+                    assert_eq!(
+                        runner.answer(run, u64::from(seq), reply.clone()),
+                        Ok(()),
+                        "answer {seq}"
+                    );
+                }
                 let idle = "lives with no request";
                 assert_eq!(runner.poll(run), Ok(RunPoll::Idle), "the run {idle}");
                 refused_for_another(idle);
@@ -3082,18 +3102,47 @@ mod conformance {
                 assert_eq!(runner.poll(run), Ok(stopped), "the first cause stays");
                 assert_eq!(
                     received(&replies),
-                    vec![reply.clone()],
-                    "the peer received the one reply of the run's task"
+                    vec![reply.clone(); 3],
+                    "the peer received the three replies of the run's task"
                 );
+                let mut log = Vec::new();
+                for seq in 1..=3 {
+                    log.push(RunEvent::Asked(seq));
+                    log.push(RunEvent::Answered(seq, reply.clone()));
+                }
+                log.extend([RunEvent::Stopped, RunEvent::Ended(RunEnd::Stopped)]);
                 assert_eq!(
                     runner.log(run),
-                    vec![
-                        RunEvent::Asked(1),
-                        RunEvent::Answered(1, reply),
-                        RunEvent::Stopped,
-                        RunEvent::Ended(RunEnd::Stopped),
-                    ],
-                    "one hand-over, one delivery, one stop and one end"
+                    log,
+                    "a hand-over and a delivery for each request, one stop and one end"
+                );
+            }
+
+            fn a_dropped_submission_binds_its_id_to_no_task() {
+                let runner = Host::default();
+                let made = counting(&runner, SuiteScript::AskThenHang);
+                let run = run_id(30);
+                runner.fail_next(FailedCall::SubmitDropped, PortErrorKind::OutcomeUnknown);
+                assert_eq!(
+                    runner.submit(run, task(1)).map_err(|error| error.kind()),
+                    Err(PortErrorKind::OutcomeUnknown),
+                    "the dropped submission returns the armed kind"
+                );
+                assert_eq!(
+                    runner.submit(run, task(2)),
+                    Ok(Submitted::New),
+                    "the dropped submission accepted nothing, so the id is new to another task"
+                );
+                assert_eq!(made.load(Ordering::SeqCst), 1, "one peer for the id");
+                assert_eq!(
+                    runner.submit(run, task(1)).map_err(|error| error.kind()),
+                    Err(PortErrorKind::Refused),
+                    "the run belongs to the task of its accepted submit"
+                );
+                assert_eq!(
+                    runner.0.poll(run, task(2)),
+                    Ok(first_request()),
+                    "the run's task polls its request"
                 );
             }
         }
