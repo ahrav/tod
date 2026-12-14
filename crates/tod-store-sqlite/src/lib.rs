@@ -123,6 +123,10 @@ impl SqliteStore {
     /// parent. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
     /// and the life of the returned handle.
     ///
+    /// After setting the mode of `dir`, `create` resolves `dir` to its canonical path and uses that
+    /// path to create `store.db`, to open the database, and for cleanup. The engine refuses symbolic links
+    /// during the open.
+    ///
     /// Each sync runs on a handle that `create` opened before it made an entry in that directory: the parent's
     /// before it makes `dir`, where the parent's path, links followed, names a directory, and `dir`'s once its
     /// mode is set and before it creates `store.db`. A directory handle's sync reports each writeback error of
@@ -132,7 +136,9 @@ impl SqliteStore {
     ///
     /// # Errors
     ///
-    /// If `dir` exists, `create` returns `PathExists` and leaves the path untouched. If the engine answers
+    /// If `dir` exists, `create` returns `PathExists` and leaves the path untouched. If the canonical path of
+    /// the directory `create` made names a different directory or no entry, `create` returns `NotRegularFile`
+    /// before it creates `store.db`. If the engine answers
     /// "not a database" or "corrupt" at any step, `create` returns `Damaged`. Any other filesystem or engine
     /// error gives `Failed` with its step. A failed call closes its connection without the close checkpoint
     /// and leaves what it made in place, the engine's log and index among it. A handle that cannot be opened is
@@ -167,8 +173,8 @@ impl SqliteStore {
         // `create` reapplies both modes because the umask can clear owner bits.
         fs::set_permissions(dir, Permissions::from_mode(OWNER_DIR))
             .map_err(OpenError::io("set the store directory's mode"))?;
+        let path = resolve(dir)?.0.join(FILE_NAME);
         let held = open(dir);
-        let path = dir.join(FILE_NAME);
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -216,12 +222,17 @@ impl SqliteStore {
     }
 
     /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
-    /// or another non-directory entry, or when `dir/store.db` is absent or is
+    /// or another non-directory entry, where the canonical path of `dir` names a different directory, or when
+    /// `dir/store.db` is absent or is
     /// no regular file, or where an engine file beside it (the log, its shared-memory index, a rollback
     /// journal) has an irregular file type or is a regular file with more than one hard link. `open` returns
     /// `ModeBits` where `dir`, `store.db` or an engine file
     /// grants a group or other permission, and `ApplicationId { found: 0 }` where `store.db` holds 0 or 1
     /// bytes.
+    ///
+    /// `open` resolves `dir` once to its canonical path and requires a handle opened at that path and a handle
+    /// opened at `dir` to have the same device and inode numbers. `open` uses the canonical path for its checks
+    /// by name, to open the database, and for cleanup. The engine refuses symbolic links during the open.
     ///
     /// The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call and the
     /// life of the returned handle, and lets processes of this binary alone create or replace entries in
@@ -249,7 +260,7 @@ impl SqliteStore {
     /// `open` disables the close checkpoint before validation and restores the checkpoint on admission.
     /// A refused handle keeps the close checkpoint disabled, so the log retains all frames, including those
     /// a peer commits during close. A separate connection removes the log and index only under an exclusive
-    /// lock on the main file and only when the log is empty. Cleanup uses the original path bytes.
+    /// lock on the main file and only when the log is empty. Cleanup uses the bytes of the canonical path.
     /// A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before
     /// the step failed; recovery reads past them.
     ///
@@ -286,13 +297,14 @@ impl SqliteStore {
     ) -> Result<Self, OpenError> {
         let dir = &absolute(dir)?;
         // A trailing separator makes lstat follow the final symbolic link on Unix.
-        let directory = match fs::symlink_metadata(dir.components().as_path()) {
-            Ok(found) if found.is_dir() => found,
+        match fs::symlink_metadata(dir.components().as_path()) {
+            Ok(found) if found.is_dir() => {}
             Err(error) if !absent(&error) => {
                 return Err(OpenError::io("read the store directory's metadata")(error));
             }
             _ => return Err(OpenError::NotRegularFile),
-        };
+        }
+        let (dir, directory) = &resolve(dir)?;
         let path = dir.join(FILE_NAME);
         let Some(file) = regular(&path)? else {
             return Err(OpenError::NotRegularFile);
@@ -893,7 +905,8 @@ fn writable(connection: &Connection, step: &'static str) -> Result<(), OpenError
 fn open_file(path: &Path) -> Result<Connection, OpenError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE;
+        | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let connection =
         Connection::open_with_flags(path, flags).map_err(OpenError::engine(OPEN_FILE))?;
     hold(&connection)?;
@@ -908,6 +921,31 @@ fn open_file(path: &Path) -> Result<Connection, OpenError> {
 /// relative `file:` prefix from reaching the engine.
 fn absolute(dir: &Path) -> Result<PathBuf, OpenError> {
     std::path::absolute(dir).map_err(OpenError::io("resolve the store directory"))
+}
+
+/// `resolve` returns the canonical path for `dir` and the metadata from the handle opened at that path.
+/// `resolve` accepts the canonical path only when that handle and a handle opened at `dir` have the same
+/// device and inode numbers.
+/// `resolve` returns `NotRegularFile` if the canonical path names a different directory or the entry is missing.
+fn resolve(dir: &Path) -> Result<(PathBuf, fs::Metadata), OpenError> {
+    let failed = |error: std::io::Error| {
+        if absent(&error) {
+            return OpenError::NotRegularFile;
+        }
+        OpenError::io("resolve the store directory")(error)
+    };
+    let path = fs::canonicalize(dir).map_err(failed)?;
+    let named = File::open(dir).map_err(failed)?;
+    let found = File::open(&path).map_err(failed)?;
+    let (named, found) = (
+        named.metadata().map_err(failed)?,
+        found.metadata().map_err(failed)?,
+    );
+    if (named.dev(), named.ino()) == (found.dev(), found.ino()) {
+        Ok((path, found))
+    } else {
+        Err(OpenError::NotRegularFile)
+    }
 }
 
 fn regular(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
