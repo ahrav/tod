@@ -88,8 +88,15 @@ impl Kernel {
     /// a park of a task whose bit is set stores it `Pending` with the bit clear, and a continuing step that
     /// stores a new wait `Completed` beside a completion it does not list sets the bit. A wait this commit
     /// stores `Open` takes one further look for its completion after the commit.
-    /// Each commit of that look requires the fencing token of `lease`.
-    /// The store refuses the look's commits after the lease is lost.
+    /// A continuing or parking step and `request_effect`
+    /// share the checks in `plan_effect`. An effect whose stored operation is past `Intended` keeps the stored
+    /// operation. A replacement of an `Intended` operation returns `Unavailable` after the `OutOfRange` check
+    /// where exactly one of the effect and the stored operation names `owner`. A new or replacement intent to
+    /// `owner` then reads the scope
+    /// row keyed by `task.scope`: the read returns `NotFound` with that key for an absent row, and a row whose
+    /// compartment differs from the task's returns `Unavailable`.
+    /// Each recheck settlement commit requires the fencing token of `lease`.
+    /// Lease loss aborts the recheck settlement commit.
     /// Once the store acknowledges the step's own commit, `commit_step` returns `Ok(())` even if a recheck fails.
     /// If the store returns `Unavailable` for the step's commit, `commit_step` skips the rechecks and returns that error even if the commit applied.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
