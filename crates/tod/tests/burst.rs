@@ -1672,6 +1672,79 @@ mod burst {
         }
 
         #[test]
+        fn on_disk_refuses_an_empty_spool_and_the_one_fill_leaves_at_its_retry() {
+            let prefix = prefix();
+            let case = scratch("burst-once");
+            let (spooled, dir) = run_in(&case, "spooled");
+            let spool = dir.join("spool");
+            let made = IntakeSpool::create(&spool, tod_store_sqlite::system_clock());
+            drop(made.expect("a spool is made at the run's name"));
+            assert_eq!(
+                burst::on_disk(spooled, &prefix).err(),
+                Some(Error::Spool(OpenError::PathExists)),
+                "a spool stands at the run's name"
+            );
+            assert_eq!(names(&dir), ["spool"], "the refused call made no stores");
+            IntakeSpool::open(&spool).expect("the spool at the run's name reopens");
+            unfill(&case, &dir, &prefix);
+            case.remove(&[], &[dir])
+                .expect("the spooled run's directory is removed");
+
+            let (run, _) = run_in(&case, "run");
+            let (_, filled) =
+                burst::on_disk(run, &prefix).expect("the prefix's take-in passes the checks");
+            let run = filled.scratch();
+            holds(run.path(), &prefix);
+            let stray = run.path().join("stray");
+            plant(&stray);
+            let refused = Error::Cleanup(Unremoved(Place::Run, ErrorKind::DirectoryNotEmpty));
+            assert_eq!(burst::remove(&filled), Err(refused));
+            assert_eq!(
+                names(run.path()),
+                ["stray"],
+                "the refused removal took the spool and the stores"
+            );
+
+            let (kept, dir) = run_in(&case, "kept");
+            let mut empty = workload();
+            empty.deliveries.clear();
+            assert_eq!(
+                burst::on_disk(kept, &empty).err(),
+                Some(Error::Start),
+                "a drive that fails returns no value"
+            );
+            let stores = dir.join("stores");
+            let listed = [
+                dir.join("spool").join(tod_intake_spool::FILE_NAME),
+                stores.join("records").join(tod_store_sqlite::FILE_NAME),
+                stores.join("blobs").join("LAYOUT"),
+            ];
+            let read = || listed.each_ref().map(|file| fs::read(file).ok());
+            let before = read();
+            assert!(
+                before.iter().all(Option::is_some),
+                "the failed call left its spool and its stores"
+            );
+
+            assert!(planted(&stray), "the stray file keeps its bytes");
+            run.remove(&[stray], &[])
+                .expect("the stray file is removed");
+            assert_eq!(
+                burst::remove(&filled),
+                Ok(()),
+                "the same value removes its run"
+            );
+            assert!(!run.path().exists(), "the run's directory is gone");
+            assert_eq!(read(), before, "each listed file keeps its bytes");
+            tod::stores::open(&stores).expect("the kept run's stores reopen");
+            IntakeSpool::open(&dir.join("spool")).expect("the kept run's spool reopens");
+            unfill(&case, &dir, &empty);
+            case.remove(&[], &[dir])
+                .expect("the kept run's directory is removed");
+            close(&case);
+        }
+
+        #[test]
         fn a_refused_on_disk_returns_no_value_and_keeps_the_run() {
             let prefix = prefix();
             let case = scratch("burst-twice");
