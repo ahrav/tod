@@ -31,10 +31,9 @@ impl Kernel {
             self.reads_own(&task, version)?;
             return Ok(id);
         }
-        let (mut wake, foreign_event) = self.wake_context_with_event_check(lease.task)?;
+        let mut wake = self.wake_context(lease.task)?;
         let home = wake.task.compartment;
-        let foreign = foreign_event
-            || wake.operations.iter().any(|row| row.compartment != home)
+        let foreign = wake.operations.iter().any(|row| row.compartment != home)
             || wake.waits.iter().any(|row| row.compartment != home);
         if foreign {
             return Err(KernelError::WrongTask);

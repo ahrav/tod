@@ -20,15 +20,6 @@ const fn rank(state: OperationState) -> u8 {
 
 impl Kernel {
     pub fn wake_context(&self, task: TaskId) -> Result<WakeContext, KernelError> {
-        self.wake_context_with_event_check(task)
-            .map(|(wake, _)| wake)
-    }
-
-    /// The flag records whether any pending event came from outside the task's compartment.
-    pub(crate) fn wake_context_with_event_check(
-        &self,
-        task: TaskId,
-    ) -> Result<(WakeContext, bool), KernelError> {
         let key = Key::Task(task);
         let (task, version) = self.load::<Task>(&key)?.ok_or(DENIED)?;
         let mut rows = vec![(key, Some(version))];
@@ -45,13 +36,9 @@ impl Kernel {
         let mut waits: Vec<Wait> =
             self.holding_as(&IndexEntry::WaitTask(task.id), |(row, _)| row)?;
         waits.sort_unstable_by_key(|wait| (wait.state != WaitState::Open, wait.correlation_id));
-        let mut foreign_event = false;
         let pending_events = self.holding_as(
             &IndexEntry::PendingEventTask(task.id),
-            |(event, _): (Event, u64)| {
-                foreign_event |= event.compartment != task.compartment;
-                event.id
-            },
+            |(event, _): (Event, u64)| event.id,
         )?;
         let goal_versions = chain
             .into_iter()
@@ -60,9 +47,12 @@ impl Kernel {
         if !self.unchanged(&rows)? {
             return Err(KernelError::Contended);
         }
-        Ok((
-            WakeContext::new(task, goal_versions, operations, waits, pending_events),
-            foreign_event,
+        Ok(WakeContext::new(
+            task,
+            goal_versions,
+            operations,
+            waits,
+            pending_events,
         ))
     }
 }

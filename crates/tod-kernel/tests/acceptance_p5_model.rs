@@ -16,9 +16,9 @@ use tod_core::ports::sandbox::Presence;
 use tod_core::ports::secrets::{InMemorySecrets, Secret, Secrets};
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, EffectKind, Event,
-    EventId, EventKind, EvidenceRef, InstructionVersion, Key, ModelVersion, Operation, OperationId,
-    OperationState, PayloadRef, Receipt, RunId, ScopeId, Serves, SourceId, Spend, TaskId,
-    TaskState, TraceEntry, TraceId, Wait, WaitState, WorkerId, encode,
+    EventId, EventKind, EventStatus, EvidenceRef, InstructionVersion, Key, ModelVersion, Operation,
+    OperationId, OperationState, PayloadRef, Receipt, RunId, ScopeId, Serves, SourceCursor,
+    SourceId, Spend, TaskId, TaskState, TraceEntry, TraceId, Wait, WaitState, WorkerId, encode,
 };
 use tod_core::trace::{Manifest, TraceError, TraceLabel, run_entry_id};
 use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy};
@@ -36,7 +36,8 @@ mod p5_model;
 use p5::{Logged, Observer, Worker, budget_note, new_scope, set_cap, spend_of};
 use p5_model::{Blobs, Draws, LostReply, Quotes, entry_at, payload_of};
 use support::{
-    Hooked, Rig, Stream, assert_refused, peer_put, snapshot, tod_seed, tracker, wait_on,
+    Hooked, Rig, STALE_AFTER_MS, Stream, arrival, assert_refused, peer_put, snapshot, tod_seed,
+    tracker, wait_on,
 };
 
 const NO_LIMIT: Cost = Cost::from_billionths(u64::MAX);
@@ -2052,13 +2053,12 @@ mod acceptance {
             let policy = policy(&mut stream(
                 "checkpoint_rejects_rows_from_another_compartment",
             ));
-            for row in ["operation", "wait", "pending event"] {
+            for row in ["operation", "wait"] {
                 let mixed = Case::new(policy.clone(), ROOMY);
                 let handle = mixed.handle();
                 let lease = handle.worker.lease(&mixed.rig, mixed.scope);
                 let elsewhere = CompartmentId::of(new_scope(&mixed.rig, &mixed.observer, ROOMY));
                 let at = mixed.rig.at();
-                let mut event_key = None;
                 if row == "operation" {
                     let (kind, to) = (EffectKind::new("elsewhere").unwrap(), tracker());
                     let id = OperationId::derive(elsewhere, lease.task, Serves::Goal, &kind, &to);
@@ -2066,7 +2066,7 @@ mod acceptance {
                     let operation =
                         Operation::new(id, lease.task, hash, to, mixed.scope, elsewhere, at);
                     mixed.rig.put(Record::Operation(operation));
-                } else if row == "wait" {
+                } else {
                     let correlation = mixed.rig.correlation();
                     let request = wait_on(correlation, at.as_millis() + 60_000);
                     let wait = Wait::new(
@@ -2080,15 +2080,6 @@ mod acceptance {
                         at,
                     );
                     mixed.rig.put(Record::Wait(wait));
-                } else {
-                    let id = mixed.pending_event(lease.task, "compartment check");
-                    let key = Key::Event(id);
-                    let Record::Event(mut event) = mixed.rig.row(&key).into_record() else {
-                        unreachable!("an event under an event key")
-                    };
-                    event.compartment = elsewhere;
-                    mixed.rig.put(Record::Event(event));
-                    event_key = Some(key);
                 }
                 let puts = handle.blobs.puts().len();
                 let begun = handle.kernel().begin_run(&lease, mixed.run, &[]);
@@ -2099,10 +2090,92 @@ mod acceptance {
                 );
                 assert_eq!(mixed.entry(TraceLabel::Checkpoint, 0), None);
                 assert_eq!(handle.blobs.puts().len(), puts);
-                if let Some(key) = event_key {
-                    assert_eq!(handle.worker.hooked().reads(&key), 0);
-                }
             }
+
+            // Intake binds an arrival that names the task and stores it in the source cursor's compartment.
+            let listed = Case::new(policy, ROOMY);
+            let rig = &listed.rig;
+            let handle = listed.handle();
+            let lease = handle.worker.lease(rig, listed.scope);
+            let foreign = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+            let unreadable = CompartmentId::of(foreign);
+            let elsewhere = SourceId::new("elsewhere").unwrap();
+            let cursor = SourceCursor::new(
+                elsewhere.clone(),
+                STALE_AFTER_MS,
+                foreign,
+                unreadable,
+                rig.at(),
+            );
+            rig.put(Record::SourceCursor(cursor));
+            let bound = arrival("foreign").with_task(lease.task);
+            rig.ports.intake().push(&elsewhere, bound);
+            let [bound] = rig.kernel.intake(&elsewhere, 8).unwrap().stored[..] else {
+                panic!("one stored event of the foreign source")
+            };
+            let event = rig.event(bound);
+            assert_eq!(
+                (event.compartment, event.task, event.status),
+                (unreadable, Some(lease.task), EventStatus::Pending),
+                "intake bound the event to the task in the cursor's compartment"
+            );
+            assert!(
+                !p5::scope_of(rig, listed.scope)
+                    .0
+                    .authority
+                    .can_read(unreadable),
+                "the task's scope grants no read of that compartment"
+            );
+            let local = listed.pending_event(lease.task, "local");
+            let mut pending = vec![bound, local];
+            pending.sort();
+            let puts = handle.blobs.puts().len();
+            let id = run_entry_id(listed.run, TraceLabel::Checkpoint, 0);
+            assert_eq!(
+                handle.kernel().begin_run(&lease, listed.run, &[]),
+                Ok(id),
+                "a task with a pending event of another compartment begins its run"
+            );
+            let lines: String = pending
+                .iter()
+                .map(|id| format!("event {} Pending\n", hex(&id.to_bytes())))
+                .collect();
+            let checkpoint = listed.entry(TraceLabel::Checkpoint, 0).unwrap();
+            assert_eq!(
+                listed.payload(&checkpoint),
+                lines.as_bytes(),
+                "the checkpoint lists each pending event id, in ascending order"
+            );
+            assert_eq!(checkpoint.compartment, listed.compartment());
+            assert_eq!(
+                handle.blobs.puts()[puts..],
+                [lines.clone().into_bytes()],
+                "the checkpoint is the one blob put"
+            );
+            let wake = handle.kernel().wake_context(lease.task).unwrap();
+            assert_eq!(
+                wake.pending_events, pending,
+                "the wake context lists every pending event id"
+            );
+            assert_eq!(
+                handle.worker.hooked().reads(&Key::Event(bound)),
+                0,
+                "a listed id reads no event row by its key"
+            );
+            assert_eq!(
+                rig.event(bound),
+                event,
+                "the event row stands as intake stored it"
+            );
+            let outcome = handle.call(&listed, &lease, b"the run's first turn");
+            assert!(
+                matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+                "a turn of that run is answered: {outcome:?}"
+            );
+            let sent = listed.stand_in().calls().pop().unwrap();
+            let prompt = next_prompt(&listed.first_prefix(), b"the run's first turn");
+            assert_eq!(sent.prompt, prompt, "the turn sends the stored checkpoint");
+            assert!(listed.first_prefix().ends_with(lines.as_bytes()));
         }
 
         #[test]
