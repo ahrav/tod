@@ -141,7 +141,7 @@ impl fmt::Display for OpenError {
         match self {
             Self::PathExists => f.write_str("the store path already exists"),
             Self::NotRegularFile => {
-                f.write_str("the store is absent or irregular, or an engine file is hard-linked")
+                f.write_str("the store or an engine file is absent, irregular or hard-linked")
             }
             Self::ModeBits => f.write_str(
                 "the store directory, the store file or an engine file has a group or other mode bit",

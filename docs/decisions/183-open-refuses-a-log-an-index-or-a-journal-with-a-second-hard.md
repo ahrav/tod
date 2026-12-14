@@ -24,25 +24,28 @@ write-bit refusals; here the count is judged where the kind is judged, so the lo
 one refusal and no flag.
 
 Neither store and no engine call makes a second link of an engine file, so a store that only this binary's
-processes wrote meets no refusal. A copy of a store directory by hard links, made while a log or an index stands
-(a handle is open, or a killed process left them), gives each a second link, and `open` refuses the store while
-the name of its log, index or journal has a second link. The refusal ends once each such name is gone or has one
-link, which the next `open` reads. The last handle's close removes the store's own log and index where the
-engine's close checkpoint runs and both unlinks succeed. A close whose checkpoint or unlink fails keeps them, and
-so does the close of a connection that came to `from_connection` with its close checkpoint held or with a
-persistent log.
+processes wrote meets no refusal. A second name arises where a file outside the store directory is linked at an
+engine file's name, or where the store directory is copied by hard links while a log or an index stands (a handle
+is open, or a killed process left them). `open` refuses the store while the name of its log, index or journal has
+a second link, and the refusal ends once each such name is gone or has one link, which the next `open` reads. The
+last handle's close can end it, since the close checkpoint and the engine's unlinks remove the store's own log and
+index: a failed checkpoint keeps both, a failed unlink keeps its file, and the close of a connection that came to
+`from_connection` with its close checkpoint held or with a persistent log keeps both.
 
 The way out keeps the stored bytes, and each of its steps runs while no handle is open and no process retries
-`open`. The way that is safe at every point removes the copy's names, the names in the copy's directory, which
-changes no byte of the store. Where a name of the copy must stay, the log or the index at the store's own name is
-copied under a new name in the store directory at mode 0600, the copy is synced and renamed over the engine
-file's name, and the store directory is synced; the copy's name stays until both syncs have passed, and on any
-failure the original bytes stay and the store stays unopened. `open` admits an absent or short log and reads the
-store as of the last whole commit in it, so a log put in place in another order can lose acknowledged records.
+`open`. The way that is safe at every point removes the second name, the one outside the store directory, which
+changes no byte of the store: for a lone link that name alone, for a copy of the directory every name of the copy.
+Where the second name must stay, the engine file at the store's own name, the one that belongs to its main file,
+is copied under a new name in the store directory at mode 0600; the copy is read back against it and synced, the
+store directory's handle is opened, the copy is renamed over the engine file's name, and that handle is synced.
+The second name stays until both syncs have passed, and on any failure the original bytes stay and the store
+stays unopened. `open` admits an absent or short log and reads the store as of the last whole commit in it, so a
+log put in place in another order can lose acknowledged records; the promise below holds on storage that keeps a
+synced file and a synced directory.
 
-A copy by hard links also shares the main file with the store, and no way out above makes it a second store: the
-engine ties a log to its main file by name alone, so an `open` of the copy can pair the copy's older log with the
-store's newer main file and checkpoint older pages into it. The copy is not opened: every name of it is removed,
-the main file's included, or an independent copy of the main file and its log is made from one state while no
-handle is open. The next `open` of the original store then reads everything the store acknowledged; a journal
-with one link is refused at the journal's step, as before.
+A copy of the directory by hard links also shares the main file with the store, and no way out above makes it a
+second store: the engine ties a log to its main file by name alone, so an `open` of the copy can pair the copy's
+older log with the store's newer main file and checkpoint older pages into it. The copy is not opened: every name
+of it is removed, the main file's included, or an independent copy of the main file and its log is made from one
+state while no handle is open. The next `open` of the original store then reads everything the store
+acknowledged; a journal with one link is refused at the journal's step, as before.

@@ -22,23 +22,26 @@ both. No step text is added, since a caller acts on a linked log, a linked index
 the spool stays unopened and the directory is put right by hand.
 
 Neither the spool nor the engine makes a second link of the log or the index, so a spool that only this binary's
-processes wrote meets no refusal. A copy of a spool's directory by hard links, made while a log or an index
-stands (a handle is open, or a killed process left them), gives each a second link, and `open` refuses the spool
-while the name of its log or index has a second link. The refusal ends once each such name is gone or has one
-link, which the next `open` reads. The last handle's close removes the spool's own log and index where the
-engine's close checkpoint runs and both unlinks succeed; a close where either fails keeps them.
+processes wrote meets no refusal. A second name arises where a file outside the spool's directory is linked at
+the log's or the index's name, or where the spool's directory is copied by hard links while a log or an index
+stands (a handle is open, or a killed process left them). `open` refuses the spool while the name of its log or
+index has a second link, and the refusal ends once each such name is gone or has one link, which the next `open`
+reads. The last handle's close can end it, since the close checkpoint and the engine's unlinks remove the spool's
+own log and index: a failed checkpoint keeps both, and a failed unlink keeps its file.
 
 The way out keeps the stored bytes, and each of its steps runs while no handle is open and no process retries
-`open`. The way that is safe at every point removes the copy's names, the names in the copy's directory, which
-changes no byte of the spool. Where a name of the copy must stay, the log or the index at the spool's own name is
-copied under a new name in the spool's directory at mode 0600, the copy is synced and renamed over the engine
-file's name, and the spool's directory is synced; the copy's name stays until both syncs have passed, and on any
-failure the original bytes stay and the spool stays unopened. `open` admits an absent log as an empty one and a
-log of one link of any length, and reads the spool as of the last whole commit in it, so a log put in place in
-another order can lose acknowledged deliveries.
+`open`. The way that is safe at every point removes the second name, the one outside the spool's directory, which
+changes no byte of the spool: for a lone link that name alone, for a copy of the directory every name of the copy.
+Where the second name must stay, the log or the index at the spool's own name, the one that belongs to
+`spool.db`, is copied under a new name in the spool's directory at mode 0600; the copy is read back against it and
+synced, the spool directory's handle is opened, the copy is renamed over the engine file's name, and that handle
+is synced. The second name stays until both syncs have passed, and on any failure the original bytes stay and the
+spool stays unopened. `open` admits an absent log as an empty one and a log of one link of any length, and reads
+the spool as of the last whole commit in it, so a log put in place in another order can lose acknowledged
+deliveries; the promise below holds on storage that keeps a synced file and a synced directory.
 
-A copy by hard links also shares `spool.db` with the spool, and no way out above makes it a second spool: the
-engine ties a log to its main file by name alone, so an `open` of the copy can pair the copy's older log with the
-spool's newer main file and checkpoint older pages into it. The copy is not opened: every name of it is removed,
-`spool.db`'s included, or an independent copy of `spool.db` and its log is made from one state while no handle is
-open. The next `open` of the original spool then reads every delivery the spool acknowledged.
+A copy of the directory by hard links also shares `spool.db` with the spool, and no way out above makes it a
+second spool: the engine ties a log to its main file by name alone, so an `open` of the copy can pair the copy's
+older log with the spool's newer main file and checkpoint older pages into it. The copy is not opened: every name
+of it is removed, `spool.db`'s included, or an independent copy of `spool.db` and its log is made from one state
+while no handle is open. The next `open` of the original spool then reads every delivery the spool acknowledged.
