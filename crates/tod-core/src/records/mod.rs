@@ -4,6 +4,7 @@
 //! nothing, and `Scope::is_well_formed` and `Task::is_well_formed` state the two cross-field rules. The
 //! supporting types keep their inner values private and are built through constructors that check them.
 
+mod alert;
 mod authority;
 mod auxiliary;
 mod day_one;
@@ -19,8 +20,9 @@ mod states;
 mod text;
 mod values;
 
+pub use alert::{Alert, AlertKind};
 pub use authority::Authority;
-pub use auxiliary::{Note, SourceCursor};
+pub use auxiliary::{Note, PENDING_AFTER_MS, SourceCursor};
 pub use day_one::{Claim, Event, Link, Operation, Scope, Subject, Task, TraceEntry, Wait};
 pub(crate) use form::Bounded;
 pub use form::{FormError, MAX_BODY_LEN, decode, encode};
