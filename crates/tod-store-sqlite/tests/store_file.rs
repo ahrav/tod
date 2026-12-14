@@ -791,6 +791,10 @@ fn open_admits_a_store_file_with_a_second_link() {
 }
 
 const COVERED_CHILD: &str = "TOD_STORE_FILE_COVERED_CHILD";
+/// The parent passes its `/proc/self/ns/mnt` link target in `COVERED_PARENT`.
+const COVERED_PARENT: &str = "TOD_STORE_FILE_COVERED_PARENT";
+/// The child prefixes handoff-rejection panics with `HANDOFF`.
+const HANDOFF: &str = "refused handoff";
 const COVERED_CASE: &str =
     "open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name";
 /// With these flags, `unshare` runs a command as the root of a new user namespace with its own mount
@@ -857,6 +861,28 @@ fn refused_through_a_covered_directory(case: &Path) {
     File::create_new(case.join("refused")).expect("mark the end of the child's assertions");
 }
 
+fn mount_namespace() -> Option<std::ffi::OsString> {
+    let link = fs::read_link("/proc/self/ns/mnt").ok();
+    link.map(PathBuf::into_os_string)
+}
+
+/// The child accepts `named` only if its canonical path lies strictly beneath the canonical scratch root and
+/// the child's mount namespace differs from the parent's. The child panics on any other handoff before its
+/// first open and before the mount.
+fn covered_case(named: &std::ffi::OsStr) -> PathBuf {
+    let root = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("resolve the scratch root");
+    let resolved = fs::canonicalize(named).ok();
+    let beneath = resolved.filter(|case| *case != root && case.starts_with(&root));
+    let (own, parent) = (mount_namespace(), std::env::var_os(COVERED_PARENT));
+    match beneath {
+        Some(case) if own.is_some() && parent.is_some() && own != parent => case,
+        _ => panic!(
+            "{HANDOFF}: the case directory {named:?} beneath {root:?}, in the mount namespace {own:?} beside \
+             the parent's {parent:?}"
+        ),
+    }
+}
+
 /// `open` and `create` refuse a store directory whose canonical path names a different directory than the
 /// caller's path. The case runs itself again as the root of a user namespace, where it mounts one directory
 /// over another. If user namespace creation fails for the unprivileged process, the test prints the cause and
@@ -866,7 +892,7 @@ fn open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name() {
     use scratch::Scratch;
 
     if let Some(case) = std::env::var_os(COVERED_CHILD) {
-        refused_through_a_covered_directory(Path::new(&case));
+        refused_through_a_covered_directory(&covered_case(&case));
         return;
     }
     let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "store-file-covered");
@@ -928,17 +954,32 @@ fn open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name() {
             child.status.success().then_some(()).ok_or(stderr)
         })
     };
+    let launch = |mut command: Command, named: &Path, parent: Option<std::ffi::OsString>| {
+        command
+            .args(["--exact", COVERED_CASE, "--test-threads", "1"])
+            .arg("--nocapture")
+            .env(COVERED_CHILD, named)
+            .env_remove(COVERED_PARENT);
+        if let Some(parent) = parent {
+            command.env(COVERED_PARENT, parent);
+        }
+        in_namespace(&mut command)
+    };
+    let binary = std::env::current_exe().expect("the test binary's path");
+    let scratch_root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for (named, parent) in [(case.path(), mount_namespace()), (scratch_root, None)] {
+        let refused = launch(Command::new(&binary), named, parent).expect_err("a refused handoff");
+        assert!(refused.contains(HANDOFF), "{named:?}: {refused}");
+    }
+    assert!(!case.path().join("refused").exists());
+    assert_eq!(stores.map(|dir| listing(dir)), before);
     let mut probe = Command::new("unshare");
     probe.args(NAMESPACE).args(["mount", "--bind"]);
     match in_namespace(probe.args([&mounted.0, &covered.0])) {
         Ok(()) => {
             let mut child = Command::new("unshare");
-            child
-                .args(NAMESPACE)
-                .arg(std::env::current_exe().expect("the test binary's path"))
-                .args(["--exact", COVERED_CASE, "--test-threads", "1"])
-                .arg("--nocapture");
-            let child = in_namespace(child.env(COVERED_CHILD, case.path()));
+            child.args(NAMESPACE).arg(&binary);
+            let child = launch(child, case.path(), mount_namespace());
             assert_eq!(child, Ok(()), "the case in the namespace");
             case.planted("refused");
             assert_eq!(stores.map(|dir| listing(dir)), before);
