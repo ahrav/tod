@@ -4727,15 +4727,30 @@ fn openers_of_a_refused_file_leave_its_file_and_log_bytes() {
             (found.ctime(), found.ctime_nsec()),
         ]
     };
-    // A later filesystem tick lets the spool directory's mtime reveal even an entry that an opener creates
-    // and then removes.
+    // An entry that an opener creates and removes moves the spool directory's mtime off this earlier instant.
+    let earlier = 1_000_000_000;
+    let set = |at: &Path| {
+        File::open(at)
+            .expect("open the directory")
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(earlier))
+            .expect("set the directory's modification time");
+    };
+    set(case.path());
     let probe = case.file(case.path().join("stamp"));
-    while stamps(case.path())[0] <= stamps(&dir)[0] {
-        File::create_new(&probe).expect("make the stamp's file");
-        std::fs::remove_file(&probe).expect("remove the stamp's file by name");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    File::create_new(&probe).expect("make the stamp's file");
+    std::fs::remove_file(&probe).expect("remove the stamp's file by name");
+    assert_ne!(
+        stamps(case.path())[0],
+        (earlier.cast_signed(), 0),
+        "an entry made and removed moves a directory's modification time off the earlier instant"
+    );
+    set(&dir);
     let (before, stamped) = (files("before the openers"), stamps(&dir));
+    assert_eq!(
+        stamped[0],
+        (earlier.cast_signed(), 0),
+        "the spool directory's modification time stands at the earlier instant"
+    );
     assert!(
         before[1].as_ref().is_some_and(|log| log.len() > 32),
         "the log holds frames"
