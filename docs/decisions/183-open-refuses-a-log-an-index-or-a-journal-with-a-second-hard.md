@@ -46,7 +46,8 @@ the original bytes through every step, and on any failure the store stays unopen
 short log and reads the store as of the last whole commit in it, so a log put in place in another order can lose
 acknowledged records; the promise below holds on storage that keeps a synced file and a synced directory. A log or
 a main file that an outside write truncated, or that a replaced log left part-way through a checkpoint, is a
-damaged store, which the engine's tools repair.
+damaged store and stays outside this way out: the engine's tools can make it open again, and a record that only the
+cut bytes held stays lost.
 
 A copy of the directory by hard links also shares the main file with the store, and no way out above makes it a
 second store: the engine ties a log to its main file by name alone, so an `open` of the copy can pair the copy's

@@ -43,7 +43,8 @@ second name keeps the original bytes through every step, and on any failure the 
 an absent log as an empty one and a log of one link of any length, and reads the spool as of the last whole commit
 in it, so a log put in place in another order can lose acknowledged deliveries; the promise below holds on storage
 that keeps a synced file and a synced directory. A log or `spool.db` that an outside write truncated, or that a
-replaced log left part-way through a checkpoint, is a damaged spool, which the engine's tools repair.
+replaced log left part-way through a checkpoint, is a damaged spool and stays outside this way out: the engine's
+tools can make it open again, and a delivery that only the cut bytes held stays lost.
 
 A copy of the directory by hard links also shares `spool.db` with the spool, and no way out above makes it a
 second spool: the engine ties a log to its main file by name alone, so an `open` of the copy can pair the copy's
