@@ -2177,13 +2177,25 @@ mod acceptance {
         /// The task's last open wait admits a park of 62 effects, then times out after the park reads the
         /// task's open waits, so the park plans again and fails with `IllegalTransition`. Another wait of the
         /// task settled first.
+        ///
+        /// If another wait remains open after `witness` times out, the second plan reaches the size check.
         #[test]
         fn a_park_over_the_bound_whose_witness_settled_plans_again() {
             let (n, _) = seeded(WITNESS);
+            for spare in [false, true] {
+                witness_settles(n, spare);
+            }
+        }
+
+        fn witness_settles(n: u64, spare: bool) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
-            let (settled, witness) = (fx.rig.correlation(), fx.rig.correlation());
-            for correlation in [settled, witness] {
+            let settled = fx.rig.correlation();
+            let mut open = [fx.rig.correlation(), fx.rig.correlation()];
+            open.sort();
+            let [witness, other] = open;
+            let held = if spare { 3 } else { 2 };
+            for correlation in [settled, witness, other].into_iter().take(held) {
                 let registered = fx
                     .kernel()
                     .register_wait(&lease, wait_on(correlation, DEADLINE));
@@ -2202,20 +2214,51 @@ mod acceptance {
             });
             let park = Step::new(vec![], vec![], effects(&fx, 62), StepEnd::Park);
             let commit = || kernel.commit_step(&lease, park.clone());
-            let refused = KernelError::IllegalTransition;
+            let (refused, task_reads, operation_reads) = if spare {
+                (KernelError::TooLarge, 4, 3)
+            } else {
+                (KernelError::IllegalTransition, 3, 1)
+            };
+            let rule = format!("spare: {spare}");
             fx.refused_after_hook(&hooked, &handoff, refused, commit);
-            assert_eq!(hooked.ran().after_read, 1, "the peer's timeout ran");
-            assert_eq!(fx.rig.wait(witness).state, WaitState::TimedOut);
+            assert_eq!(hooked.ran().after_read, 1, "{rule}: the peer's timeout ran");
+            assert_eq!(fx.rig.wait(witness).state, WaitState::TimedOut, "{rule}");
             let (task, unmoved) = fx.rig.task(lease.task);
-            assert_eq!((task.state, unmoved), (TaskState::Running, version));
+            assert_eq!(
+                (task.state, unmoved),
+                (TaskState::Running, version),
+                "{rule}"
+            );
             let reads = hooked.reads(&Key::Wait(witness));
-            assert_eq!(reads, 1, "the size check read the witness by key");
+            assert_eq!(reads, 1, "{rule}: the size check read the witness by key");
             let first = Key::Operation(fx.operation_id(lease.task, Serves::Goal, "effect-0"));
             assert_eq!(
                 hooked.reads(&first),
-                1,
-                "the size check stops at the moved witness"
+                operation_reads,
+                "{rule}: the size check stops at the moved witness, and a second plan that parks reads the \
+                 operation and checks it"
             );
+            assert_eq!(
+                hooked.wait_limits(),
+                vec![1, 1],
+                "{rule}: the first plan and the second each read the task's open waits"
+            );
+            assert_eq!(
+                hooked.reads(&Key::Task(lease.task)),
+                task_reads,
+                "{rule}: each plan read the task row under the lease, and the answer's last check read it \
+                 again: the refusal's version check, or the size check and the lease's second acceptance"
+            );
+            if spare {
+                assert_eq!(fx.rig.wait(other).state, WaitState::Open, "{rule}");
+                let reads = hooked.reads(&Key::Wait(other));
+                assert_eq!(
+                    reads, 1,
+                    "{rule}: the second plan's size check read its witness by key"
+                );
+            }
+            let attempts = hooked.commit_attempts();
+            assert_eq!(attempts, vec![], "{rule}: no plan reaches a commit");
         }
 
         /// A peer dispatches the first of 63 effects after a continuing step reads its stored `Intended`
@@ -2259,28 +2302,77 @@ mod acceptance {
 
         /// A store put rebinds one of 62 handled events to another task after a continuing step reads it, so
         /// the step plans again and fails with `WrongTask`.
+        ///
+        /// If a second put binds the event to the step's task again before the second plan reads it, the second
+        /// plan reaches the size check.
         #[test]
         fn a_step_over_the_bound_with_a_rebound_event_plans_again() {
             let (n, mut stream) = seeded(REBOUND);
+            let index = stream.index(62);
+            for returned in [false, true] {
+                rebound_event(n, index, returned);
+            }
+        }
+
+        fn rebound_event(n: u64, index: usize, returned: bool) {
             let fx = Fx::new(n);
             let (lease, other) = (fx.task(Serves::Goal), fx.task(Serves::Goal));
             let handled = bound_events(&fx, lease.task, 62);
-            let rebound = handled[stream.index(62)];
-            let mut moved = fx.rig.event(rebound);
+            let rebound = handled[index];
+            let own = fx.rig.event(rebound);
+            let mut moved = own.clone();
             moved.task = Some(other.task);
             let (kernel, hooked) = fx.hooked();
             let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
             let (put, handed) = (peer_put(&fx.rig, Record::Event(moved)), handoff.clone());
-            hooked.after_get(Key::Event(rebound), move || {
+            let key = Key::Event(rebound);
+            hooked.after_get(key.clone(), move || {
                 put();
                 handed.hand(&observer);
             });
+            if returned {
+                let (put, handed) = (peer_put(&fx.rig, Record::Event(own)), handoff.clone());
+                let observer = fx.rig.worker_store();
+                // The first plan and its size check consume one `before_get` hook each. The third hook restores
+                // the event's binding before the second plan reads it.
+                hooked.before_get(key.clone(), || {});
+                hooked.before_get(key.clone(), || {});
+                hooked.before_get(key.clone(), move || {
+                    put();
+                    handed.hand(&observer);
+                });
+            }
             let step = proceed(handled, effects(&fx, 1));
             let commit = || kernel.commit_step(&lease, step.clone());
-            let refused = KernelError::WrongTask;
+            let (refused, bound, reads) = if returned {
+                (KernelError::TooLarge, lease.task, 4)
+            } else {
+                (KernelError::WrongTask, other.task, 3)
+            };
+            let rule = format!("returned: {returned}");
             fx.refused_after_hook(&hooked, &handoff, refused, commit);
-            assert_eq!(hooked.ran().after_get, 1, "the planted put ran");
-            assert_eq!(fx.rig.event(rebound).task, Some(other.task));
+            let ran = hooked.ran();
+            let puts = (1, 3 * usize::from(returned));
+            assert_eq!(
+                (ran.after_get, ran.before_get),
+                puts,
+                "{rule}: each planted put ran"
+            );
+            assert_eq!(fx.rig.event(rebound).task, Some(bound), "{rule}");
+            assert_eq!(
+                hooked.reads(&key),
+                reads,
+                "{rule}: the plan, the size check and the second plan read the rebound event, and the \
+                 size check of a second plan over the bound read it again"
+            );
+            assert_eq!(
+                hooked.reads(&Key::Task(lease.task)),
+                reads,
+                "{rule}: each plan read the task row under the lease, and the answer's last check read it \
+                 again: the refusal's version check, or the size check and the lease's second acceptance"
+            );
+            let attempts = hooked.commit_attempts();
+            assert_eq!(attempts, vec![], "{rule}: no plan reaches a commit");
         }
 
         /// The `Park` step lists 63 events to handle, including a pending completion for an open wait its task
