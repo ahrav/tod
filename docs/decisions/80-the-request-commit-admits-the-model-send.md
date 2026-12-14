@@ -42,8 +42,12 @@ replaces, and makes that one commit again under the fresh task version and the k
 snapshot with the same absence checks, for `ATTEMPTS` commits of each entry at most. The retried commit keeps
 the turn's position, hold and correlation id, and the entry's blob is put once.
 On the fresh read a stale token answers as the lease read answers it, a task found in another scope or
-compartment is `Contended`, a revoked read is `Denied(Read)`, and past the bound the turn is `Contended`; each
-settles the hold at nothing and sends nothing. A moved scope row is `Contended` with no further plan. A renewal
+compartment is `Contended`, a revoked read is `Denied(Read)`, a chain found past the depth of 56 scopes is
+`TooLarge`, and past the bound of `ATTEMPTS` the turn is `Contended`; each settles the hold at nothing and sends
+nothing. A moved scope row is `Contended` with no further plan. A renewal
 changes no answer to a moved scope row into a send: beside a renewal the fresh snapshot's scope checks differ
 from the kept ones, so the turn is `Contended` as it is for the moved row alone, or `Denied(Read)` where the
-fresh snapshot finds the read revoked. The repeat path of `begin_run` takes its snapshot the same way.
+fresh snapshot finds the read revoked, or `TooLarge` where it finds the chain past the depth: the fresh snapshot
+judges the read and the depth ahead of the comparison of the scope checks, so a chain of 56 scopes that gains a
+readable parent inside the turn is `TooLarge` beside a renewal and `Contended` with no renewal. The repeat path
+of `begin_run` takes its snapshot the same way.

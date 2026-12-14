@@ -4148,6 +4148,65 @@ mod acceptance {
                     assert_eq!(handle.quotes.invoked(), 0, "{leg}");
                 }
             }
+
+            for commit in [INPUT_COMMIT, REQUEST_COMMIT] {
+                for renewed in [true, false] {
+                    let case = Case::new(policy.clone(), ROOMY);
+                    let root = deepen(&case, case.scope, 1, DEEPEST);
+                    let (handle, peer) = (case.handle(), case.handle());
+                    let lease = handle.worker.lease(&case.rig, case.scope);
+                    handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                    let rig = &case.rig;
+                    let (renew, granted) = renewal(&peer, &lease);
+                    let parent = new_scope(rig, &case.observer, ROOMY);
+                    let (mut readable, _) = p5::scope_of(rig, parent);
+                    readable.authority = readable.authority.with_read(case.compartment());
+                    rig.put(Record::Scope(readable));
+                    let (mut grown, version) = p5::scope_of(rig, root);
+                    grown.parent = Some(parent);
+                    let deepen_by_one = peer_put(rig, Record::Scope(grown.clone()));
+                    before_commit(&handle.worker.store, commit, move || {
+                        deepen_by_one();
+                        if renewed {
+                            renew();
+                        }
+                    });
+                    let hooked = handle.worker.hooked();
+                    let tried = hooked.commit_attempts().len();
+                    let answer = handle.call(&case, &lease, &appends[0]);
+                    let leg = format!(
+                        "the deepest chain given one readable parent before commit {commit}, a renewal {renewed}"
+                    );
+                    let (want, met) = if renewed {
+                        (KernelError::TooLarge, Key::Task(lease.task))
+                    } else {
+                        (KernelError::Contended, Key::Scope(root))
+                    };
+                    let seen = (answer, case.stand_in().calls().len(), case.spend().settled);
+                    let rule = "the turn sends nothing and settles nothing";
+                    assert_eq!(seen, (Err(want), 0, NOTHING), "{leg}: {rule}");
+                    assert_eq!(
+                        granted.load(Ordering::SeqCst),
+                        usize::from(renewed),
+                        "{leg}"
+                    );
+                    let rule = "the root row holds its new parent, one version on";
+                    assert_eq!(
+                        p5::scope_of(rig, root),
+                        (grown, version + 1),
+                        "{leg}: {rule}"
+                    );
+                    let mut want = vec![Ok(()); commit - 1];
+                    want.extend([Err(CommitError::Conflict(met)), Ok(())]);
+                    let rule = "the commit met that key once, and the settle followed";
+                    assert_eq!(hooked.commit_attempts()[tried..], want, "{leg}: {rule}");
+                    let stands = [TraceLabel::Input, TraceLabel::Request]
+                        .map(|label| case.entry(label, 0).is_some());
+                    assert_eq!(stands, [commit == REQUEST_COMMIT, false], "{leg}");
+                    assert!(case.spend().holds.is_empty(), "{leg}");
+                    assert_eq!(handle.quotes.invoked(), 0, "{leg}");
+                }
+            }
         }
 
         #[test]
