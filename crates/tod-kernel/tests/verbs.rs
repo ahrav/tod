@@ -428,48 +428,38 @@ fn publish_is_judged_by_the_current_scopes_before_any_send() {
     assert_eq!(rig.ports.destination().sends(&tracker()), vec![operation]);
 }
 
-struct ReadLog {
-    inner: Arc<dyn BlobStore>,
-    gets: Mutex<Vec<(CompartmentId, ContentHash)>>,
-}
-
-impl BlobStore for ReadLog {
-    fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
-        self.inner.put(compartment, bytes)
-    }
-
-    fn get(
-        &self,
-        compartment: CompartmentId,
-        hash: &ContentHash,
-    ) -> Result<Option<Vec<u8>>, PortError> {
-        locked(&self.gets).push((compartment, *hash));
-        self.inner.get(compartment, hash)
-    }
-}
-
 #[test]
 fn a_dispatch_refuses_an_operation_of_another_compartment_before_a_lookup_or_a_payload_read() {
     let rig = Rig::new();
-    let lease = rig.leased_task("start");
-    let blobs = Arc::new(ReadLog {
-        inner: rig.ports.ports().blob_store,
-        gets: Mutex::default(),
-    });
+    let (lease, child) = rig.leased_apart();
+    let blobs = BlobLog::over(&rig);
     let (mut ports, store) = rig.worker_ports();
     ports.blob_store = blobs.clone();
     ports.destination = rig.destination.clone();
     let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
-    let elsewhere = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
+    let (home, elsewhere) = (CompartmentId::of(rig.scope), CompartmentId::of(child));
+    let (task, _) = rig.task(lease.task);
+    assert_eq!((task.scope, task.compartment), (child, home));
     let hash = blobs
         .put(elsewhere, b"bytes of another compartment")
         .unwrap();
     let kind = EffectKind::new("comment").unwrap();
     let id = OperationId::derive(elsewhere, lease.task, Serves::Goal, &kind, &tracker());
-    let (scope, at) = (rig.scope, rig.at());
-    let mut operation = Operation::new(id, lease.task, hash, tracker(), scope, elsewhere, at);
-    for state in [OperationState::Intended, OperationState::Dispatched] {
-        operation.state = state;
+    let at = rig.at();
+    let mut operation = Operation::new(id, lease.task, hash, tracker(), child, elsewhere, at);
+    let settled = [
+        (OperationState::Confirmed, Ok(OperationState::Confirmed)),
+        (OperationState::Failed, Ok(OperationState::Failed)),
+        (OperationState::Unknown, Err(KernelError::OutcomeUnknown)),
+    ];
+    let receipt =
+        |state| (state == OperationState::Confirmed).then(|| Receipt::new("held").unwrap());
+    let open = [OperationState::Intended, OperationState::Dispatched];
+    for state in open
+        .into_iter()
+        .chain(settled.clone().map(|(state, _)| state))
+    {
+        (operation.state, operation.receipt) = (state, receipt(state));
         rig.put(Record::Operation(operation.clone()));
         assert_refused(
             rig.observer(),
@@ -485,14 +475,197 @@ fn a_dispatch_refuses_an_operation_of_another_compartment_before_a_lookup_or_a_p
         );
         assert_eq!(*locked(&blobs.gets), vec![], "{state:?}: no payload read");
     }
+    operation.compartment = home;
+    for (state, answer) in settled {
+        (operation.state, operation.receipt) = (state, receipt(state));
+        rig.put(Record::Operation(operation.clone()));
+        assert_eq!(
+            kernel.dispatch(&lease, id),
+            answer,
+            "{state:?}: the row in the task's compartment answers from its state"
+        );
+    }
     let effect = EffectRequest::new(kind, tracker(), b"body".to_vec());
     let own = kernel.request_effect(&lease, effect).unwrap();
     let stored = rig.operation(own);
     assert_eq!(kernel.dispatch(&lease, own), Ok(OperationState::Confirmed));
-    let home = CompartmentId::of(rig.scope);
     assert_eq!(*locked(&blobs.gets), vec![(home, stored.payload_hash)]);
     let sent = vec![("deliver", own, b"body".to_vec())];
     assert_eq!(rig.destination.calls(), sent);
+}
+
+/// Using the task-derived `OperationId` makes `request_effect` and `commit_step` encounter the stored operation
+/// despite its compartment mismatch. The two-effect case checks that `commit_step` rejects the mismatch before
+/// writing even the lower-ID effect's payload.
+#[test]
+fn an_intent_over_a_stored_operation_of_another_compartment_is_refused_before_any_payload_put() {
+    let rig = Rig::new();
+    let (lease, child) = rig.leased_apart();
+    let blobs = BlobLog::over(&rig);
+    let (mut ports, store) = rig.worker_ports();
+    ports.blob_store = blobs.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    let (task, _) = rig.task(lease.task);
+    let derived = |kind: &EffectKind| {
+        OperationId::derive(task.compartment, task.id, task.serves, kind, &tracker())
+    };
+    let effect = |kind: &EffectKind| EffectRequest::new(kind.clone(), tracker(), b"new".to_vec());
+    let mut kinds = ["comment", "label"].map(|kind| EffectKind::new(kind).unwrap());
+    kinds.sort_by_key(|kind| derived(kind));
+    let [first, kind] = kinds;
+    let id = derived(&kind);
+    let elsewhere = CompartmentId::of(child);
+    let own = (child, CompartmentId::of(rig.scope));
+    assert_eq!((task.scope, task.compartment), own);
+    let hash = rig.ports.ports().blob_store.put(elsewhere, b"old").unwrap();
+    let at = rig.at();
+    let mut operation = Operation::new(id, task.id, hash, tracker(), child, elsewhere, at);
+    let stepping = |park: bool, effects| {
+        let (waits, then) = if park {
+            let wait = wait_on(rig.correlation(), START + 50_000);
+            (vec![wait], StepEnd::Park)
+        } else {
+            (vec![], StepEnd::Continue)
+        };
+        Step::new(vec![], waits, effects, then)
+    };
+    let (observer, caller) = (rig.observer(), store.records());
+    let settled = [
+        OperationState::Confirmed,
+        OperationState::Failed,
+        OperationState::Unknown,
+    ];
+    let receipt =
+        |state| (state == OperationState::Confirmed).then(|| Receipt::new("held").unwrap());
+    let open = [OperationState::Intended, OperationState::Dispatched];
+    for state in open.into_iter().chain(settled) {
+        (operation.state, operation.receipt) = (state, receipt(state));
+        rig.put(Record::Operation(operation.clone()));
+        let wrong = KernelError::WrongTask;
+        let request = || kernel.request_effect(&lease, effect(&kind));
+        assert_refused(observer, caller, &rig.destination, wrong.clone(), request);
+        for park in [false, true] {
+            let step = || kernel.commit_step(&lease, stepping(park, vec![effect(&kind)]));
+            assert_refused(observer, caller, &rig.destination, wrong.clone(), step);
+            let both = stepping(park, vec![effect(&first), effect(&kind)]);
+            let step = || kernel.commit_step(&lease, both);
+            assert_refused(observer, caller, &rig.destination, wrong.clone(), step);
+        }
+        assert_eq!(*locked(&blobs.puts), vec![], "{state:?}: no payload put");
+    }
+
+    operation.compartment = task.compartment;
+    for state in settled {
+        (operation.state, operation.receipt) = (state, receipt(state));
+        rig.put(Record::Operation(operation.clone()));
+        assert_eq!(
+            kernel.request_effect(&lease, effect(&kind)),
+            Ok(id),
+            "{state:?}: the row in the task's compartment answers its id"
+        );
+        assert_eq!(*locked(&blobs.puts), vec![], "{state:?}: no payload put");
+    }
+    (operation.state, operation.receipt) = (OperationState::Intended, None);
+    rig.put(Record::Operation(operation));
+    assert_eq!(kernel.request_effect(&lease, effect(&kind)), Ok(id));
+    let step = stepping(false, vec![effect(&first), effect(&kind)]);
+    assert_eq!(kernel.commit_step(&lease, step), Ok(()));
+    let home = (task.compartment, b"new".to_vec());
+    assert_eq!(
+        *locked(&blobs.puts),
+        vec![home.clone(), home.clone(), home.clone()]
+    );
+    for id in [id, derived(&first)] {
+        let stored = rig.operation(id);
+        assert_eq!(
+            (stored.state, stored.compartment),
+            (OperationState::Intended, task.compartment)
+        );
+        let bytes = rig
+            .ports
+            .ports()
+            .blob_store
+            .get(task.compartment, &stored.payload_hash);
+        assert_eq!(bytes.unwrap(), Some(b"new".to_vec()));
+    }
+    let park = stepping(true, vec![effect(&first), effect(&kind)]);
+    assert_eq!(
+        kernel.commit_step(&lease, park),
+        Ok(()),
+        "a park over the rows of the task's compartment commits"
+    );
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Waiting);
+    assert_eq!(*locked(&blobs.puts), vec![home; 5]);
+}
+
+/// The holder and finisher share the named effect's `OperationId` because they serve the same finding in `home`.
+/// The named-effect lookup finds the holder's operation by `OperationId`, and an empty finish reads the
+/// finisher's operations through its `OperationTask` index.
+/// The finisher's scope `child` bounds `elsewhere` and its task row holds `home`, so the case separates the task's
+/// compartment from `CompartmentId::of(child)`.
+#[test]
+fn a_finish_counts_a_confirmed_operation_of_its_own_compartment_alone() {
+    let (rig, store) = Rig::over(NoScan::over);
+    let home = CompartmentId::of(rig.scope);
+    let child = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    let delegated = rig.scope_record(child, Some(rig.scope), &[rig.scope]);
+    rig.put(Record::Scope(delegated));
+    let elsewhere = CompartmentId::of(child);
+    assert_ne!(home, elsewhere);
+    let kind = EffectKind::new("comment").unwrap();
+    let finish = |named: bool| {
+        let effect = EffectRequest::new(kind.clone(), tracker(), b"named".to_vec());
+        let effects = if named { vec![effect] } else { vec![] };
+        Step::new(vec![], vec![], effects, StepEnd::Finish)
+    };
+    for (own, named) in [(true, false), (true, true), (false, true)] {
+        let serves = Serves::Finding(SubjectId::mint(rig.at(), rig.draw()).unwrap());
+        let claimed = |scope: ScopeId| {
+            let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+            let task = Task::new(id, serves, scope, home, rig.at());
+            rig.put(Record::Task(task));
+            rig.kernel.claim(id).unwrap()
+        };
+        let (holder, finisher) = (claimed(rig.scope), claimed(child));
+        let scope_of = |task: TaskId| rig.task(task).0.scope;
+        assert_eq!(CompartmentId::of(scope_of(finisher.task)), elsewhere);
+        let id = OperationId::derive(home, finisher.task, serves, &kind, &tracker());
+        let stored = |owner: TaskId, compartment: CompartmentId| {
+            let (hash, scope) = (ContentHash::of(b"sent"), scope_of(owner));
+            let mut operation =
+                Operation::new(id, owner, hash, tracker(), scope, compartment, rig.at());
+            operation.state = OperationState::Confirmed;
+            operation.receipt = Some(Receipt::new("receipt").unwrap());
+            rig.put(Record::Operation(operation));
+            let own = IndexEntry::OperationTask(finisher.task);
+            let indexed = rig.observer().records_with(&own, None, PageLimit::MAX);
+            indexed.unwrap().len()
+        };
+        let refused = |named: bool, row: &str| {
+            let commit = || rig.kernel.commit_step(&finisher, finish(named));
+            let unproven = KernelError::Unproven(CheckStage::Evidence);
+            assert_refused(
+                rig.observer(),
+                store.records(),
+                &rig.destination,
+                unproven,
+                commit,
+            );
+            let state = rig.task(finisher.task).0.state;
+            assert_eq!(state, TaskState::Running, "{row}");
+        };
+        assert_eq!(stored(holder.task, elsewhere), 0);
+        refused(true, "the holder's row of another compartment, named");
+        assert_eq!(stored(finisher.task, elsewhere), 1);
+        refused(false, "the finisher's row of another compartment, unnamed");
+        refused(true, "the finisher's row of another compartment, named");
+        let owner = if own { finisher.task } else { holder.task };
+        assert_eq!(stored(owner, home), usize::from(own));
+        let committed = rig.kernel.commit_step(&finisher, finish(named));
+        assert_eq!(committed, Ok(()), "own {own}, named {named}");
+        assert_eq!(rig.task(finisher.task).0.state, TaskState::Done);
+        assert_eq!(rig.operation(id).task, owner);
+    }
 }
 
 #[test]
@@ -3324,6 +3497,23 @@ fn a_read_by_an_actor_whose_lease_fields_are_half_set_is_denied_and_writes_nothi
             || rig.kernel.read(actor, &target),
         );
         assert_eq!(store.reads(&target), 0, "{form:?}: the target stays unread");
+        let own = Key::Scope(rig.scope);
+        assert_eq!(
+            store.reads(&own),
+            0,
+            "{form:?}: the actor's scope stays unread"
+        );
+        for row in snapshot(rig.observer()) {
+            let key = row.record().key();
+            if key != Key::Task(actor) {
+                assert_eq!(store.reads(&key), 0, "{form:?}: {key:?} stays unread");
+            }
+        }
+        assert_ne!(
+            store.reads(&Key::Task(actor)),
+            0,
+            "{form:?}: the denial rests on the actor's row"
+        );
     }
     let mut leased = task;
     (leased.lease_holder, leased.lease_expires_at) = (Some(holder), Some(expiry));

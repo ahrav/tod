@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
-    Expect, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
+    CommitError, Expect, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
@@ -114,16 +114,25 @@ fn stored<T>(read: Result<T, tod_core::port_error::PortError>) -> T {
 }
 
 impl World {
+    /// Builds a world from a known-valid scenario fixture. For caller-supplied fixtures use [`Self::try_new`].
+    ///
     /// # Panics
     ///
-    /// Where `start` lies outside the time range of an id.
+    /// Panics if `start` is outside the id time range or the store refuses a fixture record.
     pub fn new(seed: u64, start: Timestamp, fixture: Fixture) -> Self {
+        Self::try_new(seed, start, fixture)
+            .expect("a fresh store takes the fixture's records, each source named once")
+    }
+
+    /// Builds a private world, returning it only after all fixture records have been committed.
+    /// Returns [`CommitError::Invalid`] if `start` falls outside the `ScopeId` time range.
+    pub fn try_new(seed: u64, start: Timestamp, fixture: Fixture) -> Result<Self, CommitError> {
         let host = InMemoryPorts::new(seed).worker();
         host.record_store().set(start);
         let entropy = host.ports().entropy;
-        let scope = || checked(ScopeId::mint(start, entropy.next_u128()));
-        let root = scope();
-        let scopes: Vec<ScopeId> = fixture.sources.iter().map(|_| scope()).collect();
+        let scope = || ScopeId::mint(start, entropy.next_u128());
+        let root = scope().ok_or(CommitError::Invalid)?;
+        let scopes: Vec<ScopeId> = fixture.sources.iter().map(|_| checked(scope())).collect();
         let compartments = scopes.iter().copied().chain([root]).map(CompartmentId::of);
         let authority = compartments.fold(Authority::empty(), Authority::with_read);
         let publish = fixture.destinations.iter().cloned();
@@ -151,8 +160,7 @@ impl World {
         for chunk in records.chunks(TRANSACTION_BOUND) {
             let puts = chunk.iter().cloned();
             let setup = puts.fold(Transaction::new(), |t, r| t.put(r, Expect::Absent));
-            let committed = host.record_store().commit(setup);
-            committed.expect("a fresh store takes the fixture's records, each source named once");
+            host.record_store().commit(setup)?;
         }
         let names = Names {
             sources: fixture
@@ -163,14 +171,14 @@ impl World {
                 .collect(),
             destinations: fixture.destinations.iter().cloned().collect(),
         };
-        Self {
+        Ok(Self {
             host,
             fixture,
             subjects,
             pushes: Mutex::new(BTreeMap::new()),
             seats: Mutex::new(BTreeMap::new()),
             names: Arc::new(Mutex::new(names)),
-        }
+        })
     }
 
     /// The unwrapped host handle, for the observer's reads and a test's setup. Arrivals go through `push`, which
@@ -647,6 +655,36 @@ mod tests {
         let engine = Arc::new(Scripted::default());
         let _ = world.fill(A, 10, engine);
         world.move_store(Timestamp::from_millis(u64::MAX - 5));
+    }
+
+    #[test]
+    fn fixture_admission_checks_the_complete_scope_body() {
+        let at = Timestamp::from_millis(0);
+        let destinations = (0..4064)
+            .map(|i| DestinationId::new(&format!("{i:0256}")).unwrap())
+            .collect();
+        let mut fixture = super::Fixture {
+            destinations,
+            sources: vec![],
+            subjects: 0,
+        };
+        assert!(matches!(
+            World::try_new(5, Timestamp::from_millis(1 << 48), fixture.clone()),
+            Err(super::CommitError::Invalid)
+        ));
+        // With the other 4,063 destinations at 256 bytes, 210 bytes fills the root body exactly.
+        fixture.destinations[0] = DestinationId::new(&"x".repeat(210)).unwrap();
+        assert!(World::try_new(5, at, fixture.clone()).is_ok());
+        for len in [211, 246] {
+            fixture.destinations[0] = DestinationId::new(&"x".repeat(len)).unwrap();
+            assert!(
+                matches!(
+                    World::try_new(5, at, fixture.clone()),
+                    Err(super::CommitError::Invalid)
+                ),
+                "destination length {len}"
+            );
+        }
     }
 
     #[test]

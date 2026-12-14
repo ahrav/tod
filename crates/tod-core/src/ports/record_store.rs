@@ -8,14 +8,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::port_error::{PortError, PortErrorKind};
 use crate::records::{
-    Alias, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId, CompartmentId,
-    ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
-    EventId, EventKind, EventStatus, EvidenceRef, FencingToken, FormError, GoalVersion,
-    InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, MAX_BODY_LEN,
-    ModelVersion, Note, NoteId, Operation, OperationId, OperationState, Origin, PayloadRef,
-    Position, Receipt, RunId, SchemaVersion, Scope, ScopeId, Serves, SourceCursor, SourceId,
-    Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, TextError, Timestamp,
-    TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId, encode,
+    Alias, AliasSet, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId,
+    CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId,
+    EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, FencingToken, FormError,
+    GoalVersion, InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator,
+    MAX_BODY_LEN, ModelVersion, Note, NoteId, Operation, OperationId, OperationState, Origin,
+    PayloadRef, Position, Purpose, Receipt, RunId, SchemaVersion, Scope, ScopeId, ScopeName,
+    ScopeState, Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task,
+    TaskId, TaskState, TextError, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait,
+    WaitState, WorkerId, encode,
 };
 
 /// The most guards and puts that one transaction holds, counted together.
@@ -1056,11 +1057,12 @@ impl Mint {
     /// The `full` fixture uses non-default values so round-trip checks can detect fields that revert to
     /// constructor defaults. Its scope differs from the plain fixture's, and its compartment belongs to a
     /// third scope. Values at `u64::MAX` expose truncation to 32 bits and clamping to `i64::MAX`.
-    /// Lists that repeat an entry out of sorted order expose a dropped entry, a changed order and a set.
-    /// Texts at their length bound expose a cut text: those of 256 bytes hold ASCII alone, so they also
-    /// hold 256 characters. Upper case and `É` expose case folding and a narrower character set. A space at
-    /// each end, a line break and, in the statement, a NUL expose trimming and a text cut at a control
-    /// character.
+    /// Lists that repeat an entry out of sorted order expose a dropped entry, a changed order and a set; a
+    /// scope's alias set holds each alias once, given out of order. Texts at their length bound expose a cut
+    /// text: those of 256 bytes hold ASCII alone, so they also hold 256 characters, except the scope's purpose,
+    /// whose 256 bytes hold one `É`. Upper case and `É` expose case folding and a narrower character set. A
+    /// space at each end, a line break and, in the statement, a NUL expose trimming and a text cut at a control
+    /// character; the purpose, one line, holds a space at each end.
     fn record(&mut self, kind: RecordKind, full: bool) -> Record {
         let (at, ids) = (self.at, self.ids);
         let (scope, compartment) = if full {
@@ -1085,6 +1087,13 @@ impl Mint {
                     let authority = Authority::empty().with_read(compartment);
                     record.authority = authority.with_publish(destination);
                     record.budget = Budget::capped_at(largest);
+                    record.name = Self::long("conformance-", ScopeName::MAX_LEN, ScopeName::new);
+                    let short = Self::label(" Alias \u{c9}\n ", Alias::new);
+                    let long = Self::long(" Alias\n ", Alias::MAX_LEN, Alias::new);
+                    record.aliases = AliasSet::new([short, long]).expect("two aliases");
+                    let purpose = Self::long(" Purpose \u{c9} ", Purpose::MAX_LEN, Purpose::new);
+                    record.purpose = Some(purpose);
+                    record.state = ScopeState::Archived;
                     record.paused_at = Some(Timestamp::from_millis(u64::MAX - 2));
                 }
                 Record::Scope(record)
@@ -1340,9 +1349,32 @@ impl Mint {
     }
 }
 
-/// `touched` preserves the record key while changing `created_at`.
+/// `touched` produces a changed record with the same key.
 fn touched(record: &Record) -> Record {
     let mut record = record.clone();
+    if let Record::Scope(scope) = &mut record {
+        scope.name = Mint::label("touched", ScopeName::new);
+        scope.aliases = AliasSet::new([Mint::label("Touched", Alias::new)]).expect("one alias");
+        scope.purpose = match scope.purpose {
+            Some(_) => None,
+            None => Some(Mint::long("Touched", Purpose::MAX_LEN, Purpose::new)),
+        };
+        scope.state = match scope.state {
+            ScopeState::Active => ScopeState::Archived,
+            ScopeState::Archived => ScopeState::Active,
+        };
+        scope.paused_at = match scope.paused_at {
+            Some(_) => None,
+            None => Some(scope.created_at),
+        };
+    }
+    if let Record::SourceCursor(cursor) = &mut record {
+        cursor.pending_after_ms = cursor.pending_after_ms.wrapping_add(1);
+        cursor.pending_alert_at = match cursor.pending_alert_at {
+            Some(_) => None,
+            None => Some(cursor.created_at),
+        };
+    }
     let created_at = match &mut record {
         Record::Scope(record) => &mut record.created_at,
         Record::Event(record) => &mut record.created_at,
@@ -1988,6 +2020,26 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
                 refused(store, check, conflict, &rule);
             }
             holds(store, &state, version, "a conflict changes nothing");
+        }
+        if let Some(Record::Task(last)) = states_the_fixtures_leave_out(now).pop() {
+            let flips = [
+                Task {
+                    exposed: !last.exposed,
+                    ..last.clone()
+                },
+                Task {
+                    exposed: !last.exposed,
+                    read_private: !last.read_private,
+                    ..last.clone()
+                },
+            ];
+            for flipped in flips.map(Record::Task) {
+                let rule = "a Task keeps the facts of a put that leaves its state";
+                lands(store, put(&flipped, Expect::Version(version)), rule);
+                version += 1;
+                holds(store, &flipped, version, rule);
+                scans(store, &flipped, version, rule);
+            }
         }
     }
     let (task, subject) = mint.twins();
@@ -6280,7 +6332,9 @@ mod tests {
         JudgesGuardsBeforeSize,
         SizesOnlyInserts,
         TaskKeepsItsFirst(Kept),
+        TaskKeepsItsFactsBesideItsState,
         KeepsTheLow63BitsOf(Wide),
+        KeepsItsStored(Stood),
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6295,6 +6349,14 @@ mod tests {
     enum Wide {
         PausedAt,
         FailedAt,
+        PendingAfterMs,
+        PendingAlertAt,
+    }
+
+    /// `Stood` selects the field that `Fault::KeepsItsStored` copies from the held row.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stood {
+        PausedAt,
         PendingAfterMs,
         PendingAlertAt,
     }
@@ -6819,6 +6881,23 @@ mod tests {
                         &puts.iter().map(keeping).collect::<Vec<_>>(),
                     ))
                 }
+                Fault::TaskKeepsItsFactsBesideItsState => {
+                    let keeping = |put: &Put| {
+                        let mut put = put.clone();
+                        let old = held(&put.key()).map(Versioned::into_record);
+                        if let (Record::Task(task), Some(Record::Task(old))) =
+                            (&mut put.record, old)
+                            && task.state == old.state
+                        {
+                            (task.exposed, task.read_private) = (old.exposed, old.read_private);
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(keeping).collect::<Vec<_>>(),
+                    ))
+                }
                 Fault::KeepsTheLow63BitsOf(wide) => {
                     let low = |millis: u64| millis & (u64::MAX >> 1);
                     let cut = |at: Timestamp| Timestamp::from_millis(low(at.as_millis()));
@@ -6846,6 +6925,33 @@ mod tests {
                     Some(commit(
                         guards,
                         &puts.iter().map(cutting).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::KeepsItsStored(stood) => {
+                    let keeping = |put: &Put| {
+                        let mut put = put.clone();
+                        let old = held(&put.key()).map(Versioned::into_record);
+                        match (&mut put.record, old, stood) {
+                            (Record::Scope(scope), Some(Record::Scope(old)), Stood::PausedAt) => {
+                                scope.paused_at = old.paused_at;
+                            }
+                            (
+                                Record::SourceCursor(cursor),
+                                Some(Record::SourceCursor(old)),
+                                Stood::PendingAfterMs,
+                            ) => cursor.pending_after_ms = old.pending_after_ms,
+                            (
+                                Record::SourceCursor(cursor),
+                                Some(Record::SourceCursor(old)),
+                                Stood::PendingAlertAt,
+                            ) => cursor.pending_alert_at = old.pending_alert_at,
+                            _ => {}
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(keeping).collect::<Vec<_>>(),
                     ))
                 }
                 Fault::CursorScanInCommitOrder => {
@@ -7793,6 +7899,31 @@ mod tests {
     #[should_panic(expected = "pending_alert_at: Some(Timestamp(9223372036854775803))")]
     fn the_first_suite_catches_an_old_work_onset_cut_to_63_bits() {
         run_first_faulty(Fault::KeepsTheLow63BitsOf(Wide::PendingAlertAt));
+    }
+
+    /// Under `Fault::KeepsItsStored`, a put on a held key stores the selected field as the held row has it.
+    #[test]
+    #[should_panic(expected = "Scope stores the changed record at version 2")]
+    fn the_first_suite_catches_a_pause_time_kept_from_the_held_row() {
+        run_first_faulty(Fault::KeepsItsStored(Stood::PausedAt));
+    }
+
+    #[test]
+    #[should_panic(expected = "SourceCursor stores the changed record at version 2")]
+    fn the_first_suite_catches_an_old_work_threshold_kept_from_the_held_row() {
+        run_first_faulty(Fault::KeepsItsStored(Stood::PendingAfterMs));
+    }
+
+    #[test]
+    #[should_panic(expected = "SourceCursor stores the changed record at version 2")]
+    fn the_first_suite_catches_an_old_work_onset_kept_from_the_held_row() {
+        run_first_faulty(Fault::KeepsItsStored(Stood::PendingAlertAt));
+    }
+
+    #[test]
+    #[should_panic(expected = "a Task keeps the facts of a put that leaves its state")]
+    fn the_first_suite_catches_a_task_that_keeps_its_facts_beside_its_state() {
+        run_first_faulty(Fault::TaskKeepsItsFactsBesideItsState);
     }
 
     #[test]

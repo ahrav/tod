@@ -28,6 +28,8 @@ struct Served {
     record: Record,
     task: Task,
     version: u64,
+    /// Each scope the pass judged, with the store version the pass read for it.
+    chain: Vec<(Scope, u64)>,
 }
 
 /// A scope chain as the pause reads it: `paused` holds where the store's scope or a scope of the resolved chain
@@ -51,6 +53,7 @@ pub(crate) enum Admission {
 
 /// The admission of a send to `to` by `task`, whose scope chain is `chain`, `None` for a chain that cannot be
 /// resolved. A block is judged first, so an answer that is both reads as a block.
+/// The caller must pass `None` for a paused scope chain.
 pub(crate) fn admission(
     chain: Option<Vec<(Scope, u64)>>,
     task: &Task,
@@ -167,6 +170,7 @@ impl Kernel {
     /// lease stops no fact commit. A conflict of that put starts a fresh pass, and after `ATTEMPTS` passes that
     /// meet a moved row or a conflict `read` returns `Contended`; any other failure of the put returns
     /// `Unavailable` and serves nothing.
+    /// The fact commit conflicts if any judged scope's version differs from the version the pass read.
     pub fn read(&self, actor: TaskId, key: &Key) -> Result<Record, KernelError> {
         let served = self.attempt(|| {
             let mut pass = Pass::default();
@@ -179,6 +183,7 @@ impl Kernel {
                 record,
                 mut task,
                 version,
+                chain,
             } = judged?;
             let facts = (
                 task.exposed || pass.exposed,
@@ -188,11 +193,13 @@ impl Kernel {
                 return Ok(Plan::Done(record));
             }
             (task.exposed, task.read_private) = facts;
-            let put = Transaction::new().put(Record::Task(task), Expect::Version(version));
+            let mut commit = Transaction::new();
+            for (scope, scope_version) in chain {
+                commit = commit.check(Key::Scope(scope.id), Expect::Version(scope_version));
+            }
+            let put = commit.put(Record::Task(task), Expect::Version(version));
             Ok(Plan::Commit(put, record))
         });
-        // The fact commit is the one commit of `read`, a single unfenced put, so a refusal of it other than a
-        // conflict is a failed store.
         match served {
             Err(KernelError::TooLarge) => Err(KernelError::Unavailable),
             other => other,
@@ -223,6 +230,7 @@ impl Kernel {
             record,
             task,
             version,
+            chain,
         })
     }
 
