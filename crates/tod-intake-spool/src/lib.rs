@@ -1278,12 +1278,11 @@ fn until(
     }
 }
 
-/// `gate` opens `dir/LOCK_FILE` only when the directory entry itself is a regular file, and answers `None` for
-/// any other entry, a failed metadata lookup, or a failed open.
 fn gate(dir: &Path) -> Option<File> {
+    use std::os::unix::fs::MetadataExt;
     let path = dir.join(LOCK_FILE);
     match fs::symlink_metadata(&path) {
-        Ok(found) if found.is_file() => File::open(&path).ok(),
+        Ok(found) if found.is_file() && found.nlink() <= 1 => File::open(&path).ok(),
         _ => None,
     }
 }

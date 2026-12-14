@@ -5474,6 +5474,168 @@ fn a_directory_without_a_usable_opening_lock_opens_one_handle_at_a_time() {
     });
 }
 
+/// `record_locks` returns `(mode, start, end)` for POSIX locks that match this process's PID and `path`'s inode
+/// number, including matches on other devices.
+fn record_locks(path: &Path) -> Vec<(String, String, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let inode = std::fs::symlink_metadata(path)
+        .expect("read the file's metadata")
+        .ino()
+        .to_string();
+    let process = std::process::id().to_string();
+    let table = std::fs::read_to_string("/proc/locks").expect("read the system's lock table");
+    let mut found: Vec<_> = table
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            match fields[..] {
+                [_, "POSIX", _, mode, holder, file, start, end]
+                    if holder == process && file.rsplit(':').next() == Some(inode.as_str()) =>
+                {
+                    Some((mode.to_owned(), start.to_owned(), end.to_owned()))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn a_lock_file_with_a_second_hard_link_admits_one_handle_and_the_engine_keeps_its_lock_on_the_main_file()
+ {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mut case = case("lock-hard-linked");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    let old = created
+        .append(&name, &arrival("old"))
+        .expect("append before the link");
+    drop(created);
+    let path = dir.join(FILE_NAME);
+    let lock = dir.join(super::LOCK_FILE);
+    let shared = |when: &str| {
+        let second = File::open(&dir).expect("open the spool directory");
+        match second.try_lock_shared() {
+            Ok(()) => true,
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(std::fs::TryLockError::Error(error)) => {
+                panic!("try the directory's lock {when}: {error}")
+            }
+        }
+    };
+    let entries = || {
+        let mut found: Vec<_> = std::fs::read_dir(&dir)
+            .expect("list the directory")
+            .map(|entry| {
+                let entry = entry.expect("an entry");
+                let found = entry.metadata().expect("the entry's metadata");
+                (
+                    entry.file_name(),
+                    found.is_file(),
+                    found.ino(),
+                    found.nlink(),
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    let refused = || {
+        IntakeSpool::enter_then(
+            &dir,
+            connect,
+            |at: &Path| File::open(at),
+            &File::sync_all,
+            |_, _| false,
+        )
+        .map(drop)
+    };
+    let unlocked = record_locks(&path);
+    let gated = IntakeSpool::open(&dir).expect("open under a lock file of one link");
+    let engine = record_locks(&path);
+    assert!(
+        unlocked.is_empty() && !engine.is_empty() && shared("beside the gated handle"),
+        "under a lock file of one link the handle shares the directory's lock, and the lock table shows \
+         the engine's lock on the main file beside the handle alone: {unlocked:?}, {engine:?}"
+    );
+    drop(gated);
+    std::fs::remove_file(&lock).expect("remove spool.lock by name");
+    std::fs::hard_link(&path, &lock)
+        .expect("put a second name of spool.db at the lock file's name");
+    let before = (entries(), std::fs::read(&path).expect("read the main file"));
+    let first = IntakeSpool::open(&dir).expect("open beside the linked lock file");
+    assert_eq!(
+        record_locks(&path),
+        engine,
+        "the engine's lock on the main file stands behind the open's return"
+    );
+    assert!(
+        !shared("beside the first handle"),
+        "the handle keeps the directory's lock exclusive"
+    );
+    assert_eq!(
+        refused(),
+        Err(OpenError::Failed {
+            step: super::LIVE,
+            code: 0
+        }),
+        "a second open beside the handle is refused at the directory's lock"
+    );
+    let batch = first.read(&name, Position::START, 8).expect("read");
+    assert_eq!(
+        (batch.arrivals(), batch.position(), record_locks(&path)),
+        (&[arrival("old")][..], old, engine.clone()),
+        "the handle reads the earlier handle's delivery, and the engine's lock stands behind the refused open"
+    );
+    drop(first);
+    assert_eq!(
+        (entries(), std::fs::read(&path).expect("read the main file")),
+        before,
+        "the open, the read and the close changed no entry of the directory and no byte of the main file"
+    );
+    let next = IntakeSpool::open(&dir).expect("a second open once the first closed");
+    let taken = next.append(&name, &arrival("a")).expect("append");
+    let batch = next.read(&name, Position::START, 8).expect("read");
+    assert_eq!(
+        (batch.arrivals(), batch.position()),
+        (&[arrival("old"), arrival("a")][..], taken),
+        "the handle reads its append behind the earlier delivery"
+    );
+    next.ack(&name, taken).expect("ack");
+    assert_eq!(
+        (next.acked(&name), record_locks(&path)),
+        (Ok(taken), engine.clone()),
+        "the handle acknowledges, and the engine's lock stands behind its writes"
+    );
+    drop(next);
+    assert_eq!(
+        entries(),
+        before.0,
+        "the directory's entries stand as they were"
+    );
+    std::fs::remove_file(&lock).expect("remove the second name of spool.db");
+    std::fs::write(&lock, []).expect("put a regular spool.lock at the name");
+    std::fs::set_permissions(&lock, PermissionsExt::from_mode(0o600)).expect("set 0600");
+    let spare = case.file(case.path().join("spare-lock"));
+    std::fs::hard_link(&lock, &spare).expect("give the lock file a second name");
+    let before = entries();
+    let third = IntakeSpool::open(&dir).expect("open beside a lock file with a spare name");
+    assert!(
+        !shared("beside the third handle"),
+        "a lock file on an inode of its own with a second link admits one handle too"
+    );
+    assert_eq!(third.last(&name), Ok(taken), "the third handle serves");
+    drop(third);
+    assert_eq!(
+        entries(),
+        before,
+        "the directory's entries stand as they were"
+    );
+    case.remove();
+}
+
 #[test]
 fn a_join_beside_a_shared_holder_with_no_log_opens_no_connection() {
     let mut case = case("join-no-log");
