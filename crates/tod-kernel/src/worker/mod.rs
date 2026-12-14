@@ -88,6 +88,7 @@ pub enum RequestKind {
     AskPerson,
     ModelCall,
     JobRead,
+    RowKeys,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

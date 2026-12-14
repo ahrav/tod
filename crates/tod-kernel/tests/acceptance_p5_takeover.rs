@@ -439,6 +439,46 @@ impl ScriptedPeer for Taker {
     }
 }
 
+/// A peer that asks its wake context and, refused too large, pages the keys of its task's rows from the start.
+/// It then reads the row of each key in the pages' order, asks `then` in order and hangs.
+struct Pager {
+    keys: Vec<Key>,
+    paging: bool,
+    read: usize,
+    then: Vec<RunRequest>,
+    at: usize,
+}
+
+impl ScriptedPeer for Pager {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        match reply {
+            None => return PeerMove::Ask(RunRequest::WakeContext),
+            Some(RunReply::Refused(RunRefusal::TooLarge)) => {
+                self.paging = true;
+                return PeerMove::Ask(RunRequest::RowKeys { after: None });
+            }
+            Some(RunReply::RowKeys { keys, more }) if self.paging => {
+                self.keys.extend(keys.iter().cloned());
+                if *more {
+                    let after = self.keys.last().cloned();
+                    return PeerMove::Ask(RunRequest::RowKeys { after });
+                }
+                self.paging = false;
+            }
+            Some(_) => {}
+        }
+        if let Some(key) = self.keys.get(self.read) {
+            self.read += 1;
+            return PeerMove::Ask(RunRequest::Read(key.clone()));
+        }
+        let Some(request) = self.then.get(self.at) else {
+            return PeerMove::Hang;
+        };
+        self.at += 1;
+        PeerMove::Ask(request.clone())
+    }
+}
+
 /// One request of a `Reader`: a fixed request, or a job read of the job its latest `Correlation` reply named.
 #[derive(Clone)]
 enum Ask {
@@ -1284,22 +1324,26 @@ fn confirmed_operation(world: &World, task: &Task, n: u64) -> Record {
     Record::Operation(operation)
 }
 
-/// A worker of `world` whose store keeps its pages, with that store. Its peer asks `asks` in order.
-fn paged_hand(world: &World, asks: Vec<Ask>) -> (Hand, Arc<BeforeGet>) {
+/// A worker of `world` with a cap of `turns` whose store keeps its pages, with that store.
+fn paged_hand(world: &World, turns: u32) -> (Hand, Arc<BeforeGet>) {
     let mut kept = None;
-    let hand = world.hand(64, None, |store| {
+    let hand = world.hand(turns, None, |store| {
         let wrapped = BeforeGet::over(store);
         kept = Some(wrapped.clone());
         wrapped
     });
-    hand.play_with(move |_| {
+    (hand, kept.expect("the worker's store is the wrapper"))
+}
+
+/// A peer that asks `asks` in order, then hangs.
+fn reader(asks: Vec<Ask>) -> impl Fn(usize) -> Box<dyn ScriptedPeer> + Send + Sync + 'static {
+    move |_| {
         Box::new(Reader {
             asks: asks.clone(),
             own: None,
             at: 0,
         })
-    });
-    (hand, kept.expect("the worker's store is the wrapper"))
+    }
 }
 
 /// The count of rows that the pages of `entry` among `pages` handed out.
@@ -1710,8 +1754,9 @@ mod acceptance {
                 let wait = script::wait_at(seed, place, Timestamp::from_millis(START + LONG));
                 asks.push(Ask::Fixed(RunRequest::RegisterWait(wait)));
             }
-            asks.push(context.clone());
-            let (mut hand, store) = paged_hand(&world, asks);
+            asks.extend([context.clone(), context.clone()]);
+            let (mut hand, store) = paged_hand(&world, 64);
+            hand.play_with(reader(asks));
             assert_eq!(hand.did(), PassKind::Claimed);
             let (row, _) = world.rig.task(task);
             let mut fixed = stored_len(&Record::Task(row.clone()));
@@ -1806,10 +1851,21 @@ mod acceptance {
                 }),
                 "the refused read leaves the task's pending event unread: {read:?}"
             );
+            hand.store.repeat_pages();
+            let repeated = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(hand.store.ran().repeated, 1, "one page came back again");
+            assert_eq!(
+                repeated.refused,
+                Some(KernelError::Unavailable),
+                "a page whose first key stands at or before the last key read ends the read"
+            );
+            let unknown = RunReply::Refused(RunRefusal::OutcomeUnknown);
+            assert_eq!(hand.answered(grown + 3), unknown);
 
             let world = World::new();
             let task = world.task("small");
-            let (mut hand, store) = paged_hand(&world, vec![context]);
+            let (mut hand, store) = paged_hand(&world, 64);
+            hand.play_with(reader(vec![context]));
             hand.start();
             let (row, _) = world.rig.task(task);
             for n in 0..effects {
@@ -1833,6 +1889,316 @@ mod acceptance {
                 store.pages(),
                 verb,
                 "a small context is read by one full-limit page for each part, as the verb reads it"
+            );
+        }
+
+        /// A peer whose context was refused too large pages the keys of its task's rows and reads each row.
+        /// The pages together list each key of the rows a wake context holds once, in the order of the
+        /// context's parts and in key order inside a part. A peer of another task pages its own task's keys
+        /// alone, and a page behind a changed or a narrowed scope is refused as a wake context is.
+        #[test]
+        fn row_keys_page_each_row_of_a_context_past_the_frame_bound() {
+            let seed = tod_seed();
+            let name = "row_keys_page_each_row_of_a_context_past_the_frame_bound";
+            let mut draws = Stream::new(seed, name);
+            let effects = draws.between(2, 4);
+            let extra = usize::try_from(draws.between(1, 64)).unwrap();
+            let arrived = draws.between(2, 4);
+            let world = World::new();
+            let task = world.task("paged");
+            let (mut hand, store) = paged_hand(&world, 1 << 20);
+            assert_eq!(hand.did(), PassKind::Claimed);
+            let (row, _) = world.rig.task(task);
+            let mut sum = stored_len(&Record::Task(row.clone()));
+            let mut operations = Vec::new();
+            for n in 0..effects {
+                let operation = confirmed_operation(&world, &row, n);
+                sum += stored_len(&operation);
+                operations.push(operation.key());
+                world.rig.put(operation);
+            }
+            let apart = CompartmentId::of(ScopeId::mint(world.rig.at(), 77).unwrap());
+            let Record::Operation(mut elsewhere) = confirmed_operation(&world, &row, effects)
+            else {
+                unreachable!("a confirmed operation is an operation");
+            };
+            elsewhere.compartment = apart;
+            let elsewhere = Record::Operation(elsewhere);
+            let unlisted = elsewhere.key();
+            world.rig.put(elsewhere);
+            let Record::Wait(mut elsewhere) = padded_wait(&world, &row, 0) else {
+                unreachable!("a padded wait is a wait");
+            };
+            elsewhere.compartment = apart;
+            world.rig.put(Record::Wait(elsewhere));
+            let short = stored_len(&padded_wait(&world, &row, 0));
+            let count = (MAX_FRAME_BODY_LEN - sum) / short + extra;
+            let mut waits = Vec::new();
+            for _ in 0..count {
+                let wait = padded_wait(&world, &row, 0);
+                waits.push(wait.key());
+                world.rig.put(wait);
+            }
+            assert!(
+                sum + count * short > MAX_FRAME_BODY_LEN,
+                "the rows pass the bound"
+            );
+            for n in 0..arrived {
+                let id = world.rig.take_in(arrival(&format!("arrived-{n}")));
+                let mut event = world.rig.event(id);
+                event.task = Some(task);
+                world.rig.put(Record::Event(event));
+            }
+            let whole = world.rig.kernel.wake_context(task).unwrap();
+            assert_eq!(whole.pending_events.len() as u64, arrived + 1);
+            let events = whole.pending_events.iter().copied();
+            let events: Vec<Key> = events.map(Key::Event).collect();
+            operations.sort_unstable();
+            waits.sort_unstable();
+            let parts = [
+                vec![Key::Task(task)],
+                operations.clone(),
+                waits.clone(),
+                events.clone(),
+            ];
+            let listed = parts.concat();
+            let mut held: Vec<Key> = whole
+                .operations
+                .iter()
+                .map(|operation| Key::Operation(operation.id))
+                .collect();
+            held.sort_unstable();
+            assert_eq!(held, operations, "the listed operations are the context's");
+            let mut held: Vec<Key> = whole
+                .waits
+                .iter()
+                .map(|wait| Key::Wait(wait.correlation_id))
+                .collect();
+            held.sort_unstable();
+            assert_eq!(held, waits, "the listed waits are the context's");
+            let full = tod_core::run::MAX_ROW_KEYS;
+            assert!(listed.len() > 3 * full, "the keys take four pages or more");
+            let behind = |at: usize| RunRequest::RowKeys {
+                after: Some(listed[at].clone()),
+            };
+            let other = TaskId::mint(world.rig.at(), 78).unwrap();
+            let late = waits.len() - 3;
+            let probes = [
+                (behind(0), 1),
+                (behind(operations.len()), operations.len() + 1),
+                (behind(1), 2),
+                (behind(operations.len() + late), operations.len() + late + 1),
+                (
+                    behind(listed.len() - events.len()),
+                    listed.len() - events.len() + 1,
+                ),
+                (behind(listed.len() - 1), listed.len()),
+                (behind(listed.len() - 1 - full), listed.len() - full),
+                (behind(listed.len() - 2 - full), listed.len() - 1 - full),
+                (
+                    behind(listed.len() - events.len() - 1 - full),
+                    listed.len() - events.len() - full,
+                ),
+            ];
+            let apart_from = operations.iter().filter(|key| **key < unlisted).count() + 1;
+            let position = RunRequest::RowKeys {
+                after: Some(unlisted),
+            };
+            let no_page = [
+                Key::Task(other),
+                Key::Scope(world.rig.scope),
+                Key::Spend(world.rig.scope),
+            ];
+            let mut then: Vec<RunRequest> = probes.iter().map(|(ask, _)| ask.clone()).collect();
+            then.push(position);
+            then.extend(
+                no_page
+                    .iter()
+                    .cloned()
+                    .map(|key| RunRequest::RowKeys { after: Some(key) }),
+            );
+            then.extend([RunRequest::WakeContext, RunRequest::RowKeys { after: None }]);
+            let asked = then.clone();
+            hand.play_with(move |_| {
+                Box::new(Pager {
+                    keys: Vec::new(),
+                    paging: false,
+                    read: 0,
+                    then: asked.clone(),
+                    at: 0,
+                })
+            });
+            assert_eq!(hand.did(), PassKind::Started);
+            let over = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(over.refused, None);
+            let (commits, before) = (hand.commits(), snapshot(world.rig.observer()));
+            let pages = listed.len().div_ceil(full);
+            let pending = IndexEntry::PendingEventTask(task);
+            for page in 0..pages {
+                store.pages();
+                assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+                let read = store.pages();
+                let rows: usize = read.iter().map(|(_, _, rows)| rows).sum();
+                let index_page = PageLimit::MAX.get();
+                assert!(
+                    rows < full + 2 * index_page && read.len() <= full / index_page + 4,
+                    "page {page} reads the rows of its keys and less than two index pages more: \
+                     {rows} rows in {} reads",
+                    read.len()
+                );
+                assert_eq!(
+                    read.iter().any(|(entry, _, _)| *entry == pending),
+                    page + 1 == pages,
+                    "the last page alone reads the pending events"
+                );
+            }
+            assert_eq!(hand.commits(), commits, "a page commits nothing");
+            assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
+            for key in &listed {
+                let read = turn(hand.did(), RequestKind::Read);
+                assert_eq!(read.refused, None, "the read of {key:?}");
+            }
+            for _ in 0..probes.len() + 1 + no_page.len() {
+                assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+            }
+            let replies: Vec<RunReply> = hand
+                .log()
+                .into_iter()
+                .filter_map(|event| match event {
+                    RunEvent::Answered(_, reply) => Some(reply),
+                    _ => None,
+                })
+                .collect();
+            let large = RunReply::Refused(RunRefusal::TooLarge);
+            assert_eq!(replies[0], large, "a context past the bound");
+            let page_of = |from: usize| {
+                let keys: Vec<Key> = listed[from..].iter().take(full).cloned().collect();
+                let more = listed.len() - from > full;
+                RunReply::RowKeys { keys, more }
+            };
+            for page in 0..pages {
+                let reply = &replies[1 + page];
+                assert_eq!(*reply, page_of(page * full), "page {page}");
+                let RunReply::RowKeys { keys, more } = reply else {
+                    unreachable!("the reply is a page of keys");
+                };
+                assert!(
+                    keys.len() <= full && (keys.len() == full || !more),
+                    "a page holds at most {full} keys and is full where more follow"
+                );
+            }
+            let reads = &replies[1 + pages..][..listed.len()];
+            for (key, reply) in listed.iter().zip(reads) {
+                assert!(
+                    matches!(reply, RunReply::Record(served) if served.key() == *key),
+                    "the read of {key:?} is served its row: {reply:?}"
+                );
+            }
+            let probed = &replies[1 + pages + listed.len()..];
+            for ((ask, from), reply) in probes.iter().zip(probed) {
+                assert_eq!(*reply, page_of(*from), "the page behind {ask:?}");
+            }
+            assert_eq!(
+                probed[probes.len()],
+                page_of(apart_from),
+                "a key that no page lists is a position among the operations"
+            );
+            let invalid = RunReply::Refused(RunRefusal::Invalid);
+            for (key, reply) in no_page.iter().zip(&probed[probes.len() + 1..]) {
+                assert_eq!(*reply, invalid, "a page behind {key:?}");
+            }
+
+            let beside = world.task("beside");
+            let none = Ask::Fixed(RunRequest::RowKeys { after: None });
+            let context = Ask::Fixed(RunRequest::WakeContext);
+            let theirs = |key: &Key| {
+                Ask::Fixed(RunRequest::RowKeys {
+                    after: Some(key.clone()),
+                })
+            };
+            let asks = vec![
+                context.clone(),
+                none.clone(),
+                theirs(&Key::Task(task)),
+                theirs(&waits[0]),
+                none.clone(),
+                context,
+                none,
+            ];
+            let mut second = world.plain(64);
+            second.play_with(reader(asks));
+            second.start();
+            assert_eq!(world.rig.task(beside).0.state, TaskState::Running);
+            assert_eq!(turn(second.did(), RequestKind::WakeContext).refused, None);
+            let RunReply::WakeContext(small) = second.answered(1) else {
+                panic!("a small context is replied: {:?}", second.answered(1));
+            };
+            let [arrival] = small.pending_events[..] else {
+                panic!("the second task holds its goal event: {small:?}");
+            };
+            let own = RunReply::RowKeys {
+                keys: vec![Key::Task(beside), Key::Event(arrival)],
+                more: false,
+            };
+            assert_eq!(turn(second.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(second.answered(2), own, "the second task's own keys alone");
+            assert_eq!(turn(second.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(
+                second.answered(3),
+                invalid,
+                "the first task's key is no key of its pages"
+            );
+            assert_eq!(turn(second.did(), RequestKind::RowKeys).refused, None);
+            let events_alone = RunReply::RowKeys {
+                keys: vec![Key::Event(arrival)],
+                more: false,
+            };
+            assert_eq!(
+                second.answered(4),
+                events_alone,
+                "behind the first task's wait stand the second task's own keys alone"
+            );
+            let scope = world.rig.scope;
+            let same = world.rig.scope_record(scope, None, &[scope]);
+            second
+                .store
+                .before_read(peer_put(&world.rig, Record::Scope(same)));
+            let moved = turn(second.did(), RequestKind::RowKeys);
+            assert_eq!(
+                second.store.ran().before_read,
+                1,
+                "the scope's put ran inside the page"
+            );
+            assert_eq!(
+                moved.refused,
+                Some(KernelError::Contended),
+                "a page whose scope moved under it"
+            );
+            assert_eq!(second.answered(5), RunReply::Refused(RunRefusal::Busy));
+            world
+                .rig
+                .put(Record::Scope(world.rig.scope_record(scope, None, &[])));
+            let denied = RunReply::Refused(RunRefusal::Denied);
+            let refused = Some(KernelError::Denied(DenialKind::Read));
+            assert_eq!(
+                turn(second.did(), RequestKind::WakeContext).refused,
+                refused
+            );
+            assert_eq!(turn(second.did(), RequestKind::RowKeys).refused, refused);
+            assert_eq!(
+                (second.answered(6), second.answered(7)),
+                (denied.clone(), denied.clone())
+            );
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, refused);
+            assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, refused);
+            let last = hand.log().into_iter().rev().find_map(|event| match event {
+                RunEvent::Answered(_, reply) => Some(reply),
+                _ => None,
+            });
+            assert_eq!(
+                last,
+                Some(denied),
+                "the task past the bound is denied its keys behind the narrowed scope"
             );
         }
 

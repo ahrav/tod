@@ -906,6 +906,7 @@ pub fn kind_name(kind: RequestKind) -> &'static str {
         RequestKind::AskPerson => "ask_person",
         RequestKind::ModelCall => "model_call",
         RequestKind::JobRead => "job_read",
+        RequestKind::RowKeys => "row_keys",
     }
 }
 
@@ -920,6 +921,7 @@ pub fn request_kind(request: &RunRequest) -> RequestKind {
         RunRequest::AskPerson(_) => RequestKind::AskPerson,
         RunRequest::ModelCall(_) => RequestKind::ModelCall,
         RunRequest::JobRead { .. } => RequestKind::JobRead,
+        RunRequest::RowKeys { .. } => RequestKind::RowKeys,
     }
 }
 
@@ -1314,8 +1316,10 @@ impl Bare {
                         ModelOutcome::OverLimit => RunReply::Refused(RunRefusal::Quiet),
                     })
             }
-            RunRequest::RegisterWait(_) | RunRequest::JobRead { .. } => {
-                panic!("the task script asks no wait registration and no job read")
+            RunRequest::RegisterWait(_)
+            | RunRequest::JobRead { .. }
+            | RunRequest::RowKeys { .. } => {
+                panic!("the task script asks no wait registration, no job read and no page of keys")
             }
         };
         Ok(answered.unwrap_or_else(|error| RunReply::Refused(refusal(&error))))

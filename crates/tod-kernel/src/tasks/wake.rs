@@ -25,6 +25,9 @@ fn page_within(room: usize) -> PageLimit {
 /// The operations and the waits of a context, each in key order.
 type Parts = (Vec<Operation>, Vec<Wait>);
 
+/// A page of keys, and `true` where a key stands behind its last.
+type Page = (Vec<Key>, bool);
+
 /// Takes `len` bytes from `room` and returns `false` where `len` is `None` or more than `room` holds.
 fn take(room: &Cell<usize>, len: Option<usize>) -> bool {
     let rest = len.and_then(|len| room.get().checked_sub(len));
@@ -140,6 +143,78 @@ impl Kernel {
             Ok(true)
         })?;
         Ok(whole.then_some(kept))
+    }
+
+    /// One page of the keys of the rows that `wake_context` holds for `task`: the task's key, then the keys of
+    /// its operations, of its waits and of its pending events, each kind in key order. The page holds the keys
+    /// behind `after`, at most `limit` of them, and `true` where a key stands behind its last. `after` is `None`
+    /// for the first page and the last key of the page before for each later one; `row_keys` returns `None` for
+    /// an `after` that no page lists, a key of another kind or another task's key. Each page runs the read
+    /// check of `wake_context` and follows the version check of the task and its scope chain, which returns
+    /// `Contended` on a change. `limit` is at least 1.
+    pub(crate) fn row_keys(
+        &self,
+        task: TaskId,
+        after: Option<&Key>,
+        limit: usize,
+    ) -> Result<Option<Page>, KernelError> {
+        let mut rows = Vec::new();
+        let (task, _) = self.readable_wake_task(task, &mut rows)?;
+        let own = Key::Task(task.id);
+        let (from, after) = match after {
+            None => (0, None),
+            Some(key) if *key == own => (1, None),
+            Some(key @ Key::Operation(_)) => (1, Some(key)),
+            Some(key @ Key::Wait(_)) => (2, Some(key)),
+            Some(key @ Key::Event(_)) => (3, Some(key)),
+            Some(_) => return Ok(None),
+        };
+        let mut keys = Vec::from_iter((from == 0).then_some(own));
+        let behind = |part| after.filter(|_| part == from).cloned();
+        let home = task.compartment;
+        if from <= 1 {
+            let entry = IndexEntry::OperationTask(task.id);
+            self.keys_of(&entry, behind(1), (&mut keys, limit), |row: Operation| {
+                (row.compartment == home).then_some(Key::Operation(row.id))
+            })?;
+        }
+        if from <= 2 {
+            let entry = IndexEntry::WaitTask(task.id);
+            self.keys_of(&entry, behind(2), (&mut keys, limit), |row: Wait| {
+                (row.compartment == home).then_some(Key::Wait(row.correlation_id))
+            })?;
+        }
+        let entry = IndexEntry::PendingEventTask(task.id);
+        self.keys_of(&entry, behind(3), (&mut keys, limit), |row: Event| {
+            Some(Key::Event(row.id))
+        })?;
+        let more = keys.len() > limit;
+        keys.truncate(limit);
+        if !self.unchanged(&rows)? {
+            return Err(KernelError::Contended);
+        }
+        Ok(Some((keys, more)))
+    }
+
+    /// Adds to `keys` the key that `key` gives for each row under `entry` behind `after`, in key order, until
+    /// `keys` holds more than `limit` keys or the rows end.
+    fn keys_of<T: Stored>(
+        &self,
+        entry: &IndexEntry,
+        after: Option<Key>,
+        (keys, limit): (&mut Vec<Key>, usize),
+        key: impl Fn(T) -> Option<Key>,
+    ) -> Result<(), KernelError> {
+        if keys.len() > limit {
+            return Ok(());
+        }
+        let full = || PageLimit::MAX;
+        let listed = self.walk(entry, after, full, |row| {
+            let (record, _) = unpack::<T>(row)?;
+            keys.extend(key(record));
+            Ok(keys.len() <= limit)
+        });
+        listed.map(drop)
     }
 
     /// Hands `visit` each row under `entry` behind `after` in key order, a page of `limit()` rows at a time,

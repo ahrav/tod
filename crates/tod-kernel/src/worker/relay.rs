@@ -13,7 +13,8 @@ use tod_core::records::{
     WaitState,
 };
 use tod_core::run::{
-    MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, RunRefusal, RunReply, RunRequest, render_tool_result,
+    MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, MAX_ROW_KEYS, RunRefusal, RunReply, RunRequest,
+    render_tool_result,
 };
 use tod_core::verbs::{
     EffectRequest, Lease, ModelOutcome, ModelPolicy, Step, StepEnd, WaitRequest,
@@ -129,7 +130,8 @@ impl Rule {
             | RunRequest::Read(_)
             | RunRequest::RegisterWait(_)
             | RunRequest::ModelCall(_)
-            | RunRequest::JobRead { .. } => false,
+            | RunRequest::JobRead { .. }
+            | RunRequest::RowKeys { .. } => false,
         };
         if !held {
             return Ok(());
@@ -194,6 +196,7 @@ pub(super) fn relay(
             RunRequest::JobRead { job, from, max } => {
                 job_read(kernel, lease, (job, from, max), rule)
             }
+            RunRequest::RowKeys { after } => row_keys(kernel, task, after.as_ref()),
         },
     };
     let refusal = match answered {
@@ -259,6 +262,7 @@ const fn kind_of(request: &RunRequest) -> RequestKind {
         RunRequest::AskPerson(_) => RequestKind::AskPerson,
         RunRequest::ModelCall(_) => RequestKind::ModelCall,
         RunRequest::JobRead { .. } => RequestKind::JobRead,
+        RunRequest::RowKeys { .. } => RequestKind::RowKeys,
     }
 }
 
@@ -286,11 +290,20 @@ fn owned(
     Ok(())
 }
 
-/// A context whose stored rows would pass one frame is refused, and the run reads its rows by `read`.
+/// A context whose stored rows would pass one frame is refused. The run pages the keys of those rows by
+/// `RunRequest::RowKeys` and reads each row by `read`.
 fn context(kernel: &Kernel, task: TaskId) -> Result<RunReply, Refused> {
     match verb(kernel.wake_context_within(task, MAX_FRAME_BODY_LEN))? {
         Some(wake) => Ok(RunReply::WakeContext(wake)),
         None => Err(Refused::ByRelay(RunRefusal::TooLarge)),
+    }
+}
+
+/// One page of the keys of the task's rows behind `after`, or `Invalid` for an `after` that no page lists.
+fn row_keys(kernel: &Kernel, task: TaskId, after: Option<&Key>) -> Result<RunReply, Refused> {
+    match verb(kernel.row_keys(task, after, MAX_ROW_KEYS))? {
+        Some((keys, more)) => Ok(RunReply::RowKeys { keys, more }),
+        None => Err(Refused::ByRelay(RunRefusal::Invalid)),
     }
 }
 
