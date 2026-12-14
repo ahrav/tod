@@ -73,7 +73,10 @@ made, and the wake context lists no operation whose payload hash derives from th
 leave the task's read set behind the intent, by a host's write that moves or renames it, so `Kernel::read` and
 `wake_context` hand a run each operation to `owner` through one shared view that leaves `payload_hash` out, with
 the hash of the empty byte string in its place, while the stored row keeps the envelope's hash: a run cannot
-test a scope's name against the digest once it cannot read the scope's row. The view withholds the digest alone,
+test a scope's name against the digest once it cannot read the scope's row. The view withholds `payload_hash`
+alone and hands a run a destination's receipt as stored, so that guarantee holds where the adapter under `owner`
+gives a receipt that holds no byte derived from the payload or its hash, its sixth duty in
+`137-the-hidden-set-its-cost-and-the-first-channel-adapter-s-duti.md`. The view withholds the digest alone,
 as the decision panel's dissenting seat measured: the operation's envelope, with the scope row's name in clear,
 stays in the blob store of the task's compartment, and its send goes on. The intent's check compares the two
 compartment fields and walks no chain. The kind is `Unavailable` because the mark answers it for an owner

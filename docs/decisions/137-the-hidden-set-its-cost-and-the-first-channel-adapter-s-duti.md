@@ -31,7 +31,7 @@ data and is left to the security suite's cycle.
 stored bytes are at most the header plus three times the run's bytes. Nothing bounds the count or the rate of
 messages. No link is rewritten.
 
-**The first channel adapter's five duties.** The first adapter that carries messages to the owner registers
+**The first channel adapter's six duties.** The first adapter that carries messages to the owner registers
 under `owner` and owes these:
 
 1. Decode with the core's reader, `tod_core::message::read`.
@@ -39,3 +39,4 @@ under `owner` and owes these:
 3. Make no link live and load no remote content.
 4. Present UTF-8.
 5. Render the header on lines of its own, in a place or a form that body text cannot produce.
+6. Give a receipt that holds no byte derived from the payload or its hash, since a run reads the receipt as stored.
