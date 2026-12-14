@@ -35,9 +35,13 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
   the scope chain's read authority over the task's compartment, as `wake_context` judges it. A chain that does not
   read it answers `Denied(Read)` before the quote, with nothing written, no id minted and nothing sent. This step
   is added to the text of issue 80, whose step table lists no read check.
-- **Whose entries.** Every entry the path reads at one of the run's derived ids (the checkpoint, an input, an
-  output) must name the lease's task, the run and the label of its id. An entry there that names another is
-  `WrongTask`, before the quote and before any write.
+- **Whose entries.** Every entry the walk reads at one of the run's derived ids (the checkpoint, an input, an
+  output, a fault or a late output beside an output, a sibling of the free position, and behind the history the
+  last recorded request) must name the lease's task, the run and the label of its id. An entry there that names
+  another is `WrongTask`, before the quote and before any write. The rule holds for the walk's reads: behind the
+  request commit the turn reads its own request row, which must name the turn's task, run, compartment and
+  manifest blob (`Contended` otherwise), and the rebuild reads each part's row again and checks its compartment
+  and its stored payload.
 
 - **The request.** Its parts are the instruction text, a blob part, then trace entries: the run's checkpoint, each
   earlier turn's input and, where it stands, its output, in order, then the new input. A fault entry is never a
@@ -87,15 +91,19 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
   two. Where history finds a position's output, it reads that position's fault id and its late-output id before
   the output joins the parts; a fault or a late output that stands there (and names the task, the run and the
   label, `WrongTask` otherwise) makes the turn `Contended`, ahead of the quote and the reservation, with nothing
-  written and nothing sent. This costs two key reads for each answered position of a turn. The check refuses the
-  pair that stands at admission. Its write side stands in the terminal commit: the output write checks the
+  written and nothing sent. This costs two key reads for each answered position of a turn. The check refuses a
+  pair that the walk reads, ahead of the quote. A row put at a sibling id behind those reads is met by the walk
+  of a later turn: of an earlier position's ids the input commit checks the previous position's output absent,
+  where the walk found none, and the request commit checks no id absent, so such a row stops no send of the turn
+  under way, whose prompt bytes it leaves as quoted. Its write side stands in the terminal commit: the output
+  write checks the
   position's fault id and late-output id absent beside the next input, the fault write checks the output id and
   the late-output id absent, and the late write checks the output id and the fault id absent, so a turn writes
   one terminal entry at most and never the second row of a pair. A conflict on the next input alone sends an
   answer to the late id. A conflict on a terminal id
   that a row from outside the turn took behind the request commit is a refused write behind the send: the turn
-  settles by its outcome and returns the refused kind with an empty detail. The read check of the run's next
-  turn meets the pairs that hold an output: an output that a later store write puts beside a turn's fault or
+  settles by its outcome and returns the refused kind with an empty detail. The walk of a later turn of the run
+  meets the pairs that hold an output: an output that a later store write puts beside a turn's fault or
   late output, and a fault or a late output put beside a turn's output. Where a position holds no output, its
   fault and its late output give the prompt no part, and history reads neither id.
 - **Every return after commit 1 settles once.** A failed put, write or rebuild before the send settles at nothing
