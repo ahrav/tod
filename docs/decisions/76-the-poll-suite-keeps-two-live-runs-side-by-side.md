@@ -17,7 +17,7 @@ the `Echo` run has request 1 outstanding, and the suite requires its request 1 o
 run's three accepted answers, its end and the calls behind that end.
 The three refused calls of the ticket's step 6, `poll`, `answer` and `stop` under an id with no accepted work,
 stand before the second run's `stop`, and the suite polls the second run for request 1 after each of them, so
-a refused call whose effect shows in that run's next poll fails the suite. The `submit` under that id still follows them and
+a refused call that ends, answers or changes that run fails the suite. The `submit` under that id still follows them and
 answers `New`; its run hands over request 1, polls `Idle` after answer 1 and polls `Ended(Stopped)` after its
 `stop`, so a refused answer that uses up number 1 and a refused `stop` that turns the later `stop` into a call
 with no effect both fail. That `submit` and the answer to its run stand before the second run's `stop`, so the
@@ -30,5 +30,5 @@ first hand-over stand before the first run's `stop`. An adapter over real childr
 while the suite runs.
 
 What stays unseen: the suite reads the idle run through `poll` alone, and an `AskThenHang` peer shows nothing
-after its reply. A fresh `submit`, a `stop` of another run or a repeated `submit` that ends or disturbs the idle
-run's peer, by an adapter whose record of that run stays `Idle`, passes.
+after its reply. A fresh `submit` that ends or disturbs the idle run's peer, by an adapter whose record of that
+run stays `Idle`, passes.
