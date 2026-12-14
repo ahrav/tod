@@ -1,15 +1,18 @@
-# burst_intake and oldest_pending_age are measured; the budget table holds two rows
+# burst_intake and oldest_pending_age are measured; the budget table holds one row
 Area: Measures
 
 This entry replaces in part "Bench targets print budgets, and a budget only tightens", "No entry loosens a
-budget" and "bytes_per_event and hot_bytes are measured; the budget table holds four rows": the budget table
-`BUDGETS` and its unit test shrink from four rows to two (`recovery_throughput`, `cost_per_accepted_report`), whose
-bench targets still print their budgets, and `burst_intake` and `oldest_pending_age` print a measurement of the
-burst driver, the module `burst` of the package `tod`. The constant `burst::MEASURES` names the two targets. The
-unit test `each_measure_has_a_bench_target` compares the manifest's bench targets with the two rows, `MEASURED` and
-`burst::MEASURES`, each once; it requires `store-sqlite` and `blob-fs` on the footprint targets, those two and
-`intake-spool` on the burst targets and no required feature on the two others, and checks that the default
-features hold all three. Every other line of the replaced entries stands, and a budget still only tightens.
+budget" and "bytes_per_event and hot_bytes are measured; the budget table holds four rows": this ticket takes the
+rows `burst_intake` and `oldest_pending_age` out of the budget table `BUDGETS` and its unit test, and those two
+bench targets print a measurement of the burst driver, the module `burst` of the package `tod`. Ticket 60 takes
+the row `recovery_throughput` out by its entry "recovery_throughput is measured over the SQLite store; the budget
+table holds three rows". Joined with ticket 60, the table holds one row, `cost_per_accepted_report`, whose bench
+target still prints its budget. The constant `burst::MEASURES` names the two targets. The unit test
+`each_measure_has_a_bench_target` compares the manifest's bench targets with that row, `MEASURED`,
+`recovery::MEASURE` and `burst::MEASURES`, each once; it requires `store-sqlite` and `blob-fs` on the footprint
+targets and on the drain's target, those two and `intake-spool` on the burst targets and no required feature on
+the budget row's target, and checks that the default features hold all three. Every other line of the replaced
+entries stands, and a budget still only tightens.
 
 It also replaces in part the dependency line of "A model request is a trace entry whose payload is a manifest
 blob": `tod-kernel` becomes a normal dependency of the package `tod` for the driver, and `tod-intake-spool` an
