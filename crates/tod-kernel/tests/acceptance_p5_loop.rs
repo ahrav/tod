@@ -17,8 +17,9 @@ use tod_core::ports::runner::{
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, EffectKind, EventId, EventStatus,
-    IntakeFailure, Key, Note, NoteId, OperationState, Scope, ScopeId, SourceCursor, SourceId,
-    TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    IntakeFailure, Key, Note, NoteId, Operation, OperationId, OperationState, Receipt, Scope,
+    ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, WaitState,
+    WorkerId,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{
@@ -3863,6 +3864,85 @@ mod acceptance {
             assert_eq!(fx.reply(3), RunReply::Stepped);
             assert_eq!(fx.rig.event_status(event), EventStatus::Handled);
             assert_eq!(fx.rig.task(task).0.state, TaskState::Done);
+        }
+
+        #[test]
+        fn relay_refuses_a_stored_operation_of_another_compartment() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(
+                seed,
+                "relay_refuses_a_stored_operation_of_another_compartment",
+            );
+            let page = stream.between(4, 16);
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let task = fx.task("apart");
+            let kind = EffectKind::new("send").unwrap();
+            let named = EffectRequest::new(kind.clone(), tracker(), b"step".to_vec());
+            let step = tod_core::verbs::Step::new(vec![], vec![], vec![named], StepEnd::Continue);
+            let steps = vec![
+                effect("send"),
+                Step::Ask(RunRequest::CommitStep(step)),
+                Step::Hang,
+            ];
+            fx.play(seed, move |_| Role::once(steps.clone()));
+            fx.start();
+            let at = fx.rig.at();
+            let leased = fx.rig.task(task).0;
+            let home = leased.compartment;
+            let id = OperationId::derive(home, task, leased.serves, &kind, &tracker());
+            let hash = ContentHash::of(b"held");
+            let mut own = Operation::new(id, task, hash, tracker(), leased.scope, home, at);
+            own.state = OperationState::Confirmed;
+            own.receipt = Some(Receipt::new("held").unwrap());
+            fx.rig.put(Record::Operation(own.clone()));
+            let scope = ScopeId::mint(at, fx.rig.draw()).unwrap();
+            let elsewhere = CompartmentId::of(scope);
+            fx.rig
+                .put(Record::Scope(fx.rig.scope_record(scope, None, &[scope])));
+            let stranger = TaskId::mint(at, fx.rig.draw()).unwrap();
+            let apart = Task::new(stranger, Serves::Goal, scope, elsewhere, at);
+            fx.rig.put(Record::Task(apart));
+            let mut foreign = own;
+            (foreign.task, foreign.scope, foreign.compartment) = (stranger, scope, elsewhere);
+            // `request_effect` reads the row in the task's compartment, and the relay reads the peer's row.
+            let peer = peer_put(&fx.rig, Record::Operation(foreign.clone()));
+            fx.store.after_get(Key::Operation(id), peer);
+            let attempts = fx.store.commit_attempts().len();
+            let relayed = turn(fx.did(), RequestKind::RequestEffect);
+            assert_eq!(fx.store.ran().after_get, 1, "the peer's put ran");
+            assert_eq!(
+                (relayed.refused, relayed.dispatched),
+                (Some(KernelError::WrongTask), false)
+            );
+            assert_eq!(fx.reply(1), RunReply::Refused(RunRefusal::WrongTask));
+            assert_eq!(
+                fx.store.reads(&Key::Operation(id)),
+                2,
+                "the intent reads the operation once and the relay once"
+            );
+            assert_eq!(fx.rig.operation(id), foreign);
+            let before = snapshot(fx.rig.observer());
+            let stepped = turn(fx.did(), RequestKind::CommitStep);
+            assert_eq!(stepped.refused, Some(KernelError::WrongTask));
+            assert_eq!(fx.reply(2), RunReply::Refused(RunRefusal::WrongTask));
+            assert_eq!(
+                snapshot(fx.rig.observer()),
+                before,
+                "the refused step writes nothing"
+            );
+            assert_eq!(
+                fx.store.commit_attempts().len(),
+                attempts,
+                "neither request tries a commit"
+            );
+            assert_eq!(
+                *locked(&fx.blobs.puts),
+                Vec::<Vec<u8>>::new(),
+                "neither request puts a payload"
+            );
+            assert_eq!(fx.destination.calls(), vec![], "no lookup and no send");
+            assert_eq!(fx.rig.task(task).0.state, TaskState::Running);
+            assert_eq!(fx.stops(), 0, "both refusals keep the run");
         }
     }
 }
