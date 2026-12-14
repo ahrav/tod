@@ -1,7 +1,7 @@
-//! The intake spool keeps every source's deliveries in one SQLite file, `spool.db`, inside the spool's commentlint: allow(JUDGE)
-//! directory. `append` returns a delivery's position after the engine has synced the delivery's commit. The commentlint: allow(JUDGE)
-//! kernel reads and acknowledges the deliveries through the `Intake` port. Positions start above a base B, the commentlint: allow(JUDGE)
-//! creation time in milliseconds times 2^20, and the k-th append of a source takes B + k, up to B + 2^20. commentlint: allow(JUDGE)
+//! The intake spool keeps every source's deliveries in one SQLite file, `spool.db`, inside the spool's
+//! directory. `append` returns a delivery's position after the engine has synced the delivery's commit. The
+//! kernel reads and acknowledges the deliveries through the `Intake` port. Positions start above a base B, the
+//! creation time in milliseconds times 2^20, and the k-th append of a source takes B + k, up to B + 2^20.
 
 #![forbid(unsafe_code)]
 
@@ -81,10 +81,10 @@ const GROWTH: u64 = 8_192;
 const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
-/// A handle on one spool file. After an engine error other than a busy lock, after damage, after a failed read commentlint: allow(JUDGE)
-/// of the log's metadata or header and after an error of a commit, every call answers `Unavailable`, and the commentlint: allow(JUDGE)
-/// caller opens a new handle; after a busy lock or [`LOG_FULL`] the same handle goes on. Calls on one handle run one at a time: the busy timeout bounds each call's wait for the commentlint: allow(JUDGE)
-/// engine's lock and leaves out its wait for the handle, so each producer thread takes a handle of its own. commentlint: allow(JUDGE)
+/// A handle on one spool file. After an engine error other than a busy lock, after damage, after a failed read
+/// of the log's metadata or header and after an error of a commit, every call answers `Unavailable`, and the
+/// caller opens a new handle; after a busy lock or [`LOG_FULL`] the same handle goes on. Calls on one handle run one at a time: the busy timeout bounds each call's wait for the
+/// engine's lock and leaves out its wait for the handle, so each producer thread takes a handle of its own.
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
     base: i64,

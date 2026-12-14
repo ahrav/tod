@@ -399,6 +399,7 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::intake::{Batch, Intake};
@@ -407,21 +408,25 @@ mod tests {
     };
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
-        CompartmentId, FencingToken, Key, Position, ScopeId, SourceCursor, SourceId, TaskId,
-        Timestamp, WorkerId,
+        CompartmentId, ContentHash, FencingToken, IntakeFailure, Key, Position, ScopeId, Serves,
+        SourceCursor, SourceId, Task, TaskId, Timestamp, WorkerId,
     };
     use tod_core::verbs::{ChangeRequest, Lease};
 
-    use super::{Kernel, KernelError};
+    use super::{DenialKind, Kernel, KernelError};
 
-    struct Armed(PortError);
+    struct Armed {
+        error: PortError,
+        acks: AtomicUsize,
+    }
 
     impl Intake for Armed {
         fn read(&self, _: &SourceId, _: Position, _: usize) -> Result<Batch, PortError> {
-            Err(self.0.clone())
+            Err(self.error.clone())
         }
 
         fn ack(&self, _: &SourceId, _: Position) -> Result<(), PortError> {
+            self.acks.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -474,26 +479,37 @@ mod tests {
             let scope = ScopeId::mint(created, 3).expect("a time inside the 48-bit range");
             let compartment = CompartmentId::of(scope);
             let cursor = SourceCursor::new(source.clone(), 1_000, scope, compartment, created);
-            let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+            let put = Transaction::new().put(Record::SourceCursor(cursor.clone()), Expect::Absent);
             assert_eq!(ports.record_store().commit(put), Ok(()));
             ports.record_store().advance(7);
             let at = Timestamp::from_millis(5_007);
             let error = PortError::new(kind, detail);
             assert_eq!(error.detail(), detail, "the port's detail fits whole");
             let mut wired = ports.ports();
-            wired.intake = Arc::new(Armed(error.clone()));
+            let armed = Arc::new(Armed {
+                error: error.clone(),
+                acks: AtomicUsize::new(0),
+            });
+            wired.intake = armed.clone();
             let kernel = Kernel::new(wired, WorkerId::mint(at, 1).unwrap());
             assert_eq!(
                 kernel.intake(&source, 8),
                 Err(KernelError::SourceUnreadable)
             );
+            let acks = armed.acks.load(Ordering::SeqCst);
+            assert_eq!(acks, 0, "{kind:?}: a failed read acknowledges nothing");
             let row = ports
                 .record_store()
                 .get(&Key::SourceCursor(source))
                 .unwrap();
+            let version = row.as_ref().map(Versioned::version);
+            assert_eq!(version, Some(2), "{kind:?}: one put behind the fixture's");
             let Some(Record::SourceCursor(stored)) = row.map(Versioned::into_record) else {
                 panic!("the cursor stands");
             };
+            let mut failed = cursor;
+            failed.last_failure = Some(IntakeFailure::new(at, error.clone()));
+            assert_eq!(stored, failed, "{kind:?}: the stored failure alone changes");
             let failure = stored.last_failure.expect("a stored failure");
             assert_eq!(
                 (failure.reason().kind(), failure.reason().detail()),
@@ -511,7 +527,8 @@ mod tests {
         let kernel = kernel_over(&ports, at);
         let task = TaskId::mint(at, 2).expect("a time inside the 48-bit range");
         let lease = Lease::new(task, FencingToken::INITIAL, at);
-        let target = Key::Scope(ScopeId::mint(at, 3).expect("a time inside the 48-bit range"));
+        let scope = ScopeId::mint(at, 3).expect("a time inside the 48-bit range");
+        let target = Key::Scope(scope);
         let request = ChangeRequest::new(target.clone(), b"widen the scope".to_vec());
         assert_eq!(
             (&request.target, &request.payload[..]),
@@ -522,6 +539,41 @@ mod tests {
             Err(KernelError::NotFound(Key::Task(task)))
         );
         assert_store_empty(&ports);
+
+        let home = CompartmentId::of(scope);
+        let stored = Task::new(task, Serves::Goal, scope, home, at);
+        let store = ports.record_store();
+        let put = Transaction::new().put(Record::Task(stored), Expect::Absent);
+        assert_eq!(store.commit(put), Ok(()));
+        let lease = kernel.claim(task).expect("a stored pending task");
+        assert!(
+            store.now().is_ok_and(|now| now <= lease.expires_at),
+            "the claim's lease is live"
+        );
+        let held = || {
+            (
+                RecordKind::ALL.map(|kind| store.scan(kind)),
+                store.commits(),
+            )
+        };
+        let before = held();
+        let request = ChangeRequest::new(target, b"widen the scope".to_vec());
+        assert_eq!(
+            kernel.propose_change(&lease, request),
+            Err(KernelError::Denied(DenialKind::Oversight)),
+            "a stored task under a live lease meets the proposal's refusal"
+        );
+        assert_eq!(
+            held(),
+            before,
+            "the refusal leaves each row at its version and commits nothing"
+        );
+        let payload = ContentHash::of(b"widen the scope");
+        assert_eq!(
+            ports.ports().blob_store.get(home, &payload),
+            Ok(None),
+            "the refused payload is absent from the task's compartment"
+        );
     }
 
     #[test]

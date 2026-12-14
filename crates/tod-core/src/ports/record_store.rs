@@ -1389,8 +1389,7 @@ impl Mint {
     }
 }
 
-/// `touched` preserves the record key while changing `created_at` and, for a scope, its `name`, `aliases`,
-/// `purpose` and `state`.
+/// `touched` produces a changed record with the same key.
 fn touched(record: &Record) -> Record {
     let mut record = record.clone();
     if let Record::Scope(scope) = &mut record {
@@ -1403,6 +1402,17 @@ fn touched(record: &Record) -> Record {
         scope.state = match scope.state {
             ScopeState::Active => ScopeState::Archived,
             ScopeState::Archived => ScopeState::Active,
+        };
+        scope.paused_at = match scope.paused_at {
+            Some(_) => None,
+            None => Some(scope.created_at),
+        };
+    }
+    if let Record::SourceCursor(cursor) = &mut record {
+        cursor.pending_after_ms = cursor.pending_after_ms.wrapping_add(1);
+        cursor.pending_alert_at = match cursor.pending_alert_at {
+            Some(_) => None,
+            None => Some(cursor.created_at),
         };
     }
     let created_at = match &mut record {
@@ -6604,6 +6614,7 @@ mod tests {
         TaskKeepsItsFirst(Kept),
         TaskKeepsItsFactsBesideItsState,
         KeepsTheLow63BitsOf(Wide),
+        KeepsItsStored(Stood),
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6618,6 +6629,14 @@ mod tests {
     enum Wide {
         PausedAt,
         FailedAt,
+        PendingAfterMs,
+        PendingAlertAt,
+    }
+
+    /// `Stood` selects the field that `Fault::KeepsItsStored` copies from the held row.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stood {
+        PausedAt,
         PendingAfterMs,
         PendingAlertAt,
     }
@@ -7193,6 +7212,33 @@ mod tests {
                     Some(commit(
                         guards,
                         &puts.iter().map(cutting).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::KeepsItsStored(stood) => {
+                    let keeping = |put: &Put| {
+                        let mut put = put.clone();
+                        let old = held(&put.key()).map(Versioned::into_record);
+                        match (&mut put.record, old, stood) {
+                            (Record::Scope(scope), Some(Record::Scope(old)), Stood::PausedAt) => {
+                                scope.paused_at = old.paused_at;
+                            }
+                            (
+                                Record::SourceCursor(cursor),
+                                Some(Record::SourceCursor(old)),
+                                Stood::PendingAfterMs,
+                            ) => cursor.pending_after_ms = old.pending_after_ms,
+                            (
+                                Record::SourceCursor(cursor),
+                                Some(Record::SourceCursor(old)),
+                                Stood::PendingAlertAt,
+                            ) => cursor.pending_alert_at = old.pending_alert_at,
+                            _ => {}
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(keeping).collect::<Vec<_>>(),
                     ))
                 }
                 Fault::CursorScanInCommitOrder => {
@@ -8245,6 +8291,25 @@ mod tests {
     #[should_panic(expected = "pending_alert_at: Some(Timestamp(9223372036854775803))")]
     fn the_first_suite_catches_an_old_work_onset_cut_to_63_bits() {
         run_first_faulty(Fault::KeepsTheLow63BitsOf(Wide::PendingAlertAt));
+    }
+
+    /// Under `Fault::KeepsItsStored`, a put on a held key stores the selected field as the held row has it.
+    #[test]
+    #[should_panic(expected = "Scope stores the changed record at version 2")]
+    fn the_first_suite_catches_a_pause_time_kept_from_the_held_row() {
+        run_first_faulty(Fault::KeepsItsStored(Stood::PausedAt));
+    }
+
+    #[test]
+    #[should_panic(expected = "SourceCursor stores the changed record at version 2")]
+    fn the_first_suite_catches_an_old_work_threshold_kept_from_the_held_row() {
+        run_first_faulty(Fault::KeepsItsStored(Stood::PendingAfterMs));
+    }
+
+    #[test]
+    #[should_panic(expected = "SourceCursor stores the changed record at version 2")]
+    fn the_first_suite_catches_an_old_work_onset_kept_from_the_held_row() {
+        run_first_faulty(Fault::KeepsItsStored(Stood::PendingAlertAt));
     }
 
     #[test]

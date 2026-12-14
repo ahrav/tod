@@ -134,7 +134,19 @@ fn no_id_past_the_id_range() {
         let note = stale("ci", millis).note(scope, CompartmentId::of(scope), at(1));
         assert_eq!(note, None);
     }
-    assert!(stale("ci", LAST_MILLI).id().is_some());
+    let last = NoteId::mint(at(LAST_MILLI), 0).unwrap().to_bytes();
+    let alerts = [
+        stale("ci", LAST_MILLI),
+        old("ci", LAST_MILLI),
+        pause(ScopeId::STORE, LAST_MILLI, 0),
+    ];
+    for alert in alerts {
+        let id = alert.id();
+        let id = id.unwrap_or_else(|| panic!("{alert:?}: the last millisecond has an id"));
+        assert_eq!(id.to_bytes()[..6], last[..6], "{alert:?} carries its onset");
+        let note = alert.note(scope, CompartmentId::of(scope), at(1));
+        assert_eq!(note.map(|note| note.id), Some(id), "{alert:?}: its note");
+    }
 }
 
 #[test]
