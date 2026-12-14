@@ -46,9 +46,7 @@ pub const PAGE_BOUND: usize = TRANSACTION_BOUND;
 pub trait RecordStore: Send + Sync {
     /// The layout guarantees it can represent record versions from 1 through this inclusive bound. A wrapper
     /// can forward the underlying store's bound or guarantee a smaller range. Zero denotes an empty range.
-    fn max_version(&self) -> u64 {
-        0
-    }
+    fn max_version(&self) -> u64;
 
     /// Readings of `now` on one handle form a nondecreasing sequence.
     fn now(&self) -> Result<Timestamp, PortError>;
@@ -5866,6 +5864,10 @@ mod tests {
     }
 
     impl RecordStore for Scripted<'_> {
+        fn max_version(&self) -> u64 {
+            self.inner.max_version()
+        }
+
         fn now(&self) -> Result<Timestamp, PortError> {
             let call = self.calls.fetch_add(1, Ordering::Relaxed);
             let millis = if call < self.drop_at { 1_001 } else { 1_000 };
@@ -7273,6 +7275,10 @@ mod tests {
     }
 
     impl RecordStore for Faulty<'_> {
+        fn max_version(&self) -> u64 {
+            self.inner.max_version()
+        }
+
         fn now(&self) -> Result<Timestamp, PortError> {
             let now = self.inner.now()?;
             if !matches!(self.fault, Fault::LaggingClock | Fault::LaggingStoppedClock) {

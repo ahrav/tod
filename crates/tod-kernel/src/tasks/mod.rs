@@ -824,6 +824,9 @@ mod tests {
     }
 
     impl RecordStore for Stuck {
+        fn max_version(&self) -> u64 {
+            self.inner.max_version()
+        }
         fn now(&self) -> Result<Timestamp, PortError> {
             self.inner.now()
         }

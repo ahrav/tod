@@ -241,6 +241,10 @@ fn hook_for(hooks: &Mutex<Vec<(Key, Hook)>>, key: &Key) -> Option<Hook> {
 }
 
 impl RecordStore for Hooked {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         *locked(&self.clock_reads) += 1;
         self.inner.now()
@@ -373,6 +377,10 @@ impl NoScan {
 }
 
 impl RecordStore for NoScan {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.inner.now()
     }
