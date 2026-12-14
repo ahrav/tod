@@ -7,13 +7,13 @@
 
 use tod_core::ports::record_store::{CommitError, Record, RecordKind, RecordStore, Versioned};
 use tod_core::records::{
-    DestinationId, FencingToken, Key, OperationState, SourceId, Task, TaskId, TaskState, Timestamp,
-    WaitState, WorkerId,
+    DestinationId, EventStatus, FencingToken, Key, OperationState, SourceId, Task, TaskId,
+    TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::Lease;
 
 use crate::faults::FencedVerb;
-use crate::ports::{Call, Keys, Method, OperationPut, Outcome, Verb, WaitPut};
+use crate::ports::{Call, Completion, Keys, Method, OperationPut, Outcome, Verb, WaitPut};
 use crate::slot::Mark;
 use crate::world::World;
 
@@ -63,10 +63,23 @@ pub(crate) fn defines(
     };
     let defining = match verb {
         Verb::RegisterWait(id) => {
+            let consumes = |put: &Completion| {
+                let row = stored(&Key::Event(put.event));
+                let expected = put.expect.holds(row.as_ref().map(Versioned::version));
+                let pending = match row.as_ref().map(Versioned::record) {
+                    Some(Record::Event(held)) => {
+                        held.status == EventStatus::Pending
+                            && held.correlation_id == Some(*id)
+                            && held.task.is_none_or(|bound| bound == lease.task)
+                    }
+                    _ => false,
+                };
+                put.wait == *id && put.task == lease.task && expected && pending
+            };
             let creates = |put: &WaitPut| {
                 let state = match put.state {
                     WaitState::Open => true,
-                    WaitState::Completed => call.completions.contains(&(*id, lease.task)),
+                    WaitState::Completed => call.completions.iter().any(consumes),
                     WaitState::TimedOut | WaitState::Cancelled => false,
                 };
                 put.id == *id && put.task == lease.task && state && put.expect.holds(None)

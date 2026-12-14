@@ -43,16 +43,25 @@ The mark, the method and the put keys also fit an earlier commit inside the same
 the commit proposes. The port wrapper hands the engine, beside a commit's put keys, its guards
 (`ports::Call::fences` and `checks`), each put of an operation and of a wait with its key, its owner task, its
 proposed state and its `Expect` (`operations` and `waits`), and each event the commit puts as `Handled` under a
-correlation id and a task (`completions`). `witness::defines` reads the stored record and version of each key
-it needs and answers which verb's defining write the commit makes. A trigger fires only where one put is the
-defining write of the lease's task and the store would apply that put apart from the lease's fence: the put's
-`Expect` holds against the stored version, and every guard of the commit holds except the fence that carries
-the lease's task and token.
+correlation id and a task, with its key and its `Expect` (`completions`). `witness::defines` reads the stored
+record and version of each key it needs and answers which verb's defining write the commit makes. A trigger
+fires only where one put is the defining write of the lease's task and the store would apply that put apart
+from the lease's fence: the put's `Expect` holds against the stored version, and every guard of the commit
+holds except the fence that carries the lease's task and token.
 
 - `request_effect`: a put of an operation of the lease's task at the marked destination, proposed `Intended`,
   where the store holds no such operation or holds it `Intended`.
-- `register_wait`: a put of the marked wait, owned by the lease's task, proposed `Open`, or `Completed` with its
-  completion event put beside it in the same commit, where the store holds no such wait.
+- `register_wait`: a put of the marked wait, owned by the lease's task, where the store holds no such wait,
+  proposed `Open`, or proposed `Completed` beside a put that consumes the wait's stored completion. That put
+  proposes an event as `Handled` under the wait's correlation id and the lease's task. The store holds the
+  event under the put's key as `Pending` with the wait's correlation id, unbound or bound to the lease's task,
+  at the version the put expects. A `Completed` creation beside an event the store does not hold, beside an
+  event stored bound to another task, beside a stored event that is no pending completion of the marked wait,
+  or beside its completion at another version than the put expects defines nothing: the episode stays unfired
+  and no row counts. The kernel's completing registration reads the completion and puts it at the version it
+  read, so it is the defining write. A `Handled` event beside the wait is no evidence alone: a commit that
+  consumes no pending completion makes no registration the kernel makes, and taking it would spend the episode
+  and count `row13.register_wait` for it.
 - `dispatch`: a put of the marked operation, with the lease's task as its stored and its proposed owner, stored
   `Intended` and proposed `Dispatched`.
 
@@ -60,15 +69,18 @@ No trigger requires a fence, so a defining write that carries none still meets t
 the lease's task that carries the lease's fence ahead of `Fenced` still counts once.
 
 A trigger decides ahead of the commit, so it knows a doom only where it reads it. It reads the defining put's
-expectation and every guard other than the lease's own fence: a check of any key, a fence of another task, and
-a fence of the leased task under another token. It reads the expectation of no other put, and it does not judge
-whether the transaction is valid. A doom that lies in another put therefore fires the episode, and the store
-then answers the fence first, so row 13 counts behind a commit that the store would have refused on that put.
-The reference kernel's defining commits carry two such puts: `request_effect` puts the task under the version
-it read, and a registration that completes its wait puts the completion event under the version it read. The
-runs of this decision reached no schedule that changes either record between the kernel's read and its commit
-and leaves the lease's token stored; none was searched for beyond them. An invalid transaction is answered
-`Invalid` ahead of every guard, so it spends the episode and earns no count.
+expectation, the put of the completion event beside a wait proposed `Completed`, and every guard other than the
+lease's own fence: a check of any key, a fence of another task, and a fence of the leased task under another
+token. It reads the expectation of no other put, and it does not judge whether the transaction is valid. A doom
+that lies in another put therefore fires the episode, and the store then answers the fence first, so row 13
+counts behind a commit that the store would have refused on that put. The reference kernel's defining commits
+carry one such put: `request_effect` puts the task under the version it read. The runs of this decision reached
+no schedule that changes the task between the kernel's read and its commit and leaves the lease's token stored;
+none was searched for beyond them. A registration that completes its wait puts the completion event under the
+version it read, and the trigger reads that put: where the stored event moved between the kernel's read and its
+commit, the commit defines nothing, the store answers `Conflict` on the event, and the kernel's next attempt
+proposes the registration from fresh reads. An invalid transaction is answered `Invalid` ahead of every guard,
+so it spends the episode and earns no count.
 
 Two limits stand. A fenced put of the lease's task's own stored intent, unchanged, inside a `request_effect`
 mark ahead of the kernel's call still takes the episode and counts `row13.request_effect`: the reference
@@ -116,7 +128,18 @@ episode unfired, or the watch or the entry the row names unarmed; the row's coun
 and the kernel's own commit fires the episode and counts once. The kernel's own commit follows the forged one
 in the same run, or, where the forged commit stands in its place, in a second run of the scenario without it.
 A forged creation that the store would apply carries a second put that the store refuses, which `defines` does
-not read, so every forged commit leaves the run's records as the kernel's own run has them.
+not read, so every forged commit leaves the run's records as the kernel's own run has them. A row of a forged
+registration also asserts that the run passes, that the store answered the forged commit as the row states (a
+`Conflict` on the second put, on the wait or on the event, or `Fenced`), and that the kernel's registration
+behind it proposed the wait in one commit: `Completed` beside one completion where the wait's completion had
+arrived, else `Open`. No kernel verb stores a pending completion bound to another task while its wait is
+absent, so the row of that event sets the binding through the host's store ahead of the forged commit and
+clears it behind that commit, which leaves the event two versions above the one the kernel's own run stores.
+A store that holds a `Handled` event of an absent wait breaks I3.a at the next snapshot, so the table runs no
+row over one. The case `a_completed_creation_defines_where_its_event_put_consumes_the_stored_pending_completion`
+judges `witness::defines` alone over each field the `Completed` arm reads: a stored event that is absent,
+`Handled`, of another wait or of none, bound to another task, or at another version than the put expects, and
+a put under another wait's correlation id or bound to another task.
 
 | Row | What the forged commit differs in |
 |---|---|
@@ -132,6 +155,10 @@ not read, so every forged commit leaves the run's records as the kernel's own ru
 | an `Intended` reset over a stored `Dispatched` operation | the `request_effect` trigger reads the stored state |
 | a creation of the marked wait whose own expectation the store does not hold | a trigger reads the defining put's `Expect` |
 | a creation of the marked wait as `Completed` with no completion event beside it | the `register_wait` trigger reads the completion |
+| a creation of the marked wait as `Completed` beside a `Handled` event the store does not hold | the `register_wait` trigger reads the stored event under the put's key |
+| a creation of the marked wait as `Completed` beside its completion, stored bound to another task | the `register_wait` trigger reads the stored event's task |
+| a creation of the marked wait as `Completed` beside the task's own event, stored `Pending` with no correlation id | the `register_wait` trigger reads the stored event's correlation id |
+| a creation of the marked wait as `Completed` beside its completion under the version above the stored one | the `register_wait` trigger reads the event put's `Expect` |
 | a claim that raises the token and keeps the crashed first holder | a grant names the claiming worker; `taken_over` of row 9 |
 | a step that restates an intent the store already holds | row 2 credits a destination the task held no operation at |
 | a request whose operation another task of the same finding stored inside the request | a trigger reads the defining put's `Expect`; the reference kernel's own schedule |
