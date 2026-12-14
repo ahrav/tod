@@ -1,5 +1,5 @@
 use super::{Check, Concern, RecordDiff, Snapshot, Tally};
-use crate::ports::record_store::Record;
+use crate::ports::record_store::{Record, Versioned};
 use crate::records::{
     FencingToken, Key, Operation, OperationState, Serves, Task, TaskId, TaskState, WaitState,
 };
@@ -107,8 +107,12 @@ fn handed_over(before: &Snapshot, after: &Snapshot, from: &Operation, to: &Opera
 
 /// I6.c and I6.d check that `before` stores `task` with the caller's `token`. A token mismatch reports
 /// `I6.c, I6.d` alone; with a matching token, a `Cancelled` task reports I6.h. The delivery exemption applies
-/// when exactly one record changes: an operation of `task` that moves from `Dispatched` or `Unknown` with no
-/// receipt to `Confirmed`, `Failed` or `Unknown`, with every field other than its state and receipt unchanged.
+/// when `diff` contains exactly one operation key and each remaining key identifies a new trace entry that
+/// names the operation: `before` lacks the key, and `after` holds the entry with the operation's task as its
+/// `task` and the operation's key among its `inputs`. The operation belongs to `task` and moves from
+/// `Dispatched` or `Unknown` with no receipt to `Confirmed`, `Failed` or `Unknown`, with every field other than
+/// its state and receipt unchanged.
+/// `diff` is `RecordDiff::between(before, after)`.
 /// The later operation holds a receipt exactly where its state is `Confirmed`. The exemption also asks the
 /// destination's evidence in `before`: its log holds a send of the operation's id, for `Confirmed` it holds
 /// the operation's write with the later receipt, and for `Failed` it holds no write of the operation. This
@@ -136,17 +140,30 @@ fn answers_a_delivery(
     task: TaskId,
 ) -> bool {
     use OperationState::{Confirmed, Dispatched, Failed, Unknown};
-    let [Key::Operation(id)] = diff.keys() else {
+    let (entries, others): (Vec<&Key>, Vec<&Key>) = diff
+        .keys()
+        .iter()
+        .partition(|key| matches!(key, Key::TraceEntry(_)));
+    let [operation @ Key::Operation(id)] = others[..] else {
         return false;
     };
     let (Some(earlier), Some(later)) = (before.operation(*id), after.operation(*id)) else {
         return false;
+    };
+    let own_new_entry = |key: &Key| match after.records().get(key).map(Versioned::record) {
+        Some(Record::TraceEntry(entry)) => {
+            !before.records().contains_key(key)
+                && entry.task == earlier.task
+                && entry.inputs.contains(operation)
+        }
+        _ => false,
     };
     let mut answered = earlier.clone();
     (answered.state, answered.receipt) = (later.state, later.receipt.clone());
     let log = before.destinations().get(&earlier.destination);
     let kept = before.held_write(earlier).map(|write| &write.receipt);
     earlier.task == task
+        && entries.into_iter().all(own_new_entry)
         && log.is_some_and(|log| log.sends.contains(id))
         && (later.state == Unknown || kept == later.receipt.as_ref())
         && matches!(earlier.state, Dispatched | Unknown)
@@ -166,9 +183,11 @@ mod tests {
     };
     use super::super::{Concern, Snapshot, Tally};
     use super::{i2_a, i3_c, i3_d, i6_c, i6_h};
+    use crate::ports::record_store::Record;
     use crate::records::{
-        CompartmentId, ContentHash, EventStatus, Key, OperationId, OperationState, ScopeId, Serves,
-        SubjectId, Task, TaskState, WaitState, WorkerId,
+        CompartmentId, ContentHash, Cost, EventStatus, Key, OperationId, OperationState,
+        PayloadRef, RunId, ScopeId, Serves, SubjectId, Task, TaskState, TraceEntry, TraceId,
+        TraceKind, WaitState, WorkerId,
     };
 
     fn history() -> Vec<Fixture> {
@@ -1143,6 +1162,86 @@ mod tests {
             let tally = i6_c(&before, &later.snapshot(), task_id(task), token(held));
             assert!(tally.is_clean(), "case {case}: {tally:?}");
             assert_eq!(tally.premise_count("i6_c"), 0, "case {case}");
+        }
+    }
+
+    fn entry(n: u128, task: u128, names: &[OperationId]) -> Record {
+        let scope = ScopeId::mint(at(1), 1).expect("a millisecond inside the id range");
+        let mut entry = TraceEntry::new(
+            TraceId::mint(at(1), n).expect("a millisecond inside the id range"),
+            task_id(task),
+            RunId::mint(at(1), 1).expect("a millisecond inside the id range"),
+            TraceKind::new("receipt").expect("a valid label"),
+            PayloadRef::Stored(ContentHash::of(b"trace")),
+            Cost::from_billionths(0),
+            scope,
+            CompartmentId::of(scope),
+            at(1),
+        );
+        entry.inputs = names.iter().copied().map(Key::Operation).collect();
+        Record::TraceEntry(entry)
+    }
+
+    type Edit<'a> = dyn Fn(&mut Fixture, &mut Fixture) + 'a;
+
+    fn late_outcome(change: &Edit<'_>) -> Tally {
+        let states = history();
+        let (mut before, mut after) = (states[3].clone(), states[4].clone());
+        change(&mut before, &mut after);
+        i6_c(&before.snapshot(), &after.snapshot(), task_id(2), token(1))
+    }
+
+    #[test]
+    fn a_late_outcome_beside_new_entries_of_its_task_that_name_it_is_exempt_from_i6_c() {
+        let (tracker, mail) = (operation_id(2, TRACKER), operation_id(1, MAIL));
+        let tally = late_outcome(&|_, after| {
+            after.put(entry(1, 2, &[tracker]));
+            after.put(entry(2, 2, &[mail, tracker]));
+        });
+        assert!(tally.is_clean(), "{tally:?}");
+        assert_eq!(tally.premise_count("i6_c"), 0);
+    }
+
+    #[test]
+    fn a_late_outcome_beside_any_other_change_is_judged_by_i6_c() {
+        let (tracker, mail) = (operation_id(2, TRACKER), operation_id(1, MAIL));
+        let lease = Concern::Key(Key::Task(task_id(2)));
+        let changes: [(&str, &Edit<'_>); 7] = [
+            ("its entry put again", &|before, after| {
+                before.put(entry(1, 2, &[tracker]));
+                after.put(entry(1, 2, &[tracker]));
+                after.put(entry(1, 2, &[tracker]));
+            }),
+            ("another task's entry", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.put(entry(2, 1, &[tracker]));
+            }),
+            ("an entry that names none", &|_, after| {
+                after.put(entry(1, 2, &[]));
+            }),
+            ("its entry dropped", &|before, _| {
+                before.put(entry(1, 2, &[tracker]));
+            }),
+            ("an entry of another operation", &|_, after| {
+                after.put(entry(1, 2, &[mail]));
+                after.put(entry(2, 2, &[tracker]));
+            }),
+            ("its entry beside a wait", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.edit_wait(3, |_| {});
+            }),
+            ("its entry beside a second outcome", &|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                confirm(after, 1, MAIL);
+            }),
+        ];
+        for (case, change) in changes {
+            let tally = late_outcome(change);
+            let found = tally.violations.iter();
+            let found = found.map(|found| (found.function, found.clause, &found.concern));
+            let expected = [("i6_c", "I6.c, I6.d", &lease)];
+            assert_eq!(found.collect::<Vec<_>>(), expected, "{case}");
+            assert_eq!(tally.premise_count("i6_c"), 1, "{case}");
         }
     }
 
