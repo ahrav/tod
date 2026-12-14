@@ -58,7 +58,7 @@ mod plan {
     use tod_sim::faults::COHORTS;
     use tod_sim::plan_tasks::{Closing, RowPlan, Shape, TaskPlan, delivery, destination};
     use tod_sim::report::{Oracle, Word};
-    use tod_sim::roles::tasks::witness;
+    use tod_sim::roles::tasks::{KIND_RECEIPT_VERB, witness};
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
     use tod_sim::seed::cohort;
 
@@ -235,6 +235,13 @@ mod plan {
             assert!(
                 count(witness::ROW_3_SUCCESSOR) <= count(witness::ROW_3_AGAIN),
                 "seed {seed}: a successor's credit beside no repeated request"
+            );
+            let records = report.trace.records().iter();
+            let receipts = records.filter(|d| (d.kind, d.value) == (KIND_RECEIPT_VERB, 0));
+            let receipts = u64::try_from(receipts.count()).expect("a count fits in u64");
+            assert!(
+                count(witness::RECEIPT_AGAIN) <= receipts,
+                "seed {seed}: a repeated receipt beside no record_receipt draw"
             );
             let other = if cohort(seed) % 2 == 1 {
                 witness::ROW_4_RECONCILE
