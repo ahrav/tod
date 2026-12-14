@@ -44,21 +44,9 @@ impl Kernel {
         Ok(self.write_entry(context, TraceLabel::Request.kind(), payload)?)
     }
 
-    /// `record_model_request` at `id`: the same checks before any write, then the manifest's blob and the entry
-    /// committed under absent at `id`.
-    pub(crate) fn record_request_at(
-        &self,
-        id: TraceId,
-        context: &TraceContext,
-        manifest: &Manifest,
-    ) -> Result<Written, TraceError> {
-        let bytes = self.checked_manifest(context, manifest)?;
-        self.write_entry_at(id, context, TraceLabel::Request.kind(), &bytes, &[])
-    }
-
     /// The manifest's bytes, after every part reads in the context's compartment and the parts' summed length
     /// equals `total_len`.
-    fn checked_manifest(
+    pub(crate) fn checked_manifest(
         &self,
         context: &TraceContext,
         manifest: &Manifest,
@@ -161,7 +149,8 @@ impl Kernel {
         let payload_ref = self.payload_ref(context, payload)?;
         let id = TraceId::mint(self.ports.clock.now(), self.ports.entropy.next_u128())
             .ok_or(TraceError::IdUnavailable)?;
-        let put = self.entry_put(id, context, kind, payload_ref)?;
+        let entry = self.entry(id, context, kind, payload_ref)?;
+        let put = Transaction::new().put(entry, Expect::Absent);
         self.ports
             .record_store
             .commit(put)
@@ -180,18 +169,30 @@ impl Kernel {
         bytes: &[u8],
         absent: &[TraceId],
     ) -> Result<Written, TraceError> {
+        self.write_guarded_entry(id, context, kind, bytes, Transaction::new(), absent)
+    }
+
+    pub(crate) fn write_guarded_entry(
+        &self,
+        id: TraceId,
+        context: &TraceContext,
+        kind: TraceKind,
+        bytes: &[u8],
+        guards: Transaction,
+        absent: &[TraceId],
+    ) -> Result<Written, TraceError> {
         let payload_ref =
             PayloadRef::Stored(self.ports.blob_store.put(context.compartment, bytes)?);
-        let put = absent.iter().fold(
-            self.entry_put(id, context, kind, payload_ref)?,
-            |put, &guard| put.check(Key::TraceEntry(guard), Expect::Absent),
-        );
+        let entry = self.entry(id, context, kind, payload_ref)?;
+        let put = absent
+            .iter()
+            .fold(guards.put(entry, Expect::Absent), |put, &id| {
+                put.check(Key::TraceEntry(id), Expect::Absent)
+            });
         match self.ports.record_store.commit(put) {
             Ok(()) => Ok(Written::New),
             Err(CommitError::Conflict(key)) if key == Key::TraceEntry(id) => Ok(Written::Taken),
-            Err(CommitError::Conflict(Key::TraceEntry(guard))) if absent.contains(&guard) => {
-                Ok(Written::Guarded)
-            }
+            Err(CommitError::Conflict(_) | CommitError::Fenced(_)) => Ok(Written::Guarded),
             Err(error) => Err(commit_refusal(error)),
         }
     }
@@ -209,14 +210,13 @@ impl Kernel {
         })
     }
 
-    /// The put of the entry at `id` under `Expect::Absent`, its `created_at` from the record store's clock.
-    fn entry_put(
+    fn entry(
         &self,
         id: TraceId,
         context: &TraceContext,
         kind: TraceKind,
         payload_ref: PayloadRef,
-    ) -> Result<Transaction, TraceError> {
+    ) -> Result<Record, TraceError> {
         let mut entry = TraceEntry::new(
             id,
             context.task,
@@ -232,12 +232,11 @@ impl Kernel {
         entry
             .instruction_version
             .clone_from(&context.instruction_version);
-        Ok(Transaction::new().put(Record::TraceEntry(entry), Expect::Absent))
+        Ok(Record::TraceEntry(entry))
     }
 }
 
-/// What a write at a given id did: committed the entry, met the entry's key already taken, or met an entry
-/// it checked for absence standing.
+/// A write at a given id committed, found the id taken, or failed a transaction guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Written {
     New,

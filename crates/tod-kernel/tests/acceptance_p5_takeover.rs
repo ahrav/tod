@@ -7,7 +7,8 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::compute::LiveInstance;
 use tod_core::ports::model_access::{
-    AnswerShape, ModelAccess, ModelError, ModelFault, ModelRecovery, StopReason,
+    AnswerShape, ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRecovery, ModelRequest,
+    StopReason,
 };
 use tod_core::ports::record_store::{
     CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
@@ -41,6 +42,7 @@ const ROOMY: u64 = 1 << 50;
 
 struct World {
     rig: Rig,
+    model: Arc<dyn ModelAccess>,
 }
 
 /// One worker over a hooked handle of the rig's records, with its own scripted runner and a put log in front
@@ -54,7 +56,11 @@ struct Hand {
 
 impl World {
     fn new() -> Self {
-        Self { rig: Rig::new() }
+        let rig = Rig::new();
+        Self {
+            model: rig.ports.model_access().clone(),
+            rig,
+        }
     }
 
     fn hand(
@@ -67,6 +73,7 @@ impl World {
         let own = self.rig.ports.worker();
         own.clock().set(self.rig.observer().now().unwrap());
         let mut ports = own.ports();
+        ports.model_access = self.model.clone();
         ports.record_store = wrap(store.clone());
         let puts = Arc::new(PutLog {
             inner: ports.blob_store.clone(),
@@ -141,6 +148,7 @@ impl World {
 
     fn second(&self) -> (Kernel, Arc<NoScan>, Arc<PutLog>) {
         let (mut ports, store) = self.rig.worker_ports();
+        ports.destination = self.rig.destination.sharing("worker", vec![]);
         let puts = Arc::new(PutLog {
             inner: ports.blob_store.clone(),
             puts: Mutex::new(Vec::new()),
@@ -1166,6 +1174,259 @@ fn stored_len(record: &Record) -> usize {
 mod acceptance {
     mod p5 {
         use super::super::*;
+
+        fn model_hand(world: &World, max_output: u32) -> (Hand, TaskId) {
+            let seed = tod_seed();
+            let mut policy = policy(&mut Stream::new(seed, "model_authority"));
+            policy.max_output = max_output;
+            world.set_cap(ROOMY);
+            let task = world.task("model-authority");
+            let mut hand = world.hand(64, Some(&policy), |store| store);
+            hand.play(seed, |_| {
+                Role::once(vec![Step::Ask(RunRequest::ModelCall(b"turn".to_vec()))])
+            });
+            hand.start();
+            (hand, task)
+        }
+
+        fn handoff(world: &World, task: TaskId) -> impl FnOnce() + Send + 'static {
+            let (second, _, _) = world.second();
+            let observer = world.rig.worker_store();
+            let next = Timestamp::from_millis(world.expiry(task) + 1);
+            move || {
+                observer.set(next);
+                second.claim(task).unwrap();
+            }
+        }
+
+        #[test]
+        fn model_authority_takeover_before_send() {
+            for (stage, label) in [None, Some(TraceLabel::Input), Some(TraceLabel::Request)]
+                .into_iter()
+                .enumerate()
+            {
+                let world = World::new();
+                let (mut hand, task) = model_hand(&world, 16);
+                let mut replace = Some(handoff(&world, task));
+                hand.store.record_commits(move |tx| {
+                    if tx.puts().iter().any(|put| match put.record() {
+                        Record::Spend(row) => label.is_none() && !row.holds.is_empty(),
+                        Record::TraceEntry(entry) => {
+                            label.is_some_and(|label| entry.kind == label.kind())
+                        }
+                        _ => false,
+                    }) {
+                        replace.take().unwrap()();
+                    }
+                });
+                assert_eq!(
+                    hand.did(),
+                    PassKind::Ended(EndCause::LeaseLost),
+                    "stage {stage}"
+                );
+                assert!(world.rig.ports.model_access().calls().is_empty());
+                assert_eq!(hand.reply(1), None);
+                assert_eq!(
+                    payloads(&world, task, TraceLabel::Input).len(),
+                    usize::from(stage >= 1)
+                );
+                assert_eq!(
+                    payloads(&world, task, TraceLabel::Request).len(),
+                    usize::from(stage >= 2)
+                );
+                let spend = world.spend().unwrap();
+                assert!(spend.holds.is_empty());
+                assert_eq!(spend.settled.billionths(), 0);
+            }
+        }
+
+        #[test]
+        fn model_authority_changes_during_call() {
+            for takeover in [false, true] {
+                let world = World::new();
+                let (mut hand, task) = model_hand(&world, 16);
+                let change: Hook = if takeover {
+                    Box::new(handoff(&world, task))
+                } else {
+                    let scope = world.rig.scope_record(world.rig.scope, None, &[]);
+                    Box::new(peer_put(&world.rig, Record::Scope(scope)))
+                };
+                let once = Mutex::new(Some(change));
+                world
+                    .rig
+                    .ports
+                    .model_access()
+                    .on_call(Box::new(move || locked(&once).take().unwrap()()));
+                let did = hand.did();
+                let calls = world.rig.ports.model_access().calls();
+                let [sent] = calls.as_slice() else {
+                    panic!("expected one admitted call")
+                };
+                let outputs = payloads(&world, task, TraceLabel::Output);
+                let [out] = outputs.as_slice() else {
+                    panic!("expected one durable answer")
+                };
+                let spend = world.spend().unwrap();
+                assert!(spend.holds.is_empty());
+                use tod_core::ports::model_access::InMemoryModelAccess as Model;
+                assert_eq!(
+                    spend.settled.billionths(),
+                    sent.prompt.len() as u64 * Model::PRICE_IN
+                        + out.len() as u64 * Model::PRICE_OUT
+                );
+                if takeover {
+                    assert_eq!(did, PassKind::Ended(EndCause::LeaseLost));
+                    assert_eq!(hand.reply(1), None);
+                } else {
+                    assert_eq!(
+                        turn(did, RequestKind::ModelCall).refused,
+                        Some(KernelError::Denied(DenialKind::Read))
+                    );
+                    assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+                }
+            }
+        }
+
+        #[test]
+        fn model_authority_budget_edit_preserves_reply_grant() {
+            let world = World::new();
+            let (mut hand, task) = model_hand(&world, 16);
+            let mut scope = world
+                .rig
+                .scope_record(world.rig.scope, None, &[world.rig.scope]);
+            scope.budget = Budget::capped_at(Cost::from_billionths(ROOMY - 1));
+            let edit = Mutex::new(Some(peer_put(&world.rig, Record::Scope(scope))));
+            world
+                .rig
+                .ports
+                .model_access()
+                .on_call(Box::new(move || locked(&edit).take().unwrap()()));
+            assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+            assert_eq!(
+                hand.answered(1),
+                RunReply::Model(payloads(&world, task, TraceLabel::Output).pop().unwrap())
+            );
+        }
+
+        #[test]
+        fn model_authority_revoked_at_final_observation() {
+            for outgoing in [true, false] {
+                let world = World::new();
+                let (mut hand, task) = model_hand(&world, 16);
+                let id = world.rig.scope;
+                let scope = world.rig.scope_record(id, None, &[]);
+                let revoke = Arc::new(Mutex::new(Some(peer_put(&world.rig, Record::Scope(scope)))));
+                let change = move || {
+                    if let Some(edit) = locked(&revoke).take() {
+                        edit();
+                    }
+                };
+                let store = Arc::downgrade(&hand.store);
+                hand.store.record_commits(move |tx| {
+                    if tx.puts().iter().any(|p| match p.record() {
+                        Record::TraceEntry(entry) => {
+                            outgoing && entry.kind == TraceLabel::Request.kind()
+                        }
+                        Record::Spend(row) => !outgoing && row.holds.is_empty(),
+                        _ => false,
+                    }) {
+                        let store = store.upgrade().unwrap();
+                        store.after_get(Key::Scope(id), change.clone());
+                        store.before_commit(change.clone());
+                    }
+                });
+                let did = turn(hand.did(), RequestKind::ModelCall);
+                let (error, reply) = if outgoing {
+                    (KernelError::Contended, RunRefusal::Busy)
+                } else {
+                    (KernelError::Denied(DenialKind::Read), RunRefusal::Denied)
+                };
+                assert_eq!(did.refused, Some(error));
+                assert_eq!(hand.answered(1), RunReply::Refused(reply));
+                let sent = usize::from(!outgoing);
+                assert_eq!(world.rig.ports.model_access().calls().len(), sent);
+                assert_eq!(payloads(&world, task, TraceLabel::Output).len(), sent);
+                assert!(world.spend().unwrap().holds.is_empty());
+            }
+        }
+
+        #[test]
+        fn model_authority_checks_whole_scope_chain() {
+            use tod_core::ports::record_store::TRANSACTION_BOUND;
+
+            for extra in [0, 1] {
+                let world = World::new();
+                let (mut hand, _) = model_hand(&world, 16);
+                let rig = &world.rig;
+                let mut parent = None;
+                for _ in 0..TRANSACTION_BOUND - 3 + extra {
+                    let id = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+                    rig.put(Record::Scope(rig.scope_record(id, parent, &[rig.scope])));
+                    parent = Some(id);
+                }
+                let mut leaf = rig.scope_record(rig.scope, parent, &[rig.scope]);
+                leaf.budget = Budget::capped_at(Cost::from_billionths(ROOMY));
+                rig.put(Record::Scope(leaf));
+                let result = turn(hand.did(), RequestKind::ModelCall);
+                assert_eq!(
+                    result.refused,
+                    (extra == 1).then_some(KernelError::TooLarge)
+                );
+                assert_eq!(
+                    rig.ports.model_access().calls().len(),
+                    usize::from(extra == 0)
+                );
+            }
+        }
+
+        struct FullAnswer(Arc<dyn ModelAccess>);
+
+        impl ModelAccess for FullAnswer {
+            fn submit(
+                &self,
+                id: CorrelationId,
+                request: &[u8],
+            ) -> Result<tod_core::ports::model_access::Submitted, PortError> {
+                self.0.submit(id, request)
+            }
+            fn quote(&self, model: &ModelVersion, len: u64, max: u32) -> Cost {
+                self.0.quote(model, len, max)
+            }
+            fn call(
+                &self,
+                id: CorrelationId,
+                request: &ModelRequest<'_>,
+            ) -> Result<ModelAnswer, ModelError> {
+                let mut answer = self.0.call(id, request)?;
+                answer.output.resize(request.max_output as usize, 42);
+                answer.usage.output = u64::from(request.max_output);
+                Ok(answer)
+            }
+        }
+
+        #[test]
+        fn model_authority_reply_fits_encoded_frame() {
+            for extra in [0, 1] {
+                let mut world = World::new();
+                world.model = Arc::new(FullAnswer(world.model.clone()));
+                let len = MAX_FRAME_BODY_LEN - 4 + extra;
+                let (mut hand, task) = model_hand(&world, len.try_into().unwrap());
+                turn(hand.did(), RequestKind::ModelCall);
+                let outputs = payloads(&world, task, TraceLabel::Output);
+                assert_eq!(outputs[0].len(), len);
+                assert!(world.spend().unwrap().holds.is_empty());
+                if extra == 0 {
+                    assert!(
+                        matches!(hand.answered(1), RunReply::Model(bytes) if bytes == outputs[0])
+                    );
+                } else {
+                    assert!(matches!(
+                        hand.answered(1),
+                        RunReply::Refused(RunRefusal::Invalid)
+                    ));
+                }
+            }
+        }
 
         /// The relay sums the stored bodies of the context's task, operations and waits against the frame
         /// bound. The case stores settled waits until that sum equals the bound, and the context is replied;

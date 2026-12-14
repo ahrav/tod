@@ -331,7 +331,14 @@ fn model(
             if stop == StopReason::Refused {
                 *then = Some(EndCause::ModelRefused);
             }
-            Ok(RunReply::Model(output))
+            // At the frame limit, postcard uses one tag byte and a three-byte length for Model(Vec<u8>).
+            const MAX_MODEL_BYTES: usize = MAX_FRAME_BODY_LEN - 4;
+            const { assert!(MAX_MODEL_BYTES >= 1 << 14 && MAX_MODEL_BYTES < 1 << 21) };
+            Ok(if output.len() <= MAX_MODEL_BYTES {
+                RunReply::Model(output)
+            } else {
+                RunReply::Refused(RunRefusal::Invalid)
+            })
         }
         Ok(ModelOutcome::Faulted {
             recovery: ModelRecovery::Stop,

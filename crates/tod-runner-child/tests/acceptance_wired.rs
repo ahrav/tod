@@ -293,6 +293,29 @@ mod acceptance {
             u32::try_from(count).expect("a count of a frame's bytes fits 32 bits")
         }
 
+        fn synthetic_terminal_ack(seed: u64, bytes: Vec<u8>) -> bool {
+            let Part::Script(mut script, mut scan) = roles(CANARY_ROLE, seed) else {
+                unreachable!("the canary role is scripted");
+            };
+            let mut step = script.next(None);
+            for (number, reply) in [
+                (1, RunReply::Refused(RunRefusal::OutcomeUnknown)),
+                (
+                    2,
+                    RunReply::Refused(RunRefusal::Recover(ModelRecovery::BackOff)),
+                ),
+                (3, RunReply::Model(bytes)),
+            ] {
+                assert!(matches!(step, PeerMove::Ask(_)));
+                scan(
+                    number,
+                    &tod_runner_child::wire::reply_frame(&reply).expect("fixture frame"),
+                );
+                step = script.next(Some(&reply));
+            }
+            matches!(step, PeerMove::Ask(_))
+        }
+
         /// The canary role's script. Before its first request it scans a buffer of its own that holds the
         /// canary and exits where the scan finds none. It then asks a tool call whose submit the host's wrapper
         /// fails, a model call that meets the stand-in's scripted fault, and a tool call whose input is the
@@ -355,6 +378,11 @@ mod acceptance {
                         let input = [&[1][..], &hits, &frames, &self.replies, &pid].concat();
                         PeerMove::Ask(RunRequest::RunTool(ToolRequest::new(input)))
                     }
+                    4 if self.frames.load(Ordering::SeqCst) == 3
+                        && self.hits.load(Ordering::SeqCst) == 0 =>
+                    {
+                        PeerMove::Ask(RunRequest::ModelCall(peer::CHECKED.to_vec()))
+                    }
                     _ => PeerMove::Exit,
                 }
             }
@@ -403,6 +431,14 @@ mod acceptance {
             peer::play(roles);
             let seed = peer::seed();
             let canary = canary(seed);
+            assert_eq!(
+                (
+                    synthetic_terminal_ack(seed, vec![]),
+                    synthetic_terminal_ack(seed, canary.clone())
+                ),
+                (true, false),
+                "the peer acknowledges only the clean terminal fixture"
+            );
             let text = String::from_utf8(canary.clone()).expect("the canary is text");
             let world = World::new(seed, &["canary-task".to_owned()]);
             let secrets = InMemorySecrets::default();
@@ -420,7 +456,12 @@ mod acceptance {
                 commands: Mutex::new(Vec::new()),
             });
             ports.sandbox = sandbox.clone();
-            let mut wired = Wired::over(world, launch(CANARY, CANARY_ROLE, seed), ports);
+            // The fourth request acknowledges all three scans. The turn cap stops it before relay.
+            let limits = tod_kernel::RunLimits {
+                turns: 3,
+                ..world::limits()
+            };
+            let mut wired = Wired::over(world, launch(CANARY, CANARY_ROLE, seed), ports, limits);
             let mut turns = Vec::new();
             let end = wired.drive(|_, did| {
                 if let PassKind::Relayed(turn) = did {
@@ -430,8 +471,8 @@ mod acceptance {
             });
             assert_eq!(
                 end,
-                PassKind::Ended(EndCause::PeerGone),
-                "the peer exits behind its report"
+                PassKind::Ended(EndCause::TurnCap),
+                "the peer acknowledges all three clean reply frames"
             );
             assert_eq!(turns.len(), 3, "three requests were relayed: {turns:?}");
             assert_eq!(
@@ -480,7 +521,7 @@ mod acceptance {
                 [1, 1],
                 "the two replies crossed as OutcomeUnknown and Recover"
             );
-            assert_eq!(word(1), 0, "no frame the peer read holds the canary");
+            assert_eq!(word(1), 0, "the first two frames hold no canary");
             let pid = word(11);
             drop(wired);
             assert!(

@@ -780,10 +780,11 @@ mod acceptance {
             let orphan = ScopeId::mint(at, rig.draw()).unwrap();
             let waiting = task_in(orphan, |task| {
                 task.state = TaskState::Waiting;
+                task.fencing_token = FencingToken::INITIAL.successor().unwrap();
                 task.lease_holder = Some(WorkerId::mint(task.created_at, 7).unwrap());
                 task.lease_expires_at = Some(task.created_at);
             });
-            let waiting = Lease::new(waiting, FencingToken::INITIAL, at);
+            let waiting = Lease::new(waiting, FencingToken::INITIAL.successor().unwrap(), at);
             refuse(&waiting, KernelError::IllegalTransition);
             let orphaned = other.kernel.claim(task_in(orphan, |_| {})).unwrap();
             refuse(&orphaned, KernelError::NotFound(Key::Scope(orphan)));

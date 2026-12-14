@@ -3,6 +3,7 @@
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelRequest};
+use tod_core::ports::record_store::{CommitError, TRANSACTION_BOUND};
 use tod_core::records::{
     ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Key, RunId, ScopeId, Task,
     TraceEntry, TraceId,
@@ -10,9 +11,10 @@ use tod_core::records::{
 use tod_core::trace::{Manifest, TraceContext, TraceError, TraceLabel, run_entry_id};
 use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy};
 
-use crate::gate::chain_reads;
+use crate::gate::{chain_reads, expect_of};
+use crate::leases::guarded;
 use crate::trace::{Written, kind_only};
-use crate::{DenialKind, Kernel, KernelError};
+use crate::{DenialKind, Kernel, KernelError, commit_error};
 
 const NOTHING: Cost = Cost::from_billionths(0);
 
@@ -30,6 +32,19 @@ fn grown(len: u64, more: usize) -> Result<u64, KernelError> {
 }
 
 impl Kernel {
+    fn model_grant(&self, task: &Task) -> Result<Vec<(Key, Option<u64>)>, KernelError> {
+        let mut rows = Vec::new();
+        let chain = self.scope_chain(task.scope, &mut rows)?;
+        if chain.is_some_and(|chain| chain_reads(&chain, task.compartment)) {
+            if rows.len() > TRANSACTION_BOUND - 2 {
+                return Err(KernelError::TooLarge);
+            }
+            Ok(rows)
+        } else {
+            Err(KernelError::Denied(DenialKind::Read))
+        }
+    }
+
     pub(crate) fn run_entry(
         &self,
         id: TraceId,
@@ -85,6 +100,10 @@ impl Kernel {
 
     /// If the quote exceeds `limit`, `model_call` returns `ModelOutcome::OverLimit` before it reserves.
     /// Setting `limit` to the largest `Cost` admits every quote.
+    ///
+    /// Sending the prompt and releasing the answer each require a store transaction that checks the task
+    /// version, lease token and effective read grant. The external handoff follows admission. If reply
+    /// admission fails, the caller receives the error after the host records the outcome and attempts settlement.
     pub fn model_call(
         &self,
         lease: &Lease,
@@ -119,12 +138,8 @@ impl Kernel {
         limit: Option<Cost>,
         charged: &mut Cost,
     ) -> Result<ModelOutcome, KernelError> {
-        let (task, _) = self.running(lease)?;
-        let mut chain_rows = Vec::new();
-        let chain = self.scope_chain(task.scope, &mut chain_rows)?;
-        if !chain.is_some_and(|chain| chain_reads(&chain, task.compartment)) {
-            return Err(KernelError::Denied(DenialKind::Read));
-        }
+        let (task, task_version) = self.running(lease)?;
+        let chain_rows = self.model_grant(&task)?;
         let checkpoint = run_entry_id(run, TraceLabel::Checkpoint, 0);
         if !self.run_entry(checkpoint, &task, run, TraceLabel::Checkpoint)? {
             return Err(KernelError::NotFound(Key::TraceEntry(checkpoint)));
@@ -154,6 +169,8 @@ impl Kernel {
         let turn = Turn {
             kernel: self,
             task: &task,
+            lease,
+            task_version,
             run,
             policy,
             position: history.position,
@@ -177,6 +194,8 @@ type Reply = Result<ModelAnswer, ModelError>;
 struct Turn<'a> {
     kernel: &'a Kernel,
     task: &'a Task,
+    lease: &'a Lease,
+    task_version: u64,
     run: RunId,
     policy: &'a ModelPolicy,
     position: u64,
@@ -199,6 +218,62 @@ impl Turn<'_> {
         run_entry_id(self.run, label, self.position)
     }
 
+    fn conflict(&self) -> KernelError {
+        self.kernel
+            .running(self.lease)
+            .err()
+            .unwrap_or(KernelError::Contended)
+    }
+
+    /// A successful guard transaction admits the handoff. The external I/O follows that decision.
+    fn admitted(&self, chain: &[(Key, Option<u64>)]) -> Result<bool, KernelError> {
+        let tx = chain.iter().fold(
+            guarded(self.lease, self.task_version),
+            |tx, (key, version)| tx.check(key.clone(), expect_of(*version)),
+        );
+        match self.kernel.ports.record_store.commit(tx) {
+            Ok(()) => Ok(true),
+            Err(CommitError::Conflict(Key::Scope(_))) => Ok(false),
+            Err(CommitError::Conflict(Key::Task(_)) | CommitError::Fenced(_)) => {
+                Err(self.conflict())
+            }
+            Err(error) => Err(commit_error(error)),
+        }
+    }
+
+    fn admit_reply(&self) -> Result<(), KernelError> {
+        if !self.admitted(self.chain)? {
+            let grant = self.kernel.model_grant(self.task)?;
+            if !self.admitted(&grant)? {
+                return Err(KernelError::Contended);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_before_send(
+        &self,
+        context: &TraceContext,
+        label: TraceLabel,
+        bytes: &[u8],
+        absent: &[TraceId],
+    ) -> Result<TraceId, KernelError> {
+        let id = self.id(label);
+        let wrote = self.kernel.write_guarded_entry(
+            id,
+            context,
+            label.kind(),
+            bytes,
+            guarded(self.lease, self.task_version),
+            absent,
+        );
+        match wrote.map_err(kind_only)? {
+            Written::New => Ok(id),
+            Written::Taken => Err(KernelError::Contended),
+            Written::Guarded => Err(self.conflict()),
+        }
+    }
+
     fn send(
         &self,
         history: History,
@@ -212,23 +287,25 @@ impl Turn<'_> {
             .blob_store
             .put(self.task.compartment, &policy.instruction_text)
             .map_err(|error| kind_only(TraceError::Port(error)))?;
-        let (input, context) = (self.id(TraceLabel::Input), self.context(NOTHING));
-        let kind = TraceLabel::Input.kind();
-        taken(kernel.write_entry_at(input, &context, kind, append, &history.absent))?;
+        let context = self.context(NOTHING);
+        let input =
+            self.record_before_send(&context, TraceLabel::Input, append, &history.absent)?;
         let mut parts = history.parts;
         parts.insert(0, EvidenceRef::Blob(instructions));
         parts.push(EvidenceRef::Trace(input));
         let count = parts.len() as u64;
         let manifest = Manifest::new(parts, vec![1, count], len, hash)
             .map_err(|error| KernelError::Trace(TraceError::MalformedManifest(error)))?;
-        let request = self.id(TraceLabel::Request);
-        taken(kernel.record_request_at(request, &context, &manifest))?;
+        let bytes = kernel
+            .checked_manifest(&context, &manifest)
+            .map_err(kind_only)?;
+        let request = self.record_before_send(&context, TraceLabel::Request, &bytes, &[])?;
         let prompt = kernel.rebuild(request).map_err(kind_only)?;
         let cut = policy.instruction_text.len() as u64;
         let quoted = prompt.bytes().len() as u64 == len
             && prompt.breakpoint_offsets() == [cut, len]
             && ContentHash::of(prompt.bytes()) == hash;
-        if !quoted || !kernel.unchanged(self.chain)? {
+        if !quoted || !self.admitted(self.chain)? {
             return Err(KernelError::Contended);
         }
         let sent = ModelRequest {
@@ -281,22 +358,18 @@ impl Turn<'_> {
             }
         }
         Ok(match sent {
-            Ok(answer) => ModelOutcome::Answered {
-                output: answer.output,
-                stop: answer.stop,
-                charge,
-            },
+            Ok(answer) => {
+                self.admit_reply()?;
+                ModelOutcome::Answered {
+                    output: answer.output,
+                    stop: answer.stop,
+                    charge,
+                }
+            }
             Err(error) => ModelOutcome::Faulted {
                 recovery: error.fault().recovery(),
                 charge,
             },
         })
-    }
-}
-
-fn taken(written: Result<Written, TraceError>) -> Result<(), KernelError> {
-    match written.map_err(kind_only)? {
-        Written::New => Ok(()),
-        Written::Taken | Written::Guarded => Err(KernelError::Contended),
     }
 }

@@ -29,6 +29,8 @@ use tod_kernel::{
     WorkerPass,
 };
 
+#[path = "fixtures/logged_workers.rs"]
+mod logged_workers;
 #[path = "support/script.rs"]
 mod script;
 mod support;
@@ -1050,7 +1052,7 @@ mod acceptance {
                     "the token stands"
                 );
                 assert_eq!(fx.expiry(task), fx.now() + LEASE_TERM_MS);
-                let second = fx.rig.other_worker();
+                let second = fx.rig.logged_worker();
                 let mut last = fx.now();
                 for step in [9_999, 1].iter().chain(&steps) {
                     let before = fx.rig.task(task);
@@ -1248,7 +1250,7 @@ mod acceptance {
                 for _ in 0..relayed {
                     turn(fx.did(), RequestKind::Read);
                 }
-                let second = fx.rig.other_worker();
+                let second = fx.rig.logged_worker();
                 if cancelled {
                     fx.at(granted + LEASE_TERM_MS / 3);
                     fx.rig.kernel.cancel_task(task).unwrap();
@@ -2037,7 +2039,7 @@ mod acceptance {
                 panic!("three claimable tasks: {listed:?}");
             };
             let unclaimed = fx.rig.task(rest);
-            let rival = fx.rig.other_worker();
+            let rival = fx.rig.logged_worker();
             fx.store.before_get(Key::Task(head), move || {
                 rival
                     .claim(head)
@@ -2388,7 +2390,7 @@ mod acceptance {
             let page = stream.between(4, 16);
             for from_commit in [false, true] {
                 let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
-                let peer = fx.rig.other_worker();
+                let peer = fx.rig.logged_worker();
                 let event = fx.rig.take_in(arrival("other"));
                 let other = fx.rig.kernel.bind(event).unwrap().expect("a new task");
                 let other = peer.claim(other).unwrap();
@@ -2789,7 +2791,7 @@ mod acceptance {
                 fx.play(seed, move |_| reader(Key::Task(task)));
                 assert_eq!(fx.did(), PassKind::Claimed);
                 let granted = fx.now() - START;
-                let second = fx.rig.other_worker();
+                let second = fx.rig.logged_worker();
                 let cause = if cancelled {
                     fx.at(granted + LEASE_TERM_MS / 3);
                     fx.rig.kernel.cancel_task(task).unwrap();
@@ -3070,7 +3072,7 @@ mod acceptance {
             fx.play(seed, |_| Role::once(vec![effect("send"), Step::Hang]));
             let task = fx.task("cancelled-before-the-mark");
             fx.start();
-            let canceller = fx.rig.other_worker();
+            let canceller = fx.rig.logged_worker();
             fx.store.before_commit(move || {
                 canceller.cancel_task(task).unwrap();
             });

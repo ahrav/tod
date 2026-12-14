@@ -2,7 +2,9 @@
 //! state names. The first committed checkpoint of a run stands, and a later call returns its id.
 
 use tod_core::ports::sandbox::Presence;
-use tod_core::records::{CorrelationId, Cost, OperationState, RunId, TraceId, WaitState};
+use tod_core::records::{
+    CorrelationId, Cost, Key, OperationState, RunId, TraceId, Wait, WaitState,
+};
 use tod_core::trace::{TraceContext, TraceLabel, run_entry_id};
 use tod_core::verbs::{Lease, WakeContext};
 
@@ -31,7 +33,8 @@ impl Kernel {
         let zero = Cost::from_billionths(0);
         let placed = &wake.task;
         let context = TraceContext::new(placed.id, run, zero, placed.scope, placed.compartment);
-        let bytes = checkpoint(&wake, jobs).into_bytes();
+        let jobs = self.checkpoint_jobs(&wake, jobs)?;
+        let bytes = checkpoint(&wake, &jobs).into_bytes();
         let kind = TraceLabel::Checkpoint.kind();
         let wrote = self.write_entry_at(id, &context, kind, &bytes, &[]);
         if wrote.map_err(kind_only)? != Written::New
@@ -40,6 +43,27 @@ impl Kernel {
             return Err(KernelError::Contended);
         }
         Ok(id)
+    }
+
+    fn checkpoint_jobs(
+        &self,
+        wake: &WakeContext,
+        jobs: &[(CorrelationId, Presence)],
+    ) -> Result<Vec<(CorrelationId, Presence)>, KernelError> {
+        let open = &wake.waits[..wake
+            .waits
+            .partition_point(|wait| wait.state == WaitState::Open)];
+        let mut visible = Vec::with_capacity(jobs.len());
+        for &(id, presence) in jobs {
+            let keep = match open.binary_search_by_key(&id, |wait| wait.correlation_id) {
+                Ok(index) => self.tool_note(&open[index])?.is_some(),
+                Err(_) => self.load::<Wait>(&Key::Wait(id))?.is_none(),
+            };
+            if keep {
+                visible.push((id, presence));
+            }
+        }
+        Ok(visible)
     }
 }
 
@@ -52,18 +76,11 @@ fn checkpoint(wake: &WakeContext, jobs: &[(CorrelationId, Presence)]) -> String 
     let mut text = String::new();
     let operations = |text: &mut String, states: &[OperationState]| {
         for &state in states {
-            let mut ids: Vec<_> = wake
-                .operations
-                .iter()
-                .filter(|row| row.state == state)
-                .map(|row| row.id)
-                .collect();
-            ids.sort_unstable();
-            for id in ids {
+            for row in wake.operations.iter().filter(|row| row.state == state) {
                 line(
                     text,
                     "operation",
-                    &hex(id.as_bytes()),
+                    &hex(row.id.as_bytes()),
                     operation_state(state),
                 );
             }
@@ -88,24 +105,15 @@ fn checkpoint(wake: &WakeContext, jobs: &[(CorrelationId, Presence)]) -> String 
     ];
     operations(&mut text, &settled);
     probed(&mut text, &[Presence::Live]);
-    let mut waits: Vec<_> = wake
-        .waits
-        .iter()
-        .map(|wait| {
-            (
-                wait.state != WaitState::Open,
-                wait.correlation_id,
-                wait.state,
-            )
-        })
-        .collect();
-    waits.sort_unstable_by_key(|(closed, id, _)| (*closed, *id));
-    for (_, id, state) in waits {
-        line(&mut text, "wait", &id.to_string(), wait_state(state));
+    for wait in &wake.waits {
+        line(
+            &mut text,
+            "wait",
+            &wait.correlation_id.to_string(),
+            wait_state(wait.state),
+        );
     }
-    let mut events = wake.pending_events.clone();
-    events.sort_unstable();
-    for id in events {
+    for id in &wake.pending_events {
         line(&mut text, "event", &id.to_string(), "Pending");
     }
     text

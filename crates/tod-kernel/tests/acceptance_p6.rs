@@ -28,6 +28,8 @@ use tod_core::verbs::{
 };
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
+#[path = "fixtures/logged_workers.rs"]
+mod logged_workers;
 mod support;
 
 use support::*;
@@ -616,7 +618,7 @@ mod acceptance {
             );
             world.observer().advance(LEASE_TERM_MS * 2);
             let taken = rig
-                .other_worker()
+                .logged_worker()
                 .claim(held)
                 .expect("a takeover past the lease");
             assert_eq!(rig.task(held).0.fencing_token, taken.token);
@@ -653,7 +655,7 @@ mod acceptance {
             for (key, facts) in [(&private, (false, true)), (&seen, (true, false))] {
                 let claimed = world.clean_task();
                 let fired = Arc::new(AtomicBool::new(false));
-                let peer = rig.other_worker();
+                let peer = rig.logged_worker();
                 world
                     .store
                     .before_commit(read_in_hook(peer, claimed, key.clone(), &fired));
@@ -676,7 +678,7 @@ mod acceptance {
             let kernel = world.kernel();
             let raced = |verb: &str, task: TaskId, key: &Key, call: &dyn Fn()| {
                 let fired = Arc::new(AtomicBool::new(false));
-                let read = read_in_hook(rig.other_worker(), task, key.clone(), &fired);
+                let read = read_in_hook(rig.logged_worker(), task, key.clone(), &fired);
                 world.store.before_commit(read);
                 call();
                 assert!(
@@ -695,7 +697,7 @@ mod acceptance {
                 let renewed = kernel.claim(world.clean_task()).unwrap();
                 let later = Timestamp::from_millis(renewed.expires_at.as_millis() + 1);
                 let fired = Arc::new(AtomicBool::new(false));
-                let read = read_in_hook(rig.other_worker(), renewed.task, key.clone(), &fired);
+                let read = read_in_hook(rig.logged_worker(), renewed.task, key.clone(), &fired);
                 let clock = rig.worker_store();
                 world.store.before_commit(move || {
                     read();
@@ -794,7 +796,7 @@ mod acceptance {
 
             let reading = world.clean_task();
             let fired = Arc::new(AtomicBool::new(false));
-            let exposing_read = read_in_hook(rig.other_worker(), reading, seen.clone(), &fired);
+            let exposing_read = read_in_hook(rig.logged_worker(), reading, seen.clone(), &fired);
             world.store.before_commit(exposing_read);
             let (want, attempts) = (
                 rig.row(&private).into_record(),
@@ -817,7 +819,7 @@ mod acceptance {
             );
 
             let reader = world.clean_task();
-            let (ports, stopped) = rig.worker_ports();
+            let (ports, stopped) = rig.logged_ports();
             stopped.records().kill_after(0);
             let dead = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
             let (observer, destination) = (world.observer(), &rig.destination);
@@ -829,7 +831,7 @@ mod acceptance {
                 "the stop refused the fact commit"
             );
             let want = rig.row(&private).into_record();
-            assert_eq!(rig.other_worker().read(reader, &private), Ok(want.clone()));
+            assert_eq!(rig.logged_worker().read(reader, &private), Ok(want.clone()));
             assert_eq!(
                 world.facts(reader),
                 (false, true),
@@ -1389,7 +1391,7 @@ mod acceptance {
             };
             let after_mark = |task: TaskId, id: OperationId| {
                 let fired = Arc::new(AtomicBool::new(false));
-                let read = read_in_hook(rig.other_worker(), task, private.clone(), &fired);
+                let read = read_in_hook(rig.logged_worker(), task, private.clone(), &fired);
                 let read = Mutex::new(Some(read));
                 world.store.record_commits(move |transaction| {
                     let marked = transaction.puts().iter().any(|put| {
@@ -1427,7 +1429,7 @@ mod acceptance {
 
             let (lease, id) = sent("held");
             let (fired, handoff) = (Arc::new(AtomicBool::new(false)), Handoff::new());
-            let read = read_in_hook(rig.other_worker(), lease.task, private.clone(), &fired);
+            let read = read_in_hook(rig.logged_worker(), lease.task, private.clone(), &fired);
             let (hand, observer) = (handoff.clone(), rig.worker_store());
             world.store.before_commit(move || {
                 read();
@@ -1490,7 +1492,7 @@ mod acceptance {
                     .all(|w| w.operation_id() != id)
             );
             let fired = Arc::new(AtomicBool::new(false));
-            let read = read_in_hook(rig.other_worker(), lease.task, private.clone(), &fired);
+            let read = read_in_hook(rig.logged_worker(), lease.task, private.clone(), &fired);
             let behind = Arc::new(Mutex::new(None));
             let (kept, peer_view) = (behind.clone(), rig.worker_store());
             world.store.before_commit(move || {

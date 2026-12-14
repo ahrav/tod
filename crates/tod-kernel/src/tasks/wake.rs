@@ -1,8 +1,11 @@
 use tod_core::ports::record_store::IndexEntry;
-use tod_core::records::{Event, Key, Operation, OperationState, Task, TaskId, Wait, WaitState};
+use tod_core::records::{
+    Event, Key, Operation, OperationState, Scope, Task, TaskId, Wait, WaitState,
+};
 use tod_core::verbs::WakeContext;
 
-use crate::{DenialKind, Kernel, KernelError};
+use crate::gate::chain_reads;
+use crate::{DenialKind, Kernel, KernelError, unpack};
 
 const DENIED: KernelError = KernelError::Denied(DenialKind::Read);
 
@@ -19,22 +22,33 @@ const fn rank(state: OperationState) -> u8 {
 }
 
 impl Kernel {
-    pub fn wake_context(&self, task: TaskId) -> Result<WakeContext, KernelError> {
+    pub(crate) fn readable_wake_task(
+        &self,
+        task: TaskId,
+        rows: &mut Vec<(Key, Option<u64>)>,
+    ) -> Result<(Task, Vec<(Scope, u64)>), KernelError> {
         let key = Key::Task(task);
         let (task, version) = self.load::<Task>(&key)?.ok_or(DENIED)?;
-        let mut rows = vec![(key, Some(version))];
-        let chain = self.scope_chain(task.scope, &mut rows)?.ok_or(DENIED)?;
-        if !chain
-            .iter()
-            .all(|(scope, _)| scope.authority.can_read(task.compartment))
-        {
+        rows.push((key, Some(version)));
+        let chain = self.scope_chain(task.scope, rows)?.ok_or(DENIED)?;
+        if !chain_reads(&chain, task.compartment) {
             return Err(DENIED);
         }
-        let mut operations: Vec<Operation> =
-            self.holding_as(&IndexEntry::OperationTask(task.id), |(row, _)| row)?;
+        Ok((task, chain))
+    }
+
+    pub fn wake_context(&self, task: TaskId) -> Result<WakeContext, KernelError> {
+        let mut rows = Vec::new();
+        let (task, chain) = self.readable_wake_task(task, &mut rows)?;
+        let mut operations = self.select_indexed(&IndexEntry::OperationTask(task.id), |row| {
+            let (op, _) = unpack::<Operation>(row)?;
+            Ok((op.compartment == task.compartment).then_some(op))
+        })?;
         operations.sort_unstable_by_key(|operation| (rank(operation.state), operation.id));
-        let mut waits: Vec<Wait> =
-            self.holding_as(&IndexEntry::WaitTask(task.id), |(row, _)| row)?;
+        let mut waits = self.select_indexed(&IndexEntry::WaitTask(task.id), |row| {
+            let (wait, _) = unpack::<Wait>(row)?;
+            Ok((wait.compartment == task.compartment).then_some(wait))
+        })?;
         waits.sort_unstable_by_key(|wait| (wait.state != WaitState::Open, wait.correlation_id));
         let pending_events = self.holding_as(
             &IndexEntry::PendingEventTask(task.id),

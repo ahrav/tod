@@ -814,7 +814,7 @@ pub fn limits() -> RunLimits {
 impl Wired {
     pub fn new(world: World, launch: tod_runner_child::Launch) -> Self {
         let ports = world.host_ports();
-        Self::over(world, launch, ports)
+        Self::over(world, launch, ports, limits())
     }
 
     /// The worker runs over `ports`, which a case builds from `World::host_ports` with an adapter of its own in
@@ -823,10 +823,11 @@ impl Wired {
         world: World,
         launch: tod_runner_child::Launch,
         ports: tod_core::ports::wiring::Ports,
+        limits: RunLimits,
     ) -> Self {
         let runner = Arc::new(ChildRunner::new(launch));
         let sources = vec![world.source.clone()];
-        let worker = Worker::new(ports, runner.clone(), sources, limits())
+        let worker = Worker::new(ports, runner.clone(), sources, limits)
             .expect("a worker")
             .with_model(world.policy.clone(), Cost::from_billionths(0));
         let tokens = world

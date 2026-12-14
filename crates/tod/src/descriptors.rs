@@ -1,14 +1,11 @@
 //! A descriptor with close-on-exec clear stays open across exec, so a child started from this process holds it.
-//! `check` reads the process's own descriptor table once and refuses where a descriptor above 2 has
-//! close-on-exec clear, and `child_runner`, under the feature `runner-child`, builds the child-process runner
-//! behind that check. On Linux, `check` reads the table from `/proc/self/fd` and each descriptor's flags from
-//! `/proc/self/fdinfo`, on the architectures whose close-on-exec bit this module knows; on every other target
-//! `check` answers `Refusal::Unreadable`.
+//! On supported Linux architectures, `check` reads the calling thread's descriptor table from
+//! `/proc/thread-self/fd` and descriptor flags from `/proc/thread-self/fdinfo`. `child_runner` refuses
+//! construction if a descriptor above 2 has close-on-exec clear or if the flags cannot be verified.
 
 use std::fmt;
 
-/// The close-on-exec bit of the `flags` line in `/proc/self/fdinfo/<fd>`, which the kernel prints in octal. The
-/// bit is the architecture's `O_CLOEXEC`.
+/// The kernel prints `flags` in `/proc/thread-self/fdinfo/<fd>` in octal. This mask selects `O_CLOEXEC`.
 #[cfg(all(
     target_os = "linux",
     any(
@@ -107,8 +104,7 @@ pub fn check() -> Result<(), Refusal> {
     }
 }
 
-/// Each open descriptor above 2 whose close-on-exec bit is clear, in ascending order. `inherited` passes over a
-/// descriptor whose fdinfo record and whose entry of `/proc/self/fd` are both gone by the read of its flags.
+/// Lists open descriptors above 2 with close-on-exec clear, in ascending order.
 ///
 /// # Errors
 ///

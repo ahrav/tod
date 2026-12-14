@@ -389,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn presence_and_recover_decode_to_themselves_and_stand_last() {
+    fn presence_decodes_to_itself_and_stands_last() {
         for (presence, number) in [
             (Presence::Unknown, 0),
             (Presence::Gone, 1),
@@ -397,6 +397,11 @@ mod tests {
         ] {
             pinned(&RunReply::Presence(presence), &[9, number]);
         }
+        assert_eq!(variant_count::<RunReply>(), 10, "Presence stands last");
+    }
+
+    #[test]
+    fn recover_decodes_to_itself_and_stands_last() {
         for (recovery, number) in [
             (ModelRecovery::BackOff, 0),
             (ModelRecovery::Compact, 1),
@@ -409,11 +414,6 @@ mod tests {
                 &[8, 7, number],
             );
         }
-        assert_eq!(
-            variant_count::<RunReply>(),
-            10,
-            "Presence stands last among the replies"
-        );
         assert_eq!(
             variant_count::<RunRefusal>(),
             8,

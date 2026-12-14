@@ -214,8 +214,6 @@ impl Case {
     }
 }
 
-/// A turn's commits, in order: the reservation, the input entry, the request entry, the output or fault
-/// entry, and the settle.
 const INPUT_COMMIT: usize = 2;
 const REQUEST_COMMIT: usize = 3;
 
@@ -971,9 +969,8 @@ mod acceptance {
         fn model_call_survives_a_kill_at_each_commit() {
             let mut draws = stream("model_call_survives_a_kill_at_each_commit");
             let mut policy = policy(&mut draws);
-            // An answer's cost then falls below its quote, so kill 5's charge tells the hold from the cost.
             policy.max_output = u32::try_from(draws.between(33, 48)).unwrap();
-            let plans: Vec<KillPlan> = (1..=5)
+            let plans: Vec<KillPlan> = (1..=7)
                 .map(|kill| {
                     let earlier = draws.between(0, 2);
                     let earlier = (0..earlier).map(|n| text(&mut draws, &format!("earlier {n}:")));
@@ -983,7 +980,7 @@ mod acceptance {
                 })
                 .collect();
             let (mut plans_killed, mut plans_successor) = (Vec::new(), Vec::new());
-            for (kill, (earlier, killed, successor)) in (1..=5).zip(plans) {
+            for (kill, (earlier, killed, successor)) in (1..=7).zip(plans) {
                 if kill == 1 {
                     plans_killed.clone_from(&killed);
                     plans_successor.clone_from(&successor);
@@ -1020,13 +1017,8 @@ mod acceptance {
                 assert!(first.records().killed(), "kill {kill} refused a commit");
                 let unknown = kind_alone(PortErrorKind::OutcomeUnknown);
                 match kill {
-                    1 => assert_eq!(answer, Err(KernelError::Unavailable)),
-                    2..=4 => assert_eq!(answer, Err(unknown), "kill {kill}"),
-                    _ => assert_eq!(
-                        answer.as_ref().map(charge_of),
-                        Ok(hold),
-                        "kill 5 charges the hold"
-                    ),
+                    2 | 3 | 5 => assert_eq!(answer, Err(unknown), "kill {kill}"),
+                    _ => assert_eq!(answer, Err(KernelError::Unavailable), "kill {kill}"),
                 }
                 let holds = spend_of(rig, case.scope).map_or_else(Vec::new, |(row, _)| row.holds);
                 let stands = |label| case.entry(label, p).is_some();
@@ -1037,12 +1029,21 @@ mod acceptance {
                     1 => ([false; 3], 0),
                     2 => ([false; 3], 0),
                     3 => ([true, false, false], 0),
-                    4 => ([true, true, false], 1),
+                    4 => ([true, true, false], 0),
+                    5 => ([true, true, false], 1),
                     _ => ([true; 3], 1),
                 };
                 assert_eq!((entries, sent), want, "what stands after kill {kill}");
-                if kill == 1 {
-                    assert!(holds.is_empty(), "a refused reservation holds nothing");
+                if kill == 1 || kill == 7 {
+                    assert!(
+                        holds.is_empty(),
+                        "kill {kill} has no outstanding reservation"
+                    );
+                    if kill == 7 {
+                        let spend = case.spend();
+                        assert!(spend.settled.billionths() > settled);
+                        assert!(spend.settled.billionths() < settled + hold.billionths());
+                    }
                 } else {
                     let held: Vec<(Cost, _)> = holds
                         .iter()
@@ -1069,7 +1070,7 @@ mod acceptance {
                 );
                 let (taken, before) = match kill {
                     1 | 2 => (p, prefix.clone()),
-                    3 | 4 => (p + 1, [prefix.clone(), killed.clone()].concat()),
+                    3..=5 => (p + 1, [prefix.clone(), killed.clone()].concat()),
                     _ => {
                         let output = case.entry(TraceLabel::Output, p).unwrap();
                         (
@@ -1091,7 +1092,11 @@ mod acceptance {
                 assert_eq!(case.stand_in().calls().pop().unwrap().prompt, bytes);
                 let after = spend_of(rig, case.scope).unwrap().0.holds;
                 let left: Vec<Cost> = after.iter().map(|hold| hold.amount).collect();
-                let want: Vec<Cost> = if kill == 1 { vec![] } else { vec![hold] };
+                let want: Vec<Cost> = if kill == 1 || kill == 7 {
+                    vec![]
+                } else {
+                    vec![hold]
+                };
                 assert_eq!(left, want, "kill {kill}: the dead turn's hold still counts");
             }
 
@@ -1101,7 +1106,7 @@ mod acceptance {
             first.kernel().begin_run(&lease, late.run, &[]).unwrap();
             let (racer, raced_lease, run) = (second.worker.kernel.clone(), lease.clone(), late.run);
             let (raced_policy, successor) = (late.policy.clone(), plans_successor.clone());
-            before_commit(&first.worker.store, 4, move || {
+            before_commit(&first.worker.store, 5, move || {
                 let outcome =
                     racer.model_call(&raced_lease, run, &raced_policy, &successor, NO_LIMIT);
                 assert!(outcome.is_ok(), "the next turn is served: {outcome:?}");
