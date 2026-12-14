@@ -2310,17 +2310,19 @@ mod acceptance {
                     world.push_keys(&ce, &fitting);
                     world.fail(&ce, refusal(world.now()).reason());
                     world.intake.ignore_max();
-                    let legs = [
-                        (
-                            &ci,
-                            2 * COMMIT,
-                            vec![read_of(&ci, Position::START)],
-                            keys.len(),
-                        ),
-                        (&cd, 1, vec![], 1),
-                        (&ce, 0, vec![], 0),
-                    ];
-                    for (source, max, mut calls, width) in legs {
+                    let legs = || {
+                        [
+                            (
+                                &ci,
+                                2 * COMMIT,
+                                vec![read_of(&ci, Position::START)],
+                                keys.len(),
+                            ),
+                            (&cd, 1, vec![], 1),
+                            (&ce, 0, vec![], 0),
+                        ]
+                    };
+                    for (source, max, mut calls, width) in legs() {
                         world.intake.forget_calls();
                         let (cursor, commits) = (world.cursor(source), world.commits());
                         let got = world.kernel.intake(source, max);
@@ -2339,15 +2341,55 @@ mod acceptance {
                         world.blob(world.compartment, &hash).is_some()
                     };
                     assert!(!fitting.iter().any(put), "no payload put");
-                    let store = world.hooked();
-                    store.before_read(|| {});
-                    let kernel = world.kernel_over(store.clone(), 4);
-                    world.intake.forget_calls();
-                    let got = kernel.intake(&cd, 1);
-                    assert_eq!(got, Err(KernelError::Unavailable), "a read past its bound");
-                    assert_eq!(world.intake.calls(), [read_at(&cd, Position::START, 1)]);
-                    assert_eq!(store.ran().before_read, 0, "no lookup");
-                    assert_eq!(store.commit_attempts(), [], "no commit attempt");
+                    let wide = keys.iter().chain([&refused]);
+                    let wide: Vec<DeliveryId> = wide
+                        .map(|key| DeliveryId::new(ci.clone(), DeliveryKey::new(key).unwrap()))
+                        .collect();
+                    for (draw, (source, max, mut calls, width)) in (4..).zip(legs()) {
+                        let narrowed = !calls.is_empty();
+                        let wide = if narrowed { &wide[..] } else { &[][..] };
+                        let store = world.hooked();
+                        let armed = store.clone();
+                        let arm = move || armed.before_read(|| {});
+                        if narrowed {
+                            let key = Key::SourceCursor(source.clone());
+                            store.before_get(key.clone(), || {});
+                            store.before_get(key, arm);
+                        } else {
+                            arm();
+                        }
+                        let (kernel, blobs) = world.counted_over(store.clone(), draw);
+                        let cursor = world.cursor(source);
+                        world.intake.forget_calls();
+                        let got = kernel.intake(source, max);
+                        assert_eq!(got, Err(KernelError::Unavailable), "a read past its bound");
+                        calls.push(read_at(source, Position::START, width));
+                        assert_eq!(world.intake.calls(), calls, "no read after the long one");
+                        assert_eq!(
+                            store.ran().before_get,
+                            2 * usize::from(narrowed),
+                            "the narrowed plan's read of the cursor queued the read hook"
+                        );
+                        assert_eq!(
+                            store.ran().before_read,
+                            0,
+                            "no indexed read behind the long read"
+                        );
+                        assert_eq!(
+                            store.lookups(),
+                            wide,
+                            "the wide plan's lookups alone, none behind the long read"
+                        );
+                        assert_eq!(
+                            blobs.calls(),
+                            wide.len(),
+                            "the wide plan's payload puts alone, none behind the long read"
+                        );
+                        assert_eq!(store.commit_attempts(), [], "no commit attempt");
+                        assert_eq!(world.cursor(source), cursor, "the cursor as it stood");
+                        assert_eq!(world.acked(source), Position::START);
+                    }
+                    assert!(world.events().is_empty(), "no event");
                     assert!(!fitting.iter().any(put), "no payload put");
                 },
             );
@@ -2382,9 +2424,9 @@ mod acceptance {
                     (&ci, empty(), COMMIT),
                     (&cd, empty(), 0),
                 ];
-                for (source, batch, max) in legs {
+                for (draw, (source, batch, max)) in (4..).zip(legs) {
                     let (end, arrivals) = (batch.position(), batch.arrivals().len());
-                    world.intake.reply_next_read(batch);
+                    world.intake.reply_next_read(batch.clone());
                     let (cursor, commits) = (world.cursor(source), world.commits());
                     assert!(
                         end < cursor.position || (end == cursor.position && arrivals > 0),
@@ -2398,9 +2440,29 @@ mod acceptance {
                         Err(KernelError::Unavailable),
                         "a read of {arrivals} behind the cursor, asked for {max}"
                     );
-                    let read = read_at(source, cursor.position, max);
-                    assert_eq!(world.intake.calls(), [read]);
+                    let read = [read_at(source, cursor.position, max)];
+                    assert_eq!(world.intake.calls(), read);
                     assert_eq!(world.commits(), commits, "no commit");
+                    assert_eq!(world.cursor(source), cursor, "the cursor as it stood");
+                    assert_eq!(world.acked(source), acked);
+                    assert_eq!(world.events(), events, "no event more");
+
+                    let store = world.hooked();
+                    store.before_read(|| {});
+                    let (kernel, blobs) = world.counted_over(store.clone(), draw);
+                    world.intake.reply_next_read(batch);
+                    world.intake.forget_calls();
+                    let got = kernel.intake(source, max);
+                    assert_eq!(
+                        got,
+                        Err(KernelError::Unavailable),
+                        "the same reply through the hooked store"
+                    );
+                    assert_eq!(world.intake.calls(), read);
+                    assert_eq!(store.ran().before_read, 0, "no indexed read");
+                    assert_eq!(store.lookups(), [], "no delivery lookup");
+                    assert_eq!(blobs.calls(), 0, "no payload put");
+                    assert_eq!(store.commit_attempts(), [], "no commit attempt");
                     assert_eq!(world.cursor(source), cursor, "the cursor as it stood");
                     assert_eq!(world.acked(source), acked);
                     assert_eq!(world.events(), events, "no event more");

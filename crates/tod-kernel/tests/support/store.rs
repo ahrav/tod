@@ -42,6 +42,7 @@ pub struct Hooked {
     before_get: Mutex<Vec<(Key, Hook)>>,
     after_get: Mutex<Vec<(Key, Hook)>>,
     gets: Mutex<Vec<Key>>,
+    lookups: Mutex<Vec<DeliveryId>>,
     commits: Mutex<Vec<Result<(), CommitError>>>,
     replies_before_loss: Mutex<Option<usize>>,
     before_read: Mutex<Vec<Hook>>,
@@ -75,6 +76,7 @@ impl Hooked {
             before_get: Mutex::new(vec![]),
             after_get: Mutex::new(vec![]),
             gets: Mutex::new(vec![]),
+            lookups: Mutex::new(vec![]),
             commits: Mutex::new(vec![]),
             replies_before_loss: Mutex::default(),
             before_read: Mutex::new(vec![]),
@@ -152,6 +154,11 @@ impl Hooked {
 
     pub fn gets(&self) -> Vec<Key> {
         locked(&self.gets).clone()
+    }
+
+    /// `event_by_delivery` records each `DeliveryId` before `read_hook` can return an error.
+    pub fn lookups(&self) -> Vec<DeliveryId> {
+        locked(&self.lookups).clone()
     }
 
     /// The result of each commit attempt through this handle, applied or refused, in order.
@@ -262,6 +269,7 @@ impl RecordStore for Hooked {
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        locked(&self.lookups).push(delivery.clone());
         self.read_hook()?;
         self.read_done(self.inner.event_by_delivery(delivery))
     }
