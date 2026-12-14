@@ -143,7 +143,6 @@ impl Rule {
         }
     }
 
-    /// While a joined wait is `Open`, `call` returns `Ok(Ok(ModelOutcome::OverLimit))` for a zero budget.
     fn call(
         &mut self,
         kernel: &Kernel,
