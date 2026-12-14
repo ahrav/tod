@@ -739,6 +739,14 @@ impl InMemoryRecordStore {
         state.clock = state.clock.max(at);
     }
 
+    /// Fixtures use `set_version` to reach high versions in one step. The return value is `true` exactly when
+    /// the row at `key` exists.
+    pub fn set_version(&self, key: &Key, version: u64) -> bool {
+        let mut state = self.lock();
+        let row = state.rows.get_mut(key);
+        row.map(|row| row.version = version).is_some()
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -5832,6 +5840,41 @@ fn due_record_leaves_and_moves(
     );
 }
 
+pub fn conformance_max_version(store: &dyn RecordStore, plant: &dyn Fn(&Key, u64), run: u64) {
+    let bound = store.max_version();
+    let mut mint = Mint::new(store.now().expect("now answers"), run);
+    let first = Record::Subject(mint.subject());
+    let beside = Record::Subject(mint.subject());
+    let key = first.key();
+    let mut top = None;
+    if bound >= 1 {
+        put_new(store, &first);
+        top = Some(first.clone());
+    }
+    if bound >= 2 {
+        plant(&key, bound - 1);
+        let rule = "the fixture route plants the row one under the bound the store states";
+        holds(store, &first, bound - 1, rule);
+        let last = touched(&first);
+        let rule = "the put one under the bound the store states lands";
+        lands(store, put(&last, Expect::Version(bound - 1)), rule);
+        top = Some(last);
+    }
+    let past = match &top {
+        Some(top) => put(&beside, Expect::Absent).put(touched(top), Expect::Version(bound)),
+        None => put_all([&first, &beside]),
+    };
+    let top = top.map(|top| Versioned::new(top, bound));
+    let rule = "the store holds a record at the bound it states";
+    assert_eq!(get(store, &key), top, "{rule}");
+    let rule = "a put that carries a version past the bound the store states conflicts";
+    refused(store, past, CommitError::Conflict(key.clone()), rule);
+    let rule = "a put refused past the bound stores nothing beside it";
+    absent(store, &beside, rule);
+    let rule = "a put refused past the bound leaves the row as it stood";
+    assert_eq!(get(store, &key), top, "{rule}");
+}
+
 #[cfg(test)]
 mod tests {
     use std::any::Any;
@@ -5844,10 +5887,10 @@ mod tests {
         CommitError, DueIndex, EqualRead, Expect, Guard, InMemoryRecordStore, IndexEntry, Key,
         Mint, PAGE_BOUND, PageLimit, PagedRead, PendingSummary, Put, Record, RecordKind,
         RecordStore, TRANSACTION_BOUND, Transaction, Versioned, conformance, conformance_indexed,
-        correlation_id, equal_read_holds_its_rules, equal_reads, exact_time_reads, filtered_scan,
-        holds, index_entries, judge, land_paged, leaves_in_the_commit_that_changes_it, put_new,
-        read_in_pages, scan, source_holds_its_rules, source_pages_are_slices, touched, wait_of,
-        waits_of_a_task, with_schema,
+        conformance_max_version, correlation_id, equal_read_holds_its_rules, equal_reads,
+        exact_time_reads, filtered_scan, holds, index_entries, judge, land_paged,
+        leaves_in_the_commit_that_changes_it, put_new, read_in_pages, scan, source_holds_its_rules,
+        source_pages_are_slices, touched, wait_of, waits_of_a_task, with_schema,
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
@@ -6602,6 +6645,13 @@ mod tests {
         TaskKeepsItsFactsBesideItsState,
         KeepsTheLow63BitsOf(Wide),
         KeepsItsStored(Stood),
+        Bound {
+            states: u64,
+            holds: u64,
+        },
+        LandsOneUnderItsBound,
+        PastTheBoundAppliesTheRest,
+        PastTheBoundStoresItsBody,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6651,7 +6701,7 @@ mod tests {
         }
     }
 
-    /// Each `Fault` injects a `RecordStore` contract violation for `conformance` or `conformance_indexed` to detect.
+    /// The conformance suites use `Fault` to exercise `RecordStore` contract violations.
     /// The caching faults keep indexed answers by query on their own handle and drop them on that handle's
     /// successful commits.
     struct Faulty<'a> {
@@ -7020,6 +7070,43 @@ mod tests {
         /// `None` indicates that `first_suite_commit` leaves the transaction unhandled. A `Some` outcome returns from
         /// `commit` ahead of its bookkeeping: the `puts`, `firsts`, `left`, `times`, `dead`, `frozen` and `answers`
         /// logs.
+        fn bound_commit(&self, transaction: &Transaction) -> Option<Result<(), CommitError>> {
+            let top = self.inner.max_version();
+            let conflict = |put: &Put| Some(Err(CommitError::Conflict(put.key())));
+            let mut puts = transaction.puts.iter();
+            match self.fault {
+                Fault::Bound { holds, .. } => {
+                    conflict(puts.find(|put| put.expect.next().is_none_or(|next| next > holds))?)
+                }
+                Fault::LandsOneUnderItsBound => {
+                    let reaching = puts.find(|put| put.expect.next() == Some(top))?;
+                    let outcome = self.inner.commit(transaction.clone());
+                    if outcome.is_ok() {
+                        assert!(self.inner.set_version(&reaching.key(), top - 1));
+                    }
+                    Some(outcome)
+                }
+                Fault::PastTheBoundAppliesTheRest => {
+                    let past = puts.find(|put| put.expect.next().is_none())?;
+                    let rest = transaction.puts.iter();
+                    let rest = rest.filter(|put| put.expect.next().is_some());
+                    let rest = Transaction {
+                        guards: Vec::new(),
+                        puts: rest.cloned().collect(),
+                    };
+                    let _ = self.inner.commit(rest);
+                    conflict(past)
+                }
+                Fault::PastTheBoundStoresItsBody => {
+                    let past = puts.find(|put| put.expect.next().is_none())?;
+                    let row = Versioned::new(past.record.clone(), top);
+                    self.inner.lock().rows.insert(past.key(), row);
+                    conflict(past)
+                }
+                _ => None,
+            }
+        }
+
         fn first_suite_commit(&self, transaction: &Transaction) -> Option<Result<(), CommitError>> {
             let held = |key: &Key| self.inner.get(key).ok().flatten();
             let (guards, puts) = (&transaction.guards, &transaction.puts);
@@ -7276,7 +7363,10 @@ mod tests {
 
     impl RecordStore for Faulty<'_> {
         fn max_version(&self) -> u64 {
-            self.inner.max_version()
+            match self.fault {
+                Fault::Bound { states, .. } => states,
+                _ => self.inner.max_version(),
+            }
         }
 
         fn now(&self) -> Result<Timestamp, PortError> {
@@ -7915,6 +8005,9 @@ mod tests {
         }
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            if let Some(outcome) = self.bound_commit(&transaction) {
+                return outcome;
+            }
             if let Some(outcome) = self.first_suite_commit(&transaction) {
                 return outcome;
             }
@@ -8166,6 +8259,18 @@ mod tests {
         }
     }
 
+    const SIGNED: u64 = i64::MAX as u64;
+
+    fn run_bound_faulty(fault: Fault) {
+        let inner = InMemoryRecordStore::new();
+        inner.set(Timestamp::from_millis(1_000));
+        let plant = |key: &Key, version| {
+            let rule = "the fixture route finds the row the suite stored";
+            assert!(inner.set_version(key, version), "{rule}");
+        };
+        conformance_max_version(&Faulty::new(&inner, fault), &plant, 1);
+    }
+
     #[test]
     #[should_panic(expected = "a minted key holds nothing")]
     fn the_first_suite_catches_a_row_on_a_minted_key() {
@@ -8384,6 +8489,96 @@ mod tests {
     #[should_panic(expected = "a scan returns every row of its kind, past a page of 1,000 rows")]
     fn the_first_suite_catches_a_scan_that_stops_at_a_thousand_rows() {
         run_first_faulty(Fault::ScanStopsAtAThousand);
+    }
+
+    #[test]
+    fn the_version_suite_passes_a_store_that_holds_the_range_it_states() {
+        for bound in [0, 1, 2, 3, SIGNED, u64::MAX] {
+            run_bound_faulty(Fault::Bound {
+                states: bound,
+                holds: bound,
+            });
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the put one under the bound the store states lands")]
+    fn the_version_suite_catches_a_bound_above_what_the_store_holds() {
+        run_bound_faulty(Fault::Bound {
+            states: u64::MAX,
+            holds: SIGNED,
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "the put one under the bound the store states lands")]
+    fn the_version_suite_catches_a_refusal_one_version_under_the_bound() {
+        run_bound_faulty(Fault::Bound {
+            states: u64::MAX,
+            holds: u64::MAX - 1,
+        });
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a put that carries a version past the bound the store states conflicts"
+    )]
+    fn the_version_suite_catches_a_bound_of_zero_over_a_store_that_commits() {
+        run_bound_faulty(Fault::Bound {
+            states: 0,
+            holds: u64::MAX,
+        });
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a put that carries a version past the bound the store states conflicts"
+    )]
+    fn the_version_suite_catches_a_put_past_a_bound_under_what_the_store_holds() {
+        run_bound_faulty(Fault::Bound {
+            states: SIGNED,
+            holds: u64::MAX,
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "the store holds a record at the bound it states")]
+    fn the_version_suite_catches_a_put_that_lands_one_under_the_bound() {
+        run_bound_faulty(Fault::LandsOneUnderItsBound);
+    }
+
+    #[test]
+    #[should_panic(expected = "a put refused past the bound stores nothing beside it")]
+    fn the_version_suite_catches_a_put_stored_beside_the_refused_one() {
+        run_bound_faulty(Fault::PastTheBoundAppliesTheRest);
+    }
+
+    #[test]
+    #[should_panic(expected = "a put refused past the bound leaves the row as it stood")]
+    fn the_version_suite_catches_a_refused_put_that_stores_its_body() {
+        run_bound_faulty(Fault::PastTheBoundStoresItsBody);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the fixture route plants the row one under the bound the store states"
+    )]
+    fn the_version_suite_catches_a_fixture_route_that_plants_nothing() {
+        conformance_max_version(&InMemoryRecordStore::new(), &|_, _| (), 1);
+    }
+
+    #[test]
+    fn set_version_answers_whether_the_row_stands() {
+        let store = InMemoryRecordStore::new();
+        let record = Record::Subject(Mint::new(Timestamp::from_millis(1), 1).subject());
+        let key = record.key();
+        assert!(!store.set_version(&key, 7), "an absent key holds no row");
+        assert_eq!(store.get(&key), Ok(None), "the absent key stays absent");
+        put_new(&store, &record);
+        for version in [7, u64::MAX - 1] {
+            assert!(store.worker().set_version(&key, version));
+            holds(&store, &record, version, "the row reads at the set version");
+        }
     }
 
     #[test]
