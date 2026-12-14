@@ -24,6 +24,14 @@ generator written apart from this code gave, with a BLAKE3 of its own checked ag
 vectors; the layer-by-layer vectors of streams, the skew function, words, payloads and events stand in
 `mix::vectors_hold_layer_by_layer`.
 
+The event lists of five more seeds (1, 2, 3, 4294967296 and 18446744073709551615) are pinned in
+`mix::events_of_five_more_seeds_fold_to_the_second_generators_values`: for each, the byte length of the 100,000
+text lines of the digest's form, their 64-bit FNV-1a fold, the last line and the event that makes the last
+distinct payload. The values come from a second generator of the event list, written from decision 10's text
+apart from this code during the probe of this ticket; it gives the same 100,000 lines as this code for seed 0
+and for each of the five. Seeds 1 and 4294967296 make their last distinct payload at event 99,998, so their last
+event is a repeat taken without the repeat draw, the branch of the rule that seed 0 never reaches.
+
 The record values of the mix: the clock starts at 1,800,000,000,000 milliseconds and event `i` is built, and
 created, at the start plus `i`. Source `s` is the text `mix-source-<s>`, kind `k` the label `mix.kind.<k>`, and the
 delivery key the 36-character key of the event's attribute stream. The `n`th id mint takes two draws of

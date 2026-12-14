@@ -692,8 +692,7 @@ fn current(mint: &mut Mint, source: &SourceId) -> (Named, Vec<Record>) {
 
 /// A cursor of `source` in the mint's compartment, created at `AT`.
 fn source_cursor(mint: &Mint, source: SourceId) -> SourceCursor {
-    let scope = ScopeId::mint(at(AT), 1).expect("an id");
-    SourceCursor::new(source, 60_000, scope, mint.compartment(), at(AT))
+    SourceCursor::new(source, 60_000, mint.scope, mint.compartment(), at(AT))
 }
 
 /// One history commit, under a task and a subject of its own, whose times stand past `THROUGH`.
@@ -867,10 +866,15 @@ fn crowd(mint: &mut Mint, owner: TaskId, matches: usize) -> Vec<Record> {
         let source = SourceId::new(&format!("crowd-{n:04}")).expect("a source");
         records.push(Record::SourceCursor(source_cursor(mint, source)));
     }
+    let other = mint.task_id();
+    records.push(Record::Wait(mint.wait(
+        other,
+        at(AT + 10),
+        WaitState::Completed,
+    )));
     records
 }
 
-/// Every key under `entry`, in the read's order.
 fn keys_under(store: &dyn RecordStore, entry: &IndexEntry) -> Vec<Key> {
     let mut keys: Vec<Key> = Vec::new();
     loop {
@@ -884,8 +888,12 @@ fn keys_under(store: &dyn RecordStore, entry: &IndexEntry) -> Vec<Key> {
     }
 }
 
-/// The crowded entries of `owner`, each with the key that stands `TAIL` rows before its last in `store`.
-fn deep_cursors(store: &dyn RecordStore, owner: TaskId, matches: usize) -> Vec<(IndexEntry, Key)> {
+fn deep_cursors(
+    store: &dyn RecordStore,
+    records: &[Record],
+    owner: TaskId,
+    matches: usize,
+) -> Vec<(IndexEntry, Key)> {
     let entries = [
         IndexEntry::OperationTask(owner),
         IndexEntry::WaitTask(owner),
@@ -894,8 +902,20 @@ fn deep_cursors(store: &dyn RecordStore, owner: TaskId, matches: usize) -> Vec<(
         IndexEntry::Source,
     ];
     let cursor = |entry: IndexEntry| {
-        let keys = keys_under(store, &entry);
-        assert_eq!(keys.len(), matches, "{entry:?} holds every crowded record");
+        let mut keys: Vec<_> = records
+            .iter()
+            .filter(|record| index_entries(record).contains(&entry))
+            .map(Record::key)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys.len(), matches, "matching records for {entry:?}");
+        let walked = keys_under(store, &entry);
+        assert_eq!(
+            walked.len(),
+            matches,
+            "{entry:?} holds every crowded record"
+        );
+        assert_eq!(walked, keys, "the walk of {entry:?} holds each match once");
         let cursor = keys[keys.len() - TAIL - 1].clone();
         (entry, cursor)
     };
@@ -964,7 +984,7 @@ fn a_page_costs_alike_after_ten_times_the_matching_rows() {
             }
         }
         drop(store);
-        let entries = deep_cursors(&memory, owner, matches);
+        let entries = deep_cursors(&memory, &records, owner, matches);
         let expected = crowded_reads(&memory, &entries, || {});
         assert_eq!(expected.len(), 14, "two pages of seven reads");
         assert!(

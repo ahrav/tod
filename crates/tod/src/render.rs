@@ -22,10 +22,6 @@ fn dash(value: Option<impl ToString>) -> String {
     value.map_or_else(|| "-".to_owned(), |value| value.to_string())
 }
 
-fn time(at: Option<Timestamp>) -> String {
-    dash(at.map(Timestamp::as_millis))
-}
-
 fn age(at: Timestamp, then: Option<Timestamp>) -> String {
     dash(then.map(|then| at.as_millis().saturating_sub(then.as_millis())))
 }
@@ -37,7 +33,7 @@ pub fn header(at: Timestamp, paused_at: Option<Timestamp>, sources: Option<usize
     format!(
         "status at_ms={} paused={paused} paused_at_ms={} sources={sources}",
         at.as_millis(),
-        time(paused_at)
+        dash(paused_at.map(Timestamp::as_millis))
     )
 }
 
@@ -133,6 +129,19 @@ mod tests {
         for (text, printed) in cases {
             assert_eq!(escape(text), printed, "{text:?}");
         }
+        for byte in 0x21..=0x7e_u8 {
+            let text = char::from(byte).to_string();
+            let printed = if byte == b'\\' {
+                r"\x5c".to_owned()
+            } else {
+                text.clone()
+            };
+            assert_eq!(escape(&text), printed, "byte {byte:#04x}");
+        }
+        for byte in (0x00..=0x20_u8).chain([0x7f]) {
+            let text = char::from(byte).to_string();
+            assert_eq!(escape(&text), format!("\\x{byte:02x}"), "byte {byte:#04x}");
+        }
     }
 
     #[test]
@@ -167,6 +176,11 @@ mod tests {
             );
             let tail = format!("last_failure_age_ms=4 last_failure_kind={word}");
             assert!(line.ends_with(&tail), "{line}");
+            let whole = format!(
+                "source=a\\x20b state=unreadable position=7 pending=2 oldest_pending_age_ms=7 \
+                 last_good_check_age_ms=0 {tail}"
+            );
+            assert_eq!(line, whole, "a failing source's line holds every field");
         }
         let stale = Alert::StaleIntake {
             source: name,

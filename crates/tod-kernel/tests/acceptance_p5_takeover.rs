@@ -20,7 +20,7 @@ use tod_core::records::{
     InstructionVersion, Key, ModelVersion, PayloadRef, ScopeId, Serves, SourceId, Spend, Task,
     TaskId, TaskState, Timestamp, Wait, WaitState, WorkerId,
 };
-use tod_core::run::{RunRefusal, RunReply, RunRequest};
+use tod_core::run::{RunRefusal, RunReply, RunRequest, render_tool_result};
 use tod_core::trace::TraceLabel;
 use tod_core::verbs::{ModelPolicy, Step as Committed, StepEnd, ToolRequest};
 use tod_kernel::{
@@ -428,9 +428,9 @@ fn finisher() -> Role {
 }
 
 /// The reply that a job read with a positive `max` gets for the log bytes `bytes` read up to offset `next`.
-fn log_reply(bytes: &[u8], next: u64) -> RunReply {
+fn log_reply(job: CorrelationId, bytes: &[u8], next: u64) -> RunReply {
     RunReply::JobLog {
-        bytes: bytes.to_vec(),
+        bytes: render_tool_result(job, bytes),
         next,
     }
 }
@@ -1186,11 +1186,12 @@ mod acceptance {
             let start = usize::try_from(from).unwrap();
             let end = own_log.len().min(start + max as usize);
             let next = end as u64;
-            assert_eq!(hand.answered(seq), log_reply(&own_log[start..end], next));
+            let result = log_reply(own, &own_log[start..end], next);
+            assert_eq!(hand.answered(seq), result);
             for event in hand.log() {
-                if let RunEvent::Answered(n, RunReply::JobLog { bytes, .. }) = event {
+                if let RunEvent::Answered(n, reply @ RunReply::JobLog { .. }) = event {
                     assert_eq!(n, seq, "the run's own read alone carries log bytes");
-                    assert_eq!(bytes, own_log[start..end]);
+                    assert_eq!(reply, result);
                 }
             }
             let rig = &world.rig;

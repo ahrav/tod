@@ -8,11 +8,12 @@
 //! stand before the common fields at level 1, which "The rules that keep stored bytes stable" in
 //! `docs/decisions/` allows until the first store that outlives a test run. Discard stores whose `Task` layout
 //! predates `exposed` and `read_private`: if the first two `scope` bytes are each 0 or 1, the decoder can read
-//! them as those flags and shift the remaining fields. The four fields of `Scope` behind `budget` joined its
-//! level 1 shape before the first deployment, as "`Scope` gains four fields in its level 1 shape" there has it,
-//! and `Scope`'s `paused_at` stands behind them at level 1 by the same rule, so a store whose `Scope` layout
-//! predates it is discarded too. A field added at a later level stands after `schema_version`. Each `new`
-//! follows the rule under "What a record's constructor takes" in `docs/decisions/`.
+//! them as those flags and shift the remaining fields. A field added at a later level stands after
+//! `schema_version`, as "The rules that keep stored bytes stable" in `docs/decisions/` has it; the four fields of
+//! `Scope` behind `budget` joined its level 1 shape before the first deployment, as "`Scope` gains four fields in
+//! its level 1 shape" there has it. `Scope`'s `paused_at` stands behind those four at level 1 by the same rule,
+//! so a store whose `Scope` layout predates it is discarded too. Each `new` follows the rule under "What a
+//! record's constructor takes" in `docs/decisions/`.
 
 use super::{
     Alias, AliasSet, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,
@@ -36,8 +37,8 @@ use super::{
 ///
 /// `name` is what the scope is called, `aliases` its other names, `purpose` one line on what it is for, and
 /// `state` whether it is `Active` or `Archived`. The four fields describe the scope. The gate reads the scope's
-/// `parent` and `authority`, and the kernel's verbs run an `Archived` scope's tasks as they run an `Active`
-/// scope's. Scopes may share names and aliases. A host changes one of them by a store commit
+/// `parent`, `authority` and `paused_at`, and the kernel's verbs run an `Archived` scope's tasks as they run an
+/// `Active` scope's. Scopes may share names and aliases. A host changes one of them by a store commit
 /// that puts the scope as read, with that field changed, under the version read; it never builds the scope anew
 /// with [`Scope::new`], which would drop its parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,6 +261,9 @@ impl Scope {
     /// stops at its id as an unresolved chain before it loads the row. Its writers reserve the key: the operator's
     /// `pause` and `resume` of U8, a later unit, are to be its only writers, and neither `ScopeId::mint` nor the
     /// record's validation enforces it.
+    ///
+    /// The record's `state` is `Active`, its `name` is [`ScopeName::of`] its id, its `aliases` set is empty and
+    /// its `purpose` is `None`.
     #[must_use]
     pub fn store(created_at: Timestamp) -> Self {
         let id = ScopeId::STORE;

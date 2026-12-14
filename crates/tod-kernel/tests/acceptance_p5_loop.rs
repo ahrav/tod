@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::clock::Clock;
+use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
     PendingSummary, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
@@ -12,7 +14,7 @@ use tod_core::ports::runner::{
     FailedCall, InMemoryRunner, PeerMove, RunEnd, RunEvent, RunPoll, Runner, ScriptedPeer,
     Submitted,
 };
-use tod_core::ports::wiring::InMemoryPorts;
+use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, EffectKind, EventId, EventStatus,
     IntakeFailure, Key, Note, NoteId, OperationState, Scope, ScopeId, SourceCursor, SourceId,
@@ -35,6 +37,9 @@ use script::{Role, Step};
 use support::*;
 
 const LONG: u64 = 600_000;
+
+/// One relayed `register_wait` that stores a new wait accounts for three additional reads of the wait's key.
+const REGISTRATION_READS: usize = 3;
 
 struct Fixture {
     rig: Rig,
@@ -292,6 +297,45 @@ impl BlobStore for PutLog {
     ) -> Result<Option<Vec<u8>>, PortError> {
         self.inner.get(compartment, hash)
     }
+}
+
+struct ReadClock {
+    inner: Arc<dyn Clock>,
+    reads: AtomicUsize,
+}
+
+impl Clock for ReadClock {
+    fn now(&self) -> Timestamp {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.now()
+    }
+}
+
+struct DrawLog {
+    inner: Arc<dyn Entropy>,
+    draws: Mutex<Vec<u128>>,
+}
+
+impl Entropy for DrawLog {
+    fn next_u128(&self) -> u128 {
+        let draw = self.inner.next_u128();
+        locked(&self.draws).push(draw);
+        draw
+    }
+}
+
+fn counted(ports: &mut Ports) -> (Arc<ReadClock>, Arc<DrawLog>) {
+    let clock = Arc::new(ReadClock {
+        inner: ports.clock.clone(),
+        reads: AtomicUsize::new(0),
+    });
+    let entropy = Arc::new(DrawLog {
+        inner: ports.entropy.clone(),
+        draws: Mutex::new(vec![]),
+    });
+    ports.clock = clock.clone();
+    ports.entropy = entropy.clone();
+    (clock, entropy)
 }
 
 enum Failing {
@@ -729,6 +773,14 @@ mod acceptance {
                         assert_eq!(turn(did, kind).refused, None);
                         assert_eq!(fx.reply(k as u64), reply);
                         assert_eq!(commits, 1, "a wait or a step is one applied transaction");
+                        if !*in_step {
+                            let id = script::wait_at(seed, k as u64 - 1, far).correlation_id;
+                            assert_eq!(
+                                fx.store.reads(&Key::Wait(id)),
+                                REGISTRATION_READS,
+                                "pass {k} calls register_wait once"
+                            );
+                        }
                     }
                     Step::Handle(_) => {
                         assert_eq!(did, PassKind::Ended(EndCause::Parked));
@@ -821,7 +873,10 @@ mod acceptance {
             let early = script::wait_at(seed, 0, far).correlation_id;
             let completion = fx.rig.take_in(arrival("early").with_correlation_id(early));
             fx.start();
-            let before = applied.load(Ordering::SeqCst);
+            let (before, read) = (
+                applied.load(Ordering::SeqCst),
+                fx.store.reads(&Key::Wait(early)),
+            );
             assert_eq!(turn(fx.did(), RequestKind::RegisterWait).refused, None);
             assert_eq!(
                 fx.reply(1),
@@ -832,6 +887,11 @@ mod acceptance {
                 applied.load(Ordering::SeqCst) - before,
                 1,
                 "the wait and its completion are one applied transaction"
+            );
+            assert_eq!(
+                fx.store.reads(&Key::Wait(early)) - read,
+                REGISTRATION_READS,
+                "the pass calls register_wait once"
             );
             assert_eq!(fx.rig.event_status(completion), EventStatus::Handled);
         }
@@ -2539,6 +2599,11 @@ mod acceptance {
             drop(fx.worker);
             assert_eq!(fx.runner.runs(), [], "a seeking worker holds no run");
             assert_eq!(
+                *locked(&fx.logged.stops),
+                [],
+                "the drop of a seeking worker calls no stop"
+            );
+            assert_eq!(
                 snapshot(fx.rig.observer()),
                 before,
                 "the drop writes nothing"
@@ -3145,14 +3210,48 @@ mod acceptance {
                 "two workers made at one instant hold distinct ids"
             );
 
+            let own = fx.rig.ports.worker();
+            let reading = Timestamp::from_millis(START + stream.between(1, LONG));
+            own.clock().set(reading);
+            let mut ports = own.ports();
+            let (clock, entropy) = counted(&mut ports);
+            ports.record_store = NoScan::over(fx.rig.worker_store());
+            let runner = Arc::new(InMemoryRunner::default());
+            let sources = vec![fx.rig.source.clone()];
+            let mut third = Worker::new(ports, runner, sources, limits(200, LONG, page)).unwrap();
+            assert_eq!(
+                clock.reads.load(Ordering::SeqCst),
+                1,
+                "Worker::new reads its clock once"
+            );
+            let draws = locked(&entropy.draws).clone();
+            assert_eq!(draws.len(), 1, "Worker::new takes one draw");
+            let task = fx.task("third");
+            assert_eq!(third.pass().did, PassKind::Claimed);
+            assert_eq!(
+                fx.rig.task(task).0.lease_holder,
+                WorkerId::mint(reading, draws[0]),
+                "the worker's id holds its clock's reading, away from the store's time, and its one draw"
+            );
+
             let late = fx.rig.ports.worker();
             late.clock().set(Timestamp::from_millis(u64::MAX));
+            let mut ports = late.ports();
+            let (clock, entropy) = counted(&mut ports);
             let runner = Arc::new(InMemoryRunner::default());
-            let made = Worker::new(late.ports(), runner, vec![], limits(200, LONG, page));
+            let made = Worker::new(ports, runner, vec![], limits(200, LONG, page));
             assert_eq!(
                 made.err(),
                 Some(KernelError::OutOfRange),
                 "a clock outside the id range mints no worker"
+            );
+            assert_eq!(
+                (
+                    clock.reads.load(Ordering::SeqCst),
+                    locked(&entropy.draws).len()
+                ),
+                (1, 1),
+                "the refused mint read its clock once and took one draw"
             );
         }
 

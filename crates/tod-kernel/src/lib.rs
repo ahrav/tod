@@ -132,7 +132,7 @@ pub enum DenialKind {
 #[non_exhaustive]
 pub enum CheckStage {
     /// Each operation of the task, and the stored operation of each effect the finishing step names, loaded by
-    /// its derived id, is `Confirmed`.
+    /// its derived id, is `Confirmed` and stands in the task's compartment.
     Evidence,
     /// A task that serves the goal passes. For a task that serves a finding, the scope chain resolves, and each
     /// owner `judges` link to the finding whose compartment every scope of the chain can read holds exactly one

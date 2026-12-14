@@ -1,5 +1,5 @@
 use tod_core::ports::record_store::IndexEntry;
-use tod_core::records::{Alert, Key, Note, ScopeId, SourceCursor, SourceId, Timestamp};
+use tod_core::records::{Alert, Key, Note, Scope, ScopeId, SourceCursor, SourceId, Timestamp};
 use tod_core::verbs::{HealthState, IntakeHealth};
 
 use super::conditions;
@@ -118,7 +118,8 @@ impl Kernel {
     /// # Errors
     ///
     /// The first error of any source ends the read. `Unavailable` for a failed port read, a stored record that
-    /// does not decode or is of another kind than its key names, a page whose keys do not rise, or a health state that `SourceState::of` does not know;
+    /// does not decode or is of another kind than its key names, a store scope row out of the shape that
+    /// [`Kernel::store_scope_row`] names, a page whose keys do not rise, or a health state that `SourceState::of` does not know;
     /// `Contended` where `intake_health` exhausts its retries; `NotFound` where a listed cursor reads absent
     /// at `intake_health`'s read. A stored intake failure is part of `health`, never an error.
     pub fn status(&self) -> Result<FleetStatus, KernelError> {
@@ -130,18 +131,14 @@ impl Kernel {
             // `pause` in the package `tod` commits a pause at the version it read plus one, and `resume`
             // clears it in a further commit, so a standing pause sits one version past the `expected` its id
             // took. A writer of the store's scope keeps that rule while the pause stands.
-            let expected = version.saturating_sub(1);
-            let scope = ScopeId::STORE;
             alerts.push(Alert::Pause {
-                scope,
+                scope: ScopeId::STORE,
                 onset,
-                expected,
+                expected: version.saturating_sub(1),
             });
         }
-        let cursors = self
-            .holding_as(&IndexEntry::Source, |(cursor, _): (SourceCursor, u64)| {
-                cursor
-            })?;
+        let cursors: Vec<SourceCursor> =
+            self.holding_as(&IndexEntry::Source, |(cursor, _)| cursor)?;
         let mut sources = Vec::with_capacity(cursors.len());
         for mut cursor in cursors {
             let health = self.intake_health(&cursor.source)?;
@@ -171,5 +168,17 @@ impl Kernel {
             standing.push(StandingAlert::new(alert, recorded));
         }
         Ok(FleetStatus::new(at, paused_at, sources, standing))
+    }
+
+    /// The store's own scope with its store version, `None` where no row stands at [`ScopeId::STORE`], read by
+    /// the loader that `status`, `bind` and the dispatch mark read it by. The operator's `pause` and `resume`
+    /// read the row here, so each verb that reads the store's pause takes one row shape.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` for a failed read, a record of another kind at the key, and a row whose fields other than
+    /// `created_at` and `paused_at` differ from [`Scope::store`]'s: the kernel honours no pause on such a row.
+    pub fn store_scope_row(&self) -> Result<Option<(Scope, u64)>, KernelError> {
+        self.load_store_scope()
     }
 }

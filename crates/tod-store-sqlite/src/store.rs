@@ -412,15 +412,16 @@ enum Wanted<'a> {
     Due(DueIndex),
 }
 
-/// Decodes a row's body as `kind` from the engine's bytes and checks that the record's key equals the row's key,
-/// that its version is 1 or more and that it holds the `wanted` entry. A body above the binary's level is
-/// `Refused` with both numbers.
+/// The reader classifies a malformed key as damage at any body level. With a valid key, the reader refuses a
+/// body whose level exceeds the supported level and reports the stored and supported levels. A decoded record
+/// must match the key and the selected entry, and its row version must be positive.
 fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versioned, Bad> {
     let cells = (row.get_ref(0), row.get_ref(1), row.get_ref(2));
     let (Ok(ValueRef::Blob(key)), Ok(ValueRef::Integer(version)), Ok(ValueRef::Blob(body))) = cells
     else {
         return Err(Bad::Damaged);
     };
+    let key = Key::from_bytes(kind, key).map_err(|_| Bad::Damaged)?;
     let record = match decode(kind, body) {
         Ok(record) => record,
         Err(FormError::NewerThanReader { stored, reader, .. }) => {
@@ -434,7 +435,7 @@ fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versio
         }
         Err(_) => return Err(Bad::Damaged),
     };
-    let version = positive(version);
+    let version = positive(version).ok_or(Bad::Damaged)?;
     let held = match wanted {
         Wanted::Any => true,
         Wanted::Entry(entry) => index_entries(&record).contains(entry),
@@ -443,11 +444,10 @@ fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versio
             index.time_of(&record) == Some(at)
         }
     };
-    match (Key::from_bytes(kind, key), version) {
-        (Ok(key), Some(version)) if key == record.key() && held => {
-            Ok(Versioned::new(record, version))
-        }
-        _ => Err(Bad::Damaged),
+    if key == record.key() && held {
+        Ok(Versioned::new(record, version))
+    } else {
+        Err(Bad::Damaged)
     }
 }
 
@@ -596,6 +596,10 @@ fn limit(limit: PageLimit) -> i64 {
 }
 
 impl RecordStore for SqliteStore {
+    fn max_version(&self) -> u64 {
+        i64::MAX as u64
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         Self::now(self)
     }
@@ -702,11 +706,12 @@ impl RecordStore for SqliteStore {
         self.settled().rows(kind, &sql, bound, Wanted::Entry(entry))
     }
 
-    /// The index's time column answers the read, in the order of that column and the key; a first page binds
-    /// zero-length values for the pair. A cursor key of an earlier kind than the index's stands below every key
-    /// at its time, so the bound takes a zero-length key at that time; one of a later kind stands above every key
-    /// at its time, so the bound takes a zero-length key at the next millisecond, and past the largest time no
-    /// record remains.
+    /// The index's time column answers the read, in the order of that column and the key. A first page has no
+    /// bound on the pair, and a continuation behind a key of the index's kind an exclusive one. A cursor key of an
+    /// earlier kind than the index's stands below every key at its time, so the page starts at the first row of
+    /// that time; one of a later kind stands above every key at its time, so the page starts at the first row of
+    /// the next millisecond, and past the largest time no record remains. Each start compares the time alone, so
+    /// a stored key of any length reaches `checked`.
     fn records_due(
         &self,
         index: DueIndex,
@@ -716,16 +721,22 @@ impl RecordStore for SqliteStore {
     ) -> Result<Vec<Versioned>, PortError> {
         let kind = index.kind();
         let name = column_name(due_column(index));
-        let sql = format!(
-            "SELECT key, version, body, {name} FROM main.record INDEXED BY record_{name} \
-             WHERE kind = ?1 AND {name} <= ?2 AND ({name}, key) > (?3, ?4) ORDER BY {name}, key LIMIT ?5"
-        );
-        let (from, key) = match after {
-            None => (Vec::new(), Vec::new()),
-            Some((at, key)) if key.kind() == kind => (time(*at), key.to_bytes()),
-            Some((at, key)) if key.kind() < kind => (time(*at), Vec::new()),
+        let (start, from, key) = match after {
+            None => (String::new(), Vec::new(), Vec::new()),
+            Some((at, key)) if key.kind() == kind => (
+                format!(" AND ({name}, key) > (?3, ?4)"),
+                time(*at),
+                key.to_bytes(),
+            ),
+            Some((at, key)) if key.kind() < kind => {
+                (format!(" AND {name} >= ?3"), time(*at), Vec::new())
+            }
             Some((at, _)) => match at.as_millis().checked_add(1) {
-                Some(next) => (time(Timestamp::from_millis(next)), Vec::new()),
+                Some(next) => (
+                    format!(" AND {name} >= ?3"),
+                    time(Timestamp::from_millis(next)),
+                    Vec::new(),
+                ),
                 None => {
                     // The handle's checks run as for every other read before the empty page returns.
                     self.settled().idle()?;
@@ -733,6 +744,10 @@ impl RecordStore for SqliteStore {
                 }
             },
         };
+        let sql = format!(
+            "SELECT key, version, body, {name} FROM main.record INDEXED BY record_{name} \
+             WHERE kind = ?1 AND {name} <= ?2{start} ORDER BY {name}, key LIMIT ?5"
+        );
         let bound = params![kind.code(), time(through), from, key, limit(page)];
         self.settled().rows(kind, &sql, bound, Wanted::Due(index))
     }

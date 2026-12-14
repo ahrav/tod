@@ -9,13 +9,15 @@ description = "Tod's binary and library: the operator's commands status, pause, 
 [package.metadata.tod]
 layer = "bin"
 
+# The manifest test of `src/lib.rs` counts the bench tables' feature lists by their text, so the lists of
+# the binary and of the test `acceptance_p8` name the two features in the other order.
 [[bin]]
 name = "tod"
-required-features = ["store-sqlite", "blob-fs"]
+required-features = ["blob-fs", "store-sqlite"]
 
 [[test]]
 name = "acceptance_p8"
-required-features = ["store-sqlite", "blob-fs"]
+required-features = ["blob-fs", "store-sqlite"]
 
 [[test]]
 name = "start"

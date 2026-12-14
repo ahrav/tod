@@ -8,9 +8,12 @@ use tod_core::port_error::PortError;
 use tod_core::ports::model_access::{ModelRecovery, StopReason};
 use tod_core::ports::record_store::Record;
 use tod_core::records::{
-    self, CorrelationId, Cost, IntakeFailure, Key, OperationState, RunId, TaskId, Wait, WaitState,
+    self, CorrelationId, Cost, IntakeFailure, Key, Operation, OperationState, RunId, TaskId, Wait,
+    WaitState,
 };
-use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest};
+use tod_core::run::{
+    MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, RunRefusal, RunReply, RunRequest, render_tool_result,
+};
 use tod_core::verbs::{
     EffectRequest, Lease, ModelOutcome, ModelPolicy, Step, StepEnd, WaitRequest, WakeContext,
 };
@@ -23,9 +26,6 @@ pub(super) struct Answer {
     pub turn: Turn,
     pub then: Option<EndCause>,
 }
-
-/// A job read's log bytes stand in a frame beside the reply's own fields, which take at most this many bytes.
-const LOG_MARGIN: usize = 16;
 
 enum Refused {
     ByRelay(RunRefusal),
@@ -359,7 +359,6 @@ fn job_read(
     job_log(kernel, lease, job, from, max)
 }
 
-/// The read is cut to what one frame carries beside the reply's own fields.
 fn job_log(
     kernel: &Kernel,
     lease: &Lease,
@@ -368,11 +367,10 @@ fn job_log(
     max: u32,
 ) -> Result<RunReply, Refused> {
     let max = usize::try_from(max).unwrap_or(usize::MAX);
-    let max = max.min(MAX_FRAME_BODY_LEN - LOG_MARGIN);
-    let read = verb(kernel.job_log(lease, job, from, max))?;
-    Ok(RunReply::JobLog {
-        bytes: read.bytes,
-        next: read.next,
+    let max = max.min(MAX_RESULT_STORED_LEN);
+    verb(kernel.job_log(lease, job, from, max)).map(|output| RunReply::JobLog {
+        bytes: render_tool_result(output.job, &output.bytes),
+        next: output.next,
     })
 }
 
@@ -397,7 +395,7 @@ fn effect_request(
     turn: &mut Turn,
 ) -> Result<RunReply, Refused> {
     let id = verb(kernel.request_effect(lease, effect))?;
-    let Some((operation, _)) = verb(kernel.stored_operation(id))? else {
+    let Some((operation, _)) = verb(kernel.load::<Operation>(&Key::Operation(id)))? else {
         return Err(Refused::ByRelay(RunRefusal::OutcomeUnknown));
     };
     match operation.state {

@@ -1,15 +1,20 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::clock::InMemoryClock;
-use tod_core::ports::record_store::{InMemoryRecordStore, Record, RecordStore};
-use tod_core::records::{
-    Alert, CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind,
-    EventStatus, IntakeFailure, Key, Position, Scope, ScopeId, SourceCursor, SourceId, Timestamp,
-    WorkerId,
+use tod_core::ports::record_store::{
+    CommitError, DueIndex, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary, Record,
+    RecordKind, RecordStore, Transaction, Versioned,
 };
-use tod_core::verbs::HealthState;
-use tod_kernel::{FleetStatus, Kernel, SourceState, SourceStatus, StandingAlert};
+use tod_core::ports::wiring::{InMemoryPorts, Ports};
+use tod_core::records::{
+    Alert, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
+    EventKind, EventStatus, IntakeFailure, Key, Position, Scope, ScopeId, SourceCursor, SourceId,
+    TaskId, Timestamp, WorkerId,
+};
+use tod_core::verbs::{HealthState, IntakeHealth};
+use tod_kernel::{FleetStatus, Kernel, KernelError, SourceState, SourceStatus, StandingAlert};
 
 mod support;
 
@@ -62,14 +67,7 @@ impl World {
     }
 
     fn cursor(&self, source: &SourceId) -> SourceCursor {
-        match self
-            .rig
-            .row(&Key::SourceCursor(source.clone()))
-            .into_record()
-        {
-            Record::SourceCursor(cursor) => cursor,
-            other => panic!("{other:?} under a cursor key"),
-        }
+        cursor_of(&self.rig, source)
     }
 
     fn edit(&self, source: &SourceId, edit: impl FnOnce(&mut SourceCursor)) {
@@ -98,6 +96,13 @@ impl World {
     }
 }
 
+fn cursor_of(rig: &Rig, source: &SourceId) -> SourceCursor {
+    match rig.row(&Key::SourceCursor(source.clone())).into_record() {
+        Record::SourceCursor(cursor) => cursor,
+        other => panic!("{other:?} under a cursor key"),
+    }
+}
+
 fn find<'a>(status: &'a FleetStatus, source: &SourceId) -> &'a SourceStatus {
     let mut found = status.sources.iter().filter(|one| one.source == *source);
     let one = found.next().expect("the read lists the source");
@@ -110,6 +115,116 @@ const KINDS: [PortErrorKind; 3] = [
     PortErrorKind::Refused,
     PortErrorKind::OutcomeUnknown,
 ];
+
+/// `counted` returns `Unavailable` on counted call `fails + 1` and yields `inner` on the other calls. `over`
+/// counts every call through `read`; `on_source_page` counts the `records_with` reads of `IndexEntry::Source`
+/// alone.
+struct FailsAt {
+    inner: InMemoryRecordStore,
+    fails: usize,
+    calls: AtomicUsize,
+    pages: bool,
+}
+
+impl FailsAt {
+    fn over(inner: InMemoryRecordStore, fails: usize) -> Arc<Self> {
+        Self::counting(inner, fails, false)
+    }
+
+    fn on_source_page(inner: InMemoryRecordStore, page: usize) -> Arc<Self> {
+        Self::counting(inner, page, true)
+    }
+
+    fn counting(inner: InMemoryRecordStore, fails: usize, pages: bool) -> Arc<Self> {
+        let calls = AtomicUsize::new(0);
+        Arc::new(Self {
+            inner,
+            fails,
+            calls,
+            pages,
+        })
+    }
+
+    fn fired(&self) -> bool {
+        self.calls.load(Ordering::SeqCst) > self.fails
+    }
+
+    fn read(&self) -> Result<&InMemoryRecordStore, PortError> {
+        self.counted(!self.pages)
+    }
+
+    fn counted(&self, counts: bool) -> Result<&InMemoryRecordStore, PortError> {
+        if counts && self.calls.fetch_add(1, Ordering::SeqCst) == self.fails {
+            return Err(PortError::new(PortErrorKind::Unavailable, "an armed fault"));
+        }
+        Ok(&self.inner)
+    }
+}
+
+impl RecordStore for FailsAt {
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.read()?.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        self.read()?.get(key)
+    }
+
+    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        panic!("the status read scans the {kind:?} records")
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.read()?.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.read()?.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.read()?
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.read()?.open_waits_of_task(task, after, limit)
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        let counts = !self.pages || *entry == IndexEntry::Source;
+        self.counted(counts)?.records_with(entry, after, limit)
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.read()?.records_due(index, through, after, limit)
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        panic!("the status read commits {transaction:?}")
+    }
+}
 
 mod acceptance {
     mod p8 {
@@ -125,7 +240,10 @@ mod acceptance {
             let kind = KINDS[stream.index(KINDS.len())];
             let world = World::new(STALE_AFTER_MS);
             let scope = world.rig.scope;
-            for (count, idle) in [(0, HealthState::Quiet), (pending, HealthState::Busy)] {
+            for (count, idle, state) in [
+                (0, HealthState::Quiet, SourceState::Quiet),
+                (pending, HealthState::Busy, SourceState::Busy),
+            ] {
                 let [good, bad] =
                     ["good", "bad"].map(|name| world.source(&format!("{name}-{count}"), scope));
                 for source in [&good, &bad] {
@@ -147,7 +265,17 @@ mod acceptance {
                     "a failing source never reads as an idle one"
                 );
                 assert_eq!(bad.state, SourceState::Unreadable);
+                assert_eq!(
+                    good.state, state,
+                    "the good source reads as its fixture makes it"
+                );
                 assert_eq!(good.health.state, idle);
+                let seeded = Position::new(position).unwrap();
+                let mut held = IntakeHealth::new(idle, seeded, usize::try_from(count).unwrap());
+                held.checked_at = Some(world.ago(checked));
+                held.oldest_pending_at = count.checked_sub(1).map(|oldest| world.ago(oldest));
+                let rule = "the good source's answer holds each value its fixture seeded";
+                assert_eq!(good.health, held, "{rule}");
                 assert_eq!(bad.health.last_failure, Some(failure));
                 let mut same = bad.health.clone();
                 (same.state, same.last_failure) = (idle, None);
@@ -347,12 +475,7 @@ mod acceptance {
             let (rig, hooked) = Rig::over(Hooked::over);
             rig.observer().advance(10 * STALE_AFTER_MS);
             let now = rig.observer().now().unwrap();
-            let Record::SourceCursor(mut checked) = rig
-                .row(&Key::SourceCursor(rig.source.clone()))
-                .into_record()
-            else {
-                panic!("the rig's cursor")
-            };
+            let mut checked = cursor_of(&rig, &rig.source);
             checked.checked_at = Some(now);
             hooked.after_read(peer_put(&rig, Record::SourceCursor(checked)));
             let status = rig.kernel.status().unwrap();
@@ -366,14 +489,17 @@ mod acceptance {
             let (rig, hooked) = Rig::over(Hooked::over);
             rig.observer().advance(10 * STALE_AFTER_MS);
             let at = rig.observer().now().unwrap();
-            let Record::SourceCursor(mut edge) = rig
-                .row(&Key::SourceCursor(rig.source.clone()))
-                .into_record()
-            else {
-                panic!("the rig's cursor")
-            };
+            let mut edge = cursor_of(&rig, &rig.source);
             edge.checked_at = Some(Timestamp::from_millis(at.as_millis() - STALE_AFTER_MS));
+            let pending_at = Timestamp::from_millis(at.as_millis() - edge.pending_after_ms);
+            let (source, scope, compartment) = (edge.source.clone(), edge.scope, edge.compartment);
             rig.put(Record::SourceCursor(edge));
+            let id = EventId::mint(pending_at, rig.draw()).unwrap();
+            let delivery = DeliveryId::new(source, DeliveryKey::new("edge").unwrap());
+            let kind = EventKind::new("build").unwrap();
+            let hash = ContentHash::of(b"edge");
+            let event = Event::new(id, delivery, kind, hash, scope, compartment, pending_at);
+            rig.put(Record::Event(event));
             let clock = rig.worker_store();
             hooked.before_read(move || clock.advance(1));
             let status = rig.kernel.status().unwrap();
@@ -386,7 +512,110 @@ mod acceptance {
                 HealthState::Stale,
                 "{rule}: the health answer reads later"
             );
+            let rule = format!("{rule}: the oldest pending event stands at its bound");
+            assert_eq!(one.health.pending, 1, "{rule}");
+            assert_eq!(one.health.oldest_pending_at, Some(pending_at), "{rule}");
             assert_eq!(status.alerts, Vec::new(), "{rule}");
+
+            let (rig, hooked) = Rig::over(Hooked::over);
+            rig.observer().advance(10 * STALE_AFTER_MS);
+            let now = rig.observer().now().unwrap();
+            let mut checked = cursor_of(&rig, &rig.source);
+            let later = Timestamp::from_millis(now.as_millis() + STALE_AFTER_MS + 1);
+            checked.checked_at = Some(later);
+            let (clock, land) = (
+                rig.worker_store(),
+                peer_put(&rig, Record::SourceCursor(checked)),
+            );
+            hooked.after_read(move || {
+                clock.set(later);
+                land();
+            });
+            let status = rig.kernel.status().unwrap();
+            let rule = "a check stamped past the read's time by more than the bound is no age";
+            assert_eq!(hooked.ran().after_read, 1, "{rule}");
+            assert_eq!(status.at, now, "{rule}");
+            let one = find(&status, &rig.source);
+            assert_eq!(one.health.checked_at, Some(later), "{rule}");
+            assert_eq!(one.state, SourceState::Quiet, "{rule}");
+            assert_eq!(status.alerts, Vec::new(), "{rule}");
+
+            let (rig, hooked) = Rig::over(Hooked::over);
+            let at = rig.observer().now().unwrap();
+            let paused = Timestamp::from_millis(at.as_millis() + late);
+            let mut store = Scope::store(paused);
+            store.paused_at = Some(paused);
+            let second = SourceId::new("second").unwrap();
+            let compartment = CompartmentId::of(rig.scope);
+            let cursor =
+                SourceCursor::new(second.clone(), STALE_AFTER_MS, rig.scope, compartment, at);
+            rig.put(Record::SourceCursor(cursor));
+            let (clock, put) = (rig.worker_store(), peer_put(&rig, Record::Scope(store)));
+            hooked.before_get(Key::Scope(ScopeId::STORE), move || {
+                clock.advance(late);
+                put();
+            });
+            let reads = hooked.clock_reads();
+            let status = rig.kernel.status().unwrap();
+            let reads = hooked.clock_reads() - reads;
+            let rule = "a pause committed after the first reading shows with its own, later time";
+            assert_eq!(hooked.ran().before_get, 1, "{rule}");
+            assert_eq!((status.at, status.paused_at), (at, Some(paused)), "{rule}");
+            let alert = Alert::Pause {
+                scope: ScopeId::STORE,
+                onset: paused,
+                expected: 0,
+            };
+            let standing = vec![StandingAlert::new(alert, false)];
+            assert_eq!(status.alerts, standing, "{rule}");
+            for source in [&rig.source, &second] {
+                assert_eq!(find(&status, source).state, SourceState::Paused, "{rule}");
+            }
+            let rule = "the store's scope is read once for all sources";
+            assert_eq!(hooked.reads(&Key::Scope(ScopeId::STORE)), 1, "{rule}");
+            let health = hooked.clock_reads();
+            for source in [&rig.source, &second] {
+                assert!(rig.kernel.intake_health(source).is_ok());
+            }
+            let health = hooked.clock_reads() - health;
+            let rule = "one status call reads the store's clock once, beside the readings of its health answers";
+            assert!(health > 0, "{rule}: each health answer reads the clock");
+            assert_eq!(reads, health + 1, "{rule}");
+
+            let bare = InMemoryPorts::new(7);
+            let hooked = Hooked::over(bare.record_store().worker());
+            let mut ports: Ports = bare.ports();
+            ports.record_store = hooked.clone();
+            let worker = WorkerId::mint(Timestamp::from_millis(START), 2).unwrap();
+            let status = Kernel::new(ports, worker).status().unwrap();
+            let rule = "one status call over a store with no source reads the store's clock once";
+            assert_eq!(status.sources, Vec::new(), "{rule}");
+            assert_eq!(hooked.clock_reads(), 1, "{rule}");
+
+            let (rig, hooked) = Rig::over(Hooked::over);
+            let at = rig.observer().now().unwrap();
+            let mut store = Scope::store(at);
+            store.paused_at = Some(at);
+            let under = SourceId::new("under-the-store").unwrap();
+            let compartment = CompartmentId::of(ScopeId::STORE);
+            let mut cursor = SourceCursor::new(
+                under.clone(),
+                STALE_AFTER_MS,
+                ScopeId::STORE,
+                compartment,
+                at,
+            );
+            cursor.checked_at = Some(at);
+            rig.put(Record::SourceCursor(cursor));
+            let put = peer_put(&rig, Record::Scope(store));
+            hooked.after_get(Key::Scope(ScopeId::STORE), put);
+            let status = rig.kernel.status().unwrap();
+            let rule = "a cursor under the store's scope is judged from the one read of that scope";
+            assert_eq!(hooked.ran().after_get, 1, "{rule}");
+            assert_eq!(hooked.reads(&Key::Scope(ScopeId::STORE)), 1, "{rule}");
+            assert_eq!(status.paused_at, None, "{rule}");
+            assert_eq!(status.alerts, Vec::new(), "{rule}");
+            assert_eq!(find(&status, &under).state, SourceState::Quiet, "{rule}");
         }
 
         #[test]
@@ -467,7 +696,11 @@ mod acceptance {
             let alert = Alert::OldWork { source, onset };
             let rule = "an onset on the cursor with no note reads as not recorded";
             let standing = vec![StandingAlert::new(alert, false)];
+            let (rows, commits) = (snapshot(world.observer()), world.commits());
             assert_eq!(world.status().alerts, standing, "{rule}");
+            let rule = "a read that finds a stored onset with no note writes nothing";
+            assert_eq!(snapshot(world.observer()), rows, "{rule}");
+            assert_eq!(world.commits(), commits, "{rule}");
 
             let world = World::new((1 << 48) + 2 * STALE_AFTER_MS);
             let source = world.source("far", world.rig.scope);
@@ -479,6 +712,24 @@ mod acceptance {
             let rule = "a condition whose id is out of range reads as not recorded";
             let standing = vec![StandingAlert::new(alert, false)];
             assert_eq!(world.status().alerts, standing, "{rule}");
+
+            let world = World::new(2 * STALE_AFTER_MS);
+            let source = world.source("unchecked", world.rig.scope);
+            let created = world.ago(STALE_AFTER_MS + late);
+            world.edit(&source, |cursor| {
+                cursor.checked_at = None;
+                cursor.created_at = created;
+            });
+            let onset = Timestamp::from_millis(created.as_millis() + STALE_AFTER_MS);
+            let alert = Alert::StaleIntake {
+                source: source.clone(),
+                onset,
+            };
+            let status = world.status();
+            let rule = "a cursor with no good check ages from its creation";
+            let standing = vec![StandingAlert::new(alert, false)];
+            assert_eq!(status.alerts, standing, "{rule}");
+            assert_eq!(find(&status, &source).state, SourceState::Stale, "{rule}");
         }
 
         #[test]
@@ -496,6 +747,7 @@ mod acceptance {
                 .collect();
             let mut order = names.clone();
             stream.shuffle(&mut order);
+            let late = stream.between(1, STALE_AFTER_MS);
             let world = World::new(0);
             for name in &order {
                 world.source(name, world.rig.scope);
@@ -510,6 +762,56 @@ mod acceptance {
                 .collect();
             assert_eq!(listed.len(), 65, "one more source than a page");
             assert_eq!(listed, names, "each source once, in name order");
+            let failing = FailsAt::on_source_page(world.rig.worker_store(), 1);
+            let (mut ports, _) = world.rig.worker_ports();
+            ports.record_store = failing.clone();
+            let worker = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let read = Kernel::new(ports, worker).status();
+            let rule = "a fleet that needs a second page of sources, and whose second page fails, answers no fleet";
+            assert!(failing.fired(), "{rule}: the read asks for the second page");
+            assert_eq!(read, Err(KernelError::Unavailable), "{rule}");
+
+            let world = World::new(3 * STALE_AFTER_MS);
+            let child = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let record = world
+                .rig
+                .scope_record(child, Some(world.rig.scope), &[child]);
+            world.rig.put(Record::Scope(record));
+            let source = world.source("late", child);
+            world.edit(&source, |cursor| {
+                cursor.checked_at = Some(world.ago(STALE_AFTER_MS + late));
+            });
+            let threshold = world.cursor(&source).pending_after_ms;
+            world.pending(&source, "old", world.ago(threshold + late));
+            let mut store = Scope::store(world.now());
+            store.paused_at = Some(world.now());
+            world.rig.put(Record::Scope(store));
+            assert!(world.rig.kernel.raise_alerts(&source).is_ok());
+            let whole = world.status();
+            let recorded: Vec<bool> = whole.alerts.iter().map(|one| one.recorded).collect();
+            let rule =
+                "the pause with no note, then the source's stale intake and old work with theirs";
+            assert_eq!(recorded, [false, true, true], "{rule}");
+            let commits = world.commits();
+            let mut reads = 0;
+            loop {
+                let failing = FailsAt::over(world.rig.worker_store(), reads);
+                let (mut ports, _) = world.rig.worker_ports();
+                ports.record_store = failing.clone();
+                let worker = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+                let read = Kernel::new(ports, worker).status();
+                if !failing.fired() {
+                    assert_eq!(read, Ok(whole), "a read whose every port read passes");
+                    break;
+                }
+                let rule = format!("a read that fails after {reads} port reads answers no fleet");
+                assert_eq!(read, Err(KernelError::Unavailable), "{rule}");
+                reads += 1;
+            }
+            let rule =
+                "the store's clock, the store's scope, a page, and each source's and alert's reads";
+            assert!(reads >= 10, "{rule}: {reads}");
+            assert_eq!(world.commits(), commits, "the read commits nothing");
         }
     }
 }

@@ -1,7 +1,7 @@
 use super::{Alert, AlertKind};
 use crate::records::{
-    Authority, Budget, CompartmentId, ContentHash, Cost, GoalVersion, Key, NoteId, SchemaVersion,
-    Scope, ScopeId, SourceId, Timestamp,
+    AliasSet, Authority, Budget, CompartmentId, ContentHash, Cost, GoalVersion, Key, NoteId,
+    SchemaVersion, Scope, ScopeId, ScopeState, SourceId, Timestamp,
 };
 
 const ONSET: u64 = 1_700_000_060_000;
@@ -200,6 +200,10 @@ fn the_store_s_scope_is_the_last_id_and_holds_nothing() {
     assert_eq!(store.paused_at, None);
     assert_eq!(store.authority, Authority::empty());
     assert_eq!(store.budget, zero);
+    assert_eq!(store.name.as_str(), "ffffffffffffffffffffffffffffffff");
+    assert_eq!(store.aliases, AliasSet::empty());
+    assert_eq!(store.purpose, None);
+    assert_eq!(store.state, ScopeState::Active);
     assert_eq!(
         (store.scope, store.compartment),
         (ScopeId::STORE, compartment)
