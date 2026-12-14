@@ -256,4 +256,16 @@ mod tests {
         assert_eq!(judged(Ok(none), gone, MASK), Err(Refusal::Unreadable));
         assert_eq!(judged(unread, gone, MASK), Err(Refusal::Unreadable));
     }
+
+    #[test]
+    fn a_refusal_names_its_descriptor() {
+        assert_eq!(
+            Refusal::Inherited(7).to_string(),
+            "descriptor 7 is open with close-on-exec clear, and a child would hold it"
+        );
+        assert_eq!(
+            Refusal::Unreadable.to_string(),
+            "the descriptor table could not be read"
+        );
+    }
 }

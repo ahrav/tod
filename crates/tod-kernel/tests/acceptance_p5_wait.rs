@@ -14,7 +14,10 @@ mod acceptance {
         use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::blob_store::BlobStore;
 
-        use tod_core::ports::model_access::{ModelAccess, ModelError, ModelFault, ModelRecovery};
+        use tod_core::ports::model_access::{
+            ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRecovery, ModelRequest,
+            Submitted,
+        };
         use tod_core::ports::record_store::{PageLimit, Record, RecordStore, Versioned};
         use tod_core::ports::runner::{InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
         use tod_core::ports::sandbox::{COMMAND_V1, Submission};
@@ -99,6 +102,35 @@ mod acceptance {
             }
         }
 
+        /// The wrapper quotes every request at zero, counts its quotes and forwards every other call.
+        struct Free {
+            inner: Arc<dyn ModelAccess>,
+            quotes: Arc<AtomicUsize>,
+        }
+
+        impl ModelAccess for Free {
+            fn submit(
+                &self,
+                correlation: CorrelationId,
+                request: &[u8],
+            ) -> Result<Submitted, PortError> {
+                self.inner.submit(correlation, request)
+            }
+
+            fn quote(&self, _model: &ModelVersion, _prompt_len: u64, _max_output: u32) -> Cost {
+                self.quotes.fetch_add(1, Ordering::SeqCst);
+                cost(0)
+            }
+
+            fn call(
+                &self,
+                correlation: CorrelationId,
+                request: &ModelRequest<'_>,
+            ) -> Result<ModelAnswer, ModelError> {
+                self.inner.call(correlation, request)
+            }
+        }
+
         /// One task's runs over a worker with a model policy and a wait budget, in the rig's scope with a cap
         /// that admits every call of the case.
         struct World {
@@ -124,6 +156,15 @@ mod acceptance {
         impl World {
             /// A fresh world of `seed`: the same seed draws the same policy, task and bytes in every world.
             fn new(seed: u64, budget: Cost) -> Self {
+                Self::over(seed, budget, |model| model)
+            }
+
+            /// A fresh world of `seed` whose worker reaches the model through `wrap` of the rig's stand-in.
+            fn over(
+                seed: u64,
+                budget: Cost,
+                wrap: impl FnOnce(Arc<dyn ModelAccess>) -> Arc<dyn ModelAccess>,
+            ) -> Self {
                 let mut draws = Stream::new(seed, "wait-budget");
                 let rig = Rig::new();
                 let mut scope = rig.scope_record(rig.scope, None, &[rig.scope]);
@@ -137,6 +178,7 @@ mod acceptance {
                 let store = Hooked::over(rig.worker_store());
                 ports.record_store = store.clone();
                 ports.destination = rig.destination.clone();
+                ports.model_access = wrap(ports.model_access);
                 let puts = Arc::new(Puts {
                     inner: ports.blob_store.clone(),
                     count: AtomicUsize::new(0),
@@ -823,11 +865,99 @@ mod acceptance {
             assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
         }
 
+        /// With the budget zero a model call under the run's open wait is quiet where the model quotes zero
+        /// too: the kernel asked the quote, and the stand-in holds no call.
+        fn free_model(seed: u64, route: Route) {
+            let quotes = Arc::new(AtomicUsize::new(0));
+            let counted = quotes.clone();
+            let mut world = World::over(seed, cost(0), move |inner| {
+                Arc::new(Free {
+                    inner,
+                    quotes: counted,
+                })
+            });
+            let (store, named) = world.store(route);
+            let call = world.model_call();
+            world.start(vec![store, call]);
+            world.stored(route, named);
+            world.quiet(&format!(
+                "{route:?}: a model call that quotes zero under the zero budget"
+            ));
+            assert!(
+                quotes.load(Ordering::SeqCst) > 0,
+                "{route:?}: the call reached its quote"
+            );
+        }
+
+        /// A load that finds a wait of the run's set settled marks it: the run names the settled wait again, and
+        /// the reload of the effect behind it reads no row of that wait.
+        fn settled_wait_is_read_once(seed: u64, route: Route) {
+            let mut world = World::new(seed, cost(u64::MAX));
+            let (store, named) = world.store(route);
+            let id = named.expect("a route that names its wait");
+            let again = RunRequest::RegisterWait(wait_on(id, START + LONG));
+            let effect = RunRequest::RequestEffect(world.effect("send"));
+            world.start(vec![store, again, effect]);
+            world.stored(route, named);
+            world.settle(id, route);
+            let key = Key::Wait(id);
+            let before = world.store.reads(&key);
+            world.relayed();
+            let reads = world.store.reads(&key);
+            assert!(
+                reads > before,
+                "{route:?}: the request that names the settled wait loads it"
+            );
+            let sent = world.passes("an effect behind the settled wait");
+            assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
+            assert_eq!(
+                world.store.reads(&key),
+                reads,
+                "{route:?}: the effect's reload reads no settled wait"
+            );
+        }
+
+        /// A job read of an id that no row holds joins nothing to the run's set. Once another session stores an
+        /// open wait of the task under that id, the run's model call under the zero budget is answered and its
+        /// effect passes.
+        fn read_joins_nothing(seed: u64) {
+            let mut world = World::new(seed, cost(0));
+            let id = world.rig.correlation();
+            let read = RunRequest::JobRead {
+                job: id,
+                from: 0,
+                max: 0,
+            };
+            let call = world.model_call();
+            let effect = RunRequest::RequestEffect(world.effect("send"));
+            world.start(vec![read, call, effect]);
+            let absent = KernelError::NotFound(Key::Wait(id));
+            world.invalid(absent, "a job read of an id that no row holds");
+            let (task, _) = world.rig.task(world.task);
+            let own = Wait::new(
+                id,
+                world.task,
+                Trigger::CompletionEvent,
+                Timestamp::from_millis(START + LONG),
+                CancelRule::WithTask,
+                task.scope,
+                task.compartment,
+                world.rig.at(),
+            );
+            world.rig.put(Record::Wait(own));
+            assert_eq!(world.rig.wait(id).state, WaitState::Open);
+            let answer = world.passes("a model call beside a wait that the run did not store");
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            let sent = world.passes("an effect behind that call");
+            assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
+        }
+
         #[test]
         fn wait_budget_reads_and_plans_only() {
             let seed = tod_seed();
             for route in ROUTES {
                 zero_budget(seed, route);
+                free_model(seed, route);
                 budgeted(seed, route);
                 summed(seed, route);
                 faulted(seed, route);
@@ -835,7 +965,11 @@ mod acceptance {
                 denied(seed, route);
                 failed_reload(seed, route);
             }
+            for route in [Route::Register, Route::Step] {
+                settled_wait_is_read_once(seed, route);
+            }
             uncounted(seed);
+            read_joins_nothing(seed);
         }
     }
 }
