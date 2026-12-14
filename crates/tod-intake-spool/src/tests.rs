@@ -5565,6 +5565,37 @@ fn a_join_refuses_a_spool_file_on_another_inode_than_the_one_it_began_with() {
 }
 
 #[test]
+fn a_first_open_keeps_the_directory_exclusive_through_its_sync_and_shares_it_at_its_return() {
+    let mut case = case("exclusive-through-sync");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let shared = |when: &str| {
+        let second = File::open(&dir).expect("open the spool directory");
+        match second.try_lock_shared() {
+            Ok(()) => true,
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(std::fs::TryLockError::Error(error)) => {
+                panic!("try the directory's lock {when}: {error}")
+            }
+        }
+    };
+    let inside = std::cell::Cell::new(None);
+    let sync = |handle: &File| {
+        inside.set(Some(shared("inside the sync")));
+        handle.sync_all()
+    };
+    let opened =
+        IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &sync).expect("open");
+    assert_eq!(
+        (inside.get(), shared("behind the open")),
+        (Some(false), true),
+        "a second descriptor's shared try is refused inside the first open's sync and passes once the open has returned"
+    );
+    drop(opened);
+    case.remove();
+}
+
+#[test]
 fn a_first_open_without_a_usable_opening_lock_syncs_the_directory_once() {
     let mut case = case("fallback-sync");
     let (dir, created) = spool(&mut case);
@@ -5609,6 +5640,46 @@ fn a_first_open_without_a_usable_opening_lock_syncs_the_directory_once() {
         (Ok(()), 0),
         "the refused open released the directory's lock: the next open takes it at its first try"
     );
+    case.remove();
+}
+
+#[test]
+fn a_handle_that_fails_without_a_usable_opening_lock_releases_the_directory() {
+    let mut case = case("fallback-failed-handle");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    std::fs::remove_file(dir.join(super::LOCK_FILE)).expect("remove spool.lock by name");
+    let free = |when: &str| {
+        let second = File::open(&dir).expect("open the spool directory");
+        match second.try_lock() {
+            Ok(()) => true,
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(std::fs::TryLockError::Error(error)) => {
+                panic!("try the directory's lock {when}: {error}")
+            }
+        }
+    };
+    let handle = IntakeSpool::open(&dir).expect("open without spool.lock");
+    let name = source("producer");
+    handle.append(&name, &arrival("a")).expect("append");
+    assert!(
+        !free("beside the live handle"),
+        "the live handle holds the directory's lock"
+    );
+    other(&dir, Duration::from_secs(5))
+        .execute("DELETE FROM source", [])
+        .expect("delete the source row beside its delivery");
+    let failed = handle.last(&name).expect_err("the planted damage");
+    assert_eq!(
+        failed.detail(),
+        "the source's stored deliveries are damaged",
+        "the planted damage fails the handle"
+    );
+    assert!(
+        free("beside the failed handle"),
+        "the failed handle released the directory's lock"
+    );
+    drop(handle);
     case.remove();
 }
 
