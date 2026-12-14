@@ -56,13 +56,52 @@ no loop, no assumption; 6 covers] kani 0.68.0 cbmc 6.11.0: ";
 const I6_CALL: &str = "3:kani --harness kani_i6_fencing";
 const USAGE_LINE: &str = "usage: cargo xtask formal [--row <ledger row id>]\n";
 
+/// The stand-ins of the model's lane: `unshare` logs its call and starts what follows its `--`, `ip` does
+/// nothing, `ss` prints `STAND_SS`, and `quint` logs its arguments, its physical directory and its `TMPDIR`,
+/// then answers `--version` with `STAND_QUINT_VERSION` and a check with `STAND_QUINT_OUT` and its status.
+const UNSHARE: &str = "#!/bin/sh\nprintf 'unshare %s\\n' \"$*\" >> \"$STAND_DIR/quint-calls\"\n\
+while [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n";
+const IP: &str = "#!/bin/sh\nexit 0\n";
+const SS: &str = "#!/bin/sh\nprintf '%s' \"$STAND_SS\"\n";
+const QUINT: &str = "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$*\" \"$(pwd -P)\" \"$TMPDIR\" >> \"$STAND_DIR/quint-calls\"\n\
+case \"$1\" in --version) printf '%s' \"$STAND_QUINT_VERSION\"; exit 0 ;; esac\n\
+printf '%s' \"$STAND_QUINT_OUT\"; exit \"$STAND_QUINT_STATUS\"\n";
+const MODEL_PASS: &str = "Model checking completed. No error has been found.\n\
+28670429 states generated, 5690695 distinct states found, 0 states left on queue.\n";
+const MODEL_PREFIX: &str = "formal: model quint-tlc exhaustive-within-bounds [2 workers, 1 task, 1 wait, 1 action, \
+tokens to 3, 1 kill, 1 send and 1 read a worker, start bound, commits as one step; i2 i3 i6; 5690695 distinct states] \
+quint 0.35.0 apalache 0.63.0: ";
+const SS_HEADER: &str = "State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n";
+/// The pinned distribution's launcher under the stand's Quint home.
+const LAUNCHER: &str = "home/apalache-dist-0.63.0/apalache/bin/apalache-mc";
+
 fn root() -> PathBuf {
     fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
-/// The plain names a stand makes in its directory: the stand-in, the link to the root and the log the stand-in
-/// writes when it runs.
-const NAMES: [&str; 3] = ["cargo", "root-link", "calls"];
+/// The plain names a stand makes in its directory: the stand-ins, the link to the root and the logs the
+/// stand-ins write when they run.
+const NAMES: [&str; 8] = [
+    "cargo",
+    "root-link",
+    "calls",
+    "unshare",
+    "ip",
+    "ss",
+    "quint",
+    "quint-calls",
+];
+
+/// The directories a stand makes, each removed empty, the innermost first: the model's scratch directory
+/// stands in `tmp` while a run lasts, so a run that leaves it fails the case's end.
+const DIRS: [&str; 6] = [
+    "home/apalache-dist-0.63.0/apalache/bin",
+    "home/apalache-dist-0.63.0/apalache",
+    "home/apalache-dist-0.63.0",
+    "home",
+    "empty-home",
+    "tmp",
+];
 
 /// Makes `dir` new: the case fails with a line that names the path where the name already stands.
 fn new_dir(dir: &Path) {
@@ -104,8 +143,20 @@ impl Stand {
             .join(format!("runner-{name}-{}-{nanos}", std::process::id()));
         new_dir(&dir);
         let stand = Stand { dir };
-        fs::write(stand.dir.join("cargo"), STAND_IN).unwrap();
-        fs::set_permissions(stand.dir.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+        for (name, script) in [
+            ("cargo", STAND_IN),
+            ("unshare", UNSHARE),
+            ("ip", IP),
+            ("ss", SS),
+            ("quint", QUINT),
+        ] {
+            fs::write(stand.dir.join(name), script).unwrap();
+            fs::set_permissions(stand.dir.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for dir in DIRS.iter().rev() {
+            new_dir(&stand.dir.join(dir));
+        }
+        fs::write(stand.dir.join(LAUNCHER), "").unwrap();
         symlink(root(), stand.dir.join("root-link")).unwrap();
         stand
     }
@@ -135,8 +186,20 @@ impl Stand {
             .env("STAND_OUT_I2", I2_PASS)
             .env("STAND_OUT_I6", I6_PASS)
             .env("STAND_ERR", run.1)
-            .env("STAND_STATUS", run.2.to_string());
+            .env("STAND_STATUS", run.2.to_string())
+            .env("TMPDIR", self.dir.join("tmp"))
+            .env("QUINT_HOME", self.dir.join("home"))
+            .env("STAND_QUINT_VERSION", "0.35.0\n")
+            .env("STAND_QUINT_OUT", MODEL_PASS)
+            .env("STAND_QUINT_STATUS", "0")
+            .env("STAND_SS", SS_HEADER);
         command
+    }
+
+    /// The model lane's calls: `quint --version`, then `unshare` with the check behind it, each as logged.
+    fn quint_calls(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.dir.join("quint-calls")).unwrap_or_default();
+        log.lines().map(str::to_string).collect()
     }
 
     /// The bare command with the arguments `formal --row i3-wait-settles-once`.
@@ -165,6 +228,13 @@ impl Stand {
 impl Drop for Stand {
     fn drop(&mut self) {
         if !std::thread::panicking() {
+            fs::remove_file(self.dir.join(LAUNCHER)).unwrap();
+            for dir in DIRS {
+                let path = self.dir.join(dir);
+                if let Err(error) = fs::remove_dir(&path) {
+                    panic!("removing {}: {error}", path.display());
+                }
+            }
             remove_by_name(&self.dir, &NAMES);
         }
     }
@@ -395,8 +465,8 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
     for (args, refusal) in [
         (&["formal", "--record"][..], USAGE_LINE),
         (
-            &["formal", "--row", "model-i2"],
-            "formal: no lane judges the row model-i2\n",
+            &["formal", "--row", "model-code-link"],
+            "formal: no lane judges the row model-code-link\n",
         ),
     ] {
         let command = || {
@@ -420,6 +490,44 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
     }
 }
 
+/// A full run's standard output holds the lane lines `lanes` alone, and its status is `lane_status`.
+fn assert_full_run(output: &Output, lanes: &str, lane_status: i32) {
+    assert_eq!(String::from_utf8_lossy(&output.stdout), lanes);
+    assert_eq!(output.status.code(), Some(lane_status));
+}
+
+/// The model lane's two quint calls and the `unshare` between them: the probe and the check each in one new
+/// scratch directory under the stand's `tmp`, with `TMPDIR` inside it, and the model named by its whole path.
+fn assert_model_calls(stand: &Stand) {
+    let calls = stand.quint_calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    let model = root().join("quint/tod_kernel.qnt");
+    let check = format!(
+        "verify {} --main main --backend tlc --apalache-version 0.63.0 --invariants i2 i3 i6",
+        model.display()
+    );
+    let unshare = format!(
+        "unshare --user --map-root-user --net -- sh -c ip link set lo up && exec \"$@\" sh quint {check}"
+    );
+    assert_eq!(calls[1], unshare);
+    let (probe, run) = (
+        calls[0].split('|').collect::<Vec<_>>(),
+        calls[2].split('|').collect::<Vec<_>>(),
+    );
+    assert_eq!((probe[0], run[0]), ("--version", check.as_str()));
+    let tmp = fs::canonicalize(stand.dir.join("tmp")).unwrap();
+    let scratch = probe[1];
+    let name = scratch
+        .strip_prefix(&format!("{}/", tmp.display()))
+        .unwrap_or_else(|| panic!("{scratch}"));
+    assert!(
+        name.starts_with("tod-formal-") && !name.contains('/'),
+        "{name}"
+    );
+    assert_eq!(&probe[1..], [scratch, &format!("{scratch}/tmp")]);
+    assert_eq!(&run[1..], [scratch, &format!("{scratch}/tmp")]);
+}
+
 #[test]
 fn a_run_of_every_row_probes_ahead_of_each_lanes_own_harness_and_reads_each_lanes_own_run() {
     let stand = Stand::new("all");
@@ -428,10 +536,9 @@ fn a_run_of_every_row_probes_ahead_of_each_lanes_own_harness_and_reads_each_lane
         .arg("formal")
         .output()
         .unwrap();
-    let lines = format!("{I2_PREFIX}pass\n{PREFIX}pass\n{I6_PREFIX}pass\n");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), lines);
+    let lines = format!("{I2_PREFIX}pass\n{PREFIX}pass\n{I6_PREFIX}pass\n{MODEL_PREFIX}pass\n");
+    assert_full_run(&output, &lines, 0);
     assert!(output.stderr.is_empty(), "{output:?}");
-    assert_eq!(output.status.code(), Some(0));
     let calls = [
         PROBE_CALL,
         I2_CALL,
@@ -442,6 +549,7 @@ fn a_run_of_every_row_probes_ahead_of_each_lanes_own_harness_and_reads_each_lane
     ];
     assert_eq!(stand.calls(), calls);
     assert_each_call_ran_at_the_root_with_the_childs_environment(&stand);
+    assert_model_calls(&stand);
 
     let stand = Stand::new("all-one-fails");
     let short = I6_PASS.replace("6 of 6", "5 of 6");
@@ -452,11 +560,10 @@ fn a_run_of_every_row_probes_ahead_of_each_lanes_own_harness_and_reads_each_lane
         .output()
         .unwrap();
     let fail = format!("{I6_PREFIX}FAIL covers 5 of 6, pinned 6\n");
-    let lines = format!("{I2_PREFIX}pass\n{PREFIX}pass\n{fail}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), lines);
+    let lines = format!("{I2_PREFIX}pass\n{PREFIX}pass\n{fail}{MODEL_PREFIX}pass\n");
+    assert_full_run(&output, &lines, 1);
     let replay = format!("{PROBE}{short}");
     assert_eq!(String::from_utf8_lossy(&output.stderr), replay);
-    assert_eq!(output.status.code(), Some(1));
     assert_eq!(stand.calls(), calls);
 
     for (row, prefix, call) in [
@@ -476,7 +583,115 @@ fn a_run_of_every_row_probes_ahead_of_each_lanes_own_harness_and_reads_each_lane
         assert_eq!(output.status.code(), Some(0), "{row}");
         assert_eq!(stand.calls(), [PROBE_CALL, call], "{row}");
         assert_each_call_ran_at_the_root_with_the_childs_environment(&stand);
+        assert!(stand.quint_calls().is_empty(), "{row}");
     }
+}
+
+/// A model row runs the model's lane alone, from any directory, and compares no record; a probe that fails
+/// starts no check, and a violation, another count or a cut log replays the run behind its line.
+#[test]
+fn a_model_row_runs_the_model_lane_alone_and_its_probes_come_before_the_check() {
+    for row in ["model-i2", "model-i3", "model-i6"] {
+        let stand = Stand::new(row);
+        let output = stand
+            .bare((PROBE, 0), (PASS, "", 0))
+            .current_dir(root().join("crates/tod-core"))
+            .args(["formal", "--row", row])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{MODEL_PREFIX}pass\n")
+        );
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(output.status.code(), Some(0));
+        assert!(stand.calls().is_empty());
+        assert_model_calls(&stand);
+    }
+    let violation = "Error: Invariant q_inv is violated.\n[violation] Found an issue (2040ms).\n";
+    for (name, env, line, status, checked) in [
+        (
+            "version",
+            ("STAND_QUINT_VERSION", "quint 0.36.0\n"),
+            "UNRUN quint quint 0.36.0, pinned 0.35.0",
+            2,
+            false,
+        ),
+        (
+            "home",
+            ("QUINT_HOME", "empty-home"),
+            "UNRUN apalache absent",
+            2,
+            false,
+        ),
+        (
+            "listener",
+            ("STAND_SS", "LISTEN 0 4096 *:8822 *:*\n"),
+            "UNRUN a listener on *:8822",
+            2,
+            false,
+        ),
+        (
+            "violation",
+            ("STAND_QUINT_OUT", violation),
+            "FAIL violation of q_inv",
+            1,
+            true,
+        ),
+    ] {
+        let stand = Stand::new(name);
+        let value = match env.0 {
+            "QUINT_HOME" => stand.dir.join(env.1).display().to_string(),
+            _ => env.1.to_string(),
+        };
+        let status_env = if name == "violation" { "1" } else { "0" };
+        let output = stand
+            .bare((PROBE, 0), (PASS, "", 0))
+            .args(["formal", "--row", "model-i3"])
+            .env(env.0, value)
+            .env("STAND_QUINT_STATUS", status_env)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{MODEL_PREFIX}{line}\n"),
+            "{name}"
+        );
+        assert_eq!(output.status.code(), Some(status), "{name}");
+        let replay = if checked { violation } else { "" };
+        assert_eq!(String::from_utf8_lossy(&output.stderr), replay, "{name}");
+        assert_eq!(
+            stand.quint_calls().len(),
+            if checked { 3 } else { 1 },
+            "{name}"
+        );
+    }
+}
+
+/// A scratch directory that cannot be made ends the run with its one line and status 2, ahead of any lane.
+#[test]
+fn a_scratch_directory_that_cannot_be_made_ends_the_run_before_any_lane() {
+    let stand = Stand::new("scratch");
+    let missing = stand.dir.join("tmp/missing");
+    let output = stand
+        .bare((PROBE, 0), (PASS, "", 0))
+        .args(["formal", "--row", "model-i2"])
+        .env("TMPDIR", &missing)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    let start = format!(
+        "formal: scratch directory {}/tod-formal-",
+        missing.display()
+    );
+    assert!(
+        err.starts_with(&start) && err.ends_with(": No such file or directory (os error 2)\n"),
+        "{err}"
+    );
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stand.calls().is_empty() && stand.quint_calls().is_empty());
 }
 
 const I2_FAILED: &str = "Failed Checks: \"i2: one operation id holds one identity\"\nVERIFICATION:- FAILED\n\
@@ -547,8 +762,8 @@ fn a_command_line_out_of_form_is_refused_with_the_usage_line_before_any_probe() 
             USAGE_LINE,
         ),
         (
-            &["formal", "--row", "model-i2"],
-            "formal: no lane judges the row model-i2\n",
+            &["formal", "--row", "model-code-link"],
+            "formal: no lane judges the row model-code-link\n",
         ),
     ] {
         let mut command = stand.bare((PROBE, 0), (PASS, "", 0));

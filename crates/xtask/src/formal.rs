@@ -8,6 +8,7 @@ use std::process::{Command, Output};
 
 use crate::kani;
 use crate::lanes::{LANES, Lane, Tool};
+use crate::model::{self, Scratch};
 
 const USAGE: &str = "usage: cargo xtask formal [--row <ledger row id>]";
 
@@ -34,7 +35,7 @@ impl Verdict {
 }
 
 /// Runs the lanes that the arguments select and returns the status: 1 where a lane is `FAIL`, else 2 where
-/// a lane is `UNRUN` or the command line is refused, else 0.
+/// a lane is `UNRUN` or the command line or the scratch directory is refused, else 0.
 pub fn main(args: &[String]) -> u8 {
     let (lanes, root) = match root().and_then(|dir| select(args).map(|lanes| (lanes, dir))) {
         Ok(selected) => selected,
@@ -45,9 +46,21 @@ pub fn main(args: &[String]) -> u8 {
     };
     let project = std::fs::read_to_string(root.join(PROJECT)).unwrap_or_default();
     let pins = pins(&project);
+    let scratch = match Scratch::of(lanes) {
+        Ok(scratch) => scratch,
+        Err(refusal) => {
+            let _ = writeln!(std::io::stderr(), "{refusal}");
+            return 2;
+        }
+    };
     let mut verdicts = Vec::new();
     for lane in lanes {
-        let (verdict, run) = run_lane(lane, root, &pins);
+        let (verdict, run) = match (&lane.tool, &scratch) {
+            (Tool::Model { states }, Some(scratch)) => {
+                model::run(lane, root, &pins, scratch, *states)
+            }
+            _ => run_lane(lane, root, &pins),
+        };
         // A closed standard output or standard error leaves the verdicts and the status as they are.
         let line = prefix(lane, &pins) + &verdict.text();
         let _ = writeln!(std::io::stdout(), "{line}");
@@ -61,6 +74,7 @@ pub fn main(args: &[String]) -> u8 {
         }
         verdicts.push(verdict);
     }
+    drop(scratch);
     status(&verdicts)
 }
 
@@ -107,6 +121,7 @@ pub fn prefix(lane: &Lane, pins: &[(&str, &str)]) -> String {
         .collect();
     let (tool, counts) = match lane.tool {
         Tool::Kani { covers, .. } => ("kani", format!("{covers} covers")),
+        Tool::Model { states } => ("quint-tlc", format!("{states} distinct states")),
     };
     format!(
         "formal: {} {tool} {} [{}; {counts}] {}: ",
@@ -130,7 +145,7 @@ pub fn pins(project: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
-fn pin<'a>(pins: &[(&str, &'a str)], tool: &str) -> Option<&'a str> {
+pub fn pin<'a>(pins: &[(&str, &'a str)], tool: &str) -> Option<&'a str> {
     pins.iter()
         .find(|(name, _)| *name == tool)
         .map(|(_, version)| *version)
@@ -168,7 +183,9 @@ pub fn probe_cause(tools: &[&str], pins: &[(&str, &str)], probe: Option<&str>) -
 /// One lane: the rules before its command, then its command and the tool's reader. The captured run comes
 /// back where the command started.
 fn run_lane(lane: &Lane, root: &Path, pins: &[(&str, &str)]) -> (Verdict, Option<Output>) {
-    let Tool::Kani { harness, covers } = lane.tool;
+    let Tool::Kani { harness, covers } = lane.tool else {
+        return (Verdict::Unrun("no scratch directory".into()), None);
+    };
     if let Some(cause) = kani::table(root).or_else(|| no_pin(lane.tools, pins)) {
         return (Verdict::Unrun(cause), None);
     }
@@ -189,7 +206,9 @@ fn run_lane(lane: &Lane, root: &Path, pins: &[(&str, &str)]) -> (Verdict, Option
 /// The verdict of one captured run: both streams decoded strictly, standard output first, then the tool's
 /// reader, and rules 3 and 4 over the run's own standard output behind a `pass` or `FAIL`.
 pub fn read(lane: &Lane, pins: &[(&str, &str)], run: &Output) -> Verdict {
-    let Tool::Kani { covers, .. } = lane.tool;
+    let Tool::Kani { covers, .. } = lane.tool else {
+        return Verdict::Unrun("no Kani lane".into());
+    };
     let out = text(&run.stdout, "command's standard output");
     let err = text(&run.stderr, "command's standard error");
     match (out, err) {
@@ -202,7 +221,7 @@ pub fn read(lane: &Lane, pins: &[(&str, &str)], run: &Output) -> Verdict {
 }
 
 /// A captured stream as text, or the `UNRUN` cause that names it: a byte 0 in it, or no valid UTF-8.
-fn text<'a>(bytes: &'a [u8], name: &str) -> Result<&'a str, String> {
+pub fn text<'a>(bytes: &'a [u8], name: &str) -> Result<&'a str, String> {
     if bytes.contains(&0) {
         return Err(format!("{name} holds a NUL byte"));
     }
@@ -229,7 +248,12 @@ fn cargo(root: &Path, args: &[&str]) -> Option<Output> {
 mod tests {
     use super::*;
 
-    const PINS: &[(&str, &str)] = &[("kani", "0.68.0"), ("cbmc", "6.11.0")];
+    const PINS: &[(&str, &str)] = &[
+        ("kani", "0.68.0"),
+        ("cbmc", "6.11.0"),
+        ("quint", "0.35.0"),
+        ("apalache", "0.63.0"),
+    ];
     const PROBE: &str = "Kani Rust Verifier 0.68.0 (cargo plugin)\nCBMC 6.11.0\n";
 
     fn cause(probe: Option<&str>) -> Option<String> {
@@ -251,6 +275,9 @@ mod tests {
                  0.68.0 cbmc 6.11.0: pass",
                 "formal: kani-i6 kani exhaustive-within-bounds [every pair of 64-bit tokens and row presence, no loop, \
                  no assumption; 6 covers] kani 0.68.0 cbmc 6.11.0: pass",
+                "formal: model quint-tlc exhaustive-within-bounds [2 workers, 1 task, 1 wait, 1 action, tokens to 3, \
+                 1 kill, 1 send and 1 read a worker, start bound, commits as one step; i2 i3 i6; 5690695 distinct \
+                 states] quint 0.35.0 apalache 0.63.0: pass",
             ]
         );
     }
@@ -393,14 +420,7 @@ mod tests {
     fn a_refused_command_line_and_a_row_no_lane_judges_give_their_one_line() {
         let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let no_lane = |id: &str| Err(format!("formal: no lane judges the row {id}"));
-        for id in [
-            "model-i2",
-            "model-i3",
-            "model-i6",
-            "model-code-link",
-            "",
-            "-x",
-        ] {
+        for id in ["model-code-link", "", "-x"] {
             assert_eq!(
                 select(&words(&["formal", "--row", id])).map(|l| l.len()),
                 no_lane(id),
@@ -424,7 +444,6 @@ mod tests {
             );
             assert_eq!(main(&words(args)), 2, "{args:?}");
         }
-        assert_eq!(main(&words(&["formal", "--row", "model-i2"])), 2);
         for (id, shown) in [
             ("a\nformal: kani-i3 x: pass", "a\\nformal: kani-i3 x: pass"),
             ("a\rb", "a\\rb"),
@@ -436,7 +455,16 @@ mod tests {
         }
         let row = select(&words(&["formal", "--row", "i2-operation-state"])).unwrap();
         assert_eq!(row.iter().map(|l| l.name).collect::<Vec<_>>(), ["kani-i2"]);
-        assert_eq!(select(&words(&["formal"])).unwrap().len(), 3);
+        for id in ["model-i2", "model-i3", "model-i6"] {
+            let lanes = select(&words(&["formal", "--row", id])).unwrap();
+            assert_eq!(lanes.iter().map(|l| l.name).collect::<Vec<_>>(), ["model"]);
+        }
+        let names: Vec<&str> = select(&words(&["formal"]))
+            .unwrap()
+            .iter()
+            .map(|l| l.name)
+            .collect();
+        assert_eq!(names, ["kani-i2", "kani-i3", "kani-i6", "model"]);
     }
 
     #[test]
@@ -452,21 +480,29 @@ mod tests {
                 .expect("a row starts with its id");
             (id.split('"').next().unwrap(), text)
         };
-        let harness: Vec<(&str, &str)> = fragments
-            .iter()
-            .map(|text| row(text))
-            .filter(|(_, text)| text.contains("\n   \"kind\": \"harness\""))
-            .collect();
-        let mut harness_ids: Vec<&str> = harness.iter().map(|(id, _)| *id).collect();
-        let mut lane_rows: Vec<&str> = LANES
-            .iter()
-            .flat_map(|lane| lane.rows.iter().copied())
-            .collect();
-        harness_ids.sort_unstable();
-        lane_rows.sort_unstable();
-        assert_eq!(lane_rows, harness_ids);
+        let of_kind = |kind: &str| -> Vec<(&str, &str)> {
+            let line = format!("\n   \"kind\": \"{kind}\"");
+            let rows = fragments.iter().map(|text| row(text));
+            rows.filter(|(_, text)| text.contains(&line)).collect()
+        };
+        let harness = of_kind("harness");
+        for (kind, model) in [("harness", false), ("model", true)] {
+            let mut ids: Vec<&str> = of_kind(kind).iter().map(|(id, _)| *id).collect();
+            let lanes = LANES
+                .iter()
+                .filter(|l| matches!(l.tool, Tool::Model { .. }) == model);
+            let mut lane_rows: Vec<&str> =
+                lanes.flat_map(|lane| lane.rows.iter().copied()).collect();
+            ids.sort_unstable();
+            lane_rows.sort_unstable();
+            assert_eq!(lane_rows, ids, "{kind}");
+        }
         for lane in LANES {
-            let Tool::Kani { covers, .. } = lane.tool;
+            let bad = |c: char| c == '"' || c == '\\' || c == ']' || c.is_control();
+            assert!(!lane.bounds.contains(bad), "{}", lane.name);
+            let Tool::Kani { covers, .. } = lane.tool else {
+                continue;
+            };
             for id in lane.rows {
                 let (_, text) = harness.iter().find(|(row, _)| row == id).unwrap();
                 assert_eq!(text.matches("\"witness\"").count(), 1, "{id}");
@@ -478,8 +514,6 @@ mod tests {
                     "{id}"
                 );
             }
-            let bad = |c: char| c == '"' || c == '\\' || c == ']' || c.is_control();
-            assert!(!lane.bounds.contains(bad), "{}", lane.name);
         }
     }
 
@@ -542,7 +576,9 @@ mod tests {
         let proofs = include_str!("../../tod-core/src/proofs.rs");
         let ledger = include_str!("../../../verification/ledger.json");
         for lane in LANES {
-            let Tool::Kani { harness, covers } = lane.tool;
+            let Tool::Kani { harness, covers } = lane.tool else {
+                continue;
+            };
             let (run, body) = enrolled_harness(proofs, harness).unwrap();
             assert_eq!(
                 body.matches("kani::cover!(").count(),
@@ -596,7 +632,9 @@ mod tests {
         let proofs = include_str!("../../tod-core/src/proofs.rs");
         let proof = concat!("#[kani", "::proof]");
         for lane in LANES {
-            let Tool::Kani { harness, .. } = lane.tool;
+            let Tool::Kani { harness, .. } = lane.tool else {
+                continue;
+            };
             assert!(enrolled_harness(proofs, harness).is_ok(), "{harness}");
             let start = format!("\nfn {harness}() {{\n");
             let (before, after) = proofs.split_once(&start).unwrap();

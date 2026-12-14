@@ -4,6 +4,7 @@
 mod formal;
 mod kani;
 mod lanes;
+mod model;
 
 use std::process::ExitCode;
 
