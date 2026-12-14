@@ -210,6 +210,16 @@ fn every_seed_of_the_pump_scenario_passes_refills_a_crashed_slot_and_ends_with_e
             "seed {seed}: one premise for each of the eight distinct keys that pumps pushes"
         );
         let records = report.trace.records();
+        let refills = records.iter().enumerate();
+        for (at, refill) in refills.filter(|(_, d)| d.kind == KIND_REFILL) {
+            let picked = records[at..].iter().any(|d| {
+                d.kind == super::KIND_PICK && d.value & 0xffff_ffff == u64::from(refill.slot)
+            });
+            assert!(
+                picked,
+                "seed {seed}: a pick of the refilled slot follows every refill of the run"
+            );
+        }
         let stop = records
             .iter()
             .position(|d| d.kind == KIND_STOP)
