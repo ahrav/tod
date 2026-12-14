@@ -3473,40 +3473,17 @@ mod one_path {
         inner.connection.as_ref()?.path().map(PathBuf::from)
     }
 
-    /// The stable-link test serves as the control for the moved-link test.
-    #[test]
-    fn a_store_opens_through_a_link_above_it_at_its_canonical_path() {
-        let (mut case, [checked_above, checked, ..]) = fixture("one-path-stable-link");
-        let link = case.path().join("link");
-        symlink(&checked_above, &link).expect("link to the directory above the checked store");
-        case.planted("link");
-        let store = SqliteStore::open(&link.join("store"), clock()).expect("open through the link");
-        let canonical = fs::canonicalize(&checked).expect("the checked store's canonical path");
-        assert_eq!(main_file(&store), Some(canonical.join(FILE_NAME)));
-        assert_eq!(store.fault(), None);
-        assert!(store.get(&subject(1).key()).expect("get").is_some());
-        drop(store);
-        case.remove();
-    }
-
     /// The hook runs between the checks and the engine's open and points the link above the store at the
-    /// other directory. `SqliteStore::enter` returns `Err(OpenError::NotRegularFile)`, preserving both stores,
-    /// their logs, and the linked file.
+    /// other directory.
     #[test]
-    fn a_link_above_the_store_that_moves_behind_the_checks_is_refused() {
+    fn a_link_above_the_store_that_moves_behind_the_checks_leaves_the_engine_on_the_checked_store()
+    {
         let (mut case, [checked_above, checked, other_above, other, linked]) =
             fixture("one-path-moved-link");
         let link = case.path().join("link");
         symlink(&checked_above, &link).expect("link to the directory above the checked store");
         case.planted("link");
-        let stores = || {
-            (
-                store_and_log(&checked),
-                store_and_log(&other),
-                fs::read(&linked).expect("read"),
-            )
-        };
-        let before = stores();
+        let before = (store_and_log(&other), fs::read(&linked).expect("read"));
         let moved = Cell::new(0);
         let moves = |path: &Path| {
             let handle = File::open(path);
@@ -3515,18 +3492,29 @@ mod one_path {
             moved.set(moved.get() + 1);
             handle
         };
-        let answer =
-            SqliteStore::enter(&link.join("store"), clock(), &moves, &File::sync_all).map(drop);
+        let store = SqliteStore::enter(&link.join("store"), clock(), &moves, &File::sync_all)
+            .expect("the store the checks read opens");
         assert_eq!(
             (moved.get(), fs::read_link(&link).expect("read the link")),
             (1, other_above),
             "the hook ran once and left the link at the other directory"
         );
-        assert_eq!(answer, Err(OpenError::NotRegularFile));
-        assert!(stores() == before, "a store or the linked file changed");
-        for dir in [&checked, &other] {
-            assert!(!dir.join(format!("{FILE_NAME}-shm")).exists());
-        }
+        let canonical = fs::canonicalize(&checked).expect("the checked store's canonical path");
+        assert_eq!(
+            main_file(&store),
+            Some(canonical.join(FILE_NAME)),
+            "the engine opened the file of the directory the checks read"
+        );
+        assert_eq!(store.fault(), None);
+        assert!(store.get(&subject(1).key()).expect("get").is_some());
+        assert!(store.get(&subject(2).key()).expect("get").is_none());
+        drop(store);
+        let after = (store_and_log(&other), fs::read(&linked).expect("read"));
+        assert!(
+            after == before,
+            "the other store or the linked file changed"
+        );
+        assert!(!other.join(format!("{FILE_NAME}-shm")).exists());
         case.remove();
     }
 

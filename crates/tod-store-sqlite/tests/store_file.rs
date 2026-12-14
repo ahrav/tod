@@ -826,19 +826,24 @@ fn refused_through_a_covered_directory(case: &Path) {
     );
     let stores = [
         through.join("store"),
+        through.join("linked"),
         covered.join("store"),
+        covered.join("linked"),
         covered.join("made"),
     ];
     let before = stores.each_ref().map(|dir| listing(dir));
     let refusals = [
         SqliteStore::open(&through.join("store"), clock()).map(drop),
+        SqliteStore::open(&through.join("linked"), clock()).map(drop),
         SqliteStore::create(&through.join("made"), clock()).map(drop),
         SqliteStore::create(&through.join("lone"), clock()).map(drop),
+        SqliteStore::open(&through.join("made"), clock()).map(drop),
     ];
     assert_eq!(
         refusals,
-        [(); 3].map(|()| Err(OpenError::NotRegularFile)),
-        "open of a store, create at a name the mounted directory holds, and create at a name it lacks"
+        [(); 5].map(|()| Err(OpenError::NotRegularFile)),
+        "open where the mounted store is sound and where its log is linked, create at a name the mounted \
+         directory holds and at one it lacks, and open where the mounted store file is empty"
     );
     assert_eq!(stores.each_ref().map(|dir| listing(dir)), before);
     assert!(!covered.join("lone").exists());
@@ -887,13 +892,34 @@ fn open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name() {
     let [covered, mounted] = ["covered", "mounted"].map(|name| {
         let above = case.made_dir(Scratch::CASE, name);
         fs::create_dir(case.dir_path(above)).expect("make a directory above a store");
-        let inside = ["store", "made", "lone"].map(|store| case.store_in(above, store));
+        let inside = ["store", "made", "lone", "linked"].map(|store| case.store_in(above, store));
         (case.dir_path(above), inside)
     });
     store_beside_log(&covered.1[0], &main, 0, &log);
     owner_store(&mounted.1[0], &main);
     owner_store(&mounted.1[1], &[]);
-    let stores = [&covered.1[0], &mounted.1[0], &mounted.1[1]];
+    owner_store(&covered.1[3], &main);
+    owner_store(&mounted.1[3], &main);
+    let outside = case.store("outside");
+    owner_store(&outside, &[0x5a; 8192]);
+    fs::hard_link(
+        outside.join(FILE_NAME),
+        mounted.1[3].join(format!("{FILE_NAME}-wal")),
+    )
+    .expect("link the log's name of the mounted store");
+    assert_eq!(
+        SqliteStore::open(&mounted.1[3], clock()).map(drop),
+        Err(OpenError::NotRegularFile),
+        "the mounted store with the linked log is one that the checks refuse"
+    );
+    let stores = [
+        &covered.1[0],
+        &covered.1[3],
+        &mounted.1[0],
+        &mounted.1[1],
+        &mounted.1[3],
+        &outside,
+    ];
     let before = stores.map(|dir| listing(dir));
     let in_namespace = |command: &mut Command| {
         let run = command.stdout(Stdio::null()).output();
@@ -916,7 +942,7 @@ fn open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name() {
             assert_eq!(child, Ok(()), "the case in the namespace");
             case.planted("refused");
             assert_eq!(stores.map(|dir| listing(dir)), before);
-            for made in &covered.1[1..] {
+            for made in &covered.1[1..3] {
                 assert_eq!(listing(made), [(".".into(), Entry::Directory(0o700))]);
             }
             assert!(!mounted.1[2].exists());

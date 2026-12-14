@@ -224,7 +224,8 @@ impl SqliteStore {
     }
 
     /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
-    /// or another non-directory entry, or when `dir/store.db` is absent or is
+    /// or another non-directory entry, where the canonical path of `dir` names a different directory, or when
+    /// `dir/store.db` is absent or is
     /// no regular file, or where an engine file beside it (the log, its shared-memory index, a rollback
     /// journal) has an irregular file type or is a regular file with more than one hard link. `open` returns
     /// `ModeBits` where `dir`, `store.db` or an engine file
@@ -252,8 +253,8 @@ impl SqliteStore {
     ///
     /// `open` refuses a main file without the owner's write bit for every process, a privileged one included.
     ///
-    /// Before the engine opens `store.db`, `open` returns `NotRegularFile` if the named and resolved
-    /// directories have different device or inode numbers.
+    /// If a handle error prevents directory comparison, `open` returns the first error from the file checks.
+    /// If those checks pass, `open` returns `Failed` at "resolve the store directory".
     ///
     /// `open` refuses as `Damaged` a main file whose length is no whole number of pages, with or without a log
     /// beside it, also where the engine's own recovery could rebuild the cut page from the log: the adapter
@@ -309,6 +310,10 @@ impl SqliteStore {
             _ => return Err(OpenError::NotRegularFile),
         };
         let (named, dir) = (dir, &resolve(dir)?);
+        let compared = same_directory(named, dir);
+        if compared == Err(OpenError::NotRegularFile) {
+            return Err(OpenError::NotRegularFile);
+        }
         let path = dir.join(FILE_NAME);
         let Some(file) = regular(&path)? else {
             return Err(OpenError::NotRegularFile);
@@ -337,8 +342,8 @@ impl SqliteStore {
         if protected {
             return Err(OpenError::setting(OPEN_FILE));
         }
+        compared?;
         let held = open(dir);
-        same_directory(named, dir)?;
         let connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| validate(&connection, layout::STEPS, &path));
