@@ -3415,3 +3415,169 @@ fn a_second_link_is_two_names_or_more() {
     assert!(!counted(0));
     remove(&dir);
 }
+
+/// `open` resolves the store directory once. Its checks and the engine's open read that one path while a link
+/// above the store changes between them.
+mod one_path {
+    use std::cell::Cell;
+    use std::fs::{self, File};
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+
+    use super::scratch::{Dir, Scratch};
+    use super::{clock, store_and_log, subject};
+    use crate::{ErrorClass, FILE_NAME, OpenError, SqliteStore};
+
+    fn owner_only(path: &Path, mode: u32) {
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+            .expect("set the mode");
+    }
+
+    fn stored(case: &mut Scratch, name: &str, draw: u128) -> (Dir, PathBuf) {
+        let above = case.made_dir(Scratch::CASE, name);
+        fs::create_dir(case.dir_path(above)).expect("make the directory above the store");
+        owner_only(&case.dir_path(above), 0o700);
+        let dir = case.store_in(above, "store");
+        let store = SqliteStore::create(&dir, clock()).expect("create");
+        let put = Transaction::new().put(subject(draw), Expect::Absent);
+        store.commit(put).expect("commit one record");
+        drop(store);
+        (above, dir)
+    }
+
+    fn fixture(name: &str) -> (Scratch, [PathBuf; 5]) {
+        let mut case = Scratch::new(&super::unit_parent(), name);
+        owner_only(case.path(), 0o700);
+        let (checked_above, checked) = stored(&mut case, "checked", 1);
+        let (other_above, other) = stored(&mut case, "other", 2);
+        let outside = case.store("outside");
+        fs::create_dir(&outside).expect("make the linked file's directory");
+        owner_only(&outside, 0o700);
+        let linked = outside.join(FILE_NAME);
+        fs::write(&linked, [0x5a_u8; 8192]).expect("write the linked file");
+        owner_only(&linked, 0o600);
+        fs::hard_link(&linked, other.join(format!("{FILE_NAME}-wal")))
+            .expect("link the log's name");
+        assert_eq!(
+            SqliteStore::open(&other, clock()).map(drop),
+            Err(OpenError::NotRegularFile),
+            "the other store is one that the checks refuse"
+        );
+        let above = [checked_above, other_above].map(|dir| case.dir_path(dir));
+        let [checked_above, other_above] = above;
+        (case, [checked_above, checked, other_above, other, linked])
+    }
+
+    fn main_file(store: &SqliteStore) -> Option<PathBuf> {
+        let inner = store.raw();
+        inner.connection.as_ref()?.path().map(PathBuf::from)
+    }
+
+    /// The hook runs between the checks and the engine's open and points the link above the store at the
+    /// other directory.
+    #[test]
+    fn a_link_above_the_store_that_moves_behind_the_checks_leaves_the_engine_on_the_checked_store()
+    {
+        let (mut case, [checked_above, checked, other_above, other, linked]) =
+            fixture("one-path-moved-link");
+        let link = case.path().join("link");
+        symlink(&checked_above, &link).expect("link to the directory above the checked store");
+        case.planted("link");
+        let before = (store_and_log(&other), fs::read(&linked).expect("read"));
+        let moved = Cell::new(0);
+        let moves = |path: &Path| {
+            let handle = File::open(path);
+            fs::remove_file(&link).expect("remove the link");
+            symlink(&other_above, &link).expect("point the link at the other directory");
+            moved.set(moved.get() + 1);
+            handle
+        };
+        let store = SqliteStore::enter(&link.join("store"), clock(), &moves, &File::sync_all)
+            .expect("the store the checks read opens");
+        assert_eq!(
+            (moved.get(), fs::read_link(&link).expect("read the link")),
+            (1, other_above),
+            "the hook ran once and left the link at the other directory"
+        );
+        let canonical = fs::canonicalize(&checked).expect("the checked store's canonical path");
+        assert_eq!(
+            main_file(&store),
+            Some(canonical.join(FILE_NAME)),
+            "the engine opened the file of the directory the checks read"
+        );
+        assert_eq!(store.fault(), None);
+        assert!(store.get(&subject(1).key()).expect("get").is_some());
+        assert!(store.get(&subject(2).key()).expect("get").is_none());
+        drop(store);
+        let after = (store_and_log(&other), fs::read(&linked).expect("read"));
+        assert!(
+            after == before,
+            "the other store and the linked file changed"
+        );
+        assert!(!other.join(format!("{FILE_NAME}-shm")).exists());
+        case.remove();
+    }
+
+    /// The hook moves the directory above the store aside and puts a link to the other directory at its name,
+    /// so the resolved path holds a link when the engine opens the file. The engine rejects the symlink, and
+    /// both stores keep their bytes.
+    #[test]
+    fn a_link_that_takes_a_name_of_the_resolved_path_behind_the_checks_is_refused_by_the_engine() {
+        let (case, [checked_above, checked, other_above, other, linked]) =
+            fixture("one-path-planted-link");
+        let aside = case.path().join("aside");
+        let before = (
+            store_and_log(&checked),
+            store_and_log(&other),
+            fs::read(&linked).expect("read"),
+        );
+        let takes = |path: &Path| {
+            let handle = File::open(path);
+            fs::rename(&checked_above, &aside).expect("move the directory aside");
+            symlink(&other_above, &checked_above).expect("put a link at the directory's name");
+            handle
+        };
+        let answer = SqliteStore::enter(&checked, clock(), &takes, &File::sync_all).map(drop);
+        fs::remove_file(&checked_above).expect("remove the link");
+        fs::rename(&aside, &checked_above).expect("move the directory back");
+        assert_eq!(
+            answer,
+            Err(OpenError::Failed {
+                step: "open the store file",
+                class: ErrorClass::Other,
+                code: 1550,
+            }),
+            "the engine refuses a link in the name by its code for one"
+        );
+        let after = (
+            store_and_log(&checked),
+            store_and_log(&other),
+            fs::read(&linked).expect("read"),
+        );
+        assert!(after == before, "a store or the linked file changed");
+        for dir in [&checked, &other] {
+            assert!(!dir.join(format!("{FILE_NAME}-shm")).exists());
+        }
+        case.remove();
+    }
+
+    #[test]
+    fn a_store_directory_that_cannot_be_opened_is_answered_at_the_resolution() {
+        let (case, [_, checked, ..]) = fixture("one-path-unreadable");
+        let before = store_and_log(&checked);
+        owner_only(&checked, 0o300);
+        let privileged = File::open(&checked).is_ok();
+        let answer = SqliteStore::open(&checked, clock()).map(drop);
+        owner_only(&checked, 0o700);
+        let refused = OpenError::Failed {
+            step: "resolve the store directory",
+            class: ErrorClass::Io,
+            code: 13,
+        };
+        assert_eq!(answer, if privileged { Ok(()) } else { Err(refused) });
+        assert!(store_and_log(&checked) == before, "the store changed");
+        case.remove();
+    }
+}

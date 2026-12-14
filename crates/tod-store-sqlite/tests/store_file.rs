@@ -790,6 +790,144 @@ fn open_admits_a_store_file_with_a_second_link() {
     case.remove();
 }
 
+const COVERED_CHILD: &str = "TOD_STORE_FILE_COVERED_CHILD";
+const COVERED_CASE: &str =
+    "open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name";
+/// With these flags, `unshare` runs a command as the root of a new user namespace with its own mount
+/// namespace.
+const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
+
+/// The process keeps a descriptor for `covered` while mounting `mounted` over `covered`. The kernel's lookup
+/// of the descriptor's path then reaches the covered directory, and the path's text names the mounted one.
+/// `open` and `create` through the descriptor's path return `NotRegularFile`, and the stores of both
+/// directories keep their entries and bytes.
+fn refused_through_a_covered_directory(case: &Path) {
+    use std::os::fd::AsRawFd;
+
+    let (covered, mounted) = (case.join("covered"), case.join("mounted"));
+    let held = File::open(&covered).expect("hold the covered directory");
+    let bound = Command::new("mount")
+        .arg("--bind")
+        .args([&mounted, &covered])
+        .status()
+        .expect("run mount");
+    assert!(
+        bound.success(),
+        "mount the other directory over the held one"
+    );
+    let through = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+    let inode = |path: &Path| fs::metadata(path).expect("stat a directory").ino();
+    let canonical = fs::canonicalize(through.join("store")).expect("the canonical path");
+    assert_eq!(inode(&canonical), inode(&mounted.join("store")));
+    assert_ne!(
+        inode(&through.join("store")),
+        inode(&canonical),
+        "the descriptor's path and its canonical path name two directories"
+    );
+    let stores = [
+        through.join("store"),
+        covered.join("store"),
+        covered.join("made"),
+    ];
+    let before = stores.each_ref().map(|dir| listing(dir));
+    let refusals = [
+        SqliteStore::open(&through.join("store"), clock()).map(drop),
+        SqliteStore::create(&through.join("made"), clock()).map(drop),
+        SqliteStore::create(&through.join("lone"), clock()).map(drop),
+    ];
+    assert_eq!(
+        refusals,
+        [(); 3].map(|()| Err(OpenError::NotRegularFile)),
+        "open of a store, create at a name the mounted directory holds, and create at a name it lacks"
+    );
+    assert_eq!(stores.each_ref().map(|dir| listing(dir)), before);
+    assert!(!covered.join("lone").exists());
+    for made in ["made", "lone"] {
+        assert_eq!(
+            listing(&through.join(made)),
+            [(".".into(), Entry::Directory(0o700))],
+            "create made the directory {made} under the covered one and nothing in it"
+        );
+    }
+    File::create_new(case.join("refused")).expect("mark the end of the child's assertions");
+}
+
+/// `open` and `create` refuse a store directory whose canonical path names a different directory than the
+/// caller's path. The case runs itself again as the root of a user namespace, where it mounts one directory
+/// over another. If user namespace creation fails for the unprivileged process, the test prints the cause and
+/// skips the refusal checks.
+#[test]
+fn open_and_create_refuse_a_directory_that_its_canonical_path_does_not_name() {
+    use scratch::Scratch;
+
+    if let Some(case) = std::env::var_os(COVERED_CHILD) {
+        refused_through_a_covered_directory(Path::new(&case));
+        return;
+    }
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "store-file-covered");
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
+    case.store("source");
+    let log = committed_log(case.path());
+    let main = fs::read(case.path().join("source").join(FILE_NAME)).expect("read the store");
+    // Closing a store folds its retained log. A listing that still holds the log shows a store that no call
+    // opened.
+    let twin = case.store("twin");
+    store_beside_log(&twin, &main, 0, &log);
+    let before = listing(&twin);
+    let opened = SqliteStore::open(&twin, lagging()).expect("a store beside its log opens");
+    assert_eq!(opened.now().expect("a reading").as_millis(), 7);
+    drop(opened);
+    assert_ne!(
+        listing(&twin),
+        before,
+        "an open and its close change the listing"
+    );
+    // Each group pairs a store's parent directory with the paths of `store`, `made`, and `lone` under that
+    // parent.
+    let [covered, mounted] = ["covered", "mounted"].map(|name| {
+        let above = case.made_dir(Scratch::CASE, name);
+        fs::create_dir(case.dir_path(above)).expect("make a directory above a store");
+        let inside = ["store", "made", "lone"].map(|store| case.store_in(above, store));
+        (case.dir_path(above), inside)
+    });
+    store_beside_log(&covered.1[0], &main, 0, &log);
+    owner_store(&mounted.1[0], &main);
+    owner_store(&mounted.1[1], &[]);
+    let stores = [&covered.1[0], &mounted.1[0], &mounted.1[1]];
+    let before = stores.map(|dir| listing(dir));
+    let in_namespace = |command: &mut Command| {
+        let run = command.stdout(Stdio::null()).output();
+        run.map_err(|error| error.to_string()).and_then(|child| {
+            let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
+            child.status.success().then_some(()).ok_or(stderr)
+        })
+    };
+    let mut probe = Command::new("unshare");
+    probe.args(NAMESPACE).args(["mount", "--bind"]);
+    match in_namespace(probe.args([&mounted.0, &covered.0])) {
+        Ok(()) => {
+            let mut child = Command::new("unshare");
+            child
+                .args(NAMESPACE)
+                .arg(std::env::current_exe().expect("the test binary's path"))
+                .args(["--exact", COVERED_CASE, "--test-threads", "1"])
+                .arg("--nocapture");
+            let child = in_namespace(child.env(COVERED_CHILD, case.path()));
+            assert_eq!(child, Ok(()), "the case in the namespace");
+            case.planted("refused");
+            assert_eq!(stores.map(|dir| listing(dir)), before);
+            for made in &covered.1[1..] {
+                assert_eq!(listing(made), [(".".into(), Entry::Directory(0o700))]);
+            }
+            assert!(!mounted.1[2].exists());
+        }
+        Err(cause) => {
+            eprintln!("{COVERED_CASE}: no namespace with a mount, so no refusal ran: {cause}");
+        }
+    }
+    case.remove();
+}
+
 #[test]
 fn a_store_file_of_0_or_1_byte_keeps_the_engine_files_beside_it() {
     let parent = fresh("tiny");
