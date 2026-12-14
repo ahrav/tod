@@ -27,11 +27,12 @@ The failure text prints both replay lines, and the test's line is the one that r
 resolves `--case` against `cases::all()` alone and answers the fixture's name as an unknown case. The
 diagnostic stays out of the graded case list so ordinary sweeps do not run it.
 
-The two panic fixtures read the seed of the whole test run, and the nested step panics at 36 of the seeds 0 to
-63. In a run of more tests each fixture's expectation therefore follows the seed: its run passes, or it fails
-with the id `panic` and the fixture's payload text, and any other failure fails the test. Asked for by its
-exact name, as the failure text's libtest line and the replaying tests ask, a fixture fails with the failure
-text. A runner that asks for every test by its name runs the fixtures in that second form.
+The two panic fixtures read the seed of the whole test run, and a nested step panics at 31 of the seeds 0 to
+63: the nested-panic fixture's at 28 of them and the opaque-payload fixture's at 27. In a run of more tests
+each fixture's expectation therefore follows the seed: its run passes, or it fails with the id `panic` and the
+fixture's payload text, and any other failure fails the test. Asked for by its exact name, as the failure
+text's libtest line and the replaying tests ask, a fixture fails with the failure text. A runner that asks for
+every test by its name runs the fixtures in that second form.
 
 The exact test name `engine::tests::opaque_panic_fixture` selects the opaque-payload panic, whose payload's own
 destructor panics, in the unit tests alone: its payload type stands in the test build, so the binary refuses the
