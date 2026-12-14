@@ -4003,7 +4003,8 @@ fn open_refuses_a_log_or_an_index_with_a_second_link() {
         found
     };
     let mut case = case("second-link");
-    let (log, journal) = (super::LOG, "find the spool file without a rollback journal");
+    let log = "find the spool's log as a regular file";
+    let journal = "find the spool file without a rollback journal";
     let rows = [
         ("log", "-wal", 8192, None, log),
         ("index", "-shm", 8192, None, log),
@@ -4061,6 +4062,37 @@ fn open_refuses_a_log_or_an_index_with_a_second_link() {
         );
         assert_eq!(listing(&dir), before, "{name}");
     }
+    case.remove();
+}
+
+thread_local! {
+    static FAIL_METADATA: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn symlink_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    if FAIL_METADATA.with_borrow_mut(|fail| fail.take_if(|at| at == path).is_some()) {
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    std::fs::symlink_metadata(path)
+}
+
+#[test]
+fn open_reports_a_failed_index_metadata_read() {
+    let mut case = case("index-metadata-error");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let index = dir
+        .canonicalize()
+        .expect("the spool path")
+        .join("spool.db-shm");
+    FAIL_METADATA.set(Some(index));
+    assert_eq!(
+        IntakeSpool::open(&dir).map(drop),
+        Err(OpenError::Failed {
+            step: "read the spool's metadata",
+            code: 5,
+        })
+    );
     case.remove();
 }
 
@@ -4133,7 +4165,7 @@ fn open_refuses_a_second_link_made_behind_its_first_check() {
     let mut case = case("second-link-late");
     let bytes = vec![0x5a_u8; 8192];
     let refused = OpenError::Failed {
-        step: super::LOG,
+        step: "find the spool's log as a regular file",
         code: 0,
     };
     let rows = [

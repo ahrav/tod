@@ -36,16 +36,18 @@ The way out runs while no handle is open and no process retries `open`, and the 
 done. Before any name is removed, every name of the linked inode is found by its inode number, and its bytes are
 copied into a directory only the owner can enter, to a file created with mode 0600 and set to that mode before its
 first byte; the copy is read back, synced and its directory synced, and it is kept until the store has opened with
-its own log verified at the log's name, or with no log where its main file holds every commit. The store's own log
-is the one its handles wrote last, whatever inode holds it and wherever that inode stands; it is put back at the
-log's name by the steps below before any other name of it goes, and an older log of the store, which a later
-checkpoint folded in, goes with the copy. Where acknowledged records stand in two logs, one that a link displaced
-and one written after it, the store is damaged and stays unopened. While it stays unknown whose file the linked
-inode is, or which log belongs to the main file, the store stays unopened. Where the linked inode is the store's
-own engine file, as a copy of the directory by hard links gives, every name of the copy is removed. Where another
-file is linked at the engine file's name and no handle of the store wrote through it, that name is removed; where
-that link replaced the store's own log and no other name of the replaced log is found, the store is damaged, and
-the engine's tools can make it open again without the records that only the replaced log held. Each directory that
+its own log verified at the log's name, or with no log where its main file holds every commit.
+
+If a link displaced a log, preserve the main file and every candidate log before changing any name. A later log
+can contain only uncommitted frames while the displaced log still holds acknowledged records. Keep the store closed
+unless there is evidence that the main file alone, or the main file together with one identified log, contains every
+acknowledged commit. Write order and a successful open do not establish this. Restore the verified log, if needed,
+before removing any other name of it. If recovery requires two logs, or the linked inode's owner is unknown, keep
+the store closed and retain the copies.
+
+Where the linked inode is the store's own engine file, as a copy of the directory by hard links gives, every name
+of the copy is removed. Remove a foreign file's link only if the name still refers to that file, no store handle
+wrote through it, and recovery requires no log at that name. Each directory that
 lost a name is synced, and a failed removal or sync keeps the store unopened. Where a lone second name of the
 store's own engine file must stay, the store directory's handle is opened first, the store's own engine file is
 copied under a new name in the store directory at mode 0600, read back and synced, and renamed over the engine

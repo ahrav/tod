@@ -49,8 +49,9 @@ impl fmt::Display for ErrorClass {
 pub enum OpenError {
     /// `create` received an existing path.
     PathExists,
-    /// `store.db` is absent or irregular, or an engine file beside it is irregular or a regular file with more
-    /// than one hard link.
+    /// `open` found an absent, symbolic-link or non-directory store path, an absent or irregular `store.db`,
+    /// or an engine file that is irregular or has more than one hard link. `from_connection` found an irregular
+    /// entry at the connection's main file path.
     NotRegularFile,
     /// The directory, the store file or an engine file has a group or other mode bit.
     ModeBits,

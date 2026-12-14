@@ -1046,7 +1046,11 @@ fn entry(path: &Path, kind: fn(&fs::Metadata) -> bool) -> Result<fs::Metadata, O
 }
 
 fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
-    match fs::symlink_metadata(path) {
+    #[cfg(not(test))]
+    use fs::symlink_metadata;
+    #[cfg(test)]
+    use tests::symlink_metadata;
+    match symlink_metadata(path) {
         Ok(found) => Ok(Some(found)),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(None)
