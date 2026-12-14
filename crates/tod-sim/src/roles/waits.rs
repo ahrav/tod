@@ -90,12 +90,6 @@ fn not_due(offer: Offer, key: Attempt, error: &KernelError) -> Result<(), Failur
     Ok(())
 }
 
-fn reorder(ctx: &mut SlotContext) {
-    if ctx.run_enables(Word::Reorder) {
-        ctx.changed(Word::Reorder);
-    }
-}
-
 fn has_waits(host: &Host) -> bool {
     let mut rows = host.plan.tasks.iter().flat_map(|task| &task.rows);
     rows.any(|kind| matches!(kind, RowPlan::Wait(_)))
@@ -151,7 +145,6 @@ fn answered(
         }
         Ok(SettleOutcome::AlreadySettled(WaitState::TimedOut)) if completing => {
             ctx.count(witness::ROW_6_AFTER_TIMEOUT);
-            reorder(ctx);
             return Ok(None);
         }
         Ok(SettleOutcome::AlreadySettled(WaitState::Completed)) if due => {
@@ -187,10 +180,6 @@ fn request(ctx: &SlotContext, wait: &WaitRow, again: bool) -> WaitRequest {
         deadline,
         CancelRule::WithTask,
     )
-}
-
-fn early(view: &Snapshot, at: usize, row: usize, id: CorrelationId) -> bool {
-    pending(view, at, row).is_some() && view.wait(id).is_none()
 }
 
 pub(crate) fn step_row(
@@ -229,7 +218,6 @@ pub(crate) fn register(
 ) -> Result<Did, Failure> {
     let (at, task) = (held.at, held.lease.task);
     let request = request(ctx, &wait, again.is_some());
-    let early = early(&held.view, at, row, wait.correlation);
     let before = held
         .view
         .wait(wait.correlation)
@@ -252,13 +240,6 @@ pub(crate) fn register(
         };
         match answer {
             Some(Ok(())) => {
-                if early {
-                    ctx.count(witness::ROW_5_EARLY);
-                    if step.is_none() {
-                        ctx.count(witness::ROW_5_REGISTER);
-                    }
-                    reorder(ctx);
-                }
                 if let Some(again) = again {
                     if deadline_of(ctx, wait.correlation) != before {
                         ctx.changed(Word::Duplicate);
@@ -458,9 +439,9 @@ mod tests {
             Some((EventStatus::Handled, Some(task))),
             "the registration takes the completion"
         );
-        assert_eq!(count(&slot, witness::ROW_5_EARLY), 1);
-        assert_eq!(count(&slot, witness::ROW_5_REGISTER), 1);
-        assert_eq!(slot.take_changed(), [Word::Reorder].into());
+        assert_eq!(count(&slot, witness::ROW_5_EARLY), 0);
+        assert_eq!(count(&slot, witness::ROW_5_REGISTER), 0);
+        assert!(slot.take_changed().is_empty());
         let view = held(&slot);
         assert_eq!(
             step_row(&mut slot, &view, 0, wait, event),
@@ -469,7 +450,7 @@ mod tests {
         );
         assert_eq!(
             count(&slot, witness::ROW_5_EARLY),
-            1,
+            0,
             "the wait was stored before the step"
         );
         assert_eq!(row_status(&slot), Some(EventStatus::Handled));
@@ -477,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn an_early_registration_inside_the_step_counts_row_5_early_alone() {
+    fn a_step_that_registers_an_early_wait_completes_it() {
         let wait = wait_row(Class::Early, 20_000, false);
         let (rig, mut slot, plan, task) = planned(wait, 0);
         assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
@@ -490,7 +471,7 @@ mod tests {
             Ok(Did::Acted)
         );
         assert_eq!(stored_state(&slot), Some(WaitState::Completed));
-        assert_eq!(count(&slot, witness::ROW_5_EARLY), 1);
+        assert_eq!(count(&slot, witness::ROW_5_EARLY), 0);
         assert_eq!(count(&slot, witness::ROW_5_REGISTER), 0);
         assert!(
             slot.take_changed().is_empty(),
@@ -536,7 +517,7 @@ mod tests {
         assert_eq!(settle(&mut host, &mut slot), Ok(Did::Acted));
         assert_eq!(stored_state(&slot), Some(WaitState::TimedOut));
         assert_eq!(count(&slot, witness::ROW_6_AFTER_TIMEOUT), 1);
-        assert_eq!(slot.take_changed(), [Word::Reorder].into());
+        assert!(slot.take_changed().is_empty());
         assert_eq!(
             settles(&rig),
             [(1 << 32) | 2, (1 << 32) | 1, 1 << 32],

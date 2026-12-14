@@ -409,6 +409,47 @@ fn premises(report: &Report, name: &'static str) -> u64 {
 }
 
 #[test]
+fn completion_intake_records_the_order_even_without_a_settler_or_registration() {
+    use crate::report::Word;
+    use crate::roles::waits::witness::ROW_5_EARLY;
+
+    for state in [None, Some(WaitState::Open), Some(WaitState::TimedOut)] {
+        for seed in [0, 1] {
+            for oracle in [Oracle::On, Oracle::Off] {
+                let ready = Box::new(move |view: &crate::scenarios::View<'_>| {
+                    view.world
+                        .snapshot()
+                        .wait(super::correlation())
+                        .map(|w| w.state)
+                        == state
+                });
+                let worker = if state.is_none() { IDLE } else { REGISTERS };
+                let report = run(completed(vec![worker], ready), CASE, seed, oracle);
+                passed(&report);
+                assert_eq!(count(&report, ROW_5_EARLY), u64::from(state.is_none()));
+                assert_eq!(
+                    report.words.contains(&Word::Reorder),
+                    seed == 1 && state != Some(WaitState::Open)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lost_registration_reply_still_counts_the_durable_wait() {
+    use crate::roles::waits::witness::ROW_5_REGISTER;
+    use crate::scenarios::waits::{I3, I3_SHAPE};
+    let run = |oracle| crate::scenarios::tasks::run_shape(&I3_SHAPE, I3, 134, oracle);
+    let (on, off) = (run(Oracle::On), run(Oracle::Off));
+    passed(&on);
+    passed(&off);
+    assert_eq!(premises(&on, "registration"), 2);
+    assert_eq!(count(&on, ROW_5_REGISTER), 2);
+    assert_eq!((on.digest(), on.witnesses), (off.digest(), off.witnesses));
+}
+
+#[test]
 fn a_registration_that_starts_with_its_completion_pending_counts_one_premise_of_its_rule() {
     let behind = Work {
         behind_completion: true,
@@ -465,6 +506,10 @@ fn a_completion_taken_in_inside_the_registration_is_no_premise_of_its_rule() {
             continue;
         }
         inside += 1;
+        assert_eq!(
+            count(&report, crate::roles::waits::witness::ROW_5_REGISTER),
+            0
+        );
         assert_eq!(
             premises(&report, "registration"),
             0,

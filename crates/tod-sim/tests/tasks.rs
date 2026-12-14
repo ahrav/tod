@@ -2,7 +2,7 @@
 //! `tod_sim::seed::read_seed` and fails by its own assertion with the text that `run_case` returns. A failure
 //! replays with `TOD_SEED=<seed> cargo test -p tod-sim -- <case> --exact`.
 
-use std::io;
+use std::io::{self, Write as _};
 
 use tod_sim::report::{Case, Report, run_case};
 use tod_sim::scenarios::{tasks, waits};
@@ -23,8 +23,61 @@ fn path(full: &'static str) -> &'static str {
 fn graded(cases: &[Case], path: &'static str) -> Report {
     match run_case(cases, path, read_seed(), &mut io::stderr()) {
         Ok(report) => report,
-        Err(text) => panic!("{text}"),
+        Err(text) => {
+            // Libtest captures the panic. Write to process stderr for graders that read it directly.
+            let detail = text.strip_suffix('\n').unwrap_or(&text);
+            let _ = writeln!(io::stderr().lock(), "{detail}");
+            panic!("{text}");
+        }
     }
+}
+
+#[test]
+fn graded_failure_reaches_stderr_under_capture() {
+    use tod_sim::report::{Decision, Failure, FailureId, Oracle};
+
+    const NAME: &str = "graded_failure_reaches_stderr_under_capture";
+    const CHILD: &str = "TOD_SIM_GRADED_STDERR_CHILD";
+    let case = Case {
+        name: NAME,
+        invariant: 2,
+        run: |seed, _| {
+            let mut report = Report::new(NAME, seed);
+            report.trace.push(Decision {
+                kind: 1,
+                slot: 0,
+                call: 1,
+                value: 2,
+            });
+            report.failure = Some(Failure {
+                id: FailureId::NotLive,
+                detail: "fixture did not settle".into(),
+            });
+            report
+        },
+    };
+    if std::env::var_os(CHILD).is_some() {
+        let _report = graded(&[case], NAME);
+        return;
+    }
+    let seed = 7;
+    let child = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", NAME])
+        .env(CHILD, "1")
+        .env("TOD_SEED", seed.to_string())
+        .env_remove("RUST_TEST_NOCAPTURE")
+        .output()
+        .expect("run the graded failure under libtest capture");
+    assert!(
+        !child.status.success(),
+        "the graded failure must fail the test"
+    );
+    let report = (case.run)(seed, Oracle::On);
+    let detail = report.failure_text().expect("the fixture fails");
+    assert_eq!(
+        String::from_utf8_lossy(&child.stderr),
+        format!("{}\n{detail}", report.line())
+    );
 }
 
 macro_rules! graded {
@@ -562,7 +615,7 @@ mod witness {
     use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 31] = [
+    const WITNESSES: [(&str, Option<&str>); 32] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -571,6 +624,7 @@ mod witness {
         (waits::ROW_5_EARLY, None),
         (waits::ROW_5_NO_WAIT, None),
         (waits::ROW_5_REGISTER, None),
+        (engine::PUSH_DURING_REGISTRATION, Some("sim::i3::")),
         (waits::ROW_6_AFTER_TIMEOUT, None),
         (waits::ROW_6_AFTER_COMPLETION, None),
         (engine::ROW_9, None),

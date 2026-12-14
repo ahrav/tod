@@ -34,6 +34,7 @@ use crate::ports::{
     Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, Outcome, Port, Probe, SlotId, Verb, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
+use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
 use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
@@ -53,6 +54,7 @@ pub mod witness {
     pub const ROW_1_STORED: &str = "row1.stored";
     pub const ROW_1_ACKED: &str = "row1.acked";
     pub const ROW_2: &str = "row2";
+    pub const PUSH_DURING_REGISTRATION: &str = "wait.push_during_registration";
     pub const ROW_7: &str = "row7";
     pub const ROW_9: &str = "row9";
     pub const ROW_10: &str = "row10";
@@ -90,6 +92,8 @@ struct Flight {
     /// The run's last snapshot at the start mark.
     start: Option<Arc<Snapshot>>,
     has_applied: bool,
+    /// A completion eligible for the marked registration was pending at the verb's start.
+    pending_completion: bool,
     opened: Vec<CorrelationId>,
     commit_attempts: u32,
     /// The lease's token differed from its task's stored token at the start mark.
@@ -795,6 +799,9 @@ impl Run {
                 continue;
             }
             let arrival = (push.content)(&view);
+            let registering = arrival
+                .correlation_id()
+                .is_some_and(|id| view.registering(id));
             let starts_wave = (self.expected.tasks.is_empty() && self.in_liveness()).then(|| {
                 let source = &self.world.fixture().sources[push.source].source;
                 self.unacked(source) == 0
@@ -804,6 +811,9 @@ impl Run {
             pushed += 1;
             {
                 let mut core = self.core();
+                if registering {
+                    core.count(witness::PUSH_DURING_REGISTRATION);
+                }
                 if let Some(starts_wave) = starts_wave {
                     core.intake_cost.add(1, starts_wave);
                 }
@@ -884,6 +894,39 @@ impl Run {
         let rows = self.world.host().record_store().scan(kind);
         let rows = rows.expect("the in-memory store answers every read");
         rows.into_iter().map(Versioned::into_record).collect()
+    }
+
+    fn pending_completion(&self, id: CorrelationId, task: TaskId) -> bool {
+        self.scan(RecordKind::Event).iter().any(|row| {
+            matches!(row, Record::Event(event)
+            if event.correlation_id == Some(id) && event.status == EventStatus::Pending
+                && event.task.is_none_or(|owner| owner == task))
+        })
+    }
+
+    /// Version one identifies a creation among the keys of an applied commit.
+    fn created(&self, key: &Key) -> Option<Record> {
+        let read = self.world.host().record_store().get(key);
+        read.expect("the in-memory store answers every read")
+            .filter(|row| row.version() == 1)
+            .map(Versioned::into_record)
+    }
+
+    fn completion_order(&self, puts: &[Key]) -> (u64, bool) {
+        let (mut early, mut late) = (0, false);
+        for key in puts {
+            if matches!(key, Key::Event(_))
+                && let Some(Record::Event(event)) = self.created(key)
+                && let Some(id) = event.correlation_id
+            {
+                match self.world.read(&Key::Wait(id)) {
+                    None => early += 1,
+                    Some(Record::Wait(wait)) => late |= wait.state != WaitState::Open,
+                    _ => unreachable!(),
+                }
+            }
+        }
+        (early, late)
     }
 
     /// Fault moves reserve room for a refill at maximum skew. After refills stop, the furthest-ahead slot
@@ -1633,6 +1676,11 @@ impl Engine for Run {
             .and_then(|task| self.world.task(task))
             .filter(|task| task.state == TaskState::Done);
         let intake = matches!(verb, Some(Verb::Intake(_))) && applied;
+        let (early, late) = if intake {
+            self.completion_order(puts)
+        } else {
+            (0, false)
+        };
         let lone = intake
             && puts.iter().any(|key| matches!(key, Key::Event(_)))
             && self.scan(RecordKind::Task).is_empty();
@@ -1671,6 +1719,12 @@ impl Engine for Run {
             let mut core = self.core();
             core.plan.outcome(slot, outcome);
             core.round.0 |= wrote;
+            if early > 0 {
+                add_all(&mut core.report.witnesses, [(ROW_5_EARLY, early)]);
+            }
+            if (early > 0 || late) && core.plan.enabled().contains(&Word::Reorder) {
+                core.plan.land(Word::Reorder);
+            }
             if changed {
                 core.effects = core.effects.wrapping_add(1);
                 core.changed();
@@ -1766,6 +1820,10 @@ impl Engine for Run {
                 Verb::RegisterWait(correlation)
                     if applied && puts.contains(&Key::Wait(*correlation)) =>
                 {
+                    if flight.pending_completion && self.created(&Key::Wait(*correlation)).is_some()
+                    {
+                        core.count(ROW_5_REGISTER);
+                    }
                     rules.registration = start.map(|start| (mark.clone(), start));
                 }
                 Verb::CancelTask(_) if cancels && flight.commit_attempts == 1 => {
@@ -1794,6 +1852,8 @@ impl Engine for Run {
             Verb::Intake(source) => Some(self.stored_position(source)),
             _ => None,
         };
+        let pending_completion = matches!((verb, lease), (Verb::RegisterWait(id), Some(lease))
+            if self.world.read(&Key::Wait(*id)).is_none() && self.pending_completion(*id, lease.task));
         let mut core = self.core();
         let flight = Flight {
             mark: Mark {
@@ -1803,6 +1863,7 @@ impl Engine for Run {
             },
             start: core.last.clone(),
             has_applied: false,
+            pending_completion,
             opened: Vec::new(),
             commit_attempts: 0,
             stale,

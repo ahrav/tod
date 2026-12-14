@@ -220,11 +220,6 @@ impl SlotContext {
         self.phase == Phase::Fault && self.shared.words.contains(&word)
     }
 
-    /// Both phases read the word set that the run's fault plan enables.
-    pub fn run_enables(&self, word: Word) -> bool {
-        self.shared.words.contains(&word)
-    }
-
     /// Reports a word whose role action changed an event.
     pub fn changed(&mut self, word: Word) {
         hold(&self.evidence, "the slot's evidence")

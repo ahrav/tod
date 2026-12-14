@@ -31,28 +31,22 @@ pub const I3_SHAPE: Shape = Shape {
 
 pub const I6_CRASH_SHAPE: Shape = Shape {
     slots: (2, 2),
-    tasks: (1, 4),
-    goal_pair: false,
-    cancel: false,
-    probe: false,
     waits: Waits {
         rows: Rows::Mixed,
-        ahead: false,
-        early_first: false,
+        ..I3_SHAPE.waits
     },
     profile: Profile {
         episodes: &[3],
-        drawn_crashes: true,
-        all_words: false,
+        ..I3_SHAPE.profile
     },
+    ..I3_SHAPE
 };
 
 pub const I6_STALE_SHAPE: Shape = Shape {
     cancel: true,
     waits: Waits {
-        rows: Rows::Mixed,
         ahead: true,
-        early_first: false,
+        ..I6_CRASH_SHAPE.waits
     },
     profile: Profile {
         episodes: &[2],

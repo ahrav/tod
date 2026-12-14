@@ -11,7 +11,6 @@ use tod_core::records::{
 use crate::plan_tasks::{
     Closing, DESTINATIONS, EFFECT_ROWS, MAX_ROWS, RowPlan, TaskPlan, source, stored_task,
 };
-use crate::ports::Verb;
 use crate::scenarios::{Push, View};
 use crate::seed::{below, index};
 
@@ -37,11 +36,12 @@ pub const DEADLINES_MS: [u64; 4] = [0, 1, 20_000, 50_000];
 /// once the task is stored, with the registration held back until the completion is stored; `Racing` while
 /// wait registration is in flight; `Late` once the wait is stored. A `Never` wait times out at its deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
 pub enum Class {
-    Early,
-    Racing,
-    Late,
-    Never,
+    Early = 0,
+    Racing = 1,
+    Late = 2,
+    Never = 3,
 }
 
 pub const CLASSES: [Class; 4] = [Class::Early, Class::Racing, Class::Late, Class::Never];
@@ -135,8 +135,7 @@ pub(crate) fn rows(
         }
         let classes = if reorder { &CLASSES[..] } else { &CLASSES[1..] };
         let class = classes[draw_index(params, classes.len())];
-        let long = !reorder && class != Class::Never;
-        let deadlines = if long {
+        let deadlines = if !reorder && class != Class::Never {
             &DEADLINES_MS[2..]
         } else {
             &DEADLINES_MS[..]
@@ -164,14 +163,9 @@ fn released(view: &View<'_>, task: usize, wait: WaitRow) -> bool {
         .world
         .task(id)
         .is_some_and(|held| held.state == TaskState::Cancelled);
-    let registering = view.in_flight.iter().any(|mark| match &mark.verb {
-        Verb::RegisterWait(at) => *at == wait.correlation,
-        Verb::CommitStep { waits, .. } => waits.contains(&wait.correlation),
-        _ => false,
-    });
     match wait.class {
         Class::Early => true,
-        Class::Racing => registering || stored || cancelled,
+        Class::Racing => view.registering(wait.correlation) || stored || cancelled,
         Class::Late => stored || cancelled,
         Class::Never => false,
     }
@@ -216,12 +210,7 @@ impl TaskPlan {
                 match *kind {
                     RowPlan::Effect(to) => decisions.push((KIND_PLAN_ROW, place | wide(to))),
                     RowPlan::Wait(wait) => {
-                        let class = match wait.class {
-                            Class::Early => 0,
-                            Class::Racing => 1,
-                            Class::Late => 2,
-                            Class::Never => 3,
-                        };
+                        let class = u64::from(wait.class as u8);
                         let value = place | (1 << 31) | (class << 8) | u64::from(wait.ahead);
                         decisions.push((KIND_PLAN_ROW, value));
                         decisions.push((KIND_PLAN_DEADLINE, wait.deadline_ms));
@@ -238,6 +227,7 @@ mod tests {
     use tod_core::verbs::StepEnd;
 
     use super::*;
+    use crate::ports::Verb;
     use crate::roles::fixture::another;
     use crate::slot::Mark;
     use crate::world::testing::{A, rig};

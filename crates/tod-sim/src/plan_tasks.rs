@@ -156,16 +156,9 @@ impl TaskPlan {
                 .expect("a shape fits in MAX_ROWS rows");
             let room = u64::try_from(room).expect("a small count");
             let size = (1 + below(&params, MAX_TASK_ROWS)).min(room + 1);
-            let rows = match shape.waits.rows {
+            let rows = match waits.rows {
                 Rows::Effects => rows_of(&params, size.min(EFFECT_ROWS)),
-                _ => plan_waits::rows(
-                    &params,
-                    &shape.waits,
-                    tasks.len(),
-                    size,
-                    finding == 0,
-                    reorder,
-                ),
+                _ => plan_waits::rows(&params, &waits, tasks.len(), size, finding == 0, reorder),
             };
             tasks.push(PlanTask {
                 finding: Some(finding),
