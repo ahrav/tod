@@ -3839,6 +3839,58 @@ mod acceptance {
                 assert!(case.stand_in().calls().is_empty(), "{leg} sends nothing");
                 assert_eq!(handle.quotes.invoked(), 0, "{leg}");
             }
+
+            for commit in [INPUT_COMMIT, REQUEST_COMMIT] {
+                let Fixture {
+                    case,
+                    handle,
+                    peer,
+                    lease,
+                } = begun();
+                let rig = &case.rig;
+                let (renew, granted) = renewal(&peer, &lease);
+                let (mut lowered, version) = p5::scope_of(rig, case.scope);
+                lowered.budget = tod_core::records::Budget::capped_at(Cost::from_billionths(1));
+                let lower = p5::cap_commit(rig, &case.observer, case.scope, 1);
+                before_commit(&handle.worker.store, commit, move || {
+                    lower();
+                    renew();
+                });
+                let hooked = handle.worker.hooked();
+                let tried = hooked.commit_attempts().len();
+                let answer = handle.call(&case, &lease, &appends[0]);
+                let leg = format!("a renewal and a lowered cap before commit {commit}");
+                let seen = (answer, case.stand_in().calls().len(), case.spend().settled);
+                let rule = "the turn is contended, sends nothing and settles nothing";
+                assert_eq!(
+                    seen,
+                    (Err(KernelError::Contended), 0, NOTHING),
+                    "{leg}: {rule}"
+                );
+                assert_eq!(granted.load(Ordering::SeqCst), 1, "{leg}");
+                let rule = "the peer's row holds the cap of 1 and the authority it held";
+                let stored = p5::scope_of(rig, case.scope);
+                assert_eq!(stored, (lowered, version + 1), "{leg}: {rule}");
+                let mut want = vec![Ok(()); commit - 1];
+                want.extend([conflict(&lease), Ok(())]);
+                assert_eq!(hooked.commit_attempts()[tried..], want, "{leg}");
+                let stands = [TraceLabel::Input, TraceLabel::Request]
+                    .map(|label| case.entry(label, 0).is_some());
+                assert_eq!(stands, [commit == REQUEST_COMMIT, false], "{leg}");
+                assert!(case.spend().holds.is_empty(), "{leg}");
+                assert_eq!(handle.quotes.invoked(), 0, "{leg}");
+                let again = handle.call(&case, &lease, &appends[1]);
+                let seen = (
+                    again,
+                    case.stand_in().calls().len(),
+                    handle.quotes.invoked(),
+                );
+                let denied = Err(KernelError::Denied(DenialKind::Budget));
+                let rule = "a fresh call under the lease is over the cap and sends nothing";
+                assert_eq!(seen, (denied, 0, 0), "{leg}: {rule}");
+                let spend = case.spend();
+                assert_eq!((spend.holds.len(), spend.settled), (0, NOTHING), "{leg}");
+            }
         }
 
         #[test]
