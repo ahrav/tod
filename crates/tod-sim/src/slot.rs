@@ -1361,11 +1361,13 @@ mod tests {
             misplaced.compartment = CompartmentId::of(ScopeId::mint(START, 8).expect("an id"));
             let mut misbound = wait(WaitState::Completed);
             misbound.task = TaskId::mint(START, 7).expect("an id");
-            for wrong in [misplaced, misbound] {
+            let elsewhere = ("registration", Concern::Key(Key::Wait(correlation())));
+            let both = [i3_b[0].clone(), elsewhere];
+            for (wrong, expected) in [(misplaced, &both[..]), (misbound, &i3_b[..])] {
                 let judged = registration(&mark, &start, &after_wait(wrong));
                 assert_eq!(
                     concerns(&judged),
-                    i3_b,
+                    expected,
                     "a settled wait with the wrong owner"
                 );
                 assert_eq!(judged.premise_count("registration"), 1);
