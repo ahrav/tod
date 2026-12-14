@@ -2766,21 +2766,37 @@ mod directory_sync {
     /// and the descriptor the open returned.
     type Opened = (PathBuf, bool, bool, i32);
 
+    type Synced = (i32, bool, bool, bool);
+
+    /// The lock belongs to the open file description and persists until its last descriptor closes.
+    fn open_locked(path: &Path) -> Result<File> {
+        let handle = File::open(path)?;
+        handle.try_lock()?;
+        Ok(handle)
+    }
+
+    fn locked(path: &Path) -> bool {
+        let second = File::open(path).expect("open a second descriptor");
+        matches!(second.try_lock(), Err(fs::TryLockError::WouldBlock))
+    }
+
     /// Each path that `create` opened, with whether the store directory and `store.db` stood then and the
     /// descriptor the open returned, and each descriptor that `create` synced, with whether `store.db` and its
-    /// log stood then.
-    fn recorded_create(dir: &Path) -> (Vec<Opened>, Vec<(i32, bool, bool)>) {
-        let (opened, synced) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+    /// log stood then. The last sync flag is true when a recorded open has the synced descriptor number and a
+    /// lock attempt on its path returns `WouldBlock`.
+    fn recorded_create(dir: &Path) -> (Vec<Opened>, Vec<Synced>) {
+        let (opened, synced) = (RefCell::new(Vec::<Opened>::new()), RefCell::new(Vec::new()));
         let open = |path: &Path| -> Result<File> {
-            let handle = File::open(path)?;
+            let handle = open_locked(path)?;
             let found = (dir.exists(), dir.join(FILE_NAME).exists());
             let entry = (path.to_path_buf(), found.0, found.1, handle.as_raw_fd());
             opened.borrow_mut().push(entry);
             Ok(handle)
         };
         let sync = |handle: &File| {
-            let file = dir.join(FILE_NAME);
-            let entry = (handle.as_raw_fd(), file.exists(), log(dir).exists());
+            let (file, fd) = (dir.join(FILE_NAME), handle.as_raw_fd());
+            let open = opened.borrow().iter().any(|o| o.3 == fd && locked(&o.0));
+            let entry = (fd, file.exists(), log(dir).exists(), open);
             synced.borrow_mut().push(entry);
             handle.sync_all()
         };
@@ -2813,8 +2829,8 @@ mod directory_sync {
             );
             assert_eq!(
                 synced,
-                [(fds[1], true, true), (fds[0], true, true)],
-                "each sync takes its own open's descriptor, with store.db and its log standing"
+                [(fds[1], true, true, true), (fds[0], true, true, true)],
+                "each sync takes its own open's descriptor, still open, with store.db and its log standing"
             );
             case.remove();
         }
@@ -2963,7 +2979,7 @@ mod directory_sync {
         let dir = closed_store("open-handle");
         let (opens, syncs) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
         let open = |path: &Path| -> Result<File> {
-            let handle = File::open(path)?;
+            let handle = open_locked(path)?;
             let canonical = fs::canonicalize(path)?;
             opens
                 .borrow_mut()
@@ -2973,7 +2989,7 @@ mod directory_sync {
         let sync = |handle: &File| {
             syncs
                 .borrow_mut()
-                .push((handle.as_raw_fd(), log(&dir).exists()));
+                .push((handle.as_raw_fd(), log(&dir).exists(), locked(&dir)));
             handle.sync_all()
         };
         let store = opened(&dir, adopted, &open, &sync);
@@ -2987,8 +3003,8 @@ mod directory_sync {
         );
         assert_eq!(
             syncs.into_inner(),
-            [(fd, true)],
-            "that handle is synced beside the log"
+            [(fd, true, true)],
+            "that handle, still open, is synced beside the log"
         );
         assert_eq!(store.fault(), None);
         assert!(store.get(&subject(1).key()).expect("get").is_some());
