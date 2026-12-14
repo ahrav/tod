@@ -2359,7 +2359,12 @@ mod acceptance {
                     );
                     assert_eq!(handle.quotes.invoked(), sent);
                     let spend = raced.spend();
-                    assert_eq!((spend.holds.len(), spend.settled), (0, settled));
+                    let kept = if position == 0 { NOTHING } else { settled };
+                    assert_eq!(
+                        (spend.holds.len(), spend.settled),
+                        (0, kept),
+                        "position 0 has nothing settled; a later one keeps what its answered turns settled"
+                    );
                     assert_eq!(raced.entry(TraceLabel::Input, position), None);
                     assert_eq!(
                         raced.entry(TraceLabel::Request, position).is_some(),
