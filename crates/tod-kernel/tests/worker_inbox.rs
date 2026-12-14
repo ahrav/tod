@@ -560,12 +560,14 @@ fn hide_completion(
 }
 
 /// The page contains `PageLimit::MAX.get() + 1` rows in ascending key order. Its cursor is `None`, or with
-/// `behind` the last key of the id's full first page.
+/// `behind` the last key of the id's full first page. With `apart` every row is bound to that task, and the
+/// completion sorts behind the page.
 fn long_page(
     rig: &Rig,
     id: CorrelationId,
     completion: EventId,
     behind: bool,
+    apart: Option<TaskId>,
 ) -> (Option<EventId>, Vec<Versioned>) {
     let read = |after| {
         let page = rig
@@ -587,12 +589,28 @@ fn long_page(
         last_of(&first)
     });
     let mut long = read(cursor);
-    long.extend(read(Some(last_of(&long))));
+    let rest = read(Some(last_of(&long)));
+    let Some(apart) = apart else {
+        long.extend(rest);
+        assert_eq!(long.len(), PageLimit::MAX.get() + 1);
+        assert_eq!(
+            long.last().map(|row| row.record().key()),
+            Some(Key::Event(completion)),
+            "the page's one eligible completion stands last"
+        );
+        return (cursor, long);
+    };
+    long.extend(rest.into_iter().take(1));
     assert_eq!(long.len(), PageLimit::MAX.get() + 1);
-    assert_eq!(
-        long.last().map(|row| row.record().key()),
-        Some(Key::Event(completion)),
-        "the page's one eligible completion stands last"
+    let bound_apart =
+        |row: &Versioned| matches!(row.record(), Record::Event(event) if event.task == Some(apart));
+    assert!(
+        long.iter().all(bound_apart),
+        "every row of the page is bound to the other task"
+    );
+    assert!(
+        last_of(&long) < completion,
+        "the wait's completion sorts behind the page"
     );
     (cursor, long)
 }
@@ -1308,15 +1326,17 @@ fn a_correlation_page_outside_the_ports_contract_offers_nothing() {
 
 #[test]
 fn a_correlation_page_longer_than_its_limit_is_refused() {
-    for behind in [false, true] {
-        let leg = if behind {
-            "behind a full first page"
-        } else {
-            "the first read"
+    for (behind, matched) in [(false, true), (true, true), (true, false)] {
+        let leg = match (behind, matched) {
+            (false, _) => "the first read",
+            (true, true) => "behind a full first page",
+            (true, false) => "behind a full first page, each row bound to another task",
         };
         let rig = Rig::new();
-        let (_, id, completion, _) = hidden_behind(&rig, 1 + usize::from(behind));
-        let (cursor, long) = long_page(&rig, id, completion, behind);
+        let full = 1 + usize::from(behind) + usize::from(!matched);
+        let (_, id, completion, other) = hidden_behind(&rig, full);
+        let apart = (!matched).then_some(other);
+        let (cursor, long) = long_page(&rig, id, completion, behind, apart);
         let mut ports = rig.worker_ports().0;
         let store = bent_due(&mut ports);
         let peer = kernel_of(&rig, store.clone(), rig.destination.clone());
@@ -1369,8 +1389,9 @@ fn a_correlation_page_longer_than_its_limit_is_refused() {
             "the due walk ends",
             "the first page holds no match",
             "the second page holds no match",
+            "the third page holds no match",
         ];
-        for walk in &walks[..2 + usize::from(behind)] {
+        for walk in &walks[..1 + full] {
             assert_eq!(worker.take_in(), TakeIn::default(), "{leg}: {walk}");
         }
         let took = worker.take_in();
@@ -1389,20 +1410,23 @@ enum NewWait {
 #[test]
 fn a_correlation_page_longer_than_its_limit_stores_no_wait() {
     let legs = [
-        (NewWait::Registered, false),
-        (NewWait::Stepped, false),
-        (NewWait::Registered, true),
-        (NewWait::Stepped, true),
+        (NewWait::Registered, false, true),
+        (NewWait::Stepped, false, true),
+        (NewWait::Registered, true, true),
+        (NewWait::Stepped, true, true),
+        (NewWait::Registered, true, false),
+        (NewWait::Stepped, true, false),
     ];
     for leg in legs {
-        let (reach, behind) = leg;
+        let (reach, behind, matched) = leg;
         let rig = Rig::new();
         let lease = rig.leased_task("waiting");
         let other = rig.leased_task("other");
         let id = rig.correlation();
-        let pages = 1 + usize::from(behind);
+        let pages = 1 + usize::from(behind) + usize::from(!matched);
         let (_, completion) = hide_completion(&rig, id, lease.task, other.task, pages);
-        let long = long_page(&rig, id, completion, behind);
+        let apart = (!matched).then_some(other.task);
+        let long = long_page(&rig, id, completion, behind, apart);
         let mut ports = rig.worker_ports().0;
         let store = bent_due(&mut ports);
         let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
@@ -1427,7 +1451,7 @@ fn a_correlation_page_longer_than_its_limit_stores_no_wait() {
         assert_eq!(
             create(),
             Err(KernelError::Unavailable),
-            "{leg:?}: the search refuses the page, and the call completes no wait by its last row"
+            "{leg:?}: the search refuses the page, and the call completes no wait by a row of it or behind it"
         );
         assert!(
             locked(&store.correlated).is_none(),
