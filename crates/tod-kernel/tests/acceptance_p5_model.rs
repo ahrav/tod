@@ -37,8 +37,8 @@ mod p5_model;
 use p5::{Logged, Observer, Worker, budget_note, new_scope, set_cap, spend_of};
 use p5_model::{Blobs, Draws, LostReply, Quotes, entry_at, payload_of};
 use support::{
-    Hooked, Rig, STALE_AFTER_MS, Stream, arrival, assert_refused, peer_put, snapshot, tod_seed,
-    tracker, wait_on,
+    Handoff, Hooked, Rig, STALE_AFTER_MS, Stream, arrival, assert_refused,
+    assert_refused_after_hook, peer_put, snapshot, tod_seed, tracker, wait_on,
 };
 
 const NO_LIMIT: Cost = Cost::from_billionths(u64::MAX);
@@ -3684,11 +3684,19 @@ mod acceptance {
                 }
             }
 
+            let parked = [
+                ("state (Waiting)", TaskState::Waiting),
+                ("state (Done)", TaskState::Done),
+            ];
             let moves = [
                 ("compartment", INPUT_COMMIT),
                 ("compartment", REQUEST_COMMIT),
                 ("scope", INPUT_COMMIT),
                 ("scope", REQUEST_COMMIT),
+                (parked[0].0, INPUT_COMMIT),
+                (parked[0].0, REQUEST_COMMIT),
+                (parked[1].0, INPUT_COMMIT),
+                (parked[1].0, REQUEST_COMMIT),
             ];
             for (moved, commit) in moves {
                 let Fixture {
@@ -3700,11 +3708,18 @@ mod acceptance {
                 let rig = &case.rig;
                 let other = new_scope(rig, &case.observer, ROOMY);
                 let (mut held, _) = rig.task(lease.task);
-                if moved == "compartment" {
-                    held.compartment = CompartmentId::of(other);
+                let state = parked.iter().find(|(name, _)| *name == moved);
+                let want = if let Some((_, state)) = state {
+                    held.state = *state;
+                    KernelError::IllegalTransition
                 } else {
-                    held.scope = other;
-                }
+                    if moved == "compartment" {
+                        held.compartment = CompartmentId::of(other);
+                    } else {
+                        held.scope = other;
+                    }
+                    KernelError::Contended
+                };
                 before_commit(
                     &handle.worker.store,
                     commit,
@@ -3715,7 +3730,7 @@ mod acceptance {
                 let answer = handle.call(&case, &lease, &appends[0]);
                 let leg =
                     format!("the task's {moved} moved under its token before commit {commit}");
-                assert_eq!(answer, Err(KernelError::Contended), "{leg}");
+                assert_eq!(answer, Err(want), "{leg}");
                 assert_eq!(rig.task(lease.task).0, held, "{leg}: the moved row stands");
                 let mut want = vec![Ok(()); commit - 1];
                 want.extend([conflict(&lease), Ok(())]);
@@ -3729,6 +3744,66 @@ mod acceptance {
                 assert!(spend_of(rig, other).is_none(), "{leg}");
                 assert!(case.stand_in().calls().is_empty(), "{leg} sends nothing");
                 assert_eq!(handle.quotes.invoked(), 0, "{leg}");
+            }
+
+            for verb in ["model_call", "begin_run"] {
+                for (moved, state) in parked {
+                    let Fixture {
+                        case,
+                        handle,
+                        lease,
+                        ..
+                    } = begun();
+                    let rig = &case.rig;
+                    let (mut held, _) = rig.task(lease.task);
+                    held.state = state;
+                    let handoff = Handoff::new();
+                    let (hand, watch) = (handoff.clone(), rig.worker_store());
+                    let put = peer_put(rig, Record::Task(held.clone()));
+                    let key = Key::Task(lease.task);
+                    handle.worker.store.inner().after_get(key, move || {
+                        put();
+                        hand.hand(&watch);
+                    });
+                    let seen = || {
+                        (
+                            handle.draws.drawn(),
+                            handle.blobs.puts().len(),
+                            handle.quotes.seen().len(),
+                            handle.quotes.invoked(),
+                        )
+                    };
+                    let before = seen();
+                    let (caller, destination) = (handle.records(), &handle.worker.destination);
+                    let (observer, refused) = (rig.observer(), KernelError::IllegalTransition);
+                    if verb == "begin_run" {
+                        let call = || handle.kernel().begin_run(&lease, case.run, &[]);
+                        assert_refused_after_hook(
+                            observer,
+                            caller,
+                            destination,
+                            &handoff,
+                            refused,
+                            call,
+                        );
+                    } else {
+                        let call = || handle.call(&case, &lease, &appends[0]);
+                        assert_refused_after_hook(
+                            observer,
+                            caller,
+                            destination,
+                            &handoff,
+                            refused,
+                            call,
+                        );
+                    }
+                    let leg = format!(
+                        "{verb}, the task's {moved} moved under its token behind the first task read"
+                    );
+                    assert_eq!(rig.task(lease.task).0, held, "{leg}: the moved row stands");
+                    assert_eq!(seen(), before, "{leg}: nothing is minted, put or quoted");
+                    assert!(case.stand_in().calls().is_empty(), "{leg} sends nothing");
+                }
             }
 
             for commit in [INPUT_COMMIT, REQUEST_COMMIT] {
