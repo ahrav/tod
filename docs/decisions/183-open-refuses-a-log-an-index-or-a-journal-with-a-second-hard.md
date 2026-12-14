@@ -52,22 +52,23 @@ index: a failed checkpoint keeps both, a failed unlink keeps its file, and the c
 `from_connection` with its close checkpoint held or with a persistent log keeps both.
 
 The way out runs while no handle is open and no process retries `open`, and the store stays unopened until it is
-done. Before any name is removed, every name of the linked inode is found by its inode number, and its bytes are
-copied into a directory only the owner can enter, to a file created with mode 0600 and set to that mode before its
-first byte; the copy is read back, synced and its directory synced, and it is kept until the store has opened with
-its own log verified at the log's name, or with no log where its main file holds every commit.
+done. Before any name is removed or replaced, every name of the linked inode is found by its inode number, its
+bytes are copied into a directory only the owner can enter, to a file created with mode 0600 and set to that mode
+before its first byte, the copy is read back, synced and its directory synced, and each directory made for the
+copy has its entry synced in its parent, up to a directory that stood before; the copy is kept until the store
+has opened with its own log verified at the log's name, or with no log where its main file holds every commit.
 
 If a link displaced a log, preserve the main file and every candidate log before changing any name. A later log
 can contain only uncommitted frames while the displaced log still holds acknowledged records. Keep the store closed
 unless there is evidence that the main file alone, or the main file together with one identified log, contains every
 acknowledged commit. Write order and a successful open do not establish this. Restore the verified log, if needed,
 before removing any other name of it. Each preserved main file and candidate log is copied as the linked inode is
-copied above, and the parent of each new backup directory, that of the linked inode's copy included, is synced; a
-verified log is put back at the log's name as a lone second name is below (the store directory's handle opened
-first, a copy under a new name at mode 0600, read back and synced, renamed over the log's name, the handle synced)
-before any other name of it is removed; a failed copy, read-back or sync removes no name and keeps the store
-closed. If recovery requires two logs, or the linked inode's owner is unknown, keep the store closed and retain the
-copies.
+copied above; a verified log is put back at the log's name as a lone second name is below (the store directory's
+handle opened first, a copy under a new name at mode 0600, read back and synced, renamed over the log's name, the
+handle synced) before any other name of it is removed; a failed copy, read-back or sync makes no further change,
+keeps every copy and keeps the store closed, and where it follows the rename the log's name is read again before
+any open. If recovery requires two logs, or the linked inode's owner is unknown, keep the store closed and retain
+the copies.
 
 Where the linked inode is the store's own engine file, as a copy of the directory by hard links gives, every name
 of the copy is removed. Remove a foreign file's link only if the name still refers to that file, no store handle
