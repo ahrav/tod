@@ -472,10 +472,20 @@ fn a_check_that_fails_inside_a_nested_step_ends_the_run() {
 
 #[test]
 fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
-    for fail in [false, true] {
+    use tod_core::ports::intake::Intake;
+    use tod_core::records::Position;
+
+    for (seed, hosting, fail) in [
+        (1, Method::Commit, false),
+        (1, Method::Commit, true),
+        (54, Method::Read, false),
+        (54, Method::Read, true),
+    ] {
         let snapshots = Arc::new(Mutex::new(Vec::new()));
         let inside = Arc::new(AtomicBool::new(false));
+        let armed = Arc::new(Mutex::new(None));
         let (mark, behind) = (Arc::clone(&inside), Arc::clone(&snapshots));
+        let left = Arc::clone(&armed);
         let outer = script(move |ctx| {
             if !hold(&behind, "snapshots").is_empty() {
                 return Ok(Did::Idle);
@@ -488,6 +498,9 @@ fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
             let mut held = hold(&behind, "snapshots");
             if !held.is_empty() {
                 held.push(ctx.world().snapshot());
+                let intake = ctx.world().host().intake();
+                let read = intake.read(&source(0), Position::START, 1);
+                *hold(&left, "armed") = Some(read.is_err());
             }
             Ok(if polled.is_ok() {
                 Did::Acted
@@ -495,12 +508,18 @@ fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
                 Did::Idle
             })
         });
-        let at_failure = Arc::clone(&snapshots);
+        let calls: Arc<Mutex<Vec<(SlotId, Method)>>> = Arc::default();
+        let host = Arc::new(Mutex::new(None));
+        let (at_failure, made) = (Arc::clone(&snapshots), Arc::clone(&calls));
+        let hosted = Arc::clone(&host);
         let nested = script(move |ctx| {
             if !inside.load(Ordering::Relaxed) || !hold(&at_failure, "snapshots").is_empty() {
                 return Ok(Did::Idle);
             }
+            *hold(&hosted, "host") = hold(&made, "calls").last().copied();
             hold(&at_failure, "snapshots").push(ctx.world().snapshot());
+            // Only an adapter read consumes this fault; snapshots leave it armed.
+            ctx.world().host().intake().fail_next_reads(&source(0), 1);
             if !fail {
                 return Ok(Did::Idle);
             }
@@ -510,19 +529,37 @@ fn a_failure_inside_a_nested_step_keeps_the_outer_call_from_its_adapter() {
             })
         });
         let case = scenario(vec![vec![outer], vec![nested]], arrivals(4));
-        let report = run(case, CASE, 1, Oracle::On);
+        let hooks = Hooks {
+            forced: Some(Box::new(move |slot, call: &Call| {
+                hold(&calls, "calls").push((slot, call.method));
+                None
+            })),
+            ..Hooks::default()
+        };
+        let (report, _) = execute(case, CASE, seed, Oracle::On, hooks);
         let held = hold(&snapshots, "snapshots");
         assert_eq!(
             report.failure.map(|f| f.id),
             fail.then_some(FailureId::UnclassifiedError)
         );
         let [at_failure, after_outer] = held.as_slice() else {
-            panic!("seed 1: expected snapshots inside and after the outer call");
+            panic!("seed {seed}: expected snapshots inside and after the outer call");
         };
         assert_eq!(
             at_failure == after_outer,
             fail,
-            "seed 1: nested failure = {fail}"
+            "seed {seed}: nested failure = {fail}"
+        );
+        assert_eq!(
+            *hold(&host, "host"),
+            Some((SlotId(0), hosting)),
+            "seed {seed}: the outer call that the nested step runs inside"
+        );
+        assert_eq!(
+            *hold(&armed, "armed"),
+            Some(fail || hosting != Method::Read),
+            "seed {seed}, nested failure = {fail}: whether the read fault armed inside the outer call \
+             stands behind the outer verb"
         );
     }
 }
@@ -995,10 +1032,23 @@ fn the_nested_panic_fixture_replays_its_seed_and_digest() {
     assert_eq!(failure.id, FailureId::Panic);
     assert_eq!(failure.detail, "the nested step's own panic");
     assert!(weak.upgrade().is_none());
+    let test_line =
+        "replay: TOD_SEED=1 cargo test -p tod-sim -- engine::tests::nested_panic_fixture --exact";
+    let binary_line = "replay: cargo run --release --locked --bin tod-sim -- --seed 1 --case \
+                       engine::tests::nested_panic_fixture";
+    let (ahead, filter) = test_line.split_once(" -- ").expect("a filter behind --");
+    let seed_1 = ahead.split(' ').find_map(|word| word.split_once('='));
+    assert_eq!(seed_1, Some(("TOD_SEED", "1")));
     for seed in [1, 0] {
         let expected = (case.run)(seed, Oracle::On);
-        let replay = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([case.name, "--exact", "--nocapture"])
+        let mut replay = std::process::Command::new(std::env::current_exe().unwrap());
+        if seed == 1 {
+            replay.args(filter.split(' '));
+        } else {
+            replay.args([case.name, "--exact"]);
+        }
+        let replay = replay
+            .arg("--nocapture")
             .env("TOD_SEED", seed.to_string())
             .env_remove(NEXTEST)
             .output()
@@ -1006,9 +1056,19 @@ fn the_nested_panic_fixture_replays_its_seed_and_digest() {
         assert_eq!(replay.status.success(), seed == 0);
         let output = String::from_utf8(replay.stdout).unwrap();
         assert!(output.contains(&expected.line()), "{output}");
+        assert!(
+            output.contains("running 1 test\n"),
+            "the filter selects the fixture: {output}"
+        );
         if let Some(text) = expected.failure_text() {
             let error = String::from_utf8(replay.stderr).unwrap();
             assert!(error.contains(&text), "{error}");
+            for line in [test_line, binary_line] {
+                assert!(
+                    error.lines().any(|printed| printed == line),
+                    "the child prints the line {line:?}: {error}"
+                );
+            }
         }
     }
     passed(&run(pumps(2), CASE, 5, Oracle::On));
@@ -1256,7 +1316,36 @@ fn episode_2_nests_the_claim_inside_the_holders_commit_and_refuses_that_commit()
 
 #[test]
 fn a_refused_step_meets_the_fence_and_is_not_judged() {
-    let (report, seen) = watched(mismarked(true, 0, false), 0);
+    let (mut hooks, cell) = run_handle();
+    let world = move || {
+        let run = hold(&cell, "the run's handle").upgrade();
+        run.expect("the run stands at its port call")
+            .world()
+            .snapshot()
+    };
+    let ahead = Arc::new(Mutex::new(None));
+    let (held, read) = (Arc::clone(&ahead), world.clone());
+    hooks.forced = Some(Box::new(move |_, call: &Call| {
+        if call.method == Method::Commit {
+            *hold(&held, "the store ahead of a commit") = Some(read());
+        }
+        None
+    }));
+    let seen: Seen = Arc::default();
+    let refusals = Arc::new(Mutex::new(Vec::new()));
+    let (sink, fenced) = (Arc::clone(&seen), Arc::clone(&refusals));
+    hooks.watch = Some(Box::new(
+        move |slot, call: &Call, outcome: &Outcome, stack: &[SlotId]| {
+            let keys = call.keys.clone();
+            hold(&sink, "seen").push((slot, call.method, outcome.clone(), stack.to_vec(), keys));
+            if matches!(outcome, Outcome::Refused(CommitError::Fenced(_))) {
+                let before = hold(&ahead, "the store ahead of a commit").take();
+                hold(&fenced, "the refusals").push((before, world()));
+            }
+        },
+    ));
+    let (report, _) = execute(mismarked(true, 0, false), CASE, 0, Oracle::On, hooks);
+    let seen = hold(&seen, "seen").clone();
     passed(&report);
     let fenced = seen.iter().any(|(_, method, outcome, ..)| {
         *method == Method::Commit && matches!(outcome, Outcome::Refused(CommitError::Fenced(_)))
@@ -1267,6 +1356,20 @@ fn a_refused_step_meets_the_fence_and_is_not_judged() {
         report.witnesses.get(witness::ROW_10),
         Some(&1),
         "a stale lease's commit meets the fence"
+    );
+    let refusals = hold(&refusals, "the refusals");
+    let [(Some(before), after)] = refusals.as_slice() else {
+        panic!("one commit is answered Fenced: {}", refusals.len());
+    };
+    let moved = tod_core::predicates::RecordDiff::between(before, after);
+    assert_eq!(
+        moved.keys(),
+        [],
+        "the refused commit leaves every record at its version"
+    );
+    assert!(
+        before == after,
+        "the refused commit leaves the sources and the destinations as they were"
     );
 }
 

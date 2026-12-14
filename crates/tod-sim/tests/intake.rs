@@ -565,9 +565,15 @@ mod binary {
     #[test]
     fn a_seed_file_that_does_not_parse_returns_2_and_names_its_line() {
         let file = fixture("refused.txt");
+        let held = std::fs::read(&file).expect("the fixture reads");
         let (status, out) = driven(
             &counted::<1>(),
             &["--seeds", &file, "--case", "binary::passing"],
+        );
+        assert_eq!(
+            std::fs::read(&file).expect("the fixture reads"),
+            held,
+            "the refused seed file's bytes"
         );
         assert_eq!(status, 2);
         assert!(
@@ -590,20 +596,33 @@ mod binary {
         std::fs::create_dir(&dir).expect("a new scratch directory");
         let (at, past) = (format!("{dir}/at.txt"), format!("{dir}/past.txt"));
         let head = "0 # the one seed of a file at the byte bound\n";
-        let mut text = format!("{head}{}\n", "#".repeat(BOUND - head.len() - 1));
+        let text = format!("{head}{}\n", "#".repeat(BOUND - head.len() - 1));
         assert_eq!(text.len(), BOUND);
+        let longer = format!("{text}\n");
         std::fs::write(&at, &text).expect("the file at the bound is written");
-        text.push('\n');
-        std::fs::write(&past, &text).expect("the file past the bound is written");
+        std::fs::write(&past, &longer).expect("the file past the bound is written");
         let outputs = [&at, &past].map(|file| {
             Command::new(env!("CARGO_BIN_EXE_tod-sim"))
                 .args(["--seeds", file.as_str(), "--case", I5])
                 .output()
         });
+        let left = [&at, &past].map(std::fs::read);
         std::fs::remove_file(&at).expect("remove the file at the bound");
         std::fs::remove_file(&past).expect("remove the file past the bound");
         std::fs::remove_dir(&dir).expect("remove the scratch directory");
         let [at_bound, past_bound] = outputs.map(|output| output.expect("the binary runs"));
+        let [at_left, past_left] = left.map(|bytes| bytes.expect("the seed file reads"));
+        assert!(
+            at_left == text.as_bytes(),
+            "the accepted file holds {} bytes, other than the {BOUND} written",
+            at_left.len()
+        );
+        assert!(
+            past_left == longer.as_bytes(),
+            "the refused file holds {} bytes, other than the {} written",
+            past_left.len(),
+            BOUND + 1
+        );
         assert!(at_bound.status.success(), "{at_bound:?}");
         let out = String::from_utf8(at_bound.stdout).expect("the report line is text");
         assert!(
@@ -724,6 +743,105 @@ mod binary {
         }
     }
 
+    /// A thread's blocking open of the FIFO for writing sleeps until an open for reading, and Linux wakes it inside
+    /// that open's system call.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[test]
+    fn a_writer_parked_on_the_seed_file_sleeps_through_a_refused_command_line() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::Arc;
+
+        /// The test requires a Linux ABI that assigns `0o4000` to `O_NONBLOCK`.
+        const O_NONBLOCK: i32 = 0o4000;
+        let tmp = env!("CARGO_TARGET_TMPDIR");
+        let dir = format!("{tmp}/seed-audit-{}", std::process::id());
+        std::fs::create_dir(&dir).expect("a new scratch directory");
+        // Separate FIFOs isolate each writer's blocking open from the other command line's reader.
+        let fifos = [0, 1].map(|at| format!("{dir}/seeds-{at}.fifo"));
+        let made = Command::new("mkfifo").args(&fifos).status();
+        if !made.as_ref().is_ok_and(|status| status.success()) {
+            for fifo in &fifos {
+                let _ = std::fs::remove_file(fifo);
+            }
+            std::fs::remove_dir(&dir).expect("remove the scratch directory");
+            panic!("mkfifo {fifos:?}: {made:?}");
+        }
+        let tails = [["--case", "binary::absent"], ["--sed", "1"]];
+        let audits = [0, 1].map(|at| {
+            let (tail, fifo) = (tails[at], fifos[at].as_str());
+            // The `asleep` check uses stage 1 to distinguish a writer sleeping in `open` from one sleeping during
+            // setup.
+            let stage = Arc::new(AtomicUsize::new(0));
+            let (path, at_stage) = (fifo.to_owned(), Arc::clone(&stage));
+            let (task, told) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let _ = task.send(std::fs::read_link("/proc/thread-self"));
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true);
+                at_stage.store(1, Ordering::SeqCst);
+                let opened = options.open(&path);
+                at_stage.store(2, Ordering::SeqCst);
+                opened.map(drop)
+            });
+            let task = told.recv().ok().and_then(Result::ok);
+            // In `stat` the state letter follows the thread's name, which ends at the last `)`.
+            let state = || {
+                let stat = format!("/proc/{}/stat", task.as_ref()?.display());
+                let stat = std::fs::read_to_string(stat).ok()?;
+                let (_, fields) = stat.rsplit_once(") ")?;
+                fields.bytes().next()
+            };
+            let asleep = || stage.load(Ordering::SeqCst) == 1 && state() == Some(b'S');
+            let mut settled = asleep();
+            while !settled && state().is_some() && stage.load(Ordering::SeqCst) < 2 {
+                std::thread::yield_now();
+                settled = asleep();
+            }
+            let ran = driven(&list(), &["--seeds", fifo, tail[0], tail[1]]);
+            let parked = settled && asleep();
+            let mut reader = std::fs::OpenOptions::new();
+            drop(reader.read(true).custom_flags(O_NONBLOCK).open(fifo));
+            let woken = !asleep();
+            let opened = writer.join().is_ok_and(|opened| opened.is_ok());
+            (tail, settled, parked, woken && opened, ran)
+        });
+        for fifo in &fifos {
+            std::fs::remove_file(fifo).expect("remove the FIFO");
+        }
+        std::fs::remove_dir(&dir).expect("remove the scratch directory");
+        let expected = [
+            "tod-sim: no case of the list is named binary::absent\n",
+            "tod-sim: unknown argument --sed\n",
+        ];
+        for ((tail, settled, parked, woken, (status, out)), expected) in
+            audits.into_iter().zip(expected)
+        {
+            assert!(
+                settled,
+                "{tail:?}: the writer sleeps in its open ahead of the command line"
+            );
+            assert!(
+                parked,
+                "{tail:?}: the seed file was opened: its writer woke"
+            );
+            assert!(
+                woken,
+                "{tail:?}: the test's open for reading, closed at once, wakes the writer"
+            );
+            assert_eq!(status, 2, "{tail:?}");
+            assert!(out.starts_with(expected), "{out}");
+        }
+    }
+
     /// The seed file is read after the flags and the case list are checked: a bad case name or flag beside an
     /// absent file is refused for itself.
     #[test]
@@ -741,6 +859,22 @@ mod binary {
             out.starts_with("tod-sim: unknown argument --sed\n"),
             "{out}"
         );
+        let file = fixture("order.txt");
+        let held = std::fs::read(&file).expect("the fixture reads");
+        let refused = [
+            (["--case", "binary::absent"], "no case of the list is named"),
+            (["--sed", "1"], "unknown argument --sed"),
+        ];
+        for (tail, reason) in refused {
+            let (status, out) = driven(&list(), &["--seeds", &file, tail[0], tail[1]]);
+            assert_eq!(status, 2, "{tail:?}");
+            assert!(out.starts_with(&format!("tod-sim: {reason}")), "{out}");
+            assert_eq!(
+                std::fs::read(&file).expect("the fixture reads"),
+                held,
+                "{tail:?}: the bytes of a seed file that parses"
+            );
+        }
     }
 
     /// A payload whose destructor panics.

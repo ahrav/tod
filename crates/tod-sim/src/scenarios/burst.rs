@@ -160,7 +160,7 @@ fn push(planned: Planned) -> Push {
 
 #[cfg(test)]
 mod tests {
-    use super::{DIGEST, DIGEST_PROFILE, I1, I5, I5_PROFILE, cases};
+    use super::{DIGEST, DIGEST_PROFILE, I1, I1_PROFILE, I5, I5_PROFILE, cases};
     use crate::engine::witness::ROW_1_STORED;
     use crate::engine::{KIND_PICK, KIND_PUSH};
     use crate::plan::{Hold, Shape, burst};
@@ -192,6 +192,61 @@ mod tests {
         assert!(digest.failure.is_none(), "{:?}", digest.failure_text());
         assert!(!digest.words.is_empty(), "{}", digest.line());
         assert!(report(I1, 0).words.is_empty());
+    }
+
+    /// `drawn` pairs each recognized fault word with a flag indicating whether the plan answered the draw. A fill
+    /// offset other than 0 counts as an answered `skew` draw.
+    fn drawn(run: &Report) -> Vec<(&'static str, bool)> {
+        use crate::faults::{KIND_CLOCK, KIND_GRANT, KIND_OFFSET, KIND_ORDER, QUIET};
+
+        let mut drawn = Vec::new();
+        for record in run.trace.records() {
+            let (status, draw) = (record.value >> 48, record.value & 0xffff_ffff_ffff);
+            let word = match (record.kind, draw) {
+                (KIND_OFFSET, _) if record.value != 0 => {
+                    drawn.push(("skew", true));
+                    continue;
+                }
+                (KIND_GRANT, 0) | (KIND_CLOCK, 0..=2) => "delay",
+                (KIND_GRANT, 1) => "duplicate",
+                (KIND_GRANT, 2) => "crash",
+                (KIND_ORDER, 0..=2) => "reorder",
+                _ => continue,
+            };
+            drawn.push((word, status != QUIET));
+        }
+        drawn
+    }
+
+    /// Case `I1` provides the quiet baseline for the `DIGEST` comparison in cohort 0.
+    #[test]
+    fn the_digest_case_s_fault_plan_answers_its_draws_for_all_five_words_in_cohort_0() {
+        let mut answered = std::collections::BTreeSet::new();
+        for seed in (0..64).step_by(8) {
+            assert_eq!(crate::seed::cohort(seed), 0);
+            let digest = report(DIGEST, seed);
+            assert!(digest.failure.is_none(), "{:?}", digest.failure_text());
+            let draws = drawn(&digest);
+            let quiet: Vec<&str> = draws.iter().filter(|draw| !draw.1).map(|d| d.0).collect();
+            assert!(
+                quiet.is_empty(),
+                "seed {seed}: the digest case's plan left draws unanswered: {quiet:?}"
+            );
+            answered.extend(draws.into_iter().map(|(word, _)| word));
+            let plain = drawn(&report(I1, seed));
+            let live: Vec<&str> = plain.iter().filter(|draw| draw.1).map(|d| d.0).collect();
+            assert!(
+                live.is_empty(),
+                "seed {seed}: case I1's plan answered draws: {live:?}"
+            );
+            assert!(!plain.is_empty(), "seed {seed}: case I1's plan draws");
+        }
+        let five = ["crash", "duplicate", "reorder", "delay", "skew"];
+        assert_eq!(
+            answered,
+            five.into_iter().collect(),
+            "the words whose draws the digest case's plan answered over the eight seeds"
+        );
     }
 
     fn first(records: &[Decision], kind: u16) -> usize {
@@ -283,6 +338,59 @@ mod tests {
                 "arrival {ordinal} pushed after the first pump's pick"
             );
         }
+    }
+
+    #[test]
+    fn a_held_arrival_of_an_interleaved_plan_is_pushed_inside_a_running_intake() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::engine::{Hooks, execute};
+        use crate::ports::{Verb, hold};
+        use crate::scenarios::Push;
+
+        type Pushes = Arc<Mutex<Vec<(usize, Vec<Verb>)>>>;
+        let plan = burst(&stream(I1, 0, Stream::Params), Shape::Interleaved, false);
+        let holds: Vec<Hold> = plan.arrivals.iter().map(|planned| planned.hold).collect();
+        let mut scenario = super::scenario(plan, I1_PROFILE);
+        let seen = Pushes::default();
+        let arrivals = std::mem::take(&mut scenario.arrivals);
+        let noted = |(ordinal, push): (usize, Push)| {
+            let (sink, content) = (Arc::clone(&seen), push.content);
+            Push {
+                content: Box::new(move |view| {
+                    let verbs = view.in_flight.iter().map(|mark| mark.verb.clone());
+                    hold(&sink, "the pushes").push((ordinal, verbs.collect()));
+                    content(view)
+                }),
+                ..push
+            }
+        };
+        scenario.arrivals = arrivals.into_iter().enumerate().map(noted).collect();
+        let (run, _) = execute(scenario, I1, 0, Oracle::On, Hooks::default());
+        assert!(run.failure.is_none(), "{:?}", run.failure_text());
+        assert_eq!(
+            run.digest(),
+            report(I1, 0).digest(),
+            "the run is the registered case's run at seed 0"
+        );
+        let seen = hold(&seen, "the pushes").clone();
+        assert_eq!(seen.len(), holds.len(), "each arrival is pushed once");
+        let mut held = 0;
+        for (ordinal, verbs) in &seen {
+            if holds[*ordinal] == Hold::Free {
+                assert!(
+                    verbs.is_empty(),
+                    "free arrival {ordinal} is pushed ahead of the first verb: {verbs:?}"
+                );
+                continue;
+            }
+            held += 1;
+            assert!(
+                verbs.iter().any(|verb| matches!(verb, Verb::Intake(_))),
+                "held arrival {ordinal} is pushed between two port calls of an intake: {verbs:?}"
+            );
+        }
+        assert!(held > 0, "the plan of seed 0 holds an arrival");
     }
 
     /// Case I5 over seeds 0 to 63: the probe slot picks each of the two sources in every run, also in the plans
@@ -402,10 +510,11 @@ mod tests {
     #[test]
     fn liveness_revisits_stopped_pumps_after_the_probe_slot_observes_the_failure() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
 
         use crate::engine::{Hooks, execute};
         use crate::faults::KIND_STOP;
-        use crate::ports::{Grant, Method};
+        use crate::ports::{Grant, Method, hold};
         use crate::roles::{Did, Role};
         use crate::slot::{Phase, SlotContext};
 
@@ -420,6 +529,18 @@ mod tests {
             }
         }
 
+        type Steps = Arc<Mutex<Vec<(usize, Did)>>>;
+        struct Logged(usize, Box<dyn Role>, Steps);
+        impl Role for Logged {
+            fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, crate::report::Failure> {
+                let did = self.1.step(ctx)?;
+                if ctx.phase() == Phase::Liveness {
+                    hold(&self.2, "the liveness steps").push((self.0, did));
+                }
+                Ok(did)
+            }
+        }
+
         let mut plan = burst(&stream(I5, 0, Stream::Params), Shape::Stopped, false);
         for arrival in &mut plan.arrivals {
             arrival.hold = crate::plan::Hold::Free;
@@ -427,6 +548,12 @@ mod tests {
         let mut scenario = super::scenario(plan, I5_PROFILE);
         let probe = scenario.slots[2].pop().expect("the probe role");
         scenario.slots[2].push(Box::new(LivenessProbe(probe)));
+        let steps = Steps::default();
+        for (slot, roles) in scenario.slots.iter_mut().enumerate() {
+            let role = roles.pop().expect("the slot's one role");
+            assert!(roles.is_empty(), "slot {slot} holds one role");
+            roles.push(Box::new(Logged(slot, role, Arc::clone(&steps))));
+        }
         let failed = AtomicBool::new(false);
         let mut hooks = Hooks::default();
         hooks.forced = Some(Box::new(move |_, call| {
@@ -441,6 +568,25 @@ mod tests {
             "the released pumps get another turn"
         );
         assert!(run.failure.is_none(), "{:?}", run.failure_text());
+        assert!(
+            first(live, PROBE) < first(live, PUMP),
+            "the probe slot picks the failed source ahead of a pump's pick in the liveness phase"
+        );
+        let steps = hold(&steps, "the liveness steps").clone();
+        let probed = steps.iter().position(|step| *step == (2, Did::Acted));
+        let probed = probed.expect("the probe slot acts in the liveness phase");
+        assert_eq!(
+            steps[..probed],
+            [(0, Did::Idle), (1, Did::Idle)],
+            "each pump is stepped and rests ahead of the probe slot's first read"
+        );
+        let released = steps[probed..].iter().position(|(slot, _)| *slot < 2);
+        let released = released.expect("a pump is stepped behind the probe slot's reads");
+        assert_eq!(
+            steps[probed + released].1,
+            Did::Acted,
+            "the first pump stepped behind the probe slot's reads takes the failed source up"
+        );
     }
 
     /// Case I5's scenario at the eight seeds of cohort 0, which injects no fault, with the first source read
