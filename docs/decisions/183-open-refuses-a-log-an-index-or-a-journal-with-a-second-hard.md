@@ -14,18 +14,20 @@ journal is refused here, as `NotRegularFile`, where it was refused later, as `Fa
 journal beside the store file"; a journal with one link keeps that answer. A read that races the engine's unlink
 of the log or the index at another connection's last close reports 0 links, and the check admits that count.
 
-`create` and `open` resolve the store directory once to its canonical path, require a handle opened at that path
-and a handle opened at the caller's path to have the same device and inode numbers, and hand the canonical path
-to every check by name, to the engine's open, which carries the engine's flag that refuses a symbolic link in the
-name, and to the cleanup at a refused handle's close, so the count above is read in the directory the engine
-opens; `36-one-host-and-the-compiled-in-engine-alone-on-a-live-store.md` had the checks and the engine each read
-the caller's path. Where the two handles differ or the canonical path names no entry, the call returns
-`NotRegularFile` before its first engine call, `open` with no file changed and `create` with the empty directory
-it made left in place, and a directory whose handle cannot be opened answers `Failed` at "resolve the store
-directory". A directory on the canonical path that is replaced between the verified resolution and the engine's
-open stays the caller's duty, as that entry states it: the call keeps no handle on the directory past the
-comparison, and the engine's flag refuses a symbolic link put at one of the path's names and no other
-replacement.
+`create` and `open` resolve the store directory once to its canonical path and hand that path to every check by
+name of an entry in the directory, to the engine's open, which carries the engine's flag that refuses a symbolic
+link in the name, and to the cleanup at a refused handle's close, so the count above is read in the directory the
+engine opens; `36-one-host-and-the-compiled-in-engine-alone-on-a-live-store.md` had the checks and the engine each
+read the caller's path. A canonical path that names no entry answers `NotRegularFile` at the resolution, and
+before its first engine call, `open` behind its checks by name and `create` once it has made the directory, the
+call opens a handle at the canonical path and a handle at the caller's path and returns `NotRegularFile` where
+their device and inode numbers differ, `open` with no file changed and `create` with the empty directory it made
+left in place; a directory whose handle cannot be opened answers `Failed` at "resolve the store directory", where
+`open` returned a quarantined handle before. The comparison covers the directory alone, at its own moment: an
+entry that a mount covers in one view of the directory and not in the other is read as the canonical path shows
+it, and a directory on the canonical path that is replaced between the comparison and the engine's open stays the
+caller's duty, as that entry states it, where the engine's flag refuses a symbolic link put at one of the path's
+names and no other replacement.
 
 `NotRegularFile` stands for both states because both name an entry at an engine file's name in a state that
 neither the store nor the engine leaves there, and a caller acts on both in one way: the store stays unopened and
