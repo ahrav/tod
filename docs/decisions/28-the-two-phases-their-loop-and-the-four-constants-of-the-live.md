@@ -45,10 +45,12 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   reaches its adapter, after every step, after a role that idles before the step tries the next role, and before
   it records a role's error: a run whose count reaches the bound fails with `liveness-bound` at the next check.
   The call that brings the count to the bound reaches its adapter, and a call made once the count stands at the
-  bound is answered with a crash, so it reaches no adapter and its slot is dead. For a taskless run the bound the
-  engine checks is the greater of `liveness::bound` and the intake cost plus one, which
-  `28-what-counts-as-liveness-progress.md` gives. The end conditions still run once with the oracle on; their
-  premise and accepted counts join the report, and the failure's detail holds their violations.
+  bound is answered with a crash, so it reaches no adapter and its slot is dead. The bound the engine checks holds
+  the intake cost that `28-what-counts-as-liveness-progress.md` gives: for a taskless run it is the greater of
+  `liveness::bound` and the intake cost plus one, and for a run that plans a task it is their sum
+  (`28-a-run-that-plans-a-task-adds-its-intake-cost-to-the-liveness.md`). The end conditions still run once with
+  the oracle on; their premise and accepted counts join the report, and the failure's detail holds their
+  violations.
 - **The run's cap.** Decision 14's time budget, `liveness::RUN_BOUND`, 1,200 port calls across both phases,
   holds every run, by the lead's ruling on the engine's and the liveness draft's review rounds: a verb that
   keeps calling a port inside one step reaches no phase bound between steps. The engine checks the cap at every
@@ -58,8 +60,10 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   with a crash, the suspended call behind a nested step or claim among them. The list of failure ids stays closed.
   The workload plans of the `burst` and `tasks` scenarios keep the planned liveness bound at or under 600. A
   taskless run's
-  bound is the greater of the planned bound and its intake cost plus one (`28-what-counts-as-liveness-progress.md`
-  gives the intake cost and the cap's check points), which can pass 600, 631 for 45 single-arrival waves, so a run
+  bound is the greater of the planned bound and its intake cost plus one, and the bound of a run that plans a task
+  is their sum (`28-what-counts-as-liveness-progress.md`
+  gives the intake cost and the cap's check points). Either can pass 600, a taskless run's with 631 for 45
+  single-arrival waves, so a run
   within both phase bounds can still reach the cap, and the cap then fails it with `liveness-bound`. The case
   `a_verb_that_keeps_calling_a_port_ends_the_run_at_its_cap` runs it with the oracle on and off. The run's
   `Clock::now` and `Entropy::next_u128` calls, of a live slot or a dead one, count against `liveness::LOCAL_BOUND`,
@@ -91,7 +95,8 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   each only while `2 * n + 12 * w` stays below `12 * n`, that is in fewer than `5 * n / 6` waves, since each wave
   can end with a closing empty chunk: seven arrivals in six waves at a batch of three take 86 port calls against
   a planned bound of 84. The intake cost of `28-what-counts-as-liveness-progress.md` covers the waves past that,
-  and the engine checks the greater of the planned bound and the intake cost plus one; the intake cost promises
+  and for a taskless run the engine checks the greater of the planned bound and the intake cost plus one; the
+  intake cost promises
   nothing for roles outside the pump. The floor also gives a scenario with no task and no
   arrival a bound of 24 that an idle phase does not reach. The `burst` plans of 20 to 50 arrivals over two sources
   keep their planned bound of 240 to 600. The cases
