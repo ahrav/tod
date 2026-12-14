@@ -98,12 +98,18 @@ fn the_end_point_names_its_first_condition_and_lists_every_violation_and_says_so
         clauses: vec!["I1.e".to_owned()],
     };
     assert_eq!(failure.id, id, "{}", failure.detail);
-    let listed = failure.detail.lines().skip(1).count();
-    let head = format!("{listed} violation(s) at snapshot 2, ");
-    assert!(failure.detail.starts_with(&head), "{}", failure.detail);
-    for line in ["end_intake I1.e: ", "end_work I6.i: planned task 0"] {
-        assert!(failure.detail.contains(line), "{}", failure.detail);
-    }
+    let head = "3 violation(s) at snapshot 2, ";
+    assert!(failure.detail.starts_with(head), "{}", failure.detail);
+    let listed: Vec<&str> = failure.detail.lines().skip(1).collect();
+    assert_eq!(listed.len(), 3, "{}", failure.detail);
+    let held = |line: &str| listed.iter().filter(|listed| **listed == line).count();
+    let delivery =
+        r#"  end_intake I1.e: DeliveryId { source: SourceId("alpha"), key: DeliveryKey("k0") }"#;
+    assert_eq!(held(delivery), 1, "{}", failure.detail);
+    let log = r#"  end_intake I1.e: Some(SourceLog { source: SourceId("alpha"), pushed: [DeliveryKey("k0")], stored: 0, acked: 0 })"#;
+    assert_eq!(held(log), 1, "{}", failure.detail);
+    let planned = "  end_work I6.i: planned task 0";
+    assert_eq!(held(planned), 1, "{}", failure.detail);
     assert!(
         evaluate(&mut report, 3, &point),
         "a point with a violation says so where the report already holds a failure"
