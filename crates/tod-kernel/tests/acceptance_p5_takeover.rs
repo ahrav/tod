@@ -1566,6 +1566,150 @@ mod acceptance {
             }
         }
 
+        /// Only the parent scope's grant to read the task's compartment varies. A revocation before a call
+        /// denies the call before reservation, request-entry commit, or model dispatch. A revocation between
+        /// the request entry's commit and the send's guard answers busy before model dispatch, and the kernel
+        /// settles the hold at zero. A revocation inside the model's call denies the reply after the kernel
+        /// stores the output and settles the hold.
+        #[test]
+        fn model_authority_follows_a_parent_scope_alone() {
+            let seed = tod_seed();
+            let mut policy = policy(&mut Stream::new(seed, "model_authority"));
+            policy.max_output = 16;
+            let mut world = World::new();
+            let returned = world.keep_answers();
+            let rig = &world.rig;
+            let parent = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+            let granting = || Record::Scope(rig.scope_record(parent, None, &[rig.scope]));
+            let revoked = || Record::Scope(rig.scope_record(parent, None, &[]));
+            rig.put(granting());
+            let mut leaf = rig.scope_record(rig.scope, Some(parent), &[rig.scope]);
+            leaf.budget = Budget::capped_at(Cost::from_billionths(ROOMY));
+            rig.put(Record::Scope(leaf));
+            let task = world.task("parented");
+            let mut hand = world.hand(64, Some(&policy), |store| store);
+            let mut steps = vec![Step::Ask(RunRequest::ModelCall(b"turn".to_vec())); 4];
+            steps.push(Step::Hang);
+            hand.play(seed, move |_| Role::once(steps.clone()));
+            hand.start();
+            let stand_in = rig.ports.model_access();
+            let leaf = rig.row(&Key::Scope(rig.scope));
+            let held = rig.task(task).0;
+            let stands = |leg: &str| {
+                assert_eq!(
+                    rig.row(&Key::Scope(rig.scope)),
+                    leaf,
+                    "{leg}: the leaf's row"
+                );
+                assert_eq!(rig.task(task).0, held, "{leg}: the task under its lease");
+            };
+            let cost = |answers: &[ModelAnswer]| -> u64 {
+                answers.iter().map(|answer| answer.cost.billionths()).sum()
+            };
+            let answers = || -> Vec<ModelAnswer> {
+                let kept = locked(&returned.answers).clone();
+                kept.into_iter().map(|answer| answer.unwrap()).collect()
+            };
+
+            rig.put(revoked());
+            let before = snapshot(rig.observer());
+            let (commits, puts) = (hand.commits(), hand.puts());
+            let denied = turn(hand.did(), RequestKind::ModelCall);
+            assert_eq!(denied.refused, Some(KernelError::Denied(DenialKind::Read)));
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+            assert_eq!(
+                snapshot(rig.observer()),
+                before,
+                "a call under a revoked parent reserves nothing and writes no entry"
+            );
+            assert_eq!(world.spend(), None, "the denied call holds nothing");
+            assert_eq!((hand.commits(), hand.puts()), (commits, puts));
+            assert!(stand_in.calls().is_empty(), "the denied call sends nothing");
+            stands("revoked before the call");
+
+            rig.put(granting());
+            assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+            let sent = answers();
+            assert_eq!(
+                sent.len(),
+                1,
+                "the restored parent sends the same run's call"
+            );
+            assert_eq!(hand.answered(2), RunReply::Model(sent[0].output.clone()));
+            let settled = world.spend().unwrap().settled;
+            assert_eq!(settled.billionths(), cost(&sent));
+
+            let revoke = Arc::new(Mutex::new(Some(peer_put(rig, revoked()))));
+            let change = move || {
+                if let Some(edit) = locked(&revoke).take() {
+                    edit();
+                }
+            };
+            let store = Arc::downgrade(&hand.store);
+            hand.store.record_commits(move |tx| {
+                let request = tx.puts().iter().any(|put| {
+                    matches!(put.record(), Record::TraceEntry(entry)
+                        if entry.kind == TraceLabel::Request.kind())
+                });
+                if request {
+                    store.upgrade().unwrap().before_commit(change.clone());
+                }
+            });
+            let requests = payloads(&world, task, TraceLabel::Request).len();
+            let raced = turn(hand.did(), RequestKind::ModelCall);
+            assert_eq!(
+                hand.store.ran().before_commit,
+                1,
+                "the parent's grant left behind the request entry's commit, ahead of the send's guard"
+            );
+            assert_eq!(
+                payloads(&world, task, TraceLabel::Request).len(),
+                requests + 1,
+                "the raced call's request entry stands"
+            );
+            assert_eq!(raced.refused, Some(KernelError::Contended));
+            assert_eq!(hand.answered(3), RunReply::Refused(RunRefusal::Busy));
+            assert_eq!(stand_in.calls().len(), 1, "the raced call sends nothing");
+            let spend = world.spend().unwrap();
+            assert!(spend.holds.is_empty(), "the raced call keeps no hold");
+            assert_eq!(spend.settled, settled, "the raced call charges nothing");
+            stands("revoked before the send");
+
+            rig.put(granting());
+            hand.store.record_commits(|_| {});
+            let inside = Mutex::new(Some(peer_put(rig, revoked())));
+            stand_in.on_call(Box::new(move || {
+                if let Some(edit) = locked(&inside).take() {
+                    edit();
+                }
+            }));
+            let late = turn(hand.did(), RequestKind::ModelCall);
+            assert_eq!(late.refused, Some(KernelError::Denied(DenialKind::Read)));
+            assert_eq!(hand.answered(4), RunReply::Refused(RunRefusal::Denied));
+            let sent = answers();
+            assert_eq!(
+                sent.len(),
+                2,
+                "the call was admitted and sent before the parent left"
+            );
+            let mut outputs = payloads(&world, task, TraceLabel::Output);
+            let mut stored: Vec<_> = sent.iter().map(|answer| answer.output.clone()).collect();
+            outputs.sort_unstable();
+            stored.sort_unstable();
+            assert_eq!(outputs, stored, "the output of the denied reply is stored");
+            let spend = world.spend().unwrap();
+            assert!(
+                spend.holds.is_empty(),
+                "the hold of the denied reply is settled"
+            );
+            assert_eq!(
+                spend.settled.billionths(),
+                cost(&sent),
+                "at the answer's cost"
+            );
+            stands("revoked inside the call");
+        }
+
         struct FullAnswer(Arc<dyn ModelAccess>);
 
         impl ModelAccess for FullAnswer {
