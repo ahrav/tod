@@ -3981,6 +3981,50 @@ fn open_refuses_a_log_that_is_no_regular_file_at_once() {
     case.remove();
 }
 
+/// `open` refuses a spool whose log or index shares its inode with a file outside the spool's directory as
+/// `Failed` at the step `LOG` with code 0. The refusal keeps the linked file's bytes and each entry's name and
+/// bytes in the spool's directory.
+#[test]
+fn open_refuses_a_log_or_an_index_with_a_second_link() {
+    let read = |dir: &Path| {
+        let mut found: Vec<_> = std::fs::read_dir(dir)
+            .expect("list the spool directory")
+            .map(|entry| {
+                let path = entry.expect("an entry").path();
+                let bytes = std::fs::read(&path).expect("read an entry");
+                (path.file_name().expect("a name").to_owned(), bytes)
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    let mut case = case("second-link");
+    let bytes = vec![0x5a_u8; 8192];
+    for (name, suffix) in [("log", "-wal"), ("index", "-shm")] {
+        let dir = case.spool(name);
+        drop(IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create"));
+        let linked = case.file(case.path().join(format!("{name}-linked")));
+        std::fs::write(&linked, &bytes).expect("write the linked file");
+        std::fs::hard_link(&linked, super::sidecar(&dir.join(FILE_NAME), suffix))
+            .expect("link the engine file's name");
+        let before = read(&dir);
+        let opened = IntakeSpool::open(&dir);
+        let found = std::fs::read(&linked).expect("read the linked file");
+        assert!(
+            found == bytes,
+            "{name}: the linked file changed, to {} bytes",
+            found.len()
+        );
+        let refused = OpenError::Failed {
+            step: super::LOG,
+            code: 0,
+        };
+        assert_eq!(opened.map(drop), Err(refused), "{name}");
+        assert_eq!(read(&dir), before, "{name}");
+    }
+    case.remove();
+}
+
 /// `commit_size` sets the database size that the log's last frame commits to `pages` and recomputes the
 /// checksums of every frame, by the byte order that the header's magic names.
 fn commit_size(log: &mut [u8], pages: u32) {
