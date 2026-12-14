@@ -1822,7 +1822,9 @@ mod tests {
             .commit(elsewhere(task, "page", to(0)))
             .expect("a second operation of the task at the destination");
         let doubled = rig.shared.world.snapshot();
-        let refused = crate::engine::capture_panic(|| operation_at(&doubled, task, &to(0)));
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            operation_at(&doubled, task, &to(0))
+        }));
         let message = refused.expect_err("two operations of the task at the destination");
         assert_eq!(
             message.downcast_ref::<&str>(),

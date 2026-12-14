@@ -387,10 +387,10 @@ pub(crate) fn execute(
         .into_iter()
         .map(|roles| roles.into_iter().map(ManuallyDrop::new).collect())
         .collect();
-    let driven = capture_panic(|| {
+    let driven = std::panic::catch_unwind(AssertUnwindSafe(|| {
         banner(case, seed);
         run.drive(slots, streams.workloads, words);
-    });
+    }));
     if let Err(payload) = driven {
         let detail = text(payload.as_ref());
         let id = if detail == DEAD_SLOT_PANIC {
@@ -410,10 +410,6 @@ pub(crate) fn execute(
     let weak = Arc::downgrade(&run);
     drop(run);
     (report, weak)
-}
-
-pub(crate) fn capture_panic<T>(run: impl FnOnce() -> T) -> Result<T, Box<dyn Any + Send>> {
-    std::panic::catch_unwind(AssertUnwindSafe(run))
 }
 
 impl Run {
