@@ -1867,6 +1867,11 @@ mod acceptance {
 
                 let world = World::new(start, skew);
                 world.register(&ci, BOUND);
+                assert_eq!(
+                    world.kernel.pending_events(&ci),
+                    Ok(vec![]),
+                    "nothing pending"
+                );
                 world.push_keys(&ci, &keys);
                 let taken = world.kernel.intake(&ci, keys.len()).unwrap();
                 assert_eq!(taken.stored.len(), keys.len());
