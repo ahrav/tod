@@ -9,12 +9,14 @@ is stored and answers `true`, and a lower version or an absent key answers `fals
 lowered version could let a put land that was guarded on an older read; after a raise that put conflicts. The
 lead ruled so behind a split decision panel on finding C2 of the ticket's second delta round.
 
-The route compiles under the feature `fixtures` of `tod-core` alone, which is off by default and which tests
-alone enable. The decision panel ruled so on finding C1 of the third delta round, two seats of three: in every
-build the route let any handle raise a live row to the largest version outside a commit, which leaves a paused
-scope no version for its resume. `tod-core`, `tod-kernel` and `tod` enable the feature under
-`[dev-dependencies]`, where Cargo gives it to a package's bench targets as to its tests. The library and the
-binary build without the route, and no bench calls it.
+The route compiles under the feature `fixtures` of `tod-core`, which is off by default. The decision panel
+ruled so on finding C1 of the third delta round, two seats of three: in every build the route let any handle
+raise a live row to the largest version outside a commit, which leaves a paused scope no version for its
+resume. The workspace requests the feature only through `[dev-dependencies]`, in the manifests of `tod-core`,
+`tod-kernel` and `tod`. A build that compiles no test or bench target and selects the feature by no flag
+leaves the method out of the library and the binary. An invocation that builds a test or bench target of one
+of the three, or passes `--all-features`, builds one `tod-core` with the route for every target of that run.
+No code outside the tests calls it.
 
 `RecordStore::max_version` of an adapter is its exact maximum version. `conformance_max_version` holds an
 adapter to that bound: the put that stores the bound lands and the put past it conflicts. A wrapper that
