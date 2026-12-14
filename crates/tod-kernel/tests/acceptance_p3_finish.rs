@@ -471,6 +471,8 @@ mod acceptance {
             "acceptance::p3::a_task_row_moved_behind_the_size_check_keeps_too_large";
         const THIRD: &str =
             "acceptance::p3::a_finish_commits_beside_a_third_commit_that_read_a_moved_row";
+        const UNCOUNTED: &str =
+            "acceptance::p3::a_finish_commits_beside_an_uncounted_result_disputed_behind_its_walk";
 
         /// `Taken` pairs each stored event's ID with the correlation ID of its arrival at the hook's intake.
         type Taken = Arc<Mutex<Vec<(EventId, CorrelationId)>>>;
@@ -2633,6 +2635,51 @@ mod acceptance {
             let attempts = hooked.commit_attempts();
             assert_eq!(attempts, vec![Ok(())], "the finish applied one commit");
             let Record::Claim(left) = fx.rig.row(&moved).into_record() else {
+                panic!("a claim stands under a claim key")
+            };
+            let stored = (fx.rig.task(lease.task).0.state, left.state);
+            let beside = (TaskState::Done, ClaimState::Disputed);
+            assert_eq!(
+                stored, beside,
+                "the store holds `Done` beside the disputed result"
+            );
+        }
+
+        #[test]
+        fn a_finish_commits_beside_an_uncounted_result_disputed_behind_its_walk() {
+            let (n, _) = seeded(UNCOUNTED);
+            let fx = Fx::new(n);
+            let finding = fx.subject("finding");
+            let lease = fx.task(Serves::Finding(finding));
+            let (_, counted) = past_room(&fx, finding);
+            let mut second = counted.clone();
+            second.id = ClaimId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+            assert!(counted.id < second.id, "the link's first result counts");
+            fx.rig.put(Record::Claim(second.clone()));
+            let uncounted = Key::Claim(second.id);
+            second.state = ClaimState::Disputed;
+            let (kernel, probe, hooked) = fx.probed(false);
+            hooked.before_commit(peer_put(&fx.rig, Record::Claim(second)));
+            let answer = kernel.commit_step(&lease, finish(vec![], vec![]));
+            let ran = hooked.ran().before_commit;
+            assert_eq!(ran, 1, "the dispute ran right before the finish's commit");
+            assert_eq!(
+                answer,
+                Ok(()),
+                "the finish decision narrows decision 7's one committed state to the counted rows, the \
+                 scopes and the task row: a result the verdict read and did not count, disputed behind the \
+                 walk of the results, is ordered behind the finish"
+            );
+            let reads = (
+                probe.reads_of(&IndexEntry::ResultOf(finding)),
+                probe.gets_of(&uncounted),
+            );
+            assert_eq!(
+                reads,
+                (1, 0),
+                "one walk read the results, and no read by key named the second result"
+            );
+            let Record::Claim(left) = fx.rig.row(&uncounted).into_record() else {
                 panic!("a claim stands under a claim key")
             };
             let stored = (fx.rig.task(lease.task).0.state, left.state);
