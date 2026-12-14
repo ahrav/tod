@@ -1759,15 +1759,15 @@ mod acceptance {
             let last = intake.push(source, arrival(&keys[1]));
             let delivered = intake.delivered_through(source, last);
             assert_eq!(delivered.len(), 3, "the source holds three deliveries");
-            let commits = fx.store.records().commits();
-            let got = fx.kernel().intake(source, 8);
+            let (kernel, store) = fx.hooked();
+            let got = kernel.intake(source, 8);
             let Some(stored) = stored_under(fx, &keys[0]) else {
                 panic!("the arrival ahead is stored, got {got:?}");
             };
             let id = stored.id;
             assert_eq!(got, Ok(IntakeOutcome::new(vec![id], 0, ahead)));
-            let prefix = fx.store.records().commits();
-            assert_eq!(prefix, commits + 2, "the prefix and the refusal");
+            let attempts = store.commit_attempts();
+            assert_eq!(attempts, [Ok(()), Ok(())], "the prefix and the refusal");
             assert_eq!(
                 intake.acked(source),
                 ahead,
@@ -1782,12 +1782,12 @@ mod acceptance {
             let others = without(after.clone(), &Key::Event(id));
             assert_eq!(others, rows, "the arrival ahead is the one record more");
             let version = cursor_version(fx);
-            let got = fx.kernel().intake(source, 8);
+            let got = kernel.intake(source, 8);
             assert_eq!(got, Err(KernelError::TooLarge), "the refused arrival");
-            let stored = (cursor_version(fx), fx.store.records().commits());
+            let stored = (cursor_version(fx), store.commit_attempts());
             assert_eq!(
                 stored,
-                (version + 1, prefix + 1),
+                (version + 1, vec![Ok(()); 3]),
                 "the refusal stored again"
             );
             let unchanged = split(fx, snapshot(fx.observer()));

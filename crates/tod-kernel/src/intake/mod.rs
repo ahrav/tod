@@ -21,8 +21,8 @@ enum Unread {
 
 impl Kernel {
     /// Takes up to `max` arrivals in chunks of at most `COMMIT_BOUND`. Each chunk reads after the stored
-    /// position, commits its new events with the cursor, and acknowledges through the stored position, so the
-    /// acknowledgement follows the durable events. The call
+    /// position and commits its new events with the cursor. A chunk that commits its arrivals then
+    /// acknowledges through the stored position. The call
     /// returns after a chunk that consumes no delivery or once it has consumed `max`.
     ///
     /// Once a chunk's commit has stored an event or counted a duplicate, the call returns `Ok`, also where an
@@ -61,7 +61,9 @@ impl Kernel {
         mut chunk: usize,
         outcome: &mut IntakeOutcome,
     ) -> Result<usize, KernelError> {
-        let taken = match self.attempt(|| self.take_chunk(source, &mut chunk))? {
+        let mut dated = None;
+        let plan = || self.take_chunk(source, &mut chunk, &mut dated);
+        let taken = match self.attempt(plan)? {
             Ok(taken) => taken,
             Err(Unread::Failed(failure, seen)) => {
                 self.attempt(|| self.store_failure(source, &failure, seen))?;
@@ -93,6 +95,7 @@ impl Kernel {
         &self,
         source: &SourceId,
         chunk: &mut usize,
+        dated: &mut Option<(u64, Timestamp)>,
     ) -> Result<Plan<Result<IntakeOutcome, Unread>>, KernelError> {
         let key = Key::SourceCursor(source.clone());
         let (mut cursor, version) = self.fetch::<SourceCursor>(key.clone())?;
@@ -104,6 +107,10 @@ impl Kernel {
                 return Ok(Plan::Done(Err(Unread::Failed(failure, seen))));
             }
         };
+        let (start, end, arrivals) = (cursor.position, batch.position(), batch.arrivals());
+        if arrivals.len() > *chunk || end < start || (end == start && !arrivals.is_empty()) {
+            return Err(KernelError::Unavailable);
+        }
         let checked_at = self.now()?;
         // `seen` catches repeated delivery keys within the chunk even when the first arrival is still pending.
         // `witness` calls `event_by_delivery` once per distinct delivery key in the chunk. The commit checks each
@@ -131,7 +138,10 @@ impl Kernel {
                 .map_err(unavailable)?;
             new.push((nth, self.mint(EventId::mint)?, payload, arrival));
         }
-        let now = self.now()?;
+        let now = match dated.take() {
+            Some((narrowed, at)) if narrowed == version => at,
+            _ => self.now()?,
+        };
         let mut transaction = Transaction::new();
         for (key, version) in witnesses {
             transaction = transaction.check(key, Expect::Version(version));
@@ -146,13 +156,12 @@ impl Kernel {
             event.task = arrival.task();
             event.correlation_id = arrival.correlation_id();
             let Some(record) = admissible(event) else {
-                if nth >= *chunk {
-                    return Err(KernelError::Unavailable);
-                }
                 if nth > 0 {
-                    *chunk = nth;
+                    (*chunk, *dated) = (nth, Some((version, now)));
                     return Ok(Plan::Retry);
                 }
+                // If the refusal commit conflicts, `take_chunk` retries with a read limit of one arrival.
+                *chunk = 1;
                 let refused = PortError::new(PortErrorKind::Refused, REFUSAL);
                 cursor.last_failure = Some(IntakeFailure::new(now, refused));
                 let refusal = Record::SourceCursor(cursor);
