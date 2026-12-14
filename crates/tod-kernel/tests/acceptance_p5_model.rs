@@ -2390,10 +2390,28 @@ mod acceptance {
                 let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
                 assert_eq!(store.commit(put), Ok(()), "the planted output commits");
             });
+            let tried = handle.worker.hooked().commit_attempts().len();
+            let puts = handle.blobs.puts().len();
             let answer = handle.call(&own, &lease, b"taken after the send");
             let refused = kind_alone(PortErrorKind::Refused);
             assert_eq!(answer, Err(refused), "a sent turn whose output id is taken");
             assert_eq!(own.stand_in().calls().len(), 1, "the turn was sent once");
+            let taken = Key::TraceEntry(run_entry_id(own.run, TraceLabel::Output, 0));
+            let met = Err(CommitError::Conflict(taken));
+            let rule =
+                "the output write met its own id, no further write followed, and the turn settled";
+            assert_eq!(
+                handle.worker.hooked().commit_attempts()[tried..],
+                [Ok(()), Ok(()), Ok(()), met, Ok(())],
+                "{rule}"
+            );
+            let output = handle.quotes.last_answer().output;
+            let wrote = handle.blobs.puts()[puts..].to_vec();
+            assert_eq!(
+                wrote.iter().filter(|bytes| **bytes == output).count(),
+                1,
+                "the answer's bytes are put once"
+            );
             assert!(
                 own.spend().holds.is_empty(),
                 "the sent turn settled by its outcome"
