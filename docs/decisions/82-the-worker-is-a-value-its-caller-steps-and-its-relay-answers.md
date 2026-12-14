@@ -25,7 +25,10 @@ was made under the run's id, and commits nothing: a committed `Park` or `Finish`
 `Done`, and every other end leaves it `Running`, listed one millisecond past its expiry. A failed `answer` ends the
 run as `AnswerFailed`: the verb's commit stands, no verb runs again and no reply is kept.
 
-An effect request is `request_effect`, then the kernel's own read of the stored operation, beside #52's decision 10.
+An effect request reads the lease's task first, then calls `request_effect`, then hands that task to the kernel's own
+read of the stored operation, beside #52's decision 10. That read answers `WrongTask` for a stored operation of
+another compartment than the task's, and the task read costs one further point read of the task row for each effect
+request.
 A stored `Confirmed`, `Failed` or `Unknown` is replied as that state with no `dispatch`; an `Intended` or
 `Dispatched` one is dispatched by the host that holds the lease, and a `dispatch` that meets another handle's
 stored outcome replies `Unknown`. A run that asks again with other bytes after the mark gets the id and the state
