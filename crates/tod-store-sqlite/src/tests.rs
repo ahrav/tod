@@ -600,6 +600,64 @@ fn migrate_judges_the_store_under_the_write_lock() {
     remove(&dir);
 }
 
+#[test]
+fn the_raise_runs_inside_the_migration_s_write_transaction() {
+    let dir = fresh("raise-in-the-migration");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    connect(&dir)
+        .execute_batch("UPDATE meta SET form_level = 1")
+        .expect("lower the form level");
+    let mut connection = connect(&dir);
+    let statements = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let traced = Arc::clone(&statements);
+    connection
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |event: rusqlite::trace::TraceEvent<'_>| {
+                if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
+                    traced
+                        .lock()
+                        .expect("the trace")
+                        .push(sql.trim().to_owned());
+                }
+            }),
+        )
+        .expect("install the trace");
+    let store = SqliteStore::from_connection(connection, clock()).expect("the raised handle");
+    let seen = statements.lock().expect("the trace").clone();
+    let raises: Vec<usize> = (0..seen.len())
+        .filter(|&at| seen[at].starts_with("UPDATE main.meta SET form_level"))
+        .collect();
+    let [raise] = raises[..] else {
+        panic!("one raise among {seen:#?}");
+    };
+    let begin = seen[..raise]
+        .iter()
+        .rposition(|sql| sql == "BEGIN IMMEDIATE")
+        .unwrap_or_else(|| panic!("a write transaction begins before the raise: {seen:#?}"));
+    let commit = raise
+        + seen[raise..]
+            .iter()
+            .position(|sql| sql == "COMMIT")
+            .unwrap_or_else(|| panic!("a commit follows the raise: {seen:#?}"));
+    let reads_meta = |sql: &String| sql.contains("FROM main.meta");
+    assert!(
+        !seen[begin..raise].iter().any(|sql| sql == "COMMIT"),
+        "the raise stands in the transaction that begins at {begin}: {seen:#?}"
+    );
+    assert!(
+        seen[begin..raise].iter().any(reads_meta),
+        "the checks under the write lock read the meta row before the raise: {seen:#?}"
+    );
+    assert!(
+        seen[raise..commit].iter().any(reads_meta),
+        "the checks read the meta row again before the commit: {seen:#?}"
+    );
+    drop(store);
+    assert_eq!(state(&connect(&dir)).2.2, 2, "the store stands raised");
+    remove(&dir);
+}
+
 /// The schema check reads one row past the layout's count: a view sorts after every object of the layout, so it
 /// is the first row past that count, and the store is refused as `Schema`.
 #[test]

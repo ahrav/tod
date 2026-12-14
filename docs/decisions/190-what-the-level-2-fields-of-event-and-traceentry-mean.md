@@ -67,7 +67,20 @@ entry from a new entry with no cause. No verb writes a new field in this change.
 - W4. In this increment a path starts at a stored `Event`. A timed-out wait and a source's cursor join the root kinds
   with the first writer that cites one.
 
-W5 to W7 stand in the rustdoc of `TraceEntry` beside W1 to W4, and the decision entry of the walk's ticket holds them.
+- W5. For each receipt stored on an operation, an entry has the kind label `receipt` and no failed outcome, names
+  that operation in `inputs`, and has the operation's task as its `task`.
+- W6. For each operation that enters `Failed` or `Unknown`, and for each operation that a call left `Dispatched` and a
+  later call settles, an entry has an `outcome` of `Failed`, names that operation in `inputs`, and has the
+  operation's task as its `task`. The call that stores the outcome writes it; for an attempt left open, the call
+  that settles it does.
+- W7. Following `cause` from an entry that stands for a receipt or an error ends at the stored event that started the
+  operation's task: the event from which `bind` made the task, compared by its id. An event bound to that task later,
+  such as a wait's completion, never ends such a path.
+
+The rustdoc of `TraceEntry` holds W1 to W7 in the builders' comment check's words, with two parts here alone: W4's
+words "In this increment" and its sentence on the later root kinds, and W7's last sentence, which the check refused in
+each wording tried. W1 there reads "A verb writes `Cause::Unrecorded` or `Cause::By`", and W5's "no failed outcome"
+reads "an `outcome` of `None` or `Some(Outcome::Completed)`".
 
 ## Which connection delivered an event
 

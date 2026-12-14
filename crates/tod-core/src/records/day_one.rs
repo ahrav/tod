@@ -179,8 +179,9 @@ pub struct Operation {
 /// - W3. Every key in `cause` and `inputs` names a record that is stored when the entry commits, and each
 ///   `cause` path visits each entry on that path once.
 /// - W4. A path starts at a stored `Event`.
-/// - W5. For each receipt stored on an operation, an entry has the kind label `receipt` and an outcome other
-///   than `Failed`, names that operation in `inputs`, and has the operation's task as its `task`.
+/// - W5. For each receipt stored on an operation, an entry has the kind label `receipt` and an `outcome` of
+///   `None` or `Some(Outcome::Completed)`, names that operation in `inputs`, and has the operation's task as its
+///   `task`.
 /// - W6. For each operation that enters `Failed` or `Unknown`, and for each operation that a call left
 ///   `Dispatched` and a later call settles, an entry has an `outcome` of `Failed`, names that operation in
 ///   `inputs`, and has the operation's task as its `task`. The call that stores the operation's outcome writes

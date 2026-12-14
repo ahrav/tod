@@ -54,7 +54,10 @@ hook, where the commit record stands in the log and `COMMIT` has not returned: a
 `from_connection` returned, with the child's handle alive: a peer reads level 2. After each kill a peer that closes with
 its close checkpoint off reads the level and the cells, a plain `open` runs on those files, and the `meta` row and the
 cells equal those of a store raised with no kill. The raise child counts the commit hook's firings across
-`from_connection`, and the parent requires 1, so the raise and its checks stand in one transaction. These are process
+`from_connection`, and the parent requires 1, so the raise commits in one write transaction; the leg of `migrate` in
+`migrate_judges_the_store_under_the_write_lock` shows that the migration itself raises a lowered store. These are process
 kills: no case cuts power, so the raise's durability across power loss rests on the engine's `synchronous=FULL` and is
-observed by no case. A repeated open of a raised store changes no byte of its main file, and the existing case of an
+observed by no case. The kill sites see the log empty or holding one whole frame; a kill inside the engine's own log
+write, which leaves a log of its header alone or of a frame header with no page, and a kill during the plain `open`'s
+own raise after a kill at site 1, are observed by no case. A repeated open of a raised store changes no byte of its main file, and the existing case of an
 `open` under a held write lock observes that a second open of a store at the binary's level takes no write lock.

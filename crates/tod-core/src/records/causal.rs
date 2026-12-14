@@ -166,8 +166,8 @@ mod tests {
             delivered_by: DeliveredBy::Connection(intake.clone()),
             ..event
         };
-        let recorded = Deliverer::Recorded(intake.clone());
-        assert_eq!(deliverer(&same, Some(&own), &intake), recorded);
-        assert_ne!(recorded, inferred);
+        let recorded_intake = Deliverer::Recorded(intake.clone());
+        assert_eq!(deliverer(&same, Some(&own), &intake), recorded_intake);
+        assert_ne!(recorded_intake, inferred);
     }
 }

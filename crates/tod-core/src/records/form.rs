@@ -17,14 +17,11 @@ use super::{
 use crate::ports::record_store::{Record, RecordKind};
 
 /// The longest stored body, in bytes. `encode` refuses a record whose body would be longer, and `decode` refuses
-/// longer bytes at the current level after it reads the tag and before it reads any field, so every body `encode`
-/// writes is one `decode` reads.
+/// longer bytes at every tag up to the kind's level after it reads the tag and before it reads any field, so every
+/// body `encode` writes is one `decode` reads.
 pub const MAX_BODY_LEN: usize = 1 << 20;
 
-const LEVEL_2: SchemaVersion = match SchemaVersion::new(2) {
-    Some(version) => version,
-    None => panic!(),
-};
+const LEVEL_2: SchemaVersion = SchemaVersion::new(2).expect("2 lies above the initial version");
 
 pub const FORM_LEVEL: SchemaVersion = {
     let mut highest = SchemaVersion::INITIAL;
@@ -69,13 +66,11 @@ pub enum FormError {
     /// conversion refuses, such as an empty label, a counter below its initial value, or a `PortError` detail
     /// over its bound.
     InvalidValue,
-    /// The body decodes to a record whose own body differs from these bytes, such as a set out of order or a
-    /// varint with a needless byte, or its tag above the reader's level carries a needless byte.
+    /// The body decodes to a value whose own encoding under the body's tag differs from these bytes, such as a set
+    /// out of order or a varint with a needless byte, or its tag above the reader's level carries a needless byte.
     NotCanonical,
-    NotCurrent {
-        kind: RecordKind,
-        version: u64,
-    },
+    /// `encode` refuses a record of `kind` whose `schema_version`, `version`, differs from `kind.level()`.
+    NotCurrent { kind: RecordKind, version: u64 },
     /// `Key::from_bytes` refuses bytes that are no key of the kind: an id of the wrong length, or source bytes
     /// that are not a valid `SourceId`.
     NotAKey(RecordKind),
@@ -106,7 +101,7 @@ impl fmt::Display for FormError {
             Self::NotCanonical => f.write_str("the body differs from the record's own body"),
             Self::NotCurrent { kind, version } => write!(
                 f,
-                "the {kind:?} record is at schema version {version}, off the form level"
+                "the {kind:?} record is at schema version {version}, off its kind's level"
             ),
             Self::NotAKey(kind) => write!(f, "the bytes are no {kind:?} key"),
             Self::TooLarge => write!(f, "the body is longer than {MAX_BODY_LEN} bytes"),
@@ -265,7 +260,7 @@ fn serialize_body<F: Flavor>(record: &Record, output: F) -> Result<F::Output, Fo
 /// bytes that end inside a field, `Malformed` for a field whose bytes break the wire format and `InvalidValue`
 /// for a field value its type refuses; `TrailingBytes` for bytes after the body; `TagMismatch` for a whole body
 /// whose own valid `schema_version` differs from its tag; and `NotCanonical` for a body that differs from the
-/// encoding of the record it decodes to.
+/// encoding, under the body's own tag, of the value it reads.
 pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
     let (tag, rest) = postcard::take_from_bytes::<u64>(bytes).map_err(from_postcard)?;
     let reader = kind.level().get();

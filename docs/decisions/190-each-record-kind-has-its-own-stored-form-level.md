@@ -59,14 +59,20 @@ change's base is eleven.
   variants of `Cause`; `inputs` as a list of keys; `Outcome` with `Completed` and `Failed`, a failed outcome built
   through `Outcome::failed`, which takes the class and the code.
 - **One limit.** For an event the level 2 body is one byte longer than its level 1 body, so a level 1 event body of
-  exactly `MAX_BODY_LEN` bytes reads and a put of that event is `Invalid`. Such a body needs about 65,000 subjects.
+  exactly `MAX_BODY_LEN` bytes reads and a put of that event is `Invalid`; the host's `RunReply::Record`, which
+  encodes the record it serves, refuses such an event as `TooLarge` as well. Such a body needs about 65,000
+  subjects.
 
 ## The class of the change
 
 The edit is backward compatible only: an earlier reader refuses tag 2 with `NewerThanReader`, and an earlier binary
 refuses the raised store with `NewerFormLevel`. Readers come first, which one change that holds both the reader and
 the writer meets until the end event. A rollback of the binary across this change is not safe, since no binary lowers
-a level. The run protocol reads its records through the same `decode`; host and peer are one build, so no case
+a level: from this binary's first `open` of a store, an earlier binary refuses that store with `NewerFormLevel`,
+whether or not a level 2 body was written, and only a copy of the store taken before that `open` takes the earlier
+binary back. An earlier binary's handle that was open when the raise ran answers `Refused` for a level 2 body of its
+kind, serves the level 1 rows, and is quarantined at its next commit, since the moved `meta` row no longer holds the
+level its checks found. The run protocol reads its records through the same `decode`; host and peer are one build, so no case
 covers a level 1 body that a peer sends, and this limit stands until two builds exchange records.
 
 ## The golden constants after this change

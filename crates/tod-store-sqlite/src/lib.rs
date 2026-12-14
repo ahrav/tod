@@ -563,7 +563,7 @@ fn validate(
     )?;
     // The engine marks the store read-only at its first read where the header's write version is above 2.
     writable(connection, "check that the store file writes")?;
-    if current < steps.len() || meta.level < layout::FORM_LEVEL {
+    if !settled(current, steps, meta) {
         (meta, schema) = migrate(connection, steps, main)?;
     }
     Ok((meta, schema))
@@ -654,7 +654,7 @@ fn migrate(
         PENDING_STEPS,
         |guard| {
             let (current, meta, schema) = check(guard, steps, main)?;
-            if current == steps.len() && meta.level == layout::FORM_LEVEL {
+            if settled(current, steps, meta) {
                 return Ok((meta, schema));
             }
             if current < steps.len() {
@@ -674,15 +674,15 @@ fn migrate(
             // `migrate` requires `check` to confirm completion before `COMMIT`, even when `apply` succeeds.
             // The steps' pages stand in the cache, so the length check reads no whole file here.
             match check(guard, steps, Path::new(""))? {
-                (current, meta, schema)
-                    if current == steps.len() && meta.level == layout::FORM_LEVEL =>
-                {
-                    Ok((meta, schema))
-                }
+                (current, meta, schema) if settled(current, steps, meta) => Ok((meta, schema)),
                 _ => Err(OpenError::setting(PENDING_STEPS)),
             }
         },
     )
+}
+
+fn settled(current: usize, steps: &[&str], meta: Meta) -> bool {
+    current == steps.len() && meta.level == layout::FORM_LEVEL
 }
 
 /// The guard's drop rolls back a transaction that is still open when `body` or `COMMIT` fails. A `COMMIT`
