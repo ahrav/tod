@@ -3470,6 +3470,7 @@ mod owner_controls {
         let plan = [
             Key::Task(task.id),
             Key::Operation(id),
+            Key::Scope(ScopeId::STORE),
             Key::Scope(rig.scope),
         ];
         assert_eq!(read, plan, "{rule}: the keys the call read, {id:?}");

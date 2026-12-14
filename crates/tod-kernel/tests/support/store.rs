@@ -39,6 +39,7 @@ pub struct Hooked {
     before_commit: Mutex<Vec<Hook>>,
     before_get: Mutex<Vec<(Key, Hook)>>,
     after_get: Mutex<Vec<(Key, Hook)>>,
+    get_fault: Mutex<Option<(Key, PortErrorKind)>>,
     gets: Mutex<Vec<Key>>,
     commits: Mutex<Vec<Result<(), CommitError>>>,
     replies_before_loss: Mutex<Option<usize>>,
@@ -72,6 +73,7 @@ impl Hooked {
             before_commit: Mutex::new(vec![]),
             before_get: Mutex::new(vec![]),
             after_get: Mutex::new(vec![]),
+            get_fault: Mutex::new(None),
             gets: Mutex::new(vec![]),
             commits: Mutex::new(vec![]),
             replies_before_loss: Mutex::default(),
@@ -138,6 +140,13 @@ impl Hooked {
 
     pub fn after_get(&self, key: Key, hook: impl FnOnce() + Send + 'static) {
         locked(&self.after_get).push((key, Box::new(hook)));
+    }
+
+    /// The next `get` of `key` fails with `kind`. Gets of other keys leave the fault armed, and arming a second
+    /// fault while the first is armed causes `fail_get_of` to panic.
+    pub fn fail_get_of(&self, key: Key, kind: PortErrorKind) {
+        let armed = locked(&self.get_fault).replace((key, kind));
+        assert!(armed.is_none(), "a get fault is armed while another stands");
     }
 
     /// The number of reads of `key` through this handle.
@@ -247,7 +256,14 @@ impl RecordStore for Hooked {
             hook();
             locked(&self.ran).before_get += 1;
         }
-        let row = self.inner.get(key);
+        let fault = locked(&self.get_fault).take_if(|(named, _)| named == key);
+        let row = match fault {
+            Some((_, kind)) => {
+                locked(&self.ran).read_faults += 1;
+                Err(PortError::new(kind, "a get failure queued for its key"))
+            }
+            None => self.inner.get(key),
+        };
         if let Some(hook) = hook_for(&self.after_get, key) {
             hook();
             locked(&self.ran).after_get += 1;

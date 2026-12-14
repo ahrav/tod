@@ -366,6 +366,7 @@ enum Typed {
     Wait(WaitState),
     Taken(IntakeOutcome),
     Health(IntakeHealth),
+    Pending(Vec<EventId>),
     Bound(Option<TaskId>),
     Settled(SettleOutcome),
     Served(Box<Record>),
@@ -392,6 +393,7 @@ typed! {
     WaitState => Typed::Wait,
     IntakeOutcome => Typed::Taken,
     IntakeHealth => Typed::Health,
+    Vec<EventId> => Typed::Pending,
     Option<TaskId> => Typed::Bound,
     SettleOutcome => Typed::Settled,
     Record => |record| Typed::Served(Box::new(record)),
@@ -411,7 +413,12 @@ struct Answer {
     quiet: bool,
 }
 
-const READ_ONLY: [&str; 3] = ["intake_health", "next_work", "wake_context"];
+const READ_ONLY: [&str; 4] = [
+    "intake_health",
+    "pending_events",
+    "next_work",
+    "wake_context",
+];
 const REFUSING: [(&str, KernelError); 3] = [
     ("propose_change", OVERSIGHT),
     ("run_tool", KernelError::NotBuilt),
@@ -515,6 +522,25 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
         health,
         Ok(world.health()),
         "intake_health answers the stored cursor and its source's pending events"
+    );
+    let mut waiting = Vec::new();
+    for record in world.records() {
+        if let Record::Event(event) = record
+            && event.delivery_id.source() == &rig.source
+            && event.status == EventStatus::Pending
+        {
+            waiting.push(event.id);
+        }
+    }
+    waiting.sort();
+    for id in [goal, completion] {
+        assert!(waiting.contains(&id), "{id:?} is pending behind the intake");
+    }
+    let pending = sweep.run("pending_events", || kernel.pending_events(&rig.source));
+    assert_eq!(
+        pending,
+        Ok(waiting),
+        "pending_events answers the id of each pending event of its source's stored rows, ascending"
     );
     let bound = sweep.run("bind", || kernel.bind(completion));
     assert_eq!(
@@ -637,6 +663,11 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
             "{id:?} after the recovery verbs"
         );
     }
+    let before = world.state();
+    let denial = kernel.publish_denial(task, &tracker());
+    let hold = held.then_some(tod_core::verbs::Denial::Hold);
+    assert_eq!(denial, Ok(hold), "publish_denial answers the hold alone");
+    assert_eq!(world.state(), before, "publish_denial writes nothing");
     let limit = tod_core::ports::record_store::PageLimit::new(8).unwrap();
     let work = sweep.run("next_work", || kernel.next_work(limit));
     assert_eq!(
@@ -2076,6 +2107,8 @@ mod acceptance {
             );
             assert_eq!(world.facts(held.task), (true, true));
             assert_eq!(kernel.reconcile_task(held.task), Ok(()));
+            settled(reconciled, reconciled_receipt);
+            settled(receipted, receipt);
             settled(swept, swept_receipt);
             assert_eq!(delivers(), sent, "no recovery verb delivers again");
             unmoved("Confirmed", &|| {
@@ -2541,6 +2574,7 @@ mod acceptance {
             let verbs = [
                 "intake",
                 "intake_health",
+                "pending_events",
                 "bind",
                 "read",
                 "claim",
