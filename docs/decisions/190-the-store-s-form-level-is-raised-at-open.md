@@ -23,7 +23,8 @@ words, so a body of a kind at level 1 in a store at form level 2 reads as above 
 `migrate` runs one `BEGIN IMMEDIATE` transaction: the checks under the write lock; any pending layout step; the raise;
 the checks again; the commit. The raise is one statement, `UPDATE main.meta SET form_level = ?1 WHERE id = 1 AND
 form_level < ?1`, guarded by "below the level this binary writes". A raise with no step pending runs neither statement
-of `layout::apply`, so the raise is the transaction's only write: one page of the log, 4,152 bytes. `migrate` returns
+of `layout::apply`, so the raise is the transaction's only write: one page of the log, which the specification read as 4,152 bytes
+with the log's headers. `migrate` returns
 with no write where the layout is whole and the level is the binary's. The last check commits only where it finds the
 whole layout and the binary's level, and the handle takes the `meta` values of that check; a store that any check
 refuses is never raised. `from_connection` raises as `open` does, since `validate` serves both. `commit`, every read and
