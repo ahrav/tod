@@ -4890,54 +4890,22 @@ fn a_failure_queued_after_construction_answers_the_next_delivery_of_its_handle()
     assert_eq!(rig.destination.log().len(), 1, "one shared log");
 }
 
-/// A store handle over the rig's records that shows the rows of one key `offset` store versions above the
-/// stored ones, so a test puts an operation near the largest version. A put on that key under
-/// `Version(u64::MAX)` conflicts, as the store's contract has it for every key. Its `scan` panics, as `NoScan`'s
-/// does, so a version-edge case fails a verb that scans.
+/// `Shifted` makes a version-edge test panic if the kernel verb calls `scan`.
 struct Shifted {
     inner: tod_core::ports::record_store::InMemoryRecordStore,
     key: Key,
-    offset: u64,
 }
 
 impl Shifted {
-    /// A handle that shows `key`, which stands at its stored version now, at `version`.
     fn at(rig: &Rig, key: Key, version: u64) -> Arc<Self> {
-        let stored = rig.row(&key).version();
-        Arc::new(Self {
-            inner: rig.ports.record_store().worker(),
-            key,
-            offset: version - stored,
-        })
+        assert!(rig.ports.record_store().set_version(&key, version));
+        let inner = rig.ports.record_store().worker();
+        Arc::new(Self { inner, key })
     }
 
     /// The version this handle shows for its key.
     fn version(&self) -> u64 {
         self.get(&self.key).unwrap().unwrap().version()
-    }
-
-    fn shown(&self, row: Versioned) -> Versioned {
-        if row.record().key() != self.key {
-            return row;
-        }
-        let version = row.version() + self.offset;
-        Versioned::new(row.into_record(), version)
-    }
-
-    /// The stored expectation for a shown one. `u64::MAX` is a version no stored row of the inner handle
-    /// holds, so a put under it, and a check below the offset, conflict there.
-    fn stored(&self, key: &Key, expect: Expect, put: bool) -> Expect {
-        match expect {
-            Expect::Version(version) if *key == self.key => {
-                let below = version.checked_sub(self.offset);
-                Expect::Version(
-                    below
-                        .filter(|_| !put || version < u64::MAX)
-                        .unwrap_or(u64::MAX),
-                )
-            }
-            expect => expect,
-        }
     }
 }
 
@@ -4951,7 +4919,7 @@ impl RecordStore for Shifted {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-        Ok(self.inner.get(key)?.map(|row| self.shown(row)))
+        self.inner.get(key)
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -4959,20 +4927,7 @@ impl RecordStore for Shifted {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-        let mut stored = Transaction::new();
-        for guard in transaction.guards() {
-            stored = match guard {
-                Guard::Check(key, expect) => {
-                    stored.check(key.clone(), self.stored(key, *expect, false))
-                }
-                Guard::Fence(task, token) => stored.fence(*task, *token),
-            };
-        }
-        for put in transaction.puts() {
-            let expect = self.stored(&put.key(), put.expect(), true);
-            stored = stored.put(put.record().clone(), expect);
-        }
-        self.inner.commit(stored)
+        self.inner.commit(transaction)
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
