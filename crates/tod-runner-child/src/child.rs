@@ -361,6 +361,7 @@ mod tests {
             (0x057f, Status::Stopped),
             (0xffff, Status::Stopped),
             (0x0009, Status::Collected),
+            (0x0086, Status::Collected),
             (0x0000, Status::Collected),
             (0x0100, Status::Collected),
         ] {

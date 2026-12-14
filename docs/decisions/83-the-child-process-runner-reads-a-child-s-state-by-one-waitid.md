@@ -19,10 +19,12 @@ The ruling. The campaign's decision panel ruled another approach, three seats of
 call that reports a child's state and leaves the child waitable, in one module with one `unsafe` block over
 `libc`, and the inference of an exit from `/proc` leaves.
 
-The module. `src/status.rs` holds one function, `read`, and the crate's one `unsafe` block. `read` calls `waitid`
+The module. `src/status.rs` holds two functions and the crate's one `unsafe` block. `read` calls `waitid`
 on the child's process id with `WEXITED | WNOHANG | WNOWAIT` and answers one of three states: `Running`, where
 the call filled no report; `Exited`, with what `si_code` says (`CLD_EXITED`, `CLD_KILLED` or `CLD_DUMPED`); and
-`Other`, for any other report, which is no exit. A failed call answers its error. `read` judges an exit by
+`Other`, for any other report, which is no exit. A failed call answers its error. `state_of`, which `read` calls,
+names the state from the report's `si_signo` and `si_code` alone, so a case reads each report with no child
+behind it. `read` judges an exit by
 `si_code` alone and never by a `si_pid` that is not zero: under `WEXITED` the call also reports a traced child's
 stop, so a read that took any filled report for an exit would bring the first finding back. The block's comment
 states why the call is sound: the call writes one `siginfo_t` through a pointer to a zeroed local that stays
@@ -91,7 +93,10 @@ The cases. `tests/status.rs` holds the read's own cases over four real children:
 by its code at two reads, then collected by std's wait with that code, then `ECHILD`); one that idles through 200
 paced reads (running, then killed); one that made the test process its tracer and that `SIGSTOP` stopped (another
 report at each read, then killed and collected); and one whose first thread ended while a second thread runs on
-(running at 200 paced reads while `/proc` reads `Z`, then exited by its code). The test binary includes
+(running at 200 paced reads while `/proc` reads `Z`, then exited by its code). A fifth case gives `state_of` a
+report by its two fields: `CLD_EXITED`, `CLD_KILLED` and `CLD_DUMPED` read as their exits, so the arm of a dumped
+core is reached with no core file; `CLD_TRAPPED`, `CLD_STOPPED`, `CLD_CONTINUED` and three values that name no
+event read as another report; and each of the nine with signal 0 reads as running. The test binary includes
 `src/status.rs` by path, since the read is private to the crate and the library's test module may hold no foreign
 call for a traced child. The module is therefore compiled twice: once in the library, under the one `#[allow]`,
 and once in that test binary, a crate of its own outside the library's lint. The binary runs with

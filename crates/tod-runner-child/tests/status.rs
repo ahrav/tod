@@ -20,7 +20,11 @@ const GRACE_PACES: u32 = 200;
 const ECHILD: i32 = 10;
 const SILENT: &str = "the_cases_write_nothing_on_standard_output";
 
-const CASES: [(&str, fn()); 5] = [
+const CASES: [(&str, fn()); 6] = [
+    (
+        "a_report_reads_as_an_exit_by_its_code_alone",
+        a_report_reads_as_an_exit_by_its_code_alone,
+    ),
     (
         "a_child_that_exits_by_itself_reads_as_exited_and_stays_waitable",
         a_child_that_exits_by_itself_reads_as_exited_and_stays_waitable,
@@ -140,6 +144,43 @@ fn start(role: &str) -> Kept {
 
 fn read(pid: u32) -> io::Result<State> {
     peer::guarded("the status read", move || status::read(pid))
+}
+
+fn a_report_reads_as_an_exit_by_its_code_alone() {
+    let exits = [
+        (libc::CLD_EXITED, Exit::Code),
+        (libc::CLD_KILLED, Exit::Killed),
+        (libc::CLD_DUMPED, Exit::Dumped),
+    ];
+    for (code, exit) in exits {
+        assert_eq!(
+            status::state_of(libc::SIGCHLD, code),
+            State::Exited(exit),
+            "a report of the code {code} reads as the exit {exit:?}"
+        );
+    }
+    let others = [
+        libc::CLD_TRAPPED,
+        libc::CLD_STOPPED,
+        libc::CLD_CONTINUED,
+        0,
+        libc::CLD_CONTINUED + 1,
+        -1,
+    ];
+    for code in others {
+        assert_eq!(
+            status::state_of(libc::SIGCHLD, code),
+            State::Other,
+            "a report of the code {code}, which names no exit, reads as another report than an exit"
+        );
+    }
+    for code in exits.iter().map(|(code, _)| *code).chain(others) {
+        assert_eq!(
+            status::state_of(0, code),
+            State::Running,
+            "a call that filled no report, signal 0, reads as running whatever its code field holds ({code})"
+        );
+    }
 }
 
 #[track_caller]

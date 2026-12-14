@@ -41,11 +41,16 @@ pub(crate) fn read(pid: u32) -> io::Result<State> {
     if answer != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(match code {
+    Ok(state_of(signal, code))
+}
+
+/// `signal` and `code` come from `si_signo` and `si_code` in the same `waitid` report.
+pub(crate) fn state_of(signal: libc::c_int, code: libc::c_int) -> State {
+    match code {
         _ if signal == 0 => State::Running,
         libc::CLD_EXITED => State::Exited(Exit::Code),
         libc::CLD_KILLED => State::Exited(Exit::Killed),
         libc::CLD_DUMPED => State::Exited(Exit::Dumped),
         _ => State::Other,
-    })
+    }
 }
