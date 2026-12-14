@@ -325,7 +325,11 @@ impl Turn<'_> {
                     if (held.0.scope, held.0.compartment) != (task.scope, task.compartment) {
                         return Err(KernelError::Contended);
                     }
-                    *admission = kernel.turn_admission(self.lease, held)?.1;
+                    let fresh = kernel.turn_admission(self.lease, held)?.1;
+                    if fresh.guards().get(2..) != admission.guards().get(2..) {
+                        return Err(KernelError::Contended);
+                    }
+                    *admission = fresh;
                 }
                 Written::Taken | Written::Guarded(_) => break,
                 Written::Fenced => return Err(self.lost()),
