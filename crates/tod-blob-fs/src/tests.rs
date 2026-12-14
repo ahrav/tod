@@ -1123,6 +1123,50 @@ fn a_teardown_that_meets_an_entry_it_did_not_record_fails_and_leaves_it() {
 }
 
 #[test]
+fn a_teardown_refuses_a_planted_entry_that_left_its_name_or_changed_its_type() {
+    for (link_recorded, replaced) in [(true, true), (false, true), (true, false)] {
+        let dir = fresh("a_teardown_refuses_a_changed_planted_entry");
+        let kept = dir.made_file(dir.join("a-kept"));
+        fs::File::create_new(&kept).expect("make a recorded file");
+        let (planted, other) = (dir.join("planted"), dir.join("other"));
+        let (link, file) = if link_recorded {
+            (&planted, &other)
+        } else {
+            (&other, &planted)
+        };
+        std::os::unix::fs::symlink(&kept, link).expect("make a link");
+        fs::File::create_new(file).expect("make a regular file");
+        dir.planted(&planted);
+        let (from, stands) = if replaced {
+            (&other, &planted)
+        } else {
+            (&planted, &other)
+        };
+        fs::rename(from, stands).expect("move one entry to the other's name");
+        let case = dir.to_path_buf();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dir.finish()))
+            .expect_err("the teardown refuses the planted name");
+        let text = failed
+            .downcast_ref::<String>()
+            .expect("a formatted panic message");
+        assert!(
+            text.contains(&format!("{planted:?}")),
+            "the failure names the entry: {text}"
+        );
+        let found = fs::symlink_metadata(stands).expect("the moved entry stands");
+        assert_eq!(
+            found.is_symlink(),
+            link_recorded != replaced,
+            "the moved entry keeps its type"
+        );
+        assert!(kept.is_file(), "the recorded file stands");
+        fs::remove_file(stands).expect("remove the moved entry by name");
+        fs::remove_file(&kept).expect("remove the recorded file by name");
+        fs::remove_dir(&case).expect("remove the case's directory");
+    }
+}
+
+#[test]
 fn a_case_under_a_linked_ancestor_removes_only_what_it_made() {
     let outside = fresh("a_linked_ancestor_outside");
     let elsewhere = outside.owner_dir(outside.join("elsewhere"));
@@ -2631,10 +2675,10 @@ mod directory_sync {
         let (_, target) = pair();
         let (dir, root, store) = moved("linked-root", Durability::Full, true);
         std::os::unix::fs::symlink(dir.join("away"), &root).expect("link the root's path");
+        dir.planted(&root);
         let detail = "sync the root failed: other error, code 0";
         refused_first_put(&store, target, b"n", detail, (ErrorClass::Other, 0));
         drop(store);
-        fs::remove_file(&root).expect("remove the link by name");
         dir.finish();
     }
 

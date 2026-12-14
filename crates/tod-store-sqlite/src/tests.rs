@@ -2731,6 +2731,47 @@ mod teardown {
         assert!(refused.contains("names no single entry"), "{refused}");
         case.remove();
     }
+
+    #[test]
+    fn a_planted_entry_that_left_its_name_or_changed_its_type_stops_teardown_before_any_unlink() {
+        for (link_recorded, replaced) in [(true, true), (false, true), (true, false)] {
+            let mut case = Scratch::new(&parent(), "teardown-changed-planted");
+            let root = case.path().to_path_buf();
+            let first = root.join("first");
+            fs::File::create_new(&first).expect("make a regular file");
+            case.planted("first");
+            let (planted, other) = (root.join("planted"), root.join("other"));
+            let (link, file) = if link_recorded {
+                (&planted, &other)
+            } else {
+                (&other, &planted)
+            };
+            symlink(&first, link).expect("make a link");
+            fs::File::create_new(file).expect("make a second regular file");
+            case.planted("planted");
+            let (from, stands) = if replaced {
+                (&other, &planted)
+            } else {
+                (&planted, &other)
+            };
+            fs::rename(from, stands).expect("move one entry to the other's name");
+            let refused = message(move || case.remove());
+            assert!(
+                refused.contains(&planted.display().to_string()),
+                "{refused}"
+            );
+            let found = fs::symlink_metadata(stands).expect("the moved entry stands");
+            assert_eq!(
+                found.is_symlink(),
+                link_recorded != replaced,
+                "the moved entry keeps its type"
+            );
+            assert!(first.is_file(), "the entry planted first stands");
+            fs::remove_file(stands).expect("remove the moved entry");
+            fs::remove_file(&first).expect("remove the first entry");
+            fs::remove_dir(&root).expect("remove the case directory");
+        }
+    }
 }
 
 /// The directory syncs of `create`, `open` and `from_connection`, reached through their private bodies with
@@ -2845,12 +2886,12 @@ mod directory_sync {
             case.store_in(real, "store");
             let link = case.path().join("link");
             symlink(case.dir_path(real), &link).expect("link to the directory");
+            case.planted("link");
             let (opened, _) = recorded_create(&link.join("store"));
             assert!(
                 opened.iter().any(|entry| entry.0 == link),
                 "the link's path is among the paths opened: {opened:?}"
             );
-            fs::remove_file(&link).expect("remove the link by name");
             case.remove();
         }
     }
@@ -3219,17 +3260,23 @@ mod directory_sync {
             ),
             "the admission checks refuse the connection and no handle opens"
         );
-        fs::remove_file(&dir).expect("remove the regular file by name");
+        let file = dir.with_file_name("file");
+        fs::rename(&dir, &file).expect("move the regular file to its own name");
         fs::rename(&away, &dir).expect("move the store directory back");
+        let mut cases = super::cases();
+        let case = cases.iter_mut().find(|case| case.0 == dir);
+        case.expect("the case that fresh started").1.planted("file");
+        drop(cases);
         remove(&dir);
     }
 
     /// `create` opens no handle on a parent that names no directory, and answers the making's own error.
     #[test]
     fn create_opens_no_parent_that_names_no_directory() {
-        let case = case("create-file-parent");
+        let mut case = case("create-file-parent");
         let file = case.path().join("file");
         File::create_new(&file).expect("put a regular file at the parent's name");
+        case.planted("file");
         let opens = RefCell::new(0);
         let open = |path: &Path| {
             *opens.borrow_mut() += 1;
@@ -3249,7 +3296,6 @@ mod directory_sync {
             ),
             "the making answers and no handle opens"
         );
-        fs::remove_file(&file).expect("remove the regular file by name");
         case.remove();
     }
 
@@ -3279,9 +3325,10 @@ mod directory_sync {
     /// directory's path answers `NotRegularFile` and a directory with a group bit `ModeBits`, each with no open.
     #[test]
     fn open_takes_no_directory_handle_ahead_of_its_checks() {
-        let case = case("open-checks-before-handle");
+        let mut case = case("open-checks-before-handle");
         let file = case.path().join("file");
         File::create_new(&file).expect("put a regular file at the directory's path");
+        case.planted("file");
         let dir = closed_store("open-mode-before-handle");
         fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o750))
             .expect("give the directory a group bit");
@@ -3304,7 +3351,6 @@ mod directory_sync {
         );
         fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .expect("restore the directory's mode");
-        fs::remove_file(&file).expect("remove the regular file by name");
         case.remove();
         remove(&dir);
     }
