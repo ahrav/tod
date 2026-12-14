@@ -866,6 +866,18 @@ mod tests {
     fn a_manifest_gives_back_the_fields_it_was_built_from() {
         let manifest = golden();
         assert_eq!(manifest.parts().len(), 4);
+        let event = EvidenceRef::Event(EventId::from_bytes(EVENT));
+        let parts = [
+            event,
+            EvidenceRef::Trace(TraceId::from_bytes(TRACE)),
+            EvidenceRef::Blob(ContentHash::of(b"blob part")),
+            event,
+        ];
+        assert_eq!(
+            manifest.parts(),
+            parts,
+            "the parts by identity, in the order given"
+        );
         assert_eq!(manifest.breakpoints(), [1, 3, 4]);
         assert_eq!(manifest.total_len(), 300);
         assert_eq!(hex(manifest.prompt_hash().as_bytes()), PROMPT);
