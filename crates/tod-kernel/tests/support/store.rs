@@ -25,6 +25,8 @@ pub struct Ran {
     pub repeated: usize,
     /// Applied commits handed to the commit record.
     pub recorded: usize,
+    /// The count includes calls to `Hooked::now` that return `Err`.
+    pub now: usize,
 }
 
 /// The function a hooked store calls with each transaction after that commit applied.
@@ -226,6 +228,7 @@ fn hook_for(hooks: &Mutex<Vec<(Key, Hook)>>, key: &Key) -> Option<Hook> {
 
 impl RecordStore for Hooked {
     fn now(&self) -> Result<Timestamp, PortError> {
+        locked(&self.ran).now += 1;
         self.inner.now()
     }
 
