@@ -27,8 +27,10 @@ and waits for the status behind the read of the exit. A read that fails inside t
 still goes out at the grace's end; behind the kill the wait answers in the place of a read that failed. The
 reaper thread sends the kill that a hand-over owes ahead of its first status read of that child. While the
 system refuses that kill, the reaper sends it again at each pace and makes a status read behind each refusal:
-a child that exits by itself behind a refused kill is collected and its run marked reaped, a child that runs on
-keeps its entry and the owed kill, and no live child reaches a status wait. A kill that finds no
+a child that exits by itself behind a refused kill is collected and its run marked reaped while its state read
+works, a child that runs on
+keeps its entry and the owed kill, and no live child reaches a status wait. Where the system refuses the read as
+well as the kill, the exited child stays uncollected, as the entry on the status read states. A kill that finds no
 process under the child's id (`ESRCH`)
 counts as sent: the status read behind it reports that no such child stands. Any other refused kill ends the
 attempt with no status wait, and the child stays with the run as before.

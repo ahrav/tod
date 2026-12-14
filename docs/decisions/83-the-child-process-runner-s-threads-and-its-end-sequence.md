@@ -72,8 +72,10 @@ Each run holds a clone of that sender, so a hand-over starts no thread: the end 
 its run through the channel. The reaper holds each child it was handed. For an entry that owes its kill it sends
 the kill ahead of the entry's first status read. While the system refuses that kill, it sends the kill again at
 each pace and reads the child's state behind each refusal, so a child that
-exits by itself behind a refused kill is collected and its run marked reaped, and a child that runs on keeps its
-entry and the owed kill. It reads the state of every
+exits by itself behind a refused kill is collected and its run marked reaped while its state read works, and a
+child that runs on keeps its entry and the owed kill. Where the system refuses that read as well, the exited child
+stays with the reaper, uncollected, as
+`83-the-child-process-runner-reads-a-child-s-state-by-one-waitid.md` states. It reads the state of every
 other held child at a pace of 1 ms until a read shows its exit and the wait collects it, then marks
 the run reaped. Where the read of a child that owes no kill fails, the wait answers in its place, so a killed
 child whose state the system refuses to report is collected all the same; a child whose read failed while its
