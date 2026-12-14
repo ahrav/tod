@@ -106,8 +106,18 @@ is owed. No case drives a failed start of a drop thread.
 A refused kill ends the attempt at once, with no status wait behind it: `poll` and `stop` answer `Unavailable`
 with the system's error number and the child stays with the run, and a later call waits no grace and sends the
 kill again, which the system can refuse the same way. A kill that finds no process under the child's id counts
-as sent, and the status wait behind it reports that no such child stands. A refused status wait ends the attempt
-the same way, and a later call sends the kill only where no attempt sent one. A status read that fails is no
+as sent, and the status wait behind it reports that no such child stands. A refused status wait behind the grace's
+end ends the attempt the same way, and a later call sends the kill only where no attempt sent one. A refused
+status wait inside the grace ends no attempt there. Since 0d94d60 the grace loop of `end` takes every error of
+`status` for no news, the error of a wait in the same way as the error of a status read, which `status` returns
+in one form. The attempt paces on and makes the wait again at each pace. At the grace's end it sends the kill
+where one is owed, to a child that has exited, and its first status check behind the kill reports the wait's
+error where the wait is still refused; where the system refuses that kill, the kill's error is reported in its
+place, and where the deadline has passed by that check the attempt ends as late and the child goes to the reaper.
+A caller thus reads a wait refused inside the grace up to one grace late. The change that tells the two errors
+apart, a read error taken for a running child inside `status` while the kill is owed and a grace loop that ends
+the attempt at an error, stands on the follow-up list of the runner's next cycle with a seam that fails std's
+wait alone; no case fails that wait. A status read that fails is no
 refused wait: inside the grace it is no news and the kill goes out at the grace's end, and behind the kill the
 status wait answers in its place, as `83-the-child-process-runner-reads-a-child-s-state-by-one-waitid.md`
 states. `poll` and `stop` answer

@@ -59,7 +59,10 @@ of a run that counts a kill, and in the reaper for an entry that owes none. On a
 permits the kill and the wait, each child is thus killed and collected, and a stop that this wait keeps costs no
 signal, since the kill is out. Where the system refuses both the kill and the read, the child stays with its run
 or with the reaper, and each later call and each pace of the reaper tries both again; no wait is made there,
-since a wait ahead of the kill could keep a traced child's stop. From the change to the status read until the
+since a wait ahead of the kill could keep a traced child's stop. The grace loop takes the error of a status wait
+for no news in the same way, so a wait that the system refuses inside the grace is no news either: the kill still
+goes out at the grace's end, and the wait's error is reported behind it, as
+`83-the-child-process-runner-s-threads-and-its-end-sequence.md` states. From the change to the status read until the
 review's eighth round, a failed read ended the attempt ahead of its kill, each later call met the same read
 first, and a killed child whose read failed stayed with the reaper uncollected. Two unit cases fail every read of
 one child through a `cfg(test)` set of process ids and leave the kill and std's wait as they are. An end attempt
