@@ -122,11 +122,12 @@ above 268,394,462 pages the reserve fits beside an empty log while the derived c
 the acknowledgement answers `LOG_FULL` beside an empty log and moves no position. So a full-vacuum file whose
 free-list count stands at 27,940,519 or more refuses the acknowledgement of one delivery, and a file in either
 vacuum mode refuses one acknowledgement of 3,412 deliveries or more. A seat of the decision panel measured both
-figures at `f0ef6da1`. Scratch plants of the same kind, which no case of the tree repeats, read the same figures
-on this ticket's branch behind its merges of ticket 161 and the default branch, on files past 268,394,462 pages
-beside an empty log: under full vacuum a planted free-list count of 27,940,519 answers `LOG_FULL` and 27,940,518
-passes the room check, where the planted count stands for no free list and the commit behind it shows nothing,
-and in each vacuum mode one acknowledgement of 3,412 deliveries answers `LOG_FULL` and one of 3,411 commits.
+figures at `f0ef6da1`. The case `a_large_auto_vacuum_file_reserves_the_derived_charge_above_its_floor` repeats
+both plants on files past 268,394,462 pages, beside an empty log and under the frame bound a handle starts with.
+Under full vacuum a planted free-list count of 27,940,519 answers `LOG_FULL` and writes no frame, and 27,940,518
+passes the room check: the planted count has no free list behind it, and the commit fails with the engine's code
+11 and closes the handle. In each vacuum mode one acknowledgement of 3,412 deliveries answers `LOG_FULL` and one
+of 3,411 commits.
 `open` goes on admitting such a file, and its
 stored deliveries read. An acknowledgement of fewer deliveries passes the second figure, and the kernel's `intake`
 acknowledges behind each chunk of at most 30. The first figure has no such way out through the spool: an append
@@ -175,7 +176,9 @@ file's header beside a sparse length: an append that allocates one page passes w
 statement and no reading of the free-list count, the used pages read back as 4,194,304, and the next appends
 answer `FILE_FULL` on two handles, each refused call on the hooked handle with one `BEGIN` and no checkpoint
 statement, beside a full log too; a control row shows the hook counting a checkpoint statement; the log keeps its
-length, and `read`, `ack`, `acked` and `left` answer on the refused handle. `a_drained_spool_appends_again` lowers
+length, and `read`, `ack`, `acked` and `left` answer on the refused handle. A second acknowledgement there, beside
+a denied free-list reading, moves the cursor to the source's last position: both handles read it, and the stored
+rows hold that cursor and no delivery row. `a_drained_spool_appends_again` lowers
 the budget, appends until one append is refused, acknowledges, and appends again at the budget that refused with
 the page count of the refusal; beside the nonempty free list a budget of the used pages then refuses and one
 page more admits. `an_append_at_the_bound_leaves_room_to_acknowledge_it` asserts `FILE_FULL` for the append that
@@ -207,7 +210,7 @@ delete, with full and with incremental auto-vacuum, with fast secure delete, and
 no unique index: the first three answer `LOG_FULL` beside a frame bound of the capped charge and beside one a
 frame under the page count's charge, and pass at that charge; the file with fast secure delete answers `LOG_FULL`
 one frame under the capped charge and passes at it; and the last answers damage with its cursor and rows
-unchanged. Each file reads its planted page count back.
+unchanged, and the next call on its handle answers a closed handle. Each file reads its planted page count back.
 `a_large_auto_vacuum_file_acknowledges_its_next_delivery` plants 268,394,463 pages under full and under
 incremental auto-vacuum: the acknowledgement of one delivery answers `LOG_FULL` one frame under a bound of
 255,860,736 frames and commits at the bound a handle starts with, and a new `open` keeps the cursor. Its
@@ -218,6 +221,18 @@ the free slots, empties the free list and cuts the file by the free pages; it le
 read. The control holds those frames above one and at or under eight for each free page, the derived charge's
 count for a free slot, which it states as a literal: beside so few free pages the charge stands at its floor of
 255,852,544. The moved delivery reads back behind a new `open`.
+`a_large_auto_vacuum_file_reserves_the_derived_charge_above_its_floor` holds the derived charge above that floor.
+In each vacuum mode it lays a file past 268,394,462 pages with free pages at rest, 100 or more by its assertion
+and 118 as read, and the small deliveries of three sources. One acknowledgement of 3,222 deliveries answers
+`LOG_FULL` one frame under a bound of 44,739,243 + 8 * (f + 3,223 * 8,192) and 8,192 frames and commits at that
+bound, with f the free pages at rest under full vacuum and 0 under incremental vacuum. Under the frame bound a
+handle starts with, beside an empty log, one acknowledgement of 3,412 deliveries answers `LOG_FULL`, moves no
+position and writes no frame, and one of 3,411 commits. Under a raised bound the page count caps the derived
+charge of 3,412 deliveries: the acknowledgement answers `LOG_FULL` one frame under the page count and 8,192
+frames and commits at it. A new `open` keeps the three cursors. On files of 268,394,463 pages with a planted
+free-list count, the acknowledgement of one delivery answers `LOG_FULL` at a count of 27,940,519 under full
+vacuum and commits at that count under incremental vacuum; at 27,940,518 under full vacuum it passes the room
+check, and its commit fails with the engine's code 11 and closes the handle.
 `an_append_at_the_budget_answers_the_public_file_full`, in the crate's integration tests, names the constant by
 the path `tod_intake_spool::FILE_FULL`: on a spool that `create` made, an append passes at 4,194,303 used pages
 and answers `Unavailable` with the constant at 4,194,304.
@@ -232,7 +247,14 @@ answers `FILE_FULL` at a budget of five and takes an append at a budget of six.
 `a_page_count_past_the_cutoff_refuses_an_append_under_the_budget` plants 268,386,270 and 268,386,271 pages beside a
 free-list count that leaves 4,194,303 used pages, under the frame bound a handle starts with: at the first count
 an append passes behind one reading of the free-list count, and at the second it answers `FILE_FULL` with no such
-reading and no checkpoint statement.
+reading and no checkpoint statement. The refused append runs no write statement, both handles read the source's
+last position as it stood, and the stored rows equal those read before the call; the passing append is the
+control, whose write statements the hook counts and whose stored rows change.
+`a_full_log_write_whose_rollback_fails_answers_log_full_and_closes_the_handle`, ticket 161's case, holds one
+further row for the budget, on a handle whose budget is lowered to the file's used pages. Behind an allowed
+rollback an append answers `FILE_FULL` and the handle goes on. Behind a denied rollback the append answers
+`FILE_FULL`, the hook counts one denial and no checkpoint or write statement, the handle closes, and a new `open`
+reads the source's last position and its cursor as they stood.
 `an_acknowledgement_that_widens_the_source_row_on_a_full_leaf_takes_two_pages` is
 the drain's third condition. No case plants a file at the engine's last page with no free page, and no case holds
 a truncation back above 255,852,544 pages.
