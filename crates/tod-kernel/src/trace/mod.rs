@@ -356,6 +356,10 @@ mod tests {
     }
 
     impl RecordStore for Flaky {
+        fn max_version(&self) -> u64 {
+            self.inner.max_version()
+        }
+
         fn now(&self) -> Result<Timestamp, PortError> {
             if *locked(&self.fail_now) {
                 return Err(PortError::new(PortErrorKind::Unavailable, READ_FAILED));

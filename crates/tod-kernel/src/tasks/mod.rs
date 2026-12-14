@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tod_core::machines;
 use tod_core::ports::record_store::{
@@ -203,7 +203,7 @@ impl Kernel {
         let mut events = BTreeMap::new();
         let mut transaction = Transaction::new().fence(lease.task, lease.token);
         // The task and state of each wait the step names, and whether this commit puts it.
-        let (mut named, mut opened) = (BTreeMap::new(), Vec::new());
+        let (mut named, mut opened, mut lookups) = (BTreeMap::new(), Vec::new(), Vec::new());
         // `unlisted` holds the correlation id of a new wait that starts `Completed` with a completion id missing
         // from `step.handled`.
         let mut unlisted = None;
@@ -220,6 +220,8 @@ impl Kernel {
                     named.insert(correlation, (stored.task, stored.state, false));
                 }
                 WaitPlan::New(wait, completion) => {
+                    let chosen = completion.as_ref().map(|(event, _)| event.id);
+                    lookups.push((wait.clone(), chosen));
                     if let Some((completed, event_version)) = completion {
                         if !step.handled.contains(&completed.id) {
                             unlisted = Some(correlation);
@@ -308,17 +310,16 @@ impl Kernel {
         for request in &step.effects {
             requests.insert(operation_id(&task, request), request);
         }
-        let mut scope_rows = Vec::new();
+        let mut counted = Vec::new();
         if to == TaskState::Done {
-            let Some(guards) = self.judge_finish(&task, requests.keys())? else {
+            let Some(mut guards) = self.judge_finish(&task, requests.keys())? else {
                 return Ok(Plan::Retry);
             };
-            for (key, expect) in guards {
-                if matches!(key, Key::Scope(_)) {
-                    scope_rows.push((key.clone(), Some(expect)));
-                }
-                transaction = transaction.check(key, Expect::Version(expect));
+            let fixed = |(key, _): &mut (Key, u64)| !matches!(key, Key::Link(_) | Key::Claim(_));
+            for (key, guard_version) in guards.extract_if(.., fixed) {
+                transaction = transaction.check(key, Expect::Version(guard_version));
             }
+            counted = guards;
         } else {
             // A `stored_operation` error takes precedence over any `puts_intent` error in the batch.
             let mut stored = Vec::new();
@@ -346,12 +347,35 @@ impl Kernel {
             transaction = transaction.put(Record::Event(event), expect);
         }
         task.state = next;
-        let transaction = transaction.put(Record::Task(task), Expect::Version(version));
-        // A finish transaction that exceeds `TRANSACTION_BOUND` can yield `TooLarge`.
-        if transaction.len() > TRANSACTION_BOUND && !self.unchanged(&scope_rows)? {
+        transaction = transaction.put(Record::Task(task), Expect::Version(version));
+        let room = TRANSACTION_BOUND.saturating_sub(transaction.len());
+        let mut counted = counted
+            .into_iter()
+            .map(|(key, guard_version)| (key, Expect::Version(guard_version)));
+        for (key, expect) in counted.by_ref().take(room) {
+            transaction = transaction.check(key, expect);
+        }
+        if !self.hold(counted)? {
+            return Ok(Plan::Retry);
+        }
+        // The size refusal applies only to a plan whose completion choices and row expectations still hold.
+        if transaction.len() > TRANSACTION_BOUND {
+            if self.finds_again(&lookups)? && self.stands(&transaction)? {
+                return Err(KernelError::TooLarge);
+            }
             return Ok(Plan::Retry);
         }
         Ok(Plan::Commit(transaction, opened))
+    }
+
+    fn finds_again(&self, lookups: &[(Wait, Option<EventId>)]) -> Result<bool, KernelError> {
+        for (wait, chosen) in lookups {
+            let found = self.completion_of(wait, Reach::ToEnd)?;
+            if found.map(|(event, _)| event.id) != *chosen {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// A pending event that already carries the correlation id completes the wait in the registering commit
@@ -634,10 +658,15 @@ impl Kernel {
     }
 
     /// Cancellation visits `task` and its descendants in parent-first order through `IndexEntry::ChildOf`, and
-    /// reads a node's children after processing that node.
+    /// reads a node's children after processing that node. A task met again is skipped and the walk goes on
+    /// with the other tasks it holds, so a parent cycle that stored rows hold cannot keep it running.
     pub fn cancel_task(&self, task: TaskId) -> Result<(), KernelError> {
         let mut nodes = vec![(task, true)];
+        let mut visited = BTreeSet::new();
         while let Some((node, root)) = nodes.pop() {
+            if !visited.insert(node) {
+                continue;
+            }
             if self.attempt(|| self.cancel_node(node, root))? {
                 while self.attempt(|| self.cancel_open_waits(node))? {}
             }
@@ -938,6 +967,9 @@ mod tests {
     }
 
     impl RecordStore for Stuck {
+        fn max_version(&self) -> u64 {
+            self.inner.max_version()
+        }
         fn now(&self) -> Result<Timestamp, PortError> {
             self.inner.now()
         }
