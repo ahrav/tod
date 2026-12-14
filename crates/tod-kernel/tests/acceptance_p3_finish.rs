@@ -1973,8 +1973,9 @@ mod acceptance {
         /// answers `AlreadySettled`, and the wait keeps its row; intake health reads `Busy` until then and
         /// `Quiet` after. The park behind the timeout stores the task `Pending`, since the timeout settled a wait
         /// of the running task. A second offer writes nothing, and a timeout offered to the cancelled wait before
-        /// its deadline answers `AlreadySettled`.
-        fn late_completion(n: u64, cancel: bool) {
+        /// its deadline answers `AlreadySettled`. With `parks_again` set, the holder's second park stores the task
+        /// `Waiting` ahead of the late completion, whose offer leaves the task row at its version.
+        fn late_completion(n: u64, cancel: bool, parks_again: bool) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
             let correlation = fx.rig.correlation();
@@ -1997,6 +1998,9 @@ mod acceptance {
                 assert_eq!(fx.kernel().commit_step(&lease, park), Ok(()));
                 assert_eq!(fx.rig.wait(parked).state, WaitState::Open);
                 assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Pending);
+                if parks_again {
+                    park_again(&fx, lease.task);
+                }
                 WaitState::TimedOut
             };
             let wait = fx.rig.row(&Key::Wait(correlation));
@@ -2042,6 +2046,28 @@ mod acceptance {
                 "a second offer writes nothing"
             );
             assert_eq!(fx.store.records().commits(), commits);
+            if parks_again {
+                let parked = fx.rig.task(lease.task).0.state;
+                assert_eq!(
+                    parked,
+                    TaskState::Waiting,
+                    "a late completion of a timed-out wait leaves its Waiting task parked"
+                );
+            }
+        }
+
+        /// The second park establishes the precondition for the late offer: `task` is `TaskState::Waiting` with
+        /// `woken` clear.
+        fn park_again(fx: &Fx, task: TaskId) {
+            let again = fx.kernel().claim(task).expect("the holder's claim");
+            let park = Step::new(vec![], vec![], vec![], StepEnd::Park);
+            assert_eq!(fx.kernel().commit_step(&again, park), Ok(()));
+            let parked = fx.rig.task(task).0;
+            assert_eq!(
+                (parked.state, parked.woken),
+                (TaskState::Waiting, false),
+                "the park under the second claim meets a clear bit"
+            );
         }
 
         /// Against a timed-out wait, an event of another correlation id is `NotCorrelated`, also where it is
@@ -2890,8 +2916,9 @@ mod acceptance {
 
         /// After the first completion settles the wait, a second completion arrives either bound to the wait's
         /// task or unbound; it ends `Handled` and bound, with the wait's row unchanged. The park behind the first
-        /// completion stores the task `Pending`.
-        fn late_after_completion(n: u64) {
+        /// completion stores the task `Pending`. With `parks_again` set, the holder's second park stores the task
+        /// `Waiting` ahead of both late completions, and each offer leaves the task row at its version.
+        fn late_after_completion(n: u64, parks_again: bool) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
             let correlation = fx.rig.correlation();
@@ -2913,6 +2940,10 @@ mod acceptance {
             assert_eq!(fx.rig.wait(parked).state, WaitState::Open);
             // The first completion settled a wait of the running task, so the park stores the task `Pending`.
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Pending);
+            if parks_again {
+                park_again(&fx, lease.task);
+            }
+            let parked = fx.rig.task(lease.task);
             for (key, bound) in [("bound", Some(lease.task)), ("unbound", None)] {
                 let late = fx.event(key, bound, Some(correlation));
                 let event = fx.rig.event(late);
@@ -2936,6 +2967,11 @@ mod acceptance {
                     fx.rig.row(&Key::Wait(correlation)),
                     wait,
                     "{key}: the wait's row"
+                );
+                assert_eq!(
+                    fx.rig.task(lease.task),
+                    parked,
+                    "{key}: a late completion of a completed wait leaves the parked task's row"
                 );
             }
         }
@@ -3108,9 +3144,12 @@ mod acceptance {
             stale_named_wait(n);
             let cancel_first = stream.chance();
             for cancel in [cancel_first, !cancel_first] {
-                late_completion(n, cancel);
+                late_completion(n, cancel, false);
             }
-            late_after_completion(n);
+            late_completion(n, false, true);
+            for parks_again in [false, true] {
+                late_after_completion(n, parks_again);
+            }
             steps_beside_settled(n);
             foreign_offers(n);
             repeat_takes_no_look(n);
