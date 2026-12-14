@@ -47,9 +47,8 @@ returns `Ok` where the outcome holds a stored id or a duplicate, and the error o
 leaves the loop at one place. No port call, commit or stored row changes for any schedule; only the returned
 value does. Each error still ends the call where it ended it before this entry.
 
-The rustdoc's sentence "Once a chunk's commit has stored an event or counted a duplicate, the call returns `Ok`"
-names a commit that answered `Ok` to the call: a first chunk whose commit answered `Unavailable` and applied ends
-the call with `Err(Unavailable)`, and one behind a committed chunk ends it with `Ok` of the chunks before it.
+A first chunk whose commit answers `Unavailable` and applies ends the call with `Err(Unavailable)`. If an earlier
+chunk reported success and consumed a delivery, the call returns `Ok` with the earlier chunks only.
 
 ## What an answer names
 
@@ -61,9 +60,8 @@ and no duplicate, of a call with `max` of 1 or more, does. The caller's loop cal
 the stored position, so it repairs an acknowledgement and shows nothing on what the source holds. A duplicate
 names no id, and `pending_events` is the way to an event the host does not hold.
 
-`IntakeOutcome.duplicates` now counts the deliveries of the chunks the call knows committed. Its rustdoc in the
-core's verbs file, which counts the deliveries the call consumed, stays as it is for #49, the open follow-up that
-corrects the contract's rustdoc against the code.
+`IntakeOutcome.duplicates` counts repeated deliveries in chunks whose commit reported success. A call that
+committed only repeats can return `Ok` with no stored ids, a positive duplicate count and the chunk's end position.
 
 | Answer | Class | What the caller does |
 |---|---|---|
@@ -99,9 +97,9 @@ the rustdoc could not hold them without a lint mark.
 - **`Err(Contended)`, `Err(TooLarge)`, `Err(NotFound)`, `Err(OutOfRange)`.** The call stored no event; the host
   holds what earlier calls returned.
 - **`Err(Unavailable)`.** A chunk's commit may have applied, or an acknowledgement of a call that consumed nothing
-  failed. For the first, the pending read lists every pending event of the source that the store holds at the
-  read; a commit that lands after that read is listed by a later walk, which the oldest pending time's bound
-  starts. For the second, the next committing chunk attempts the acknowledgement again.
+  failed. For the first, the pending read lists each event that stays pending throughout the walk. An event
+  committed during the walk may first appear on a later walk. For the second, the next committing chunk attempts
+  the acknowledgement again.
 - **A call killed between a chunk's commit and its return.** The pending read lists the stored events, and
   `intake_health`'s pending count and oldest pending time show that some stand.
 

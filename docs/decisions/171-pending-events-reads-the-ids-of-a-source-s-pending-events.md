@@ -45,8 +45,11 @@ The host walks each source it takes in after a restart, after an `Err(Unavailabl
 the source's oldest pending time passes the host's bound. A pending count above what the host holds is a cue only
 for a source's one taker, beside the check that `intake_health(source).position` equals the position of the
 host's last `Ok`; for that taker, a cursor position ahead of its last `Ok`'s position shows a commit that applied
-behind an answer of `Unavailable`, whose events no answer named. A walk lists what the store holds at its read:
-an in-doubt commit that lands after it is listed by a later walk, which the oldest pending time's bound starts.
+behind an answer of `Unavailable`, whose events no answer named. Each page reflects one committed state. For
+example, a peer can handle an event on the first page and then commit an event that appears on the second page.
+Both ids appear even though the events were never pending together. An event missed by this walk appears on a
+later walk if it stays pending. The walk finishes on a short page; sustained inserts above the page cursor can
+delay that page and the return of ids already read.
 No verb lists the registered sources, so the host walks the sources it takes in.
 
 For each id the host calls `bind`: for a bound event `bind` answers the stored task and commits nothing, and

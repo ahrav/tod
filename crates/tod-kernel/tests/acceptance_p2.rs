@@ -91,7 +91,12 @@ mod acceptance {
             },
         }
 
-        type Replies = Mutex<BTreeMap<SourceId, VecDeque<Option<PortError>>>>;
+        type Replies<T> = Mutex<BTreeMap<SourceId, VecDeque<Option<T>>>>;
+
+        enum AckFault {
+            BeforeApply(PortError),
+            AfterApply(PortError),
+        }
 
         /// The wiring's own intake behind a script: a source named in `reads` holds the replies of its next
         /// reads in order, an error to return once, whatever the read's `after`, or `None` for a read that goes
@@ -100,8 +105,8 @@ mod acceptance {
         /// gives; the cases use it because the kernel stores every returned error alike (EX-FAIL).
         struct Scripted {
             inner: Arc<dyn Intake>,
-            reads: Replies,
-            acks: Replies,
+            reads: Replies<PortError>,
+            acks: Replies<AckFault>,
             faults: Mutex<usize>,
             calls: Mutex<Vec<Call>>,
         }
@@ -127,18 +132,31 @@ mod acceptance {
             }
 
             fn lose_next_ack(&self, source: &SourceId, error: PortError) {
-                lock(&self.acks).insert(source.clone(), VecDeque::from([Some(error)]));
+                lock(&self.acks).insert(
+                    source.clone(),
+                    VecDeque::from([Some(AckFault::BeforeApply(error))]),
+                );
             }
 
             fn lose_second_ack(&self, source: &SourceId, error: PortError) {
-                lock(&self.acks).insert(source.clone(), VecDeque::from([None, Some(error)]));
+                lock(&self.acks).insert(
+                    source.clone(),
+                    VecDeque::from([None, Some(AckFault::BeforeApply(error))]),
+                );
+            }
+
+            fn lose_next_ack_reply(&self, source: &SourceId, error: PortError) {
+                lock(&self.acks).insert(
+                    source.clone(),
+                    VecDeque::from([Some(AckFault::AfterApply(error))]),
+                );
             }
 
             fn faults(&self) -> usize {
                 *lock(&self.faults)
             }
 
-            fn scripted(&self, replies: &Replies, source: &SourceId) -> Option<PortError> {
+            fn scripted<T>(&self, replies: &Replies<T>, source: &SourceId) -> Option<T> {
                 let reply = lock(replies).get_mut(source).and_then(VecDeque::pop_front);
                 let error = reply.flatten();
                 *lock(&self.faults) += usize::from(error.is_some());
@@ -180,7 +198,11 @@ mod acceptance {
                 };
                 lock(&self.calls).push(call);
                 match self.scripted(&self.acks, source) {
-                    Some(error) => Err(error),
+                    Some(AckFault::BeforeApply(error)) => Err(error),
+                    Some(AckFault::AfterApply(error)) => {
+                        self.inner.ack(source, through)?;
+                        Err(error)
+                    }
                     None => self.inner.ack(source, through),
                 }
             }
@@ -1525,8 +1547,98 @@ mod acceptance {
             });
         }
 
-        /// If the worker's clock passes the last time an id holds behind the first chunk, `intake` returns `Ok`
-        /// with the first chunk's ids and end, and the next call returns `OutOfRange`.
+        #[test]
+        fn pending_events_recovers_a_chunk_whose_commit_reply_is_lost() {
+            run(
+                "pending_events_recovers_a_chunk_whose_commit_reply_is_lost",
+                |stream| {
+                    let (start, skew) = clocks(stream);
+                    let keys = stream.keys("lost", COMMIT + 1, 2 * COMMIT - 1);
+                    let ci = source("ci");
+                    for prefix in [0, COMMIT] {
+                        let world = World::new(start, skew);
+                        world.register(&ci, BOUND);
+                        let keys = &keys[COMMIT - prefix..];
+                        let ends = world.push_keys(&ci, keys);
+                        let last = *ends.last().unwrap();
+                        let store = world.hooked();
+                        store.lose_commit_reply_after(usize::from(prefix != 0));
+                        let kernel = world.kernel_over(store.clone(), 4);
+                        let answer = kernel.intake(&ci, 2 * COMMIT).map(sorted);
+                        let mut calls = vec![read_of(&ci, Position::START)];
+                        let mut replies = vec![];
+                        let acked = if prefix == 0 {
+                            assert_eq!(answer, Err(KernelError::Unavailable));
+                            Position::START
+                        } else {
+                            let through = ends[prefix - 1];
+                            let known = world.ids(&ci, &keys[..prefix]);
+                            assert_eq!(answer, Ok(IntakeOutcome::new(known, 0, through)));
+                            calls.extend([ack_of(&ci, through), read_of(&ci, through)]);
+                            replies.push(Ok(()));
+                            through
+                        };
+                        replies.push(Err(CommitError::Unavailable));
+                        assert_eq!(store.commit_attempts(), replies);
+                        assert_eq!(world.intake.calls(), calls);
+                        assert_eq!(world.positions(&ci), [last, acked]);
+
+                        let reader = world.kernel_over(world.no_scan(), 5);
+                        let all = world.ids(&ci, keys);
+                        assert_eq!(reader.pending_events(&ci), Ok(all.clone()));
+                        world.intake.forget_calls();
+                        assert_eq!(
+                            reader.intake(&ci, COMMIT),
+                            Ok(IntakeOutcome::new(vec![], 0, last))
+                        );
+                        assert_eq!(
+                            world.intake.calls(),
+                            [read_of(&ci, last), ack_of(&ci, last)]
+                        );
+                        assert_eq!(world.positions(&ci), [last; 2]);
+                        assert_eq!(world.source_ids(&ci), all);
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn a_lost_ack_reply_preserves_the_outcome_and_repeats_the_ack() {
+            run(
+                "a_lost_ack_reply_preserves_the_outcome_and_repeats_the_ack",
+                |stream| {
+                    let (start, skew) = clocks(stream);
+                    let keys = stream.keys("ack", 1, COMMIT - 1);
+                    let error = port_error(stream, PortErrorKind::OutcomeUnknown, 1);
+                    let ci = source("ci");
+                    let world = World::new(start, skew);
+                    world.register(&ci, BOUND);
+                    let last = *world.push_keys(&ci, &keys).last().unwrap();
+                    world.intake.lose_next_ack_reply(&ci, error);
+                    let answer = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
+                    let all = world.ids(&ci, &keys);
+                    assert_eq!(answer, Ok(IntakeOutcome::new(all.clone(), 0, last)));
+                    assert_eq!(world.intake.faults(), 1);
+                    assert_eq!(
+                        world.intake.calls(),
+                        [read_of(&ci, Position::START), ack_of(&ci, last)]
+                    );
+                    assert_eq!(world.positions(&ci), [last; 2]);
+
+                    world.intake.forget_calls();
+                    assert_eq!(
+                        world.kernel.intake(&ci, COMMIT),
+                        Ok(IntakeOutcome::new(vec![], 0, last))
+                    );
+                    assert_eq!(
+                        world.intake.calls(),
+                        [read_of(&ci, last), ack_of(&ci, last)]
+                    );
+                    assert_eq!(world.source_ids(&ci), all);
+                },
+            );
+        }
+
         #[test]
         fn an_id_out_of_range_behind_a_committed_chunk() {
             run("an_id_out_of_range_behind_a_committed_chunk", |stream| {
@@ -1885,6 +1997,14 @@ mod acceptance {
                 let reader = world.kernel_over(store.clone(), 4);
                 let peer = world.ports.record_store().worker();
                 let moved = world.peer_put_of_cursor(&ci);
+                let first_page_id = stored[usize::from(handled == 0)];
+                let mut first_page_event = world.event(first_page_id);
+                first_page_event.status = EventStatus::Handled;
+                let version = peer
+                    .get(&Key::Event(first_page_id))
+                    .unwrap()
+                    .unwrap()
+                    .version();
                 let events = [(early, "early"), (late, "late")].map(|(id, key)| {
                     let delivery = DeliveryId::new(ci.clone(), DeliveryKey::new(key).unwrap());
                     let kind = EventKind::new("build").unwrap();
@@ -1894,7 +2014,9 @@ mod acceptance {
                 });
                 store.after_read(move || {
                     moved();
-                    let put = events.into_iter().fold(Transaction::new(), |put, event| {
+                    let put = Transaction::new()
+                        .put(Record::Event(first_page_event), Expect::Version(version));
+                    let put = events.into_iter().fold(put, |put, event| {
                         put.put(Record::Event(event), Expect::Absent)
                     });
                     assert_eq!(peer.commit(put), Ok(()));
@@ -1912,6 +2034,7 @@ mod acceptance {
                     Ok(through),
                     "each id pending through the call, once"
                 );
+                assert_eq!(world.event(first_page_id).status, EventStatus::Handled);
 
                 // A later read lists the event stored behind the first read's cursor, and a handled event leaves
                 // the list.
@@ -1919,7 +2042,7 @@ mod acceptance {
                 event.status = EventStatus::Handled;
                 world.put(Record::Event(event));
                 let mut pending = [vec![early], stored.clone(), vec![late]].concat();
-                pending.retain(|id| *id != stored[handled]);
+                pending.retain(|id| *id != stored[handled] && *id != first_page_id);
                 assert_eq!(reader.pending_events(&ci), Ok(pending));
 
                 let entry = IndexEntry::PendingSource(ci.clone());
