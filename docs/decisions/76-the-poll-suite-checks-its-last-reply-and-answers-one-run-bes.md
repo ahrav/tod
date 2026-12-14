@@ -14,18 +14,20 @@ accepted answer to the `Echo` run, so each of the `Echo` run's three accepted an
 and 2 and its exit follows reply 3, so the suite reads from the answered run's own peer that each reply reached
 it, and after the `Echo` run's end it requires request 1 still outstanding on the `AskThenHang` run. Those
 answers name the older of two asking runs. An adapter that delivers an answer to the newest run with the number
-outstanding fails at request 2's digest, and one that delivers it to every such run fails at the poll after
-the `Echo` run's end; two faults of the unit cases' wrapper are those adapters. The second `AskThenHang` run is
+outstanding, and with it takes that run's request out of its record, fails at request 2's digest, and one that
+delivers it to every such run, and with it takes each such run's request out of its record, fails at the poll
+after the `Echo` run's end; two faults of the unit cases' wrapper are those adapters. The second `AskThenHang` run is
 submitted after the first has its answer, as "The poll suite keeps two live runs side by side"
 (`76-the-poll-suite-keeps-two-live-runs-side-by-side.md`) states, so the first run's answer arrives while no
 other run asks.
 The answer to the run under the fourth id names the newer of two: the suite submits the fourth id and reads its
-request 1 while the second `AskThenHang` run has request 1 outstanding, answers the fourth run, and requires
-the older run's request outstanding and the fourth run `Idle`. An adapter that delivers each answer to the
-oldest asking run passes the answers to the `Echo` run and fails this one; one fault of the unit cases'
+request 1 while the second `AskThenHang` run has request 1 outstanding, answers the run under the fourth id, and requires
+the older run's request outstanding and the run under the fourth id `Idle`. An adapter that delivers each answer to the
+oldest asking run, and with it takes that run's request out of its record, passes the answers to the `Echo` run
+and fails this one; one fault of the unit cases'
 wrapper is that adapter and fails the suite at the poll of the older run. The fourth submission and its answer
 stand before the second `AskThenHang` run's `stop`, and that `stop`, the repeated submissions of the stopped
-runs and the fourth run's `stop` follow. The suite keeps its parameters, its four armed submissions in their
+runs and the `stop` of the run under the fourth id follow. The suite keeps its parameters, its four armed submissions in their
 order and every assertion the ticket lists.
 
 What stays unseen, since an `AskThenHang` peer shows nothing after a reply: for the answer that names the

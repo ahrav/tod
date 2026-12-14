@@ -323,6 +323,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tod-runner-child"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "postcard",
+ "tod-core",
+]
+
+[[package]]
 name = "tod-sim"
 version = "0.1.0"
 dependencies = [
