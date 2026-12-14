@@ -734,6 +734,21 @@ fn paused_row(row: &Row, stream: &mut Stream) {
         row.assert_read_across(rule, lands(scope, None), lease.task, &asked, Ok(None));
     }
     let store_key = Key::Scope(ScopeId::STORE);
+    let rule = "the publish rule answers the read once the store is resumed";
+    row.assert_read(rule, lease.task, &never, Some(lacking.clone()));
+    let rule = "the store's pause stored behind the sample of a read the publish rule answers";
+    let paused = lands(ScopeId::STORE, Some(row.rig.at()));
+    let want = Ok(pause_of(ScopeId::STORE));
+    row.assert_read_across(rule, paused, lease.task, &never, want);
+    let turned = row.plant((false, false));
+    let rule = "the store's pause answers the read of a task with neither fact";
+    row.assert_read(rule, turned, &asked, pause_of(ScopeId::STORE));
+    let mut facts = row.rig.task(turned).0;
+    (facts.exposed, facts.read_private) = (true, true);
+    let moves = vec![(store_key.clone(), row.peer(vec![Record::Task(facts)]))];
+    let rule = "both facts stored behind the sample of a read the store's pause answers";
+    row.assert_read_across(rule, moves, turned, &asked, Ok(Some(Denial::Hold)));
+    resume(ScopeId::STORE);
     let mut paused_store = Scope::store(row.rig.at());
     paused_store.paused_at = Some(row.rig.at());
     let mut broken_root = row.scope(row.chain.len() - 1, std::slice::from_ref(&asked));
