@@ -25,15 +25,18 @@ pub fn version_line_start(tool: &str) -> Option<&'static str> {
 const ROOT_MANIFEST: &str = "Cargo.toml";
 const CORE_MANIFEST: &str = "crates/tod-core/Cargo.toml";
 
+/// The text of `path` below the canonical `root` where it is a readable UTF-8 regular file reached by a
+/// symlink-free path; the manifests and the pin file are read through it.
+pub fn plain(root: &Path, path: &str) -> Option<String> {
+    let file = root.canonicalize().ok()?.join(path);
+    let plain = file.canonicalize().ok()? == file && file.metadata().ok()?.is_file();
+    plain.then(|| std::fs::read_to_string(&file).ok()).flatten()
+}
+
 /// Rule 1 requires both manifests to be readable UTF-8 regular files reached by symlink-free paths below
 /// canonical `root`.
 pub fn table(root: &Path) -> Option<String> {
-    let read = |path: &str| {
-        let file = root.canonicalize().ok()?.join(path);
-        let plain = file.canonicalize().ok()? == file && file.metadata().ok()?.is_file();
-        plain.then(|| std::fs::read_to_string(&file).ok()).flatten()
-    };
-    match (read(ROOT_MANIFEST), read(CORE_MANIFEST)) {
+    match (plain(root, ROOT_MANIFEST), plain(root, CORE_MANIFEST)) {
         (Some(root_text), Some(core_text)) => table_cause(&root_text, &core_text),
         (None, _) => Some(format!("kani table: {ROOT_MANIFEST} unreadable")),
         (_, None) => Some(format!("kani table: {CORE_MANIFEST} unreadable")),
@@ -466,19 +469,91 @@ mod tests {
     const ROOT: &str = include_str!("../../../Cargo.toml");
     const CORE: &str = include_str!("../../tod-core/Cargo.toml");
 
+    /// The first spelling of a line break inside a literal, or a line whose quotes do not pair: a harness
+    /// message must stand on one line, since the reader matches a failed check's message on one line.
+    fn message_break(text: &str) -> Option<String> {
+        let spellings = [
+            "\\n",
+            "\\r",
+            "\\x0a",
+            "\\x0A",
+            "\\x0d",
+            "\\u{a}",
+            "\\u{0a}",
+            "\\u{000a}",
+            "r#\"",
+        ];
+        if let Some(spelling) = spellings.iter().find(|s| text.contains(**s)) {
+            return Some(format!("the spelling {spelling}"));
+        }
+        let pairs = |line: &str| {
+            (line.matches('"').count() - line.matches("\\\"").count()).is_multiple_of(2)
+        };
+        let (n, _) = text.lines().enumerate().find(|(_, line)| !pairs(line))?;
+        Some(format!("line {}", n + 1))
+    }
+
     #[test]
     fn every_assertion_message_of_the_harness_file_stands_on_one_line() {
         let proofs = include_str!("../../tod-core/src/proofs.rs");
-        assert!(!proofs.contains("\\n") && !proofs.contains("r#\""));
-        for (n, line) in proofs.lines().enumerate() {
-            let quotes = line.matches('"').count() - line.matches("\\\"").count();
-            assert_eq!(quotes % 2, 0, "line {}: {line}", n + 1);
+        assert_eq!(message_break(proofs), None);
+        let message = "        assert!(ok, \"i3: settled wait refuses every move\");\n";
+        assert_eq!(message_break(message), None);
+        for spelling in [
+            "\\n",
+            "\\r",
+            "\\x0a",
+            "\\x0A",
+            "\\x0d",
+            "\\u{a}",
+            "\\u{0a}",
+            "\\u{000a}",
+        ] {
+            let broken = message.replace("refuses ", &format!("refuses{spelling}"));
+            assert_eq!(
+                message_break(&broken),
+                Some(format!("the spelling {spelling}")),
+                "{broken}"
+            );
         }
+        let raw = message.replace("\"i3", "r#\"i3");
+        assert_eq!(message_break(&raw), Some("the spelling r#\"".to_string()));
+        let open = "        assert!(ok, \"i3: settled wait\n            refuses every move\");\n";
+        assert_eq!(message_break(open), Some("line 1".to_string()));
+    }
+
+    /// The pin file goes through the manifests' guard: a regular file below the root, reached by no link.
+    #[cfg(unix)]
+    #[test]
+    fn the_pin_file_is_read_only_as_a_plain_file_below_the_root() {
+        use std::os::unix::fs::symlink;
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("kani-plain-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(dir.join("verification")).unwrap();
+        let project = "verification/project.yaml";
+        std::fs::write(dir.join("real.yaml"), "tools:\n  - kani 0.68.0\n").unwrap();
+        symlink(dir.join("real.yaml"), dir.join(project)).unwrap();
+        assert_eq!(plain(&dir, project), None, "a link");
+        std::fs::remove_file(dir.join(project)).unwrap();
+        std::fs::create_dir(dir.join(project)).unwrap();
+        assert_eq!(plain(&dir, project), None, "a directory");
+        std::fs::remove_dir(dir.join(project)).unwrap();
+        std::fs::write(dir.join(project), "tools:\n  - kani 0.68.0\n").unwrap();
+        assert_eq!(
+            plain(&dir, project).as_deref(),
+            Some("tools:\n  - kani 0.68.0\n")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn the_two_manifests_keep_the_text_rule() {
         assert_eq!(table_cause(ROOT, CORE), None);
+        for indent in [" ", "\t"] {
+            let indented = CORE.replacen("[lints.rust]", &format!("{indent}[lints.rust]"), 1);
+            assert_ne!(indented, CORE);
+            assert_eq!(table_cause(ROOT, &indented), None, "{indent:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -806,6 +881,17 @@ mod tests {
             verdict(7, Some(1), &format!("{listed}{unlisted}"), ""),
             fail("\"i3: settled wait refuses every move\"")
         );
+        // Rule 10's exact block on standard error beside a passing standard output, and the exact memory line
+        // there: each decides nothing. On standard output beside a listed failed check at exit 1, the memory
+        // line is rule 5 and comes before rule 7.
+        assert_eq!(verdict(7, Some(0), PASS, UNREACHABLE), Verdict::Pass);
+        assert_eq!(
+            verdict(7, Some(0), PASS, &format!("{marker}\n")),
+            Verdict::Pass
+        );
+        let killed_beside_listed = format!("{marker}\n{FAILED_CHECK}");
+        let memory = unrun("CBMC appears to have run out of memory");
+        assert_eq!(verdict(7, Some(1), &killed_beside_listed, ""), memory);
     }
 
     #[test]

@@ -56,7 +56,7 @@ pub fn main(args: &[String]) -> u8 {
             return 2;
         }
     };
-    let project = std::fs::read_to_string(root.join(PROJECT)).unwrap_or_default();
+    let project = kani::plain(root, PROJECT).unwrap_or_default();
     let pins = pins(&project);
     let scratch = match Scratch::of(lanes) {
         Ok(scratch) => scratch,
@@ -183,17 +183,32 @@ pub fn no_pin(tools: &[&str], pins: &[(&str, &str)]) -> Option<String> {
         .map(|tool| format!("no pin for {tool}"))
 }
 
-/// Rules 3 and 4 over the probe's standard output, `None` where the probe did not start or ended nonzero.
-pub fn probe_cause(tools: &[&str], pins: &[(&str, &str)], probe: Option<&str>) -> Option<String> {
+/// Rules 3 and 4 over the probe's standard output, `None` where the probe did not start or ended nonzero. Over a
+/// run's own standard output, `run` names that stream in the cause of a missing version line, since only the
+/// worker's setup was measured to print the version lines at a harness run's head.
+pub fn probe_cause(
+    tools: &[&str],
+    pins: &[(&str, &str)],
+    probe: Option<&str>,
+    run: bool,
+) -> Option<String> {
     let version_line = |tool: &str| {
         let start = kani::version_line_start(tool)?;
         probe?.lines().find(|line| line.starts_with(start))
     };
     if let Some(tool) = tools.iter().find(|tool| version_line(tool).is_none()) {
-        return Some(format!("{tool} absent"));
+        let place = if run {
+            " from the command's standard output"
+        } else {
+            ""
+        };
+        return Some(format!("{tool} absent{place}"));
     }
     tools.iter().find_map(|tool| {
-        let (line, version) = (version_line(tool)?, pin(pins, tool)?);
+        let line = version_line(tool)?;
+        let Some(version) = pin(pins, tool) else {
+            return Some(format!("no pin for {tool}"));
+        };
         let rest = &line[kani::version_line_start(tool)?.len()..];
         let field = rest
             .strip_prefix("version ")
@@ -220,7 +235,7 @@ fn run_lane(lane: &Lane, root: &Path, pins: &[(&str, &str)]) -> (Verdict, Option
     let probe = probe
         .as_ref()
         .map(|run| text(&run.stdout, "probe's standard output"));
-    let rules_3_and_4 = |probe| probe_cause(lane.tools, pins, probe);
+    let rules_3_and_4 = |probe| probe_cause(lane.tools, pins, probe, false);
     if let Some(cause) = probe.transpose().map_or_else(Some, rules_3_and_4) {
         return (Verdict::Unrun(cause), None);
     }
@@ -241,7 +256,9 @@ pub fn read(lane: &Lane, pins: &[(&str, &str)], run: &Output) -> Verdict {
     match (out, err) {
         (Ok(out), Ok(err)) => match kani::verdict(covers, run.status.code(), out, err) {
             Verdict::Unrun(cause) => Verdict::Unrun(cause),
-            decided => probe_cause(lane.tools, pins, Some(out)).map_or(decided, Verdict::Unrun),
+            decided => {
+                probe_cause(lane.tools, pins, Some(out), true).map_or(decided, Verdict::Unrun)
+            }
         },
         (Err(cause), _) | (_, Err(cause)) => Verdict::Unrun(cause),
     }
@@ -284,7 +301,7 @@ mod tests {
     const PROBE: &str = "Kani Rust Verifier 0.68.0 (cargo plugin)\nCBMC 6.11.0\n";
 
     fn cause(probe: Option<&str>) -> Option<String> {
-        probe_cause(&["kani", "cbmc"], PINS, probe)
+        probe_cause(&["kani", "cbmc"], PINS, probe, false)
     }
 
     #[test]
@@ -429,6 +446,17 @@ mod tests {
             Some("no pin for cbmc".to_string())
         );
         assert_eq!(no_pin(&["kani", "cbmc"], PINS), None);
+        let only_kani = [("kani", "0.68.0")];
+        let cbmc = probe_cause(&["kani", "cbmc"], &only_kani, Some(PROBE), false);
+        assert_eq!(cbmc, Some("no pin for cbmc".to_string()));
+        let run = probe_cause(
+            &["kani", "cbmc"],
+            PINS,
+            Some("Kani Rust Verifier 0.68.0\n"),
+            true,
+        );
+        let absent = "cbmc absent from the command's standard output";
+        assert_eq!(run, Some(absent.to_string()));
     }
 
     #[test]
@@ -523,25 +551,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn each_row_has_one_lane_and_each_lane_pins_its_rows_cover_count() {
-        let ledger = include_str!("../../../verification/ledger.json");
+    /// The rows of the ledger as text: each row from its id line to the next row's start or the rows' end, so a
+    /// reader of one row reads no other. Each row holds exactly one `kind` line, which the caller's filters read.
+    fn ledger_rows(ledger: &str) -> Vec<(&str, &str)> {
         let rows = ledger.split_once("\"rows\": [").unwrap().1;
         let rows = rows.split_once("\n ],\n").unwrap().0;
         let fragments: Vec<&str> = rows.split("\n  {\n").skip(1).collect();
         assert_eq!(fragments.len(), rows.matches("\n   \"id\": \"").count());
-        let row = |text: &'static str| -> (&'static str, &'static str) {
-            let id = text
-                .strip_prefix("   \"id\": \"")
-                .expect("a row starts with its id");
+        let row = |text| {
+            let id = <str>::strip_prefix(text, "   \"id\": \"").expect("a row starts with its id");
+            let kinds = text.matches("\n   \"kind\": \"").count();
+            assert_eq!(kinds, 1, "one kind line in {text}");
             (id.split('"').next().unwrap(), text)
         };
+        fragments.into_iter().map(row).collect()
+    }
+
+    /// The text of the ledger row `id`, bounded to that row.
+    fn ledger_row<'a>(ledger: &'a str, id: &str) -> Option<&'a str> {
+        let rows = ledger_rows(ledger);
+        rows.into_iter()
+            .find(|(row, _)| *row == id)
+            .map(|(_, text)| text)
+    }
+
+    #[test]
+    fn each_row_has_one_lane_and_each_lane_pins_its_rows_cover_count() {
+        let ledger = include_str!("../../../verification/ledger.json");
+        let rows = ledger_rows(ledger);
         let of_kind = |kind: &str| -> Vec<(&str, &str)> {
             let line = format!("\n   \"kind\": \"{kind}\"");
-            let rows = fragments.iter().map(|text| row(text));
-            rows.filter(|(_, text)| text.contains(&line)).collect()
+            rows.iter()
+                .copied()
+                .filter(|(_, text)| text.contains(&line))
+                .collect()
         };
-        let harness = of_kind("harness");
         for (kind, model) in [("harness", false), ("model", true)] {
             let mut ids: Vec<&str> = of_kind(kind).iter().map(|(id, _)| *id).collect();
             let lanes = LANES
@@ -560,7 +604,7 @@ mod tests {
                 continue;
             };
             for id in lane.rows {
-                let (_, text) = harness.iter().find(|(row, _)| row == id).unwrap();
+                let text = ledger_row(ledger, id).unwrap();
                 assert_eq!(text.matches("\"witness\"").count(), 1, "{id}");
                 let witness = &text[text.find("\"witness\"").unwrap()..];
                 let expect =
@@ -574,13 +618,17 @@ mod tests {
     }
 
     /// Reads `proofs` as text and returns the attribute run and body of the function `harness`, or its
-    /// refusals. The attribute run consists of consecutive lines above the `fn` line that start with `#[`;
-    /// the helper skips one empty line between the run and the `fn` line. The helper requires one header, a
-    /// body that ends at the first newline-terminated line that is exactly `}` at least two lines below the
-    /// `fn` line, exactly one proof attribute in the run with only `#[kani::unwind(` lines beside it, and the
-    /// name once in `proofs`. It matches source text: it accepts an item inside a block comment, or behind a
-    /// disabled configuration above a blank or comment line over the run, and refuses a configuration inside
-    /// the run.
+    /// refusals. The attribute run is the consecutive lines right above the header line `fn <harness>() {`
+    /// that start with `#[`; an attribute above a blank or comment line over the run is unread. The body is a
+    /// textual slice: it ends at the first literal line feed, closing brace, line feed after the header line,
+    /// or at once where the header line is followed directly by a line that is a closing brace (an empty
+    /// body). The helper requires one header, exactly one proof attribute in the run with only lines that
+    /// start `#[kani::unwind(` beside it, and the name once in `proofs`. A configuration on a run line of its
+    /// own is refused; one behind the unwind prefix on the same line is accepted, since the line starts with
+    /// that prefix. Hiding the proof line (in a block comment, or apart from the run) is refused; hiding the
+    /// whole item (inside a block comment, or behind a disabled configuration above a blank or comment line)
+    /// is accepted, and so is a proof in another file in every hiding layout: the runner's rule 8 judges what
+    /// the prover's filter matched at run time.
     fn enrolled_harness<'a>(
         proofs: &'a str,
         harness: &str,
@@ -590,9 +638,14 @@ mod tests {
         if headers != 1 {
             return Err(vec![format!("{harness}: {headers} headers")]);
         }
-        let (before, body) = proofs.split_once(&start).unwrap();
-        let Some((body, _)) = body.split_once("\n}\n") else {
-            return Err(vec![format!("{harness}: no closing brace")]);
+        let (before, after) = proofs.split_once(&start).unwrap();
+        let body = if after.starts_with("}\n") {
+            ""
+        } else {
+            let Some((body, _)) = after.split_once("\n}\n") else {
+                return Err(vec![format!("{harness}: no closing brace")]);
+            };
+            body
         };
         let mut run: Vec<&str> = before
             .lines()
@@ -622,72 +675,116 @@ mod tests {
         }
     }
 
-    /// Holds each lane's harness in `crates/tod-core/src/proofs.rs`, read as text, to its lane and ledger
-    /// rows: the cover count, the unwind setting of the first run line that is exactly `#[kani::unwind(<n>)]`,
-    /// the number of assumptions, each row's quoted message at a line end once in the body, and each row's
-    /// fixed statement block once. The test matches text: a fixed block inside a block comment in a live body
-    /// passes it.
+    /// The source oracle of one Kani lane: its harness in `proofs`, read as text by `enrolled_harness`, held to
+    /// the lane and to its ledger rows, each row's text bounded to the row. It checks the cover count, the
+    /// unwind setting of the first run line that starts `#[kani::unwind(` (the raw text between that prefix and
+    /// a final `)]`), the number of assumptions, each row's mutant message as a text match of the quoted message
+    /// followed by a line feed, once in the body, and each row's fixed statement block once, line by line with
+    /// the lines trimmed.
+    fn harness_text_cause(proofs: &str, ledger: &str, lane: &Lane) -> Result<(), String> {
+        let Tool::Kani {
+            harness, covers, ..
+        } = lane.tool
+        else {
+            return Ok(());
+        };
+        let (run, body) = enrolled_harness(proofs, harness).map_err(|r| r.join("; "))?;
+        if body.matches("kani::cover!(").count() != covers as usize {
+            return Err(format!("{harness}: the cover count"));
+        }
+        let unwind = run
+            .iter()
+            .find_map(|line| line.strip_prefix("#[kani::unwind(")?.strip_suffix(")]"));
+        let loops = unwind.map_or("no loop".to_string(), |n| format!("unwind {n}"));
+        let assumptions = match body.matches("kani::assume(").count() {
+            0 => "no assumption".to_string(),
+            n => format!("{n} assumptions"),
+        };
+        let stated = format!(", {loops}, {assumptions}");
+        if lane.bounds.matches(&stated).count() != 1
+            || lane.bounds.matches("unwind ").count() != unwind.iter().len()
+            || lane.bounds.matches("assumption").count() != 1
+        {
+            return Err(format!("{harness}: the bounds text {stated}"));
+        }
+        let held: Vec<&str> = body.lines().map(str::trim).collect();
+        for id in lane.rows {
+            let row = ledger_row(ledger, id).ok_or_else(|| format!("{id}: no row"))?;
+            let field = |key: &str| {
+                row.split_once(&format!("\n   \"{key}\": {{"))
+                    .map(|(_, rest)| rest)
+            };
+            let mutant = field("mutant").ok_or_else(|| format!("{id}: no mutant"))?;
+            let expect = mutant
+                .split_once("\"expect\": \"")
+                .ok_or_else(|| format!("{id}: no expect"))?;
+            let message = format!("\"{}\"\n", expect.1.split('"').next().unwrap());
+            if body.matches(&message).count() != 1 {
+                return Err(format!("{id}: the message in {harness}"));
+            }
+            let statement = field("statement").ok_or_else(|| format!("{id}: no statement"))?;
+            let text = statement
+                .split_once("\"text\": \"")
+                .ok_or_else(|| format!("{id}: no text"))?;
+            let (mut json, mut block) = (text.1.chars(), String::new());
+            loop {
+                match json.next().ok_or_else(|| format!("{id}: an open text"))? {
+                    '"' => break,
+                    '\\' => block.push(match json.next().unwrap_or('\\') {
+                        'n' => '\n',
+                        escaped => escaped,
+                    }),
+                    plain => block.push(plain),
+                }
+            }
+            let fixed: Vec<&str> = block.lines().map(str::trim).collect();
+            let places = held.windows(fixed.len()).filter(|lines| *lines == fixed);
+            if places.count() != 1 {
+                return Err(format!("{id}: the fixed block in {harness}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The source oracle holds at the head, and a ledger whose identity row lacks its statement and its mutant
+    /// fails it on that row, where a reader of the ledger's tail would read the state row's text.
     #[test]
     fn each_lanes_harness_text_holds_its_covers_unwind_assumptions_messages_and_fixed_blocks() {
         let proofs = include_str!("../../tod-core/src/proofs.rs");
         let ledger = include_str!("../../../verification/ledger.json");
         for lane in LANES {
-            let Tool::Kani {
-                harness, covers, ..
-            } = lane.tool
-            else {
-                continue;
-            };
-            let (run, body) = enrolled_harness(proofs, harness).unwrap();
             assert_eq!(
-                body.matches("kani::cover!(").count(),
-                covers as usize,
-                "{harness}"
+                harness_text_cause(proofs, ledger, lane),
+                Ok(()),
+                "{}",
+                lane.name
             );
-            let unwind = run
-                .iter()
-                .find_map(|line| line.strip_prefix("#[kani::unwind(")?.strip_suffix(")]"));
-            let loops = unwind.map_or("no loop".to_string(), |n| format!("unwind {n}"));
-            let assumptions = match body.matches("kani::assume(").count() {
-                0 => "no assumption".to_string(),
-                n => format!("{n} assumptions"),
-            };
-            let stated = format!(", {loops}, {assumptions}");
-            assert_eq!(lane.bounds.matches(&stated).count(), 1, "{harness}");
-            assert_eq!(lane.bounds.matches("unwind ").count(), unwind.iter().len());
-            assert_eq!(lane.bounds.matches("assumption").count(), 1, "{harness}");
-            let held: Vec<&str> = body.lines().map(str::trim).collect();
-            for id in lane.rows {
-                let row = ledger
-                    .split_once(&format!("\n   \"id\": \"{id}\""))
-                    .unwrap()
-                    .1;
-                let mutant = row.split_once("\"mutant\"").unwrap().1;
-                let expect = mutant.split_once("\"expect\": \"").unwrap().1;
-                let message = format!("\"{}\"\n", expect.split('"').next().unwrap());
-                assert_eq!(body.matches(&message).count(), 1, "{id} in {harness}");
-                let statement = row.split_once("\"statement\": {").unwrap().1;
-                let mut json = statement.split_once("\"text\": \"").unwrap().1.chars();
-                let mut block = String::new();
-                loop {
-                    match json.next().expect("the statement's text ends with a quote") {
-                        '"' => break,
-                        '\\' => block.push(match json.next().unwrap() {
-                            'n' => '\n',
-                            escaped => escaped,
-                        }),
-                        plain => block.push(plain),
-                    }
-                }
-                let fixed: Vec<&str> = block.lines().map(str::trim).collect();
-                let places = held.windows(fixed.len()).filter(|lines| *lines == fixed);
-                assert_eq!(places.count(), 1, "the fixed block of {id} in {harness}");
+        }
+        let identity = ledger_row(ledger, "i2-operation-identity").unwrap();
+        let mut cut = String::new();
+        let mut skipping = false;
+        for line in identity.split_inclusive('\n') {
+            if line.starts_with("   \"statement\": {") || line.starts_with("   \"mutant\": {") {
+                skipping = true;
+            } else if !skipping {
+                cut.push_str(line);
+            }
+            if skipping && (line == "   },\n" || line == "   }\n") {
+                skipping = false;
             }
         }
+        assert!(
+            !cut.contains("\"statement\"") && !cut.contains("\"mutant\""),
+            "{cut}"
+        );
+        let lacking = ledger.replacen(identity, &cut, 1);
+        let kani_i2 = LANES.iter().find(|l| l.name == "kani-i2").unwrap();
+        let cause = harness_text_cause(proofs, &lacking, kani_i2);
+        assert_eq!(cause, Err("i2-operation-identity: no mutant".to_string()));
     }
 
     #[test]
-    fn the_helper_refuses_three_texts_of_a_moved_or_commented_proof_attribute() {
+    fn the_helper_refuses_each_text_that_hides_or_doubles_a_proof_line() {
         let proofs = include_str!("../../tod-core/src/proofs.rs");
         let proof = concat!("#[kani", "::proof]");
         for lane in LANES {
@@ -702,12 +799,28 @@ mod tests {
             let appended = format!("{above}{below}{start}{after}\n{shadow}\n");
             let directly_above = format!("{above}\n{shadow}{below}{start}{after}");
             let commented = format!("{above}\n/*\n{proof}\n*/{below}{start}{after}");
+            let doubled = format!("{above}\n{proof}\n{proof}{below}{start}{after}");
+            let forbidden = format!("{above}\n{proof}\n#[should_panic]{below}{start}{after}");
+            let configured = format!("{above}\n{proof}\n#[cfg(any())]{below}{start}{after}");
+            let two_headers = format!("{before}{start}{after}\n{start}}}\n");
+            let named = format!("{before}{start}{after}\n// {harness}\n");
             let none = format!("{harness}: 0 proof attributes");
             let twice = format!("{harness}: the name 2 times");
             for (text, refusals) in [
                 (appended, vec![none.clone(), twice.clone()]),
-                (directly_above, vec![none.clone(), twice]),
+                (directly_above, vec![none.clone(), twice.clone()]),
                 (commented, vec![none]),
+                (doubled, vec![format!("{harness}: 2 proof attributes")]),
+                (
+                    forbidden,
+                    vec![format!("{harness}: the attribute #[should_panic]")],
+                ),
+                (
+                    configured,
+                    vec![format!("{harness}: the attribute #[cfg(any())]")],
+                ),
+                (two_headers, vec![format!("{harness}: 2 headers")]),
+                (named, vec![twice]),
             ] {
                 assert_eq!(
                     enrolled_harness(&text, harness).err(),
@@ -716,6 +829,17 @@ mod tests {
                 );
             }
         }
+        let empty = format!("{proof}\nfn h() {{\n}}\nfn later() {{\n    work();\n}}\n");
+        assert_eq!(enrolled_harness(&empty, "h").unwrap().1, "");
+        let open = format!("{proof}\nfn h() {{\n    work();");
+        assert_eq!(
+            enrolled_harness(&open, "h").err(),
+            Some(vec!["h: no closing brace".to_string()])
+        );
+        let unwound =
+            format!("{proof}\n#[kani::unwind(3)] #[cfg(any())]\nfn h() {{\n    work();\n}}\n");
+        let (run, _) = enrolled_harness(&unwound, "h").unwrap();
+        assert_eq!(run[1], "#[kani::unwind(3)] #[cfg(any())]");
     }
 
     #[test]
@@ -765,13 +889,16 @@ mod tests {
 
     #[test]
     fn no_file_of_the_runner_or_under_verification_holds_the_proof_attributes_text() {
+        /// Each regular file under `dir`, by each entry's own file type: a plain directory is entered, a link
+        /// is neither entered nor read.
         fn files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    files(&path, found);
-                } else {
-                    found.push(path);
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    files(&entry.path(), found);
+                } else if kind.is_file() {
+                    found.push(entry.path());
                 }
             }
         }
@@ -831,13 +958,16 @@ mod tests {
     }
 
     /// The stand-in's log exposes an early `cargo` probe even when the verdict stays the same. The child
-    /// process isolates the stand-in's `PATH` from other tests.
+    /// process isolates the stand-in's `PATH` from other tests, and the stand-in stands beside the test binary
+    /// in the target tree, where the build's own outputs stand.
     #[cfg(unix)]
     #[test]
     fn rules_1_and_2_start_no_cargo_process() {
         use std::os::unix::fs::PermissionsExt;
         let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("formal-rules-{}-{nanos}", std::process::id()));
+        let beside = std::env::current_exe().unwrap();
+        let name = format!("formal-rules-{}-{nanos}", std::process::id());
+        let dir = beside.parent().unwrap().join(name);
         std::fs::create_dir(&dir).unwrap();
         let (stand_in, calls) = (dir.join("cargo"), dir.join("calls"));
         let script = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$STAND_CALLS\"\n";

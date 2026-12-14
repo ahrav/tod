@@ -80,8 +80,11 @@ const SS_HEADER: &str = "State Recv-Q Send-Q Local Address:Port Peer Address:Por
 /// The pinned distribution's launcher under the stand's Quint home.
 const LAUNCHER: &str = "home/apalache-dist-0.63.0/apalache/bin/apalache-mc";
 
+/// The workspace's root, canonicalized once for every case of the process.
 fn root() -> PathBuf {
-    fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let root = || fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+    ROOT.get_or_init(root).clone()
 }
 
 /// The plain names a stand makes in its directory: the stand-ins, the link to the root and the logs the
@@ -397,19 +400,19 @@ fn a_run_off_its_pin_behind_a_probe_on_it_is_unrun_and_replays_its_run() {
             "no-banner",
             String::new(),
             (PASS, "", 0),
-            "kani absent".to_string(),
+            "kani absent from the command's standard output".to_string(),
         ),
         (
             "banner-on-stderr",
             String::new(),
             (PASS, PROBE, 0),
-            "kani absent".to_string(),
+            "kani absent from the command's standard output".to_string(),
         ),
         (
             "failed-banner-on-stderr",
             String::new(),
             (FAILED, PROBE, 1),
-            "kani absent".to_string(),
+            "kani absent from the command's standard output".to_string(),
         ),
         (
             "incomplete",
@@ -456,6 +459,18 @@ fn a_binary_built_in_another_checkout_is_refused_before_any_probe() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(stand.calls().is_empty(), "{args:?}");
     }
+    let odd = "/else\"where\n\\x/crates/xtask";
+    let output = stand
+        .bare((PROBE, 0), (PASS, "", 0))
+        .arg("formal")
+        .env("CARGO_MANIFEST_DIR", odd)
+        .output()
+        .unwrap();
+    let escaped = "run in \"/else\\\"where\\n\\\\x/crates/xtask\"\n";
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.ends_with(escaped) && err.lines().count() == 1, "{err}");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stand.calls().is_empty());
     let mut direct = stand.command(("", 1), (PASS, "", 0));
     let output = direct.env_remove("CARGO_MANIFEST_DIR").output().unwrap();
     assert_eq!(
@@ -491,12 +506,24 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
         assert!(output.stdout.is_empty(), "{args:?}");
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         let read_only = fs::File::open(root().join("Cargo.toml")).unwrap();
-        let output = command()
-            .stdout(Stdio::null())
-            .stderr(read_only)
-            .output()
-            .unwrap();
+        let output = command().stderr(read_only).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let full = fs::OpenOptions::new().write(true).open("/dev/full");
+        if let Ok(full) = full {
+            let output = command().stderr(full).output().unwrap();
+            assert_eq!(output.status.code(), Some(2), "{args:?}");
+            assert!(output.stdout.is_empty(), "{args:?}");
+        }
+        let mut child = command()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
     }
 }
 
@@ -589,6 +616,38 @@ fn a_run_of_every_row_probes_ahead_of_each_lanes_own_harness_and_reads_each_lane
     let replay = format!("{PROBE}{short}");
     assert_eq!(String::from_utf8_lossy(&output.stderr), replay);
     assert_eq!(stand.calls(), calls);
+
+    // The first lane fails ahead of three passing lanes, and the second reads UNRUN ahead of two: each run
+    // goes on to its last lane, with its six calls of cargo and the model's three.
+    let stand = Stand::new("all-first-fails");
+    let short = I2_PASS.replace("8 of 8", "7 of 8");
+    let output = stand
+        .bare((PROBE, 0), (PASS, "", 0))
+        .arg("formal")
+        .env("STAND_OUT_I2", &short)
+        .output()
+        .unwrap();
+    let fail = format!("{I2_PREFIX}FAIL covers 7 of 8, pinned 8\n");
+    let lines = format!("{fail}{PREFIX}pass\n{I6_PREFIX}pass\n{MODEL_PREFIX}pass\n");
+    assert_full_run(&output, &lines, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!("{PROBE}{short}")
+    );
+    assert_eq!(stand.calls(), calls);
+    assert_model_calls(&stand);
+    let stand = Stand::new("all-second-unrun");
+    let output = stand
+        .bare((PROBE, 0), ("", "", 0))
+        .arg("formal")
+        .output()
+        .unwrap();
+    let unrun = format!("{PREFIX}UNRUN no complete run, exit 0\n");
+    let lines = format!("{I2_PREFIX}pass\n{unrun}{I6_PREFIX}pass\n{MODEL_PREFIX}pass\n");
+    assert_full_run(&output, &lines, 2);
+    assert_eq!(String::from_utf8_lossy(&output.stderr), PROBE);
+    assert_eq!(stand.calls(), calls);
+    assert_model_calls(&stand);
 
     for (row, prefix, call) in [
         ("i2-operation-identity", I2_PREFIX, I2_CALL),
