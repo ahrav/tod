@@ -2782,6 +2782,84 @@ mod acceptance {
         }
 
         #[test]
+        fn row_keys_list_the_pending_events_of_the_task_alone() {
+            let world = World::new();
+            let rig = &world.rig;
+            let goal = rig.take_in(arrival("membership"));
+            let task = rig.kernel.bind(goal).unwrap().expect("a new task");
+            let bound = |key: &str, status: EventStatus| {
+                let id = rig.take_in(arrival(key));
+                let mut event = rig.event(id);
+                event.task = Some(task);
+                event.status = status;
+                rig.put(Record::Event(event));
+                id
+            };
+            let stays = bound("stays", EventStatus::Pending);
+            let leaves = bound("leaves", EventStatus::Pending);
+            let handled = bound("handled", EventStatus::Handled);
+            let sorted = |ids: &[EventId]| {
+                let mut keys: Vec<Key> = ids.iter().copied().map(Key::Event).collect();
+                keys.sort_unstable();
+                keys
+            };
+            let continued = rig.correlation();
+            let before = [vec![Key::Task(task)], sorted(&[goal, stays, leaves])].concat();
+            let own = vec![Key::Task(task), Key::Wait(continued)];
+            let after = [own, sorted(&[goal, stays])].concat();
+            let cursor = Key::Event(handled);
+            let follows = before[1..].iter().filter(|key| **key > cursor).cloned();
+            let follows: Vec<Key> = follows.collect();
+            let none = Ask::Fixed(RunRequest::RowKeys { after: None });
+            let waits = vec![wait_on(continued, START + LONG)];
+            let step = Committed::new(vec![leaves], waits, vec![], StepEnd::Continue);
+            let asks = vec![
+                none.clone(),
+                behind(&cursor),
+                Ask::Fixed(RunRequest::CommitStep(step)),
+                none,
+                Ask::Fixed(RunRequest::WakeContext),
+            ];
+            let mut hand = world.plain(64);
+            hand.play_with(reader(asks));
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(
+                hand.answered(1),
+                one_page(&before, 0),
+                "the task's key and its pending events, with the handled event left out"
+            );
+            assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(
+                hand.answered(2),
+                one_page(&follows, 0),
+                "behind the handled event's key stand the pending events that follow it"
+            );
+            assert_eq!(turn(hand.did(), RequestKind::CommitStep).refused, None);
+            assert_eq!(hand.answered(3), RunReply::Stepped);
+            for id in [leaves, handled] {
+                assert_eq!(rig.event_status(id), EventStatus::Handled);
+            }
+            assert_eq!(turn(hand.did(), RequestKind::RowKeys).refused, None);
+            assert_eq!(
+                hand.answered(4),
+                one_page(&after, 0),
+                "the event that the run's step handled leaves the page, and the step's wait joins it"
+            );
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let RunReply::WakeContext(context) = hand.answered(5) else {
+                panic!("a small context is replied: {:?}", hand.answered(5));
+            };
+            let pending: Vec<Key> = context
+                .pending_events
+                .iter()
+                .copied()
+                .map(Key::Event)
+                .collect();
+            assert_eq!(pending, after[2..], "the context's pending events");
+        }
+
+        #[test]
         fn fresh_session_finishes_after_a_worker_kill() {
             let seed = tod_seed();
             tool_wait_leg(seed);
