@@ -303,6 +303,18 @@ mod tests {
         roles::guarded(what, move || call(&runner))
     }
 
+    fn with_starts<T: Send + 'static>(
+        runner: &Arc<ChildRunner>,
+        what: &str,
+        made: impl FnOnce(&ChildRunner) -> T + Send + 'static,
+    ) -> (T, u32) {
+        call(runner, what, move |runner| {
+            let before = starts();
+            let made = made(runner);
+            (made, starts() - before)
+        })
+    }
+
     fn asking_run(runner: &Arc<ChildRunner>, id: CorrelationId) -> (Arc<Run>, u32, PipeReader) {
         let (witness, writer) = std::io::pipe().expect("a witness pipe");
         runner.set_launch(roles::asking(&writer, GRACE));
@@ -540,13 +552,8 @@ mod tests {
     fn a_repeated_submit_attempts_no_start() {
         let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
         let id = run_id(1);
-        let submit = |what: &str| {
-            call(&runner, what, move |runner| {
-                let before = starts();
-                let submitted = runner.submit(id, task());
-                (submitted, starts() - before)
-            })
-        };
+        let submit =
+            |what: &str| with_starts(&runner, what, move |runner| runner.submit(id, task()));
         assert_eq!(
             submit("the first submit"),
             (Ok(Submitted::New), 1),
@@ -658,10 +665,15 @@ mod tests {
             );
         };
         for another in others() {
-            let submitted = call(&runner, "a submit for another task", move |runner| {
-                runner.submit(id, another).map(drop)
-            });
+            let (submitted, started) =
+                with_starts(&runner, "a submit for another task", move |runner| {
+                    runner.submit(id, another).map(drop)
+                });
             refused("a submit", submitted);
+            assert_eq!(
+                started, 0,
+                "a submit for another task of a stopped run whose child stands attempts no start"
+            );
             let polled = call(&runner, "a poll for another task", move |runner| {
                 runner.poll(id, another).map(drop)
             });
@@ -773,10 +785,14 @@ mod tests {
                     ("a stop", Box::new(move |runner| runner.stop(id, another))),
                 ];
                 for (what, made) in calls {
-                    let made = call(&runner, what, made);
+                    let (made, started) = with_starts(&runner, what, made);
                     assert!(
                         matches!(&made, Err(error) if error.kind() == PortErrorKind::Refused),
                         "{what} for another task of {state} is Refused: {made:?}"
+                    );
+                    assert_eq!(
+                        started, 0,
+                        "{what} for another task of {state} attempts no start"
                     );
                     assert_eq!(
                         run.trace().len(),
