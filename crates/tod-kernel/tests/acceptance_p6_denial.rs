@@ -646,56 +646,65 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     let id = row.intend(&lease, &asked);
     let (own, root) = (row.chain[0], row.chain[row.chain.len() - 1]);
     let ancestor = row.chain[row.ancestor(stream)];
-    let pause = |scope| row.change_scope(scope, |held| held.paused_at = Some(row.rig.at()));
-    let resume = |scope| row.change_scope(scope, |held| held.paused_at = None);
-    let paused = |scope| Some(Denial::Paused { scope });
+    let pause = |scope| row.change_scope(scope, |record| record.paused_at = Some(row.rig.at()));
+    let resume = |scope| row.change_scope(scope, |record| record.paused_at = None);
+    let pause_of = |scope| Some(Denial::Paused { scope });
     let lacking = Denial::Publish {
         scope: own,
         allowed: vec![asked.clone()],
     };
-    for scope in [own, ancestor, ScopeId::STORE] {
-        pause(scope);
-        row.assert_denied(&lease, id);
-        let rule = "a pause time names its scope for every destination";
-        row.assert_read(rule, lease.task, &asked, paused(scope));
-        row.assert_read(rule, lease.task, &never, paused(scope));
-        resume(scope);
-        let rule = "the resume restores the answers of the unpaused chain";
-        row.assert_read(rule, lease.task, &asked, None);
-        row.assert_read(rule, lease.task, &never, Some(lacking.clone()));
-    }
-
-    let start = row.store.gets().len();
-    let rule = "one read gets the task, the store's scope and each chain scope, then each again";
-    row.assert_read(rule, lease.task, &asked, None);
-    let keys = row.store.gets().split_off(start);
+    let assert_gets = |rule: &str, task: TaskId, answer: Option<Denial>, want: &[Key]| {
+        let start = row.store.gets().len();
+        row.assert_read(rule, task, &asked, answer);
+        let (keys, at, count) = (row.store.gets().split_off(start), row.at(), want.len());
+        let seen = format!("{count} gets: the reading handle's gets were {keys:?}");
+        assert_eq!(keys, want, "{at}: {rule}: {seen}");
+    };
     let chain = row.chain.iter().map(|&scope| Key::Scope(scope));
     let pass: Vec<Key> = [Key::Task(lease.task), Key::Scope(ScopeId::STORE)]
         .into_iter()
         .chain(chain)
         .collect();
-    let want = [pass.clone(), pass].concat();
-    let count = want.len();
-    assert_eq!(
-        keys,
-        want,
-        "{}: {rule}: {count} gets: the reading handle's gets were {keys:?}",
-        row.at()
-    );
+    let twice = [pass.clone(), pass].concat();
+    let placement = |scope| {
+        pause(scope);
+        row.assert_denied(&lease, id);
+        let rule = "a pause time names its scope for every destination";
+        row.assert_read(rule, lease.task, &asked, pause_of(scope));
+        row.assert_read(rule, lease.task, &never, pause_of(scope));
+        resume(scope);
+        let rule = "the resume restores the answers of the unpaused chain";
+        row.assert_read(rule, lease.task, &asked, None);
+        row.assert_read(rule, lease.task, &never, Some(lacking.clone()));
+    };
+    placement(own);
+    placement(ancestor);
+    let rule = "with the store's row absent, one read gets the task, the store's scope and each chain scope, \
+                then each again";
+    assert_gets(rule, lease.task, None, &twice);
+    placement(ScopeId::STORE);
+    let rule = "with the store's row stored, one read gets the task, the store's scope and each chain scope, \
+                then each again";
+    assert_gets(rule, lease.task, None, &twice);
 
     pause(ancestor);
     pause(own);
     let rule = "the first paused scope from the task's own";
-    row.assert_read(rule, lease.task, &asked, paused(own));
+    row.assert_read(rule, lease.task, &asked, pause_of(own));
     pause(ScopeId::STORE);
     let rule = "the store's pause ahead of the chain's";
-    row.assert_read(rule, lease.task, &asked, paused(ScopeId::STORE));
+    row.assert_read(rule, lease.task, &asked, pause_of(ScopeId::STORE));
     let held = row.plant((true, true));
-    let rule = "both facts hold every send, ahead of every pause";
-    row.assert_read(rule, held, &asked, Some(Denial::Hold));
+    let rule = "both facts hold every send, ahead of every pause, by the task row's two gets";
+    assert_gets(
+        rule,
+        held,
+        Some(Denial::Hold),
+        &[Key::Task(held), Key::Task(held)],
+    );
     row.change_scope(root, |scope| scope.parent = Some(ScopeId::STORE));
     let rule = "the store's pause on a root whose parent is the store's scope";
-    row.assert_read(rule, lease.task, &never, paused(ScopeId::STORE));
+    row.assert_read(rule, lease.task, &never, pause_of(ScopeId::STORE));
     resume(ScopeId::STORE);
     row.assert_denied(&lease, id);
     let rule =
@@ -708,6 +717,10 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     let rule = "the store's row in another shape";
     row.assert_answer(rule, lease.task, &asked, Err(KernelError::Unavailable));
     row.assert_read(rule, held, &asked, Some(Denial::Hold));
+    pause(ScopeId::STORE);
+    let rule = "the store's row in another shape, ahead of its pause time";
+    row.assert_answer(rule, lease.task, &asked, Err(KernelError::Unavailable));
+    resume(ScopeId::STORE);
 
     row.change_scope(ScopeId::STORE, |scope| scope.authority = Authority::empty());
     row.change_scope(root, |scope| scope.parent = None);

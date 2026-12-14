@@ -73,14 +73,13 @@ at the store's key whose fields other than `created_at` and `paused_at` differ f
   and after. Where the store is paused the pass still walks the chain, as the mark does.
 - **The fourth cause of `Denial::Chain`.** Beside an absent or ill-formed scope and a walk that meets a scope
   twice, a walk that reaches the store's own id `ScopeId::STORE` resolves no chain: since ticket 70 `scope_chain`
-  stops at that id before it loads the row. The doc of `Denial::Chain` names the four causes. The
-  comment check of the builders refused five wordings of that clause; the lead ruled that the doc of the read and
-  this entry carry the cause, and a sixth wording, which follows the doc of `scope_chain`, then passed the check,
-  so the doc of the variant carries it as well.
-- **The rows an answer stands on.** The doc of `publish_denial` states the order and what `Ok(None)` means. The
-  sentence on the rows an answer stands on is the one of step 9 above. The comment check refused five wordings of
-  it, so it stands here alone, and the clause of the earlier doc that named the task row and the walk's scope rows
-  alone, which leaves out the store's scope, left the doc by a deletion with the sentence that held it.
+  stops at that id before it loads the row. The doc of `Denial::Chain` names the four causes.
+- **What the doc of the read leaves to this entry.** The doc of `publish_denial` states the order and what
+  `Ok(None)` means. The rows an answer stands on, the `Unavailable` answer for a row at the store's key in another
+  shape and the `Contended` answer after the attempt bound are those of steps 3 and 9 above.
+- **One judgment of the pause.** The read finds the paused scope over the same rows from which `judged_chain`
+  computes the flag `paused` that `bind` and the mark take, and in a debug build an assertion checks on every pass
+  that the two agree, so the read and the mark judge one pause.
 - **What stays.** `dispatch`, `bind` and every other verb answer as before, and the ledger module is unchanged.
   `KernelError` and `DenialKind` keep their variants. `Denial::Hold`, `Denial::Publish` and `Denial::Chain` keep
   their shapes and, for a task under no pause whose store's row is absent or in the store's own shape, their

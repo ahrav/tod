@@ -419,6 +419,7 @@ impl Kernel {
                     .chain(judged.chain.iter().flatten())
                     .find(|(scope, _)| scope.paused_at.is_some())
                     .map(|(scope, _)| scope.id);
+                debug_assert_eq!(paused.is_some(), judged.paused);
                 match (paused, judged.chain) {
                     (Some(scope), _) => Some(Denial::Paused { scope }),
                     (None, None) => Some(Denial::Chain),
