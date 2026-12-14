@@ -1,14 +1,15 @@
 use std::fmt;
 
 use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::records::Timestamp;
 
 /// `create` and `open` report spool errors through `OpenError`.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenError {
-    /// `create` received a `now` of 0, or of 2^43 milliseconds or more.
+    /// `create` or `replacement` received a `now` of 0, or of 2^43 milliseconds or more.
     NowOutOfRange,
-    /// `create` received a path that exists.
+    /// `create` or `replacement` received a path that exists.
     PathExists,
     /// `open` found no directory at the path, or no regular file `spool.db` inside it.
     NoSpoolFile,
@@ -22,6 +23,9 @@ pub enum OpenError {
     /// database" error. `code` is the engine's extended result code, the operating system's error number, or 0
     /// where the failure carries neither.
     Failed { step: &'static str, code: i32 },
+    /// `replacement` received a `now` less than 2 milliseconds after `earlier`, the creation time of the spool
+    /// whose handle made the call.
+    NowNotLater { earlier: Timestamp },
 }
 
 impl OpenError {
@@ -61,6 +65,11 @@ impl fmt::Display for OpenError {
                 "the spool file's layout {found} differs from this binary's layout {known}"
             ),
             Self::Failed { step, code } => write!(f, "{step} failed with code {code}"),
+            Self::NowNotLater { earlier } => write!(
+                f,
+                "the creation time is less than 2 milliseconds after the earlier spool's creation time of {} milliseconds",
+                earlier.as_millis()
+            ),
         }
     }
 }
