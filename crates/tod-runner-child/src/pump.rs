@@ -251,10 +251,6 @@ impl Run {
         self.changed.notify_all();
     }
 
-    /// `finish` makes one end attempt, or returns with the attempt at work. The first attempt waits out `grace`
-    /// and a later one waits for none; each ends by its deadline, `reap_bound` behind the grace's end, and sends the
-    /// kill only where no attempt sent one. A killed child that stands at the deadline goes to the reaper thread,
-    /// and the call returns `Unavailable`. A refused kill or status wait leaves the child with the run.
     pub(crate) fn finish(
         self: &Arc<Self>,
         grace: Duration,
