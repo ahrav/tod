@@ -58,9 +58,10 @@ lands behind a lost lease reaches its wait only through a host's offer to `settl
 stale look settled it at once. A wait still `Open` becomes eligible for `next_work` at its deadline: a poll that
 lists it offers the first eligible completion in the first page of the id's pending events, which need not be
 the one the refused look found, or a timeout where no eligible completion stands in that page. The deadline
-itself changes no row, and a host applies the offer. A wait another writer settled, by a cancel or a timeout,
-is never listed, and a completion still `Pending` beside it reaches it only when a host offers its id to
-`settle_wait`. A successor that repeats the registration finds the wait stored and takes no look,
+itself changes no row, and a host applies the offer. A wait settled before `next_work` reads the due index is
+absent from that read. If another writer settles it after the index read, the poll can still return an offer;
+`settle_wait` checks the wait again. A completion still `Pending` beside a settled wait reaches it when a host
+offers its id to `settle_wait`. A successor that repeats the registration finds the wait stored and takes no look,
 since a registration that finds its wait stored takes none.
 
 **Nothing becomes unreachable.** A look whose commit the fence refuses writes nothing, and so does a look whose

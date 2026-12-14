@@ -78,7 +78,8 @@ impl Kernel {
     /// further look for its completion after the commit.
     /// Each commit of that look requires the fencing token of `lease`.
     /// The store refuses the look's commits after the lease is lost.
-    /// `commit_step` returns `Ok(())` when the step's own commit applies, even if the look's read or commit fails.
+    /// Once the store acknowledges the step's own commit, `commit_step` returns `Ok(())` even if a recheck fails.
+    /// If the store returns `Unavailable` for the step's commit, `commit_step` skips the rechecks and returns that error even if the commit applied.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         let planned = self.attempt(|| self.plan_step(lease, &step));
         let opened = self.size_under(lease, planned)?;
