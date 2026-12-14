@@ -1228,6 +1228,8 @@ mod acceptance {
                     assert_eq!(world.operation(operation), before);
                     assert!(calls.is_empty(), "no lookup: {calls:?}");
                     assert_eq!(tried, [], "the denied call tries no commit");
+                    let rule = "a denial behind the recheck attempts no commit";
+                    assert_eq!(world.store.commit_attempts().len(), attempts, "{rule}");
                 }
             }
 

@@ -2269,6 +2269,10 @@ mod mix {
         }
 
         impl RecordStore for Watched {
+            fn max_version(&self) -> u64 {
+                self.records.max_version()
+            }
+
             fn now(&self) -> Result<Timestamp, PortError> {
                 let nth = self.log(Call::Now);
                 if self.refuse == Refuse::Now(nth) {

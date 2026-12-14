@@ -1,9 +1,14 @@
-//! `raise_alerts` records one note for each observed onset of stale intake or old work.
+//! `raise_alerts` records one note for each observed onset of stale intake or old work, and `Kernel::status`
+//! reads the fleet's states and standing alerts and writes nothing.
 
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{Alert, Key, Note, NoteId, SourceCursor, SourceId, Timestamp};
 
 use crate::{Kernel, KernelError, Plan, unavailable};
+
+mod status;
+
+pub use status::{FleetStatus, SourceState, SourceStatus, StandingAlert};
 
 /// The onsets of a cursor's two alert conditions at one reading of the store's clock, `None` for a condition
 /// that does not hold.
