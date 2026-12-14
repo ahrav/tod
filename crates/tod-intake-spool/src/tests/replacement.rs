@@ -40,6 +40,17 @@ fn stored_bytes(dir: &Path) -> [Vec<u8>; 2] {
     ["", "-wal"].map(|suffix| std::fs::read(sidecar(&file, suffix)).expect("read the spool's file"))
 }
 
+/// `reopened` expects `live` to be the only handle on the spool at `dir`. `open` reads the stored base. For a
+/// source with no appends, `acked` returns the spool's base.
+fn reopened(dir: &Path, live: IntakeSpool, millis: u64) -> IntakeSpool {
+    let (unfed, base) = (source("unfed"), Ok(at(millis << 20)));
+    assert_eq!(live.acked(&unfed), base, "the live handle's base");
+    drop(live);
+    let again = IntakeSpool::open(dir).expect("the spool opens again");
+    assert_eq!(again.acked(&unfed), base, "the base the spool stored");
+    again
+}
+
 #[test]
 fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path() {
     let mut case = case("replacement-floor");
@@ -70,8 +81,9 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
             assert!(absent(&lost), "no entry for the absent parent");
         }
     }
+    let next_dir = case.spool("next");
     let next = old
-        .replacement(&case.spool("next"), Timestamp::from_millis(NOW + 2))
+        .replacement(&next_dir, Timestamp::from_millis(NOW + 2))
         .expect("two milliseconds later passes");
     let first = next.append(&name, &arrival("b")).expect("append");
     assert_eq!(
@@ -79,6 +91,8 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
         at(((NOW + 2) << 20) + 1),
         "above the old spool's ceiling"
     );
+    let next = reopened(&next_dir, next, NOW + 2);
+    assert_eq!(next.last(&name), Ok(first), "the position after a reopen");
     let taken = next.replacement(&dir, Timestamp::from_millis(NOW + 4));
     assert_eq!(
         taken.err(),
@@ -93,11 +107,14 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
     );
     let kept = old.read(&name, at(BASE), 4).expect("read the old spool");
     assert_eq!(kept.arrivals(), [arrival("a")], "the old delivery stands");
+    let later_dir = case.spool("later");
     let later = next
-        .replacement(&case.spool("later"), Timestamp::from_millis(NOW + 6))
+        .replacement(&later_dir, Timestamp::from_millis(NOW + 6))
         .expect("a time above the floor passes");
     let third = later.append(&name, &arrival("c")).expect("append");
     assert_eq!(third, at(((NOW + 6) << 20) + 1), "the requested time");
+    let later = reopened(&later_dir, later, NOW + 6);
+    assert_eq!(later.last(&name), Ok(third), "the position after a reopen");
     other(&dir, Duration::ZERO)
         .execute("UPDATE base SET position = position + (4 << 20)", [])
         .expect("move the stored base four milliseconds later");
@@ -108,9 +125,11 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
         "the floor is the base the handle holds"
     );
     assert!(absent(&free), "no entry at the free path");
+    let held_dir = case.spool("held");
     let held = old
-        .replacement(&case.spool("held"), Timestamp::from_millis(NOW + 2))
+        .replacement(&held_dir, Timestamp::from_millis(NOW + 2))
         .expect("two milliseconds after the handle's base passes");
+    let held = reopened(&held_dir, held, NOW + 2);
     drop((old, next, later, held));
     case.remove();
 }
@@ -136,8 +155,9 @@ fn a_source_at_its_last_position_is_served_by_the_replacement() {
         Ok(at(CEILING - 3)),
         "the three deliveries are unacknowledged"
     );
+    let next_dir = case.spool("next");
     let next = old
-        .replacement(&case.spool("next"), Timestamp::from_millis(NOW + 2))
+        .replacement(&next_dir, Timestamp::from_millis(NOW + 2))
         .expect("the first time the call admits");
     let poll = next
         .read(&name, at(CEILING - 3), 4)
@@ -207,6 +227,11 @@ fn a_source_at_its_last_position_is_served_by_the_replacement() {
     let batch = next.read(&name, cursor, 4).expect("read the replacement");
     assert_eq!(batch.arrivals(), [kept], "the kept arrival alone");
     assert_eq!(batch.position(), first);
+    let next = reopened(&next_dir, next, NOW + 2);
+    let again = next
+        .read(&name, cursor, 4)
+        .expect("read the reopened replacement");
+    assert_eq!(again, batch, "the same batch after a reopen");
     drop((old, next));
     case.remove();
 }
@@ -301,8 +326,9 @@ fn the_reading_gives_a_sources_distance_at_the_start_near_the_end_and_at_the_end
     assert!(absent(&free), "no entry at the free path");
     let third = IntakeSpool::create(&case.spool("third"), Timestamp::from_millis((1 << 43) - 3))
         .expect("create in the third-last millisecond");
+    let last_dir = case.spool("last");
     let last = third
-        .replacement(&case.spool("last"), Timestamp::from_millis((1 << 43) - 1))
+        .replacement(&last_dir, Timestamp::from_millis((1 << 43) - 1))
         .expect("the last spool that has a replacement");
     let first = last.append(&fresh, &arrival("e")).expect("append");
     assert_eq!(
@@ -310,6 +336,8 @@ fn the_reading_gives_a_sources_distance_at_the_start_near_the_end_and_at_the_end
         at((((1 << 43) - 1) << 20) + 1),
         "the last millisecond's base"
     );
+    let last = reopened(&last_dir, last, (1 << 43) - 1);
+    assert_eq!(last.last(&fresh), Ok(first), "the position after a reopen");
     drop((handle, peer, late, second, third, last));
     case.remove();
 }
@@ -351,11 +379,14 @@ fn a_failed_handle_answers_the_reading_as_last_does_and_makes_the_replacement() 
         );
         assert!(absent(&free), "no entry at the free path");
     }
+    let next_dir = case.spool("next");
     let next = old
-        .replacement(&case.spool("next"), Timestamp::from_millis(NOW + 2))
+        .replacement(&next_dir, Timestamp::from_millis(NOW + 2))
         .expect("the failed handle makes the replacement");
     let first = next.append(&fresh, &arrival("a")).expect("append");
     assert_eq!(first, at(((NOW + 2) << 20) + 1), "above the old ceiling");
+    let next = reopened(&next_dir, next, NOW + 2);
+    assert_eq!(next.last(&fresh), Ok(first), "the position after a reopen");
     drop((old, peer, next));
     case.remove();
 }
