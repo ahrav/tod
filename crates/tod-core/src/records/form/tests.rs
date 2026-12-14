@@ -2083,7 +2083,7 @@ fn one_trailing_byte_is_refused() {
 
 #[test]
 fn every_proper_prefix_is_truncated() {
-    for (kind, body) in every_body() {
+    for (kind, body) in golden_bodies() {
         for len in 0..body.len() {
             assert_eq!(
                 decode(kind, &body[..len]),
