@@ -53,9 +53,10 @@ that holds connection rows and reads no row of the kind, since no kind of that b
 level 1 refuses the store by its `meta` row, as it refuses any store at level 2. `Key` is a stored type: a note's
 `sources` and a trace entry's `cause` and `inputs` hold keys, so the new variant widens what those fields accept, and a
 binary of form level 2 built before the kind reads a note or a trace entry that cites a connection as damage
-(`InvalidValue`). No writer of this change puts such a key in a note or a trace entry. After the end event, a new
-variant of `Key` raises the kinds that hold keys by the panel's answer to the specification's question Q15, and a new
-state of `ConnectionState` raises `Connection`'s level. This entry records no deployment.
+(`InvalidValue`). No writer of this change puts such a key in a note or a trace entry. After the end event, what a new
+variant of `Key` costs the kinds that hold keys is the decision panel's answer to the specification's question Q15.
+This entry decides that a new state of `ConnectionState` after that event raises `Connection`'s level, since the event
+ends clause (c) and a reader would otherwise take the new state's body as damage. This entry records no deployment.
 
 The case `each_label_type_reads_its_39_bytes_and_refuses_every_other_ascii_byte`, which "Each record kind has its own
 stored-form level" pins, gains rows for the three new labels alone. No type that a frozen copy of

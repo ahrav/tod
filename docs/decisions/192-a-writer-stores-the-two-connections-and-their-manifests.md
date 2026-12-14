@@ -43,9 +43,10 @@ for a manifest's put and `Commit(CommitError)` for the commit. It derives `Debug
 Under a process kill, every failure leaves a state from which a repeated call completes, since no error leaves a
 record without its manifest: the commit's `Unavailable` is an unknown outcome on a durable store, with every record of
 the call stored or none, and a conflict with a peer's commit leaves no record of the call standing. The repeat runs on
-new handles: each on-disk adapter quarantines a handle at its first fault and refuses every later commit or put on
-it, and the in-memory store's kill refuses every later commit of the killed handle. After an `Error::Blob` or an
-`Error::Commit` from the on-disk pair, the caller first meets the duty that `crates/tod-blob-fs/src/lib.rs` states
+new handles: each on-disk adapter quarantines a handle at its first fault, in the sense each crate's docs give the
+word (a busy start, a conflict and an invalid transaction quarantine nothing), and refuses every later commit or put
+on it, and the in-memory store's kill refuses every later commit of the killed handle. After an `Error::Blob` from the
+on-disk pair, the caller first meets the duty that `crates/tod-blob-fs/src/lib.rs` states
 after a failed sync: it puts nothing more under that root as it stands and copies the store before it commits a
 record that names a payload put after the failure, since a repeat's later `Ok` shows no sync of a manifest that a
 failed sync left in doubt. An in-doubt commit can land late, between a repeated call's read and its commit; that
@@ -70,9 +71,9 @@ its half: `a_kill_leaves_a_payload_whole_or_absent` of `crates/tod-blob-fs/tests
 No case observes a power loss, and no case makes a blob put, a `get` or the clock fail: that no error leaves a record
 without its manifest rests, for `Error::Blob`, on the code's order alone. The in-memory clock stands still through a
 call, so the one clock read of a call is observed on disk alone, where both records of a call hold one time, and only
-where the system clock moves between two reads. The SQLite store offers no commit count and the package's stores take the system clock, so on
-disk the case asserts the answers 2 and 0, the names and bytes of the store files across the repeat, and each field
-of each record but `created_at`.
+where the system clock moves between two reads. The SQLite store offers no commit count and the package's stores
+take the system clock, so on disk the case asserts the answers 2 and 0, the names and bytes of the store files across
+the repeat, each field of each record but `created_at`, and that both records hold one `created_at`.
 
 ## Who calls it
 
