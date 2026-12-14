@@ -2776,9 +2776,9 @@ mod owner_controls {
         };
         let kind = kind_of(&mut stream, "notice");
         let request = |bytes: &[u8]| EffectRequest::new(kind.clone(), owner(), bytes.to_vec());
-        let stepped = |bytes: &[u8]| {
+        let stepped = |lease: &Lease, bytes: &[u8]| {
             let step = Step::new(vec![], vec![], vec![request(bytes)], StepEnd::Continue);
-            kernel.commit_step(&lease, step)
+            kernel.commit_step(lease, step)
         };
         let unavailable = KernelError::Unavailable;
         eprintln!(
@@ -2799,7 +2799,7 @@ mod owner_controls {
             store.records(),
             &rig.destination,
             unavailable.clone(),
-            || stepped(&body),
+            || stepped(&lease, &body),
         );
         let rule = "a refused intent puts no payload";
         let puts = counted.puts_since(puts_from);
@@ -2822,21 +2822,31 @@ mod owner_controls {
             [(tracked, raw)],
             "{rule}: the tracker's intent alone"
         );
+        // The test uses a fixture-put task to exercise owner requests with a readable foreign scope row.
+        let (clean, clean_lease) = planted(&rig, &mut stream, rig.scope);
+        let rule =
+            "a fixture-put task of the scope's own compartment stands where the bound task stands";
+        let placed = (clean.scope, clean.compartment);
+        assert_eq!(placed, bound, "{rule}: {clean:?}");
         let readable = |row: &str, bytes: &[u8]| {
+            let rule = "the fixture-put task and its scope row hold two compartments";
+            let across = scope_row(&rig, rig.scope).compartment;
+            assert_eq!((clean.compartment, across), (own, foreign), "{rule}: {row}");
             let unread = scope_row(&rig, rig.scope).authority;
             amend_scope(&rig, rig.scope, |scope| {
                 scope.authority = unread.clone().with_read(foreign);
             });
             let rule = "the chain's read set holds the compartment of the task's scope row";
-            let read = kernel.read(task.id, &Key::Scope(rig.scope));
+            let read = kernel.read(clean.id, &Key::Scope(rig.scope));
             let shown = matches!(read, Ok(Record::Scope(_)));
             assert!(shown, "{rule}: {row}, the read gave {read:?}");
             eprintln!(
                 "rule: an intent to owner of a task outside its scope row's compartment stores nothing \
-                 (F1); row: {row}, the task in {own:?}, its scope row in {foreign:?}, which the chain reads"
+                 (F1); row: {row}, a fixture-put task in {own:?}, its scope row in {foreign:?}, which the \
+                 chain reads"
             );
             let puts_from = locked(&counted.puts).len();
-            let ask = || kernel.request_effect(&lease, request(bytes));
+            let ask = || kernel.request_effect(&clean_lease, request(bytes));
             assert_refused(
                 rig.observer(),
                 store.records(),
@@ -2849,7 +2859,7 @@ mod owner_controls {
                 store.records(),
                 &rig.destination,
                 KernelError::Unavailable,
-                || stepped(bytes),
+                || stepped(&clean_lease, bytes),
             );
             let rule = "an intent refused for its two compartment fields puts no payload";
             let puts = counted.puts_since(puts_from);
@@ -2895,6 +2905,18 @@ mod owner_controls {
             assert_eq!(read, Ok(kept), "{rule}: the tracker's row, read as stored");
         };
         handed("a run is handed an operation to owner with its payload hash left out");
+        let rule =
+            "the fixture-put task stores an owner intent of its own under the same scope row";
+        let clean_id = intent_on(
+            &rig,
+            &kernel,
+            &clean,
+            &clean_lease,
+            kind.clone(),
+            owner(),
+            &body,
+        );
+        assert_ne!(clean_id, id, "{rule}: each task holds its own operation");
         let renamed = name_of(&mut stream, "moved");
         amend_scope(&rig, rig.scope, |scope| {
             (scope.name, scope.compartment) = (renamed.clone(), foreign);
@@ -2918,7 +2940,7 @@ mod owner_controls {
             store.records(),
             &rig.destination,
             unavailable,
-            || stepped(&reworded),
+            || stepped(&lease, &reworded),
         );
         let rule = "a refused replacement puts no payload and keeps the stored hash";
         let puts = counted.puts_since(puts_from);
@@ -2934,7 +2956,12 @@ mod owner_controls {
         let denied = Err(KernelError::Denied(DenialKind::Read));
         assert_eq!(read, denied, "{rule}: the read of the scope row");
         handed(rule);
-        readable(&format!("a replacement of {id:?}"), &reworded);
+        let rule =
+            "the fixture-put task's own operation to owner stands `Intended` at its replacement";
+        let stood = rig.operation(clean_id);
+        let stood = (stood.task, stood.state);
+        assert_eq!(stood, (clean.id, OperationState::Intended), "{rule}");
+        readable(&format!("a replacement of {clean_id:?}"), &reworded);
         grant(&rig, &[rig.scope], &owner());
         let rule = "the stored envelope stays in its task's compartment and sends under the name it was \
                     formed with";
