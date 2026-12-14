@@ -637,6 +637,11 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
             "{id:?} after the recovery verbs"
         );
     }
+    let before = world.state();
+    let denial = kernel.publish_denial(task, &tracker());
+    let hold = held.then_some(tod_core::verbs::Denial::Hold);
+    assert_eq!(denial, Ok(hold), "publish_denial answers the hold alone");
+    assert_eq!(world.state(), before, "publish_denial writes nothing");
     let limit = tod_core::ports::record_store::PageLimit::new(8).unwrap();
     let work = sweep.run("next_work", || kernel.next_work(limit));
     assert_eq!(
@@ -2091,6 +2096,8 @@ mod acceptance {
             );
             assert_eq!(world.facts(held.task), (true, true));
             assert_eq!(kernel.reconcile_task(held.task), Ok(()));
+            settled(reconciled, reconciled_receipt);
+            settled(receipted, receipt);
             settled(swept, swept_receipt);
             assert_eq!(delivers(), sent, "no recovery verb delivers again");
             unmoved("Confirmed", &|| {
