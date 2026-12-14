@@ -76,8 +76,14 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
   two. Where history finds a position's output, it reads that position's fault id before the output joins the
   parts; a fault that stands there (and names the task, the run and the label, `WrongTask` otherwise) makes the
   turn `Contended`, ahead of the quote and the reservation, with nothing written and nothing sent. This costs one
-  key read for each answered position of a turn. The check refuses the pair that stands at admission; a row that
-  lands behind that read is met by the run's next turn.
+  key read for each answered position of a turn. The check refuses the pair that stands at admission. Its write
+  side stands in the terminal commit: the output write checks the position's fault id and late-output id absent
+  beside the next input, the fault write checks the output id and the late-output id absent, and the late write
+  checks the output id and the fault id absent, so a turn writes one terminal entry at most and never the second
+  row of a pair. A conflict on the next input alone sends an answer to the late id. A conflict on a terminal id
+  that a row from outside the turn took behind the request commit is a refused write behind the send: the turn
+  settles by its outcome and returns the refused kind with an empty detail. A row that a later store write puts
+  beside a turn's terminal entry is met by the read check of the run's next turn.
 - **Every return after commit 1 settles once.** A failed put, write or rebuild before the send settles at nothing
   and returns its error, and the input stays where it was written. A failed output or fault write settles by the
   outcome and then returns the write's error. A failed settle returns the outcome with the hold's amount as its

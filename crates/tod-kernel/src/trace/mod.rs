@@ -221,7 +221,7 @@ impl Kernel {
                     .iter()
                     .any(|guard| matches!(guard, Guard::Check(check, _) if check == &key)) =>
             {
-                Ok(Written::Guarded)
+                Ok(Written::Guarded(key))
             }
             Err(error) => Err(commit_refusal(error)),
         }
@@ -282,11 +282,11 @@ pub(crate) fn stored_hash(
 
 /// What a write at a given id did: committed the entry, met the entry's key already taken, or met an entry
 /// it checked for absence standing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Written {
     New,
     Taken,
-    Guarded,
+    Guarded(Key),
     /// The store's fence refused the lease token that `guards` hold.
     Fenced,
 }
@@ -331,8 +331,8 @@ mod tests {
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
         CompartmentId, ContentHash, Cost, DeliveryId, DeliveryKey, Event, EventId, EventKind,
-        EvidenceRef, InstructionVersion, Key, Locator, ModelVersion, PayloadRef, RunId, ScopeId,
-        SourceId, TaskId, Timestamp, TraceEntry, TraceId, TraceKind, WorkerId,
+        EvidenceRef, FencingToken, InstructionVersion, Key, Locator, ModelVersion, PayloadRef,
+        RunId, ScopeId, SourceId, TaskId, Timestamp, TraceEntry, TraceId, TraceKind, WorkerId,
     };
     use tod_core::trace::{
         MANIFEST_FORMAT, MAX_MANIFEST_LEN, Manifest, ManifestError, TraceContext, TraceError,
@@ -779,8 +779,9 @@ mod tests {
         );
     }
 
-    /// A write at a given id answers by the key its commit met: `Taken` for the entry's own key, `Guarded` for
-    /// an id of `absent`, and the refusal of `record_trace` for every other key.
+    /// A write at a given id answers by the key its commit met: `Taken` for the entry's own key, `Guarded` with
+    /// the key for a key its guards check, `Fenced` for a refused fence, and the refusal of `record_trace` for
+    /// every other key.
     #[test]
     fn a_write_at_an_id_names_the_key_its_commit_met() {
         let memory = InMemoryPorts::new(3);
@@ -797,9 +798,21 @@ mod tests {
             kernel.write_entry_at(id, &home, TraceLabel::Input.kind(), b"x", absent)
         };
         assert_eq!(write(guard, &[]), Ok(Written::New));
-        assert_eq!(write(own, &[free, guard]), Ok(Written::Guarded));
+        let met = Key::TraceEntry(guard);
+        assert_eq!(write(own, &[free, guard]), Ok(Written::Guarded(met)));
         assert_eq!(write(own, &[free]), Ok(Written::New));
         assert_eq!(write(own, &[free]), Ok(Written::Taken));
+        assert_eq!(entries(memory.record_store()).len(), 2);
+
+        // The caller's own guards: a checked key of any kind is named, and a refused fence has its own result.
+        let task = Key::Task(home.task);
+        let guarded = |guards: Transaction| {
+            kernel.write_guarded_entry(free, &home, TraceLabel::Input.kind(), b"x", &guards)
+        };
+        let versioned = Transaction::new().check(task.clone(), Expect::Version(7));
+        assert_eq!(guarded(versioned), Ok(Written::Guarded(task)));
+        let fenced = Transaction::new().fence(home.task, FencingToken::INITIAL);
+        assert_eq!(guarded(fenced), Ok(Written::Fenced));
         assert_eq!(entries(memory.record_store()).len(), 2);
 
         // A store that names a key the commit holds neither as its entry nor as a guard.

@@ -444,6 +444,33 @@ fn plant(case: &Case, label: TraceLabel, position: u64) -> impl FnOnce() + Send 
     }
 }
 
+/// As `plant`, with the input row read when the step runs, so a hook plants beside an input that a turn
+/// committed after the hook was made.
+fn plant_then(case: &Case, label: TraceLabel, position: u64) -> impl Fn() + Send + Sync + 'static {
+    let (store, run) = (case.rig.worker_store(), case.run);
+    move || {
+        let key = Key::TraceEntry(run_entry_id(run, TraceLabel::Input, position));
+        let row = store.get(&key).unwrap().expect("the input stands");
+        let Record::TraceEntry(mut entry) = row.into_record() else {
+            unreachable!("a trace entry under a trace key")
+        };
+        entry.id = run_entry_id(run, label, position);
+        entry.kind = label.kind();
+        let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
+        assert_eq!(store.commit(put), Ok(()), "the planted {label:?} commits");
+    }
+}
+
+/// The row `plant_then` commits at `position` under `label`: the input row there under that id and kind.
+fn planted_row(case: &Case, label: TraceLabel, position: u64) -> TraceEntry {
+    let mut entry = case
+        .entry(TraceLabel::Input, position)
+        .expect("the input stands");
+    entry.id = run_entry_id(case.run, label, position);
+    entry.kind = label.kind();
+    entry
+}
+
 /// Puts ancestors above the chain's root until the task's scope chain holds `depth` scopes, each reading the
 /// task's compartment. `root` is the chain's last scope, and the new last scope is returned.
 fn deepen(case: &Case, mut root: ScopeId, from: usize, depth: usize) -> ScopeId {
@@ -2998,6 +3025,178 @@ mod acceptance {
                 let rule = "each turn ahead of the plant sent once";
                 assert_eq!(case.stand_in().calls().len(), sent, "{rule}");
             }
+        }
+
+        #[test]
+        fn a_turn_writes_one_terminal_entry_at_most() {
+            let mut draws = stream("a_turn_writes_one_terminal_entry_at_most");
+            let mut policy = policy(&mut draws);
+            // An answer's cost then lies strictly between nothing and its quote.
+            policy.max_output = u32::try_from(draws.between(33, 48)).unwrap();
+            let (append, successor) = (text(&mut draws, "turn:"), text(&mut draws, "successor:"));
+            let kinds = [
+                PortErrorKind::Unavailable,
+                PortErrorKind::Refused,
+                PortErrorKind::OutcomeUnknown,
+            ];
+            let put_kind = kinds[draws.index(3)];
+            let refused = kind_alone(PortErrorKind::Refused);
+            let terminals = [
+                TraceLabel::Output,
+                TraceLabel::Fault,
+                TraceLabel::LateOutput,
+            ];
+
+            // A row planted inside the port's call, behind the request commit and ahead of the terminal write.
+            let legs = [
+                (false, None),
+                (false, Some(TraceLabel::Fault)),
+                (false, Some(TraceLabel::LateOutput)),
+                (true, None),
+                (true, Some(TraceLabel::Output)),
+                (true, Some(TraceLabel::LateOutput)),
+            ];
+            for (faulted, planted) in legs {
+                let case = Case::new(policy.clone(), ROOMY);
+                let handle = case.handle();
+                let lease = handle.worker.lease(&case.rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                if faulted {
+                    let fault = ModelError::new(ModelFault::Server, "a placed fault");
+                    case.stand_in().fail_next(fault);
+                }
+                if let Some(label) = planted {
+                    case.stand_in()
+                        .on_call(Box::new(plant_then(&case, label, 0)));
+                }
+                let tried = handle.worker.hooked().commit_attempts().len();
+                let answer = handle.call(&case, &lease, &append);
+                let leg = format!("faulted {faulted}, planted {planted:?}");
+                let calls = case.stand_in().calls();
+                assert_eq!(calls.len(), 1, "{leg}: the turn sent once");
+                assert_eq!(handle.quotes.invoked(), 1, "{leg}");
+                let hold = case.quote(calls[0].prompt.len());
+                let charge = if faulted {
+                    hold
+                } else {
+                    handle.quotes.last_answer().cost
+                };
+                assert!(NOTHING < charge, "{leg}: the outcome charges above nothing");
+                assert_eq!(
+                    charge < hold,
+                    !faulted,
+                    "{leg}: an answer costs below its hold"
+                );
+                let spend = case.spend();
+                assert_eq!(
+                    (spend.holds.len(), spend.settled),
+                    (0, charge),
+                    "{leg}: the hold is settled by the outcome"
+                );
+                let own = if faulted {
+                    TraceLabel::Fault
+                } else {
+                    TraceLabel::Output
+                };
+                let stands = terminals.map(|label| case.entry(label, 0));
+                let attempts = handle.worker.hooked().commit_attempts()[tried..].to_vec();
+                let Some(label) = planted else {
+                    let ok = matches!(
+                        (&answer, faulted),
+                        (Ok(ModelOutcome::Answered { .. }), false)
+                            | (Ok(ModelOutcome::Faulted { .. }), true)
+                    );
+                    assert!(
+                        ok,
+                        "{leg}: with no row planted the turn returns its outcome: {answer:?}"
+                    );
+                    let want = terminals.map(|label| label == own);
+                    assert_eq!(stands.map(|row| row.is_some()), want, "{leg}");
+                    assert_eq!(attempts, vec![Ok(()); 5], "{leg}");
+                    continue;
+                };
+                assert_eq!(answer, Err(refused.clone()), "{leg}");
+                let row = planted_row(&case, label, 0);
+                let want = terminals.map(|terminal| (terminal == label).then(|| row.clone()));
+                assert_eq!(
+                    stands, want,
+                    "{leg}: the planted row stands alone, as planted"
+                );
+                let conflict = Err(CommitError::Conflict(Key::TraceEntry(row.id)));
+                let want = [Ok(()), Ok(()), Ok(()), conflict, Ok(())];
+                let rule = "the terminal write met the planted id, and the settle followed";
+                assert_eq!(attempts, want, "{leg}: {rule}");
+            }
+
+            // The next turn's input stands first, so the answer goes to the late id; ahead of that write a row
+            // lands at the position's fault id.
+            let behind_the_next_input = |planted: Option<TraceLabel>| {
+                let case = Case::new(policy.clone(), ROOMY);
+                let (first, second) = (case.handle(), case.handle());
+                let lease = first.worker.lease(&case.rig, case.scope);
+                first.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let (racer, raced_lease, run) =
+                    (second.worker.kernel.clone(), lease.clone(), case.run);
+                let (raced_policy, raced_append) = (case.policy.clone(), successor.clone());
+                let (store, blobs) = (first.worker.store.clone(), first.blobs.clone());
+                let plant = planted.map(|label| plant_then(&case, label, 0));
+                before_commit(&first.worker.store, 4, move || {
+                    let outcome =
+                        racer.model_call(&raced_lease, run, &raced_policy, &raced_append, NO_LIMIT);
+                    assert!(outcome.is_ok(), "the next turn is served: {outcome:?}");
+                    match plant {
+                        Some(plant) => store.inner().before_commit(plant),
+                        None => {
+                            let output = blobs.puts().pop().expect("the output's put");
+                            blobs.fail_put_of(&output, PortError::new(put_kind, "a placed fault"));
+                        }
+                    }
+                });
+                let tried = first.worker.hooked().commit_attempts().len();
+                let answer = first.call(&case, &lease, &append);
+                let leg = format!("behind the next input, planted {planted:?}");
+                let want = planted.map_or(kind_alone(put_kind), |_| refused.clone());
+                assert_eq!(answer, Err(want), "{leg}");
+                assert_eq!(
+                    case.stand_in().calls().len(),
+                    2,
+                    "{leg}: each turn sent once"
+                );
+                assert_eq!(first.quotes.invoked(), 1, "{leg}");
+                let costs = [&first, &second].map(|handle| handle.quotes.last_answer().cost);
+                let settled = Cost::from_billionths(costs[0].billionths() + costs[1].billionths());
+                let spend = case.spend();
+                assert_eq!(
+                    (spend.holds.len(), spend.settled),
+                    (0, settled),
+                    "{leg}: each turn settled its answer's cost"
+                );
+                let next = Key::TraceEntry(run_entry_id(run, TraceLabel::Input, 1));
+                let mut want = vec![Ok(()), Ok(()), Ok(()), Err(CommitError::Conflict(next))];
+                let stands = terminals.map(|label| case.entry(label, 0));
+                if let Some(label) = planted {
+                    let row = planted_row(&case, label, 0);
+                    let rows = terminals.map(|terminal| (terminal == label).then(|| row.clone()));
+                    assert_eq!(
+                        stands, rows,
+                        "{leg}: the planted row stands alone, as planted"
+                    );
+                    want.push(Err(CommitError::Conflict(Key::TraceEntry(row.id))));
+                } else {
+                    assert_eq!(
+                        stands,
+                        [None, None, None],
+                        "{leg}: no terminal entry stands"
+                    );
+                    let output = first.quotes.last_answer().output;
+                    assert_eq!(first.blobs.refused(), [ContentHash::of(&output)], "{leg}");
+                }
+                want.push(Ok(()));
+                let attempts = first.worker.hooked().commit_attempts()[tried..].to_vec();
+                let rule = "the output met the next input, the late write was refused, and the settle followed";
+                assert_eq!(attempts, want, "{leg}: {rule}");
+            };
+            behind_the_next_input(Some(TraceLabel::Fault));
         }
 
         #[test]

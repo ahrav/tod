@@ -266,7 +266,7 @@ impl Turn<'_> {
     fn taken(&self, written: Result<Written, TraceError>) -> Result<(), KernelError> {
         match written.map_err(kind_only)? {
             Written::New => Ok(()),
-            Written::Taken | Written::Guarded => Err(KernelError::Contended),
+            Written::Taken | Written::Guarded(_) => Err(KernelError::Contended),
             Written::Fenced => Err(self.lost()),
         }
     }
@@ -344,43 +344,48 @@ impl Turn<'_> {
 
     fn settle(&self, sent: Reply) -> Result<ModelOutcome, KernelError> {
         let kernel = self.kernel;
+        let ends = [
+            TraceLabel::Output,
+            TraceLabel::Fault,
+            TraceLabel::LateOutput,
+        ];
+        let [output, fault, late] = ends.map(|label| self.id(label));
         let next = self.position.checked_add(1);
         let next = next.map(|next| run_entry_id(self.run, TraceLabel::Input, next));
-        let (label, context, payload, absent) = match &sent {
+        let (label, context, payload) = match &sent {
             Ok(answer) => {
                 let mut context = self.context(answer.cost);
                 context.model_version = Some(answer.model.clone());
-                let payload = answer.output.as_slice();
-                (TraceLabel::Output, context, payload, next.as_slice())
+                (TraceLabel::Output, context, answer.output.as_slice())
             }
             Err(error) => {
                 let fault = error.fault();
                 let context = self.context(fault.charge(self.hold));
-                (
-                    TraceLabel::Fault,
-                    context,
-                    fault.as_str().as_bytes(),
-                    &[][..],
-                )
+                (TraceLabel::Fault, context, fault.as_str().as_bytes())
             }
         };
         let asked = context.cost;
-        let id = self.id(label);
-        let wrote = match kernel.write_entry_at(id, &context, label.kind(), payload, absent) {
-            Ok(Written::Guarded) if label == TraceLabel::Output => kernel.write_entry_at(
-                self.id(TraceLabel::LateOutput),
-                &context,
-                TraceLabel::LateOutput.kind(),
-                payload,
-                &[id],
-            ),
-            result => result,
+        let write = |label: TraceLabel, absent: &[TraceId]| {
+            kernel.write_entry_at(self.id(label), &context, label.kind(), payload, absent)
+        };
+        // Each terminal write checks the position's other two terminal ids absent, so the turn writes one
+        // terminal entry at most. The next input alone, standing first, sends an answer to the late id.
+        let wrote = if label == TraceLabel::Output {
+            let absent: Vec<TraceId> = next.into_iter().chain([fault, late]).collect();
+            match write(label, &absent) {
+                Ok(Written::Guarded(Key::TraceEntry(met))) if Some(met) == next => {
+                    write(TraceLabel::LateOutput, &[output, fault])
+                }
+                result => result,
+            }
+        } else {
+            write(label, &[output, late])
         };
         // `settle` attempts to charge the hold for the outcome before returning a trace-write error.
         let settled = kernel.settle_applied(self.scope, self.correlation, asked);
         match wrote.map_err(kind_only)? {
             Written::New => {}
-            Written::Taken | Written::Guarded | Written::Fenced => {
+            Written::Taken | Written::Guarded(_) | Written::Fenced => {
                 let refused = PortError::new(PortErrorKind::Refused, "");
                 return Err(KernelError::Trace(TraceError::Port(refused)));
             }
