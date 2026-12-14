@@ -143,22 +143,31 @@ then exits non-zero, and a failed removal prints its error on standard error aft
 `Scratch` that the value holds, in three calls: `Scratch::remove` with the
 spool's file and its three engine names, the record store's file `stores/records/store.db`, the blob store's marker
 `stores/blobs/LAYOUT` and the directory `spool`; then `Scratch::remove_stores` on `stores` with the value's four
-compartments; then `Scratch::remove` with the run directory. Before its first unlink, each call reads each directory
-from a listed path's parent up to the scratch root (a directory and no link, writable by no group and no other,
-owned by the run's user); where one fails, the call removes nothing and `burst::remove` returns `Error::Cleanup`
-with the `stores::Unremoved` value, the label of the refused place and the error's kind, as ticket 40's entry gives
-the labels: `Root` for the scratch root, `Run` for the run directory, and from the first call `Named(i)` for the
-name at index `i` of its list (the spool's file at 0, its engine names at 1 to 3, the record store's file at 4, the
-blob store's marker at 5, the directory `spool` at 6), where a refused `stores` or `stores/records` reads `Named(4)`
-and a refused `stores/blobs` reads `Named(5)`. The record store's file and the blob store's marker stand in the
+compartments; then `Scratch::remove` with the run directory. Before its first unlink, each call reads, for each
+listed path, each directory above it from the filesystem root down to the path's parent and stops at the first
+one that fails, as ticket 40's entry has it: from the scratch root down, a directory and no link, writable by no
+group and no other, owned by the run's user; above the scratch root, a directory and no link, owned by that user
+or by user 0, and writable by a group or by others only where its sticky bit is set. Where one fails, the call
+removes nothing and `burst::remove` returns `Error::Cleanup` with the `stores::Unremoved` value, the label of the
+refused place and the error's kind, as ticket 40's entry gives the labels: `Root` for the scratch root or a
+directory above it, `Run` for the run directory, `Above` for a directory between a listed name and the run
+directory, and from the first call `Named(i)` for the name at index `i` of its list (the spool's file at 0, its
+engine names at 1 to 3, the record store's file at 4, the blob store's marker at 5, the directory `spool` at 6).
+The first call lists the directory `spool` and none of `stores`, `stores/records` and `stores/blobs`, so a refused
+`spool` reads `Named(6)` and a refused `stores`, `stores/records` or `stores/blobs` reads `Above`. The record
+store's file and the blob store's marker stand in the
 first call so that its read covers `stores`, `stores/records` and `stores/blobs` beside `spool`: a link at the run
 directory, at `spool`, at `stores`, at `stores/records` or at `stores/blobs` stops the removal before any unlink.
-The second call lists the marker again and finds it absent. A listed name that is absent is no error. The removal
+The second call lists the marker again and finds it absent. A listed name that is absent below the run directory
+is no error. A run directory that is absent fails the removal with `Unremoved(Run, NotFound)` at the first call's
+read, as ticket 40's entry has it, and the call removes nothing. The removal
 walks no tree, follows no link, changes no mode and calls no recursive removal; what is left is the limit that ticket
 40's entry states: a process of the same user can change a path between the read and an unlink. `burst::remove`
 deletes the listed names under the directory of the `Scratch` that its `Filled` holds, whoever made them. It
 borrows the value, so a caller whose removal was refused calls it again with the same value once the cause is
-gone. A caller whose `burst::on_disk` failed holds no value of that run, so it leaves the directory in place, as
+gone and the run directory stands at its name: behind the removal of a link that stood at the run directory's
+name, the call fails with `Unremoved(Run, NotFound)` until a directory stands there again. A caller whose
+`burst::on_disk` failed holds no value of that run, so it leaves the directory in place, as
 the bench does. The failed call dropped the run's `Scratch`, and a dropped `Scratch` leaves its directory as it
 stands. The value holds the `Scratch` in place of the directory's path for this reason: with a path, a second
 `burst::on_disk` at the same directory could fail behind a new spool and new stores, and a retry of
@@ -170,7 +179,7 @@ directory whose owner differs from the scratch root's, a reading with no figure,
 type of its runner, each with a text of its own; `Error::Run` names a refused run directory and
 `Error::Cleanup` a failed removal. No error text holds a path, a key, a payload byte or an engine text: the text of
 `Error::Cleanup` prints the place's label in the `Debug` form of `stores::Place` beside the error's kind, as in
-`removing the run's files at Named(5): not a directory`, and a label names a role or an index of a list. The
+`removing the run's files at Above: not a directory`, and a label names a role or an index of a list. The
 bench's failure line names no measure.
 
 ## The same-commit check (OQ1)

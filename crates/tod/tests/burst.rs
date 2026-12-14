@@ -2044,8 +2044,8 @@ mod burst {
             let places = [
                 (run.path().to_path_buf(), Place::Run),
                 (run.path().join("spool"), SPOOL_DIR),
-                (stores.join("blobs"), LAYOUT_FILE),
-                (stores, RECORD_FILE),
+                (stores.join("blobs"), Place::Above),
+                (stores, Place::Above),
             ];
             for (dir, place) in places {
                 fs::set_permissions(&dir, Permissions::from_mode(0o770)).expect("the mode is set");
@@ -2130,9 +2130,9 @@ mod burst {
                 spooled(other.path()),
             ];
             let refusals = [
-                (&of_blobbed, LAYOUT_FILE, blobs(blobbed.path())),
+                (&of_blobbed, Place::Above, blobs(blobbed.path())),
                 (&of_run, SPOOL_DIR, run.path().join("spool")),
-                (&of_other, RECORD_FILE, other.path().join("stores")),
+                (&of_other, Place::Above, other.path().join("stores")),
                 (&of_linked, Place::Run, linked.path().to_path_buf()),
             ];
             let trees = || [target.as_path(), blobbed.path(), run.path(), other.path()].map(tree);
@@ -2158,6 +2158,27 @@ mod burst {
                 let dir = filled.scratch().path();
                 case.remove(std::slice::from_ref(&link), &[])
                     .expect("the link is removed");
+                if at == Place::Run {
+                    // The link stood at the run's own name, so its removal leaves that name absent.
+                    let left = (tree(&target), sorted(case.path()));
+                    let absent = Error::Cleanup(Unremoved(Place::Run, ErrorKind::NotFound));
+                    assert_eq!(
+                        burst::remove(filled),
+                        Err(absent),
+                        "the run's directory is absent at {dir:?}"
+                    );
+                    assert_eq!(
+                        fs::symlink_metadata(dir).err().map(|error| error.kind()),
+                        Some(ErrorKind::NotFound),
+                        "the refused removal made nothing at {dir:?}"
+                    );
+                    assert_eq!(
+                        (tree(&target), sorted(case.path())),
+                        left,
+                        "the refused removal changed no name of the target or of the case"
+                    );
+                    private(dir);
+                }
                 assert_eq!(
                     burst::remove(filled),
                     Ok(()),

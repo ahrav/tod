@@ -214,6 +214,7 @@ autobenches = false
 [[bench]]
 name = "burst_intake"
 harness = false
+required-features = ["intake-spool", "store-sqlite", "blob-fs"]
 
 [[bench]]
 name = "recovery_throughput"
@@ -222,6 +223,7 @@ harness = false
 [[bench]]
 name = "oldest_pending_age"
 harness = false
+required-features = ["intake-spool", "store-sqlite", "blob-fs"]
 
 [[bench]]
 name = "cost_per_accepted_report"
@@ -238,7 +240,7 @@ harness = false
 required-features = ["store-sqlite", "blob-fs"]
 
 [features]
-default = ["store-sqlite", "blob-fs"]
+default = ["store-sqlite", "blob-fs", "intake-spool"]
 "#;
 
     fn refusal(manifest: &str) -> String {
