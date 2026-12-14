@@ -35,25 +35,28 @@ index: a failed checkpoint keeps both, a failed unlink keeps its file, and the c
 The way out runs while no handle is open and no process retries `open`, and the store stays unopened until it is
 done. Before any name is removed, every name of the linked inode is found by its inode number, and its bytes are
 copied into a directory only the owner can enter, to a file created with mode 0600 and set to that mode before its
-first byte; the copy is read back, synced and its directory synced, and it is kept until the store's own log stands
-verified at the log's name and the store has opened. While it stays unknown whose file the linked inode is, or
-which log belongs to the main file, the store stays unopened. Where the linked inode is the store's own engine
-file, as a copy of the directory by hard links gives, every name of the copy is removed. Where another file is
-linked at the engine file's name, that name is removed; where that link replaced the store's own log and no other
-name of the replaced log is found, the store is damaged, and the engine's tools can make it open again without the
-records that only the replaced log held. Each directory that lost a name is synced, and a failed removal or sync
-keeps the store unopened. Where a lone second name of the store's own engine file must stay, the store directory's
-handle is opened first, the store's own engine file is copied under a new name in the store directory at mode 0600,
-read back and synced, and renamed over the engine file's name, and that handle is synced. `open` admits an absent
-or short log and reads the store as of the last whole commit in it, so a log put in place in another order, or a
-log of another main file, can lose acknowledged records; a log or a main file that an outside write cut is damaged
-in the same way. Each step holds on storage that keeps a synced file and a synced directory.
+first byte; the copy is read back, synced and its directory synced, and it is kept until the store has opened with
+its own log verified at the log's name, or with no log where its main file holds every commit. A log that a handle
+of the store wrote is the store's own log, whatever inode holds it and wherever that inode stands, and it is put
+back at the log's name by the steps below before any other name of it goes. While it stays unknown whose file the
+linked inode is, or which log belongs to the main file, the store stays unopened. Where the linked inode is the
+store's own engine file, as a copy of the directory by hard links gives, every name of the copy is removed. Where
+another file is linked at the engine file's name and no handle of the store wrote through it, that name is removed;
+where that link replaced the store's own log and no other name of the replaced log is found, the store is damaged,
+and the engine's tools can make it open again without the records that only the replaced log held. Each directory
+that lost a name is synced, and a failed removal or sync keeps the store unopened. Where a lone second name of the
+store's own engine file must stay, the store directory's handle is opened first, the store's own engine file is
+copied under a new name in the store directory at mode 0600, read back and synced, and renamed over the engine
+file's name, and that handle is synced. `open` admits an absent or short log and reads the store as of the last
+whole commit in it, so a log put in place in another order, or a log of another main file, can lose acknowledged
+records; a log or a main file that an outside write cut is damaged in the same way. Each step holds on storage that
+keeps a synced file and a synced directory.
 
 A copy of the directory by hard links also shares the main file with the store, and no way out above makes it a
 second store: the engine ties a log to its main file by name alone, so an `open` of the copy can pair the copy's
 older log with the store's newer main file and checkpoint older pages into it. The copy is not opened, and every
 name of it is removed, the main file's included. An independent copy is made from the original store alone, its
-main file and its own log read while no handle is open, and the copy's older log goes with no main file. The next
-`open` of the original store reads everything the store acknowledged where its own log stands at the log's name, or
-where its main file holds every acknowledged commit; a journal with one link is refused at the journal's step, as
-before.
+main file and its own log read while no handle is open, and the copy's older log goes with no main file; an
+original with no log gives a copy with no log. The next `open` of the original store reads everything the store
+acknowledged where its own log stands at the log's name, or where its main file holds every acknowledged commit; a
+journal with one link is refused at the journal's step, as before.

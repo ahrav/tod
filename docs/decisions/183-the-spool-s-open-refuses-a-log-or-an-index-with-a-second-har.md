@@ -32,24 +32,27 @@ own log and index: a failed checkpoint keeps both, and a failed unlink keeps its
 The way out runs while no handle is open and no process retries `open`, and the spool stays unopened until it is
 done. Before any name is removed, every name of the linked inode is found by its inode number, and its bytes are
 copied into a directory only the owner can enter, to a file created with mode 0600 and set to that mode before its
-first byte; the copy is read back, synced and its directory synced, and it is kept until the spool's own log stands
-verified at the log's name and the spool has opened. While it stays unknown whose file the linked inode is, or
-which log belongs to `spool.db`, the spool stays unopened. Where the linked inode is the spool's own log or index,
-as a copy of the directory by hard links gives, every name of the copy is removed. Where another file is linked at
-the log's or the index's name, that name is removed; where that link replaced the spool's own log and no other name
-of the replaced log is found, the spool is damaged, and the engine's tools can make it open again without the
-deliveries that only the replaced log held. Each directory that lost a name is synced, and a failed removal or sync
-keeps the spool unopened. Where a lone second name of the spool's own log or index must stay, the spool directory's
-handle is opened first, the spool's own log or index is copied under a new name in the spool's directory at mode
-0600, read back and synced, and renamed over the engine file's name, and that handle is synced. `open` admits an
-absent log as an empty one and reads a short log as of the last whole commit in it, so a log put in place in
-another order, or a log of another main file, can lose acknowledged deliveries; a log or `spool.db` that an outside
-write cut is damaged in the same way. Each step holds on storage that keeps a synced file and a synced directory.
+first byte; the copy is read back, synced and its directory synced, and it is kept until the spool has opened with
+its own log verified at the log's name, or with no log where its `spool.db` holds every commit. A log that a handle
+of the spool wrote is the spool's own log, whatever inode holds it and wherever that inode stands, and it is put
+back at the log's name by the steps below before any other name of it goes. While it stays unknown whose file the
+linked inode is, or which log belongs to `spool.db`, the spool stays unopened. Where the linked inode is the
+spool's own log or index, as a copy of the directory by hard links gives, every name of the copy is removed. Where
+another file is linked at the log's or the index's name and no handle of the spool wrote through it, that name is
+removed; where that link replaced the spool's own log and no other name of the replaced log is found, the spool is
+damaged, and the engine's tools can make it open again without the deliveries that only the replaced log held. Each
+directory that lost a name is synced, and a failed removal or sync keeps the spool unopened. Where a lone second
+name of the spool's own log or index must stay, the spool directory's handle is opened first, the spool's own log
+or index is copied under a new name in the spool's directory at mode 0600, read back and synced, and renamed over
+the engine file's name, and that handle is synced. `open` admits an absent log as an empty one and reads a short
+log as of the last whole commit in it, so a log put in place in another order, or a log of another main file, can
+lose acknowledged deliveries; a log or `spool.db` that an outside write cut is damaged in the same way. Each step
+holds on storage that keeps a synced file and a synced directory.
 
 A copy of the directory by hard links also shares `spool.db` with the spool, and no way out above makes it a second
 spool: the engine ties a log to its main file by name alone, so an `open` of the copy can pair the copy's older log
 with the spool's newer main file and checkpoint older pages into it. The copy is not opened, and every name of it
 is removed, `spool.db`'s included. An independent copy is made from the original spool alone, its `spool.db` and
-its own log read while no handle is open, and the copy's older log goes with no main file. The next `open` of the
-original spool reads every delivery the spool acknowledged where its own log stands at the log's name, or where its
-`spool.db` holds every acknowledged commit.
+its own log read while no handle is open, and the copy's older log goes with no main file; an original with no log
+gives a copy with no log. The next `open` of the original spool reads every delivery the spool acknowledged where
+its own log stands at the log's name, or where its `spool.db` holds every acknowledged commit.
