@@ -1087,6 +1087,8 @@ mod tests {
         QuoteAlternates,
         SpentAnswersUnknown,
         FirstCostAboveQuote,
+        /// An answer to a request with these breakpoints costs one billionth more than the stand-in's.
+        CostAboveQuoteAt(&'static [u64]),
         SharedHistory,
         SubmitSpends,
         RefusesUnmarked,
@@ -1137,6 +1139,7 @@ mod tests {
                 | Flaw::QuoteAlternates
                 | Flaw::SpentAnswersUnknown
                 | Flaw::FirstCostAboveQuote
+                | Flaw::CostAboveQuoteAt(_)
                 | Flaw::SharedHistory
                 | Flaw::SubmitSpends
                 | Flaw::RefusesUnmarked
@@ -1180,7 +1183,12 @@ mod tests {
             prompts.insert(request.prompt.to_vec());
             *sent += 1;
             let mut answer = InMemoryModelAccess::default().call(correlation, request)?;
-            if self.flaw == Flaw::FirstCostAboveQuote && request.prompt == b"first" {
+            let above = match self.flaw {
+                Flaw::FirstCostAboveQuote => request.prompt == b"first",
+                Flaw::CostAboveQuoteAt(shape) => request.breakpoints == shape,
+                _ => false,
+            };
+            if above {
                 answer.cost = Cost::from_billionths(answer.cost.billionths() + 1);
             }
             Ok(answer)
@@ -1288,6 +1296,27 @@ mod tests {
             prompt: b"",
             ..request
         };
+        let shapes: [(&ModelRequest<'_>, &'static [u64]); 7] = [
+            (&request, &[]),
+            (&request, &[1, 6]),
+            (&request, &[5, 0]),
+            (&request, &[6, 0]),
+            (&empty, &[]),
+            (&empty, &[0, 1]),
+            (&empty, &[1, 0]),
+        ];
+        for (asked, shape) in shapes {
+            let adapter = flawed(Flaw::CostAboveQuoteAt(shape));
+            let payload = catch_unwind(AssertUnwindSafe(|| {
+                conformance_offsets(&adapter, asked, 1);
+            }))
+            .expect_err("the suite fails an answer above its quote at one shape alone");
+            let message = payload.downcast::<String>().unwrap();
+            let want = format!("offsets {shape:?} costs at most its quote");
+            assert!(message.contains(&want), "{shape:?}: {message}");
+        }
+        // The suite sends its own shapes in place of the request's offsets, `[2, 5]` here.
+        conformance_offsets(&flawed(Flaw::CostAboveQuoteAt(&[2, 5])), &request, 1);
         let stand_in = InMemoryModelAccess::default();
         conformance_offsets(&stand_in, &empty, 1);
         let logged: Vec<Vec<u64>> = stand_in
