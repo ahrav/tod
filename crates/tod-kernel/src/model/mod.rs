@@ -124,6 +124,35 @@ impl Kernel {
         }
     }
 
+    fn continues(
+        &self,
+        task: &Task,
+        run: RunId,
+        position: u64,
+        text: &[u8],
+    ) -> Result<bool, KernelError> {
+        for earlier in (0..position).rev() {
+            let id = run_entry_id(run, TraceLabel::Request, earlier);
+            let Some(entry) = self.run_entry(id, task, run, TraceLabel::Request)? else {
+                continue;
+            };
+            let hash = match entry.payload_ref {
+                PayloadRef::Stored(hash) if entry.compartment == task.compartment => hash,
+                _ => return Err(KernelError::Contended),
+            };
+            let blobs = &self.ports.blob_store;
+            let bytes = blobs
+                .get(task.compartment, &hash)
+                .map_err(|error| kind_only(TraceError::Port(error)))?
+                .ok_or(KernelError::Trace(TraceError::MissingManifest))?;
+            let manifest = Manifest::from_blob(&bytes, &hash)
+                .map_err(|error| KernelError::Trace(TraceError::MalformedManifest(error)))?;
+            let instructions = EvidenceRef::Blob(ContentHash::of(text));
+            return Ok(manifest.parts().first() == Some(&instructions));
+        }
+        Ok(true)
+    }
+
     /// If the quote exceeds `limit`, `model_call` returns `ModelOutcome::OverLimit` before it reserves.
     /// Setting `limit` to the largest `Cost` admits every quote.
     pub fn model_call(
@@ -141,6 +170,9 @@ impl Kernel {
             return Err(KernelError::NotFound(Key::TraceEntry(id)));
         };
         let history = self.history(&task, run, &checkpoint)?;
+        if !self.continues(&task, run, history.position, &policy.instruction_text)? {
+            return Err(KernelError::Contended);
+        }
         let mut hasher = ContentHasher::default();
         hasher.update(&policy.instruction_text);
         let mut len = policy.instruction_text.len() as u64;

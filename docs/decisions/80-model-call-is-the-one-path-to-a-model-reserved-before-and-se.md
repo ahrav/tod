@@ -8,10 +8,23 @@ verb of the run's side to "Fifteen verbs on one handle, split between the run an
 whose read comes first. A caller with no limit passes the largest `Cost`.
 
 - **The caller's duties.** The caller mints a fresh `run` for each run of a task, and makes a run's turns one after
-  another. The prefix guarantee of decision 14 holds for such turns under one instruction text: the later request
-  starts with the earlier whole. A changed instruction text changes the request's first part, and the instruction
-  version records the change (the policy's entry). A byte prefix is what the path keeps; whether a provider serves
-  it from a cache is the provider's.
+  another. The prefix guarantee of decision 14 holds for such turns: the later request starts with the earlier
+  whole. A byte prefix is what the path keeps; whether a provider serves it from a cache is the provider's.
+- **A continuation keeps the last recorded request's first part.** By the decision panel's ruling on this pull
+  request (decision 14: request n + 1 keeps request n's bytes whole as its prefix), a turn behind a recorded
+  request of its run is refused where its instruction text is not that request's first part. Behind the history
+  and ahead of every part read and the quote, the path reads the request entry at the highest earlier position
+  that holds one, then that entry's manifest blob in the task's compartment, and compares the manifest's first
+  part with the blob reference of the policy's instruction text: its content hash, which fixes the text's length
+  too, since a manifest names a blob part by its hash alone. Another text is `Contended`, this path's answer for
+  a turn that cannot be made as asked: nothing is reserved, no id is minted, nothing is written and nothing is
+  sent, and the same call with the request's text goes through. A host that changes its instruction text starts
+  a new run, with a fresh `run` and a checkpoint of its own. A run's first turn, and a turn of a run whose
+  earlier positions hold no request entry, take any text. The request entry read here names the task, the run
+  and the label (`WrongTask` otherwise) and stands in the task's compartment with a stored payload (`Contended`
+  otherwise); a manifest blob that is absent or does not decode is `MissingManifest` or `MalformedManifest`, and
+  a port failure of that read is its kind alone. The check binds the first part alone: the rows behind it stay
+  writable by a versioned put at the store, as the steps below say.
 - **Read authority at each call.** By the decision panel's ruling on this pull request (invariant 4 of issue 1:
   authority is computed from current scope records at each access), the lease read is followed by a judgment of
   the scope chain's read authority over the task's compartment, as `wake_context` judges it. A chain that does not

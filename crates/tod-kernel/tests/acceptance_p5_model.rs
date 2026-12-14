@@ -2652,5 +2652,130 @@ mod acceptance {
                 assert!(!found(&sent.prompt) && !found(format!("{sent:?}").as_bytes()));
             }
         }
+
+        #[test]
+        fn a_continuation_keeps_the_last_recorded_request_as_its_prefix() {
+            let mut draws = stream("a_continuation_keeps_the_last_recorded_request_as_its_prefix");
+            let policy = policy(&mut draws);
+            let appends: Vec<Vec<u8>> = (0..4)
+                .map(|n| text(&mut draws, &format!("turn {n}:")))
+                .collect();
+            let first_text = policy.instruction_text.clone();
+            let mut swapped = first_text.clone();
+            swapped[draws.index(first_text.len())] ^= 1;
+            let longer = [&first_text[..], b"!"].concat();
+            let shorter = first_text[..first_text.len() - 1].to_vec();
+            let renamed = InstructionVersion::new("rules-changed").unwrap();
+
+            let case = Case::new(policy, ROOMY);
+            let rig = &case.rig;
+            let handle = case.handle();
+            let lease = handle.worker.lease(rig, case.scope);
+            let (kernel, caller) = (handle.kernel(), handle.records());
+            let destination = &handle.worker.destination;
+            kernel.begin_run(&lease, case.run, &[]).unwrap();
+            let answered = |append: &[u8]| {
+                let outcome = handle.call(&case, &lease, append);
+                assert!(
+                    matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+                    "a turn under the first text is answered: {outcome:?}"
+                );
+            };
+            answered(&appends[0]);
+            let (first, _) = case.rebuilt(0);
+
+            let refused = |append: &[u8], stands: &str| {
+                for text in [&swapped, &longer, &shorter] {
+                    for version in [&case.policy.instructions, &renamed] {
+                        let mut changed = case.policy.clone();
+                        changed.instruction_text.clone_from(text);
+                        changed.instructions = version.clone();
+                        let seen = || {
+                            (
+                                handle.draws.drawn(),
+                                handle.blobs.puts().len(),
+                                handle.quotes.seen().len(),
+                                handle.quotes.invoked(),
+                                case.stand_in().calls().len(),
+                            )
+                        };
+                        let before = seen();
+                        let contended = KernelError::Contended;
+                        assert_refused(rig.observer(), caller, destination, contended, || {
+                            kernel.model_call(&lease, case.run, &changed, append, NO_LIMIT)
+                        });
+                        let rule = "mints no id, puts no blob, asks no quote and sends nothing";
+                        assert_eq!(seen(), before, "{stands}: another text {rule}");
+                    }
+                }
+            };
+            refused(&appends[1], "behind the first request");
+            assert_eq!(case.entry(TraceLabel::Input, 1), None);
+
+            answered(&appends[1]);
+            let (second, cuts) = case.rebuilt(1);
+            assert!(
+                second.starts_with(&first),
+                "the turn behind the refusals keeps the first request whole"
+            );
+            assert_eq!(cuts[0], first_text.len() as u64);
+            case.stores(1, &[]);
+            assert_eq!(
+                case.stand_in().calls().len(),
+                2,
+                "each answered turn sent once"
+            );
+
+            let request = case.entry(TraceLabel::Request, 1).unwrap();
+            let PayloadRef::Stored(manifest) = request.payload_ref else {
+                panic!("a stored manifest")
+            };
+            let lost = handle.blobs.refused().len();
+            handle.blobs.lose_next_get();
+            let missing = KernelError::Trace(TraceError::MissingManifest);
+            assert_refused(rig.observer(), caller, destination, missing, || {
+                handle.call(&case, &lease, &appends[2])
+            });
+            let fault = PortError::new(PortErrorKind::Unavailable, "a placed fault");
+            handle.blobs.fail_next_get(fault);
+            let unavailable = kind_alone(PortErrorKind::Unavailable);
+            assert_refused(rig.observer(), caller, destination, unavailable, || {
+                handle.call(&case, &lease, &appends[2])
+            });
+            assert_eq!(
+                handle.blobs.refused()[lost..],
+                [manifest; 2],
+                "a continuation reads the last recorded request's manifest ahead of every part"
+            );
+            assert_eq!(case.stand_in().calls().len(), 2);
+
+            // A turn whose request commit loses to a peer's write leaves its input and no request, so the
+            // run's last recorded request stands one position further back.
+            let (task, _) = rig.task(lease.task);
+            let peer = peer_put(rig, Record::Task(task));
+            before_commit(&handle.worker.store, REQUEST_COMMIT, peer);
+            let lost = handle.call(&case, &lease, &appends[2]);
+            assert_eq!(lost, Err(KernelError::Contended), "the request commit lost");
+            assert!(
+                case.entry(TraceLabel::Input, 2).is_some(),
+                "its input stays"
+            );
+            assert_eq!(case.entry(TraceLabel::Request, 2), None);
+            refused(&appends[3], "behind a position with no request");
+            assert_eq!(case.entry(TraceLabel::Input, 3), None);
+
+            answered(&appends[3]);
+            let (fourth, _) = case.rebuilt(3);
+            assert!(
+                fourth.starts_with(&second),
+                "the turn behind the lost request keeps the second request whole"
+            );
+            case.stores(3, &[2]);
+            assert_eq!(
+                case.stand_in().calls().len(),
+                3,
+                "each answered turn sent once"
+            );
+        }
     }
 }
