@@ -6,17 +6,18 @@ use crate::port_error::{PortError, PortErrorKind};
 use crate::ports::record_store::{Record, RecordKind};
 use crate::records::text::tests::HIDDEN;
 use crate::records::{
-    Alias, AliasSet, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId,
-    CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId,
-    EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion,
+    Alias, AliasSet, Authority, Budget, CancelRule, Cause, Claim, ClaimId, ClaimState, CommitId,
+    CompartmentId, Component, ComponentName, ComponentVersion, ConnectionId, ContentHash,
+    CorrelationId, Cost, DeliveredBy, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
+    EventId, EventKind, EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, GoalVersion,
     InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note,
-    NoteId, Operation, OperationId, OperationState, Origin, PayloadRef, Position, Purpose, Receipt,
-    RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves, SourceCursor, SourceId,
-    Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, TraceEntry,
-    TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
+    NoteId, Operation, OperationId, OperationState, Origin, Outcome, PayloadRef, Position, Purpose,
+    Receipt, RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves, SourceCursor,
+    SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp,
+    TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
 
-fn hex(text: &str) -> Vec<u8> {
+pub(in crate::records) fn hex(text: &str) -> Vec<u8> {
     let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     assert_eq!(digits.len() % 2, 0, "whole bytes in {text:?}");
     digits
@@ -99,6 +100,19 @@ fn note_id() -> NoteId {
 fn operation_id() -> OperationId {
     OperationId::from_bytes(*b"Operation id, 32 bytes, 00000017")
 }
+
+const FAULT_CLASSES: [FaultClass; 10] = [
+    FaultClass::InvalidInput,
+    FaultClass::Unauthorized,
+    FaultClass::DeniedByPolicy,
+    FaultClass::NotFound,
+    FaultClass::Conflict,
+    FaultClass::RateLimited,
+    FaultClass::Timeout,
+    FaultClass::Unavailable,
+    FaultClass::UnknownOutcome,
+    FaultClass::InternalFault,
+];
 
 /// Every `PortErrorKind`, in declaration order.
 const PORT_ERROR_KINDS: [PortErrorKind; 3] = [
@@ -189,6 +203,7 @@ fn full(kind: RecordKind) -> Record {
             event.status = EventStatus::Handled;
             event.task = Some(task_id());
             event.correlation_id = Some(correlation());
+            event.delivered_by = DeliveredBy::Connection(text(ConnectionId::new, "intake"));
         }
         Record::Task(task) => {
             task.parent_task = Some(parent_task());
@@ -212,6 +227,19 @@ fn full(kind: RecordKind) -> Record {
                 locator: text(Locator::new, "mail:42"),
                 hash: hash(0x60),
             };
+            entry.trace = Some(TraceId::from_bytes(*b"Trace id 0000018"));
+            entry.cause = Cause::By(Key::Event(event_id()));
+            entry.inputs = vec![Key::Operation(operation_id()), Key::Wait(correlation())];
+            entry.started_at = Some(at(600));
+            entry.ended_at = Some(at(601));
+            entry.component = Some(Component::new(
+                text(ComponentName::new, "kernel"),
+                text(ComponentVersion::new, "0.1.0"),
+            ));
+            entry.outcome = Some(Outcome::failed(
+                FaultClass::UnknownOutcome,
+                text(FaultCode::new, "lost-response"),
+            ));
         }
         Record::Subject(subject) => {
             subject.aliases = vec![text(Alias::new, "CI #7"), text(Alias::new, "flaky")];
@@ -392,16 +420,16 @@ goldens! {
         6e696768746c7901154b65657020746865206275696c6420677265656e2e0101\
         f40353636f70652069642030303030303031436f6d706172746d656e74203030\
         3033c80101";
-    event_plain: Event, plain, "014576656e7420696420303030303030350263690572756e2d37000c6275696c\
+    event_plain: Event, plain, "024576656e7420696420303030303030350263690572756e2d37000c6275696c\
         642e6661696c6564101112131415161718191a1b1c1d1e1f2021222324252627\
         28292a2b2c2d2e2f00000053636f70652069642030303030303031436f6d7061\
-        72746d656e742030303033c80101";
-    event_full: Event, full, "014576656e7420696420303030303030350263690572756e2d37025375626a65\
+        72746d656e742030303033c8010200";
+    event_full: Event, full, "024576656e7420696420303030303030350263690572756e2d37025375626a65\
         63742069642030303031325375626a6563742069642030303031310c6275696c\
         642e6661696c6564101112131415161718191a1b1c1d1e1f2021222324252627\
         28292a2b2c2d2e2f01015461736b20696420303030303030303601436f727265\
         6c6174696f6e203030303853636f70652069642030303030303031436f6d7061\
-        72746d656e742030303033c80101";
+        72746d656e742030303033c801020206696e74616b65";
     task_plain: Task, plain, "015461736b206964203030303030303036000000000000000053636f70652069\
         642030303030303031436f6d706172746d656e742030303033c80101";
     task_full: Task, full, "015461736b206964203030303030303036015461736b20696420303030303030\
@@ -420,15 +448,20 @@ goldens! {
         2f303132333435363738393a3b3c3d3e3f0109726563656970742d3102077472\
         61636b657253636f70652069642030303030303031436f6d706172746d656e74\
         2030303033c80101";
-    trace_entry_plain: TraceEntry, plain, "01547261636520696420303030303030395461736b2069642030303030303030\
+    trace_entry_plain: TraceEntry, plain, "02547261636520696420303030303030395461736b2069642030303030303030\
         3652756e20696420303030303030303130077265717565737400000030313233\
         3435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f0753636f\
-        70652069642030303030303031436f6d706172746d656e742030303033c80101";
-    trace_entry_full: TraceEntry, full, "01547261636520696420303030303030395461736b2069642030303030303030\
+        70652069642030303030303031436f6d706172746d656e742030303033c80102\
+        00010000000000";
+    trace_entry_full: TraceEntry, full, "02547261636520696420303030303030395461736b2069642030303030303030\
         3652756e20696420303030303030303130077265717565737401076d6f64656c\
         2d32010762726965662d3301076d61696c3a3432606162636465666768696a6b\
         6c6d6e6f707172737475767778797a7b7c7d7e7f0753636f7065206964203030\
-        3030303031436f6d706172746d656e742030303033c80101";
+        3030303031436f6d706172746d656e742030303033c801020154726163652069\
+        64203030303030313802014576656e74206964203030303030303502044f7065\
+        726174696f6e2069642c2033322062797465732c20303030303030313703436f\
+        7272656c6174696f6e203030303801d80401d90401066b65726e656c05302e31\
+        2e300101080d6c6f73742d726573706f6e7365";
     subject_plain: Subject, plain, "015375626a656374206964203030303131000766696e64696e6753636f706520\
         69642030303030303031436f6d706172746d656e742030303033c80101";
     subject_full: Subject, full, "015375626a6563742069642030303031310205434920233705666c616b790766\
@@ -466,9 +499,209 @@ goldens! {
         656e742030303033c80101";
 }
 
+pub(in crate::records) const LEVEL_1_GOLDENS: [(RecordKind, &str, &str); 4] = [
+    (
+        RecordKind::Event,
+        "plain",
+        "014576656e7420696420303030303030350263690572756e2d37000c6275696c\
+        642e6661696c6564101112131415161718191a1b1c1d1e1f2021222324252627\
+        28292a2b2c2d2e2f00000053636f70652069642030303030303031436f6d7061\
+        72746d656e742030303033c80101",
+    ),
+    (
+        RecordKind::Event,
+        "full",
+        "014576656e7420696420303030303030350263690572756e2d37025375626a65\
+        63742069642030303031325375626a6563742069642030303031310c6275696c\
+        642e6661696c6564101112131415161718191a1b1c1d1e1f2021222324252627\
+        28292a2b2c2d2e2f01015461736b20696420303030303030303601436f727265\
+        6c6174696f6e203030303853636f70652069642030303030303031436f6d7061\
+        72746d656e742030303033c80101",
+    ),
+    (
+        RecordKind::TraceEntry,
+        "plain",
+        "01547261636520696420303030303030395461736b2069642030303030303030\
+        3652756e20696420303030303030303130077265717565737400000030313233\
+        3435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f0753636f\
+        70652069642030303030303031436f6d706172746d656e742030303033c80101",
+    ),
+    (
+        RecordKind::TraceEntry,
+        "full",
+        "01547261636520696420303030303030395461736b2069642030303030303030\
+        3652756e20696420303030303030303130077265717565737401076d6f64656c\
+        2d32010762726965662d3301076d61696c3a3432606162636465666768696a6b\
+        6c6d6e6f707172737475767778797a7b7c7d7e7f0753636f7065206964203030\
+        3030303031436f6d706172746d656e742030303033c80101",
+    ),
+];
+
+fn level_1_bodies() -> impl Iterator<Item = (RecordKind, Vec<u8>)> {
+    LEVEL_1_GOLDENS
+        .iter()
+        .map(|&(kind, _, golden)| (kind, hex(golden)))
+}
+
+fn filled(kind: RecordKind, shape: &str) -> Record {
+    let mut record = if shape == "plain" {
+        plain(kind)
+    } else {
+        full(kind)
+    };
+    match &mut record {
+        Record::Event(event) => event.delivered_by = DeliveredBy::Unrecorded,
+        Record::TraceEntry(entry) => {
+            entry.trace = None;
+            entry.cause = Cause::Legacy;
+            entry.inputs = Vec::new();
+            entry.started_at = None;
+            entry.ended_at = None;
+            entry.component = None;
+            entry.outcome = None;
+        }
+        other => panic!("{:?} has no level 1 golden of its own", other.kind()),
+    }
+    record
+}
+
+fn fill_bytes(kind: RecordKind) -> Vec<u8> {
+    match kind {
+        RecordKind::Event => vec![0],
+        RecordKind::TraceEntry => vec![0; 7],
+        other => panic!("{other:?} has no fill"),
+    }
+}
+
+fn raised(kind: RecordKind, body: &[u8]) -> Vec<u8> {
+    let level = u8::try_from(kind.level().get()).expect("a one-byte level");
+    let version = body.len() - 1;
+    [&[level][..], &body[1..version], &[level], &fill_bytes(kind)].concat()
+}
+
+#[test]
+fn each_level_1_golden_reads_through_the_fill_and_writes_at_level_2() {
+    let lengths = LEVEL_1_GOLDENS.map(|(kind, shape, golden)| (kind, shape, hex(golden).len()));
+    assert_eq!(
+        lengths,
+        [
+            (RecordKind::Event, "plain", 110),
+            (RecordKind::Event, "full", 174),
+            (RecordKind::TraceEntry, "plain", 128),
+            (RecordKind::TraceEntry, "full", 152),
+        ]
+    );
+    for (kind, shape, golden) in LEVEL_1_GOLDENS {
+        let bytes = hex(golden);
+        assert_eq!(
+            (bytes[0], bytes[bytes.len() - 1]),
+            (1, 1),
+            "{kind:?} {shape}"
+        );
+        let record = filled(kind, shape);
+        assert_eq!(
+            decode(kind, &bytes).as_ref(),
+            Ok(&record),
+            "{kind:?} {shape}"
+        );
+        assert_eq!(
+            encode(&record),
+            Ok(raised(kind, &bytes)),
+            "{kind:?} {shape}"
+        );
+    }
+    assert_eq!(filled(RecordKind::Event, "plain"), plain(RecordKind::Event));
+    for shape in ["plain", "full"] {
+        let Record::TraceEntry(legacy) = filled(RecordKind::TraceEntry, shape) else {
+            unreachable!("a trace entry fills to a trace entry");
+        };
+        let Record::TraceEntry(mut built) = plain(RecordKind::TraceEntry) else {
+            unreachable!("plain(TraceEntry) is a trace entry");
+        };
+        built.model_version.clone_from(&legacy.model_version);
+        built
+            .instruction_version
+            .clone_from(&legacy.instruction_version);
+        built.payload_ref = legacy.payload_ref.clone();
+        assert_eq!(legacy.cause, Cause::Legacy, "{shape}");
+        assert_eq!(built.cause, Cause::Unrecorded, "{shape}");
+        assert_eq!(
+            TraceEntry {
+                cause: Cause::Unrecorded,
+                ..legacy
+            },
+            built,
+            "a filled entry differs from TraceEntry::new of its values in cause alone: {shape}"
+        );
+    }
+}
+
+#[test]
+fn a_level_1_body_is_judged_at_level_1() {
+    for (kind, shape, golden) in LEVEL_1_GOLDENS {
+        let body = hex(golden);
+        let last = body.len() - 1;
+        assert_eq!(
+            decode(kind, &replaced(&body, last, &[2])),
+            Err(FormError::TagMismatch {
+                kind,
+                tag: 1,
+                body: 2
+            }),
+            "version 2 under tag 1, {kind:?} {shape}"
+        );
+        assert_eq!(
+            decode(kind, &replaced(&body, 0, &[0x81, 0x00])),
+            Err(FormError::NotCanonical),
+            "a padded tag 1, {kind:?} {shape}"
+        );
+        let created = [0xc8, 0x01];
+        assert_eq!(body[last - 2..last], created, "{kind:?} {shape}");
+        let padded_field = spliced(&body, &[0xc8, 0x01, 0x01], &[0xc8, 0x81, 0x00, 0x01]);
+        assert_eq!(
+            decode(kind, &padded_field),
+            Err(FormError::NotCanonical),
+            "a padded created_at, {kind:?} {shape}"
+        );
+        let level_2 = encode(&filled(kind, shape)).expect("a filled record encodes");
+        assert_eq!(
+            decode(kind, &replaced(&level_2, 0, &[1])),
+            Err(FormError::TrailingBytes),
+            "a level 2 body under tag 1, {kind:?} {shape}"
+        );
+        assert_eq!(
+            decode(kind, &replaced(&body, 0, &[2])),
+            Err(FormError::Truncated),
+            "a level 1 body under tag 2, {kind:?} {shape}"
+        );
+        for len in 0..body.len() {
+            assert_eq!(
+                decode(kind, &body[..len]),
+                Err(FormError::Truncated),
+                "{kind:?} {shape} cut at {len}"
+            );
+        }
+    }
+}
+
 #[test]
 fn every_shape_of_every_kind_has_a_golden() {
-    assert_eq!(GOLDENS.len(), 21);
+    assert_eq!(
+        GOLDENS.len(),
+        21 - 4 + 4,
+        "the base's 21 goldens, the four level 1 goldens of Event and TraceEntry moved to the frozen \
+         reader's table, and their four level 2 goldens"
+    );
+    let frozen = LEVEL_1_GOLDENS.map(|(kind, shape, _)| (kind, shape));
+    assert_eq!(
+        frozen,
+        [
+            (RecordKind::Event, "plain"),
+            (RecordKind::Event, "full"),
+            (RecordKind::TraceEntry, "plain"),
+            (RecordKind::TraceEntry, "full"),
+        ]
+    );
     for kind in RecordKind::ALL {
         let shapes: Vec<&str> = GOLDENS
             .iter()
@@ -588,7 +821,7 @@ fn a_wait_body_in_each_state_by_hand() {
 #[test]
 fn event_golden_by_hand() {
     let hash: Vec<u8> = (0x10..0x30).collect();
-    let fields: [&[u8]; 13] = [
+    let level_1: [&[u8]; 13] = [
         &[1],                                                           // tag
         b"Event id 0000005",                                            // id
         &[&[2][..], b"ci", &[5], b"run-7"].concat(), // delivery_id: source, then key, each with its length
@@ -603,7 +836,45 @@ fn event_golden_by_hand() {
         &[0xc8, 0x01],                          // created_at
         &[1],                                   // schema_version
     ];
+    assert_eq!(
+        decode(RecordKind::Event, &level_1.concat()),
+        Ok(filled(RecordKind::Event, "full"))
+    );
+    let mut level_2 = level_1;
+    level_2[0] = &[2];
+    level_2[12] = &[2];
+    let delivered_by = [&[2, 6][..], b"intake"].concat();
+    let fields = [&level_2[..], &[&delivered_by[..]]].concat();
     assert_eq!(encode(&full(RecordKind::Event)), Ok(fields.concat()));
+}
+
+#[test]
+fn trace_entry_golden_by_hand() {
+    let hash: Vec<u8> = (0x60..0x80).collect();
+    let operation = b"Operation id, 32 bytes, 00000017";
+    let fields: [&[u8]; 20] = [
+        &[2],
+        b"Trace id 0000009",
+        b"Task id 00000006",
+        b"Run id 000000010",
+        &[&[7][..], b"request"].concat(),
+        &[&[1, 7][..], b"model-2"].concat(),
+        &[&[1, 7][..], b"brief-3"].concat(),
+        &[&[1, 7][..], b"mail:42", &hash].concat(),
+        &[7],
+        b"Scope id 0000001",
+        b"Compartment 0003",
+        &[0xc8, 0x01],
+        &[2],
+        &[&[1][..], b"Trace id 0000018"].concat(),
+        &[&[2, 1][..], b"Event id 0000005"].concat(),
+        &[&[2, 4][..], operation, &[3], b"Correlation 0008"].concat(),
+        &[1, 0xd8, 0x04],
+        &[1, 0xd9, 0x04],
+        &[&[1, 6][..], b"kernel", &[5], b"0.1.0"].concat(),
+        &[&[1, 1, 8, 13][..], b"lost-response"].concat(),
+    ];
+    assert_eq!(encode(&full(RecordKind::TraceEntry)), Ok(fields.concat()));
 }
 
 fn bare<T>(value: &T, golden: &str)
@@ -710,6 +981,33 @@ variants!(payload_ref_variants: PayloadRef {
     PayloadRef::Stored(hash(0x60)) => PayloadRef::Stored(_) => "00606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
     PayloadRef::Fetchable { locator: text(Locator::new, "mail:42"), hash: hash(0x60) }
         => PayloadRef::Fetchable { .. } => "01076d61696c3a3432606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+});
+variants!(cause_variants: Cause {
+    Cause::Legacy => Cause::Legacy => "00",
+    Cause::Unrecorded => Cause::Unrecorded => "01",
+    Cause::By(Key::Event(event_id())) => Cause::By(_) => "02014576656e742069642030303030303035",
+});
+variants!(delivered_by_variants: DeliveredBy {
+    DeliveredBy::Unrecorded => DeliveredBy::Unrecorded => "00",
+    DeliveredBy::Internal => DeliveredBy::Internal => "01",
+    DeliveredBy::Connection(text(ConnectionId::new, "intake")) => DeliveredBy::Connection(_) => "0206696e74616b65",
+});
+variants!(outcome_variants: Outcome {
+    Outcome::Completed => Outcome::Completed => "00",
+    Outcome::failed(FaultClass::UnknownOutcome, text(FaultCode::new, "lost-response"))
+        => Outcome::Failed { .. } => "01080d6c6f73742d726573706f6e7365",
+});
+variants!(fault_class_variants: FaultClass {
+    FaultClass::InvalidInput => FaultClass::InvalidInput => "00",
+    FaultClass::Unauthorized => FaultClass::Unauthorized => "01",
+    FaultClass::DeniedByPolicy => FaultClass::DeniedByPolicy => "02",
+    FaultClass::NotFound => FaultClass::NotFound => "03",
+    FaultClass::Conflict => FaultClass::Conflict => "04",
+    FaultClass::RateLimited => FaultClass::RateLimited => "05",
+    FaultClass::Timeout => FaultClass::Timeout => "06",
+    FaultClass::Unavailable => FaultClass::Unavailable => "07",
+    FaultClass::UnknownOutcome => FaultClass::UnknownOutcome => "08",
+    FaultClass::InternalFault => FaultClass::InternalFault => "09",
 });
 variants!(key_variants: Key {
     Key::Scope(scope_id()) => Key::Scope(_) => "0053636f70652069642030303030303031",
@@ -935,7 +1233,7 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
     let mut d = Draws(seed);
     let set = |bit: u32| (seed >> bit) & 1 == 1;
     let (scope, compartment, created) = (d.id(), CompartmentId::of(d.id()), at(d.number()));
-    let version = SchemaVersion::INITIAL;
+    let version = kind.level();
     match kind {
         RecordKind::Scope => {
             let mut authority = Authority::empty();
@@ -977,6 +1275,11 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
             compartment,
             created_at: created,
             schema_version: version,
+            delivered_by: match d.below(3) {
+                0 => DeliveredBy::Unrecorded,
+                1 => DeliveredBy::Internal,
+                _ => DeliveredBy::Connection(d.label(ConnectionId::new)),
+            },
         }),
         RecordKind::Task => Record::Task(Task {
             id: d.id(),
@@ -1059,6 +1362,22 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
             compartment,
             created_at: created,
             schema_version: version,
+            trace: set(2).then(|| d.id()),
+            cause: match d.below(3) {
+                0 => Cause::Legacy,
+                1 => Cause::Unrecorded,
+                _ => Cause::By(d.key()),
+            },
+            inputs: d.list(Draws::key),
+            started_at: set(3).then(|| at(d.number())),
+            ended_at: set(4).then(|| at(d.number())),
+            component: set(5).then(|| {
+                Component::new(d.label(ComponentName::new), d.label(ComponentVersion::new))
+            }),
+            outcome: (seed.count_ones() % 2 == 1).then(|| match d.below(2) {
+                0 => Outcome::Completed,
+                _ => Outcome::failed(d.pick(&FAULT_CLASSES), d.label(FaultCode::new)),
+            }),
         }),
         RecordKind::Subject => Record::Subject(Subject {
             id: d.id(),
@@ -1171,6 +1490,7 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             compartment: _,
             created_at: _,
             schema_version: _,
+            delivered_by: _,
         }) => (
             vec![task.is_some(), correlation_id.is_some()],
             vec![subjects.len()],
@@ -1234,9 +1554,24 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             compartment: _,
             created_at: _,
             schema_version: _,
+            trace,
+            cause: _,
+            inputs,
+            started_at,
+            ended_at,
+            component,
+            outcome,
         }) => (
-            vec![model_version.is_some(), instruction_version.is_some()],
-            vec![],
+            vec![
+                model_version.is_some(),
+                instruction_version.is_some(),
+                trace.is_some(),
+                started_at.is_some(),
+                ended_at.is_some(),
+                component.is_some(),
+                outcome.is_some(),
+            ],
+            vec![inputs.len()],
         ),
         Record::Subject(Subject {
             id: _,
@@ -1506,10 +1841,21 @@ fn an_option_holding_zero_bytes_stays_set() {
                 cursor.last_failure = Some(IntakeFailure::new(zero, failure));
                 cursor.pending_alert_at = Some(zero);
             }
+            Record::TraceEntry(entry) => {
+                entry.model_version = Some(text(ModelVersion::new, "m"));
+                entry.instruction_version = Some(text(InstructionVersion::new, "i"));
+                entry.trace = Some(TraceId::from_bytes([0; 16]));
+                entry.started_at = Some(zero);
+                entry.ended_at = Some(zero);
+                entry.component = Some(Component::new(
+                    text(ComponentName::new, "c"),
+                    text(ComponentVersion::new, "0"),
+                ));
+                entry.outcome = Some(Outcome::Completed);
+            }
             // A nonempty text contributes a nonzero length prefix to the optional field's encoding.
             Record::Wait(_)
             | Record::Operation(_)
-            | Record::TraceEntry(_)
             | Record::Subject(_)
             | Record::Link(_)
             | Record::Claim(_)
@@ -1522,8 +1868,10 @@ fn an_option_holding_zero_bytes_stays_set() {
         checked += options.len();
     }
     assert_eq!(
-        checked, 11,
-        "the ten optional ids, times and failures, and a purpose of one space"
+        checked,
+        11 + 7,
+        "the ten optional ids, times and failures, a purpose of one space, and the seven options of a trace \
+         entry"
     );
 }
 
@@ -1568,7 +1916,7 @@ fn a_tag_of_zero_is_refused() {
             assert_eq!(decode(kind, bytes), Err(FormError::ZeroTag), "{kind:?}");
         }
     }
-    for (kind, body) in golden_bodies() {
+    for (kind, body) in golden_bodies().chain(level_1_bodies()) {
         assert_eq!(
             decode(kind, &replaced(&body, 0, &[0])),
             Err(FormError::ZeroTag)
@@ -1578,20 +1926,34 @@ fn a_tag_of_zero_is_refused() {
 
 #[test]
 fn a_tag_above_the_level_is_newer_than_the_reader() {
-    let reader = SchemaVersion::INITIAL.get();
     for kind in RecordKind::ALL {
-        for bytes in [&[2][..], &[2, 0xff], &[2, 0, 0]] {
+        let reader = kind.level().get();
+        let above = u8::try_from(reader + 1).expect("a one-byte tag");
+        for bytes in [&[above][..], &[above, 0xff], &[above, 0, 0]] {
             let newer = decode(kind, bytes);
             let refused = FormError::NewerThanReader {
                 kind,
-                stored: 2,
+                stored: reader + 1,
                 reader,
             };
             assert_eq!(newer, Err(refused), "the tag is read before the body");
         }
+        for bytes in [&[2][..], &[2, 0xff], &[2, 0, 0]] {
+            let expected = if reader == 2 {
+                FormError::Truncated
+            } else {
+                FormError::NewerThanReader {
+                    kind,
+                    stored: 2,
+                    reader,
+                }
+            };
+            assert_eq!(decode(kind, bytes), Err(expected), "{kind:?} {bytes:02x?}");
+        }
     }
-    for (kind, body) in golden_bodies() {
-        for version in [2, 128, u64::MAX] {
+    for (kind, body) in golden_bodies().chain(level_1_bodies()) {
+        let reader = kind.level().get();
+        for version in [reader + 1, 128, u64::MAX] {
             let newer = decode(kind, &replaced(&body, 0, &stored(&version)));
             assert_eq!(
                 newer,
@@ -1599,51 +1961,65 @@ fn a_tag_above_the_level_is_newer_than_the_reader() {
                     kind,
                     stored: version,
                     reader
-                })
+                }),
+                "{kind:?}"
             );
         }
     }
 }
 
+fn behind_version(record: &Record) -> Vec<u8> {
+    match record {
+        Record::Event(event) => stored(&event.delivered_by),
+        Record::TraceEntry(entry) => stored(&(
+            &entry.trace,
+            &entry.cause,
+            &entry.inputs,
+            &entry.started_at,
+            &entry.ended_at,
+            &entry.component,
+            &entry.outcome,
+        )),
+        _ => Vec::new(),
+    }
+}
+
 #[test]
 fn a_tag_unequal_to_the_body_version_is_refused() {
-    for (kind, body) in golden_bodies() {
-        let last = body.len() - 1;
+    let current = golden_bodies().map(|(kind, body)| {
+        let record = decode(kind, &body).expect("a golden decodes");
+        (
+            kind,
+            kind.level().get(),
+            body.len() - behind_version(&record).len() - 1,
+            body,
+        )
+    });
+    let frozen = level_1_bodies().map(|(kind, body)| (kind, 1, body.len() - 1, body));
+    for (kind, tag, at, body) in current.chain(frozen) {
         assert_eq!(
-            body[last], 1,
-            "schema_version is the last field of the level 1 golden"
+            u64::from(body[at]),
+            tag,
+            "schema_version stands at byte {at} of the {kind:?} golden"
         );
-        let later = decode(kind, &replaced(&body, last, &[2]));
-        assert_eq!(
-            later,
-            Err(FormError::TagMismatch {
+        let others = [1, 2, 3].into_iter().filter(|version| *version != tag);
+        for version in others.chain([300, 1 << 32, u64::MAX]) {
+            let unequal = decode(
                 kind,
-                tag: 1,
-                body: 2
-            })
-        );
-        let far = decode(kind, &replaced(&body, last, &[0xac, 0x02]));
-        assert_eq!(
-            far,
-            Err(FormError::TagMismatch {
-                kind,
-                tag: 1,
-                body: 300
-            })
-        );
-        for version in [1 << 32, u64::MAX] {
-            let wide = decode(kind, &replaced(&body, last, &stored(&version)));
+                &[&body[..at], &stored(&version)[..], &body[at + 1..]].concat(),
+            );
             assert_eq!(
-                wide,
+                unequal,
                 Err(FormError::TagMismatch {
                     kind,
-                    tag: 1,
+                    tag,
                     body: version
-                })
+                }),
+                "{kind:?} at version {version}"
             );
         }
         assert_eq!(
-            decode(kind, &replaced(&body, last, &[0])),
+            decode(kind, &replaced(&body, at, &[0])),
             Err(FormError::InvalidValue)
         );
     }
@@ -1684,7 +2060,7 @@ fn a_newer_tag_is_judged_by_its_own_width() {
 
 #[test]
 fn one_trailing_byte_is_refused() {
-    for (kind, body) in golden_bodies() {
+    for (kind, body) in golden_bodies().chain(level_1_bodies()) {
         for trailing in [0, 1, 0xff] {
             let longer = [&body[..], &[trailing]].concat();
             assert_eq!(
@@ -1698,7 +2074,7 @@ fn one_trailing_byte_is_refused() {
 
 #[test]
 fn every_proper_prefix_is_truncated() {
-    for (kind, body) in golden_bodies() {
+    for (kind, body) in golden_bodies().chain(level_1_bodies()) {
         for len in 0..body.len() {
             assert_eq!(
                 decode(kind, &body[..len]),
@@ -1712,7 +2088,9 @@ fn every_proper_prefix_is_truncated() {
 #[test]
 fn encode_refuses_a_record_off_the_level() {
     for kind in RecordKind::ALL {
-        for version in [2, 3, u64::MAX] {
+        let level = kind.level().get();
+        let below = 1..level;
+        for version in below.chain([level + 1, level + 2, u64::MAX]) {
             let mut record = plain(kind);
             let schema_version = SchemaVersion::new(version).unwrap();
             match &mut record {
@@ -1734,6 +2112,11 @@ fn encode_refuses_a_record_off_the_level() {
             );
         }
     }
+    assert_eq!(
+        RecordKind::ALL.map(|kind| kind.level().get()),
+        [1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1]
+    );
+    assert_eq!(crate::records::FORM_LEVEL.get(), 2);
 }
 
 fn stored<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
@@ -1787,7 +2170,11 @@ fn each_text_type_refuses_an_invalid_value_beside_one_at_its_bound() {
         SubjectKind,
         LinkKind,
         EffectKind,
-        ScopeName
+        ScopeName,
+        ComponentName,
+        ComponentVersion,
+        FaultCode,
+        ConnectionId
     );
     opaque!(
         SourceId,
@@ -1853,7 +2240,11 @@ fn each_label_type_reads_its_39_bytes_and_refuses_every_other_ascii_byte() {
         SubjectKind,
         LinkKind,
         EffectKind,
-        ScopeName
+        ScopeName,
+        ComponentName,
+        ComponentVersion,
+        FaultCode,
+        ConnectionId
     );
 }
 
@@ -2355,13 +2746,18 @@ fn decodes_to_its_own_body(case: &str, kind: RecordKind, bytes: &[u8]) {
     });
     if let Ok(record) = decoded {
         assert_eq!(record.kind(), kind, "{case} as {kind:?}");
-        assert_eq!(encode(&record).as_deref(), Ok(bytes), "{case} as {kind:?}");
+        let own = if u64::from(bytes[0]) < kind.level().get() {
+            raised(kind, bytes)
+        } else {
+            bytes.to_vec()
+        };
+        assert_eq!(encode(&record), Ok(own), "{case} as {kind:?}");
     }
 }
 
 #[test]
 fn a_body_under_another_kind_or_random_bytes_never_panics() {
-    for (golden_kind, body) in golden_bodies() {
+    for (golden_kind, body) in golden_bodies().chain(level_1_bodies()) {
         for kind in RecordKind::ALL
             .into_iter()
             .filter(|kind| *kind != golden_kind)
@@ -2375,12 +2771,22 @@ fn a_body_under_another_kind_or_random_bytes_never_panics() {
             let len = d.below(300) as usize;
             let random: Vec<u8> = (0..len).map(|_| d.next() as u8).collect();
             let tagged = [&[1][..], &random].concat();
+            let level = u8::try_from(kind.level().get()).expect("a one-byte level");
+            let leveled = [&[level][..], &random].concat();
+            let count = GOLDENS.len() + LEVEL_1_GOLDENS.len();
             let (kind_of, mut body) = golden_bodies()
-                .nth(d.below(GOLDENS.len() as u64) as usize)
+                .chain(level_1_bodies())
+                .nth(d.below(count as u64) as usize)
                 .unwrap();
             let at = d.below(body.len() as u64) as usize;
             body[at] ^= 1 << d.below(8);
-            for (name, bytes) in [("random", &random), ("tagged", &tagged), ("flipped", &body)] {
+            let cases = [
+                ("random", &random),
+                ("tagged", &tagged),
+                ("tagged at the kind's level", &leveled),
+                ("flipped", &body),
+            ];
+            for (name, bytes) in cases {
                 let case = format!("seed {seed}, {name} bytes, golden {kind_of:?}");
                 decodes_to_its_own_body(&case, kind, bytes);
             }
@@ -2393,7 +2799,7 @@ fn a_body_under_another_kind_or_random_bytes_never_panics() {
 /// second body of one record; it leaves other corruptions to the targeted cases.
 #[test]
 fn every_bit_flip_of_a_golden_is_refused_or_its_own_body() {
-    for (kind, body) in golden_bodies() {
+    for (kind, body) in golden_bodies().chain(level_1_bodies()) {
         for at in 0..body.len() {
             for bit in 0..8 {
                 let mut flipped = body.clone();
@@ -2746,7 +3152,9 @@ fn records_keep_the_largest_numbers() {
             Record::TraceEntry(entry) => {
                 entry.cost = Cost::from_billionths(u64::MAX);
                 entry.created_at = largest;
-                2
+                entry.started_at = Some(largest);
+                entry.ended_at = Some(largest);
+                4
             }
             Record::SourceCursor(cursor) => {
                 cursor.position = Position::new(u64::MAX).expect("above the start");
@@ -2830,12 +3238,15 @@ fn form_errors_read_as_text() {
 /// truncated, and a tag varint longer than a `u64` is malformed.
 #[test]
 fn a_padded_cut_or_overflowing_tag_is_refused() {
-    for (kind, body) in golden_bodies() {
-        let padded = replaced(&body, 0, &[0x81, 0x00]);
+    let current = golden_bodies().map(|(kind, body)| (kind, kind.level().get(), body));
+    let frozen = level_1_bodies().map(|(kind, body)| (kind, 1, body));
+    for (kind, tag, body) in current.chain(frozen) {
+        let tag_byte = u8::try_from(tag).expect("a one-byte tag");
+        let padded = replaced(&body, 0, &[0x80 | tag_byte, 0x00]);
         assert_eq!(
             decode(kind, &padded),
             Err(FormError::NotCanonical),
-            "{kind:?}"
+            "{kind:?} at tag {tag}"
         );
         assert_eq!(decode(kind, &[0x81]), Err(FormError::Truncated), "{kind:?}");
         let overflowing = replaced(&body, 0, &[0xff; 10]);
@@ -2844,8 +3255,6 @@ fn a_padded_cut_or_overflowing_tag_is_refused() {
             Err(FormError::Malformed),
             "{kind:?}"
         );
-        // Nine continuation bytes and a last byte above 1: the varint is terminated and passes a `u64`. Its low
-        // bits hold 2, so a reader that dropped the range check would see a newer tag.
         let terminated: &[u8] = &[0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
         let past_u64 = replaced(&body, 0, terminated);
         assert_eq!(
@@ -2860,19 +3269,19 @@ fn a_padded_cut_or_overflowing_tag_is_refused() {
             Err(FormError::Malformed),
             "{kind:?}"
         );
-        // A tag above the level with a needless byte is not a tag the writer gives.
-        let reader = SchemaVersion::INITIAL.get();
+        let reader = kind.level().get();
+        let above = u8::try_from(reader + 1).expect("a one-byte tag");
         let newer = FormError::NewerThanReader {
             kind,
-            stored: 2,
+            stored: reader + 1,
             reader,
         };
         assert_eq!(
-            decode(kind, &replaced(&body, 0, &[0x02])),
+            decode(kind, &replaced(&body, 0, &[above])),
             Err(newer),
             "{kind:?}"
         );
-        let padded_newer = replaced(&body, 0, &[0x82, 0x00]);
+        let padded_newer = replaced(&body, 0, &[0x80 | above, 0x00]);
         assert_eq!(
             decode(kind, &padded_newer),
             Err(FormError::NotCanonical),
@@ -2883,6 +3292,13 @@ fn a_padded_cut_or_overflowing_tag_is_refused() {
             decode(kind, &padded_zero),
             Err(FormError::ZeroTag),
             "{kind:?}"
+        );
+    }
+    for (kind, body) in level_1_bodies() {
+        assert_eq!(
+            decode(kind, &replaced(&body, 0, &[0x82, 0x00])),
+            Err(FormError::Truncated),
+            "a padded tag 2 over a level 1 {kind:?} body reads the level 2 shape"
         );
     }
 }
@@ -3077,15 +3493,18 @@ fn every_list_of_128_members_keeps_its_order_and_repeats() {
                 cases.push((record.clone(), stored(&subjects)));
                 cases.push((record, stored(&sources)));
             }
+            Record::TraceEntry(entry) => {
+                entry.inputs.clone_from(&sources);
+                cases.push((record, stored(&sources)));
+            }
             Record::Scope(_)
             | Record::Task(_)
             | Record::Wait(_)
             | Record::Operation(_)
-            | Record::TraceEntry(_)
             | Record::SourceCursor(_) => {}
         }
     }
-    assert_eq!(cases.len(), 6, "the six lists of the eleven kinds");
+    assert_eq!(cases.len(), 6 + 1, "the seven lists of the eleven kinds");
     for (record, list) in cases {
         let kind = record.kind();
         assert_eq!(list[..2], [0x80, 0x01], "{kind:?}: 128 as a two-byte count");

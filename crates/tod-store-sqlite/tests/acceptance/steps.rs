@@ -847,7 +847,7 @@ fn raised_form_level(dir: &Path, plan: &Plan) {
     let refused = SqliteStore::open(dir, fixed(READER_CLOCK)).map(drop);
     assert_eq!(
         refused,
-        Err(OpenError::NewerFormLevel { found: 2, known: 1 }),
+        Err(OpenError::NewerFormLevel { found: 3, known: 2 }),
         "open refuses the raise"
     );
     assert_eq!(files(dir), before, "the refusal leaves the store as it was");

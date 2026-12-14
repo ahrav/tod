@@ -219,7 +219,7 @@ fn created_schema_equals_the_pinned_rows() {
             })
             .expect("meta"),
     );
-    assert_eq!(header, (0x546F_6452, 2, "wal".to_owned(), (1, 2, 1, 0)));
+    assert_eq!(header, (0x546F_6452, 2, "wal".to_owned(), (1, 2, 2, 0)));
     drop(store);
     drop(statement);
     drop(connection);
@@ -1033,7 +1033,7 @@ fn a_store_in_utf16_opens() {
         drop(store);
         assert_eq!(
             layout_of(&path),
-            (pinned_schema(), 2, (1, 2, 1, 0)),
+            (pinned_schema(), 2, (1, 2, 2, 0)),
             "{encoding}: the empty store moves to layout 2"
         );
     }
@@ -3094,7 +3094,7 @@ fn the_second_step_adds_eight_nullable_blob_columns_on_a_fresh_store() {
     let dir = case.store("store");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let path = dir.join(FILE_NAME);
-    assert_eq!(layout_of(&path), (pinned_schema(), 2, (1, 2, 1, 0)));
+    assert_eq!(layout_of(&path), (pinned_schema(), 2, (1, 2, 2, 0)));
     let connection = Connection::open(&path).expect("open a reader");
     let mut statement = connection
         .prepare(
@@ -3215,13 +3215,13 @@ fn a_populated_store_of_layout_1_is_refused_and_an_empty_one_moves() {
         .and_then(|connection| {
             connection.execute_batch(
                 "INSERT INTO record (kind, key, version, body) VALUES (3, x'01', 1, x'aa');
-                 UPDATE meta SET form_level = 2;",
+                 UPDATE meta SET form_level = 3;",
             )
         })
         .expect("write a record and a newer form level");
     assert_eq!(
         SqliteStore::open(&newer, clock()).expect_err("two reasons"),
-        OpenError::NewerFormLevel { found: 2, known: 1 },
+        OpenError::NewerFormLevel { found: 3, known: 2 },
         "a landed reason comes first"
     );
 
@@ -3229,7 +3229,7 @@ fn a_populated_store_of_layout_1_is_refused_and_an_empty_one_moves() {
         .and_then(|connection| connection.execute_batch("DELETE FROM record"))
         .expect("delete the record");
     drop(SqliteStore::open(&dir, clock()).expect("the empty store moves"));
-    assert_eq!(layout_of(&path), (pinned_schema(), 2, (1, 2, 1, 0)));
+    assert_eq!(layout_of(&path), (pinned_schema(), 2, (1, 2, 2, 0)));
     case.remove();
 }
 

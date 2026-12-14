@@ -2,8 +2,7 @@
 //! delivery bytes. `docs/decisions/` records the rules under "Stored form".
 //!
 //! A stored body starts with the record's `schema_version` as a varint tag, followed by the `postcard` encoding
-//! of the record's struct. The form level is `SchemaVersion::INITIAL`, the version every record constructor
-//! stamps. `encode` writes `SchemaVersion::INITIAL` as the tag, and `decode` requires that tag.
+//! of the record's struct.
 
 use std::fmt;
 
@@ -21,6 +20,24 @@ use crate::ports::record_store::{Record, RecordKind};
 /// longer bytes at the current level after it reads the tag and before it reads any field, so every body `encode`
 /// writes is one `decode` reads.
 pub const MAX_BODY_LEN: usize = 1 << 20;
+
+const LEVEL_2: SchemaVersion = match SchemaVersion::new(2) {
+    Some(version) => version,
+    None => panic!(),
+};
+
+pub const FORM_LEVEL: SchemaVersion = {
+    let mut highest = SchemaVersion::INITIAL;
+    let mut at = 0;
+    while at < RecordKind::ALL.len() {
+        let level = RecordKind::ALL[at].level();
+        if level.get() > highest.get() {
+            highest = level;
+        }
+        at += 1;
+    }
+    highest
+};
 
 /// The failures of `encode`, `decode` and `Key::from_bytes`.
 #[non_exhaustive]
@@ -55,9 +72,10 @@ pub enum FormError {
     /// The body decodes to a record whose own body differs from these bytes, such as a set out of order or a
     /// varint with a needless byte, or its tag above the reader's level carries a needless byte.
     NotCanonical,
-    /// `encode` refuses a record of `kind` whose `schema_version`, `version`, differs from
-    /// `SchemaVersion::INITIAL`.
-    NotCurrent { kind: RecordKind, version: u64 },
+    NotCurrent {
+        kind: RecordKind,
+        version: u64,
+    },
     /// `Key::from_bytes` refuses bytes that are no key of the kind: an id of the wrong length, or source bytes
     /// that are not a valid `SourceId`.
     NotAKey(RecordKind),
@@ -193,7 +211,7 @@ fn body<T: Serialize, F: Flavor>(
     record: &T,
     output: F,
 ) -> Result<F::Output, FormError> {
-    if version != SchemaVersion::INITIAL {
+    if version != kind.level() {
         return Err(FormError::NotCurrent {
             kind,
             version: version.get(),
@@ -248,7 +266,7 @@ fn serialize_body<F: Flavor>(record: &Record, output: F) -> Result<F::Output, Fo
 /// encoding of the record it decodes to.
 pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
     let (tag, rest) = postcard::take_from_bytes::<u64>(bytes).map_err(from_postcard)?;
-    let reader = SchemaVersion::INITIAL.get();
+    let reader = kind.level().get();
     if tag == 0 {
         return Err(FormError::ZeroTag);
     }
@@ -268,6 +286,12 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
         return Err(FormError::TooLarge);
     }
     let record = match kind {
+        RecordKind::Event if tag < reader => {
+            return level_1::event(tag, rest, bytes).map(Record::Event);
+        }
+        RecordKind::TraceEntry if tag < reader => {
+            return level_1::trace_entry(tag, rest, bytes).map(Record::TraceEntry);
+        }
         RecordKind::Scope => Record::Scope(whole(rest)?),
         RecordKind::Event => Record::Event(whole(rest)?),
         RecordKind::Task => Record::Task(whole(rest)?),
@@ -295,6 +319,22 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
 }
 
 impl RecordKind {
+    #[must_use]
+    pub const fn level(self) -> SchemaVersion {
+        match self {
+            Self::Event | Self::TraceEntry => LEVEL_2,
+            Self::Scope
+            | Self::Task
+            | Self::Wait
+            | Self::Operation
+            | Self::Subject
+            | Self::Link
+            | Self::Claim
+            | Self::SourceCursor
+            | Self::Note => SchemaVersion::INITIAL,
+        }
+    }
+
     /// Stores persist this code in the kind column. A code is stored data: it never changes and is never reused,
     /// and a new kind takes the next unused code.
     #[must_use]
@@ -381,5 +421,6 @@ impl DeliveryId {
     }
 }
 
+mod level_1;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

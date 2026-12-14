@@ -157,7 +157,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
     let inner = store.inner.lock().expect("lock");
     assert_eq!(rows(live(&inner)), held, "bodies and versions stay");
     let (schema, user_version, meta) = state(live(&inner));
-    assert_eq!((user_version, meta), (3, (1, 3, 1, MARK)));
+    assert_eq!((user_version, meta), (3, (1, 3, 2, MARK)));
     assert_eq!(schema, layout::scratch_rows(&steps).expect("scratch"));
     drop(inner);
     drop(store);
@@ -237,7 +237,7 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     );
     let connection = connect(&dir);
     assert_eq!(state(&connection), before);
-    assert_eq!(before.2, (1, 2, 1, MARK));
+    assert_eq!(before.2, (1, 2, 2, MARK));
     assert_eq!(rows(&connection), held);
     drop(connection);
     SqliteStore::open(&dir, clock()).expect("the store still opens at layout 2");
@@ -555,7 +555,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
     );
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
-    assert_eq!((moved.1, moved.2), (4, (1, 4, 1, MARK)));
+    assert_eq!((moved.1, moved.2), (4, (1, 4, 2, MARK)));
     let data_version = || -> i64 {
         writer
             .query_row("PRAGMA data_version", [], |row| row.get(0))
@@ -566,7 +566,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
         migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         found,
-        Ok((4, 1)),
+        Ok((4, 2)),
         "the store already at layout 4 needs no step"
     );
     assert_eq!(
@@ -583,6 +583,19 @@ fn migrate_judges_the_store_under_the_write_lock() {
         unchanged,
         "the data version follows another connection's commit"
     );
+    stale
+        .execute_batch("UPDATE meta SET form_level = 1")
+        .expect("lower the form level");
+    let lowered = data_version();
+    let raised =
+        migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
+    assert_eq!(
+        raised,
+        Ok((4, 2)),
+        "a store lowered to level 1 with no pending step is raised"
+    );
+    assert_eq!(state(&connect(&dir)).2, (1, 4, 2, MARK + 1));
+    assert_ne!(data_version(), lowered, "the raise commits");
     drop((stale, writer));
     remove(&dir);
 }
@@ -724,7 +737,7 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
     assert_eq!(level, 2);
     assert_eq!(
         state(&connect(&dir)).2,
-        (1, 2, 1, 0),
+        (1, 2, 2, 0),
         "the staged write is gone"
     );
     drop(connection);
@@ -1004,7 +1017,7 @@ fn a_moved_meta_row_quarantines_an_open_handle() {
     let edits = [
         "DELETE FROM meta",
         "UPDATE meta SET layout = 3",
-        "UPDATE meta SET form_level = 2",
+        "UPDATE meta SET form_level = 3",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET layout = 0",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = 0",
     ];

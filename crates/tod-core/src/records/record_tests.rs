@@ -1,12 +1,13 @@
 use super::{
-    Alias, AliasSet, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId,
-    CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId,
-    EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion,
+    Alias, AliasSet, Authority, Budget, CancelRule, Cause, Claim, ClaimId, ClaimState, CommitId,
+    CompartmentId, Component, ComponentName, ComponentVersion, ConnectionId, ContentHash,
+    CorrelationId, Cost, DeliveredBy, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
+    EventId, EventKind, EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, GoalVersion,
     InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note,
-    NoteId, Operation, OperationId, OperationState, Origin, PayloadRef, Position, Purpose, Receipt,
-    RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves, SourceCursor, SourceId,
-    Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, TraceEntry,
-    TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
+    NoteId, Operation, OperationId, OperationState, Origin, Outcome, PayloadRef, Position, Purpose,
+    Receipt, RunId, SchemaVersion, Scope, ScopeId, ScopeName, ScopeState, Serves, SourceCursor,
+    SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp,
+    TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
 use crate::port_error::{PortError, PortErrorKind};
 
@@ -180,16 +181,23 @@ fn event_builds_empty_and_full() {
         scope,
         compartment,
         created_at,
-        schema_version: SchemaVersion::INITIAL,
+        schema_version: SchemaVersion::new(2).unwrap(),
+        delivered_by: DeliveredBy::Unrecorded,
     };
     assert_eq!(event, expected);
+    assert_eq!(event.schema_version.get(), 2);
     let correlation_id = CorrelationId::mint(at(5), 1).unwrap();
     event.subjects = vec![subject(1), subject(2)];
     event.task = Some(task_id());
     event.correlation_id = Some(correlation_id);
+    event.delivered_by = DeliveredBy::Connection(ConnectionId::new("intake").unwrap());
     assert_eq!(event.subjects, [subject(1), subject(2)]);
     assert_eq!(event.task, Some(task_id()));
     assert_eq!(event.correlation_id, Some(correlation_id));
+    assert_eq!(
+        event.delivered_by,
+        DeliveredBy::Connection(ConnectionId::new("intake").unwrap())
+    );
 }
 
 #[test]
@@ -353,9 +361,17 @@ fn trace_entry_builds_empty_and_full() {
         scope,
         compartment,
         created_at,
-        schema_version: SchemaVersion::INITIAL,
+        schema_version: SchemaVersion::new(2).unwrap(),
+        trace: None,
+        cause: Cause::Unrecorded,
+        inputs: Vec::new(),
+        started_at: None,
+        ended_at: None,
+        component: None,
+        outcome: None,
     };
     assert_eq!(entry, expected);
+    assert_eq!(entry.schema_version.get(), 2);
     let fetchable = PayloadRef::Fetchable {
         locator: Locator::new("https://example.test/trace/1").unwrap(),
         hash: ContentHash::of(b"trace"),
@@ -388,6 +404,40 @@ fn trace_entry_builds_empty_and_full() {
         entry.instruction_version,
         Some(InstructionVersion::new("v3").unwrap())
     );
+    let first = TraceId::mint(at(7), 3).unwrap();
+    let component = Component::new(
+        ComponentName::new("kernel").unwrap(),
+        ComponentVersion::new("0.1.0").unwrap(),
+    );
+    let failed = Outcome::failed(
+        FaultClass::UnknownOutcome,
+        FaultCode::new("lost-response").unwrap(),
+    );
+    entry.trace = Some(first);
+    entry.cause = Cause::By(Key::TraceEntry(first));
+    entry.inputs = vec![Key::Task(task_id()), Key::TraceEntry(first)];
+    entry.started_at = Some(at(8));
+    entry.ended_at = Some(at(9));
+    entry.component = Some(component.clone());
+    entry.outcome = Some(failed.clone());
+    assert_eq!(entry.trace, Some(first));
+    assert_eq!(entry.cause, Cause::By(Key::TraceEntry(first)));
+    assert_eq!(entry.inputs, [Key::Task(task_id()), Key::TraceEntry(first)]);
+    assert_eq!(
+        (entry.started_at, entry.ended_at),
+        (Some(at(8)), Some(at(9)))
+    );
+    assert_eq!(component.name().as_str(), "kernel");
+    assert_eq!(component.version().as_str(), "0.1.0");
+    assert_eq!(entry.component, Some(component));
+    assert_eq!(
+        failed,
+        Outcome::Failed {
+            class: FaultClass::UnknownOutcome,
+            code: FaultCode::new("lost-response").unwrap(),
+        }
+    );
+    assert_eq!(entry.outcome, Some(failed));
 }
 
 #[test]

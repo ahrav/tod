@@ -16,13 +16,15 @@
 //! record's constructor takes" in `docs/decisions/`.
 
 use super::{
-    Alias, AliasSet, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,
-    ContentHash, CorrelationId, Cost, DeliveryId, DestinationId, EventId, EventKind, EventStatus,
-    EvidenceRef, FencingToken, GoalVersion, InstructionVersion, LinkId, LinkKind, ModelVersion,
-    OperationId, OperationState, Origin, PayloadRef, Purpose, Receipt, RunId, SchemaVersion,
-    ScopeId, ScopeName, ScopeState, Serves, Statement, SubjectId, SubjectKind, TaskId, TaskState,
-    Timestamp, TraceId, TraceKind, Trigger, WaitState, WorkerId,
+    Alias, AliasSet, Authority, Budget, CancelRule, Cause, ClaimId, ClaimState, CommitId,
+    CompartmentId, Component, ContentHash, CorrelationId, Cost, DeliveredBy, DeliveryId,
+    DestinationId, EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion,
+    InstructionVersion, Key, LinkId, LinkKind, ModelVersion, OperationId, OperationState, Origin,
+    Outcome, PayloadRef, Purpose, Receipt, RunId, SchemaVersion, ScopeId, ScopeName, ScopeState,
+    Serves, Statement, SubjectId, SubjectKind, TaskId, TaskState, Timestamp, TraceId, TraceKind,
+    Trigger, WaitState, WorkerId,
 };
+use crate::ports::record_store::RecordKind;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 /// A scope: the bound of a goal, the authority it grants and the budget it may spend, with what it is called
@@ -79,6 +81,7 @@ pub struct Event {
     pub compartment: CompartmentId,
     pub created_at: Timestamp,
     pub schema_version: SchemaVersion,
+    pub delivered_by: DeliveredBy,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -168,6 +171,13 @@ pub struct TraceEntry {
     pub compartment: CompartmentId,
     pub created_at: Timestamp,
     pub schema_version: SchemaVersion,
+    pub trace: Option<TraceId>,
+    pub cause: Cause,
+    pub inputs: Vec<Key>,
+    pub started_at: Option<Timestamp>,
+    pub ended_at: Option<Timestamp>,
+    pub component: Option<Component>,
+    pub outcome: Option<Outcome>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -307,7 +317,8 @@ impl Event {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Event.level(),
+            delivered_by: DeliveredBy::Unrecorded,
         }
     }
 }
@@ -429,7 +440,14 @@ impl TraceEntry {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::TraceEntry.level(),
+            trace: None,
+            cause: Cause::Unrecorded,
+            inputs: Vec::new(),
+            started_at: None,
+            ended_at: None,
+            component: None,
+            outcome: None,
         }
     }
 }

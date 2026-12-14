@@ -8,15 +8,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::port_error::{PortError, PortErrorKind};
 use crate::records::{
-    Alias, AliasSet, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId,
-    CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId,
-    EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, FencingToken, FormError,
+    Alias, AliasSet, Authority, Budget, CancelRule, Cause, Claim, ClaimId, ClaimState, CommitId,
+    CompartmentId, Component, ComponentName, ComponentVersion, ConnectionId, ContentHash,
+    CorrelationId, Cost, DeliveredBy, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
+    EventId, EventKind, EventStatus, EvidenceRef, FaultClass, FaultCode, FencingToken, FormError,
     GoalVersion, InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator,
     MAX_BODY_LEN, ModelVersion, Note, NoteId, Operation, OperationId, OperationState, Origin,
-    PayloadRef, Position, Purpose, Receipt, RunId, SchemaVersion, Scope, ScopeId, ScopeName,
-    ScopeState, Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task,
-    TaskId, TaskState, TextError, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait,
-    WaitState, WorkerId, encode,
+    Outcome, PayloadRef, Position, Purpose, Receipt, RunId, SchemaVersion, Scope, ScopeId,
+    ScopeName, ScopeState, Serves, SourceCursor, SourceId, Statement, Subject, SubjectId,
+    SubjectKind, Task, TaskId, TaskState, TextError, Timestamp, TraceEntry, TraceId, TraceKind,
+    Trigger, Wait, WaitState, WorkerId, encode,
 };
 
 /// The most guards and puts that one transaction holds, counted together.
@@ -1114,6 +1115,9 @@ impl Mint {
                         CorrelationId::mint(ids, self.draw())
                             .expect("an id time inside the id range"),
                     );
+                    let connection =
+                        Self::long("intake-", ConnectionId::MAX_LEN, ConnectionId::new);
+                    event.delivered_by = DeliveredBy::Connection(connection);
                 }
                 Record::Event(event)
             }
@@ -1202,6 +1206,25 @@ impl Mint {
                         locator: Self::long(" Locator \u{c9}\n ", Locator::MAX_LEN, Locator::new),
                         hash: ContentHash::of(b"fetchable"),
                     };
+                    let trace = |mint: &mut Self| {
+                        TraceId::mint(ids, mint.draw()).expect("an id time inside the id range")
+                    };
+                    let (first, cause, joined) = (trace(self), trace(self), trace(self));
+                    let event =
+                        EventId::mint(ids, self.draw()).expect("an id time inside the id range");
+                    entry.trace = Some(first);
+                    entry.cause = Cause::By(Key::TraceEntry(cause));
+                    entry.inputs = vec![Key::Event(event), Key::TraceEntry(joined)];
+                    entry.started_at = Some(Timestamp::from_millis(u64::MAX - 1));
+                    entry.ended_at = Some(Timestamp::from_millis(u64::MAX));
+                    entry.component = Some(Component::new(
+                        Self::long("name-", ComponentName::MAX_LEN, ComponentName::new),
+                        Self::long("version-", ComponentVersion::MAX_LEN, ComponentVersion::new),
+                    ));
+                    entry.outcome = Some(Outcome::failed(
+                        FaultClass::InternalFault,
+                        Self::long("code-", FaultCode::MAX_LEN, FaultCode::new),
+                    ));
                 }
                 Record::TraceEntry(entry)
             }
@@ -3941,22 +3964,22 @@ fn applies_nothing(store: &dyn RecordStore, records: [&Record; 2]) {
     }
 }
 
-/// The versions refused are the successor of the constant, a version whose low 32 bits equal the constant, and
-/// the largest version.
+/// The versions refused for each kind are each version below the kind's level, the level's successor, a version
+/// whose low 32 bits equal the level, and the largest version.
 fn unknown_schema_version_is_invalid(store: &dyn RecordStore, mint: &mut Mint) {
     let held = Record::Subject(mint.subject());
     put_new(store, &held);
     let missing = mint.task().id;
-    let later = SchemaVersion::INITIAL
-        .successor()
-        .expect("a later schema version");
-    let wide =
-        SchemaVersion::new(SchemaVersion::INITIAL.get() | 1 << 32).expect("a valid schema version");
     let largest = SchemaVersion::new(u64::MAX).expect("a valid schema version");
-    let versions = [later, wide, largest];
     for kind in RecordKind::ALL {
+        let level = kind.level();
+        let below =
+            (1..level.get()).map(|version| SchemaVersion::new(version).expect("at least 1"));
+        let later = level.successor().expect("a later schema version");
+        let wide = SchemaVersion::new(level.get() | 1 << 32).expect("a valid schema version");
+        let versions: Vec<SchemaVersion> = below.chain([later, wide, largest]).collect();
         let unstamped = mint.record(kind, false);
-        for version in versions {
+        for &version in &versions {
             let stamped = with_schema(&unstamped, version);
             let fresh = Record::Task(mint.task());
             let cases = [
@@ -3976,7 +3999,7 @@ fn unknown_schema_version_is_invalid(store: &dyn RecordStore, mint: &mut Mint) {
             }
         }
         put_new(store, &unstamped);
-        for version in versions {
+        for &version in &versions {
             let raised = with_schema(&touched(&unstamped), version);
             let rule = format!("a changed put of a held {kind:?} at {version:?} is invalid");
             let transaction = put(&raised, Expect::Version(1));
@@ -5617,8 +5640,8 @@ mod tests {
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
         ClaimState, CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, FormError,
-        IntakeFailure, MAX_BODY_LEN, OperationState, Origin, SchemaVersion, SourceId, TaskId,
-        TaskState, Timestamp, WaitState,
+        IntakeFailure, MAX_BODY_LEN, OperationState, Origin, SourceId, TaskId, TaskState,
+        Timestamp, WaitState,
     };
 
     /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
@@ -7508,7 +7531,7 @@ mod tests {
             }
             let transaction = if self.fault == Fault::NormalizesSchema {
                 let puts = transaction.puts.iter().map(|put| Put {
-                    record: with_schema(&put.record, SchemaVersion::INITIAL),
+                    record: with_schema(&put.record, put.record.kind().level()),
                     expect: put.expect,
                 });
                 Transaction {

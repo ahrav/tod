@@ -558,7 +558,7 @@ fn validate(
     )?;
     // The engine marks the store read-only at its first read where the header's write version is above 2.
     writable(connection, "check that the store file writes")?;
-    if current < steps.len() {
+    if current < steps.len() || meta.level < layout::FORM_LEVEL {
         (meta, schema) = migrate(connection, steps, main)?;
     }
     Ok((meta, schema))
@@ -647,20 +647,31 @@ fn migrate(
         PENDING_STEPS,
         |guard| {
             let (current, meta, schema) = check(guard, steps, main)?;
-            if current == steps.len() {
+            if current == steps.len() && meta.level == layout::FORM_LEVEL {
                 return Ok((meta, schema));
             }
-            if meta.layout < layout::LEAST_POPULATED && scalar(guard, POPULATED, POPULATED_STEP)? {
-                return Err(OpenError::PopulatedOlderLayout {
-                    found: meta.layout,
-                    least: layout::LEAST_POPULATED,
-                });
+            if current < steps.len() {
+                if meta.layout < layout::LEAST_POPULATED
+                    && scalar(guard, POPULATED, POPULATED_STEP)?
+                {
+                    return Err(OpenError::PopulatedOlderLayout {
+                        found: meta.layout,
+                        least: layout::LEAST_POPULATED,
+                    });
+                }
+                layout::apply(guard, steps, current).map_err(OpenError::engine(PENDING_STEPS))?;
             }
-            layout::apply(guard, steps, current).map_err(OpenError::engine(PENDING_STEPS))?;
+            if meta.level < layout::FORM_LEVEL {
+                layout::raise(guard).map_err(OpenError::engine(PENDING_STEPS))?;
+            }
             // `migrate` requires `check` to confirm completion before `COMMIT`, even when `apply` succeeds.
             // The steps' pages stand in the cache, so the length check reads no whole file here.
             match check(guard, steps, Path::new(""))? {
-                (current, meta, schema) if current == steps.len() => Ok((meta, schema)),
+                (current, meta, schema)
+                    if current == steps.len() && meta.level == layout::FORM_LEVEL =>
+                {
+                    Ok((meta, schema))
+                }
                 _ => Err(OpenError::setting(PENDING_STEPS)),
             }
         },
