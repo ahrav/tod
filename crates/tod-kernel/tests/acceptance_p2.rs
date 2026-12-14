@@ -19,7 +19,7 @@ mod acceptance {
     mod p2 {
         use std::collections::{BTreeMap, VecDeque};
         use std::panic::{self, AssertUnwindSafe};
-        use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+        use std::sync::{Arc, Mutex};
 
         use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::blob_store::BlobStore;
@@ -29,10 +29,10 @@ mod acceptance {
         };
         use tod_core::ports::intake::{Arrival, Batch, Intake};
         use tod_core::ports::record_store::{
-            CommitError, Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction,
-            Versioned,
+            CommitError, Expect, InMemoryRecordStore, IndexEntry, PageLimit, Record, RecordKind,
+            RecordStore, Transaction, Versioned,
         };
-        use tod_core::ports::wiring::InMemoryPorts;
+        use tod_core::ports::wiring::{InMemoryPorts, Ports};
         use tod_core::records::{
             Authority, Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
             DeliveryKey, Event, EventId, EventKind, EventStatus, IntakeFailure, Key, Locator,
@@ -42,55 +42,9 @@ mod acceptance {
         use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
         use tod_kernel::{Kernel, KernelError};
 
-        use crate::support::{Hooked, NoScan};
-
-        /// `TOD_SEED` as a decimal unsigned 64-bit value, 0 when unset. A set value that does not parse fails
-        /// the case that reads it.
-        fn tod_seed() -> u64 {
-            let Some(text) = std::env::var_os("TOD_SEED") else {
-                return 0;
-            };
-            let text = text.to_string_lossy();
-            let digits = text.bytes().all(|byte| byte.is_ascii_digit());
-            match text.parse::<u64>() {
-                Ok(seed) if digits => seed,
-                _ => panic!("TOD_SEED={text:?} is not a decimal unsigned 64-bit value"),
-            }
-        }
-
-        /// A case's own stream of choices: SplitMix64 over the seed and the case's name.
-        struct Stream {
-            state: u64,
-        }
+        use crate::support::{Hooked, NoScan, Stream, locked as lock, tod_seed};
 
         impl Stream {
-            fn new(seed: u64, label: &str) -> Self {
-                let label = label.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                    (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-                });
-                Self {
-                    state: seed ^ label,
-                }
-            }
-
-            fn draw(&mut self) -> u64 {
-                self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                let mut mixed = self.state;
-                mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                mixed ^ (mixed >> 31)
-            }
-
-            /// A value in `low..=high`, from one draw. The full range of `u64` is the draw itself.
-            fn between(&mut self, low: u64, high: u64) -> u64 {
-                assert!(low <= high, "the range {low}..={high} is inverted");
-                let draw = self.draw();
-                match (high - low).checked_add(1) {
-                    Some(span) => low + draw % span,
-                    None => draw,
-                }
-            }
-
             fn count(&mut self, low: usize, high: usize) -> usize {
                 self.between(low as u64, high as u64) as usize
             }
@@ -138,7 +92,12 @@ mod acceptance {
             },
         }
 
-        type Replies = Mutex<BTreeMap<SourceId, VecDeque<Option<PortError>>>>;
+        type Replies<T> = Mutex<BTreeMap<SourceId, VecDeque<Option<T>>>>;
+
+        enum AckFault {
+            BeforeApply(PortError),
+            AfterApply(PortError),
+        }
 
         /// The wiring's own intake behind a script: a source named in `reads` holds the replies of its next
         /// reads in order, an error to return once, whatever the read's `after`, or `None` for a read that goes
@@ -147,16 +106,12 @@ mod acceptance {
         /// gives; the cases use it because the kernel stores every returned error alike (EX-FAIL).
         struct Scripted {
             inner: Arc<dyn Intake>,
-            reads: Replies,
-            acks: Replies,
+            reads: Replies<PortError>,
+            acks: Replies<AckFault>,
             faults: Mutex<usize>,
             calls: Mutex<Vec<Call>>,
             unbounded: Mutex<bool>,
             batch: Mutex<Option<Batch>>,
-        }
-
-        fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-            mutex.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
         impl Scripted {
@@ -192,18 +147,31 @@ mod acceptance {
             }
 
             fn lose_next_ack(&self, source: &SourceId, error: PortError) {
-                lock(&self.acks).insert(source.clone(), VecDeque::from([Some(error)]));
+                lock(&self.acks).insert(
+                    source.clone(),
+                    VecDeque::from([Some(AckFault::BeforeApply(error))]),
+                );
             }
 
             fn lose_second_ack(&self, source: &SourceId, error: PortError) {
-                lock(&self.acks).insert(source.clone(), VecDeque::from([None, Some(error)]));
+                lock(&self.acks).insert(
+                    source.clone(),
+                    VecDeque::from([None, Some(AckFault::BeforeApply(error))]),
+                );
+            }
+
+            fn lose_next_ack_reply(&self, source: &SourceId, error: PortError) {
+                lock(&self.acks).insert(
+                    source.clone(),
+                    VecDeque::from([Some(AckFault::AfterApply(error))]),
+                );
             }
 
             fn faults(&self) -> usize {
                 *lock(&self.faults)
             }
 
-            fn scripted(&self, replies: &Replies, source: &SourceId) -> Option<PortError> {
+            fn scripted<T>(&self, replies: &Replies<T>, source: &SourceId) -> Option<T> {
                 let reply = lock(replies).get_mut(source).and_then(VecDeque::pop_front);
                 let error = reply.flatten();
                 *lock(&self.faults) += usize::from(error.is_some());
@@ -249,7 +217,11 @@ mod acceptance {
                 };
                 lock(&self.calls).push(call);
                 match self.scripted(&self.acks, source) {
-                    Some(error) => Err(error),
+                    Some(AckFault::BeforeApply(error)) => Err(error),
+                    Some(AckFault::AfterApply(error)) => {
+                        self.inner.ack(source, through)?;
+                        Err(error)
+                    }
                     None => self.inner.ack(source, through),
                 }
             }
@@ -311,6 +283,37 @@ mod acceptance {
                 compartment: CompartmentId,
                 hash: &ContentHash,
             ) -> Result<Option<Vec<u8>>, PortError> {
+                self.inner.get(compartment, hash)
+            }
+        }
+
+        struct CountedBlobs {
+            inner: Arc<dyn BlobStore>,
+            calls: Mutex<usize>,
+        }
+
+        impl CountedBlobs {
+            fn calls(&self) -> usize {
+                *lock(&self.calls)
+            }
+        }
+
+        impl BlobStore for CountedBlobs {
+            fn put(
+                &self,
+                compartment: CompartmentId,
+                bytes: &[u8],
+            ) -> Result<ContentHash, PortError> {
+                *lock(&self.calls) += 1;
+                self.inner.put(compartment, bytes)
+            }
+
+            fn get(
+                &self,
+                compartment: CompartmentId,
+                hash: &ContentHash,
+            ) -> Result<Option<Vec<u8>>, PortError> {
+                *lock(&self.calls) += 1;
                 self.inner.get(compartment, hash)
             }
         }
@@ -426,12 +429,41 @@ mod acceptance {
             }
 
             fn kernel_over(&self, store: Arc<dyn RecordStore>, draw: u128) -> Kernel {
+                self.worker_over(store, draw).0
+            }
+
+            fn worker_over(
+                &self,
+                store: Arc<dyn RecordStore>,
+                draw: u128,
+            ) -> (Kernel, InMemoryPorts) {
+                let (ports, worker) = self.worker_ports(store);
+                let id = WorkerId::mint(self.now(), draw).unwrap();
+                (Kernel::new(ports, id), worker)
+            }
+
+            fn worker_ports(&self, store: Arc<dyn RecordStore>) -> (Ports, InMemoryPorts) {
                 let worker = self.ports.worker();
                 worker.clock().set(self.ports.clock().now());
                 let mut ports = worker.ports();
                 ports.record_store = store;
                 ports.intake = self.intake.clone();
-                Kernel::new(ports, WorkerId::mint(self.now(), draw).unwrap())
+                (ports, worker)
+            }
+
+            fn counted_over(
+                &self,
+                store: Arc<dyn RecordStore>,
+                draw: u128,
+            ) -> (Kernel, Arc<CountedBlobs>) {
+                let (mut ports, _) = self.worker_ports(store);
+                let blobs = Arc::new(CountedBlobs {
+                    inner: ports.blob_store.clone(),
+                    calls: Mutex::default(),
+                });
+                ports.blob_store = blobs.clone();
+                let id = WorkerId::mint(self.now(), draw).unwrap();
+                (Kernel::new(ports, id), blobs)
             }
 
             fn kernel_with_slow_blobs(&self, store: Arc<Hooked>, draw: u128, gap: u64) -> Kernel {
@@ -1064,6 +1096,7 @@ mod acceptance {
                     let ends = world.push_keys(&ci, &second);
                     world.advance(gap);
                     let (before, events) = (world.cursor(&ci), world.events().len());
+                    let owned = world.source_ids(&ci);
                     world.intake.forget_calls();
                     world.intake.fail_second_read(&ci, error.clone());
                     let taken = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
@@ -1098,6 +1131,9 @@ mod acceptance {
                     assert_eq!(world.intake.calls(), drained(&ci, chunk_end, last));
                     let named = named(&[&taken, &again, &rest]);
                     assert_eq!(named, world.ids(&ci, &second), "each id in one answer");
+                    let mut owed = [owned, named].concat();
+                    owed.sort_unstable();
+                    assert_eq!(world.source_ids(&ci), owed, "no event outside the answers");
                 }
             });
         }
@@ -1535,7 +1571,7 @@ mod acceptance {
                         "the chunk's events stand"
                     );
                     assert_eq!(world.acked(&ci), Position::START);
-                    world.push_keys(&ci, &waiting);
+                    let waiting_at = world.push_keys(&ci, &waiting);
                     world.fail(&ci, &error);
                     assert!(world.cursor(&ci).last_failure.is_some());
                     world.advance(gap);
@@ -1568,6 +1604,15 @@ mod acceptance {
                         world.acked(&ci),
                         position,
                         "the empty read's acknowledgement stands in for the lost one"
+                    );
+                    // The source holds each waiting delivery behind the repaired position, in push order.
+                    let arrivals = waiting.iter().map(|key| arrival(key, key.as_bytes()));
+                    let retained =
+                        Batch::new(position, waiting_at.into_iter().zip(arrivals).collect());
+                    assert_eq!(
+                        world.ports.intake().read(&ci, position, waiting.len() + 1),
+                        Ok(retained.expect("positions that rise from the repair")),
+                        "the repair keeps the waiting deliveries"
                     );
                 },
             );
@@ -1686,6 +1731,149 @@ mod acceptance {
             });
         }
 
+        #[test]
+        fn pending_events_recovers_a_chunk_whose_commit_reply_is_lost() {
+            run(
+                "pending_events_recovers_a_chunk_whose_commit_reply_is_lost",
+                |stream| {
+                    let (start, skew) = clocks(stream);
+                    let keys = stream.keys("lost", COMMIT + 1, 2 * COMMIT - 1);
+                    let ci = source("ci");
+                    for prefix in [0, COMMIT] {
+                        let world = World::new(start, skew);
+                        world.register(&ci, BOUND);
+                        let keys = &keys[COMMIT - prefix..];
+                        let ends = world.push_keys(&ci, keys);
+                        let last = *ends.last().unwrap();
+                        let store = world.hooked();
+                        store.lose_commit_reply_after(usize::from(prefix != 0));
+                        let kernel = world.kernel_over(store.clone(), 4);
+                        let answer = kernel.intake(&ci, 2 * COMMIT).map(sorted);
+                        let mut calls = vec![read_of(&ci, Position::START)];
+                        let mut replies = vec![];
+                        let acked = if prefix == 0 {
+                            assert_eq!(answer, Err(KernelError::Unavailable));
+                            Position::START
+                        } else {
+                            let through = ends[prefix - 1];
+                            let known = world.ids(&ci, &keys[..prefix]);
+                            assert_eq!(answer, Ok(IntakeOutcome::new(known, 0, through)));
+                            calls.extend([ack_of(&ci, through), read_of(&ci, through)]);
+                            replies.push(Ok(()));
+                            through
+                        };
+                        replies.push(Err(CommitError::Unavailable));
+                        assert_eq!(store.commit_attempts(), replies);
+                        assert_eq!(world.intake.calls(), calls);
+                        assert_eq!(world.positions(&ci), [last, acked]);
+
+                        let reader = world.kernel_over(world.no_scan(), 5);
+                        let all = world.ids(&ci, keys);
+                        assert_eq!(reader.pending_events(&ci), Ok(all.clone()));
+                        world.intake.forget_calls();
+                        assert_eq!(
+                            reader.intake(&ci, COMMIT),
+                            Ok(IntakeOutcome::new(vec![], 0, last))
+                        );
+                        assert_eq!(
+                            world.intake.calls(),
+                            [read_of(&ci, last), ack_of(&ci, last)]
+                        );
+                        assert_eq!(world.positions(&ci), [last; 2]);
+                        assert_eq!(world.source_ids(&ci), all);
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn a_lost_ack_reply_preserves_the_outcome_and_repeats_the_ack() {
+            run(
+                "a_lost_ack_reply_preserves_the_outcome_and_repeats_the_ack",
+                |stream| {
+                    let (start, skew) = clocks(stream);
+                    let keys = stream.keys("ack", 1, COMMIT - 1);
+                    let error = port_error(stream, PortErrorKind::OutcomeUnknown, 1);
+                    let ci = source("ci");
+                    let world = World::new(start, skew);
+                    world.register(&ci, BOUND);
+                    let last = *world.push_keys(&ci, &keys).last().unwrap();
+                    world.intake.lose_next_ack_reply(&ci, error);
+                    let answer = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
+                    let all = world.ids(&ci, &keys);
+                    assert_eq!(answer, Ok(IntakeOutcome::new(all.clone(), 0, last)));
+                    assert_eq!(world.intake.faults(), 1);
+                    assert_eq!(
+                        world.intake.calls(),
+                        [read_of(&ci, Position::START), ack_of(&ci, last)]
+                    );
+                    assert_eq!(world.positions(&ci), [last; 2]);
+
+                    world.intake.forget_calls();
+                    assert_eq!(
+                        world.kernel.intake(&ci, COMMIT),
+                        Ok(IntakeOutcome::new(vec![], 0, last))
+                    );
+                    assert_eq!(
+                        world.intake.calls(),
+                        [read_of(&ci, last), ack_of(&ci, last)]
+                    );
+                    assert_eq!(world.source_ids(&ci), all);
+                },
+            );
+        }
+
+        #[test]
+        fn an_id_out_of_range_behind_a_committed_chunk() {
+            run("an_id_out_of_range_behind_a_committed_chunk", |stream| {
+                let (start, skew) = clocks(stream);
+                let keys = stream.keys("unminted", COMMIT + 1, 2 * COMMIT - 1);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                let ends = world.push_keys(&ci, &keys);
+                let (chunk_end, last) = (ends[COMMIT - 1], *ends.last().unwrap());
+                let store = world.hooked();
+                let (kernel, worker) = world.worker_over(store.clone(), 4);
+                let past = Timestamp::from_millis(1 << 48);
+                assert_eq!(EventId::mint(past, 0), None, "no id holds this time");
+                store.before_commit(move || worker.clock().set(past));
+                let first = kernel.intake(&ci, 2 * COMMIT).map(sorted);
+                let ahead = world.ids(&ci, &keys[..COMMIT]);
+                assert_eq!(first, Ok(IntakeOutcome::new(ahead, 0, chunk_end)));
+                assert_eq!(store.ran().before_commit, 1, "the clock moved");
+                assert_eq!(store.commit_attempts(), [Ok(())]);
+                let start_read = read_of(&ci, Position::START);
+                let calls = [start_read, ack_of(&ci, chunk_end), read_of(&ci, chunk_end)];
+                assert_eq!(world.intake.calls(), calls);
+                let events = world.events();
+                assert_eq!(events.len(), COMMIT);
+                assert_eq!(world.positions(&ci), [chunk_end; 2]);
+
+                world.intake.forget_calls();
+                let again = kernel.intake(&ci, 2 * COMMIT);
+                assert_eq!(again, Err(KernelError::OutOfRange));
+                assert_eq!(store.commit_attempts(), [Ok(())]);
+                assert_eq!(world.intake.calls(), [read_of(&ci, chunk_end)]);
+                assert_eq!(world.events(), events);
+                assert_eq!(world.positions(&ci), [chunk_end; 2]);
+
+                world.intake.forget_calls();
+                let other = world.hooked();
+                let rest = world.kernel_over(other.clone(), 5).intake(&ci, 2 * COMMIT);
+                let rest = rest.map(sorted);
+                let behind = world.ids(&ci, &keys[COMMIT..]);
+                assert_eq!(rest, Ok(IntakeOutcome::new(behind, 0, last)));
+                assert_eq!(other.commit_attempts(), [Ok(()), Ok(())]);
+                assert_eq!(world.intake.calls(), drained(&ci, chunk_end, last));
+                assert_eq!(world.positions(&ci), [last; 2]);
+                let named = named(&[&first, &again, &rest]);
+                assert_eq!(named, world.source_ids(&ci), "each id in one answer");
+                assert_eq!(world.events().len(), keys.len());
+            });
+        }
+
         /// If the second acknowledgement fails, `intake` returns `Ok` with both chunks' ids and the second chunk's
         /// end position.
         #[test]
@@ -1703,7 +1891,6 @@ mod acceptance {
                     world.register(&ci, BOUND);
                     let ends = world.push_keys(&ci, &keys);
                     let (chunk_end, last) = (ends[COMMIT - 1], *ends.last().unwrap());
-                    world.intake.forget_calls();
                     world.intake.lose_second_ack(&ci, error.clone());
                     let both = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
                     let all = world.ids(&ci, &keys);
@@ -1777,7 +1964,6 @@ mod acceptance {
                 let kind = EventKind::new("build").unwrap();
                 let key = DeliveryKey::new(&refused).unwrap();
                 world.push(&ci, Arrival::new(key, kind, subjects, b"refused".to_vec()));
-                world.intake.forget_calls();
                 let commits = world.commits();
                 let first = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
                 let ahead = world.ids(&ci, &keys);
@@ -2648,6 +2834,107 @@ mod acceptance {
             });
         }
 
+        /// If a chunk of repeats alone commits and the next read fails, `intake` returns `Ok` with no id, the
+        /// chunk's duplicate count and end position.
+        #[test]
+        fn a_failed_read_behind_a_chunk_of_repeats_alone() {
+            run("a_failed_read_behind_a_chunk_of_repeats_alone", |stream| {
+                let (start, skew) = clocks(stream);
+                let key = stream.keys("repeated", 1, 1).remove(0);
+                let kind = KINDS[stream.count(0, 2)];
+                let error = port_error(stream, kind, 1);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                let taken = world.push(&ci, arrival(&key, key.as_bytes()));
+                world.kernel.intake(&ci, COMMIT).unwrap();
+                let stored = world.source_ids(&ci);
+                assert_eq!(stored.len(), 1, "the repeated key's one event");
+                let ends = world.push_keys(&ci, &vec![key.clone(); COMMIT + 1]);
+                let (chunk_end, last) = (ends[COMMIT - 1], *ends.last().unwrap());
+                let (events, faults) = (world.events(), world.intake.faults());
+                world.intake.forget_calls();
+                world.intake.fail_second_read(&ci, error.clone());
+                let first = world.kernel.intake(&ci, 2 * COMMIT);
+                assert_eq!(first, Ok(IntakeOutcome::new(vec![], COMMIT, chunk_end)));
+                assert_eq!(world.intake.faults(), faults + 1, "the second read failed");
+                let calls = [
+                    read_of(&ci, taken),
+                    ack_of(&ci, chunk_end),
+                    read_of(&ci, chunk_end),
+                ];
+                assert_eq!(world.intake.calls(), calls);
+                assert_eq!(world.events(), events, "a repeat stores nothing");
+                assert_eq!(world.positions(&ci), [chunk_end; 2]);
+                let failure = IntakeFailure::new(world.now(), error);
+                assert_eq!(world.cursor(&ci).last_failure, Some(failure));
+
+                world.intake.forget_calls();
+                let rest = world.kernel.intake(&ci, 2 * COMMIT);
+                assert_eq!(rest, Ok(IntakeOutcome::new(vec![], 1, last)));
+                assert_eq!(world.intake.calls(), drained(&ci, chunk_end, last));
+                assert_eq!(world.positions(&ci), [last; 2]);
+                assert_eq!(world.events(), events);
+                assert_eq!(world.source_ids(&ci), stored, "no event behind a repeat");
+            });
+        }
+
+        /// When the commit that stores a failed read fails, `intake` returns `Contended` after `PLANS` cursor
+        /// conflicts or `Unavailable` on `CommitError::Unavailable`, and the cursor keeps its fields.
+        #[test]
+        fn a_failed_read_whose_storing_commit_fails() {
+            run("a_failed_read_whose_storing_commit_fails", |stream| {
+                let (start, skew) = clocks(stream);
+                let keys = stream.keys("unread", 1, COMMIT);
+                let kind = KINDS[stream.count(0, 2)];
+                let error = port_error(stream, kind, 1);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                let last = *world.push_keys(&ci, &keys).last().unwrap();
+                let before = world.cursor(&ci);
+                let store = world.hooked();
+                let kernel = world.kernel_over(store.clone(), 4);
+                for _ in 0..PLANS {
+                    store.before_commit(world.peer_put_of_cursor(&ci));
+                }
+                world.intake.fail_next_read(&ci, error.clone());
+                let contended = kernel.intake(&ci, 2 * COMMIT);
+                assert_eq!(contended, Err(KernelError::Contended));
+                assert_eq!(world.intake.faults(), 1, "the read failed");
+                assert_eq!(store.ran().before_commit, PLANS);
+                let conflict = Err(CommitError::Conflict(Key::SourceCursor(ci.clone())));
+                let mut attempts = vec![conflict; PLANS];
+                assert_eq!(store.commit_attempts(), attempts);
+                let failed_read = [read_of(&ci, Position::START)];
+                assert_eq!(world.intake.calls(), failed_read, "one read");
+                assert_eq!(world.cursor(&ci), before, "the failure is not stored");
+
+                world.intake.forget_calls();
+                store.records().kill_after(0);
+                world.intake.fail_next_read(&ci, error);
+                let unavailable = kernel.intake(&ci, 2 * COMMIT);
+                assert_eq!(unavailable, Err(KernelError::Unavailable));
+                assert_eq!(world.intake.faults(), 2, "the read failed again");
+                assert!(store.records().killed(), "the handle met the kill");
+                attempts.push(Err(CommitError::Unavailable));
+                assert_eq!(store.commit_attempts(), attempts);
+                assert_eq!(world.intake.calls(), failed_read, "one read");
+                assert_eq!(world.cursor(&ci), before, "the failure is not stored");
+                assert_eq!(world.events(), []);
+                assert_eq!(world.acked(&ci), Position::START);
+
+                world.intake.forget_calls();
+                let rest = world.kernel.intake(&ci, 2 * COMMIT).map(sorted);
+                assert_eq!(rest, Ok(IntakeOutcome::new(world.ids(&ci, &keys), 0, last)));
+                assert_eq!(world.intake.calls(), drained(&ci, Position::START, last));
+                let named = named(&[&contended, &unavailable, &rest]);
+                assert_eq!(named, world.source_ids(&ci), "each id in one answer");
+            });
+        }
+
         #[test]
         fn pending_events_lists_what_a_dropped_answer_stored() {
             run(
@@ -2689,15 +2976,18 @@ mod acceptance {
                     }
                     assert_eq!(
                         reader.pending_events(&ci),
-                        Ok(stored),
+                        Ok(stored.clone()),
                         "bound events stay listed"
                     );
 
                     let through = *world.push_keys(&ci, &later).last().unwrap();
                     let next = reader.intake(&ci, COMMIT).map(sorted);
                     let behind = world.ids(&ci, &later);
-                    assert_eq!(next, Ok(IntakeOutcome::new(behind, 0, through)));
+                    assert_eq!(next, Ok(IntakeOutcome::new(behind.clone(), 0, through)));
                     assert_eq!(world.acked(&ci), through);
+                    let mut owed = [stored, behind].concat();
+                    owed.sort_unstable();
+                    assert_eq!(world.source_ids(&ci), owed, "no event outside the answers");
                     let missing = KernelError::NotFound(Key::SourceCursor(unknown.clone()));
                     assert_eq!(reader.pending_events(&unknown), Err(missing));
                 },
@@ -2801,6 +3091,129 @@ mod acceptance {
                     assert_eq!(world.intake.calls(), calls);
                     assert_eq!(world.cursor(&ci).last_failure, Some(refusal(world.now())));
                 }
+            });
+        }
+
+        /// When a peer commits between two pages, `pending_events` lists each id pending through the call once, in
+        /// ascending order, through record-store reads alone. If a page read fails, `pending_events` returns
+        /// `Unavailable`.
+        #[test]
+        fn pending_events_pages_beside_a_peers_commits() {
+            run("pending_events_pages_beside_a_peers_commits", |stream| {
+                let (start, skew) = clocks(stream);
+                let page = PageLimit::MAX.get();
+                let keys = stream.keys("paged", page + 1, 2 * page);
+                let [early, late] = [start, start + skew + 1].map(|at| {
+                    let at = Timestamp::from_millis(at);
+                    EventId::mint(at, u128::from(stream.draw())).unwrap()
+                });
+                let handled = stream.count(0, keys.len() - 1);
+                let gap = stream.between(1, 1_000);
+                let ci = source("ci");
+
+                let world = World::new(start, skew);
+                world.register(&ci, BOUND);
+                assert_eq!(
+                    world.kernel.pending_events(&ci),
+                    Ok(vec![]),
+                    "nothing pending"
+                );
+                let last = *world.push_keys(&ci, &keys).last().unwrap();
+                let taken = world.kernel.intake(&ci, keys.len()).unwrap();
+                assert_eq!(taken.stored.len(), keys.len());
+                let stored = world.source_ids(&ci);
+                assert_eq!(
+                    sorted(taken),
+                    IntakeOutcome::new(stored.clone(), 0, last),
+                    "the intake names each stored event once"
+                );
+                assert_eq!(
+                    world.ids(&ci, &keys),
+                    stored,
+                    "one stored event for each pushed key"
+                );
+                assert!(early < stored[0] && stored[keys.len() - 1] < late);
+                world.advance(gap);
+
+                // Between the read's first page and its second, a peer puts the cursor and stores two events of
+                // the source: `early` sorts ahead of the first page, and `late` behind every stored id.
+                let store = world.hooked();
+                let (reader, blobs) = world.counted_over(store.clone(), 4);
+                let peer = world.ports.record_store().worker();
+                let moved = world.peer_put_of_cursor(&ci);
+                let first_page_id = stored[usize::from(handled == 0)];
+                let mut first_page_event = world.event(first_page_id);
+                first_page_event.status = EventStatus::Handled;
+                let version = peer
+                    .get(&Key::Event(first_page_id))
+                    .unwrap()
+                    .unwrap()
+                    .version();
+                let events = [(early, "early"), (late, "late")].map(|(id, key)| {
+                    let delivery = DeliveryId::new(ci.clone(), DeliveryKey::new(key).unwrap());
+                    let kind = EventKind::new("build").unwrap();
+                    let hash = ContentHash::of(key.as_bytes());
+                    let (scope, compartment) = (world.scope, world.compartment);
+                    Event::new(id, delivery, kind, hash, scope, compartment, world.now())
+                });
+                store.after_read(move || {
+                    moved();
+                    let put = Transaction::new()
+                        .put(Record::Event(first_page_event), Expect::Version(version));
+                    let put = events.into_iter().fold(put, |put, event| {
+                        put.put(Record::Event(event), Expect::Absent)
+                    });
+                    assert_eq!(peer.commit(put), Ok(()));
+                });
+                let calls = world.intake.calls();
+                let cursor = Key::SourceCursor(ci.clone());
+                let point_reads = |reads: usize| vec![cursor.clone(); reads];
+                let listed = reader.pending_events(&ci);
+                assert_eq!(store.gets(), point_reads(1), "one point read, the cursor's");
+                assert_eq!(
+                    store.ran().after_read,
+                    1,
+                    "the peer committed inside the read"
+                );
+                let through = [stored.clone(), vec![late]].concat();
+                assert_eq!(
+                    listed,
+                    Ok(through),
+                    "each id pending through the call, once"
+                );
+                assert_eq!(world.event(first_page_id).status, EventStatus::Handled);
+
+                // A later read lists the event stored behind the first read's cursor, and a handled event leaves
+                // the list.
+                let mut event = world.event(stored[handled]);
+                event.status = EventStatus::Handled;
+                world.put(Record::Event(event));
+                let mut pending = [vec![early], stored.clone(), vec![late]].concat();
+                pending.retain(|id| *id != stored[handled] && *id != first_page_id);
+                assert_eq!(reader.pending_events(&ci), Ok(pending));
+                assert_eq!(store.gets(), point_reads(2));
+
+                let entry = IndexEntry::PendingSource(ci.clone());
+                let (faults, failing) = (store.clone(), entry.clone());
+                store.after_read(move || faults.fail_read_of(failing, PortErrorKind::Unavailable));
+                assert_eq!(reader.pending_events(&ci), Err(KernelError::Unavailable));
+                assert_eq!(
+                    store.ran().after_read,
+                    2,
+                    "the fault was queued behind a page"
+                );
+                assert_eq!(store.faults_at(), [(entry, PortErrorKind::Unavailable)]);
+                assert_eq!(store.commit_attempts(), [], "the reads commit nothing");
+                assert_eq!(world.intake.calls(), calls, "the reads call no source");
+                assert_eq!(
+                    store.gets(),
+                    point_reads(3),
+                    "each read's one point read is the cursor's"
+                );
+                assert_eq!(blobs.calls(), 0, "the reads call no blob port");
+                world.push(&ci, arrival("counted", b"counted"));
+                reader.intake(&ci, 1).unwrap();
+                assert_eq!(blobs.calls(), 1, "the reader's blob calls are counted");
             });
         }
     }
