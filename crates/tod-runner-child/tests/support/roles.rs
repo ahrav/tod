@@ -5,7 +5,7 @@ use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tod_core::run::RunRequest;
 
@@ -177,6 +177,45 @@ pub(crate) fn guarded<T: Send + 'static>(
     result
         .recv_timeout(HANG_GUARD)
         .unwrap_or_else(|error| panic!("{what} returns inside the hang guard: {error}"))
+}
+
+struct HeldClock(u32);
+
+impl Drop for HeldClock {
+    fn drop(&mut self) {
+        crate::child::set_clock(self.0, None);
+    }
+}
+
+/// `call` must begin an end attempt for child `pid`. The child's clock holds the instant of the entry until
+/// `grace_end` returns the attempt's grace end, and holds that grace end until `call` returns.
+#[track_caller]
+pub(crate) fn at_grace_end<T: Send + 'static>(
+    pid: u32,
+    grace_end: impl Fn() -> Option<Instant>,
+    call: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let clock = HeldClock(pid);
+    crate::child::set_clock(pid, Some(Instant::now()));
+    let (done, result) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(call());
+    });
+    let mut paces = 0;
+    let grace_end = loop {
+        if let Some(grace_end) = grace_end() {
+            break grace_end;
+        }
+        paces += 1;
+        assert!(paces < BOUND, "the call begins an end attempt");
+        thread::sleep(PACE);
+    };
+    crate::child::set_clock(pid, Some(grace_end));
+    let result = result
+        .recv_timeout(HANG_GUARD)
+        .unwrap_or_else(|error| panic!("the call returns inside the hang guard: {error}"));
+    drop(clock);
+    result
 }
 
 pub(crate) fn gone(pid: u32) -> bool {

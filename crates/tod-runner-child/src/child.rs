@@ -669,15 +669,26 @@ mod tests {
         let pid = child.id();
         let own = roles::Identity::of(pid);
         let failed = super::fail_reads(pid);
-        let ((killed, outcome), grace_end, mut child) =
-            roles::guarded("the end attempt", move || {
-                let grace_end = Instant::now() + grace;
-                let ended = end(&mut child, grace_end, grace_end + REAP_BOUND, true);
-                (ended, grace_end, child)
-            });
+        let clock = HeldClock(pid);
+        let begun = Instant::now();
+        super::set_clock(pid, Some(begun));
+        let grace_end = begun + grace;
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || {
+            let ended = end(&mut child, grace_end, grace_end + REAP_BOUND, true);
+            let _ = done.send((ended, child));
+        });
+        while Instant::now() < grace_end {
+            thread::sleep(PACE);
+        }
+        super::set_clock(pid, Some(grace_end));
+        let ((killed, outcome), mut child) = result
+            .recv_timeout(roles::HANG_GUARD)
+            .expect("end returns inside the hang guard");
+        drop(clock);
         assert!(
             matches!(outcome, Outcome::Reaped),
-            "the attempt collects the child that runs on, though each read of its state fails"
+            "the attempt, whose clock stands at its grace's end from the kill on, collects the child that runs on, though each read of its state fails"
         );
         assert!(
             killed.is_some_and(|killed| killed >= grace_end),

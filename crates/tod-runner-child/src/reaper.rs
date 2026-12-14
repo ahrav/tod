@@ -123,7 +123,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use tod_core::port_error::PortErrorKind;
+    use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::runner::{RunEnd, RunPoll};
 
     use super::{COLLECTED, Handed, PACE, REFUSALS, UNKILLABLE};
@@ -208,6 +208,16 @@ mod tests {
             .remove(&pid)
             .expect("the reaper collected the child's exit status");
         (wait, collected.code(), collected.signal())
+    }
+
+    #[track_caller]
+    fn stopped_at_its_grace_end(run: &Arc<Run>, pid: u32) -> Result<(), PortError> {
+        let (traced, ending) = (Arc::clone(run), Arc::clone(run));
+        roles::at_grace_end(
+            pid,
+            move || traced.trace().first().map(|attempt| attempt.grace_end),
+            move || ending.end(RunEnd::Stopped),
+        )
     }
 
     #[track_caller]
@@ -406,10 +416,11 @@ mod tests {
             !own.gone() && !roles::exited(pid),
             "the child whose kill the system refuses runs on in the reaper's hands"
         );
-        let stopped = roles::guarded("the stop of the watched run", move || {
-            watched.end(RunEnd::Stopped)
-        });
-        assert_eq!(stopped, Ok(()), "the watched child is killed and reaped");
+        assert_eq!(
+            stopped_at_its_grace_end(&watched, watched_pid),
+            Ok(()),
+            "the watched child is killed and reaped by an attempt whose clock stands at its grace's end"
+        );
         roles::await_gone(
             own,
             "the reaper collects the child that exited by itself behind its refused kill, with no port call",
@@ -455,10 +466,11 @@ mod tests {
             !own.gone() && !roles::exited(pid),
             "the child whose kill and whose state read the system refuses runs on in the reaper's hands"
         );
-        let stopped = roles::guarded("the stop of the watched run", move || {
-            watched.end(RunEnd::Stopped)
-        });
-        assert_eq!(stopped, Ok(()), "the watched child is killed and reaped");
+        assert_eq!(
+            stopped_at_its_grace_end(&watched, watched_pid),
+            Ok(()),
+            "the watched child is killed and reaped by an attempt whose clock stands at its grace's end"
+        );
         roles::await_gone(
             own,
             "the reaper collects the child that exited by itself while both refusals stand, with no port call",

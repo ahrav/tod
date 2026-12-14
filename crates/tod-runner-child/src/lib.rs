@@ -802,11 +802,18 @@ mod tests {
             );
         }
         child::refuse_kill(pid, false);
-        let stopped = call(&runner, "the stop", move |runner| runner.stop(id));
+        let stopped = {
+            let (traced, stopping) = (Arc::clone(&run), Arc::clone(&runner));
+            roles::at_grace_end(
+                pid,
+                move || traced.trace().get(2).map(|attempt| attempt.grace_end),
+                move || stopping.stop(id),
+            )
+        };
         assert_eq!(
             stopped,
             Ok(()),
-            "the stop behind the lifted refusal kills and reaps the child, though its state read still fails"
+            "the stop behind the lifted refusal, whose clock stands at its attempt's grace end, kills and reaps the child, though its state read still fails"
         );
         assert!(own.gone(), "the retried kill reaps the child");
         assert_eq!(
