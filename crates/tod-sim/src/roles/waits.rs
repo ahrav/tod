@@ -318,7 +318,7 @@ mod tests {
     use super::*;
     use crate::plan_tasks::{Closing, PlanTask, TaskPlan, delivery};
     use crate::plan_waits::{completion, correlation};
-    use crate::ports::scripted::Seen;
+    use crate::ports::scripted::{Scripted, Seen};
     use crate::ports::{Grant, Method, hold};
     use crate::roles::fixture::{another, before_calls, past};
     use crate::roles::tasks::{Run, Sending, version};
@@ -396,7 +396,13 @@ mod tests {
 
     /// Among slot `A`'s next 16 port calls, `act` runs before the first call matching `method`, if any.
     fn ahead_of(rig: &Rig, method: Method, act: impl FnOnce() + Send + 'static) {
-        let act: Box<dyn FnOnce() + Send> = Box::new(act);
+        at_first(rig, method, move |_, _| act());
+    }
+
+    /// Before the first call matching `method` among slot `A`'s next 16 port calls, `at_first` passes the engine
+    /// and the call's ordinal to `act`.
+    fn at_first(rig: &Rig, method: Method, act: impl FnOnce(&Scripted, u32) + Send + 'static) {
+        let act: Box<dyn FnOnce(&Scripted, u32) + Send> = Box::new(act);
         let act = Arc::new(Mutex::new(Some(act)));
         let first = before_calls(rig, A);
         for nth in first..first + 16 {
@@ -408,7 +414,7 @@ mod tests {
                     matches!(seen.last(), Some(Seen::Before(_, call)) if call.method == method);
                 let act = due.then(|| hold(&act, "the act").take()).flatten();
                 if let Some(act) = act {
-                    act();
+                    act(&engine, nth);
                 }
             });
         }
@@ -838,6 +844,75 @@ mod tests {
             Some(TaskState::Waiting),
             "the kernel parked the task"
         );
+        assert_eq!(count(&slot, witness::PARK_NO_OPEN_WAIT), 0);
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_park_refused_behind_a_task_that_another_kernel_cancelled_counts_no_witness() {
+        let wait = wait_row(Class::Never, 0, false);
+        let (rig, mut slot, plan, task) = planned(wait, 0);
+        assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
+        let illegal = || Err(KernelError::IllegalTransition);
+        let state = |slot: &SlotContext| slot.world().task(task).map(|held| held.state);
+        assert_eq!(state(&slot), Some(TaskState::Running));
+        assert_eq!(refused(&mut slot, task, illegal()), Ok(Some(Answer::Moved)));
+        assert_eq!(count(&slot, witness::PARK_NO_OPEN_WAIT), 1);
+        assert_eq!(outsider(&rig.shared.world).cancel_task(task), Ok(()));
+        assert_eq!(state(&slot), Some(TaskState::Cancelled));
+        assert_eq!(
+            refused(&mut slot, task, illegal()),
+            Ok(Some(Answer::Moved)),
+            "a refusal behind a task that left Running is an ordinary answer"
+        );
+        assert_eq!(
+            count(&slot, witness::PARK_NO_OPEN_WAIT),
+            1,
+            "the witness counts a refusal behind a Running task alone"
+        );
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_park_applied_with_its_reply_lost_fails_the_step_where_the_slot_read_no_open_wait() {
+        let wait = wait_row(Class::Late, 20_000, false);
+        let (rig, mut slot, plan, task) = planned(wait, 0);
+        assert_eq!(claim(&mut slot, &plan.expected), Ok(Did::Acted));
+        let (before, event) = (held(&slot), row_event(&slot));
+        assert_eq!(
+            register(&mut slot, &before, 0, wait, Some(event), None),
+            Ok(Did::Acted)
+        );
+        assert_eq!(stored_state(&slot), Some(WaitState::Open));
+        let lost = Arc::new(Mutex::new(None));
+        let at = Arc::clone(&lost);
+        at_first(&rig, Method::Commit, move |engine, nth| {
+            engine.grant(A, nth, Grant::ApplyAndFail);
+            *hold(&at, "the commit") = Some(nth);
+        });
+        let failure = park(&mut slot, &before, &plan.tasks[0].rows)
+            .expect_err("a park applied with its reply lost");
+        assert_eq!(failure.id, FailureId::UnclassifiedError);
+        assert_eq!(
+            failure.detail,
+            format!("a park of {task:?} admitted with no wait of the task Open")
+        );
+        let nth = hold(&lost, "the commit").expect("the park reached a commit");
+        assert!(
+            !rig.engine.unused().contains(&(A, nth)),
+            "the grant was taken at the park's commit"
+        );
+        let answers = rig.engine.seen().into_iter().filter_map(|seen| match seen {
+            Seen::After(_, call, outcome) if call.method == Method::Commit => Some(outcome),
+            _ => None,
+        });
+        assert_eq!(
+            answers.last(),
+            Some(crate::ports::Outcome::Done),
+            "the park's commit applied"
+        );
+        let state = slot.world().task(task).map(|held| held.state);
+        assert_eq!(state, Some(TaskState::Waiting));
         assert_eq!(count(&slot, witness::PARK_NO_OPEN_WAIT), 0);
         rig.engine.release();
     }

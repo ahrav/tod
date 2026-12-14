@@ -469,6 +469,37 @@ fn completion_intake_records_the_order_even_without_a_settler_or_registration() 
 }
 
 #[test]
+fn a_completion_pushed_inside_a_registration_counts_a_racing_push_while_its_wait_is_absent_alone() {
+    fn stored() -> crate::scenarios::Read<bool> {
+        Box::new(|view| {
+            let id = super::correlation();
+            view.registering(id) && view.world.read(&Key::Wait(id)).is_some()
+        })
+    }
+    let conditions: [(fn() -> crate::scenarios::Read<bool>, u64); 2] =
+        [(registering, 1), (stored, 0)];
+    for (ready, racing) in conditions {
+        for oracle in [Oracle::On, Oracle::Off] {
+            let scenario = completed(vec![REGISTERS], ready());
+            let last = u64::try_from(scenario.arrivals.len() - 1).expect("an ordinal");
+            let report = run(scenario, CASE, 0, oracle);
+            passed(&report);
+            let mut records = report.trace.records().iter();
+            assert!(
+                records.any(|d| d.kind == crate::engine::KIND_PUSH && d.value == last),
+                "the completion was pushed, which its condition allows inside the registration alone"
+            );
+            assert_eq!(
+                count(&report, witness::PUSH_DURING_REGISTRATION),
+                racing,
+                "{}",
+                report.line()
+            );
+        }
+    }
+}
+
+#[test]
 fn a_lost_registration_reply_still_counts_the_durable_wait() {
     use crate::roles::waits::witness::ROW_5_REGISTER;
     use crate::scenarios::waits::{I3, I3_SHAPE};
