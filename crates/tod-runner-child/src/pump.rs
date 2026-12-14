@@ -946,11 +946,12 @@ mod tests {
     #[test]
     fn a_reply_the_writer_has_yet_to_take_reaches_the_child_behind_a_stop_alone() {
         let reply = wire::reply_frame(&RunReply::Model(vec![7; 64])).expect("the reply encodes");
-        for (cause, due) in [
+        for (cause, read) in [
             (RunEnd::Stopped, reply.clone()),
             (RunEnd::Broken, Vec::new()),
             (RunEnd::Exited, Vec::new()),
         ] {
+            let due = [read.as_slice(), roles::DRAINED].concat();
             let (witness, writer) = pipe().expect("a witness pipe");
             let run = Run::start(&roles::relaying(None, &writer, GRACE), reaper())
                 .expect("the shell starts");
@@ -973,7 +974,7 @@ mod tests {
             drop(held);
             assert!(
                 seen == due,
-                "behind {cause:?} the child reads {} bytes of the accepted reply that the writer had yet to take, and {} are due",
+                "behind {cause:?} the child reads {} bytes of the accepted reply that the writer had yet to take and marks its input's end, and {} bytes with the mark are due",
                 seen.len(),
                 due.len()
             );
@@ -1034,11 +1035,12 @@ mod tests {
         drop(gate);
         let seen = read_to_end(witness);
         drop(held);
+        let due = [frame.as_slice(), roles::DRAINED].concat();
         assert!(
-            seen == frame,
-            "the child reads {} bytes of the reply that the stop found inside the writer's write, and {} are due",
+            seen == due,
+            "the child reads {} bytes of the reply that the stop found inside the writer's write and marks its input's end, and {} bytes with the mark are due",
             seen.len(),
-            frame.len()
+            due.len()
         );
         let stopped = stopped
             .recv_timeout(roles::HANG_GUARD)

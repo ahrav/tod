@@ -55,6 +55,7 @@ pub const ZOMBIE_PACES: u32 = 200;
 pub const FLAGS: [&str; 3] = ["--exact", "--nocapture", "--test-threads=1"];
 /// `CHECKED` tells `Host::checked` that the peer's checks passed.
 pub const CHECKED: &[u8] = b"the peer's checks passed";
+pub const DRAINED: &[u8] = b"the peer read its input's end";
 
 pub type Hook = Box<dyn FnMut(u64, &[u8])>;
 
@@ -208,12 +209,19 @@ impl Peer {
         RunRequest::ModelCall(Report::now(self.fds.clone()).encode())
     }
 
-    /// Where the launch names a `Rest` pipe, the peer copies each byte it reads here into that pipe.
+    /// When the launch names a `Rest` pipe, the peer copies its remaining input into that pipe. When the copy
+    /// returns `Ok`, the peer writes `DRAINED` to that pipe.
     pub fn drain(&mut self) {
-        let _ = match &mut self.rest {
-            Some(rest) => io::copy(&mut self.input, rest),
-            None => io::copy(&mut self.input, &mut io::sink()),
-        };
+        match &mut self.rest {
+            Some(rest) => {
+                if io::copy(&mut self.input, rest).is_ok() {
+                    let _ = rest.write_all(DRAINED);
+                }
+            }
+            None => {
+                let _ = io::copy(&mut self.input, &mut io::sink());
+            }
+        }
     }
 
     /// Reparenting releases the stalled peer on its next parent-id check. A peer whose host died ahead of the

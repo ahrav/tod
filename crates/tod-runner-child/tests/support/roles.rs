@@ -80,6 +80,7 @@ pub(crate) fn asking(witness: &PipeWriter, grace: Duration) -> Launch {
 }
 
 pub(crate) const ASKED: &[u8] = b"asked";
+pub(crate) const DRAINED: &[u8] = b"the child read its input's end";
 pub(crate) const WATCH_CODE: i32 = 7;
 
 fn send_request() -> io::Result<()> {
@@ -106,6 +107,9 @@ fn relay() {
         let _ = gate.read(&mut [0]);
     }
     io::copy(&mut io::stdin(), &mut witness).expect("the input reaches the witness pipe");
+    witness
+        .write_all(DRAINED)
+        .expect("the host holds the witness pipe");
     std::process::exit(0);
 }
 

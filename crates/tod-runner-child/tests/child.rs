@@ -411,8 +411,8 @@ fn ends_reap_their_child(host: &Host) {
     assert_eq!(host.poll(run), Ok(RunPoll::Ended(RunEnd::Broken)));
     assert_eq!(
         rest.read(),
-        Vec::<u8>::new(),
-        "a reply past the frame bound reaches the peer in no form: the peer reads no byte between reply 1 and its input's end"
+        peer::DRAINED,
+        "a reply past the frame bound reaches the peer in no form: the peer reads no byte between reply 1 and its input's end, and marks that end"
     );
 
     let rest = peer::Rest::new();
@@ -450,8 +450,8 @@ fn ends_reap_their_child(host: &Host) {
     );
     assert_eq!(
         rest.read(),
-        Vec::<u8>::new(),
-        "a reply that fails to encode reaches the peer in no form: the peer reads no byte between reply 1 and its input's end"
+        peer::DRAINED,
+        "a reply that fails to encode reaches the peer in no form: the peer reads no byte between reply 1 and its input's end, and marks that end"
     );
 
     host.0.set_launch(peer::launch_line(
@@ -612,8 +612,8 @@ fn a_refusing_answer_waits_the_grace(host: &Host) {
     );
     assert_eq!(
         rest.read(),
-        Vec::<u8>::new(),
-        "the refused reply 3 reaches the peer in no form: the peer reads no byte between reply 2 and its input's end"
+        peer::DRAINED,
+        "the refused reply 3 reaches the peer in no form: the peer reads no byte between reply 2 and its input's end, and marks that end"
     );
 }
 
