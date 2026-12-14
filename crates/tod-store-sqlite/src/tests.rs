@@ -3355,30 +3355,38 @@ mod directory_sync {
         remove(&dir);
     }
 
-    /// `SqliteStore::enter` returns `OpenError::NotRegularFile` for a multiply linked log before reaching the
-    /// directory-open step.
+    /// `SqliteStore::enter` returns `OpenError::NotRegularFile` for a multiply linked log, index or journal
+    /// before reaching the directory-open step.
     #[test]
     fn open_refuses_a_linked_log_ahead_of_the_directory_handle() {
-        let dir = closed_store("open-linked-before-handle");
         let outside = fresh("open-linked-outside");
         fs::create_dir(&outside).expect("make the linked file's directory");
+        fs::set_permissions(
+            &outside,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("set 0700");
         let linked = outside.join(FILE_NAME);
         fs::write(&linked, [0x5a_u8; 8192]).expect("write the linked file");
         fs::set_permissions(&linked, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .expect("set 0600");
-        fs::hard_link(&linked, dir.join(format!("{FILE_NAME}-wal"))).expect("link the log's name");
-        let opens = RefCell::new(0);
-        let open = |path: &Path| {
-            *opens.borrow_mut() += 1;
-            File::open(path)
-        };
-        let answer = SqliteStore::enter(&dir, clock(), &open, &File::sync_all).map(drop);
-        assert_eq!(
-            (answer, opens.into_inner()),
-            (Err(OpenError::NotRegularFile), 0),
-            "the count answers ahead of the directory's open"
-        );
-        remove(&dir);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let dir = closed_store("open-linked-before-handle");
+            fs::hard_link(&linked, dir.join(format!("{FILE_NAME}{suffix}")))
+                .expect("link the engine file's name");
+            let opens = RefCell::new(0);
+            let open = |path: &Path| {
+                *opens.borrow_mut() += 1;
+                File::open(path)
+            };
+            let answer = SqliteStore::enter(&dir, clock(), &open, &File::sync_all).map(drop);
+            assert_eq!(
+                (answer, opens.into_inner()),
+                (Err(OpenError::NotRegularFile), 0),
+                "{suffix}: the count answers ahead of the directory's open"
+            );
+            remove(&dir);
+        }
         remove(&outside);
     }
 }
@@ -3388,6 +3396,7 @@ fn a_second_link_is_two_names_or_more() {
     use std::os::unix::fs::MetadataExt;
     let dir = fresh("second-link-count");
     fs::create_dir(&dir).expect("make the directory");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
     let names = ["", "-wal", "-shm"].map(|suffix| dir.join(format!("{FILE_NAME}{suffix}")));
     let held = fs::File::create_new(&names[0]).expect("make the file");
     let counted = |links: u64| {

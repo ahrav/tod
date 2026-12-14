@@ -4040,7 +4040,7 @@ fn open_refuses_a_log_or_an_index_with_a_second_link() {
         assert_eq!(
             (entered.map(drop), reached.get()),
             (Err(refused), 0),
-            "{name}: no handle and no connection ahead of the refusal"
+            "{name}: no directory handle and no kept connection ahead of the refusal"
         );
         assert_eq!(listing(&dir), before, "{name}");
     }

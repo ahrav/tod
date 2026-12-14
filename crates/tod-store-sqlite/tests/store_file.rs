@@ -711,6 +711,7 @@ fn open_refuses_an_engine_file_with_a_second_link() {
         Path::new(env!("CARGO_TARGET_TMPDIR")),
         "store-file-second-link",
     );
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
     let bytes = vec![0x5a_u8; 8192];
     let rows = [
         ("log", "-wal", 0o600),
