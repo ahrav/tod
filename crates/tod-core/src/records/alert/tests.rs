@@ -1,7 +1,7 @@
 use super::{Alert, AlertKind};
 use crate::records::{
-    Authority, Budget, CompartmentId, ContentHash, Cost, GoalVersion, Key, NoteId, SchemaVersion,
-    Scope, ScopeId, SourceId, Timestamp,
+    AliasSet, Authority, Budget, CompartmentId, ContentHash, Cost, GoalVersion, Key, NoteId,
+    SchemaVersion, Scope, ScopeId, ScopeState, SourceId, Timestamp,
 };
 
 const ONSET: u64 = 1_700_000_060_000;
@@ -83,6 +83,12 @@ fn the_onset_is_the_id_s_time() {
         assert_eq!(one[6..], other[6..], "{first:?} keeps its draw");
         let time = NoteId::mint(at(ONSET), 0).unwrap().to_bytes();
         assert_eq!(time[..6], one[..6], "{first:?} carries its onset");
+        let next = NoteId::mint(later, 0).unwrap().to_bytes();
+        assert_eq!(
+            next[..6],
+            other[..6],
+            "{second:?} carries its onset to the millisecond"
+        );
     }
 }
 
@@ -128,7 +134,19 @@ fn no_id_past_the_id_range() {
         let note = stale("ci", millis).note(scope, CompartmentId::of(scope), at(1));
         assert_eq!(note, None);
     }
-    assert!(stale("ci", LAST_MILLI).id().is_some());
+    let last = NoteId::mint(at(LAST_MILLI), 0).unwrap().to_bytes();
+    let alerts = [
+        stale("ci", LAST_MILLI),
+        old("ci", LAST_MILLI),
+        pause(ScopeId::STORE, LAST_MILLI, 0),
+    ];
+    for alert in alerts {
+        let id = alert.id();
+        let id = id.unwrap_or_else(|| panic!("{alert:?}: the last millisecond has an id"));
+        assert_eq!(id.to_bytes()[..6], last[..6], "{alert:?} carries its onset");
+        let note = alert.note(scope, CompartmentId::of(scope), at(1));
+        assert_eq!(note.map(|note| note.id), Some(id), "{alert:?}: its note");
+    }
 }
 
 #[test]
@@ -194,6 +212,10 @@ fn the_store_s_scope_is_the_last_id_and_holds_nothing() {
     assert_eq!(store.paused_at, None);
     assert_eq!(store.authority, Authority::empty());
     assert_eq!(store.budget, zero);
+    assert_eq!(store.name.as_str(), "ffffffffffffffffffffffffffffffff");
+    assert_eq!(store.aliases, AliasSet::empty());
+    assert_eq!(store.purpose, None);
+    assert_eq!(store.state, ScopeState::Active);
     assert_eq!(
         (store.scope, store.compartment),
         (ScopeId::STORE, compartment)

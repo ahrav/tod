@@ -261,8 +261,11 @@ impl Kernel {
                 transaction = transaction.check(key, Expect::Version(expect));
             }
         } else {
+            let mut stored = Vec::new();
             for (id, request) in requests {
-                let current = self.stored_operation(id)?;
+                stored.push((request, self.stored_operation(&task, id)?));
+            }
+            for (request, current) in stored {
                 if let Some((operation, expect)) = self.plan_effect(&task, request, current)? {
                     transaction = transaction.put(Record::Operation(operation), expect);
                 }
@@ -591,7 +594,7 @@ mod tests {
     use tod_core::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
         DestinationId, EffectKind, Event, EventId, EventKind, Key, Operation, OperationId,
-        OperationState, Receipt, ScopeId, Serves, SourceId, TaskId, Timestamp, Trigger, Wait,
+        OperationState, Receipt, ScopeId, Serves, SourceId, Task, TaskId, Timestamp, Trigger, Wait,
         WorkerId,
     };
 
@@ -704,6 +707,7 @@ mod tests {
             Ok(())
         );
         let kernel = Kernel::new(ports.ports(), WorkerId::mint(at, 4).expect("a worker id"));
+        let finisher = Task::new(task, Serves::Goal, scope, compartment, at);
         let entry = IndexEntry::OperationTask(task);
         let ids = |kernel: &Kernel| {
             let mut rows = Vec::new();
@@ -717,14 +721,14 @@ mod tests {
             Ok(want.clone()),
             "one full page and an empty one"
         );
-        assert_eq!(kernel.holds_unconfirmed(task, [].iter()), Ok(false));
+        assert_eq!(kernel.holds_unconfirmed(&finisher, [].iter()), Ok(false));
         want.push(last.id);
         assert_eq!(
             store.commit(Transaction::new().put(Record::Operation(last), Expect::Absent)),
             Ok(())
         );
         assert_eq!(ids(&kernel), Ok(want), "the 65th row on the second page");
-        assert_eq!(kernel.holds_unconfirmed(task, [].iter()), Ok(true));
+        assert_eq!(kernel.holds_unconfirmed(&finisher, [].iter()), Ok(true));
     }
 
     #[test]
@@ -764,7 +768,9 @@ mod tests {
             put(held);
         }
         let kernel = Kernel::new(ports.ports(), WorkerId::mint(at, 4).expect("a worker id"));
-        let unsent = |requested: &[OperationId]| kernel.holds_unconfirmed(task, requested.iter());
+        let finisher = Task::new(task, Serves::Goal, scope, compartment, at);
+        let unsent =
+            |requested: &[OperationId]| kernel.holds_unconfirmed(&finisher, requested.iter());
         assert_eq!(unsent(&[]), Ok(false), "the task holds no operation");
         assert_eq!(unsent(&[sent.id]), Ok(false), "another task's sent one");
         assert_eq!(unsent(&[waiting.id]), Ok(true), "another task's intent");
@@ -943,10 +949,11 @@ mod tests {
             compartment,
             at,
         );
+        let finisher = Task::new(task, Serves::Goal, scope, compartment, at);
         for inclusive in [false, true] {
             let finishing = stuck(inclusive);
             assert_eq!(
-                kernel_over(&finishing).holds_unconfirmed(task, [].iter()),
+                kernel_over(&finishing).holds_unconfirmed(&finisher, [].iter()),
                 Err(KernelError::Unavailable),
                 "inclusive: {inclusive}"
             );
@@ -965,7 +972,7 @@ mod tests {
         assert_eq!(crate::advances(Some(&1_u8), &1), stalled, "an equal key");
         assert_eq!(crate::advances(Some(&2_u8), &1), stalled, "an earlier key");
         let control = Kernel::new(ports.ports(), worker);
-        assert_eq!(control.holds_unconfirmed(task, [].iter()), Ok(false));
+        assert_eq!(control.holds_unconfirmed(&finisher, [].iter()), Ok(false));
         assert_eq!(control.completion_of(&wait, Reach::ToEnd), Ok(None));
     }
 }
