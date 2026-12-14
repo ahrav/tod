@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tod_core::machines;
 use tod_core::ports::record_store::{
@@ -515,10 +515,15 @@ impl Kernel {
     }
 
     /// Cancellation visits `task` and its descendants in parent-first order through `IndexEntry::ChildOf`, and
-    /// reads a node's children after processing that node.
+    /// reads a node's children after processing that node. A task met again is skipped and the walk goes on
+    /// with the other tasks it holds, so a parent cycle that stored rows hold cannot keep it running.
     pub fn cancel_task(&self, task: TaskId) -> Result<(), KernelError> {
         let mut nodes = vec![(task, true)];
+        let mut visited = BTreeSet::new();
         while let Some((node, root)) = nodes.pop() {
+            if !visited.insert(node) {
+                continue;
+            }
             if self.attempt(|| self.cancel_node(node, root))? {
                 while self.attempt(|| self.cancel_open_waits(node))? {}
             }

@@ -988,6 +988,7 @@ mod tests {
             }
         });
         let store = &rig.a.record_store;
+        assert_eq!(store.max_version(), raw.record_store.max_version());
         assert_eq!(store.now(), Ok(Timestamp::from_millis(70)));
         let row = store.get(&Key::Task(task.id));
         assert_eq!(row, raw.record_store.get(&Key::Task(task.id)));

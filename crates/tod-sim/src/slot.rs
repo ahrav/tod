@@ -312,7 +312,8 @@ pub fn commit_step(mark: &Mark, after: &Snapshot) -> Tally {
 
 /// Registration must settle the new wait if, at registration start, a `Pending` event matches the wait's
 /// correlation id and the compartment of the lease's task row in `start`, and is unbound or bound to the lease's
-/// task. Where `start` holds no row of that task, an event of any compartment matches.
+/// task. Where `start` holds no row of that task, an event of any compartment matches. The settled wait names
+/// the lease's task and stands in the compartment of that task's row, where `start` holds the row.
 /// Each such call counts one premise. `start` is the last snapshot before the slot's start
 /// mark and `after` the snapshot after the call's own commit; the engine picks that commit, the one whose puts
 /// hold the wait's key.
@@ -368,7 +369,10 @@ fn settles(
         return rule(NAME, false);
     }
     let mut tally = rule(NAME, true);
-    if wait.state == WaitState::Open {
+    if wait.state == WaitState::Open
+        || wait.task != lease.task
+        || home.is_some_and(|home| wait.compartment != home)
+    {
         fail(&mut tally, NAME, "I3.b", Key::Wait(correlation));
     }
     tally
@@ -1346,16 +1350,26 @@ mod tests {
             let mut handled = completion.clone();
             handled.status = EventStatus::Handled;
             handled.task = Some(task());
-            let after = |state| {
-                snapshot(vec![
-                    Record::Event(handled.clone()),
-                    Record::Wait(wait(state)),
-                ])
-            };
+            let after_wait =
+                |row| snapshot(vec![Record::Event(handled.clone()), Record::Wait(row)]);
+            let after = |state| after_wait(wait(state));
             let passing = registration(&mark, &start, &after(WaitState::Completed));
             assert!(passing.is_clean());
             assert_eq!(passing.premise_count("registration"), 1);
             let i3_b = [("I3.b", Concern::Key(Key::Wait(correlation())))];
+            let mut misplaced = wait(WaitState::Completed);
+            misplaced.compartment = CompartmentId::of(ScopeId::mint(START, 8).expect("an id"));
+            let mut misbound = wait(WaitState::Completed);
+            misbound.task = TaskId::mint(START, 7).expect("an id");
+            for wrong in [misplaced, misbound] {
+                let judged = registration(&mark, &start, &after_wait(wrong));
+                assert_eq!(
+                    concerns(&judged),
+                    i3_b,
+                    "a settled wait with the wrong owner"
+                );
+                assert_eq!(judged.premise_count("registration"), 1);
+            }
             let failing = registration(&mark, &start, &after(WaitState::Open));
             assert_eq!(concerns(&failing), i3_b);
             assert_eq!(failing.premise_count("registration"), 1);
@@ -1374,7 +1388,7 @@ mod tests {
             }
             let mut another = wait(WaitState::Open);
             another.correlation_id = CorrelationId::mint(START, 8).expect("an id");
-            let absent = snapshot(vec![Record::Event(handled.clone()), Record::Wait(another)]);
+            let absent = after_wait(another);
             let unstored = registration(&mark, &start, &absent);
             assert!(unstored.is_clean(), "another id's wait is not this call's");
             assert_eq!(unstored.premise_count("registration"), 0);

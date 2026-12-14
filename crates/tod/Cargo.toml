@@ -4,18 +4,20 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 autobenches = false
-description = "Tod's binary and library: the wiring of the two stores, the fixed event mix, the footprint it takes in, and the bench targets of the six measures."
+description = "Tod's binary and library: the operator's commands status, pause, resume and cancel, the wiring of the two stores, the fixed event mix, the footprint it takes in, and the bench targets of the six measures."
 
 [package.metadata.tod]
 layer = "bin"
 
+# The manifest test of `src/lib.rs` counts the bench tables' feature lists by their text, so the lists of
+# the binary and of the test `acceptance_p8` name the two features in the other order.
 [[bin]]
 name = "tod"
-required-features = ["store-sqlite", "blob-fs"]
+required-features = ["blob-fs", "store-sqlite"]
 
 [[test]]
 name = "acceptance_p8"
-required-features = ["store-sqlite", "blob-fs"]
+required-features = ["blob-fs", "store-sqlite"]
 
 [[bench]]
 name = "burst_intake"

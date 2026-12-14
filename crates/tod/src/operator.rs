@@ -1,10 +1,8 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::io::Write;
 
-use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::record_store::{
-    CommitError, Expect, Record, RecordStore, Transaction, Versioned,
-};
+use tod_core::ports::record_store::{CommitError, Expect, Record, Transaction, Versioned};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{Alert, Key, Scope, ScopeId, TaskId, Timestamp, WorkerId};
 use tod_kernel::{Kernel, KernelError};
@@ -21,9 +19,10 @@ pub enum Exit {
     Usage = 2,
 }
 
-/// `Failure` messages use fixed text plus the task id when the command names a task.
+/// `Failure` messages use fixed text, plus the task id where `cancel` fails at its task: an absent or `Done`
+/// task, a failed walk, or the read of the task after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Failure(String);
+pub struct Failure(Cow<'static, str>);
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -31,14 +30,22 @@ impl fmt::Display for Failure {
     }
 }
 
-fn failure(reason: &str) -> Failure {
-    Failure(reason.to_owned())
+impl std::error::Error for Failure {}
+
+fn failure(reason: &'static str) -> Failure {
+    Failure(Cow::Borrowed(reason))
 }
 
 const UNAVAILABLE: &str = "a store is unavailable";
 const CONTENDED: &str = "other writers changed the store's scope on each attempt";
+const UNKNOWN: &str =
+    "the commit's outcome is unknown; tod status shows whether the store is paused";
 
 const ATTEMPTS: usize = 8;
+
+/// The pause and its resume each require a record store version.
+const PAUSE_VERSIONS: u64 = 2;
+const NO_VERSION: &str = "the store's scope has no version left for its resume";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
@@ -46,18 +53,18 @@ pub struct Header {
     pub paused_at: Option<Timestamp>,
 }
 
+/// `run` acts on `ports`, which the caller opens for `command.root()`; it opens nothing itself. `Exit::Failed`
+/// can follow committed effects, among them alert notes that `status` recorded before a later raise or its
+/// second read failed, a cancel walk that stopped part way or whose read after it failed, a commit whose outcome
+/// is unknown, and an output write that failed after the command's work. The fixed worker id is enough because
+/// no command claims a lease.
 pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
-    let worker =
-        WorkerId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range");
-    let kernel = Kernel::new(ports.clone(), worker);
-    let records = &*ports.record_store;
+    let print_header = |head: Header| print(out, render::header(head.at, head.paused_at, None));
     let result = match command {
-        Command::Status { .. } => status(&kernel, out),
-        Command::Pause { .. } => {
-            pause(records, &*ports.blob_store).and_then(|head| header(out, head))
-        }
-        Command::Resume { .. } => resume(records).and_then(|head| header(out, head)),
-        Command::Cancel { task, .. } => cancel(&kernel, records, *task, out),
+        Command::Status { .. } => status(&kernel(ports), out),
+        Command::Pause { .. } => pause(ports).and_then(print_header),
+        Command::Resume { .. } => resume(ports).and_then(print_header),
+        Command::Cancel { task, .. } => cancel(ports, *task).and_then(|line| print(out, line)),
     };
     match result {
         Ok(()) => Exit::Ran,
@@ -68,19 +75,20 @@ pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn 
     }
 }
 
-fn header(out: &mut dyn Write, head: Header) -> Result<(), Failure> {
-    print(out, &[render::header(head.at, head.paused_at, None)])
+fn kernel(ports: &Ports) -> Kernel {
+    let worker =
+        WorkerId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range");
+    Kernel::new(ports.clone(), worker)
 }
 
-fn print(out: &mut dyn Write, lines: &[String]) -> Result<(), Failure> {
-    let mut text = lines.join("\n");
+fn print(out: &mut dyn Write, mut text: String) -> Result<(), Failure> {
     text.push('\n');
     out.write_all(text.as_bytes())
         .and_then(|()| out.flush())
         .map_err(|_| failure("standard output failed"))
 }
 
-/// If `raise_alerts` fails, `status` processes the remaining sources and attempts to print a fresh snapshot
+/// If `raise_alerts` fails, `status` processes the remaining sources and attempts to print a second status read
 /// before returning an error.
 fn status(kernel: &Kernel, out: &mut dyn Write) -> Result<(), Failure> {
     let read = || {
@@ -92,124 +100,117 @@ fn status(kernel: &Kernel, out: &mut dyn Write) -> Result<(), Failure> {
     for source in read()?.sources {
         raised &= kernel.raise_alerts(&source.source).is_ok();
     }
-    print(out, &render::fleet(&read()?))?;
-    if raised {
-        Ok(())
-    } else {
-        Err(failure("an alert's record failed"))
-    }
+    print(out, render::fleet(&read()?).join("\n"))?;
+    raised
+        .then_some(())
+        .ok_or_else(|| failure("an alert's record failed"))
 }
 
 /// `pause` returns the existing `paused_at` for a paused store. Otherwise one transaction records both the pause
-/// at the store's time and its alert note. On retry, `pause` rereads the store's time and scope.
+/// at the store's time and its alert note. Each attempt reads the store's scope and then the store's time, so
+/// the pause time is no earlier than any pause the read saw.
 ///
 /// # Errors
 ///
-/// An occupied store scope key must hold a parentless `Scope` that passes `is_well_formed`. `pause` returns
-/// `Failure` on a scope validation error, a store error, a timestamp outside the note id range, a note key
-/// conflict, or `ATTEMPTS` consecutive scope key conflicts.
-pub fn pause(records: &dyn RecordStore, blobs: &dyn BlobStore) -> Result<Header, Failure> {
-    for _ in 0..ATTEMPTS {
-        let (at, held) = store_scope(records)?;
-        let (mut scope, expect, expected) = match held {
-            None => (Scope::store(at), Expect::Absent, 0),
-            Some((scope, _)) if scope.paused_at.is_some() => {
-                let paused_at = scope.paused_at;
-                return Ok(Header { at, paused_at });
-            }
-            Some((scope, version)) => (scope, Expect::Version(version), version),
-        };
-        scope.paused_at = Some(at);
-        let alert = Alert::Pause {
-            scope: ScopeId::STORE,
-            onset: at,
-            expected,
-        };
-        let note = alert.note(scope.scope, scope.compartment, at);
-        let note = note.ok_or_else(|| failure("the store's time is past the range of an id"))?;
-        let text = alert.text().as_bytes();
-        blobs
-            .put(scope.compartment, text)
-            .map_err(|_| failure(UNAVAILABLE))?;
-        let transaction = Transaction::new()
-            .put(Record::Scope(scope), expect)
-            .put(Record::Note(note), Expect::Absent);
-        match records.commit(transaction) {
-            Ok(()) => {
-                let paused_at = Some(at);
-                return Ok(Header { at, paused_at });
-            }
-            Err(CommitError::Conflict(Key::Scope(_))) => {}
-            Err(CommitError::Conflict(_)) => {
-                return Err(failure("a note stands at the alert's id"));
-            }
-            Err(_) => return Err(failure(UNAVAILABLE)),
-        }
-    }
-    Err(failure(CONTENDED))
+/// `pause` reads the store's scope through `Kernel::store_scope_row`, which answers `Unavailable` for a row out
+/// of `Scope::store`'s shape; `pause` then returns the unavailable store's `Failure` before it puts any text or
+/// record, so the alert's text and note take the store's own compartment. `pause` also returns `Failure` on a
+/// store error, a timestamp outside the note id range, a note key conflict, or `ATTEMPTS` consecutive scope key
+/// conflicts. Each committed pause leaves a version for resume. If the store cannot supply both versions,
+/// `pause` returns `Failure` before writing the alert blob. A commit that returns `Unavailable` has an unknown
+/// outcome: `tod status` reads the stored pause, and the blob store can hold the alert text either way.
+pub fn pause(ports: &Ports) -> Result<Header, Failure> {
+    set_paused(ports, true)
 }
 
 /// For a paused scope, `resume` clears `paused_at` with `Expect::Version`, so a concurrent update triggers a
-/// retry.
+/// retry. It reads the store's scope through the kernel's loader, as `status`, `bind` and the dispatch mark do,
+/// so it lifts every pause the kernel honours at the store's scope and keeps every other field of the record as
+/// stored. The kernel honours no pause on a row out of `Scope::store`'s shape. A pause on a scope of a cursor's
+/// chain is outside the command.
 ///
 /// # Errors
 ///
-/// An occupied store scope key must hold a parentless `Scope` that passes `is_well_formed`. `resume` returns
-/// `Failure` on a scope validation error, a store error, or `ATTEMPTS` consecutive scope key conflicts.
-pub fn resume(records: &dyn RecordStore) -> Result<Header, Failure> {
+/// `resume` returns the unavailable store's `Failure`, with nothing written, where the kernel's loader answers
+/// `Unavailable`: a failed read, a record of another kind at the store's scope key, or a row out of
+/// `Scope::store`'s shape. It also returns `Failure` on a store error or `ATTEMPTS` consecutive scope key
+/// conflicts. A commit the store answers `Unavailable` takes its own reason, since its outcome is unknown: a
+/// later `tod status` shows the store's pause as it stands.
+pub fn resume(ports: &Ports) -> Result<Header, Failure> {
+    set_paused(ports, false)
+}
+
+fn set_paused(ports: &Ports, paused: bool) -> Result<Header, Failure> {
+    let (kernel, records) = (kernel(ports), &*ports.record_store);
     for _ in 0..ATTEMPTS {
-        let (at, held) = store_scope(records)?;
-        let done = Header {
-            at,
-            paused_at: None,
+        let held = kernel.store_scope_row().map_err(|_| failure(UNAVAILABLE))?;
+        let at = records.now().map_err(|_| failure(UNAVAILABLE))?;
+        let paused_at = held.as_ref().and_then(|(scope, _)| scope.paused_at);
+        if paused_at.is_some() == paused {
+            return Ok(Header { at, paused_at });
+        }
+        let (mut scope, expect, expected) = match held {
+            Some((scope, version)) => (scope, Expect::Version(version), version),
+            None => (Scope::store(at), Expect::Absent, 0),
         };
-        let Some((mut scope, version)) = held.filter(|(scope, _)| scope.paused_at.is_some()) else {
-            return Ok(done);
+        let paused_at = paused.then_some(at);
+        scope.paused_at = paused_at;
+        let note = if paused {
+            if records.max_version().saturating_sub(expected) < PAUSE_VERSIONS {
+                return Err(failure(NO_VERSION));
+            }
+            let alert = Alert::Pause {
+                scope: ScopeId::STORE,
+                onset: at,
+                expected,
+            };
+            let note = alert
+                .note(scope.scope, scope.compartment, at)
+                .ok_or_else(|| failure("the store's time is past the range of an id"))?;
+            ports
+                .blob_store
+                .put(scope.compartment, alert.text().as_bytes())
+                .map_err(|_| failure(UNAVAILABLE))?;
+            Some(note)
+        } else {
+            None
         };
-        scope.paused_at = None;
-        let transaction = Transaction::new().put(Record::Scope(scope), Expect::Version(version));
+        let mut transaction = Transaction::new().put(Record::Scope(scope), expect);
+        if let Some(note) = note {
+            transaction = transaction.put(Record::Note(note), Expect::Absent);
+        }
         match records.commit(transaction) {
-            Ok(()) => return Ok(done),
+            Ok(()) => return Ok(Header { at, paused_at }),
+            Err(CommitError::Conflict(key)) if paused && !matches!(key, Key::Scope(_)) => {
+                return Err(failure("a note stands at the alert's id"));
+            }
             Err(CommitError::Conflict(_)) => {}
+            Err(CommitError::Unavailable) => return Err(failure(UNKNOWN)),
             Err(_) => return Err(failure(UNAVAILABLE)),
         }
     }
     Err(failure(CONTENDED))
 }
 
-fn store_scope(records: &dyn RecordStore) -> Result<(Timestamp, Option<(Scope, u64)>), Failure> {
-    let at = records.now().map_err(|_| failure(UNAVAILABLE))?;
-    let key = Key::Scope(ScopeId::STORE);
-    let Some(row) = records.get(&key).map_err(|_| failure(UNAVAILABLE))? else {
-        return Ok((at, None));
-    };
-    let version = row.version();
-    match row.into_record() {
-        Record::Scope(scope) if scope.parent.is_none() && scope.is_well_formed() => {
-            Ok((at, Some((scope, version))))
-        }
-        _ => Err(failure("the record at the store's scope is no store scope")),
-    }
-}
-
-fn cancel(
-    kernel: &Kernel,
-    records: &dyn RecordStore,
-    task: TaskId,
-    out: &mut dyn Write,
-) -> Result<(), Failure> {
-    let refused = |reason: &str| Failure(format!("{task}: {reason}"));
+fn cancel(ports: &Ports, task: TaskId) -> Result<String, Failure> {
+    let refused = |reason: &str| Failure(format!("{task}: {reason}").into());
     let absent = "no task stands at the id";
-    kernel.cancel_task(task).map_err(|error| match error {
-        KernelError::NotFound(Key::Task(id)) if id == task => refused(absent),
-        KernelError::IllegalTransition => refused("the task is done"),
-        _ => refused("the cancel failed"),
-    })?;
-    let row = records
+    kernel(ports)
+        .cancel_task(task)
+        .map_err(|error| match error {
+            KernelError::NotFound(Key::Task(id)) if id == task => refused(absent),
+            KernelError::IllegalTransition => refused("the task is done"),
+            KernelError::Unavailable | KernelError::Contended => {
+                refused("the cancel stopped and may stand in part")
+            }
+            _ => refused("the cancel failed"),
+        })?;
+    let row = ports
+        .record_store
         .get(&Key::Task(task))
         .map_err(|_| refused(UNAVAILABLE))?;
     let Some(Record::Task(held)) = row.map(Versioned::into_record) else {
         return Err(refused(absent));
     };
-    print(out, &[render::task(held.id, held.state)])
+    Ok(render::task(held.id, held.state))
 }
