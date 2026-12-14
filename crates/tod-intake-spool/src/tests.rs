@@ -3265,13 +3265,13 @@ fn a_join_that_finds_no_log_at_each_try_reads_again_until_the_busy_timeout() {
         |at: &Path| File::open(at),
         &File::sync_all,
         std::time::Instant::now,
-        |elapsed, _| {
+        |elapsed, answer| {
             decisions += 1;
             assert!(
                 decisions <= most,
                 "the retry decisions end at the busy timeout, within {most} decisions"
             );
-            super::wait_to_retry(elapsed, std::thread::sleep)
+            super::sleep_to_retry(elapsed, answer)
         },
     )
     .map(drop);

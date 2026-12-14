@@ -363,7 +363,7 @@ impl IntakeSpool {
             hold,
             sync,
             std::time::Instant::now,
-            |elapsed, _| wait_to_retry(elapsed, std::thread::sleep),
+            sleep_to_retry,
         )
     }
 
@@ -1352,6 +1352,12 @@ fn until(
             answer => return answer.map_err(|error| OpenError::io(LIVE)(error.into())),
         }
     }
+}
+
+/// `sleep_to_retry` caps the `RETRY` sleep at the time remaining before `BUSY_TIMEOUT` and returns `true` only
+/// if time remains afterward.
+fn sleep_to_retry(elapsed: &dyn Fn() -> Duration, _answer: &OpenError) -> bool {
+    wait_to_retry(elapsed, std::thread::sleep)
 }
 
 fn wait_to_retry(elapsed: impl Fn() -> Duration, sleep: impl FnOnce(Duration)) -> bool {
