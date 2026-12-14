@@ -1300,7 +1300,7 @@ impl Engine for Run {
         if (answer.order.is_some() && self.fail_at_bound()) || self.failed() {
             return Grant::Crash;
         }
-        let ahead = witness::Ahead::read(&self.world, mark.as_ref(), call);
+        let ahead = witness::Ahead::read(&self.world, mark.as_ref(), call, now);
         #[cfg(test)]
         if let Some(seen) = &self.hooks.grant {
             seen(slot, call, answer.grant);

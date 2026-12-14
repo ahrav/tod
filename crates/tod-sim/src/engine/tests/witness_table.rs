@@ -997,3 +997,56 @@ fn shared_operation(oracle: Oracle) -> Shown {
         Some((*armed, behind)),
     )
 }
+
+type Overtaken = Arc<Mutex<Option<(bool, bool)>>>;
+
+/// `registering` with no episode, and a watch on the first applied commit of a `claim` that puts its task. The
+/// watch reads whether the store's clock stands past the stored expiry behind that commit and, at the next port
+/// call, whether the engine holds the task's first claim.
+fn claimed_under_a_clock_move() -> (Scenario, Hooks, Overtaken) {
+    let (mut hooks, cell) = run_handle();
+    let seen: Overtaken = Arc::default();
+    let sink = Arc::clone(&seen);
+    let claimed: Mutex<Option<(TaskId, bool)>> = Mutex::new(None);
+    hooks.watch = Some(Box::new(move |slot, call, outcome, _| {
+        let run = hold(&cell, "run").upgrade().unwrap();
+        let mut seen = hold(&sink, "seen");
+        let mut claimed = hold(&claimed, "claimed");
+        if seen.is_some() {
+            return;
+        }
+        if let Some((task, lapsed)) = *claimed {
+            *seen = Some((lapsed, run.core().first_claims.contains_key(&task)));
+            return;
+        }
+        let mark = run.core().flights.get(&slot).map(|f| f.mark.verb.clone());
+        let (Some(Verb::Claim(task)), Keys::Puts(puts)) = (mark, &call.keys) else {
+            return;
+        };
+        if *outcome == Outcome::Done && puts.contains(&Key::Task(task)) {
+            let held = run.world.task(task).expect("the claimed task");
+            let expiry = held.lease_expires_at.expect("the claim's expiry");
+            *claimed = Some((task, expiry < run.world.store_time()));
+        }
+    }));
+    (registering(&[]), hooks, seen)
+}
+
+/// The kernel reads the store's time and then commits its claim. At these seeds the fault plan answers that
+/// commit with a clock move past the new lease's expiry, so the store's clock stands past the expiry behind the
+/// commit. The lease was live when the commit entered the engine, and the claim is the task's first grant.
+#[test]
+fn a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant() {
+    for seed in [3, 42] {
+        for oracle in [Oracle::On, Oracle::Off] {
+            let (scenario, hooks, seen) = claimed_under_a_clock_move();
+            let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
+            passed(&report);
+            assert_eq!(
+                *hold(&seen, "seen"),
+                Some((true, true)),
+                "seed {seed}, {oracle:?}: the clock passed the expiry, and the claim is the first grant"
+            );
+        }
+    }
+}
