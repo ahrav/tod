@@ -599,6 +599,35 @@ mod tests {
         );
         assert!(standing(pid), "the child runs on through the refused kills");
         child::refuse_kill(pid, false);
+        let another =
+            TaskId::mint(Timestamp::from_millis(5), 2).expect("a time inside the id range");
+        let refused = |what: &str, made: Result<(), PortError>| {
+            assert!(
+                matches!(&made, Err(error) if error.kind() == PortErrorKind::Refused),
+                "{what} for another task is Refused: {made:?}"
+            );
+            assert_eq!(
+                run.trace().len(),
+                5,
+                "{what} for another task makes no end attempt"
+            );
+            assert!(
+                standing(pid),
+                "{what} for another task leaves the child standing"
+            );
+        };
+        let polled = call(&runner, "a poll for another task", move |runner| {
+            runner.poll(id, another).map(drop)
+        });
+        refused("a poll", polled);
+        let answered = call(&runner, "an answer for another task", move |runner| {
+            runner.answer(id, another, 1, RunReply::Stepped)
+        });
+        refused("an answer", answered);
+        let stopped = call(&runner, "a stop for another task", move |runner| {
+            runner.stop(id, another)
+        });
+        refused("a stop", stopped);
         let polled = call(&runner, "the poll", move |runner| runner.poll(id, task()));
         assert_eq!(
             polled,

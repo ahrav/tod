@@ -169,11 +169,8 @@ impl fmt::Debug for Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if let Some((run, task)) = self.held.take() {
-            let stop = || drop(self.runner.stop(run, task));
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(stop)) {
-                std::mem::forget(payload);
-            }
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.stop())) {
+            std::mem::forget(payload);
         }
     }
 }

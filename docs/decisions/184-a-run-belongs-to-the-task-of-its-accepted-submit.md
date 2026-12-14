@@ -40,12 +40,13 @@ Both adapters keep the task beside each accepted id and judge it before they tou
 record of a run holds its task, and one private function, `run_of`, finds a run by its id and its task for `poll`,
 `answer`, `stop` and a `submit` under an accepted id. An armed `SubmitDropped` is used up by a submission under any
 id, ahead of that judgment; an armed `Answer` stands behind it, so a refused answer for another task leaves it
-armed. A refused call logs nothing, and the controls `on_submit`, `fail_next`, `runs` and `log` keep their
-signatures and stay keyed by the id alone. The child-process runner's map of runs holds the task beside each run,
-and its private lookup takes the task: a `submit` for another task starts no child, and a refused `poll`, `answer`
-or `stop` reaches no pipe and no process. The frame, the child's environment and the end sequence stay as they
-were. Both adapters answer the refusal with one fixed detail, "no run of this task under this id", for an id with
-no run and for an id whose run is another task's; no check reads the detail.
+armed. A refused call logs nothing. The controls `on_submit`, `fail_next`, `runs` and `log` keep their signatures
+and take no task: `runs` and `log` name a run by its id alone, and `on_submit` and `fail_next` act on the
+adapter's next submissions and calls under any id. The child-process runner's map of runs holds the task beside
+each run, and its private lookup takes the task: a `submit` for another task starts no child, and a refused
+`poll`, `answer` or `stop` reaches no pipe and no process. The frame, the child's environment and the end sequence
+stay as they were. Both adapters answer the refusal with one fixed detail, "no run of this task under this id",
+for an id with no run and for an id whose run is another task's; no check reads the detail.
 
 An error of kind `Refused` carries the refusal, and `Submitted` gains no variant: the three submit ports share it,
 and no caller needs to tell the refusal for another task from any other refusal.
@@ -53,10 +54,14 @@ and no caller needs to tell the refusal for another task from any other refusal.
 The submit suite, `conformance(runner, tasks, run)`, keeps its parameters, and the helper `submits_once`, which the
 three submit ports share, keeps every line. Each first submission names the first task, and a repeat that names it
 answers `Duplicate`. For a repeat that names the second task the runner's suite function asserts `Refused`, with
-the message "a repeat under one correlation id for another task than the run's", and hands the helper `Duplicate`
-in its place. The helper's two rounds swap the tasks, so its first and third ids answer `Duplicate` to the first
-task behind a refusal: a runner that frees an id, or gives it to the other task, once it refuses a call fails. The
-sandbox's and the model access port's suites, which share the helper, do not change.
+the message "a repeat under one correlation id for another task than the run's", and hands the helper the answer
+of a repeat for the first task in its place, so every id of the helper answers `Duplicate` to the first task
+behind each refusal: a runner that frees an id, or gives it to the other task, once it refuses a call fails. The
+sandbox's and the model access port's suites, which share the helper, do not change. Behind the helper, eight
+threads submit one more fresh id, the draw 4 at 0 ms, four for each task: one answers `New`, the three others of
+its task answer `Duplicate` and the four of the other task are `Refused`, and a repeat for each task after the
+threads join answers the same, so a runner whose check and record of the owner can split under overlap fails
+where the threads meet the split. The suite accepts six runs.
 
 The poll suite takes two tasks where it took one: `conformance_polls(port, arm, pace, idle_bound, tasks, run)`, its
 first parameter renamed from `runner`. It submits and drives its four standing runs for the first task. Steps 1 to
@@ -70,10 +75,14 @@ which no accepted answer of this run carries. Each call returns `Refused` ("`<ca
 run's"), and behind each the run's poll for the first task returns what it returned before ("a refused `<call>`
 for another task leaves the run's poll as it was"). Request 2 carries the digest of answer 1's id alone, so the
 refused answer reached no peer; answer 2 repeats answer 1's id, as `Echo` needs for its exit; and a repeated
-`submit` of the first task then answers `Duplicate`. The suite now arms five submissions. Step 7 stands on a run of
+`submit` of the first task then answers `Duplicate`. While request 2 is outstanding, an `answer` for the second
+task under the answered number 1 is `Refused` too, so an adapter that answers a repeat of an answered number ahead
+of the task fails. The suite now arms five submissions. Step 7 stands on a run of
 its own, since calls for another task inside steps 3 and 4 would move three standing controls of the suite to
 another rule than the one they pin. Both adapters run both suite functions with two tasks:
-`conformance::runner::in_memory` in the core and `conformance::runner::child_process` in the adapter crate.
+`conformance::runner::in_memory` in the core and `conformance::runner::child_process` in the adapter crate. Each
+runs one suite call with the tasks swapped on an adapter value that already holds runs of the other task, so runs
+of both tasks stand side by side and each task's calls are refused on the other's runs.
 
 This narrows these published sentences:
 
@@ -99,7 +108,8 @@ apart, so the second's first submit is answered `Duplicate` and ends its wake, a
 submit adopts the run; evidence would be a design in which two hosts run workers for one task at once outside a
 takeover. An authenticated submitter, which comes with the first runner that a process outside the host can
 reach, under the security policy's listener rules: until then the task a caller names is the caller's word, and
-the rule keeps two honest workers apart and is no boundary against a caller that names another task. A wider
+the rule keeps honest workers of two tasks apart and is no boundary against a caller that names another task. The
+runner tells tasks apart by their `TaskId` alone, so two stores that mint one `TaskId` share its runs. A wider
 correlation id, which no evidence asks for. Committed controls for step 7's refusals and for the submit suite's
 refusal, wrong runners among the unit cases of `ports/runner.rs` that each fail the suite at one message: the pull
 request shows them as scratch runs, and a read of a judged file that finds an assertion of step 7 weakened or

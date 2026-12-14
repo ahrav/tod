@@ -3708,10 +3708,16 @@ mod acceptance {
                 PassKind::Quiet,
                 "the submit's outcome is unknown"
             );
+            let commits = second.counted();
             assert_eq!(
                 second.did(),
                 PassKind::Ended(EndCause::NotStarted),
                 "the runner refuses the repeat under the first task's run id"
+            );
+            assert_eq!(
+                commits.load(Ordering::SeqCst),
+                0,
+                "the refused repeat writes nothing to the second worker's store"
             );
             assert_eq!(
                 second.submits(),
@@ -3734,8 +3740,16 @@ mod acceptance {
                 "the runner refused the stop, and nothing changed under the id"
             );
             turn(first.did(), RequestKind::WakeContext);
-            let RunReply::WakeContext(context) = first.reply(2) else {
-                panic!("request 2 is answered with the wake context");
+            let answered = first
+                .runner
+                .log(run)
+                .into_iter()
+                .find_map(|event| match event {
+                    RunEvent::Answered(2, reply) => Some(reply),
+                    _ => None,
+                });
+            let Some(RunReply::WakeContext(context)) = answered else {
+                panic!("request 2 of the first task's run is answered with the wake context");
             };
             assert_eq!(
                 context.task.id, owner,

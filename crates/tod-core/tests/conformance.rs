@@ -2352,30 +2352,25 @@ mod conformance {
         fn in_memory() {
             let runner = InMemoryRunner::default();
             let tasks = [1, 2].map(task);
+            let swapped = [tasks[1], tasks[0]];
             conformance(&runner, tasks, 1);
-            conformance(&runner, tasks, 2);
+            conformance(&runner, swapped, 2);
             let fresh = InMemoryRunner::default();
             conformance(&fresh, tasks, 1);
             assert_eq!(
                 runner.runs().len(),
-                10,
-                "each call of the submit suite accepts five runs"
+                12,
+                "each call of the submit suite accepts six runs"
             );
             assert_eq!(
                 fresh.runs().len(),
-                5,
-                "the second value accepts its own five runs"
+                6,
+                "the second value accepts its own six runs"
             );
 
             let made = Arc::new(AtomicU32::new(0));
-            let arm_counted = |script| {
-                let counter = Arc::clone(&made);
-                runner.on_submit(Box::new(move |_| {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    peer(script)
-                }));
-            };
-            for run in [3, 4] {
+            let arm_counted = |script| count_into(&runner, script, &made);
+            for (run, tasks) in [(3, tasks), (4, swapped)] {
                 conformance_polls(&runner, &arm_counted, &|| {}, 1, tasks, run);
             }
             assert_eq!(
@@ -2392,10 +2387,6 @@ mod conformance {
             a_stopped_run_refuses_every_answer();
             an_exit_logs_one_end_and_runs_keep_their_order();
             a_panicking_factory_or_peer_leaves_its_run_idle();
-
-            fn arm(runner: &InMemoryRunner, script: SuiteScript) {
-                runner.on_submit(Box::new(move |_| peer(script)));
-            }
 
             fn peer(script: SuiteScript) -> Box<dyn ScriptedPeer> {
                 match script {
@@ -2460,12 +2451,16 @@ mod conformance {
             /// The cases read the returned count to check that a repeated submission keeps one peer for its id.
             fn counting(runner: &InMemoryRunner, script: SuiteScript) -> Arc<AtomicU32> {
                 let made = Arc::new(AtomicU32::new(0));
-                let counter = Arc::clone(&made);
+                count_into(runner, script, &made);
+                made
+            }
+
+            fn count_into(runner: &InMemoryRunner, script: SuiteScript, made: &Arc<AtomicU32>) {
+                let counter = Arc::clone(made);
                 runner.on_submit(Box::new(move |_| {
                     counter.fetch_add(1, Ordering::SeqCst);
                     peer(script)
                 }));
-                made
             }
 
             fn submit_dropped_accepts_nothing() {
@@ -2600,6 +2595,17 @@ mod conformance {
                         runner.submit(ended, task(2)).map_err(|error| error.kind()),
                         Err(PortErrorKind::Refused),
                         "a submit for another task of a run that ended as {cause:?} is Refused"
+                    );
+                    let log = runner.log(ended);
+                    assert_eq!(
+                        runner.0.stop(ended, task(2)).map_err(|error| error.kind()),
+                        Err(PortErrorKind::Refused),
+                        "a stop for another task of a run that ended as {cause:?} is Refused"
+                    );
+                    assert_eq!(
+                        runner.log(ended),
+                        log,
+                        "the refused stop leaves the log of a run that ended as {cause:?} as it was"
                     );
                     assert_eq!(
                         runner.submit(ended, task(1)),
@@ -2886,7 +2892,7 @@ mod conformance {
 
             fn an_exit_logs_one_end_and_runs_keep_their_order() {
                 let runner = Host::default();
-                arm(&runner, SuiteScript::Echo { asks: 1 });
+                runner.on_submit(Box::new(|_| peer(SuiteScript::Echo { asks: 1 })));
                 let (run, lower) = (run_id(16), run_id(15));
                 let reply = RunReply::Correlation(run_id(17));
                 assert_eq!(

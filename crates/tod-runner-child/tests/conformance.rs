@@ -271,7 +271,7 @@ mod conformance {
                 &|script| counted.arm(script),
                 &|| thread::sleep(PACE),
                 10_000,
-                tasks,
+                [tasks[1], tasks[0]],
                 POLL_RUN,
             );
             let after = peer::children();

@@ -563,6 +563,32 @@ fn the_poll_suite_panics_at_its_idle_bound() {
     );
 }
 
+#[test]
+fn the_poll_suite_refuses_one_task_twice_ahead_of_its_first_call() {
+    let runner = InMemoryRunner::default();
+    let armed = Cell::new(0);
+    let message = panic_message(|| {
+        conformance_polls(
+            &runner,
+            &|_| armed.set(armed.get() + 1),
+            &|| {},
+            3,
+            [task(); 2],
+            1,
+        );
+    });
+    assert!(
+        message
+            .starts_with("assertion `left != right` failed: the caller passes two distinct tasks"),
+        "the suite names the caller's equal tasks: {message}"
+    );
+    assert_eq!(
+        (armed.get(), runner.runs()),
+        (0, Vec::new()),
+        "the suite arms no peer and submits nothing"
+    );
+}
+
 /// Plays the script that `conformance_polls` arms a run with.
 struct Script {
     script: SuiteScript,
@@ -1314,7 +1340,7 @@ fn the_overlap_rule_ends_when_one_of_its_threads_fails_to_start() {
 }
 
 #[test]
-fn the_submit_suite_leaves_the_five_ids_of_its_doc_with_no_stop() {
+fn the_submit_suite_leaves_the_six_ids_of_its_doc_with_no_stop() {
     let runner = InMemoryRunner::default();
     let run: u64 = 7;
     conformance(&runner, tasks(), run);
@@ -1325,8 +1351,9 @@ fn the_submit_suite_leaves_the_five_ids_of_its_doc_with_no_stop() {
         minted(0, 2),
         minted(1, 1),
         minted(0, 0),
+        minted(0, 4),
     ];
-    assert_eq!(runner.runs(), ids, "the five ids in their acceptance order");
+    assert_eq!(runner.runs(), ids, "the six ids in their acceptance order");
     for accepted in ids {
         assert_eq!(
             runner.log(accepted),

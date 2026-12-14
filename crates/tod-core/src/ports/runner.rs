@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 
 use crate::port_error::{PortError, PortErrorKind};
@@ -462,15 +463,16 @@ impl Runner for InMemoryRunner {
 }
 
 /// The suite panics at the first broken rule. `tasks` are two distinct tasks the runner accepts a run for. Each
-/// run the suite accepts belongs to `tasks[0]`: a repeat that names `tasks[0]` answers `Duplicate`, and a repeat
-/// that names `tasks[1]` is `Refused` and leaves the id's next repeat for `tasks[0]` answering `Duplicate`. It
+/// run that `submits_once` accepts belongs to `tasks[0]`: a repeat that names `tasks[0]` answers `Duplicate`, and
+/// a repeat that names `tasks[1]` is `Refused`, and the id stays with `tasks[0]`. Eight threads then submit one
+/// more fresh id, four for each task: one answers `New`, the three others of its task answer `Duplicate`, and
+/// the four of the other task are `Refused`. After the threads join, a repeat answers `Duplicate` for the task
+/// that received `New` and is `Refused` for the other task. It
 /// submits only under correlation ids it mints from `run`, so a caller over a shared runner passes a fresh `run`
 /// for each call. The rules hold within one adapter value, so a caller checks their reach by passing the same
-/// `run` to a second value, where every first submission answers `New`. The suite stops none of the five runs it
-/// accepts, and each id stays accepted for the adapter value's life. A run ends when its peer exits or the
-/// caller calls `stop`.
-/// The five ids are `CorrelationId::mint(Timestamp::from_millis(millis), (u128::from(run) << 16) | draw)`:
-/// the draws 1, 3, 2 and 0 at 0 ms and the draw 1 at 1 ms.
+/// `run` to a second value. Each id stays accepted for the adapter value's life.
+/// The six ids are `CorrelationId::mint(Timestamp::from_millis(millis), (u128::from(run) << 16) | draw)`:
+/// the draws 1, 3, 2, 0 and 4 at 0 ms and the draw 1 at 1 ms.
 pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
     let [first, _] = tasks;
     submits_once(
@@ -483,12 +485,51 @@ pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
                 submitted,
                 "a repeat under one correlation id for another task than the run's",
             );
-            Ok(Submitted::Duplicate)
+            runner.submit(correlation, first)
         },
         tasks,
         run,
     );
+    let mixed = CorrelationId::mint(Timestamp::from_millis(0), (u128::from(run) << 16) | 4)
+        .expect("time 0 lies inside the id range");
+    let turn = AtomicUsize::new(0);
+    let answers = released_together(8, &|_| Ok(std::thread::Builder::new()), &|| {
+        let task = tasks[turn.fetch_add(1, Ordering::SeqCst) % 2];
+        (
+            task,
+            runner.submit(mixed, task).map_err(|error| error.kind()),
+        )
+    });
+    let owners: Vec<TaskId> = answers
+        .iter()
+        .filter(|(_, answer)| *answer == Ok(Submitted::New))
+        .map(|(task, _)| *task)
+        .collect();
+    let [owner] = owners[..] else {
+        panic!("{MIXED_RULE}: {answers:?}");
+    };
+    let expected = |task| {
+        if task == owner {
+            Ok(Submitted::Duplicate)
+        } else {
+            Err(PortErrorKind::Refused)
+        }
+    };
+    let others = answers
+        .iter()
+        .filter(|(task, answer)| *answer == expected(*task));
+    assert_eq!(others.count(), 7, "{MIXED_RULE}: {answers:?}");
+    for task in tasks {
+        assert_eq!(
+            runner.submit(mixed, task).map_err(|error| error.kind()),
+            expected(task),
+            "a repeat behind the overlapping submissions for two tasks answers Duplicate to the run's task and is Refused to the other"
+        );
+    }
 }
+
+const MIXED_RULE: &str = "eight overlapping submissions of one fresh id, four for each task: exactly one answers \
+                          New, the three others of its task Duplicate and the four of the other task are Refused";
 
 /// The suite of the poll rules, which reaches `runner` through the trait alone. It panics at the first broken
 /// rule.
@@ -543,6 +584,7 @@ pub fn conformance_polls(
     run: u64,
 ) {
     let [task, another] = tasks;
+    assert_ne!(task, another, "the caller passes two distinct tasks");
     let runner = &AsTask { port, task };
     let id = |draw: u128| {
         CorrelationId::mint(Timestamp::from_millis(0), (u128::from(run) << 16) | draw)
@@ -861,22 +903,20 @@ pub fn conformance_polls(
 
     // Step 7: the run of `task` refuses each call for `another`, and each refusal leaves the run as it was.
     let owned = id(0x4008);
+    let refused = |call: &str, made: Result<(), PortError>, polled: &RunPoll| {
+        assert_refused(made, &format!("{call} for another task than the run's"));
+        assert_eq!(
+            runner.poll(owned).as_ref(),
+            Ok(polled),
+            "a refused {call} for another task leaves the run's poll as it was"
+        );
+    };
     let refused_for_another = |seq: u64, polled: &RunPoll| {
-        for call in ["submit", "poll", "answer", "stop"] {
-            let made = match call {
-                "submit" => port.submit(owned, another).map(drop),
-                "poll" => port.poll(owned, another).map(drop),
-                "answer" => port.answer(owned, another, seq, reply(other)),
-                "stop" => port.stop(owned, another),
-                _ => unreachable!("step 7 makes four calls"),
-            };
-            assert_refused(made, &format!("`{call}` for another task than the run's"));
-            assert_eq!(
-                runner.poll(owned).as_ref(),
-                Ok(polled),
-                "a refused `{call}` for another task leaves the run's poll as it was"
-            );
-        }
+        refused("`submit`", port.submit(owned, another).map(drop), polled);
+        refused("`poll`", port.poll(owned, another).map(drop), polled);
+        let answered = port.answer(owned, another, seq, reply(other));
+        refused("`answer`", answered, polled);
+        refused("`stop`", port.stop(owned, another), polled);
     };
     start(SuiteScript::Echo { asks: 2 }, owned);
     assert_eq!(wait_for(owned), first, "the first request is number 1");
@@ -893,6 +933,8 @@ pub fn conformance_polls(
         "request 2 carries the digest of answer 1's id alone: the refused answer reached no peer"
     );
     refused_for_another(2, &second);
+    let replayed = port.answer(owned, another, 1, reply(r1));
+    refused("`answer` under the answered number 1", replayed, &second);
     assert_eq!(
         runner.answer(owned, 2, reply(r1)),
         Ok(()),
