@@ -172,9 +172,12 @@ directory, where the file stands between the two, with every file of the run and
 What is left: the read and the unlink resolve their paths apart, and the removal's `Ok` says that each name it
 was given is absent beneath the run's directory. The read covers each directory as it stands at
 the read, and each unlink resolves its path again, so a change of a trusted directory behind the removal's read
-still passes. A process of the run's user or of user 0 that moves a store or a file out of the run's directory at
-any time ahead of its unlink leaves `Ok` with the bytes at the other name, as such a process can keep or unlink
-them itself. The case `stores_renamed_out_of_the_runs_directory_read_as_removed` holds that sentence: with
+still passes. A directory that a process of the run's user or of user 0 put at the run's, the records' or the
+blobs' name ahead of that read passes the check where the run's user owns it and no group and no other can write
+it, and the files the call names beneath it are unlinked. A process of the run's user or of user 0 that moves a
+store or a file out of the run's directory at any time ahead of its unlink leaves `Ok` with the bytes at the
+other name, as such a process can keep or unlink them itself. The case
+`stores_renamed_out_of_the_runs_directory_read_as_removed` holds that last sentence: with
 `records` and `blobs` renamed out of the run's directory behind a take-in of one chunk, `remove_stores` answers
 `Ok`, the run's directory is gone, and every file of both stores stands at the moved names with its bytes. A
 failed create of either adapter stands outside what is
@@ -225,4 +228,5 @@ refusal of a new directory of another owner, behind finding C1 of the fourth del
 request: until then the step judged the chain against the owner of whatever directory its first read found at
 the new name, and `Scratch` kept that owner for its removals, so a privileged run beneath a scratch root of
 another account could be brought to judge the chain, and each later removal, against that account, and to set
-mode 0700 on the target of a link that the account planted.
+mode 0700 on the target of a link that the account planted. The same step added to what is left the sentence on
+a directory that stands at a name ahead of the removal's read, which finding C6 of that round named.
