@@ -359,6 +359,10 @@ struct Clocked {
 }
 
 impl RecordStore for Clocked {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         if self.fail_now.swap(false, Ordering::SeqCst) {
             return Err(PortError::new(

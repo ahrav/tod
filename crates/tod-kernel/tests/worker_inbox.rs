@@ -105,6 +105,7 @@ impl RecordStore for KeyFault {
         }
     }
     forward! {
+        fn max_version() -> u64;
         fn now() -> Result<Timestamp, PortError>;
         fn scan(kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
         fn event_by_delivery(delivery: &DeliveryId) -> Result<Option<Versioned>, PortError>;
@@ -186,6 +187,7 @@ impl RecordStore for BentPages {
         Ok(page)
     }
     forward! {
+        fn max_version() -> u64;
         fn now() -> Result<Timestamp, PortError>;
         fn get(key: &Key) -> Result<Option<Versioned>, PortError>;
         fn scan(kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
@@ -298,6 +300,7 @@ impl RecordStore for BentDue {
         }
     }
     forward! {
+        fn max_version() -> u64;
         fn get(key: &Key) -> Result<Option<Versioned>, PortError>;
         fn scan(kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
         fn event_by_delivery(delivery: &DeliveryId) -> Result<Option<Versioned>, PortError>;
