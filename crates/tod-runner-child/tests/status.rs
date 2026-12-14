@@ -11,6 +11,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use peer::identity::Identity;
 use peer::{IDLE_BOUND, PACE, Part};
 use status::{Exit, State};
 
@@ -138,11 +139,15 @@ fn chosen(mut args: impl Iterator<Item = String>) -> (bool, Vec<Case>) {
     (list, cases)
 }
 
-struct Kept(Option<Child>);
+struct Kept(Option<Child>, Identity);
 
 impl Kept {
     fn child(&mut self) -> &mut Child {
         self.0.as_mut().expect("the case holds its child")
+    }
+
+    fn own(&self) -> Identity {
+        self.1
     }
 
     fn released(mut self) -> Child {
@@ -167,7 +172,8 @@ fn start(role: &str) -> Kept {
         .stderr(Stdio::null())
         .spawn()
         .expect("the role starts");
-    Kept(Some(child))
+    let own = Identity::of(child.id());
+    Kept(Some(child), own)
 }
 
 fn read(pid: u32) -> io::Result<State> {
@@ -345,17 +351,18 @@ fn exit_of(pid: u32) -> Exit {
 }
 
 #[track_caller]
-fn collected(mut child: Child) -> ExitStatus {
-    let pid = child.id();
+fn collected(kept: Kept) -> ExitStatus {
+    let own = kept.own();
+    let mut child = kept.released();
     let status =
         peer::guarded("the wait", move || child.wait()).expect("the wait collects the child");
     assert!(
-        matches!(read(pid), Err(error) if error.raw_os_error() == Some(ECHILD)),
+        matches!(read(own.pid()), Err(error) if error.raw_os_error() == Some(ECHILD)),
         "a read of a collected child returns the call's error, ECHILD"
     );
     assert!(
-        peer::gone(pid),
-        "the wait takes the id out of the process table"
+        own.gone(),
+        "the wait takes the child out of the process table"
     );
     status
 }
@@ -373,7 +380,7 @@ fn a_child_that_exits_by_itself_reads_as_exited_and_stays_waitable() {
         Some(State::Exited(Exit::Code)),
         "a second read reports the same exit: the first read left the child waitable"
     );
-    let status = collected(kept.released());
+    let status = collected(kept);
     assert_eq!(
         (status.code(), status.signal()),
         (Some(EXIT_CODE), None),
@@ -395,7 +402,7 @@ fn a_child_that_idles_through_a_grace_reads_as_running() {
     kept.child().kill().expect("the case kills the idle child");
     assert_eq!(exit_of(pid), Exit::Killed, "a killed child reads as killed");
     assert_eq!(
-        collected(kept.released()).signal(),
+        collected(kept).signal(),
         Some(9),
         "the wait behind the reads collects the kill's signal"
     );
@@ -446,7 +453,7 @@ fn a_traced_child_stopped_by_sigstop_reads_as_another_report() {
         "the kill ends the child that the reads left signalable"
     );
     assert_eq!(
-        collected(kept.released()).signal(),
+        collected(kept).signal(),
         Some(9),
         "the wait behind the reads collects the kill's signal"
     );
@@ -478,7 +485,7 @@ fn a_leader_that_ended_reads_as_running_while_a_thread_runs_on() {
         Exit::Code,
         "the child reads as exited once its last thread exits the process"
     );
-    let status = collected(kept.released());
+    let status = collected(kept);
     assert_eq!(
         (status.code(), status.signal()),
         (Some(EXIT_CODE), None),
@@ -488,6 +495,7 @@ fn a_leader_that_ended_reads_as_running_while_a_thread_runs_on() {
 
 fn the_collecting_wait_takes_an_exit_and_frees_the_id() {
     let kept = start("exit");
+    let own = kept.own();
     let child = kept.released();
     let pid = child.id();
     assert_eq!(exit_of(pid), Exit::Code, "the role exits by its own code");
@@ -498,8 +506,8 @@ fn the_collecting_wait_takes_an_exit_and_frees_the_id() {
         "the collecting wait takes the exit of a child that exited by itself, with its code"
     );
     assert!(
-        peer::gone(pid),
-        "the collecting wait takes the id out of the process table"
+        own.gone(),
+        "the collecting wait takes the child out of the process table"
     );
     assert!(
         no_such_child(&collect(pid)),
@@ -512,6 +520,7 @@ fn the_collecting_wait_takes_an_exit_and_frees_the_id() {
     drop(child);
 
     let mut kept = start("leader-ends");
+    let own = kept.own();
     let pid = kept.child().id();
     let mut paces = 0;
     while !matches!(peer::stat(pid), Some(('Z', _, _))) {
@@ -543,7 +552,7 @@ fn the_collecting_wait_takes_an_exit_and_frees_the_id() {
         "the collecting wait takes the code that the last thread exited with"
     );
     assert!(
-        peer::gone(pid) && no_such_child(&collect(pid)),
+        own.gone() && no_such_child(&collect(pid)),
         "the collecting wait frees the id"
     );
     drop(child);
@@ -551,6 +560,7 @@ fn the_collecting_wait_takes_an_exit_and_frees_the_id() {
 
 fn the_collecting_wait_takes_no_status_from_a_process_that_runs() {
     let mut kept = start("idle");
+    let own = kept.own();
     let pid = kept.child().id();
     for _ in 0..GRACE_PACES {
         assert_eq!(
@@ -583,7 +593,7 @@ fn the_collecting_wait_takes_no_status_from_a_process_that_runs() {
         "the collecting wait takes the kill's signal"
     );
     assert!(
-        peer::gone(pid) && no_such_child(&collect(pid)),
+        own.gone() && no_such_child(&collect(pid)),
         "the collecting wait frees the id"
     );
     drop(child);
@@ -642,7 +652,7 @@ fn the_collecting_wait_takes_a_traced_stop_and_leaves_the_process_signalable() {
         "the kill ends the child: the collecting wait left the handle of the standard library with no status, so its kill sends the signal"
     );
     assert_eq!(
-        collected(kept.released()).signal(),
+        collected(kept).signal(),
         Some(9),
         "the wait of the standard library collects the kill's signal"
     );

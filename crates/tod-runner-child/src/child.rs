@@ -323,24 +323,36 @@ fn kill_refused(pid: u32) -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains(&pid);
-    let mut kills = KILLS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (refusals, signals) = kills.entry(pid).or_default();
-    *(if refused { refusals } else { signals }) += 1;
+    let started = crate::roles::start_time(pid);
+    {
+        let mut kills = KILLS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let counted = kills.range((pid, 0)..=(pid, u64::MAX)).next_back();
+        let last = counted.map(|((_, started), _)| *started);
+        let started = started.or(last).unwrap_or_default();
+        let (refusals, signals) = kills.entry((pid, started)).or_default();
+        *(if refused { refusals } else { signals }) += 1;
+    }
     refused
 }
 
+/// `KILLS` maps a process id and start time to its refused kills and sent signals. When `start_time(pid)` returns
+/// `None`, `KILLS` attributes the attempt to the greatest recorded start time for `pid`, or to 0 if `pid` has no
+/// entry.
 #[cfg(test)]
-static KILLS: std::sync::Mutex<std::collections::BTreeMap<u32, (u32, u32)>> =
+static KILLS: std::sync::Mutex<std::collections::BTreeMap<(u32, u64), (u32, u32)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(test)]
-pub(crate) fn kills(pid: u32) -> (u32, u32) {
+pub(crate) fn kills(own: crate::roles::Identity) -> (u32, u32) {
     let kills = KILLS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    kills.get(&pid).copied().unwrap_or_default()
+    let count = |started| kills.get(&(own.pid(), started)).copied();
+    let (refusals, signals) = count(own.started()).unwrap_or_default();
+    let (free_refusals, free_signals) = count(0).unwrap_or_default();
+    (refusals + free_refusals, signals + free_signals)
 }
 
 #[cfg(test)]
@@ -413,7 +425,6 @@ pub(crate) fn collected(child: &mut Child) -> Option<ExitStatus> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::process::ExitStatusExt;
-    use std::path::Path;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -541,6 +552,7 @@ mod tests {
                 Launch::new("/bin/sh").start().expect("the shell starts");
             let held = hold_input.then_some(input);
             let clock = HeldClock(child.id());
+            let own = roles::Identity::of(clock.0);
             if !hold_input {
                 super::set_clock(clock.0, Some(Instant::now()));
             }
@@ -558,12 +570,7 @@ mod tests {
                 matches!(outcome, Outcome::Reaped),
                 "end collects the child inside its deadline"
             );
-            assert!(
-                !Path::new(&format!("/proc/{}", child.id()))
-                    .try_exists()
-                    .expect("the lookup in /proc succeeds"),
-                "end collected the child before returning"
-            );
+            assert!(own.gone(), "end collected the child before returning");
             let status = child
                 .try_wait()
                 .expect("the collected status")
@@ -617,6 +624,7 @@ mod tests {
         let (mut child, input, _output) = Launch::new("/bin/sh").start().expect("the shell starts");
         drop(input);
         let pid = child.id();
+        let own = roles::Identity::of(pid);
         let (waited, read, (killed, outcome)) = roles::guarded("the wait and the end", move || {
             let waited = child.wait();
             let read = crate::status::read(pid);
@@ -628,7 +636,7 @@ mod tests {
             "the case's own wait collects the shell's exit at its input's end: {waited:?}"
         );
         assert!(
-            roles::gone(pid),
+            own.gone(),
             "the case's wait takes the id out of the process table"
         );
         assert!(
@@ -650,6 +658,7 @@ mod tests {
         let grace = Duration::from_millis(20);
         let (mut child, input, _output) = Launch::new("/bin/sh").start().expect("the shell starts");
         let pid = child.id();
+        let own = roles::Identity::of(pid);
         let failed = super::fail_reads(pid);
         let ((killed, outcome), grace_end, mut child) =
             roles::guarded("the end attempt", move || {
@@ -666,8 +675,8 @@ mod tests {
             "a failed read inside the grace is no news: the owed kill goes out at the grace's end"
         );
         assert!(
-            roles::gone(pid),
-            "the wait behind the kill takes the child's id out of the process table"
+            own.gone(),
+            "the wait behind the kill takes the child out of the process table"
         );
         let status = child
             .try_wait()
@@ -684,6 +693,7 @@ mod tests {
         let (mut child, input, _output) = Launch::new("/bin/sh").start().expect("the shell starts");
         drop(input);
         let pid = child.id();
+        let own = roles::Identity::of(pid);
         let failed = super::fail_reads(pid);
         let clock = HeldClock(pid);
         let begun = Instant::now();
@@ -695,7 +705,7 @@ mod tests {
             let _ = done.send((ended, child));
         });
         let mut paces = 0;
-        while !roles::exited(pid) && !roles::gone(pid) {
+        while !roles::exited(pid) && !own.gone() {
             paces += 1;
             assert!(paces < roles::BOUND, "the shell exits at its input's end");
             thread::sleep(PACE);
@@ -717,8 +727,8 @@ mod tests {
             "while the kill is owed a failed read opens no wait: the attempt, whose clock stood inside its grace until the shell had exited, sends its kill at the grace's end"
         );
         assert!(
-            roles::gone(pid),
-            "the wait behind the kill takes the child's id out of the process table"
+            own.gone(),
+            "the wait behind the kill takes the child out of the process table"
         );
         let status = child
             .try_wait()
@@ -730,5 +740,71 @@ mod tests {
             "the wait behind the kill collects the shell's own exit at its input's end"
         );
         drop(failed);
+    }
+
+    struct RefusedKill(u32);
+
+    impl Drop for RefusedKill {
+        fn drop(&mut self) {
+            super::refuse_kill(self.0, false);
+        }
+    }
+
+    #[test]
+    fn an_id_under_another_start_time_reads_as_gone_and_starts_its_kill_count_at_zero() {
+        let (mut child, input, _output) = Launch::new("/bin/sh").start().expect("the shell starts");
+        let pid = child.id();
+        let own = roles::Identity::of(pid);
+        let other = roles::Identity::at(pid, own.started() + 1);
+        assert!(
+            !own.gone() && other.gone(),
+            "while the shell stands, the process of its id and start time stands and a process of the same id and another start time reads as gone"
+        );
+        super::refuse_kill(pid, true);
+        let refusal = RefusedKill(pid);
+        let refused = super::kill(&mut child);
+        assert!(
+            matches!(&refused, Err(error) if error.raw_os_error() == Some(1)),
+            "the kill of the shell is refused: {refused:?}"
+        );
+        drop(refusal);
+        super::kill(&mut child).expect("the kill behind the lifted refusal goes out");
+        assert_eq!(
+            (super::kills(own), super::kills(other)),
+            ((1, 1), (0, 0)),
+            "the shell counts its refused kill and its signal, and a process of another start time under the same id starts at zero"
+        );
+        let waited = roles::guarded("the wait", move || {
+            child.wait().map(|status| (status, child))
+        });
+        let (status, mut child) = waited.expect("the case collects the shell");
+        assert_eq!(status.signal(), Some(9), "the kill ended the shell");
+        assert!(
+            own.gone(),
+            "the collected shell reads as gone by its id and start time"
+        );
+        super::kill(&mut child).expect("a kill of a collected child's handle is Ok");
+        assert_eq!(
+            super::kills(own),
+            (1, 2),
+            "a kill that goes to the id while no process stands under it shows in the count of the id's collected child"
+        );
+        drop(input);
+    }
+
+    #[test]
+    fn a_watcher_exits_where_its_watched_id_names_a_process_of_another_start_time() {
+        let host = roles::Identity::of(std::process::id());
+        let other = roles::Identity::at(host.pid(), host.started() + 1);
+        let (mut watcher, input, _output) = roles::watching(other, Duration::ZERO)
+            .start()
+            .expect("the watcher starts");
+        let status = roles::guarded("the wait for the watcher", move || watcher.wait());
+        assert_eq!(
+            status.expect("the case collects the watcher").code(),
+            Some(roles::WATCH_CODE),
+            "the watcher exits by itself while the test process stands under the watched id, since the process it watches has another start time"
+        );
+        drop(input);
     }
 }

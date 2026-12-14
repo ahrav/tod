@@ -3,7 +3,6 @@
 use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
-use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -13,8 +12,14 @@ use tod_core::run::RunRequest;
 use crate::child::Launch;
 use crate::wire;
 
+#[path = "identity.rs"]
+mod identity;
+
+pub(crate) use identity::{Identity, start_time};
+
 const ROLE: &str = "TOD_RUNNER_CHILD_ROLE";
 const WATCHED: &str = "TOD_RUNNER_CHILD_WATCHED";
+const WATCHED_START: &str = "TOD_RUNNER_CHILD_WATCHED_START";
 const GATE: &str = "TOD_RUNNER_CHILD_GATE";
 const WITNESS: &str = "TOD_RUNNER_CHILD_WITNESS";
 /// The iteration limit lets a child exit even if its test fails to clean it up.
@@ -49,9 +54,17 @@ pub(crate) fn player(stalls: bool) -> Command {
     player
 }
 
-/// The child exits once no process stands under `pid`.
-pub(crate) fn watching(pid: u32, grace: Duration) -> Launch {
-    launch("watch", grace).env(WATCHED, pid.to_string())
+/// The child exits once `watched` is gone.
+pub(crate) fn watching(watched: Identity, grace: Duration) -> Launch {
+    launch("watch", grace)
+        .env(WATCHED, watched.pid().to_string())
+        .env(WATCHED_START, watched.started().to_string())
+}
+
+fn watched() -> Option<Identity> {
+    let pid = std::env::var(WATCHED).ok()?.parse().ok()?;
+    let started = std::env::var(WATCHED_START).ok()?.parse().ok()?;
+    Some(Identity::at(pid, started))
 }
 
 /// The path that names this process's descriptor `end` to a child.
@@ -133,16 +146,12 @@ fn play() {
         Some("ask") => ask(),
         _ => {}
     }
-    let watched = std::env::var(WATCHED).ok();
+    let watched = watched();
     for _ in 0..LIFE {
         match (role.to_str(), &watched) {
             (Some("sleep" | "ask"), _) => {}
-            (Some("watch"), Some(pid)) => {
-                let entry = format!("/proc/{pid}");
-                if !Path::new(&entry)
-                    .try_exists()
-                    .expect("the lookup in /proc succeeds")
-                {
+            (Some("watch"), Some(watched)) => {
+                if watched.gone() {
                     break;
                 }
             }
@@ -171,7 +180,7 @@ pub(crate) fn guarded<T: Send + 'static>(
 }
 
 pub(crate) fn gone(pid: u32) -> bool {
-    !Path::new(&format!("/proc/{pid}"))
+    !std::path::Path::new(&format!("/proc/{pid}"))
         .try_exists()
         .expect("the lookup in /proc succeeds")
 }
@@ -184,14 +193,14 @@ pub(crate) fn exited(pid: u32) -> bool {
     })
 }
 
-/// Polling ends when `pid` disappears or after `BOUND` paced waits.
 #[track_caller]
-pub(crate) fn await_gone(pid: u32, what: &str) {
+pub(crate) fn await_gone(own: Identity, what: &str) {
     for _ in 0..BOUND {
-        if gone(pid) {
+        if own.gone() {
             return;
         }
         thread::sleep(PACE);
     }
-    panic!("{what}: a process stands under {pid} behind {BOUND} paces");
+    let pid = own.pid();
+    panic!("{what}: the process stands under {pid} behind {BOUND} paces");
 }

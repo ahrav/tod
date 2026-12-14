@@ -25,6 +25,8 @@ use tod_core::records::{CorrelationId, TaskId, Timestamp};
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
 use tod_runner_child::{ChildRunner, Launch, wire};
 
+#[path = "identity.rs"]
+pub mod identity;
 #[path = "silence.rs"]
 pub mod silence;
 
