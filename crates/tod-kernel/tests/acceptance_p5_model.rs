@@ -633,7 +633,13 @@ mod acceptance {
                 }
                 let handle = if at < switch_at { &first } else { &second };
                 let (logged, put) = (case.stand_in().calls().len(), handle.blobs.puts().len());
+                let invoked = handle.quotes.invoked();
                 let outcome = handle.call(&case, &lease, append).unwrap();
+                assert_eq!(
+                    handle.quotes.invoked(),
+                    invoked + 1,
+                    "turn {at} invokes the port's call once"
+                );
                 let calls = case.stand_in().calls();
                 assert_eq!(calls.len(), logged + 1, "turn {at} sends once");
                 let sent = calls.last().unwrap();
@@ -890,6 +896,11 @@ mod acceptance {
                 let outcome = kernel
                     .model_call(&lease, run, policy, append, limit)
                     .unwrap();
+                assert_eq!(
+                    handle.quotes.invoked(),
+                    at + 1,
+                    "turn {at} invokes the port's call once, and the refused turns before it never"
+                );
                 let moved = spend_of(rig, case.scope).unwrap().1 - version;
                 assert_eq!(moved, 2, "turn {at} reserves once and settles once");
                 assert_eq!(
@@ -1649,7 +1660,13 @@ mod acceptance {
                 first.kernel().begin_run(&lease, case.run, &[]).unwrap();
                 let mut prefix = case.first_prefix();
                 for append in &earlier {
+                    let invoked = first.quotes.invoked();
                     let outcome = first.call(&case, &lease, append).unwrap();
+                    assert_eq!(
+                        first.quotes.invoked(),
+                        invoked + 1,
+                        "an earlier turn invokes the port's call once"
+                    );
                     let ModelOutcome::Answered { output, .. } = outcome else {
                         panic!("an earlier turn is answered: {outcome:?}")
                     };
@@ -1670,6 +1687,7 @@ mod acceptance {
                 let cap = settled + hold.billionths() + next.billionths();
                 let _ = set_cap(rig, &case.observer, case.scope, cap);
                 let (logged, puts) = (case.stand_in().calls().len(), first.blobs.puts().len());
+                let invoked = [&first, &second].map(|handle| handle.quotes.invoked());
                 rig.observer().advance(1 + kill);
                 let reserved_at = rig.observer().now().unwrap();
                 let before = (kill == 1).then(|| snapshot(rig.observer()));
@@ -1718,6 +1736,11 @@ mod acceptance {
                     _ => ([true; 3], 1),
                 };
                 assert_eq!((entries, sent), want, "what stands after kill {kill}");
+                assert_eq!(
+                    first.quotes.invoked() - invoked[0],
+                    sent,
+                    "kill {kill}: the killed turn invokes the port's call once where it sends"
+                );
                 if kill == 1 {
                     assert!(holds.is_empty(), "a refused reservation holds nothing");
                 } else {
@@ -1736,6 +1759,11 @@ mod acceptance {
                 }
 
                 let outcome = second.call(&case, &lease, &successor);
+                assert_eq!(
+                    second.quotes.invoked(),
+                    invoked[1] + 1,
+                    "kill {kill}: the successor invokes the port's call once"
+                );
                 let ModelOutcome::Answered { .. } = outcome.unwrap() else {
                     panic!("the successor's turn is answered")
                 };
@@ -2102,6 +2130,11 @@ mod acceptance {
                 case.stand_in()
                     .fail_next(ModelError::new(*fault, "a placed provider fault"));
                 let outcome = handle.call(&case, &lease, append).unwrap();
+                assert_eq!(
+                    handle.quotes.invoked(),
+                    at + 1,
+                    "{fault:?}: the faulted turn invokes the port's call once"
+                );
                 let calls = case.stand_in().calls();
                 assert_eq!(calls.len(), at + 1, "{fault:?} is shown by its logged call");
                 let hold = case.quote(calls[at].prompt.len());

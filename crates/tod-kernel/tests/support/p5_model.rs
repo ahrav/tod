@@ -110,6 +110,7 @@ pub type Quote = (ModelVersion, u64, u32, Cost);
 pub struct Quotes {
     inner: Arc<dyn ModelAccess>,
     seen: Mutex<Vec<Quote>>,
+    invoked: Mutex<usize>,
     answer: Mutex<Option<ModelAnswer>>,
     next_cost: Mutex<Option<Cost>>,
 }
@@ -120,6 +121,7 @@ impl Quotes {
         Arc::new(Self {
             inner,
             seen,
+            invoked: Mutex::new(0),
             answer: Mutex::default(),
             next_cost: Mutex::default(),
         })
@@ -127,6 +129,11 @@ impl Quotes {
 
     pub fn seen(&self) -> Vec<Quote> {
         locked(&self.seen).clone()
+    }
+
+    /// The count of `call` invocations that reached this wrapper.
+    pub fn invoked(&self) -> usize {
+        *locked(&self.invoked)
     }
 
     pub fn last_answer(&self) -> ModelAnswer {
@@ -154,6 +161,7 @@ impl ModelAccess for Quotes {
         correlation: CorrelationId,
         request: &ModelRequest<'_>,
     ) -> Result<ModelAnswer, ModelError> {
+        *locked(&self.invoked) += 1;
         let result = self.inner.call(correlation, request).map(|mut answer| {
             if let Some(cost) = locked(&self.next_cost).take() {
                 assert!(cost <= answer.cost);
