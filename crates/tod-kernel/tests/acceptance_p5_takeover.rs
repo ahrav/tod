@@ -18,10 +18,11 @@ use tod_core::ports::runner::{FailedCall, InMemoryRunner, PeerMove, RunEvent, Sc
 use tod_core::ports::sandbox::{COMMAND_V1, Presence, Submission, Submitted};
 use tod_core::records::{
     Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EffectKind,
-    EventId, InstructionVersion, Key, ModelVersion, PayloadRef, ScopeId, Serves, SourceId, Spend,
-    Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
+    EventId, InstructionVersion, Key, ModelVersion, Operation, OperationId, OperationState,
+    PayloadRef, ScopeId, Serves, SourceId, Spend, Task, TaskId, TaskState, Timestamp, Trigger,
+    Wait, WaitState, WorkerId, encode,
 };
-use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest, render_tool_result};
+use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest};
 use tod_core::trace::{TraceLabel, run_entry_id};
 use tod_core::verbs::{ModelPolicy, Step as Committed, StepEnd, ToolRequest};
 use tod_kernel::{
@@ -34,6 +35,10 @@ mod support;
 
 use script::{Role, Step};
 use support::*;
+
+const MARKED: &[u8] = b"a<b>c&lt;&\xff";
+/// `MARKED_RESULT` is the tool result of `MARKED` after the header line.
+const MARKED_RESULT: &[u8] = b"a&lt;b&gt;c&lt;&\xff\n</tool_result>\n";
 
 /// A run's deadline in store time, longer than every run a case makes.
 const LONG: u64 = 600_000;
@@ -168,6 +173,56 @@ impl World {
 
     fn live(&self) -> Vec<(TaskId, LiveInstance)> {
         self.rig.ports.compute().live()
+    }
+
+    /// The returned wrapper records each subsequent `self.model.call` result, including errors.
+    fn keep_answers(&mut self) -> Arc<Returned> {
+        let kept = Arc::new(Returned {
+            inner: self.model.clone(),
+            answers: Mutex::new(Vec::new()),
+        });
+        self.model = kept.clone();
+        kept
+    }
+}
+
+struct Returned {
+    inner: Arc<dyn ModelAccess>,
+    answers: Mutex<Vec<Result<ModelAnswer, ModelError>>>,
+}
+
+impl Returned {
+    #[track_caller]
+    fn one(&self) -> ModelAnswer {
+        let answers = locked(&self.answers).clone();
+        match &answers[..] {
+            [Ok(answer)] => answer.clone(),
+            other => panic!("the stand-in returned one answer: {other:?}"),
+        }
+    }
+}
+
+impl ModelAccess for Returned {
+    fn submit(
+        &self,
+        id: CorrelationId,
+        request: &[u8],
+    ) -> Result<tod_core::ports::model_access::Submitted, PortError> {
+        self.inner.submit(id, request)
+    }
+
+    fn quote(&self, model: &ModelVersion, len: u64, max: u32) -> Cost {
+        self.inner.quote(model, len, max)
+    }
+
+    fn call(
+        &self,
+        id: CorrelationId,
+        request: &ModelRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        let returned = self.inner.call(id, request);
+        locked(&self.answers).push(returned.clone());
+        returned
     }
 }
 
@@ -435,10 +490,34 @@ fn finisher() -> Role {
     ])
 }
 
+fn result_header(job: CorrelationId) -> Vec<u8> {
+    let id: String = job
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("<tool_result source=\"job {id}\">\n").into_bytes()
+}
+
+/// `tool_result` derives the test's expected rendering from `job` and `stored`.
+fn tool_result(job: CorrelationId, stored: &[u8]) -> Vec<u8> {
+    let mut text = result_header(job);
+    for &byte in stored {
+        let escaped: &[u8] = match byte {
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            _ => &[byte],
+        };
+        text.extend_from_slice(escaped);
+    }
+    text.extend_from_slice(b"\n</tool_result>\n");
+    text
+}
+
 /// The reply that a job read with a positive `max` gets for the log bytes `bytes` read up to offset `next`.
 fn log_reply(job: CorrelationId, bytes: &[u8], next: u64) -> RunReply {
     RunReply::JobLog {
-        bytes: render_tool_result(job, bytes),
+        bytes: tool_result(job, bytes),
         next,
     }
 }
@@ -812,7 +891,8 @@ fn model_refused_leg(seed: u64, delivery_fails: bool) {
     let mut draws = Stream::new(seed, "turn_cap_ends_a_loop_on_tool_calls/refused");
     let policy = policy(&mut draws);
     let bytes = drawn_bytes(&mut draws, 1, 40);
-    let world = World::new();
+    let mut world = World::new();
+    let returned = world.keep_answers();
     world.set_cap(ROOMY);
     let task = world.task("refused");
     let mut hand = world.hand(64, Some(&policy), |store| store);
@@ -845,11 +925,23 @@ fn model_refused_leg(seed: u64, delivery_fails: bool) {
         1,
         "the refused answer is stored as the turn's output"
     );
+    let answer = returned.one();
+    assert_eq!(answer.stop, StopReason::Refused, "the shaped answer");
+    assert_eq!(
+        outputs[0], answer.output,
+        "the stored output holds the bytes the stand-in returned"
+    );
     if delivery_fails {
         assert_eq!(hand.reply(1), None, "the failed delivery left no answer");
     } else {
         let reply = Some(RunReply::Model(outputs[0].clone()));
         assert_eq!(hand.reply(1), reply, "the runner had the stored output");
+        let reply = Some(RunReply::Model(answer.output));
+        assert_eq!(
+            hand.reply(1),
+            reply,
+            "the runner had the bytes the stand-in returned"
+        );
         let log = hand.log();
         let answered = log
             .iter()
@@ -1289,7 +1381,8 @@ mod acceptance {
 
         #[test]
         fn model_authority_budget_edit_preserves_reply_grant() {
-            let world = World::new();
+            let mut world = World::new();
+            let returned = world.keep_answers();
             let (mut hand, task) = model_hand(&world, 16);
             let mut scope = world
                 .rig
@@ -1305,6 +1398,11 @@ mod acceptance {
             assert_eq!(
                 hand.answered(1),
                 RunReply::Model(payloads(&world, task, TraceLabel::Output).pop().unwrap())
+            );
+            assert_eq!(
+                hand.answered(1),
+                RunReply::Model(returned.one().output),
+                "the reply carries the bytes the stand-in returned"
             );
         }
 
@@ -1409,15 +1507,26 @@ mod acceptance {
             for extra in [0, 1] {
                 let mut world = World::new();
                 world.model = Arc::new(FullAnswer(world.model.clone()));
+                let returned = world.keep_answers();
                 let len = MAX_FRAME_BODY_LEN - 4 + extra;
                 let (mut hand, task) = model_hand(&world, len.try_into().unwrap());
                 turn(hand.did(), RequestKind::ModelCall);
                 let outputs = payloads(&world, task, TraceLabel::Output);
                 assert_eq!(outputs[0].len(), len);
+                let answer = returned.one();
+                assert_eq!(
+                    outputs[0], answer.output,
+                    "the stored output holds the bytes the wrapper returned"
+                );
                 assert!(world.spend().unwrap().holds.is_empty());
                 if extra == 0 {
                     assert!(
                         matches!(hand.answered(1), RunReply::Model(bytes) if bytes == outputs[0])
+                    );
+                    assert_eq!(
+                        hand.answered(1),
+                        RunReply::Model(answer.output),
+                        "the reply carries the bytes the wrapper returned"
                     );
                 } else {
                     assert!(matches!(
@@ -1429,19 +1538,19 @@ mod acceptance {
         }
 
         /// The relay sums the stored bodies of the context's task, operations and waits against the frame
-        /// bound. The case stores settled waits until that sum equals the bound, and the context is replied;
-        /// one more wait passes the bound, and the request is answered too large while a read is still served.
+        /// bound. The relay returns a too-large response when the wake context exceeds the frame bound.
         #[test]
         fn wake_context_over_the_frame_bound_is_too_large() {
             let mut draws =
                 Stream::new(tod_seed(), "wake_context_over_the_frame_bound_is_too_large");
             let wide = usize::try_from(draws.between(0, 64)).unwrap();
+            let effects = draws.between(1, 3);
             let world = World::new();
             let task = world.task("wide");
             let mut hand = world.plain(64);
             let context = Ask::Fixed(RunRequest::WakeContext);
             let read = Ask::Fixed(RunRequest::Read(Key::Task(task)));
-            let asks = vec![context.clone(), context, read];
+            let asks = vec![context.clone(), context.clone(), context, read];
             hand.play_with(move |_| {
                 Box::new(Reader {
                     asks: asks.clone(),
@@ -1454,6 +1563,22 @@ mod acceptance {
             let short = stored_len(&padded_wait(&world, &row, 0));
             assert_eq!(stored_len(&padded_wait(&world, &row, 7)), short + 7);
             let mut sum = stored_len(&Record::Task(row.clone()));
+            for n in 0..effects {
+                let kind = EffectKind::new(&format!("wide-{n}")).unwrap();
+                let id = OperationId::derive(row.compartment, task, row.serves, &kind, &tracker());
+                let hash = ContentHash::of(kind.as_str().as_bytes());
+                let at = world.rig.at();
+                let mut operation =
+                    Operation::new(id, task, hash, tracker(), row.scope, row.compartment, at);
+                operation.state = OperationState::Confirmed;
+                let operation = Record::Operation(operation);
+                sum += stored_len(&operation);
+                world.rig.put(operation);
+            }
+            assert!(
+                sum > stored_len(&Record::Task(row.clone())),
+                "the stored operations count in the sum"
+            );
             let room = MAX_FRAME_BODY_LEN - sum - wide * (short + 7);
             let (count, mut rest) = (room / short, room % short);
             assert!(rest <= 7 * count, "the padding fills the rest");
@@ -1462,10 +1587,12 @@ mod acceptance {
                 paddings.push(rest.min(7));
                 rest -= rest.min(7);
             }
+            let mut last = None;
             for extra in &paddings {
                 let wait = padded_wait(&world, &row, u32::try_from(*extra).unwrap());
                 sum += stored_len(&wait);
-                world.rig.put(wait);
+                world.rig.put(wait.clone());
+                last = Some((wait, *extra));
             }
             let count = paddings.len();
             assert_eq!(
@@ -1481,6 +1608,28 @@ mod acceptance {
                 count,
                 "every stored wait is in the context"
             );
+            assert_eq!(
+                replied.operations.len() as u64,
+                effects,
+                "every stored operation is in the context"
+            );
+            let Some((Record::Wait(mut longer), 0)) = last else {
+                panic!("the last stored wait has the short form: {last:?}");
+            };
+            let short_form = Record::Wait(longer.clone());
+            longer.deadline = Timestamp::from_millis(1 << 21);
+            let longer = Record::Wait(longer);
+            assert_eq!(stored_len(&longer), stored_len(&short_form) + 1);
+            world.rig.put(longer);
+            let large = RunReply::Refused(RunRefusal::TooLarge);
+            let before = snapshot(world.rig.observer());
+            let over = turn(hand.did(), RequestKind::WakeContext);
+            assert_eq!(
+                over.refused, None,
+                "the relay refuses behind the verb's answer"
+            );
+            assert_eq!(hand.answered(2), large, "a context one byte past the bound");
+            assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
             world.rig.put(padded_wait(&world, &row, 0));
             let before = snapshot(world.rig.observer());
             let over = turn(hand.did(), RequestKind::WakeContext);
@@ -1488,11 +1637,10 @@ mod acceptance {
                 over.refused, None,
                 "the relay refuses behind the verb's answer"
             );
-            let large = RunReply::Refused(RunRefusal::TooLarge);
-            assert_eq!(hand.answered(2), large, "a context past the bound");
+            assert_eq!(hand.answered(3), large, "a context past the bound");
             assert_eq!(snapshot(world.rig.observer()), before, "the rows stand");
             assert_eq!(turn(hand.did(), RequestKind::Read).refused, None);
-            let served = hand.answered(3);
+            let served = hand.answered(4);
             assert!(
                 matches!(served, RunReply::Record(Record::Task(_))),
                 "{served:?}"
@@ -1615,16 +1763,27 @@ mod acceptance {
             }
             asks.extend([read(none, 0), read(none, max)]);
             asks.push(Ask::Fixed(RunRequest::RunTool(input.clone())));
+            let marked = own_log.len() as u64;
             asks.extend([
                 Ask::Own { from, max },
+                Ask::Own { from: 0, max: 0 },
                 Ask::Own { from: 0, max: 0 },
                 read(none, 0),
                 Ask::Own { from, max },
                 Ask::Own { from, max: 1 },
+                Ask::Own {
+                    from: marked,
+                    max: u32::MAX,
+                },
                 Ask::Own { from: 0, max: 0 },
                 Ask::Own { from: 0, max: 0 },
             ]);
             asks.extend([Ask::Own { from: 0, max: 0 }, Ask::Own { from, max }]);
+            asks.extend([
+                Ask::Fixed(RunRequest::RunTool(input.clone())),
+                Ask::Own { from: 0, max: 0 },
+                Ask::Own { from: 0, max: 0 },
+            ]);
             let mut hand = world.plain(64);
             hand.play_with(move |_| {
                 Box::new(Reader {
@@ -1661,6 +1820,8 @@ mod acceptance {
                 panic!("the run's own call is answered: {:?}", hand.answered(seq));
             };
             world.rig.ports.sandbox().append(own, &own_log);
+            world.rig.ports.sandbox().append(own, MARKED);
+            let whole = [&own_log[..], MARKED].concat();
             seq += 1;
             let fault = PortErrorKind::Unavailable;
             hand.store.fail_get_of(Key::Wait(own), fault);
@@ -1673,6 +1834,15 @@ mod acceptance {
             seq += 1;
             assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
             assert_eq!(hand.answered(seq), RunReply::Presence(Presence::Live));
+            world.rig.ports.sandbox().sever();
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            assert_eq!(
+                hand.answered(seq),
+                RunReply::Presence(Presence::Unknown),
+                "the probe of a job whose sandbox is out of reach"
+            );
+            world.rig.ports.sandbox().restore();
             seq += 1;
             let listed = turn(hand.did(), RequestKind::JobRead).refused;
             assert_eq!(listed, Some(KernelError::NotFound(Key::Wait(none))));
@@ -1685,17 +1855,28 @@ mod acceptance {
             seq += 1;
             assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
             let start = usize::try_from(from).unwrap();
-            let end = own_log.len().min(start + max as usize);
+            let end = whole.len().min(start + max as usize);
             let next = end as u64;
-            let result = log_reply(own, &own_log[start..end], next);
+            let result = log_reply(own, &whole[start..end], next);
             assert_eq!(hand.answered(seq), result);
             seq += 1;
             assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
-            let one = log_reply(own, &own_log[start..=start], from + 1);
+            let one = log_reply(own, &whole[start..=start], from + 1);
             assert_eq!(
                 hand.answered(seq),
                 one,
                 "a read whose max is 1 reads one byte"
+            );
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            let tail = RunReply::JobLog {
+                bytes: [&result_header(own)[..], MARKED_RESULT].concat(),
+                next: whole.len() as u64,
+            };
+            assert_eq!(
+                hand.answered(seq),
+                tail,
+                "a read of the marked bytes to the log's end, in the bytes of its tool result"
             );
             let logs: Vec<_> = hand
                 .log()
@@ -1705,7 +1886,7 @@ mod acceptance {
                     _ => None,
                 })
                 .collect();
-            let own_reads = [(seq - 1, result), (seq, one)];
+            let own_reads = [(seq - 2, result), (seq - 1, one), (seq, tail)];
             assert_eq!(logs, own_reads, "the run's own reads alone carry log bytes");
             let rig = &world.rig;
             let revoked = Record::Scope(rig.scope_record(rig.scope, None, &[]));
@@ -1753,6 +1934,39 @@ mod acceptance {
                 let reply = RunReply::Refused(RunRefusal::Denied);
                 assert_eq!(hand.answered(seq), reply, "a revoked grant, request {seq}");
             }
+            rig.put(Record::Scope(rig.scope_record(
+                rig.scope,
+                None,
+                &[rig.scope],
+            )));
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::RunTool).refused, None);
+            let RunReply::Correlation(second) = hand.answered(seq) else {
+                panic!("the second call is answered: {:?}", hand.answered(seq));
+            };
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            assert_eq!(
+                hand.answered(seq),
+                RunReply::Presence(Presence::Live),
+                "the probe of the second job on its live instance"
+            );
+            let live = world.live();
+            let last = live.iter().map(|(_, held)| held.until).max();
+            world
+                .rig
+                .ports
+                .compute()
+                .reap(last.expect("a live instance"));
+            assert!(world.live().is_empty(), "every instance ended");
+            assert_eq!(world.rig.wait(second).state, WaitState::Open);
+            seq += 1;
+            assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+            assert_eq!(
+                hand.answered(seq),
+                RunReply::Presence(Presence::Gone),
+                "the probe of a job whose instance ended"
+            );
         }
 
         #[test]
