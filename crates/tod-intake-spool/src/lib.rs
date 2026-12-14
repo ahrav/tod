@@ -89,6 +89,7 @@ const _: () = assert!(DRAIN == 255_852_544);
 const _: () = assert!(DRAIN + GROWTH <= MAX_FRAMES);
 const _: () = assert!(BUDGET + 2 * GROWTH <= MAX_FRAMES);
 const _: () = assert!(BUDGET + 3 * GROWTH <= MAX_FRAMES);
+const LAYOUT_PAGES: u64 = 5;
 const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
@@ -136,9 +137,13 @@ impl std::fmt::Debug for IntakeSpool {
     }
 }
 
-enum WriteKind {
+enum WriteKind<'a> {
     Append,
-    Ack,
+    Ack {
+        name: &'a [u8],
+        through: i64,
+        acked: i64,
+    },
 }
 
 enum Fault {
@@ -772,13 +777,20 @@ impl IntakeSpool {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn room(&self, write: &Connection, kind: WriteKind) -> Result<bool, Fault> {
+    fn room(&self, write: &Connection, kind: WriteKind<'_>) -> Result<bool, Fault> {
+        const ROOM: &str = "check the log's room";
         let number = |sql| {
             let found = write.query_row(sql, [], |row| row.get::<_, i64>(0));
-            found.map_err(Fault::engine("check the log's room"))
+            found.map_err(Fault::engine(ROOM))
         };
         let count = |sql| Ok(u64::try_from(number(sql)?).unwrap_or(0));
-        let (page, pages) = (count("PRAGMA page_size")?, count("PRAGMA page_count")?);
+        let damaged = || {
+            Fault::Open(OpenError::Failed {
+                step: ROOM,
+                code: 11,
+            })
+        };
+        let pages = count("PRAGMA page_count")?;
         let more = match kind {
             WriteKind::Append => {
                 let more = pages.saturating_add(2 * GROWTH);
@@ -787,9 +799,9 @@ impl IntakeSpool {
                 }
                 if pages >= self.budget {
                     let free = i32::try_from(number("PRAGMA freelist_count")?);
-                    let free = u64::from(free.map_err(|_| Fault::Damage)?.cast_unsigned());
-                    if free >= pages {
-                        return Err(Fault::Damage);
+                    let free = u64::from(free.map_err(|_| damaged())?.cast_unsigned());
+                    if free.saturating_add(LAYOUT_PAGES) > pages {
+                        return Err(damaged());
                     }
                     if pages - free >= self.budget {
                         return Err(Fault::FileFull);
@@ -797,8 +809,29 @@ impl IntakeSpool {
                 }
                 more
             }
-            WriteKind::Ack => pages.min(DRAIN).saturating_add(GROWTH),
+            WriteKind::Ack {
+                name,
+                through,
+                acked,
+            } if pages > DRAIN => {
+                let covered: i64 = write
+                    .query_row(
+                        "SELECT count(*) FROM
+                         (SELECT 1 FROM delivery WHERE source = ?1 AND position <= ?2 LIMIT ?3)",
+                        params![name, through, through - acked + 1],
+                        |row| row.get(0),
+                    )
+                    .map_err(Fault::engine(ROOM))?;
+                if covered > through - acked {
+                    return Err(Fault::Damage);
+                }
+                let plain =
+                    count("PRAGMA auto_vacuum")? == 0 && count("PRAGMA secure_delete")? != 1;
+                if plain { DRAIN } else { pages }.saturating_add(GROWTH)
+            }
+            WriteKind::Ack { .. } => pages.saturating_add(GROWTH),
         };
+        let page = count("PRAGMA page_size")?;
         let log = optional_metadata(&sidecar(&self.path, "-wal")).map_err(Fault::Open)?;
         let log = log.map_or(0, |log| log.len());
         if within(&self.path, page, log, more, self.frames).map_err(Fault::Open)? {
@@ -929,7 +962,14 @@ impl Intake for IntakeSpool {
                 return Ok(((), false));
             }
             let name = source.as_str().as_bytes();
-            let long = self.room(&write, WriteKind::Ack)?;
+            let long = self.room(
+                &write,
+                WriteKind::Ack {
+                    name,
+                    through,
+                    acked,
+                },
+            )?;
             write
                 .execute(
                     "UPDATE source SET acked = ?2 WHERE name = ?1",

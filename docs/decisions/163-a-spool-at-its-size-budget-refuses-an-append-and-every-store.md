@@ -14,9 +14,11 @@ budget", where (a) the used pages stand at 4,194,304 or more, or (b) the page co
 `BEGIN IMMEDIATE`, before its first write statement, reads `PRAGMA page_count` through the log in the write's own
 transaction, and reads `PRAGMA freelist_count` there only where the page count has reached the budget; no code of
 the crate holds a page count against the budget or a cutoff outside a write's transaction. The check reads the
-free-list count as the header's unsigned 32-bit field, which the engine returns through a signed integer, and a
-count at or above the page count is damage, which closes the handle: page 1 is never free. Cause (b) is decided
-first, so a file past the frame bound's cutoff reads no free-list count. Both causes are
+free-list count as the header's unsigned 32-bit field, which the engine returns through a signed integer. A count
+that leaves fewer than 5 used pages, page 1 and the four roots that layout 1 lays, is damage of the file: the
+append answers "check the log's room failed with code 11" and closes the handle. The check holds the count's
+range only and reads no free-list chain. Cause (b) is decided first, so a file past the frame bound's cutoff
+reads no free-list count. Both causes are
 decided before the log's length is read, so a spool at its budget beside a full log answers `FILE_FULL` and runs
 no checkpoint statement in any mode, the frame reading included. One private variant of the crate's fault,
 `FileFull`, carries the answer: it keeps the connection and is no cause for the write path's truncating checkpoint
@@ -28,8 +30,8 @@ where that try meets the budget, because another handle's commit reached it in b
 reads no budget and never answers it.
 
 **The order of `append`'s answers** is: a closed handle; the two size refusals of an arrival; a write lock not
-free within the busy timeout; damage; `EXHAUSTED`; `FILE_FULL`, with the damage of an impossible free-list count
-at its step; a failed read of the log's metadata or header; `LOG_FULL`.
+free within the busy timeout; damage; `EXHAUSTED`; `FILE_FULL`, with an impossible free-list count at its step;
+a failed read of the log's metadata or header; `LOG_FULL`.
 
 **The value** is 2^22 pages, 16 GiB at the 4,096-byte pages that `create` lays. It is an unmeasured operating
 figure that the deployment's measurements of workload and disk can change by a decision file. It is the private
@@ -40,10 +42,13 @@ acknowledgement, in place of a frame count. The constant `GROWTH` keeps its name
 **How long `FILE_FULL` lasts.** Cause (a) ends once acknowledgements have freed pages so that the used pages stand
 under the budget: the next append passes, and the page count has not fallen. Pages that acknowledgements do not
 free count as used; each source's row stays for the life of the spool. Cause (b) does not end, so there
-`Unavailable` names a condition that does not pass. Only a file that an earlier version of the spool grew past
-268,386,270 pages meets it: this version's appends raise the page count to 4,198,834 at most, the last admitted
-count of 4,194,303 and the 4,531 pages that `67-the-spool-s-writes-keep-the-log-within-the-frame-bound.md`
-derives for one append, and a drain, by the engine's allocation rule as read, adds far less than the rest. A third
+`Unavailable` names a condition that does not pass. The cutoff of 268,386,270 pages is a check at the start of
+an append alone; no write is refused for raising the page count past it. A file meets cause (b) where an earlier
+version of the spool grew it past the cutoff, or grew it to within a drain's growth under it, which later
+acknowledgements can carry across. This version's appends raise the page count to 4,198,834 at most, the last
+admitted count of 4,194,303 and the 4,531 pages that `67-the-spool-s-writes-keep-the-log-within-the-frame-bound.md`
+derives for one append; an acknowledgement can raise it too, as the split in the drain's promise below shows, and
+a drain's growth, by the engine's allocation rule as read, stands far under the rest. A third
 constant assertion holds the budget with one more `GROWTH`, which covers that last append's 4,531 pages, beside
 the next append's reserve, at or under the frame bound; a drain's growth stays argued.
 
@@ -67,7 +72,12 @@ size `create` lays with no reserve, a trunk on 512-byte pages lists 120 leaves a
 bytes, so one delivery frees at most 4,129 overflow pages of its row, 2 of its index entry, whose source runs to
 256 bytes, and 2 pages at each of 20 levels of each tree's balance, 4,211 pages; they make at most 35 new trunks,
 36 trunk pages with the first, under 40, and a larger page holds more leaves a trunk and needs fewer overflow
-pages. Page 1,
+pages. At the engine's least usable size, 480 bytes, a trunk lists 112 leaves and an overflow page holds 476
+bytes: the 4,406 overflow pages of the row and the 2 of its index entry make at most 40 trunk pages with the
+first, and the pages that a balance frees, among the 5 it changes at its level, can take leaf slots that call for
+one trunk more; the 20 levels stand above the depth of about 14 that a file under the frame bound holds at a
+fanout of 4, and that slack covers it. An allocation changes the free list's first trunk, one distinct page until
+that trunk empties, and an emptied trunk is itself the page allocated. Page 1,
 the source row's leaf and its balance, the commit frame's copy and the sector padding change once for the whole
 transaction and stand in `GROWTH`. The derivation rests on two facts of the build: secure delete writes every
 freed page, and the workspace's bundled engine is compiled with neither `SQLITE_SECURE_DELETE` nor
@@ -78,8 +88,22 @@ never above the earlier one, the page count and 8,192, and equals it for a file 
 The largest reserve is 255,860,736 frames; constant assertions hold it and the budget's reserve, 4,194,304 +
 16,384 frames, at or under the frame bound.
 
-**The drain's promise.** So, on a handle the crate makes, no write answers `LOG_FULL` beside an empty log, and each
-stored delivery that is read can be acknowledged in one commit, provided that nothing holds the full-log checkpoint
+**The cap holds for a plain file with one row a position.** The derivation counts a file whose auto-vacuum is
+off and whose secure delete is not full, as every file `create` lays on the workspace's build, and one delivery
+row for each covered position, which the unique index `delivery_position` keeps. `open` checks none of the
+three, so where the page count passes 255,852,544 the acknowledgement checks them in its own write transaction,
+before its `UPDATE`. It counts the delivery rows that its `DELETE` covers, at most one more than the positions it
+acknowledges by `LIMIT`, and answers damage, closing the handle and moving no position, where they pass those
+positions: the cap needs the count of deleted rows, and a file without the unique index can hold more. It reads
+`PRAGMA auto_vacuum` and `PRAGMA secure_delete`, and charges the page count and 8,192 frames where auto-vacuum is
+on, whose commit relocates pages and writes pointer-map pages, or where secure delete is full, which writes every
+freed page; such a file then drains as the earlier charge allowed, below 268,394,462 pages. At or below
+255,852,544 pages the charge is the page count and 8,192, which bounds every write, and the acknowledgement runs
+no added statement.
+
+**The drain's promise.** So, on a handle the crate makes over a plain file with one row a position, no write
+answers `LOG_FULL` for want of room beside an empty log, and each stored delivery that is read can be acknowledged
+in one commit, provided that nothing holds the full-log checkpoint
 back for good, the files can be written and synced, and the engine can allocate the pages that the
 acknowledgement's update and delete take before they free one. The specification words the third condition as a
 file below the engine's last page or holding a free page, which admits one page, and one page is short where the
@@ -93,7 +117,9 @@ so on a spool that this crate grew the third condition holds with that margin, a
 binds a connection whose page limit was lowered, or a file grown by other means. The case
 `an_acknowledgement_that_widens_the_source_row_on_a_full_leaf_takes_two_pages` shows the split: with one
 allocatable page the acknowledgement fails with the engine's code 13 and closes the handle, and with two it
-commits. Each text of this change that states the promise carries these three conditions. A charge by the count
+commits. An append whose second try behind a completed truncation meets the budget answers `LOG_FULL` once
+with the log emptied, and a fresh append then answers `FILE_FULL`; that answer names no want of log room. Each
+text of this change that states the promise carries these three conditions. A charge by the count
 of deliveries released is not built: it spares a truncating checkpoint beside a log that leaves the constant no
 room.
 
@@ -108,10 +134,12 @@ them in.
 
 **The rustdoc.** The rustdoc of `LOG_FULL` loses its clause on a page count that alone leaves an append no room,
 since that append now answers `FILE_FULL`, and `LOG_FULL` now lasts only while a reader's snapshot or another
-writer holds the truncating checkpoint back. The truncating checkpoint runs where the first try finds no room, and
+writer holds the truncating checkpoint back; an append's second try that meets the budget answers it once more,
+and the next append answers `FILE_FULL`. The truncating checkpoint runs where the first try finds no room, and
 the second try runs only where that checkpoint completes; a held checkpoint answers `LOG_FULL` at once. An append
 reserves the page count and 16,384 frames beside the log, and an advancing acknowledgement 8,192 frames and the
-lesser of the page count and 255,852,544, as `ack`'s rustdoc states. The handle's rustdoc adds `FILE_FULL` to the
+lesser of the page count and 255,852,544; `ack`'s rustdoc names its reserve by the constants `GROWTH` and
+`DRAIN`. The handle's rustdoc adds `FILE_FULL` to the
 answers after which the same handle goes on. Step (1) of the host's order in `replacement`'s rustdoc names
 `FILE_FULL` where it named a persistent, size-based refusal of `append`. `FILE_FULL`, `DRAIN` and the room check
 carry no doc comment, and `append`'s "# Errors" keeps its wording: this file states for them that `FILE_FULL`
@@ -126,11 +154,13 @@ statement and no reading of the free-list count, the used pages read back as 4,1
 answer `FILE_FULL` on two handles, each refused call on the hooked handle with one `BEGIN` and no checkpoint
 statement, beside a full log too; a control row shows the hook counting a checkpoint statement; the log keeps its
 length, and `read`, `ack`, `acked` and `left` answer on the refused handle. `a_drained_spool_appends_again` lowers
-the budget, appends until one append is refused, acknowledges, and appends again with the page count of the
-refusal. `an_append_at_the_bound_leaves_room_to_acknowledge_it` asserts `FILE_FULL` for the append that the page
-count alone refuses, again after the acknowledgement, and one `BEGIN` with no checkpoint statement on a hooked
-handle. `a_file_between_the_two_cutoffs_opens_and_drains` returns from `52d4629`'s revert with its helper, over the
-page counts 4,194,305, 268,386,271, 268,394,462 and 268,394,463: the file opens, reads its delivery, refuses an
+the budget, appends until one append is refused, acknowledges, and appends again at the budget that refused with
+the page count of the refusal; beside the nonempty free list a budget of the used pages then refuses and one
+page more admits. `an_append_at_the_bound_leaves_room_to_acknowledge_it` asserts `FILE_FULL` for the append that
+the page count alone refuses, again after the acknowledgement, and one `BEGIN` with no checkpoint or free-list
+statement on a hooked handle whose budget the page count has reached.
+`a_file_between_the_two_cutoffs_opens_and_drains` returns from `52d4629`'s revert with its helper, over the page
+counts 4,194,305, 268,386,271, 268,394,462 and 268,394,463: the file opens, reads its delivery, refuses an
 append with `FILE_FULL`, answers `LOG_FULL` to the advancing acknowledgement beside an empty log under a frame
 bound one frame below its charge, takes it at a bound of the charge, keeps a free-list count of 0 and a page count
 at least the planted one, and a new `open` keeps the acknowledged position. The control
@@ -142,9 +172,14 @@ cursor to the fourth position with no delivery left; it is the tree's one guard 
 `BEGIN` authorization: at the call's first `BEGIN` the append answers `FILE_FULL`, and at the retry's `BEGIN`
 behind a completed truncation it answers `LOG_FULL`, then a fresh append answers `FILE_FULL` with one `BEGIN`.
 `file_full_answers_ahead_of_a_failed_read_of_the_logs_metadata` points a hooked handle's log at a name too long to
-read: each cause answers `FILE_FULL`, and with neither the append fails at the log's metadata and closes the
-handle. `a_free_list_count_at_or_above_the_page_count_is_damage` plants free-list counts of the page count, one
-above it and 2^31 at the budget. `an_acknowledgement_that_widens_the_source_row_on_a_full_leaf_takes_two_pages` is
+read, and then at a dangling link whose header cannot be opened: each cause answers `FILE_FULL` ahead of the
+metadata, the used pages ahead of the header, and with neither the append fails at that step and closes the
+handle. `a_free_list_count_at_or_above_the_page_count_is_damage` plants free-list counts of 4 and 1 under the
+page count, the page count, one above it, 2^31 and 2^32 - 1 at the budget.
+`the_capped_charge_holds_on_a_plain_file_with_one_row_a_position` lays files at 268,394,462 pages with full secure
+delete, with auto-vacuum, and with a repeated delivery row and no unique index: the first two answer `LOG_FULL`
+beside a frame bound of the capped charge, and the third answers damage with its cursor and rows unchanged.
+`an_acknowledgement_that_widens_the_source_row_on_a_full_leaf_takes_two_pages` is
 the drain's third condition. No case plants a file at the engine's last page with no free page, and no case holds
 a truncation back above 255,852,544 pages.
 
@@ -178,7 +213,8 @@ This file replaces sentences of these entries:
 - `67-what-the-spool-defends.md`: its sentence "`append` and the advancing `ack` refuse with `LOG_FULL`, under the
   write lock and before their first write, a write after which the log with the file's page count and 8,192
   frames more would pass `u32::MAX - 4096` frames" reads: under the write lock and before their first write,
-  `append` refuses with `FILE_FULL` where its page count with 16,384 frames passes that bound, and with `LOG_FULL`
+  `append` refuses with `FILE_FULL` where its page count with 16,384 frames passes the frame bound of 268,402,654,
+  and with `LOG_FULL`
   where the log with that reserve passes it, and the advancing `ack` refuses with `LOG_FULL` where the log with
   8,192 frames and the lesser of the page count and 255,852,544 passes it.
 - `67-an-append-reserves-the-room-of-the-acknowledgement-that-drai.md`: its sentence on `within`, which answers

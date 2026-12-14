@@ -3784,7 +3784,7 @@ fn an_append_at_the_bound_leaves_room_to_acknowledge_it() {
         "the page count alone still refuses an append after the acknowledgement"
     );
     let (mut hooked, statements) = counted(&dir, Duration::from_millis(20));
-    hooked.frames = bound;
+    (hooked.frames, hooked.budget) = (bound, 1);
     assert_eq!(
         hooked.append(&name, &arrival("b")),
         file_full(),
@@ -3828,19 +3828,16 @@ impl Drop for Sparse {
 /// `Sparse` to attempt truncation, then panics with the final allocated byte count.
 fn grow(path: &Path, pages: u32) -> Sparse {
     use std::os::unix::fs::{FileExt, MetadataExt};
-    let sparse = Sparse(
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .expect("open the main file"),
-    );
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open the main file");
     let mut size = [0; 2];
-    sparse
-        .0
-        .read_exact_at(&mut size, 16)
+    file.read_exact_at(&mut size, 16)
         .expect("read the header's page size");
     assert_eq!(u16::from_be_bytes(size), 512, "grow plants 512-byte pages");
+    let sparse = Sparse(file);
     let meta = |sparse: &Sparse| sparse.0.metadata().expect("read the metadata");
     let before = meta(&sparse).blocks() * 512;
     let kept = |sparse: Sparse| {
@@ -3947,19 +3944,18 @@ fn a_spool_at_its_budget_refuses_an_append_and_runs_no_checkpoint() {
             (2, [0, 0, 0], 1, writes),
             vec!["BEGIN", "page_count", "freelist_count"]
         ),
-        "the refused append reads both counts inside its write: one BEGIN, no checkpoint and no write statement"
+        "the refused append reads both counts inside its write: two BEGINs in all, no checkpoint or write statement"
     );
     assert_eq!(
         second.append(&name, &arrival("b")),
         full,
         "an append at the budget on the second handle"
     );
-    hooked
-        .lock()
-        .as_ref()
-        .expect("a live connection")
-        .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |_| Ok(()))
-        .expect("a reading of the log");
+    assert_eq!(
+        pragma(&hooked, "main.wal_checkpoint(NOOP)"),
+        0,
+        "the NOOP reading is not busy"
+    );
     assert_eq!(
         seen(),
         (2, [1, 0, 0], 1, writes),
@@ -3984,7 +3980,7 @@ fn a_spool_at_its_budget_refuses_an_append_and_runs_no_checkpoint() {
             (3, [1, 0, 0], 2, writes),
             vec!["BEGIN", "page_count", "freelist_count"]
         ),
-        "the refused append beside a full log: one BEGIN, no checkpoint statement and no write statement"
+        "the refused append beside a full log: three BEGINs in all and no truncating checkpoint or write statement"
     );
     hooked.frames = super::MAX_FRAMES;
     assert_eq!(length(), before, "the refusals keep the log's length");
@@ -4088,26 +4084,41 @@ fn a_drained_spool_appends_again() {
         pragma(&handle, "freelist_count") > 0,
         "the acknowledgements freed pages"
     );
+    let budget = handle.budget;
+    assert!(
+        pages - pragma(&handle, "freelist_count") < budget,
+        "the used pages stand under the budget that refused"
+    );
+    assert_eq!(
+        handle.append(&name, &filled("again")),
+        Ok(at(BASE + refused)),
+        "an append after the acknowledgements, at the budget that refused"
+    );
+    assert_eq!(
+        pragma(&handle, "page_count"),
+        pages,
+        "the page count stands where it stood at the refusal"
+    );
     let used = pages - pragma(&handle, "freelist_count");
     assert!(
         pages >= used + 4,
-        "the page count stands above the used pages"
+        "the free list holds an append's four pages"
     );
     handle.budget = used;
     assert_eq!(
-        handle.append(&name, &filled("again")),
+        handle.append(&name, &filled("more")),
         file_full(),
         "an append at a budget of the used pages beside a nonempty free list"
     );
     assert_eq!(
         (handle.last(&name), pragma(&handle, "page_count")),
-        (Ok(at(BASE + refused - 1)), pages),
+        (Ok(at(BASE + refused)), pages),
         "the refusal issues no position and keeps the page count"
     );
     handle.budget = used + 1;
     assert_eq!(
-        handle.append(&name, &filled("again")),
-        Ok(at(BASE + refused)),
+        handle.append(&name, &filled("more")),
+        Ok(at(BASE + refused + 1)),
         "an append one used page under the budget"
     );
     assert_eq!(
@@ -4154,9 +4165,8 @@ fn a_file_between_the_two_cutoffs_opens_and_drains() {
             "no position issued at {pages} pages"
         );
         let charge = u64::from(pages).min(255_852_544) + 8_192;
-        let log = std::fs::metadata(super::sidecar(&dir.join(FILE_NAME), "-wal"));
         assert_eq!(
-            log.map_or(0, |log| log.len().saturating_sub(32) / (512 + 24)),
+            log_frames(&dir.join(FILE_NAME), 512).unwrap_or(0),
             0,
             "the log holds no frame at {pages} pages"
         );
@@ -4168,6 +4178,17 @@ fn a_file_between_the_two_cutoffs_opens_and_drains() {
                 super::LOG_FULL
             )),
             "an acknowledgement beside a frame bound one frame under its charge at {pages} pages"
+        );
+        assert_eq!(
+            (handle.acked(&name), handle.last(&name)),
+            (Ok(at(BASE)), Ok(at(BASE + 1))),
+            "the refused acknowledgement moved no position at {pages} pages"
+        );
+        let batch = handle.read(&name, Position::START, 4).expect("read");
+        assert_eq!(
+            batch.arrivals(),
+            [arrival("a")],
+            "the delivery stays pending at {pages} pages"
         );
         handle.frames = charge;
         assert_eq!(
@@ -4248,10 +4269,7 @@ fn an_acknowledgement_of_the_largest_deliveries_writes_fewer_frames_than_its_cha
     handle
         .ack(&name, at(BASE + 4))
         .expect("the acknowledgement of the four deliveries");
-    let log = std::fs::metadata(super::sidecar(&dir.join(FILE_NAME), "-wal"))
-        .expect("the log stands")
-        .len();
-    let frames = (log - 32) / (512 + 24);
+    let frames = log_frames(&dir.join(FILE_NAME), 512).expect("the log stands");
     assert!(
         frames <= 4 * 244,
         "the acknowledgement left {frames} frames in the log"
@@ -4282,12 +4300,11 @@ fn the_hook_counts_a_checkpoint_that_names_no_mode() {
     let (dir, created) = small_pages(&mut case);
     drop(created);
     let (hooked, statements) = counted(&dir, Duration::from_millis(20));
-    hooked
-        .lock()
-        .as_ref()
-        .expect("a live connection")
-        .query_row("PRAGMA main.wal_checkpoint", [], |_| Ok(()))
-        .expect("a checkpoint that names no mode");
+    assert_eq!(
+        pragma(&hooked, "main.WAL_CHECKPOINT"),
+        0,
+        "a checkpoint that names no mode, its name in capitals"
+    );
     assert_eq!(
         statements.other.load(Ordering::Relaxed),
         1,
@@ -4366,7 +4383,7 @@ fn a_peer_commit_before_the_write_lock_meets_the_budget_under_it() {
     assert_eq!(
         seen(),
         (3, [0, 0, 1], 0),
-        "two BEGINs around one truncating checkpoint and no write statement"
+        "two more BEGINs around one truncating checkpoint, three in all, and no write statement"
     );
     assert_eq!(
         hooked.last(&name),
@@ -4382,7 +4399,7 @@ fn a_peer_commit_before_the_write_lock_meets_the_budget_under_it() {
     assert_eq!(
         seen(),
         (4, [0, 0, 1], 0),
-        "the fresh append: one BEGIN and no checkpoint statement"
+        "the fresh append: one more BEGIN, four in all, and no further checkpoint statement"
     );
     drop((hooked, peer));
     case.remove();
@@ -4454,8 +4471,55 @@ fn file_full_answers_ahead_of_a_failed_read_of_the_logs_metadata() {
         )),
         "the control closes the handle"
     );
+    drop(hooked);
+    let shadow = case.path().join("shadow");
+    let link = case.file(super::sidecar(&shadow, "-wal"));
+    std::os::unix::fs::symlink("t".repeat(600), link)
+        .expect("lay a log name whose header cannot be opened");
+    for (budget, refused) in [(pages, true), (super::BUDGET, false)] {
+        let (mut hooked, statements) = counted(&dir, Duration::from_millis(20));
+        (hooked.path, hooked.budget) = (shadow.clone(), budget);
+        hooked.frames = pages + 2 * super::GROWTH;
+        let answer = hooked.append(&name, &arrival("b"));
+        if refused {
+            assert_eq!(
+                answer,
+                file_full(),
+                "the used pages answer FILE_FULL ahead of the log's header"
+            );
+            assert_eq!(
+                (
+                    statements.begins.load(Ordering::Relaxed),
+                    statements.counts()
+                ),
+                (1, [0, 0, 0]),
+                "the used pages ahead of the header: one BEGIN and no checkpoint statement"
+            );
+            assert_eq!(
+                hooked.last(&name),
+                Ok(at(BASE + 1)),
+                "the handle answers after FILE_FULL"
+            );
+        } else {
+            let failed = answer.expect_err("the log's header cannot be read");
+            assert_eq!(
+                (failed.kind(), failed.detail().starts_with(super::HEADER)),
+                (PortErrorKind::Unavailable, true),
+                "the control: the append fails at the log's header: {failed:?}"
+            );
+            assert_eq!(
+                hooked.last(&name),
+                Err(tod_core::port_error::PortError::new(
+                    PortErrorKind::Unavailable,
+                    "the spool handle closed after an engine error"
+                )),
+                "the header's control closes the handle"
+            );
+        }
+        drop(hooked);
+    }
     assert_eq!(created.last(&name), Ok(at(BASE + 1)), "no position issued");
-    drop((hooked, created));
+    drop(created);
     case.remove();
 }
 
@@ -4471,13 +4535,16 @@ fn a_free_list_count_at_or_above_the_page_count_is_damage() {
     let sparse = grow(&dir.join(FILE_NAME), pages);
     let damage = Err(tod_core::port_error::PortError::new(
         PortErrorKind::Unavailable,
-        "the source's stored deliveries are damaged",
+        "check the log's room failed with code 11",
     ));
     let rows = [
         (0, file_full()),
+        (pages - 4, damage.clone()),
+        (pages - 1, damage.clone()),
         (pages, damage.clone()),
         (pages + 1, damage.clone()),
-        (0x8000_0000, damage),
+        (0x8000_0000, damage.clone()),
+        (u32::MAX, damage),
     ];
     for (free, answer) in rows {
         sparse
@@ -4489,6 +4556,19 @@ fn a_free_list_count_at_or_above_the_page_count_is_damage() {
             handle.append(&name, &arrival("b")),
             answer,
             "an append at {pages} pages beside a free-list count of {free}"
+        );
+        let state = if free == 0 {
+            Ok(at(BASE + 1))
+        } else {
+            Err(tod_core::port_error::PortError::new(
+                PortErrorKind::Unavailable,
+                "the spool handle closed after an engine error",
+            ))
+        };
+        assert_eq!(
+            handle.last(&name),
+            state,
+            "the handle beside a free-list count of {free}"
         );
         drop(handle);
         let reader = IntakeSpool::open(&dir).expect("the file opens again");
@@ -4504,8 +4584,92 @@ fn a_free_list_count_at_or_above_the_page_count_is_damage() {
 }
 
 #[test]
+fn the_capped_charge_holds_on_a_plain_file_with_one_row_a_position() {
+    let pages = ACK_CUTOFF;
+    let capped = 255_852_544 + 8_192;
+    let log_full = Err(tod_core::port_error::PortError::new(
+        PortErrorKind::Unavailable,
+        super::LOG_FULL,
+    ));
+    let rows: [(&str, &str, &str); 3] = [
+        ("secure delete", "", "PRAGMA secure_delete = 1"),
+        ("auto-vacuum", "PRAGMA auto_vacuum = FULL", ""),
+        ("a repeated row", "", ""),
+    ];
+    for (row, before, after) in rows {
+        let mut case = case("capped-charge");
+        let dir = unlaid(&mut case);
+        let connection = connect(&dir.join(FILE_NAME)).expect("connect");
+        connection
+            .execute_batch(&format!("PRAGMA page_size = 512; {before}"))
+            .expect("set the page size");
+        let base = i64::try_from(BASE).expect("fits");
+        let handle =
+            IntakeSpool::lay(connection, &dir, base, &File::sync_all, None, None).expect("lay");
+        let name = source("producer");
+        handle.append(&name, &arrival("a")).expect("append");
+        drop(handle);
+        if row == "a repeated row" {
+            let raw = other(&dir, Duration::from_secs(5));
+            raw.execute_batch(
+                "DROP INDEX delivery_position; INSERT INTO delivery SELECT * FROM delivery;",
+            )
+            .expect("repeat the delivery's row");
+            drop(raw);
+        }
+        let sparse = grow(&dir.join(FILE_NAME), pages);
+        let mut handle = IntakeSpool::open(&dir).expect("the file opens");
+        if !after.is_empty() {
+            handle
+                .lock()
+                .as_ref()
+                .expect("a live connection")
+                .execute_batch(after)
+                .expect("set the pragma");
+        }
+        handle.frames = capped;
+        let answer = handle.ack(&name, at(BASE + 1));
+        if row == "a repeated row" {
+            assert_eq!(
+                answer,
+                Err(tod_core::port_error::PortError::new(
+                    PortErrorKind::Unavailable,
+                    "the source's stored deliveries are damaged"
+                )),
+                "{row}: more covered rows than positions is damage"
+            );
+            drop(handle);
+            let read = other(&dir, Duration::from_secs(5));
+            let rows: (i64, i64) = read
+                .query_row(
+                    "SELECT (SELECT acked FROM source), (SELECT count(*) FROM delivery)",
+                    [],
+                    |found| Ok((found.get(0)?, found.get(1)?)),
+                )
+                .expect("read the rows");
+            assert_eq!(rows, (base, 2), "{row}: the cursor and both rows stand");
+            drop(read);
+        } else {
+            assert_eq!(
+                answer, log_full,
+                "{row}: the acknowledgement takes the page count's charge"
+            );
+            assert_eq!(
+                handle.acked(&name),
+                Ok(at(BASE)),
+                "{row}: the cursor stands"
+            );
+            drop(handle);
+        }
+        drop(sparse);
+        case.remove();
+    }
+}
+
+#[test]
 fn an_acknowledgement_that_widens_the_source_row_on_a_full_leaf_takes_two_pages() {
-    use std::os::unix::fs::FileExt;
+    const FILLER: usize = 40;
+    const SHORT: std::ops::Range<i64> = 2..58;
     let mut case = case("widened-row");
     let dir = unlaid(&mut case);
     let connection = connect(&dir.join(FILE_NAME)).expect("connect");
@@ -4527,27 +4691,17 @@ fn an_acknowledgement_that_widens_the_source_row_on_a_full_leaf_takes_two_pages(
         params![edge, edge - 1],
     )
     .expect("move the source's positions");
-    let root: i64 = raw
-        .query_row(
-            "SELECT rootpage FROM sqlite_schema WHERE name = 'source'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("read the source table's root");
-    let main = File::open(dir.join(FILE_NAME)).expect("open the main file");
     let free = || {
-        let busy: i64 = raw
-            .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-            .expect("truncate the log");
-        assert_eq!(busy, 0, "the log is truncated");
-        let mut header = [0_u8; 8];
-        let at = u64::try_from(root - 1).expect("a page number") * 512;
-        main.read_exact_at(&mut header, at)
-            .expect("read the root's header");
-        assert_eq!(header[0], 0x0A, "the source table's root is a leaf");
-        assert_eq!(header[1..3], [0, 0], "the leaf holds no free block");
-        let word = |at: usize| i64::from(u16::from_be_bytes([header[at], header[at + 1]]));
-        word(5) - 8 - 2 * word(3) + i64::from(header[7])
+        let pages: Vec<(String, i64)> = raw
+            .prepare("SELECT pagetype, unused FROM dbstat WHERE name = 'source'")
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("read the source table's pages");
+        assert_eq!(pages.len(), 1, "the source table is one page");
+        assert_eq!(pages[0].0, "leaf", "the source table's root is a leaf");
+        pages[0].1
     };
     let filler = |index: usize, length: usize| {
         let mut name = vec![b'a' + u8::try_from(index / 26).expect("a letter"), b'a'];
@@ -4560,15 +4714,15 @@ fn an_acknowledgement_that_widens_the_source_row_on_a_full_leaf_takes_two_pages(
         .expect("insert a filler row");
     };
     let before = free();
-    filler(0, 40);
-    let cell = before - free() - 2 - 40;
-    for index in 1.. {
+    filler(0, FILLER);
+    let cell = before - free() - 2 - i64::try_from(FILLER).expect("a length");
+    for index in 1..26 * 26 {
         let length = free() - 2 - cell;
-        if (2..58).contains(&length) {
+        if SHORT.contains(&length) {
             filler(index, usize::try_from(length).expect("a length"));
             break;
         }
-        filler(index, 40);
+        filler(index, FILLER);
     }
     assert_eq!(free(), 0, "the source table's root leaf is full");
     let pages: i64 = raw
@@ -4578,20 +4732,11 @@ fn an_acknowledgement_that_widens_the_source_row_on_a_full_leaf_takes_two_pages(
         .query_row("PRAGMA freelist_count", [], |row| row.get(0))
         .expect("read the free-list count");
     assert_eq!(listed, 0, "the free list is empty");
-    drop((raw, main));
+    drop(raw);
     let limited = |spare: i64| {
         let handle = IntakeSpool::open(&dir).expect("open");
-        let limit: i64 = handle
-            .lock()
-            .as_ref()
-            .expect("a live connection")
-            .query_row(
-                &format!("PRAGMA max_page_count = {}", pages + spare),
-                [],
-                |row| row.get(0),
-            )
-            .expect("lower the page limit");
-        assert_eq!(limit, pages + spare, "the page limit");
+        let limit = pragma(&handle, &format!("max_page_count = {}", pages + spare));
+        assert_eq!(i64::try_from(limit), Ok(pages + spare), "the page limit");
         handle
     };
     let handle = limited(1);
@@ -4603,15 +4748,23 @@ fn an_acknowledgement_that_widens_the_source_row_on_a_full_leaf_takes_two_pages(
         )),
         "one allocatable page is short of the split"
     );
+    assert_eq!(
+        handle.last(&name),
+        Err(tod_core::port_error::PortError::new(
+            PortErrorKind::Unavailable,
+            "the spool handle closed after an engine error"
+        )),
+        "the engine error closed the handle"
+    );
     drop(handle);
-    let source_row = |acked: i64| vec![(b"producer".to_vec(), edge, acked)];
+    let source_row = |acked: i64| Some((b"producer".to_vec(), edge, acked));
     let (sources, positions) = stored_rows(&dir);
     assert_eq!(
         (
             sources.into_iter().find(|row| row.0 == b"producer"),
             positions
         ),
-        (source_row(edge - 1).pop(), vec![edge]),
+        (source_row(edge - 1), vec![edge]),
         "the failed acknowledgement moved no position"
     );
     let handle = limited(2);
@@ -4632,7 +4785,7 @@ fn an_acknowledgement_that_widens_the_source_row_on_a_full_leaf_takes_two_pages(
             sources.into_iter().find(|row| row.0 == b"producer"),
             positions
         ),
-        (source_row(edge).pop(), Vec::new()),
+        (source_row(edge), Vec::new()),
         "the acknowledgement moved the cursor and deleted the delivery"
     );
     case.remove();
@@ -5355,19 +5508,25 @@ impl Statements {
 
 fn counted(dir: &Path, wait: Duration) -> (IntakeSpool, Arc<Statements>) {
     let statements = Arc::new(Statements::default());
-    let armed = Arc::new(AtomicBool::new(false));
-    let (seen, live) = (Arc::clone(&statements), Arc::clone(&armed));
-    let mut connection = other(dir, wait);
-    connection
+    let seen = Arc::clone(&statements);
+    let handle = IntakeSpool::adopt(
+        other(dir, wait),
+        &dir.join(FILE_NAME),
+        None,
+        None,
+        &File::sync_all,
+    )
+    .expect("adopt the connection");
+    handle
+        .lock()
+        .as_mut()
+        .expect("a live connection")
         .authorizer(Some(move |context: AuthContext<'_>| {
-            if !live.load(Ordering::Relaxed) {
-                return Authorization::Allow;
-            }
             match context.action {
                 AuthAction::Pragma {
-                    pragma_name: "wal_checkpoint",
+                    pragma_name,
                     pragma_value,
-                } => {
+                } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") => {
                     let (count, event) = match pragma_value {
                         Some("NOOP") => (&seen.noop, "NOOP"),
                         Some("FULL") => (&seen.full, "FULL"),
@@ -5423,15 +5582,6 @@ fn counted(dir: &Path, wait: Duration) -> (IntakeSpool, Arc<Statements>) {
             Authorization::Allow
         }))
         .expect("install the authorizer");
-    let handle = IntakeSpool::adopt(
-        connection,
-        &dir.join(FILE_NAME),
-        None,
-        None,
-        &File::sync_all,
-    )
-    .expect("adopt the connection");
-    armed.store(true, Ordering::Relaxed);
     (handle, statements)
 }
 
@@ -5463,12 +5613,14 @@ fn fill(handle: &mut IntakeSpool) {
 
 fn full_log(handle: &mut IntakeSpool, reserve: u64) {
     let (page, pages) = (pragma(handle, "page_size"), pragma(handle, "page_count"));
-    let log = std::fs::metadata(super::sidecar(&handle.path, "-wal"))
-        .expect("the log stands")
-        .len();
-    let frames = (log - 32) / (page + 24);
+    let frames = log_frames(&handle.path, page).expect("the log stands");
     assert!(frames > 0, "the log holds frames");
     handle.frames = pages + reserve + frames - 1;
+}
+
+fn log_frames(path: &Path, page: u64) -> Option<u64> {
+    let log = std::fs::metadata(super::sidecar(path, "-wal")).ok()?;
+    Some(log.len().saturating_sub(32) / (page + 24))
 }
 
 #[test]
