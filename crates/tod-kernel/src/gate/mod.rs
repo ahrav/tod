@@ -387,6 +387,7 @@ use tod_core::verbs::Denial;
 impl Kernel {
     /// The read returns the first hold, pause, chain or publish denial for a send of `task` to `to`. If the task
     /// row holds both `exposed` and `read_private`, the read returns `Denial::Hold` before reading any scope.
+    /// A failed chain-row `get` returns `Unavailable` even when the store is paused.
     /// If the store's scope row has the store's record shape and a `paused_at` time, the read returns
     /// `Denial::Paused` with `ScopeId::STORE`. If the chain does not resolve, it returns `Denial::Chain`. If a
     /// scope of the resolved chain has a `paused_at` time, it returns `Denial::Paused` with the first such scope

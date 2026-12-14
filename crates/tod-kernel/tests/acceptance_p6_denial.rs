@@ -22,8 +22,6 @@ use support::*;
 
 const PUBLISH: KernelError = KernelError::Denied(DenialKind::Publish);
 const LABEL: &str = "denial_names_the_rule_and_what_is_allowed";
-/// The peer commits row 5 queues on one task row: more than the reads of that row in the passes the kernel's
-/// attempt bound allows.
 const MOVES: usize = 64;
 /// Row 5's chain holds 16 to 18 scopes, twice `NOTE_CHAIN_DEPTH` and more: a well-formed chain resolves at
 /// that depth.
@@ -729,6 +727,28 @@ fn paused_row(row: &Row, stream: &mut Stream) {
         row.assert_read_across(rule, lands(scope, None), lease.task, &asked, Ok(None));
     }
     let store_key = Key::Scope(ScopeId::STORE);
+    let mut paused_store = Scope::store(row.rig.at());
+    paused_store.paused_at = Some(row.rig.at());
+    let mut broken_root = row.scope(row.chain.len() - 1, std::slice::from_ref(&asked));
+    broken_root.parent = Some(ScopeId::STORE);
+    let both = row.peer(vec![
+        Record::Scope(paused_store),
+        Record::Scope(broken_root),
+    ]);
+    let rule = "a peer pauses the store and breaks the chain after the read samples the store";
+    row.assert_read_across(
+        rule,
+        vec![(store_key.clone(), both)],
+        lease.task,
+        &asked,
+        Ok(pause_of(ScopeId::STORE)),
+    );
+    row.store
+        .fail_get_of(Key::Scope(own), PortErrorKind::Unavailable);
+    let rule = "a chain read error takes precedence over the store's pause";
+    row.assert_answer(rule, lease.task, &asked, Err(KernelError::Unavailable));
+    resume(ScopeId::STORE);
+    row.change_scope(root, |scope| scope.parent = None);
     let touch = || row.peer(vec![row.rig.row(&store_key).into_record()]);
     let moves = (0..MOVES).map(|_| (store_key.clone(), touch())).collect();
     let rule = "the store's scope moves inside every pass";
