@@ -4163,9 +4163,9 @@ mod acceptance {
                 "behind a fault the input commit fills the transaction bound"
             );
 
-            let _ = deepen(&case, root, DEEPEST, DEEPEST + 1);
+            let root = deepen(&case, root, DEEPEST, DEEPEST + 1);
             let fresh = Case::new(policy.clone(), ROOMY);
-            let _ = deepen(&fresh, fresh.scope, 1, DEEPEST + 1);
+            let fresh_root = deepen(&fresh, fresh.scope, 1, DEEPEST + 1);
             let first = fresh.handle();
             let fresh_lease = first.worker.lease(&fresh.rig, fresh.scope);
             let id = run_entry_id(fresh.run, TraceLabel::Checkpoint, 0);
@@ -4189,39 +4189,47 @@ mod acceptance {
                 .fail_next(ModelError::new(fault, "a placed fault"));
             let outcome = third.call(&faulted, &faulted_lease, &appends[0]);
             assert!(matches!(outcome, Ok(ModelOutcome::Faulted { .. })));
-            let _ = deepen(&faulted, top, DEEPEST, DEEPEST + 1);
+            let top = deepen(&faulted, top, DEEPEST, DEEPEST + 1);
 
             let legs = [
                 (&case, &handle, &lease, "behind an answer", 2, 2),
                 (&fresh, &first, &fresh_lease, "a first turn", 0, 0),
                 (&faulted, &third, &faulted_lease, "behind a fault", 1, 1),
             ];
-            for (case, handle, lease, leg, position, sent) in legs {
-                let seen = || {
-                    (
-                        handle.draws.drawn(),
-                        handle.blobs.puts().len(),
-                        handle.quotes.seen().len(),
-                        handle.quotes.invoked(),
-                        case.stand_in().calls().len(),
-                        spend_of(&case.rig, case.scope),
-                    )
-                };
-                let before = seen();
-                let (caller, destination) = (handle.records(), &handle.worker.destination);
-                let too_large = KernelError::TooLarge;
-                assert_refused(case.rig.observer(), caller, destination, too_large, || {
-                    handle.call(case, lease, &appends[2])
-                });
-                let rule =
-                    "mints no id, puts no blob, asks no quote, sends nothing and holds nothing";
-                assert_eq!(
-                    seen(),
-                    before,
-                    "{leg}, one scope past the deepest: the turn {rule}"
-                );
-                assert_eq!(case.entry(TraceLabel::Input, position), None, "{leg}");
-                assert_eq!(case.stand_in().calls().len(), sent, "{leg}");
+            let mut roots = [root, fresh_root, top];
+            let mut reached = DEEPEST + 1;
+            for depth in [DEEPEST + 1, DEEPEST + 2, TRANSACTION_BOUND + 1] {
+                for ((case, handle, lease, leg, position, sent), root) in
+                    legs.iter().zip(&mut roots)
+                {
+                    *root = deepen(case, *root, reached, depth);
+                    let seen = || {
+                        (
+                            handle.draws.drawn(),
+                            handle.blobs.puts().len(),
+                            handle.quotes.seen().len(),
+                            handle.quotes.invoked(),
+                            case.stand_in().calls().len(),
+                            spend_of(&case.rig, case.scope),
+                        )
+                    };
+                    let before = seen();
+                    let (caller, destination) = (handle.records(), &handle.worker.destination);
+                    let too_large = KernelError::TooLarge;
+                    assert_refused(case.rig.observer(), caller, destination, too_large, || {
+                        handle.call(case, lease, &appends[2])
+                    });
+                    let rule =
+                        "mints no id, puts no blob, asks no quote, sends nothing and holds nothing";
+                    assert_eq!(
+                        seen(),
+                        before,
+                        "{leg}, a chain of {depth} scopes: the turn {rule}"
+                    );
+                    assert_eq!(case.entry(TraceLabel::Input, *position), None, "{leg}");
+                    assert_eq!(case.stand_in().calls().len(), *sent, "{leg}");
+                }
+                reached = depth;
             }
         }
 
