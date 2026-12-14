@@ -232,6 +232,10 @@ mod plan {
                 assert_eq!(count(witness::ROW_3_AGAIN), 0, "seed {seed}");
                 assert_eq!(count(witness::RECEIPT_AGAIN), 0, "seed {seed}");
             }
+            assert!(
+                count(witness::ROW_3_SUCCESSOR) <= count(witness::ROW_3_AGAIN),
+                "seed {seed}: a successor's credit beside no repeated request"
+            );
             let other = if cohort(seed) % 2 == 1 {
                 witness::ROW_4_RECONCILE
             } else {

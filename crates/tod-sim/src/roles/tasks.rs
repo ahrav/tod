@@ -530,6 +530,8 @@ impl Run {
     }
 
     /// `request_effect` for the row, or with `step` the step that handles that event and carries the intent.
+    /// A repeat `request_effect` earns `row3.successor` when the call returns `Ok` and the stored payload
+    /// satisfies `succeeds(bytes, &ours)`.
     fn request(
         &mut self,
         ctx: &mut SlotContext,
@@ -550,7 +552,7 @@ impl Run {
             Some(bytes) if ours.contains(bytes) => bytes.clone(),
             _ => ours[0].clone(),
         };
-        let successor = payload.as_ref().is_some_and(|bytes| succeeds(bytes, &ours));
+        let successor = again && payload.as_ref().is_some_and(|bytes| succeeds(bytes, &ours));
         let effect = request(to, bytes);
         let (task, before) = (held.lease.task, stored.map(|held| held.payload_hash));
         let name = if step.is_some() { "step" } else { "request" };
@@ -938,6 +940,42 @@ mod tests {
             (Vec::new(), false),
         ] {
             assert_eq!(succeeds(&payload, &ours), counted, "{payload:?}");
+        }
+    }
+
+    #[test]
+    fn a_successor_s_credit_is_earned_by_its_own_request_and_by_no_step() {
+        for step in [true, false] {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut first = rig.slot(A, 0);
+            let (planned, task) = another(&rig, &mut first, "t0r0", 0);
+            let expected = ExpectedWork::new(vec![planned]);
+            let plan = plan(expected.clone(), None);
+            let mut runs = Slot::all(&plan).into_iter().map(|slot| slot.run);
+            let mut ahead = runs.next().expect("the first slot's run step");
+            let mut successor = runs.next().expect("the second slot's run step");
+            assert_eq!(claim(&mut first, &expected), Ok(Did::Acted));
+            assert_eq!(ask(&mut ahead, &mut first, None), Ok(Did::Acted));
+            let built = payload(&first, &world.task_operations(task)[0]).expect("a payload");
+            assert_eq!(built[..16], first.worker().to_bytes(), "step={step}");
+            world.move_store(past(first.lease().expect("a lease").expires_at));
+            let mut second = rig.slot(B, 0);
+            assert_eq!(claim(&mut second, &expected), Ok(Did::Acted));
+            assert_ne!(second.worker(), first.worker(), "step={step}");
+            let event = row_event(&rig, task, &expected.tasks[0].rows[0]);
+            let did = ask(&mut successor, &mut second, step.then_some(event));
+            assert_eq!(did, Ok(Did::Acted), "step={step}");
+            let count = |name| second.counters().get(name).copied().unwrap_or(0);
+            let names = [
+                witness::ROW_3_SUCCESSOR,
+                witness::ROW_3_AGAIN,
+                witness::NAMED_STORED,
+            ];
+            let earned = if step { [0, 0, 1] } else { [1, 1, 0] };
+            assert_eq!(names.map(count), earned, "step={step}");
+            assert!(first.counters().is_empty(), "step={step}");
+            rig.engine.release();
         }
     }
 
