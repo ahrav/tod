@@ -33,10 +33,17 @@ first read and ahead of its commit, is refused, the task stays `Running` and the
 run step parks through `Run::step` once its rows are handled behind an open wait. An early timeout is offered in
 the fault phase alone, and one answered `Unavailable` counts no row 12. A completion that settles its wait, and one
 that meets its wait completed by another settler, count no witness of rows 5 and 6 that a role writes. Since
-8022059 the engine alone writes `row5.early`, `row5.register` and the `reorder` word of an intake, so two cases of
-`engine/tests/work.rs` read them from the run's report: a step that creates its wait beside a pending completion
-counts `row5.early` once at the intake and no `row5.register`, and a repeated registration of a stored wait beside
-its pending completion counts neither. The recorded value of each settle pick names the offer's form.
+8022059 the engine alone writes `row5.early`, `row5.register` and the `reorder` word of an intake. Two cases of
+`engine/tests/work.rs` hold the totals of the two counts in a run's report, at seeds 0 and 1 with the oracle on
+and off: a run whose step creates its wait beside a pending completion counts `row5.early` once and no
+`row5.register`, and a run that repeats the registration of a stored `Open` wait beside its pending completion
+counts neither. The lost-reply case of that file and its control read the `reorder` word of a report, as does
+`plan::a_run_without_reorder_reports_no_reorder`. The unit cases hold the role's side on its own inputs, in
+eleven checks of the slot's counters and changed words. Both counts read 0 and the call changed no word behind a
+registration ahead that takes its pending completion and behind an inline early step. `row5.early` reads 0 behind
+the step that names the completed wait, and both counts read 0 behind the repeat of an `Open` wait beside its
+pending completion. A late completion that meets its wait `TimedOut` and a settlement that another settler
+overtook change no word. The recorded value of each settle pick names the offer's form.
 
 **What the wait cases leave unjudged.** Each line is a planted kernel defect that the graded cases pass at every
 seed of 0 to 63.
