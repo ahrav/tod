@@ -471,6 +471,53 @@ fn planted_row(case: &Case, label: TraceLabel, position: u64) -> TraceEntry {
     entry
 }
 
+/// A step that renews `lease` through `peer`'s kernel, and the count of renewals the kernel granted.
+fn renewal(peer: &Handle, lease: &Lease) -> (Arc<dyn Fn() + Send + Sync>, Arc<AtomicUsize>) {
+    let (kernel, lease) = (peer.worker.kernel.clone(), lease.clone());
+    let granted = Arc::new(AtomicUsize::new(0));
+    let count = granted.clone();
+    let step = move || {
+        let renewed = kernel.renew(&lease);
+        let token = renewed.map(|renewed| renewed.token);
+        assert_eq!(
+            token,
+            Ok(lease.token),
+            "the renewal is granted under its token"
+        );
+        count.fetch_add(1, Ordering::SeqCst);
+    };
+    (Arc::new(step), granted)
+}
+
+/// Arms `step` behind each of the next `left` reads of `key` through `store`.
+fn after_each_get(
+    store: &Arc<Logged<Hooked>>,
+    key: Key,
+    left: usize,
+    step: Arc<dyn Fn() + Send + Sync>,
+) {
+    if left == 0 {
+        return;
+    }
+    let (next, again) = (store.clone(), key.clone());
+    store.inner().after_get(key, move || {
+        step();
+        after_each_get(&next, again, left - 1, step);
+    });
+}
+
+/// Arms `step` ahead of each of the next `left` commits through `store`.
+fn before_each_commit(store: &Arc<Logged<Hooked>>, left: usize, step: Arc<dyn Fn() + Send + Sync>) {
+    if left == 0 {
+        return;
+    }
+    let next = store.clone();
+    store.inner().before_commit(move || {
+        step();
+        before_each_commit(&next, left - 1, step);
+    });
+}
+
 /// Puts ancestors above the chain's root until the task's scope chain holds `depth` scopes, each reading the
 /// task's compartment. `root` is the chain's last scope, and the new last scope is returned.
 fn deepen(case: &Case, mut root: ScopeId, from: usize, depth: usize) -> ScopeId {
@@ -2916,10 +2963,12 @@ mod acceptance {
             );
             assert_eq!(case.stand_in().calls().len(), 2);
 
-            // A turn whose request commit loses to a peer's write leaves its input and no request, so the
-            // run's last recorded request stands one position further back.
-            let (task, _) = rig.task(lease.task);
-            let peer = peer_put(rig, Record::Task(task));
+            // A turn whose request commit loses to a peer's write of the scope row leaves its input and no
+            // request, so the run's last recorded request stands one position further back.
+            let (scope, version) = p5::scope_of(rig, case.scope);
+            case.observer
+                .cap(case.scope, version + 1, scope.budget.cap());
+            let peer = peer_put(rig, Record::Scope(scope));
             before_commit(&handle.worker.store, REQUEST_COMMIT, peer);
             let lost = handle.call(&case, &lease, &appends[2]);
             assert_eq!(lost, Err(KernelError::Contended), "the request commit lost");
@@ -3031,7 +3080,6 @@ mod acceptance {
         fn a_turn_writes_one_terminal_entry_at_most() {
             let mut draws = stream("a_turn_writes_one_terminal_entry_at_most");
             let mut policy = policy(&mut draws);
-            // An answer's cost then lies strictly between nothing and its quote.
             policy.max_output = u32::try_from(draws.between(33, 48)).unwrap();
             let (append, successor) = (text(&mut draws, "turn:"), text(&mut draws, "successor:"));
             let kinds = [
@@ -3197,6 +3245,300 @@ mod acceptance {
                 assert_eq!(attempts, want, "{leg}: {rule}");
             };
             behind_the_next_input(Some(TraceLabel::Fault));
+        }
+
+        const KERNEL_ATTEMPTS: usize = 8;
+
+        #[test]
+        fn a_renewal_inside_a_turn_is_planned_again() {
+            let mut draws = stream("a_renewal_inside_a_turn_is_planned_again");
+            let mut policy = policy(&mut draws);
+            policy.max_output = u32::try_from(draws.between(33, 48)).unwrap();
+            let appends = [0, 1].map(|n| text(&mut draws, &format!("turn {n}:")));
+            struct Fixture {
+                case: Case,
+                handle: Handle,
+                peer: Handle,
+                lease: Lease,
+            }
+            let begun = || {
+                let case = Case::new(policy.clone(), ROOMY);
+                let (handle, peer) = (case.handle(), case.handle());
+                let lease = handle.worker.lease(&case.rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                Fixture {
+                    case,
+                    handle,
+                    peer,
+                    lease,
+                }
+            };
+            let conflict = |lease: &Lease| Err(CommitError::Conflict(Key::Task(lease.task)));
+
+            for point in ["the snapshot", "the input commit", "the request commit"] {
+                let Fixture {
+                    case,
+                    handle,
+                    peer,
+                    lease,
+                } = begun();
+                let rig = &case.rig;
+                let (renew, granted) = renewal(&peer, &lease);
+                let key = Key::Task(lease.task);
+                let store = &handle.worker.store;
+                match point {
+                    "the snapshot" => after_each_get(store, key.clone(), 1, renew),
+                    "the input commit" => before_commit(store, INPUT_COMMIT, move || renew()),
+                    _ => before_commit(store, REQUEST_COMMIT, move || renew()),
+                }
+                let hooked = handle.worker.hooked();
+                let (reads, tried) = (hooked.reads(&key), hooked.commit_attempts().len());
+                let (puts, minted) = (handle.blobs.puts().len(), handle.draws.drawn());
+                let (_, version) = rig.task(lease.task);
+                let outcome = handle.call(&case, &lease, &appends[0]);
+                let Ok(ModelOutcome::Answered { output, charge, .. }) = outcome else {
+                    panic!("a turn renewed at {point} is answered: {outcome:?}")
+                };
+                assert_eq!(granted.load(Ordering::SeqCst), 1, "{point}: one renewal");
+                let (task, now) = rig.task(lease.task);
+                assert_eq!(
+                    (task.fencing_token, now),
+                    (lease.token, version + 1),
+                    "{point}: the renewal alone moved the task row"
+                );
+                assert_eq!(case.stand_in().calls().len(), 1, "{point}: one send");
+                assert_eq!(handle.quotes.invoked(), 1, "{point}");
+                assert_eq!(handle.quotes.seen().len(), 1, "{point}: one quote");
+                assert_eq!(
+                    handle.draws.drawn(),
+                    minted + 1,
+                    "{point}: one id, the hold's"
+                );
+                let wrote = handle.blobs.puts()[puts..].to_vec();
+                assert_eq!(
+                    wrote[..2],
+                    [case.policy.instruction_text.clone(), appends[0].clone()],
+                    "{point}: the instruction text and the append are put once"
+                );
+                assert_eq!(wrote.len(), 4, "{point}: then the manifest and the output");
+                assert_eq!(wrote[3], output, "{point}");
+                let mut want = vec![Ok(()); 5];
+                match point {
+                    "the snapshot" => {}
+                    "the input commit" => want.insert(1, conflict(&lease)),
+                    _ => want.insert(2, conflict(&lease)),
+                }
+                let rule = "the commit that met the renewed row is made again, once";
+                assert_eq!(hooked.commit_attempts()[tried..], want, "{point}: {rule}");
+                assert_eq!(
+                    hooked.reads(&key),
+                    reads + 5,
+                    "{point}: two snapshots read the task twice each, and the reservation once"
+                );
+                let input = case.entry(TraceLabel::Input, 0).expect("the turn's input");
+                assert_eq!(case.payload(&input), appends[0], "{point}");
+                case.stores(0, &[]);
+                let stored = case
+                    .entry(TraceLabel::Output, 0)
+                    .expect("the turn's output");
+                assert_eq!(case.payload(&stored), output, "{point}");
+                assert_eq!(charge, handle.quotes.last_answer().cost, "{point}");
+                let (spend, moved) = spend_of(rig, case.scope).unwrap();
+                assert_eq!(
+                    (spend.holds.len(), spend.settled, moved),
+                    (0, charge, 2),
+                    "{point}: one reservation, settled once by the answer's cost"
+                );
+                let prefix = [case.first_prefix(), appends[0].clone(), output].concat();
+                let outcome = handle.call(&case, &lease, &appends[1]);
+                assert!(
+                    matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+                    "{point}: the next turn is answered: {outcome:?}"
+                );
+                let (bytes, _) = case.rebuilt(1);
+                let rule = "the next request holds the renewed turn's append once";
+                assert_eq!(bytes, next_prompt(&prefix, &appends[1]), "{point}: {rule}");
+            }
+
+            for commit in [INPUT_COMMIT, REQUEST_COMMIT] {
+                for renewals in [KERNEL_ATTEMPTS - 1, KERNEL_ATTEMPTS] {
+                    let Fixture {
+                        case,
+                        handle,
+                        peer,
+                        lease,
+                    } = begun();
+                    let (renew, granted) = renewal(&peer, &lease);
+                    let chain = handle.worker.store.clone();
+                    before_commit(&handle.worker.store, commit, move || {
+                        renew();
+                        before_each_commit(&chain, renewals - 1, renew);
+                    });
+                    let hooked = handle.worker.hooked();
+                    let tried = hooked.commit_attempts().len();
+                    let answer = handle.call(&case, &lease, &appends[0]);
+                    let leg =
+                        format!("{renewals} renewals, one before each try of commit {commit}");
+                    assert_eq!(granted.load(Ordering::SeqCst), renewals, "{leg}");
+                    let mut want = vec![Ok(()); commit - 1];
+                    want.extend(vec![conflict(&lease); renewals]);
+                    let sent = renewals < KERNEL_ATTEMPTS;
+                    let rest = if sent { 6 - commit } else { 1 };
+                    want.extend(vec![Ok(()); rest]);
+                    assert_eq!(hooked.commit_attempts()[tried..], want, "{leg}");
+                    let stands = [TraceLabel::Input, TraceLabel::Request, TraceLabel::Output]
+                        .map(|label| case.entry(label, 0).is_some());
+                    let spend = case.spend();
+                    if sent {
+                        assert!(
+                            matches!(answer, Ok(ModelOutcome::Answered { .. })),
+                            "{leg}: the turn is answered: {answer:?}"
+                        );
+                        let cost = handle.quotes.last_answer().cost;
+                        assert_eq!((spend.holds.len(), spend.settled), (0, cost), "{leg}");
+                        assert_eq!(stands, [true; 3], "{leg}");
+                    } else {
+                        assert_eq!(answer, Err(KernelError::Contended), "{leg}");
+                        assert_eq!((spend.holds.len(), spend.settled), (0, NOTHING), "{leg}");
+                        assert_eq!(stands, [commit == REQUEST_COMMIT, false, false], "{leg}");
+                    }
+                    assert_eq!(case.stand_in().calls().len(), usize::from(sent), "{leg}");
+                    assert_eq!(handle.quotes.invoked(), usize::from(sent), "{leg}");
+                }
+            }
+
+            for verb in ["model_call", "begin_run"] {
+                for renewals in [2 * (KERNEL_ATTEMPTS - 1), 2 * KERNEL_ATTEMPTS] {
+                    let Fixture {
+                        case,
+                        handle,
+                        peer,
+                        lease,
+                    } = begun();
+                    let (renew, granted) = renewal(&peer, &lease);
+                    let key = Key::Task(lease.task);
+                    after_each_get(&handle.worker.store, key, renewals, renew);
+                    let seen = || {
+                        (
+                            handle.draws.drawn(),
+                            handle.blobs.puts().len(),
+                            handle.quotes.seen().len(),
+                            handle.quotes.invoked(),
+                            handle.worker.hooked().commit_attempts().len(),
+                            spend_of(&case.rig, case.scope),
+                        )
+                    };
+                    let before = seen();
+                    let id = run_entry_id(case.run, TraceLabel::Checkpoint, 0);
+                    let passes = renewals < 2 * KERNEL_ATTEMPTS;
+                    let leg = format!("{verb}, a renewal behind each of {renewals} task reads");
+                    if verb == "begin_run" {
+                        let answer = handle.kernel().begin_run(&lease, case.run, &[]);
+                        let want = if passes {
+                            Ok(id)
+                        } else {
+                            Err(KernelError::Contended)
+                        };
+                        assert_eq!(answer, want, "{leg}");
+                    } else {
+                        let answer = handle.call(&case, &lease, &appends[0]);
+                        let answered = matches!(answer, Ok(ModelOutcome::Answered { .. }));
+                        assert_eq!(answered, passes, "{leg}: {answer:?}");
+                        if !passes {
+                            assert_eq!(answer, Err(KernelError::Contended), "{leg}");
+                        }
+                    }
+                    if !passes || verb == "begin_run" {
+                        assert_eq!(
+                            seen(),
+                            before,
+                            "{leg}: nothing is minted, put, quoted or held"
+                        );
+                    }
+                    assert_eq!(granted.load(Ordering::SeqCst), renewals, "{leg}");
+                }
+            }
+
+            let moves = [
+                ("compartment", INPUT_COMMIT),
+                ("compartment", REQUEST_COMMIT),
+                ("scope", INPUT_COMMIT),
+                ("scope", REQUEST_COMMIT),
+            ];
+            for (moved, commit) in moves {
+                let Fixture {
+                    case,
+                    handle,
+                    lease,
+                    ..
+                } = begun();
+                let rig = &case.rig;
+                let other = new_scope(rig, &case.observer, ROOMY);
+                let (mut held, _) = rig.task(lease.task);
+                if moved == "compartment" {
+                    held.compartment = CompartmentId::of(other);
+                } else {
+                    held.scope = other;
+                }
+                before_commit(
+                    &handle.worker.store,
+                    commit,
+                    peer_put(rig, Record::Task(held.clone())),
+                );
+                let hooked = handle.worker.hooked();
+                let tried = hooked.commit_attempts().len();
+                let answer = handle.call(&case, &lease, &appends[0]);
+                let leg =
+                    format!("the task's {moved} moved under its token before commit {commit}");
+                assert_eq!(answer, Err(KernelError::Contended), "{leg}");
+                assert_eq!(rig.task(lease.task).0, held, "{leg}: the moved row stands");
+                let mut want = vec![Ok(()); commit - 1];
+                want.extend([conflict(&lease), Ok(())]);
+                let rule = "the commit met the moved row once, and the settle followed";
+                assert_eq!(hooked.commit_attempts()[tried..], want, "{leg}: {rule}");
+                let stands = [TraceLabel::Input, TraceLabel::Request]
+                    .map(|label| case.entry(label, 0).is_some());
+                assert_eq!(stands, [commit == REQUEST_COMMIT, false], "{leg}");
+                let spend = case.spend();
+                assert_eq!((spend.holds.len(), spend.settled), (0, NOTHING), "{leg}");
+                assert!(spend_of(rig, other).is_none(), "{leg}");
+                assert!(case.stand_in().calls().is_empty(), "{leg} sends nothing");
+                assert_eq!(handle.quotes.invoked(), 0, "{leg}");
+            }
+
+            for commit in [INPUT_COMMIT, REQUEST_COMMIT] {
+                let Fixture {
+                    case,
+                    handle,
+                    peer,
+                    lease,
+                } = begun();
+                let rig = &case.rig;
+                let (renew, granted) = renewal(&peer, &lease);
+                let (mut bare, _) = p5::scope_of(rig, case.scope);
+                bare.authority = tod_core::records::Authority::empty();
+                let revoke = peer_put(rig, Record::Scope(bare));
+                before_commit(&handle.worker.store, commit, move || {
+                    renew();
+                    revoke();
+                });
+                let hooked = handle.worker.hooked();
+                let tried = hooked.commit_attempts().len();
+                let answer = handle.call(&case, &lease, &appends[0]);
+                let leg = format!("a renewal and a revoked read before commit {commit}");
+                assert_eq!(answer, Err(KernelError::Denied(DenialKind::Read)), "{leg}");
+                assert_eq!(granted.load(Ordering::SeqCst), 1, "{leg}");
+                let mut want = vec![Ok(()); commit - 1];
+                want.extend([conflict(&lease), Ok(())]);
+                assert_eq!(hooked.commit_attempts()[tried..], want, "{leg}");
+                let stands = [TraceLabel::Input, TraceLabel::Request]
+                    .map(|label| case.entry(label, 0).is_some());
+                assert_eq!(stands, [commit == REQUEST_COMMIT, false], "{leg}");
+                let spend = case.spend();
+                assert_eq!((spend.holds.len(), spend.settled), (0, NOTHING), "{leg}");
+                assert!(case.stand_in().calls().is_empty(), "{leg} sends nothing");
+                assert_eq!(handle.quotes.invoked(), 0, "{leg}");
+            }
         }
 
         #[test]

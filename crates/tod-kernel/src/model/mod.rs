@@ -13,7 +13,7 @@ use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy};
 
 use crate::gate::chain_reads;
 use crate::trace::{Written, kind_only, stored_hash};
-use crate::{DenialKind, Kernel, KernelError};
+use crate::{ATTEMPTS, DenialKind, Kernel, KernelError};
 
 const NOTHING: Cost = Cost::from_billionths(0);
 
@@ -37,23 +37,63 @@ fn grown(len: u64, more: usize) -> Result<u64, KernelError> {
 
 impl Kernel {
     /// The final scope read defines the snapshot. Each earlier row must still have its observed
-    /// version after that read, so the task and grants held together at that instant.
-    pub(crate) fn reads_own(&self, task: &Task, version: u64) -> Result<Transaction, KernelError> {
+    /// version after that read, so the task and grants held together at that instant. A moved scope row is
+    /// `Contended`, and `None` reports that the task row alone moved.
+    fn reads_own(&self, task: &Task, version: u64) -> Result<Option<Transaction>, KernelError> {
         let mut rows = vec![(Key::Task(task.id), Some(version))];
         let chain = self.scope_chain(task.scope, &mut rows)?;
         let chain = chain
             .filter(|chain| chain_reads(chain, task.compartment))
             .ok_or(KernelError::Denied(DenialKind::Read))?;
         rows.pop();
-        if !self.unchanged(&rows)? {
+        if !self.unchanged(&rows[1..])? {
             return Err(KernelError::Contended);
+        }
+        if !self.unchanged(&rows[..1])? {
+            return Ok(None);
         }
         let guarded = Transaction::new()
             .fence(task.id, task.fencing_token)
             .check(Key::Task(task.id), Expect::Version(version));
-        Ok(chain.into_iter().fold(guarded, |tx, (scope, version)| {
+        let checked = chain.into_iter().fold(guarded, |tx, (scope, version)| {
             tx.check(Key::Scope(scope.id), Expect::Version(version))
-        }))
+        });
+        Ok(Some(checked))
+    }
+
+    /// The snapshot of `reads_own` over `held`, the lease's task as `running` read it, with the task it
+    /// rests on. Where the task row alone moved under the snapshot, as a renewal moves it, `admitted` reads
+    /// the lease again and takes the snapshot again while the row keeps its scope and compartment. It takes
+    /// `ATTEMPTS` snapshots at most and then answers `Contended`, as it does for a row that moved elsewhere.
+    pub(crate) fn admitted(
+        &self,
+        lease: &Lease,
+        mut held: (Task, u64),
+    ) -> Result<(Task, Transaction), KernelError> {
+        for _ in 0..ATTEMPTS {
+            if let Some(admission) = self.reads_own(&held.0, held.1)? {
+                return Ok((held.0, admission));
+            }
+            let placed = (held.0.scope, held.0.compartment);
+            held = self.running(lease)?;
+            if (held.0.scope, held.0.compartment) != placed {
+                return Err(KernelError::Contended);
+            }
+        }
+        Err(KernelError::Contended)
+    }
+
+    /// `admitted` for a model turn: an admission that leaves no room for the largest input commit is `TooLarge`.
+    fn turn_admission(
+        &self,
+        lease: &Lease,
+        held: (Task, u64),
+    ) -> Result<(Task, Transaction), KernelError> {
+        let (task, admission) = self.admitted(lease, held)?;
+        if admission.len() + INPUT_ROOM > TRANSACTION_BOUND {
+            return Err(KernelError::TooLarge);
+        }
+        Ok((task, admission))
     }
 
     pub(crate) fn run_entry(
@@ -180,11 +220,7 @@ impl Kernel {
         append: &[u8],
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
-        let (task, version) = self.running(lease)?;
-        let admission = self.reads_own(&task, version)?;
-        if admission.len() + INPUT_ROOM > TRANSACTION_BOUND {
-            return Err(KernelError::TooLarge);
-        }
+        let (task, admission) = self.turn_admission(lease, self.running(lease)?)?;
         let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
         let Some(checkpoint) = self.run_entry(id, &task, run, TraceLabel::Checkpoint)? else {
             return Err(KernelError::NotFound(Key::TraceEntry(id)));
@@ -216,6 +252,7 @@ impl Kernel {
         let scope = self.reserve_placed(lease, correlation, hold, placed)?;
         let turn = Turn {
             kernel: self,
+            lease,
             task: &task,
             run,
             policy,
@@ -223,9 +260,8 @@ impl Kernel {
             correlation,
             scope,
             hold,
-            admission,
         };
-        match turn.send(history, append, len, hash) {
+        match turn.send(admission, history, append, len, hash) {
             Ok(sent) => turn.settle(sent),
             Err(error) => {
                 let _ = self.settle_spend(scope, correlation, NOTHING);
@@ -239,6 +275,7 @@ type Reply = Result<ModelAnswer, ModelError>;
 
 struct Turn<'a> {
     kernel: &'a Kernel,
+    lease: &'a Lease,
     task: &'a Task,
     run: RunId,
     policy: &'a ModelPolicy,
@@ -246,7 +283,6 @@ struct Turn<'a> {
     correlation: CorrelationId,
     scope: ScopeId,
     hold: Cost,
-    admission: Transaction,
 }
 
 impl Turn<'_> {
@@ -262,13 +298,38 @@ impl Turn<'_> {
         run_entry_id(self.run, label, self.position)
     }
 
-    /// The answer for a write of the input or the request entry, which commits under the lease's fence.
-    fn taken(&self, written: Result<Written, TraceError>) -> Result<(), KernelError> {
-        match written.map_err(kind_only)? {
-            Written::New => Ok(()),
-            Written::Taken | Written::Guarded(_) => Err(KernelError::Contended),
-            Written::Fenced => Err(self.lost()),
+    /// Commits the turn's entry of `label` under `admission` and the absence of each id of `absent`, which
+    /// admits the entry under the lease's fence and the snapshot's versions. A commit that met the task's row
+    /// moved, as a renewal moves it, takes the admission again from a fresh lease read while the row keeps the
+    /// turn's scope and compartment, and commits again. It makes `ATTEMPTS` commits at most.
+    fn admit(
+        &self,
+        admission: &mut Transaction,
+        label: TraceLabel,
+        context: &TraceContext,
+        stored: ContentHash,
+        absent: &[TraceId],
+    ) -> Result<(), KernelError> {
+        let (kernel, task, id) = (self.kernel, self.task, self.id(label));
+        for _ in 0..ATTEMPTS {
+            let guarded = absent.iter().fold(admission.clone(), |tx, &id| {
+                tx.check(Key::TraceEntry(id), Expect::Absent)
+            });
+            let wrote = kernel.commit_entry(id, context, label.kind(), stored, &guarded);
+            match wrote.map_err(kind_only)? {
+                Written::New => return Ok(()),
+                Written::Guarded(Key::Task(_)) => {
+                    let held = kernel.running(self.lease)?;
+                    if (held.0.scope, held.0.compartment) != (task.scope, task.compartment) {
+                        return Err(KernelError::Contended);
+                    }
+                    *admission = kernel.turn_admission(self.lease, held)?.1;
+                }
+                Written::Taken | Written::Guarded(_) => return Err(KernelError::Contended),
+                Written::Fenced => return Err(self.lost()),
+            }
         }
+        Err(KernelError::Contended)
     }
 
     /// `renew`'s answer for a lease the fence refused: `TaskCancelled` where a fresh read finds the task
@@ -284,26 +345,27 @@ impl Turn<'_> {
 
     fn send(
         &self,
+        mut admission: Transaction,
         history: History,
         append: &[u8],
         len: u64,
         hash: ContentHash,
     ) -> Result<Reply, KernelError> {
         let (kernel, policy) = (self.kernel, self.policy);
-        let instructions = kernel
-            .ports
-            .blob_store
-            .put(self.task.compartment, &policy.instruction_text)
-            .map_err(|error| kind_only(TraceError::Port(error)))?;
+        let put = |bytes: &[u8]| {
+            let stored = kernel.ports.blob_store.put(self.task.compartment, bytes);
+            stored.map_err(|error| kind_only(TraceError::Port(error)))
+        };
+        let instructions = put(&policy.instruction_text)?;
         let (input, context) = (self.id(TraceLabel::Input), self.context(NOTHING));
-        let kind = TraceLabel::Input.kind();
-        let guarded = history
-            .absent
-            .into_iter()
-            .fold(self.admission.clone(), |tx, id| {
-                tx.check(Key::TraceEntry(id), Expect::Absent)
-            });
-        self.taken(kernel.write_guarded_entry(input, &context, kind, append, &guarded))?;
+        let stored = put(append)?;
+        self.admit(
+            &mut admission,
+            TraceLabel::Input,
+            &context,
+            stored,
+            &history.absent,
+        )?;
         let mut parts = history.parts;
         parts.insert(0, EvidenceRef::Blob(instructions));
         parts.push(EvidenceRef::Trace(input));
@@ -311,10 +373,10 @@ impl Turn<'_> {
         let manifest = Manifest::new(parts, vec![1, count], len, hash)
             .map_err(|error| KernelError::Trace(TraceError::MalformedManifest(error)))?;
         let request = self.id(TraceLabel::Request);
-        let (written, stored) = kernel
-            .record_request_at(request, &context, &manifest, &self.admission)
+        let (payload, stored) = kernel
+            .request_blob(&context, &manifest)
             .map_err(kind_only)?;
-        self.taken(Ok(written))?;
+        self.admit(&mut admission, TraceLabel::Request, &context, payload, &[])?;
         let entry = kernel.trace_entry(request).map_err(kind_only)?;
         let task = self.task;
         let own = entry.task == task.id

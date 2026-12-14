@@ -28,7 +28,7 @@ impl Kernel {
             .run_entry(id, &task, run, TraceLabel::Checkpoint)?
             .is_some()
         {
-            self.reads_own(&task, version)?;
+            self.admitted(lease, (task, version))?;
             return Ok(id);
         }
         let mut wake = self.wake_context(lease.task)?;

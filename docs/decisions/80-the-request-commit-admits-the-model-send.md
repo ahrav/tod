@@ -9,7 +9,8 @@ It validates the snapshot before reading the prompt parts. The number of authori
 on the depth of delegation, not the number of prompt parts.
 
 The spend reservation holds budget. The input and request commits each require the lease token
-and the exact task and scope versions from the snapshot. The successful request commit admits one
+and the task and scope versions of the snapshot they rest on, which a renewal inside the turn
+replaces as stated below. The successful request commit admits one
 send. Replacement or revocation before that commit prevents admission; replacement or revocation
 after it does not recall the admitted send. Rebuilding and verifying the recorded prompt can
 still prevent that send. These guards use the existing commits, so a completed turn takes five
@@ -28,3 +29,17 @@ before the send. The turn settles its hold at nothing, sends nothing and answers
 `TaskCancelled` where a fresh read finds the task cancelled, as `renew` answers. The port refusal with an empty
 detail stays the answer of a write refused behind the send, so a host tells a lost lease with nothing sent from
 a sent turn whose entry was refused. The trace's public methods commit under no fence and keep their refusals.
+
+**A renewal inside a turn.** `renew` puts the task row again under the same token, so each renewal moves the
+row's version. By decision 57 a verb whose rows changed under it plans again from fresh reads, and `ATTEMPTS`
+(8) bounds the plans of one transaction. The model path follows that rule at three points. Where the snapshot's
+recheck finds the task row alone moved, the path reads the lease again and takes the snapshot again, for
+`ATTEMPTS` snapshots at most. Where the input commit or the request commit meets a conflict on the task's key,
+the path reads the lease again, requires the row's scope and compartment to be the ones the quote and the hold
+used, takes the snapshot again, which judges the chain's read authority and its depth again, and makes that one
+commit again under the fresh versions with the same absence checks, for `ATTEMPTS` commits of each entry at
+most. The retried commit keeps the turn's position, hold and correlation id, and the entry's blob is put once.
+On the fresh read a stale token answers as the lease read answers it, a task found in another scope or
+compartment is `Contended`, a revoked read is `Denied(Read)`, and past the bound the turn is `Contended`; each
+settles the hold at nothing and sends nothing. A moved scope row is `Contended` with no further plan. The
+repeat path of `begin_run` takes its snapshot the same way.

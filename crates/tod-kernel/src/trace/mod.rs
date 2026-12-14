@@ -44,19 +44,17 @@ impl Kernel {
         Ok(self.write_entry(context, TraceLabel::Request.kind(), payload)?)
     }
 
-    /// `record_model_request` at `id`: the same checks before any write, then the manifest's blob and the entry
-    /// committed under absent at `id`.
-    pub(crate) fn record_request_at(
+    /// The checks of `record_model_request` before any write, then the put of the manifest's blob. It returns
+    /// the hash the blob store answered, which the request entry names as its payload, and the hash of the
+    /// manifest's bytes.
+    pub(crate) fn request_blob(
         &self,
-        id: TraceId,
         context: &TraceContext,
         manifest: &Manifest,
-        admission: &Transaction,
-    ) -> Result<(Written, ContentHash), TraceError> {
+    ) -> Result<(ContentHash, ContentHash), TraceError> {
         let bytes = self.checked_manifest(context, manifest)?;
-        let written =
-            self.write_guarded_entry(id, context, TraceLabel::Request.kind(), &bytes, admission)?;
-        Ok((written, ContentHash::of(&bytes)))
+        let stored = self.ports.blob_store.put(context.compartment, &bytes)?;
+        Ok((stored, ContentHash::of(&bytes)))
     }
 
     /// The manifest's bytes, after every part reads in the context's compartment and the parts' summed length
@@ -208,8 +206,20 @@ impl Kernel {
         bytes: &[u8],
         guards: &Transaction,
     ) -> Result<Written, TraceError> {
-        let payload_ref =
-            PayloadRef::Stored(self.ports.blob_store.put(context.compartment, bytes)?);
+        let stored = self.ports.blob_store.put(context.compartment, bytes)?;
+        self.commit_entry(id, context, kind, stored, guards)
+    }
+
+    /// The commit of `write_guarded_entry`, for a payload whose blob stands under `stored`.
+    pub(crate) fn commit_entry(
+        &self,
+        id: TraceId,
+        context: &TraceContext,
+        kind: TraceKind,
+        stored: ContentHash,
+        guards: &Transaction,
+    ) -> Result<Written, TraceError> {
+        let payload_ref = PayloadRef::Stored(stored);
         let put = self.entry_put(guards.clone(), id, context, kind, payload_ref)?;
         match self.ports.record_store.commit(put) {
             Ok(()) => Ok(Written::New),
