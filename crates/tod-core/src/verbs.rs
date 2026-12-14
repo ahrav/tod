@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn the_call_codes_stand_apart_from_the_alert_codes() {
         use crate::records::AlertKind;
-        let alerts = every!(AlertKind: StaleIntake, OldWork, Pause);
+        let alerts = every!(AlertKind: StaleIntake, OldWork, Pause, Budget);
         let calls = every!(CallKind: Tool, Question);
         for (index, call) in calls.iter().enumerate() {
             for other in &calls[index + 1..] {
