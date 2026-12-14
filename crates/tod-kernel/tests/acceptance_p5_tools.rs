@@ -3034,24 +3034,26 @@ fn grant_legs(label: &str) {
 }
 
 fn revalidation_legs(label: &str) {
-    let (world, lease, job, bytes) = logged(label);
-    let (gets, key) = (world.gets.clone(), Key::Task(lease.task));
-    world.store.after_get(key.clone(), move || {
-        gets.fail_next_get(key, PortErrorKind::Unavailable)
-    });
-    world.refused(KernelError::Unavailable, || {
-        world.kernel.job_log(&lease, job, 0, 8)
-    });
-    assert_eq!(
-        locked(&world.gets.fired).len(),
-        1,
-        "the task's second read failed"
-    );
-    assert_eq!(
-        world.sandbox.served(),
-        [bytes[..8].to_vec()],
-        "the sandbox served the bytes ahead of the failed read"
-    );
+    for max in [8, 0] {
+        let (world, lease, job, bytes) = logged(label);
+        let (gets, key) = (world.gets.clone(), Key::Task(lease.task));
+        world.store.after_get(key.clone(), move || {
+            gets.fail_next_get(key, PortErrorKind::Unavailable)
+        });
+        world.refused(KernelError::Unavailable, || {
+            world.kernel.job_log(&lease, job, 0, max)
+        });
+        assert_eq!(
+            locked(&world.gets.fired).len(),
+            1,
+            "max {max}: the task's second read failed"
+        );
+        assert_eq!(
+            world.sandbox.served(),
+            [bytes[..max].to_vec()],
+            "max {max}: the sandbox served the bytes ahead of the failed read"
+        );
+    }
 
     let (world, lease, job, bytes) = logged(label);
     let (moved, observer) = (Arc::new(Mutex::new(None)), world.rig.worker_store());
