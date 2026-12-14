@@ -1355,7 +1355,58 @@ mod tests {
                 words.into_iter().collect(),
                 "moved={moved}"
             );
+            world.push(0, arrival("k2"));
+            let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+                kernel.intake(&source(0), 1)
+            });
+            assert_eq!(taken.map(|taken| taken.stored.len()), Ok(1));
             assert_eq!(host.receipt(&mut slot), Ok(Did::Idle), "moved={moved}");
+            let again = slot.counters().get(witness::RECEIPT_AGAIN).copied();
+            assert_eq!(again, Some(1), "moved={moved}: once for each operation");
+            rig.engine.release();
+        }
+    }
+
+    /// Where the run enables `duplicate`, the run step makes a request again, with new bytes, for a row that
+    /// has an operation, once for each row: it is idle on a row with no operation and behind the repeat that
+    /// answered `Ok`. Where the run leaves the word out, the action is idle.
+    #[test]
+    fn a_request_is_made_again_once_for_a_row_that_has_an_operation() {
+        for enabled in [true, false] {
+            let mut rig = rig();
+            if enabled {
+                rig.shared.words.insert(Word::Duplicate);
+            }
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+            let expected = ExpectedWork::new(vec![planned]);
+            let mut run = Run::new(plan(expected.clone(), None), Sending::default());
+            assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+            let repeats = |slot: &SlotContext| {
+                let counted = slot.counters().get(witness::ROW_3_AGAIN).copied();
+                counted.unwrap_or(0)
+            };
+            assert_eq!(run.again(&mut slot), Ok(Did::Idle), "enabled={enabled}");
+            assert!(world.task_operations(task).is_empty(), "enabled={enabled}");
+            assert_eq!(ask(&mut run, &mut slot, None), Ok(Did::Acted));
+            let payload = |world: &World| world.task_operations(task)[0].payload_hash;
+            let first = payload(&world);
+            let did = run.again(&mut slot);
+            if !enabled {
+                assert_eq!(
+                    (did, repeats(&slot), payload(&world)),
+                    (Ok(Did::Idle), 0, first)
+                );
+                rig.engine.release();
+                continue;
+            }
+            assert_eq!((did, repeats(&slot)), (Ok(Did::Acted), 1));
+            let second = payload(&world);
+            assert_ne!(second, first, "new bytes");
+            assert_eq!(slot.take_changed(), [Word::Duplicate].into());
+            assert_eq!(run.again(&mut slot), Ok(Did::Idle), "once for each row");
+            assert_eq!((repeats(&slot), payload(&world)), (1, second));
             rig.engine.release();
         }
     }
