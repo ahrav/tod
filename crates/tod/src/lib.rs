@@ -1,10 +1,18 @@
+//! Tod's binary and library. `cli` parses the commands `tod status`, `pause`, `resume` and `cancel`, `operator`
+//! runs one over the ports it is given, and `render` turns the values into lines; these build without the store
+//! features. `stores` opens the SQLite record store and the local blob store of one root, and `footprint`
+//! measures the fixed event mix of `mix`; both need the two store features.
+//!
 //! Three bench targets report a budget estimate for their measure. `bytes_per_event` and `hot_bytes` report the
 //! storage footprint of the fixed event mix, and `recovery_throughput` the recovery driver's drain.
 
+pub mod cli;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod footprint;
 pub mod mix;
+pub mod operator;
 pub mod recovery;
+mod render;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod stores;
 
