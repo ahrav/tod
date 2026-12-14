@@ -25,10 +25,10 @@ use tod_core::ports::runner::{PeerMove, ScriptedPeer};
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
-    DeliveryKey, DestinationId, EffectKind, EventId, EventKind, InstructionVersion, Key,
-    ModelVersion, Operation, OperationId, OperationState, RunId, Scope, ScopeId, SourceCursor,
-    SourceId, Statement, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
-    encode,
+    DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus,
+    InstructionVersion, Key, ModelVersion, Operation, OperationId, OperationState, RunId, Scope,
+    ScopeId, SourceCursor, SourceId, Statement, Task, TaskId, TaskState, Timestamp, Trigger, Wait,
+    WaitState, WorkerId, encode,
 };
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{
@@ -636,6 +636,89 @@ impl World {
         let kinds = RecordKind::ALL.into_iter();
         let rows = kinds.flat_map(|kind| self.observer().scan(kind).expect("the observer's scan"));
         rows.map(|row| row.record().key()).collect()
+    }
+
+    /// `context_keys` starts with `Key::Task(task)`, then lists keys for the task's same-compartment operations,
+    /// same-compartment waits and `Pending` events, each kind in key order.
+    pub fn context_keys(&self, task: TaskId) -> Vec<Key> {
+        let home = self.task(task).compartment;
+        let part = |kind: RecordKind, of_task: &dyn Fn(&Record) -> bool| {
+            let rows = self.rows(kind).into_iter().filter(|row| of_task(row));
+            let mut keys: Vec<Key> = rows.map(|row| row.key()).collect();
+            keys.sort_unstable();
+            keys
+        };
+        let operations = part(
+            RecordKind::Operation,
+            &|row| matches!(row, Record::Operation(held) if held.task == task && held.compartment == home),
+        );
+        let waits = part(
+            RecordKind::Wait,
+            &|row| matches!(row, Record::Wait(held) if held.task == task && held.compartment == home),
+        );
+        let events = part(RecordKind::Event, &|row| {
+            matches!(row, Record::Event(held)
+                if held.task == Some(task) && held.status == EventStatus::Pending)
+        });
+        [vec![Key::Task(task)], operations, waits, events].concat()
+    }
+
+    pub fn handled_event(&self, task: TaskId) -> Key {
+        let row = self.task(task);
+        let at = Timestamp::from_millis(START);
+        let id = EventId::mint(at, 0x68_616e_646c).expect("a time inside the id range");
+        let key = DeliveryKey::new("handled").expect("a valid key");
+        let delivery = DeliveryId::new(self.source.clone(), key);
+        let kind = EventKind::new("build").expect("a valid kind");
+        let hash = ContentHash::of(b"handled");
+        let mut event = Event::new(id, delivery, kind, hash, row.scope, row.compartment, at);
+        event.task = Some(task);
+        event.status = EventStatus::Handled;
+        self.put(Record::Event(event));
+        Key::Event(id)
+    }
+
+    pub fn mix(&self, task: TaskId) -> (Vec<Key>, Vec<Key>) {
+        let row = self.task(task);
+        let at = Timestamp::from_millis(START);
+        let operation = |n: u32| {
+            let kind = EffectKind::new(&format!("mixed-{n}")).expect("a valid effect kind");
+            let id = OperationId::derive(row.compartment, task, row.serves, &kind, &tracker());
+            let hash = ContentHash::of(kind.as_str().as_bytes());
+            let (scope, home) = (row.scope, row.compartment);
+            let mut operation = Operation::new(id, task, hash, tracker(), scope, home, at);
+            operation.state = OperationState::Confirmed;
+            operation
+        };
+        let (first, second) = (operation(0), operation(1));
+        let (confirmed, mut failed) = if first.id < second.id {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        failed.state = OperationState::Failed;
+        let operations = vec![Key::Operation(confirmed.id), Key::Operation(failed.id)];
+        self.put(Record::Operation(confirmed));
+        self.put(Record::Operation(failed));
+        let states = [WaitState::Cancelled, WaitState::Open, WaitState::Cancelled];
+        let mut waits = Vec::new();
+        for (n, state) in states.into_iter().enumerate() {
+            let id = CorrelationId::mint(Timestamp::from_millis(2), n as u128);
+            let mut wait = Wait::new(
+                id.expect("a time inside the id range"),
+                task,
+                Trigger::CompletionEvent,
+                Timestamp::from_millis(START + 600_000),
+                CancelRule::WithTask,
+                row.scope,
+                row.compartment,
+                at,
+            );
+            wait.state = state;
+            waits.push(Key::Wait(wait.correlation_id));
+            self.put(Record::Wait(wait));
+        }
+        (operations, waits)
     }
 
     pub fn echoes(&self) -> Vec<(String, Vec<u8>, Vec<Vec<u8>>)> {
