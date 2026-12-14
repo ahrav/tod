@@ -398,7 +398,8 @@ mod mix {
         };
         use tod_core::records::{
             CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
-            EventKind, Key, ScopeId, SourceCursor, SourceId, SubjectId, TaskId, Timestamp,
+            EventKind, Key, ScopeId, SourceCursor, SourceId, SubjectId, TaskId, TextError,
+            Timestamp,
         };
         use tod_store_sqlite::{OpenError, Phase, SqliteStore};
 
@@ -470,9 +471,92 @@ mod mix {
             )
         }
 
+        const SAMPLES: usize = 8;
+
+        /// A store clock frozen at a value at or below `called` reads below `low`. The host clock must advance
+        /// from `called` to `low`; `before == called` and `low == high` are valid.
+        fn read_between(
+            mut before: Timestamp,
+            mut host: impl FnMut() -> Timestamp,
+            mut store: impl FnMut() -> Timestamp,
+        ) -> [Timestamp; 4] {
+            for _ in 0..SAMPLES {
+                let called = host();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let low = host();
+                let now = store();
+                let high = host();
+                if before <= called && called < low && low <= high {
+                    return [before, low, now, high];
+                }
+                before = host();
+            }
+            panic!("the host's clock stood still or stepped back in each of {SAMPLES} samples");
+        }
+
+        #[test]
+        fn a_host_clock_that_stands_or_steps_back_is_read_again() {
+            let at = Timestamp::from_millis;
+            let sample = |host: &[u64], store: &[u64]| {
+                let mut host = host.iter().copied().map(at);
+                let mut store = store.iter().copied().map(at);
+                let read = read_between(
+                    at(999),
+                    || host.next().expect("a host reading for each call"),
+                    || store.next().expect("a store reading for each sample"),
+                );
+                assert_eq!(
+                    (host.next(), store.next()),
+                    (None, None),
+                    "every scripted reading is taken"
+                );
+                read
+            };
+            assert_eq!(
+                sample(&[1000, 1001, 1003], &[1002]),
+                [999, 1001, 1002, 1003].map(at),
+                "readings that rise are returned as read"
+            );
+            assert_eq!(
+                sample(&[1000, 1001, 1003], &[1000]),
+                [999, 1001, 1000, 1003].map(at),
+                "a store reading below the interval is returned as read"
+            );
+            assert_eq!(
+                sample(&[1000, 1001, 1000, 1000, 1001, 1002, 1004], &[1002, 1003]),
+                [1000, 1002, 1003, 1004].map(at),
+                "a step back behind the store's reading"
+            );
+            assert_eq!(
+                sample(&[1000, 900, 901, 901, 902, 903, 905], &[900, 904]),
+                [901, 903, 904, 905].map(at),
+                "a step back in the wait"
+            );
+            assert_eq!(
+                sample(&[900, 901, 902, 902, 903, 904, 906], &[901, 905]),
+                [902, 904, 905, 906].map(at),
+                "a step back behind the reading ahead of the constructor"
+            );
+            assert_eq!(
+                sample(&[1000, 1000, 1000, 1000, 1001, 1002, 1002], &[1000, 1002]),
+                [1000, 1002, 1002, 1002].map(at),
+                "a host clock that stands still across the wait"
+            );
+        }
+
+        #[test]
+        #[should_panic(
+            expected = "the host's clock stood still or stepped back in each of 8 samples"
+        )]
+        fn a_host_clock_that_never_rises_ends_the_sampling() {
+            let at = Timestamp::from_millis;
+            read_between(at(1000), || at(1000), || at(1000));
+        }
+
         #[test]
         fn stores_create_and_open_both_and_refuse_one_of_two() {
             let case = scratch("stores");
+            let compartment = compartments()[0];
             let root = case.path().join("root");
             assert_eq!(
                 stores::open(&root).err(),
@@ -481,9 +565,14 @@ mod mix {
             assert!(!root.exists(), "open on an absent root creates nothing");
             let before = tod_store_sqlite::system_clock();
             let made = stores::create(&root).expect("both stores are made");
+            let [before, low, now, high] =
+                read_between(before, tod_store_sqlite::system_clock, || {
+                    made.records.now().expect("the clock reads")
+                });
+            assert!(now >= before, "create passes the system clock");
             assert!(
-                made.records.now().expect("the clock reads") >= before,
-                "create passes the system clock"
+                (low..=high).contains(&now),
+                "create passes the system clock, read after the call: {low:?} <= {now:?} <= {high:?}"
             );
             assert_eq!(made.blobs.durability(), Durability::Full);
             assert_eq!(fs::metadata(&root).expect("the root").mode() & 0o777, 0o700);
@@ -491,19 +580,61 @@ mod mix {
             assert!(root.join("records").join("store.db").is_file());
             assert!(root.join("blobs").join("LAYOUT").is_file());
             let opened = stores::open(&root).expect("both stores open again");
+            let [before, low, now, high] =
+                read_between(before, tod_store_sqlite::system_clock, || {
+                    opened.records.now().expect("the clock reads")
+                });
+            assert!(now >= before, "open passes the system clock");
             assert!(
-                opened.records.now().expect("the clock reads") >= before,
-                "open passes the system clock"
+                (low..=high).contains(&now),
+                "open passes the system clock, read after the call: {low:?} <= {now:?} <= {high:?}"
             );
             assert_eq!(opened.blobs.durability(), Durability::Full);
+            opened
+                .blobs
+                .put(compartment, b"a payload the refusal keeps")
+                .expect("a payload goes in");
             drop(opened);
+            let held = pair_bytes(&root);
+            let made = |name: &str| held.iter().any(|(held, _)| held == name);
+            assert!(
+                made("records/store.db") && made("blobs/LAYOUT") && held.len() >= 3,
+                "the pair holds the record store's file, the marker and a compartment's file: {:?} {:?}",
+                names(&root.join(RECORDS)),
+                names(&root.join(BLOBS))
+            );
             assert_eq!(
                 stores::create(&root).err(),
                 Some(Error::Records(OpenError::PathExists)),
                 "create refuses existing stores"
             );
-            case.remove_stores(&root, &[])
+            assert!(
+                pair_bytes(&root) == held,
+                "create's refusal keeps both stores' files and bytes: {:?} {:?}",
+                names(&root.join(RECORDS)),
+                names(&root.join(BLOBS))
+            );
+            assert_eq!(names(&root), [BLOBS, RECORDS], "the root's two names");
+            case.remove_stores(&root, &[compartment])
                 .expect("the stores are removed by name");
+
+            let root = case.path().join("bare");
+            drop(stores::create(&root).expect("both stores are made"));
+            drop(stores::open(&root).expect("both stores open again"));
+            let held = pair_bytes(&root);
+            assert_eq!(
+                stores::create(&root).err(),
+                Some(Error::Records(OpenError::PathExists)),
+                "create refuses existing stores that hold no payload"
+            );
+            assert!(
+                pair_bytes(&root) == held,
+                "create's refusal keeps the files and bytes of stores that hold no payload: {:?} {:?}",
+                names(&root.join(RECORDS)),
+                names(&root.join(BLOBS))
+            );
+            case.remove_stores(&root, &[])
+                .expect("the stores that hold no payload are removed by name");
 
             let pair = case.path().join("dotdot");
             private_dir(&pair);
@@ -586,47 +717,114 @@ mod mix {
             let root = case.path().join("records-only");
             private_dir(&root);
             drop(SqliteStore::create(&root.join("records"), clock()).expect("a record store"));
+            let held = file_bytes(&root.join(RECORDS));
+            assert!(
+                held.iter().any(|(name, _)| name == "store.db"),
+                "the lone record store holds its file"
+            );
             assert_eq!(stores::create(&root).err(), Some(Error::OneOfTwo));
+            assert!(
+                file_bytes(&root.join(RECORDS)) == held,
+                "create's refusal keeps the record store's files and bytes: {:?}",
+                names(&root.join(RECORDS))
+            );
             assert_eq!(stores::open(&root).err(), Some(Error::OneOfTwo));
+            assert!(
+                file_bytes(&root.join(RECORDS)) == held,
+                "open's refusal keeps the record store's files and bytes: {:?}",
+                names(&root.join(RECORDS))
+            );
             assert!(!root.join(BLOBS).exists(), "a refusal makes no blob store");
             case.remove_stores(&root, &[]).expect("the root is removed");
 
             let root = case.path().join("blobs-only");
             private_dir(&root);
-            drop(FsBlobStore::create(&root.join("blobs"), Durability::Full).expect("a blob store"));
-            let marker = store_bytes(&root).1;
-            assert_eq!(stores::create(&root).err(), Some(Error::OneOfTwo));
-            assert_eq!(stores::open(&root).err(), Some(Error::OneOfTwo));
+            let blobs =
+                FsBlobStore::create(&root.join(BLOBS), Durability::Full).expect("a blob store");
+            blobs
+                .put(compartment, b"a payload the refusals keep")
+                .expect("a payload goes in");
+            drop(blobs);
+            let held = file_bytes(&root.join(BLOBS));
             assert!(
-                !root.join(RECORDS).exists(),
-                "a refusal makes no record store"
+                held.iter().any(|(name, _)| name == "LAYOUT") && held.len() >= 2,
+                "the lone blob store holds its marker and a compartment's file: {held:?}"
             );
+            let kept = |call: &str| {
+                assert!(
+                    file_bytes(&root.join(BLOBS)) == held,
+                    "{call}: the refusal keeps the blob store's files and bytes: {:?}",
+                    names(&root.join(BLOBS))
+                );
+                assert!(
+                    !root.join(RECORDS).exists(),
+                    "{call}: the refusal makes no record store"
+                );
+            };
+            assert_eq!(stores::create(&root).err(), Some(Error::OneOfTwo));
+            kept("create");
+            assert_eq!(stores::open(&root).err(), Some(Error::OneOfTwo));
+            kept("open");
             assert_eq!(
                 footprint::footprint(&root, 30).err(),
                 Some(FootprintError::Dir(ErrorKind::AlreadyExists)),
                 "the footprint refuses a root that holds a store"
             );
-            assert!(
-                !root.join(RECORDS).exists(),
-                "the footprint's refusal makes no record store"
-            );
-            assert_eq!(
-                store_bytes(&root).1,
-                marker,
-                "the blob store stays as it was"
-            );
+            kept("the footprint");
             assert_eq!(stores::open(&root).err(), Some(Error::OneOfTwo));
-            case.remove_stores(&root, &[]).expect("the root is removed");
+            kept("the last open");
+            case.remove_stores(&root, &[compartment])
+                .expect("the root is removed");
 
             let root = case.path().join("nosync");
             private_dir(&root);
             drop(SqliteStore::create(&root.join(RECORDS), clock()).expect("a record store"));
-            drop(FsBlobStore::create(&root.join(BLOBS), Durability::NoSync).expect("a blob store"));
+            let blobs =
+                FsBlobStore::create(&root.join(BLOBS), Durability::NoSync).expect("a blob store");
+            blobs
+                .put(compartment, b"a payload the refusal keeps")
+                .expect("a payload goes in");
+            drop(blobs);
+            let held = pair_bytes(&root);
+            let made = |name: &str| held.iter().any(|(held, _)| held == name);
+            assert!(
+                made("records/store.db") && made("blobs/LAYOUT") && held.len() >= 3,
+                "the pair holds the record store's file, the marker and a compartment's file: {:?} {:?}",
+                names(&root.join(RECORDS)),
+                names(&root.join(BLOBS))
+            );
             assert_eq!(
                 stores::open(&root).err(),
                 Some(Error::NotFull(Durability::NoSync))
             );
-            case.remove_stores(&root, &[]).expect("the root is removed");
+            assert!(
+                pair_bytes(&root) == held,
+                "open's refusal keeps both stores' files and bytes: {:?} {:?}",
+                names(&root.join(RECORDS)),
+                names(&root.join(BLOBS))
+            );
+            assert_eq!(names(&root), [BLOBS, RECORDS], "the root's two names");
+            case.remove_stores(&root, &[compartment])
+                .expect("the root is removed");
+
+            let root = case.path().join("nosync-bare");
+            private_dir(&root);
+            drop(SqliteStore::create(&root.join(RECORDS), clock()).expect("a record store"));
+            drop(FsBlobStore::create(&root.join(BLOBS), Durability::NoSync).expect("a blob store"));
+            let held = pair_bytes(&root);
+            assert_eq!(
+                stores::open(&root).err(),
+                Some(Error::NotFull(Durability::NoSync)),
+                "open refuses a blob store of another durability that holds no payload"
+            );
+            assert!(
+                pair_bytes(&root) == held,
+                "open's refusal keeps the files and bytes of stores that hold no payload: {:?} {:?}",
+                names(&root.join(RECORDS)),
+                names(&root.join(BLOBS))
+            );
+            case.remove_stores(&root, &[])
+                .expect("the root that holds no payload is removed");
             close(case);
         }
 
@@ -870,8 +1068,13 @@ mod mix {
             let open = case.path().join("open-root-tod-marker");
             private_dir(&open);
             fs::set_permissions(&open, Permissions::from_mode(0o770)).expect("the mode is set");
-            let refused =
-                footprint::run("hot_bytes", &open, short).expect_err("a group-writable root");
+            let mut held = Vec::new();
+            let refused = footprint::run("hot_bytes", &open, |dir| {
+                let taken = short(dir);
+                held = pair_bytes(dir);
+                taken
+            })
+            .expect_err("a group-writable root");
             let left = names(&open);
             assert_eq!(left.len(), 1, "the run leaves its directory: {left:?}");
             let prefix = format!("hot_bytes-0-{}-", std::process::id());
@@ -886,26 +1089,42 @@ mod mix {
                 "the line names no path: {refused}"
             );
             let run = open.join(&left[0]);
+            let made = |name: &str| held.iter().any(|(held, _)| held == name);
             assert!(
-                run.join(RECORDS).join("store.db").is_file(),
-                "the store stays"
+                made("records/store.db") && made("blobs/LAYOUT") && held.len() >= 6,
+                "the take-in made both stores and the compartments' files: {held:?}"
             );
-            assert!(run.join(BLOBS).join("LAYOUT").is_file(), "the marker stays");
+            assert!(
+                pair_bytes(&run) == held,
+                "the refused removal keeps every file of the stores and every byte"
+            );
+            assert_eq!(
+                case.remove_stores(&run, &compartments),
+                Err(Unremoved(Place::Above, ErrorKind::PermissionDenied)),
+                "a directory between the run's directory and the one given takes a label of its own"
+            );
+            assert!(
+                pair_bytes(&run) == held,
+                "the refused removal keeps every file"
+            );
             fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
             let blocked = file_of(&run, compartments[2]).with_extension("db-wal");
             private_dir(&blocked);
+            let unlinked = fs::remove_file(&blocked).expect_err("an unlink refuses a directory");
             assert_eq!(
                 case.remove_stores(&run, &compartments),
-                Err(Unremoved(Place::Compartment(2), ErrorKind::IsADirectory)),
+                Err(Unremoved(Place::Compartment(2), unlinked.kind())),
                 "a compartment's file is named by its index"
             );
             case.remove(&[], &[blocked])
                 .expect("the planted directory is removed");
             case.remove_stores(&run, &compartments)
                 .expect("the run's stores are removed by name");
+            let full =
+                fs::remove_dir(case.path()).expect_err("the case's directory holds the root");
             assert_eq!(
                 case.remove(&[], &[case.path().to_path_buf()]),
-                Err(Unremoved(Place::Run, ErrorKind::DirectoryNotEmpty)),
+                Err(Unremoved(Place::Run, full.kind())),
                 "the run's directory holds the root of the run"
             );
             let planted = open.join("planted");
@@ -913,8 +1132,8 @@ mod mix {
             fs::set_permissions(&open, Permissions::from_mode(0o770)).expect("the mode is set");
             assert_eq!(
                 case.remove(std::slice::from_ref(&planted), &[]),
-                Err(Unremoved(Place::Named(0), ErrorKind::PermissionDenied)),
-                "a directory between a name and the run's directory takes that name's label"
+                Err(Unremoved(Place::Above, ErrorKind::PermissionDenied)),
+                "a directory between a name and the run's directory takes a label of its own"
             );
             fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
             assert_eq!(fs::read(&planted).ok(), Some(b"kept".to_vec()));
@@ -923,11 +1142,20 @@ mod mix {
             close(case);
         }
 
+        fn file_bytes(dir: &Path) -> Vec<(String, Vec<u8>)> {
+            names(dir)
+                .into_iter()
+                .map(|name| {
+                    let bytes = fs::read(dir.join(&name)).expect("a store file reads");
+                    (name, bytes)
+                })
+                .collect()
+        }
+
         fn pair_bytes(root: &Path) -> Vec<(String, Vec<u8>)> {
             let mut held = Vec::new();
             for store in [RECORDS, BLOBS] {
-                for name in names(&root.join(store)) {
-                    let bytes = fs::read(root.join(store).join(&name)).expect("a store file reads");
+                for (name, bytes) in file_bytes(&root.join(store)) {
                     held.push((format!("{store}/{name}"), bytes));
                 }
             }
@@ -985,6 +1213,106 @@ mod mix {
         }
 
         #[test]
+        fn a_run_keeps_every_byte_beneath_a_blob_root_its_create_cannot_list() {
+            let compartment = compartments()[0];
+            let case = scratch("bench-unlisted");
+            let (mut run, mut records, mut planted) = (PathBuf::new(), Vec::new(), Vec::new());
+            let (mut listed, mut refused) = (Ok(()), None);
+            let line = footprint::run("hot_bytes", case.path(), |dir| {
+                run = dir.to_path_buf();
+                drop(
+                    SqliteStore::create(&dir.join(RECORDS), clock())
+                        .expect("the run's record store"),
+                );
+                records = file_bytes(&dir.join(RECORDS));
+                let blobs = dir.join(BLOBS);
+                private_dir(&blobs);
+                plant(&blobs.join("LAYOUT"), b"a marker this run never wrote");
+                plant(
+                    &file_of(dir, compartment),
+                    b"a compartment's file this run never made",
+                );
+                planted = file_bytes(&blobs);
+                fs::set_permissions(&blobs, Permissions::from_mode(0o300))
+                    .expect("the mode is set");
+                listed = fs::read_dir(&blobs).map(drop);
+                let taken = FsBlobStore::create(&blobs, Durability::NoSync)
+                    .map(|_| Footprint::default())
+                    .map_err(FootprintError::Blobs);
+                refused = taken.clone().err();
+                taken
+            })
+            .expect_err("the create refuses the planted directory");
+            let blobs = run.join(BLOBS);
+            let mode = fs::symlink_metadata(&blobs).map(|found| found.mode() & 0o7777);
+            let restored = fs::set_permissions(&blobs, Permissions::from_mode(0o700));
+            let (refusal, stops) = match &listed {
+                Err(unlisted) => (
+                    tod_blob_fs::OpenError::Failed {
+                        step: "read the root",
+                        class: tod_blob_fs::ErrorClass::Io,
+                        code: unlisted.raw_os_error().unwrap_or(0),
+                    },
+                    "the create stops at its read of the root",
+                ),
+                Ok(()) => {
+                    println!(
+                        "this process lists a directory of mode 0300, so the create answers \
+                         PathExists"
+                    );
+                    (
+                        tod_blob_fs::OpenError::PathExists,
+                        "the create refuses a root it lists and finds holding files",
+                    )
+                }
+            };
+            let refusal = FootprintError::Blobs(refusal);
+            assert_eq!(refused.as_ref(), Some(&refusal), "{stops}");
+            assert_eq!(
+                line,
+                format!("the bench failed to take the mix in: {refusal:?}")
+            );
+            assert_eq!(planted.len(), 2, "the step planted two files: {planted:?}");
+            for (name, bytes) in &planted {
+                assert_eq!(
+                    fs::read(blobs.join(name)).ok().as_ref(),
+                    Some(bytes),
+                    "{name}: a planted file stands with its bytes"
+                );
+            }
+            let left = names(case.path());
+            assert_eq!(left.len(), 1, "the run's directory stands: {left:?}");
+            assert_eq!(case.path().join(&left[0]), run, "at the name the run made");
+            assert_eq!(
+                mode.ok(),
+                Some(0o300),
+                "the planted directory keeps its mode"
+            );
+            restored.expect("the planted directory takes mode 0700");
+            assert_eq!(names(&run), [BLOBS, RECORDS], "the run's directory");
+            assert!(
+                file_bytes(&blobs) == planted,
+                "the planted directory holds its two files alone: {:?}",
+                names(&blobs)
+            );
+            assert!(
+                records
+                    .iter()
+                    .any(|(name, _)| name == tod_store_sqlite::FILE_NAME),
+                "the step made the record store's file: {:?}",
+                names(&run.join(RECORDS))
+            );
+            assert!(
+                file_bytes(&run.join(RECORDS)) == records,
+                "the record store keeps its files and bytes: {:?}",
+                names(&run.join(RECORDS))
+            );
+            case.remove_stores(&run, &[compartment])
+                .expect("the planted names and the record store are removed by name");
+            close(case);
+        }
+
+        #[test]
         fn a_run_removes_its_stores_behind_a_failed_take_in() {
             let compartments = compartments();
             let case = scratch("bench-failed");
@@ -1008,6 +1336,108 @@ mod mix {
                 names(case.path()).is_empty(),
                 "the run removed its directory"
             );
+            close(case);
+        }
+
+        #[test]
+        fn a_run_keeps_the_stores_behind_another_error_of_a_create() {
+            let compartments = compartments();
+            let case = scratch("bench-adapter");
+            for refusal in [
+                FootprintError::Records(OpenError::NotRegularFile),
+                FootprintError::Blobs(tod_blob_fs::OpenError::NotDirectory),
+            ] {
+                let mut held = Vec::new();
+                let line = footprint::run("hot_bytes", case.path(), |dir| {
+                    footprint::footprint(dir, 30).expect("the mix's first chunk goes in");
+                    held = pair_bytes(dir);
+                    Err(refusal.clone())
+                })
+                .expect_err("the take-in fails");
+                let made = |name: &str| held.iter().any(|(held, _)| held == name);
+                assert!(
+                    made("records/store.db") && made("blobs/LAYOUT") && held.len() >= 6,
+                    "{refusal:?}: the step made both stores and the compartments' files"
+                );
+                assert_eq!(
+                    line,
+                    format!("the bench failed to take the mix in: {refusal:?}")
+                );
+                let left = names(case.path());
+                assert_eq!(
+                    left.len(),
+                    1,
+                    "{refusal:?}: the run's directory stands: {left:?}"
+                );
+                let run = case.path().join(&left[0]);
+                assert!(
+                    pair_bytes(&run) == held,
+                    "{refusal:?}: the stores keep every file and every byte"
+                );
+                case.remove_stores(&run, &compartments)
+                    .expect("the kept stores are removed by name");
+            }
+            close(case);
+        }
+
+        #[test]
+        fn a_run_removes_its_stores_behind_each_error_past_the_creates() {
+            let compartments = compartments();
+            let case = scratch("bench-past");
+            for refusal in [
+                FootprintError::Text(TextError::Empty),
+                FootprintError::Put(planted()),
+                FootprintError::Clock(planted()),
+                FootprintError::Commit(CommitError::Invalid),
+                FootprintError::LogRemains,
+                FootprintError::Unexpected,
+                FootprintError::Walk(ErrorKind::PermissionDenied),
+            ] {
+                let mut made = false;
+                let line = footprint::run("hot_bytes", case.path(), |dir| {
+                    footprint::footprint(dir, 30).expect("the mix's first chunk goes in");
+                    made = dir
+                        .join(RECORDS)
+                        .join(tod_store_sqlite::FILE_NAME)
+                        .is_file()
+                        && compartments.iter().all(|at| file_of(dir, *at).is_file());
+                    Err(refusal.clone())
+                })
+                .expect_err("the take-in fails");
+                assert!(made, "{refusal:?}: the take-in made the run's stores");
+                assert_eq!(
+                    line,
+                    format!("the bench failed to take the mix in: {refusal:?}")
+                );
+                assert!(
+                    names(case.path()).is_empty(),
+                    "{refusal:?}: the run removed its stores and its directory"
+                );
+            }
+            close(case);
+        }
+
+        #[test]
+        fn a_run_returns_the_line_of_a_whole_footprint() {
+            let whole = Footprint {
+                events: mix::EVENTS,
+                writes: u64::from(mix::DISTINCT),
+                distinct_bytes: mix::DISTINCT_BYTES,
+                bytes: mix::DISTINCT_BYTES + 4096,
+            };
+            let case = scratch("bench-whole");
+            for measure in tod::MEASURED {
+                let line = tod::measured_line(measure, &whole).expect("a whole footprint's line");
+                assert_eq!(
+                    footprint::run(measure, case.path(), |_| Ok(whole)),
+                    Ok(line),
+                    "{measure}"
+                );
+                assert!(
+                    names(case.path()).is_empty(),
+                    "{measure}: the run removed its directory"
+                );
+            }
             close(case);
         }
 
@@ -1075,6 +1505,264 @@ mod mix {
             close(case);
         }
 
+        fn run_under_a_private_root(case: &Scratch) -> (PathBuf, Scratch, Vec<(String, Vec<u8>)>) {
+            let above = case.path().join("above");
+            private_dir(&above);
+            private_dir(&above.join("root"));
+            let run = Scratch::new(&above.join("root"), "run")
+                .expect("a run's directory under the private root");
+            footprint::footprint(run.path(), 30).expect("one chunk goes in");
+            let held = pair_bytes(run.path());
+            assert!(
+                held.len() >= 6,
+                "both stores and the compartments' files: {held:?}"
+            );
+            (above, run, held)
+        }
+
+        #[test]
+        fn a_removal_fails_where_the_scratch_root_is_absent() {
+            let compartments = compartments();
+            let case = scratch("absent-root");
+            let (above, run, held) = run_under_a_private_root(&case);
+            let (root, moved) = (above.join("root"), case.path().join("moved"));
+            let name = run.path().file_name().expect("the run's name");
+            for (from, at) in [(&above, moved.join("root")), (&root, moved.clone())] {
+                fs::rename(from, &moved).expect("the directory is renamed");
+                assert_eq!(
+                    run.remove_stores(run.path(), &compartments),
+                    Err(Unremoved(Place::Root, ErrorKind::NotFound)),
+                    "{from:?}"
+                );
+                assert!(
+                    pair_bytes(&at.join(name)) == held,
+                    "{from:?}: every file of the run stands at the moved place with its bytes"
+                );
+                fs::rename(&moved, from).expect("the directory is renamed back");
+            }
+            run.remove_stores(run.path(), &compartments)
+                .expect("beneath the root in its place the removal runs");
+            assert!(names(&root).is_empty(), "the run's directory is gone");
+
+            let (mut left, mut held) = (PathBuf::new(), Vec::new());
+            let line = footprint::run("hot_bytes", &root, |dir| {
+                let taken = short(dir);
+                held = pair_bytes(dir);
+                left = moved
+                    .join("root")
+                    .join(dir.file_name().expect("the run's name"));
+                fs::rename(&above, &moved).expect("the directory above the root is renamed");
+                taken
+            })
+            .expect_err("a scratch root that is absent at the removal");
+            assert_eq!(
+                line,
+                "the bench failed to remove the run's directory after the run: \
+                 Unremoved(Root, NotFound)"
+            );
+            assert!(
+                held.len() >= 6 && pair_bytes(&left) == held,
+                "every file of the bench's run stands at the moved place with its bytes"
+            );
+            fs::rename(&moved, &above).expect("the directory is renamed back");
+            let left = root.join(left.file_name().expect("the run's name"));
+            case.remove_stores(&left, &compartments)
+                .expect("the bench's run is removed by name");
+            case.remove(&[], &[root, above])
+                .expect("the two directories are removed");
+            close(case);
+        }
+
+        #[test]
+        fn a_removal_fails_where_the_runs_directory_is_absent() {
+            let compartments = compartments();
+            let case = scratch("absent-run");
+            let (above, run, held) = run_under_a_private_root(&case);
+            let (root, moved) = (above.join("root"), case.path().join("moved"));
+            let absent = Err(Unremoved(Place::Run, ErrorKind::NotFound));
+            fs::rename(run.path(), &moved).expect("the run's directory is renamed");
+            assert_eq!(
+                run.remove_stores(run.path(), &compartments),
+                absent,
+                "the stores and the run's directory"
+            );
+            assert_eq!(
+                run.remove(&[], &[run.path().to_path_buf()]),
+                absent,
+                "the run's directory alone, as behind a failed create"
+            );
+            assert!(
+                pair_bytes(&moved) == held,
+                "every file of the run stands at the moved place with its bytes"
+            );
+            fs::rename(&moved, run.path()).expect("the directory is renamed back");
+            run.remove_stores(run.path(), &compartments)
+                .expect("in its place the run is removed");
+            assert!(names(&root).is_empty(), "the run's directory is gone");
+
+            let mut held = Vec::new();
+            let line = footprint::run("hot_bytes", &root, |dir| {
+                let taken = short(dir);
+                held = pair_bytes(dir);
+                fs::rename(dir, &moved).expect("the run's directory is renamed");
+                taken
+            })
+            .expect_err("a run's directory that is absent at the removal");
+            assert_eq!(
+                line,
+                "the bench failed to remove the run's directory after the run: \
+                 Unremoved(Run, NotFound)"
+            );
+            assert!(
+                held.len() >= 6 && pair_bytes(&moved) == held,
+                "every file of the bench's run stands at the moved place with its bytes"
+            );
+            case.remove_stores(&moved, &compartments)
+                .expect("the bench's run is removed by name");
+            case.remove(&[], &[root, above])
+                .expect("the two directories are removed");
+            close(case);
+        }
+
+        #[test]
+        fn a_file_in_the_chain_takes_the_label_of_its_place() {
+            let compartments = compartments();
+            let case = scratch("file-in-chain");
+            let (above, run, held) = run_under_a_private_root(&case);
+            let (root, moved) = (above.join("root"), case.path().join("moved"));
+            let name = run.path().file_name().expect("the run's name");
+            let beside = run.path().join("beside");
+            let file = Unremoved(Place::Root, ErrorKind::NotADirectory);
+            for (from, at) in [(&above, moved.join("root")), (&root, moved.clone())] {
+                fs::rename(from, &moved).expect("the directory is renamed");
+                plant(from, b"a file");
+                assert_eq!(
+                    run.remove_stores(run.path(), &compartments),
+                    Err(file.clone()),
+                    "{from:?}: a file at the scratch root's place or above it"
+                );
+                assert_eq!(
+                    run.remove(std::slice::from_ref(&beside), &[]),
+                    Err(file.clone()),
+                    "{from:?}: the same label for a name `remove` takes"
+                );
+                assert_eq!(
+                    case.remove_stores(run.path(), &compartments),
+                    Err(Unremoved(Place::Above, ErrorKind::NotADirectory)),
+                    "{from:?}: a file between the run's directory and the one given"
+                );
+                assert!(
+                    pair_bytes(&at.join(name)) == held,
+                    "{from:?}: every file of the run stands at the moved place with its bytes"
+                );
+                assert_eq!(fs::read(from).ok(), Some(b"a file".to_vec()), "{from:?}");
+                case.remove(std::slice::from_ref(from), &[])
+                    .expect("the planted file is removed");
+                fs::rename(&moved, from).expect("the directory is renamed back");
+            }
+            run.remove_stores(run.path(), &compartments)
+                .expect("beneath the directories in their place the removal runs");
+            case.remove(&[], &[root, above])
+                .expect("the two directories are removed");
+            close(case);
+        }
+
+        #[test]
+        fn stores_renamed_out_of_the_runs_directory_read_as_removed() {
+            let compartments = compartments();
+            let case = scratch("moved-stores");
+            let (above, run, held) = run_under_a_private_root(&case);
+            let moved = case.path().join("moved");
+            private_dir(&moved);
+            for store in [RECORDS, BLOBS] {
+                fs::rename(run.path().join(store), moved.join(store))
+                    .expect("the store is renamed out of the run's directory");
+            }
+            assert_eq!(
+                run.remove_stores(run.path(), &compartments),
+                Ok(()),
+                "each name the removal takes is absent beneath the run's directory"
+            );
+            assert!(!run.path().exists(), "the run's directory is gone");
+            assert!(
+                pair_bytes(&moved) == held,
+                "every file of both stores stands at the moved names with its bytes"
+            );
+            case.remove_stores(&moved, &compartments)
+                .expect("the moved stores are removed by name");
+            case.remove(&[], &[above.join("root"), above])
+                .expect("the two directories are removed");
+            close(case);
+        }
+
+        #[test]
+        fn a_removal_beneath_a_directory_another_account_can_change_removes_nothing() {
+            let compartments = compartments();
+            let case = scratch("open-above");
+            let (above, run, held) = run_under_a_private_root(&case);
+            for mode in [0o770, 0o707] {
+                fs::set_permissions(&above, Permissions::from_mode(mode)).expect("the mode is set");
+                assert_eq!(
+                    run.remove_stores(run.path(), &compartments),
+                    Err(Unremoved(Place::Root, ErrorKind::PermissionDenied)),
+                    "{mode:o}"
+                );
+                assert!(
+                    run.path().is_dir() && pair_bytes(run.path()) == held,
+                    "{mode:o}: the run's directory stands with every file and every byte"
+                );
+            }
+            fs::set_permissions(&above, Permissions::from_mode(0o700)).expect("the mode is set");
+
+            let link = case.path().join("link");
+            symlink(&above, &link).expect("a link to the directory above the root");
+            let linked = Scratch::new(&link.join("root"), "linked")
+                .expect("a run's directory under the root spelled through the link");
+            let file = linked.path().join("file");
+            plant(&file, b"kept");
+            assert_eq!(
+                linked.remove(std::slice::from_ref(&file), &[linked.path().to_path_buf()]),
+                Err(Unremoved(Place::Root, ErrorKind::NotADirectory)),
+                "a link above the root"
+            );
+            let real = above
+                .join("root")
+                .join(linked.path().file_name().expect("the run's name"));
+            assert_eq!(fs::read(real.join("file")).ok(), Some(b"kept".to_vec()));
+
+            run.remove_stores(run.path(), &compartments)
+                .expect("beneath a private directory the removal runs");
+            case.remove(
+                &[link, real.join("file")],
+                &[real, above.join("root"), above],
+            )
+            .expect("the link, the file and the three directories are removed");
+            close(case);
+        }
+
+        #[test]
+        fn a_removal_beneath_a_sticky_directory_runs() {
+            let compartments = compartments();
+            let case = scratch("sticky-above");
+            let (above, run, _) = run_under_a_private_root(&case);
+            fs::set_permissions(&above, Permissions::from_mode(0o1777)).expect("the mode is set");
+            assert_eq!(
+                fs::metadata(&above).expect("the directory").mode() & 0o7777,
+                0o1777,
+                "the directory above the root holds the sticky bit"
+            );
+            run.remove_stores(run.path(), &compartments)
+                .expect("beneath a sticky directory the removal runs");
+            assert!(
+                names(&above.join("root")).is_empty(),
+                "the run's directory is gone"
+            );
+            fs::set_permissions(&above, Permissions::from_mode(0o700)).expect("the mode is set");
+            case.remove(&[], &[above.join("root"), above])
+                .expect("the two directories are removed");
+            close(case);
+        }
+
         const MASKED: &str = "mix-umask-child";
 
         #[test]
@@ -1119,6 +1807,33 @@ mod mix {
         }
 
         const CHILD: &str = "mix-bench-child=";
+        const MARK: &str = "mix-bench-child-mark\n";
+
+        // Each module includes one budget bench's source, and its `env!` shadows the built-in macro, so the
+        // included `main` reads the module's name as `CARGO_CRATE_NAME`.
+        macro_rules! budget_mains {
+            ($($name:ident),*) => {
+                $(mod $name {
+                    macro_rules! env {
+                        ("CARGO_CRATE_NAME") => {
+                            stringify!($name)
+                        };
+                    }
+                    include!(concat!("../benches/", stringify!($name), ".rs"));
+                    pub(super) fn run() {
+                        main();
+                    }
+                })*
+                const BUDGET_MAINS: [(&str, fn()); 4] = [$((stringify!($name), $name::run)),*];
+            };
+        }
+
+        budget_mains!(
+            burst_intake,
+            recovery_throughput,
+            oldest_pending_age,
+            cost_per_accepted_report
+        );
 
         fn child(name: &str) -> std::process::Output {
             const CASE: &str =
@@ -1130,6 +1845,19 @@ mod mix {
                 .expect("the child runs")
         }
 
+        fn mark() {
+            print!("{MARK}");
+            eprint!("{MARK}");
+        }
+
+        fn between(stream: &[u8]) -> String {
+            let text = String::from_utf8_lossy(stream);
+            let parts: Vec<&str> = text.split(MARK).collect();
+            assert_eq!(parts.len(), 3, "the child wrote its two marks: {text:?}");
+            assert_eq!(parts[2], "", "nothing follows the second mark: {text:?}");
+            parts[1].to_owned()
+        }
+
         #[test]
         fn a_failed_bench_writes_one_line_to_standard_error_alone() {
             let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mix-bench-child-absent");
@@ -1137,12 +1865,17 @@ mod mix {
             if let Some(name) =
                 std::env::args().find_map(|arg| arg.strip_prefix(CHILD).map(str::to_owned))
             {
-                if tod::BUDGETS.iter().any(|(budget, _)| *budget == name) {
-                    tod::print_budget_line(&name);
-                    std::process::exit(0);
-                }
-                let failed = footprint::bench(&name, &scratch) == ExitCode::FAILURE;
-                std::process::exit(if failed { 7 } else { 0 });
+                mark();
+                let code = match BUDGET_MAINS.iter().find(|(budget, _)| *budget == name) {
+                    Some((_, main)) => {
+                        main();
+                        0
+                    }
+                    None if footprint::bench(&name, &scratch) == ExitCode::FAILURE => 7,
+                    None => 0,
+                };
+                mark();
+                std::process::exit(code);
             }
             let child = child("not_a_measure");
             let out = String::from_utf8_lossy(&child.stdout);
@@ -1160,17 +1893,66 @@ mod mix {
                 lines,
                 ["the bench failed to make the run's directory: NotFound"]
             );
+            assert_eq!(
+                between(&child.stdout),
+                "",
+                "a failed bench writes nothing to standard output"
+            );
+            assert_eq!(
+                between(&child.stderr),
+                "the bench failed to make the run's directory: NotFound\n",
+                "a failed bench writes its one line to standard error and nothing else"
+            );
         }
 
         #[test]
         fn a_budget_bench_prints_its_one_line() {
-            for (name, _) in tod::BUDGETS {
+            let lines = [
+                (
+                    "burst_intake",
+                    r#"tod-measure {"measure": "burst_intake", "value": 32}"#,
+                ),
+                (
+                    "recovery_throughput",
+                    r#"tod-measure {"measure": "recovery_throughput", "value": 32}"#,
+                ),
+                (
+                    "oldest_pending_age",
+                    r#"tod-measure {"measure": "oldest_pending_age", "value": 60}"#,
+                ),
+                (
+                    "cost_per_accepted_report",
+                    r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
+                ),
+            ];
+            let budgets = tod::BUDGETS.map(|(name, _)| name);
+            assert_eq!(
+                lines.map(|(name, _)| name),
+                budgets,
+                "the case holds a line for each row of the budget table"
+            );
+            assert_eq!(
+                BUDGET_MAINS.map(|(name, _)| name),
+                budgets,
+                "the child holds the main of each budget bench"
+            );
+            for (name, literal) in lines {
                 let child = child(name);
                 let out = String::from_utf8_lossy(&child.stdout);
                 assert_eq!(child.status.code(), Some(0), "{name}: {out}");
                 let line = tod::budget_line(name).expect("a row of the budget table");
                 assert_eq!(out.matches("tod-measure").count(), 1, "{name}: {out}");
                 assert!(out.contains(&format!("{line}\n")), "{name}: {out}");
+                assert_eq!(
+                    between(&child.stdout),
+                    format!("{literal}\n"),
+                    "{name}: the bench's main writes its line to standard output and nothing else"
+                );
+                assert_eq!(
+                    between(&child.stderr),
+                    "",
+                    "{name}: the bench's main writes nothing to standard error"
+                );
             }
         }
 
