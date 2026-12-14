@@ -221,6 +221,7 @@ fn classify(waited: ExitStatus) -> Status {
 pub(crate) fn status(child: &mut Child) -> io::Result<Status> {
     #[cfg(test)]
     if STOP_READ.with(std::cell::Cell::get) {
+        child.wait()?;
         return Ok(Status::Stopped);
     }
     let waited = match status::read(child.id()) {
@@ -238,8 +239,6 @@ pub(crate) fn status(child: &mut Child) -> io::Result<Status> {
 
 #[cfg(test)]
 thread_local! {
-    /// Tests set `STOP_READ` to simulate `Status::Stopped` on the calling thread while preserving the child's wait
-    /// status.
     pub(crate) static STOP_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Reaper-refusal tests use `STARTS` to verify that refusal precedes any launch attempt on the calling thread.
     pub(crate) static STARTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };

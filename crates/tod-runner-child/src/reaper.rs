@@ -211,6 +211,7 @@ mod tests {
             late.kill,
             "a run that sent no kill hands its child over with the kill owed"
         );
+        let pid = late.child.id();
         assert!(
             late.settle(Ok(Status::Stopped)),
             "a stop status takes the entry out of the reaper"
@@ -236,6 +237,7 @@ mod tests {
             Some(9),
             "the child ran on unkilled until the case's kill"
         );
+        assert!(roles::gone(pid), "the case collected the child");
     }
 
     #[test]
@@ -281,6 +283,7 @@ mod tests {
                 "a later {call} reads the final result of the stop status: {read:?}"
             );
         }
+        let pid = late.child.id();
         let (status, late) = roles::guarded("the collection", move || {
             let status = late
                 .child
@@ -288,6 +291,7 @@ mod tests {
                 .expect("the case collects the killed child");
             (status, late)
         });
+        assert!(roles::gone(pid), "the case collected the killed child");
         assert_eq!(
             status.signal(),
             Some(9),

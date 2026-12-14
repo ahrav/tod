@@ -751,12 +751,6 @@ mod tests {
             let pid = run.pid().expect("the run holds its child");
             run.close(RunEnd::Stopped);
             run.preset(sent, sent);
-            let mut paces = 0;
-            while !roles::exited(pid) {
-                paces += 1;
-                assert!(paces < BOUND, "the shell exits at its input's end");
-                thread::sleep(PACE);
-            }
             let ended = {
                 let run = Arc::clone(&run);
                 roles::guarded("the attempt", move || {
@@ -790,6 +784,10 @@ mod tests {
                 counts(&run),
                 (sent + 1, sent),
                 "the later calls make no attempt and count no kill"
+            );
+            assert!(
+                roles::gone(pid),
+                "the stop read collected the shell at its exit, so the pass of {sent} kills leaves no process under its id"
             );
         }
     }
