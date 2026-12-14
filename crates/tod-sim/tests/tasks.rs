@@ -276,11 +276,14 @@ mod plan {
             let case = case.unwrap_or_else(|| panic!("{name} is registered"));
             assert_eq!(shape.profile.episodes, episodes, "{name}");
             assert_eq!(shape.profile.drawn_crashes, crashes, "{name}");
+            let (mut slot_counts, mut task_counts) = (BTreeSet::new(), BTreeSet::new());
             for seed in 0..64 {
                 let at = format!("{name} seed {seed}");
                 let report = (case.run)(seed, Oracle::Off);
                 let plan = TaskPlan::new(&shape, name, seed);
                 assert!((slots.0..=slots.1).contains(&plan.slots), "{at}");
+                slot_counts.insert(plan.slots);
+                task_counts.insert(plan.tasks.len());
                 let records = report.trace.records();
                 let used: BTreeSet<u16> = records.iter().map(|d| d.slot).collect();
                 let used: Vec<usize> = used
@@ -343,6 +346,8 @@ mod plan {
                 let cancelled = plan.tasks.iter().filter(|task| task.cancelled).count();
                 assert_eq!(cancelled, cancels, "{at}");
             }
+            assert_eq!(slot_counts, (slots.0..=slots.1).collect(), "{name}: slots");
+            assert_eq!(task_counts, (1..=4).collect(), "{name}: tasks");
         }
     }
 
@@ -545,6 +550,8 @@ mod plan {
 }
 
 mod witness {
+    use std::collections::BTreeSet;
+
     use tod_sim::engine::witness as engine;
     use tod_sim::faults::{KIND_FIRED, Profile};
     use tod_sim::plan_tasks::Shape;
@@ -552,6 +559,7 @@ mod witness {
     use tod_sim::roles::tasks::witness as roles;
     use tod_sim::roles::waits::witness as waits;
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
+    use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
     const WITNESSES: [(&str, Option<&str>); 31] = [
@@ -674,6 +682,73 @@ mod witness {
             run: |seed, _| run_shape(&I2_SHAPE, I2, seed, Oracle::On),
         };
         assert_eq!(judged_with_the_oracle_off(&[always_on], ORACLE_SEED), [I2]);
+    }
+
+    /// Each tuple names a wait case. The first list identifies oracle functions that must record a premise for
+    /// every seed in `0..64`; the second list identifies those that must record one for one seed at least.
+    const JUDGED: [(&str, &[&str], &[&str]); 3] = [
+        (
+            wait_cases::I3,
+            &["i3_c", "end_waits", "commit_step", "end_work"],
+            &["i3_a", "i3_d", "registration"],
+        ),
+        (
+            wait_cases::I6_CRASH,
+            &["i6_c", "commit_step", "end_work"],
+            &[],
+        ),
+        (
+            wait_cases::I6_STALE,
+            &["i6_c", "commit_step", "end_work"],
+            &["i6_h"],
+        ),
+    ];
+
+    /// For each seed in `0..64`, `unjudged` reports one line per `every` premise that lacks a positive count.
+    /// It reports one more line per `some` premise that lacks a positive count at all 64 seeds.
+    fn unjudged(case: &Case, every: &[&str], some: &[&str]) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut reached = BTreeSet::new();
+        for seed in 0..64 {
+            let report = (case.run)(seed, Oracle::On);
+            assert_eq!(report.failure, None, "{} seed {seed}", case.name);
+            let held = |premise: &&str| report.premises.get(*premise).is_some_and(|n| *n > 0);
+            let zero = every.iter().filter(|premise| !held(premise));
+            found.extend(zero.map(|premise| format!("seed {seed}: no premise of {premise}")));
+            reached.extend(some.iter().copied().filter(|premise| held(premise)));
+        }
+        let never = some.iter().filter(|premise| !reached.contains(*premise));
+        found.extend(never.map(|premise| format!("seeds 0 to 63: no premise of {premise}")));
+        found
+    }
+
+    #[test]
+    fn each_wait_case_judges_the_functions_of_its_invariant() {
+        let cases = wait_cases::cases();
+        for (name, every, some) in JUDGED {
+            let case = cases.iter().find(|case| case.name == name);
+            let case = case.unwrap_or_else(|| panic!("{name} is registered"));
+            let found = unjudged(case, every, some);
+            assert!(found.is_empty(), "{name}:\n{}", found.join("\n"));
+        }
+    }
+
+    #[test]
+    fn a_wait_case_that_runs_with_the_oracle_off_judges_no_function() {
+        use wait_cases::{I3, I3_SHAPE};
+        let off = Case {
+            name: I3,
+            invariant: 3,
+            run: |seed, _| run_shape(&I3_SHAPE, I3, seed, Oracle::Off),
+        };
+        let (_, every, some) = JUDGED[0];
+        let found = unjudged(&off, every, some);
+        assert_eq!(found.len(), 64 * every.len() + some.len(), "{found:?}");
+        assert_eq!(found[0], "seed 0: no premise of i3_c");
+        assert_eq!(
+            found.last().map(String::as_str),
+            Some("seeds 0 to 63: no premise of registration")
+        );
     }
 
     /// `episode4` counts episode 4 firings. The episodes 1 and 3 profile isolates drawn lost answers, which
