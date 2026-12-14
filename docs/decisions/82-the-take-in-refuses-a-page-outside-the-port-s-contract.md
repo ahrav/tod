@@ -46,8 +46,15 @@ from the wait's or whose status is not `Pending`. It judges every row of every p
 `IndexEntry::PendingCorrelation` of the wait's id as a candidate. Before, a pending event of another correlation id
 that stood first in a page came back as the completion, `settle_wait` refused it `NotCorrelated`, and the due walk
 then committed the timeout while the wait's own completion stood pending. The due walk passes a wait whose search
-fails and reaches it again after the walk wraps. A correlation page's length is not judged: each of its rows is, and
-the search goes on from its last key.
+fails and reaches it again after the walk wraps.
+
+`completion_of` also ends with `Unavailable` on a correlation page that holds more rows than the limit of its read,
+before it judges a row of that page (finding C1 of the fifth review round on pull request 151, whose decline the
+decision panel did not confirm). Before, the search walked such a page whole: a page of 65 rows whose one eligible
+completion stood last had that completion offered by `next_work` and settled by the due walk, past the one page that
+each of them reads for a wait. The refusal holds for every caller of the search: `next_work`, the registration of a
+new wait and the due walk. `Kernel::next_work` lists the rows of its own two first pages, `ClaimableFrom` and
+`OpenWaitDeadline`, as the store returns them; the worker reads both of its pages through `due_page`.
 
 The case `a_due_page_outside_the_ports_contract_settles_nothing_and_keeps_the_cursor` of
 `crates/tod-kernel/tests/worker_inbox.rs` bends one due page six ways through a store wrapper whose point reads are
@@ -57,4 +64,7 @@ time out. For each, the take-in counts nothing, every wait row stands as it was,
 cursor and times out the page's waits. `a_correlation_page_outside_the_ports_contract_offers_nothing` answers one
 correlation read with another correlation's pending event ahead of the wait's completion, and one with the
 completion shown `Handled`: the take-in counts nothing and changes no event and no wait, and a later walk completes
-the wait by its own completion.
+the wait by its own completion. `a_correlation_page_longer_than_its_limit_is_refused` answers one correlation read
+with 65 rows, 64 pending events of the id bound to another task and the wait's completion last: `next_work` answers
+`Unavailable`, the take-in counts nothing, every event, wait and task row stands as it was, and later walks complete
+the wait by its completion.

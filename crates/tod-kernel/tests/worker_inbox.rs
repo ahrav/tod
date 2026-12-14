@@ -1,7 +1,7 @@
 mod support;
 
 use std::sync::{Arc, Mutex};
-use support::{Hooked, Rig, STALE_AFTER_MS, START, arrival, locked, peer_put, wait_on};
+use support::{Hooked, Rig, STALE_AFTER_MS, START, arrival, kernel_of, locked, peer_put, wait_on};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::{Batch, Intake};
 use tod_core::ports::record_store::{
@@ -15,7 +15,7 @@ use tod_core::records::{
     Scope, SourceCursor, SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{Settlement, Step, StepEnd};
-use tod_kernel::{RunLimits, TakeIn, Worker};
+use tod_kernel::{KernelError, RunLimits, TakeIn, Worker};
 
 fn worker(ports: Ports, sources: Vec<SourceId>) -> Worker {
     let limits = RunLimits::new(200, 600_000, PageLimit::new(1).unwrap());
@@ -1057,4 +1057,62 @@ fn a_correlation_page_outside_the_ports_contract_offers_nothing() {
             "{handled}: the other correlation's event stands pending"
         );
     }
+}
+
+#[test]
+fn a_correlation_page_longer_than_its_limit_is_refused() {
+    let rig = Rig::new();
+    let (_, id, completion, _) = hidden_completion(&rig);
+    let read = |after| {
+        let page = rig
+            .observer()
+            .pending_events_by_correlation(id, after, PageLimit::MAX);
+        page.unwrap()
+    };
+    let mut long = read(None);
+    let Some(Key::Event(full)) = long.last().map(|row| row.record().key()) else {
+        panic!("a full page of the id's pending events")
+    };
+    long.extend(read(Some(full)));
+    assert_eq!(long.len(), PageLimit::MAX.get() + 1);
+    assert_eq!(
+        long.last().map(|row| row.record().key()),
+        Some(Key::Event(completion)),
+        "the page's one eligible completion stands last"
+    );
+    let mut ports = rig.worker_ports().0;
+    let store = bent_due(&mut ports);
+    let peer = kernel_of(&rig, store.clone(), rig.destination.clone());
+    let mut worker = worker(ports, vec![]);
+    let rows = || {
+        let kinds = [RecordKind::Event, RecordKind::Wait, RecordKind::Task];
+        kinds.map(|kind| rig.observer().scan(kind).unwrap())
+    };
+    let before = rows();
+    *locked(&store.correlated) = Some(long.clone());
+    assert_eq!(
+        peer.next_work(PageLimit::MAX),
+        Err(KernelError::Unavailable),
+        "the search refuses the page and offers no row of it"
+    );
+    assert!(locked(&store.correlated).is_none(), "the page was read");
+    *locked(&store.correlated) = Some(long);
+    assert_eq!(
+        worker.take_in(),
+        TakeIn::default(),
+        "the take-in offers no row of the page and times out no wait"
+    );
+    assert!(locked(&store.correlated).is_none(), "the page was read");
+    assert_eq!(
+        rows(),
+        before,
+        "every event, wait and task stands as it was"
+    );
+    for walk in ["the due walk ends", "the first page holds no match"] {
+        assert_eq!(worker.take_in(), TakeIn::default(), "{walk}");
+    }
+    let took = worker.take_in();
+    assert_eq!((took.offered, took.settled), (1, 1));
+    assert_eq!(rig.wait(id).state, WaitState::Completed);
+    assert_eq!(rig.event(completion).status, EventStatus::Handled);
 }

@@ -445,7 +445,8 @@ impl Kernel {
     /// compartment and is unbound or bound to the wait's task, found within `reach` of that id's pending events.
     /// An event of another compartment is passed over and stays `Pending` and unbound. `wait` is stored or planned.
     /// Event IDs must strictly increase within each page, including after its first match, and across
-    /// pages; otherwise the read ends with `Unavailable`.
+    /// pages; otherwise the read ends with `Unavailable`. The search returns `Unavailable` when a correlation
+    /// page exceeds its requested row limit.
     ///
     /// Until a wait registers, correlated events keep their binding and stay pending: binding an unbound
     /// completion or handling a pending one requires its wait. A walk with no match therefore witnesses
@@ -469,6 +470,9 @@ impl Kernel {
                 let page = store
                     .pending_events_by_correlation(wait.correlation_id, after, PageLimit::MAX)
                     .map_err(unavailable)?;
+                if page.len() > PageLimit::MAX.get() {
+                    return Err(KernelError::Unavailable);
+                }
                 let short = page.len() < PageLimit::MAX.get();
                 let mut found = None;
                 for row in page {
