@@ -2000,6 +2000,8 @@ mod acceptance {
         /// `Handled`, the event carries the pair's correlation ID and that ID's wait is stored settled. The event
         /// of each pair in `taken` must have a row. The returned log holds the task state read after each commit
         /// that completes a wait, beside that wait's correlation ID.
+        /// Guard uniqueness applies to every applied commit, including the initial plan's commit and the commit
+        /// that wakes a `Waiting` task.
         fn watch_commits(fx: &Fx, hooked: &Hooked, taken: &Taken) -> Woken {
             let (watch, woken) = commit_watch(fx, taken);
             hooked.record_commits(watch);
@@ -2016,6 +2018,12 @@ mod acceptance {
             let woken = Arc::new(Mutex::new(vec![]));
             let log = woken.clone();
             let watch = move |transaction: &Transaction| {
+                let guards = transaction.guards();
+                let repeated = (1..guards.len()).any(|at| guards[..at].contains(&guards[at]));
+                assert!(
+                    !repeated,
+                    "an applied commit holds each guard once: {guards:?}"
+                );
                 let puts = transaction.puts();
                 for put in puts {
                     let Record::Wait(wait) = put.record() else {
