@@ -739,7 +739,12 @@ fn open_refuses_an_engine_file_with_a_second_link() {
             Some("-wal"),
         ),
     ];
-    for (name, suffix, store_mode, mode, length, beside) in rows {
+    let three_names = ("three_names", "-wal", 0o600, 0o600, 8192, None);
+    let rows = rows
+        .map(|row| (row, 2))
+        .into_iter()
+        .chain([(three_names, 3)]);
+    for ((name, suffix, store_mode, mode, length, beside), names) in rows {
         let bytes = vec![0x5a_u8; length];
         let dir = case.store(name);
         drop(SqliteStore::create(&dir, clock()).expect("create"));
@@ -756,6 +761,11 @@ fn open_refuses_an_engine_file_with_a_second_link() {
         fs::set_permissions(&linked, fs::Permissions::from_mode(mode)).expect("set the mode");
         fs::hard_link(&linked, dir.join(format!("{FILE_NAME}{suffix}")))
             .expect("link the engine file's name");
+        if names == 3 {
+            fs::hard_link(&linked, outside.join(format!("{FILE_NAME}-wal"))).expect("a third name");
+        }
+        let links = fs::metadata(&linked).expect("read the linked file").nlink();
+        assert_eq!(links, names, "{name}: the fixture's count of links");
         let before = listing(&dir);
         let opened = SqliteStore::open(&dir, clock());
         let found = fs::read(&linked).expect("read the linked file");

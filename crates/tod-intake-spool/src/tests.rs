@@ -3988,6 +3988,7 @@ fn open_refuses_a_log_that_is_no_regular_file_at_once() {
 /// `Failed { step: "find the spool file without a rollback journal", code: 0 }`.
 #[test]
 fn open_refuses_a_log_or_an_index_with_a_second_link() {
+    use std::os::unix::fs::MetadataExt;
     let listing = |dir: &Path| {
         let mut found: Vec<_> = std::fs::read_dir(dir)
             .expect("list the spool directory")
@@ -4016,7 +4017,10 @@ fn open_refuses_a_log_or_an_index_with_a_second_link() {
         ("journal_and_log", "-wal", 8192, Some("-journal"), journal),
         ("journal_and_index", "-shm", 8192, Some("-journal"), journal),
     ];
-    for (name, suffix, length, beside, step) in rows {
+    let three_names = [("three_names_log", "-wal"), ("three_names_index", "-shm")]
+        .map(|(name, suffix)| ((name, suffix, 8192, None, log), 3));
+    let rows = rows.map(|row| (row, 2)).into_iter().chain(three_names);
+    for ((name, suffix, length, beside, step), names) in rows {
         let bytes = vec![0x5a_u8; length];
         let dir = case.spool(name);
         drop(IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create"));
@@ -4032,6 +4036,12 @@ fn open_refuses_a_log_or_an_index_with_a_second_link() {
             .expect("set 0600");
         std::fs::hard_link(&linked, super::sidecar(&dir.join(FILE_NAME), suffix))
             .expect("link the engine file's name");
+        if names == 3 {
+            let third = case.file(case.path().join(format!("{name}-third")));
+            std::fs::hard_link(&linked, third).expect("a third name");
+        }
+        let links = std::fs::metadata(&linked).expect("read the linked file");
+        assert_eq!(links.nlink(), names, "{name}: the fixture's count of links");
         let before = listing(&dir);
         let opened = IntakeSpool::open(&dir);
         let found = std::fs::read(&linked).expect("read the linked file");
