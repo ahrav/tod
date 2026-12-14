@@ -2780,12 +2780,27 @@ mod acceptance {
             let seed = tod_seed();
             let mut stream = Stream::new(seed, "effect_whose_task_read_fails_stores_no_intent");
             let page = stream.between(4, 16);
-            for cancelled in [false, true] {
+            // When `second` is true, the hook cancels the task or arms a read fault after the pass's first
+            // task-row read.
+            for leg in [(false, false), (true, false), (false, true), (true, true)] {
+                let (cancelled, second) = leg;
                 let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
                 fx.play(seed, |_| Role::once(vec![effect("send"), Step::Hang]));
                 let task = fx.task("task-read");
                 fx.start();
-                if cancelled {
+                let struck = Arc::new(Mutex::new(None));
+                if second {
+                    let (seen, watch) = (struck.clone(), fx.rig.worker_store());
+                    let (canceller, faulted) = (fx.rig.other_worker(), fx.store.clone());
+                    fx.store.after_get(Key::Task(task), move || {
+                        if cancelled {
+                            canceller.cancel_task(task).unwrap();
+                        } else {
+                            faulted.fail_get_of(Key::Task(task), PortErrorKind::Unavailable);
+                        }
+                        *locked(&seen) = Some(snapshot(&watch));
+                    });
+                } else if cancelled {
                     fx.rig.kernel.cancel_task(task).unwrap();
                 } else {
                     fx.store
@@ -2798,50 +2813,63 @@ mod acceptance {
                 );
                 let answers = locked(&fx.logged.answers).len();
                 let pass = fx.pass();
-                assert!(!pass.renewed, "{cancelled}: renewal is not due in the pass");
+                assert!(!pass.renewed, "{leg:?}: renewal is not due in the pass");
+                let placed = locked(&struck).take();
+                assert_eq!(
+                    (fx.store.ran().after_get, placed.is_some()),
+                    (usize::from(second), second),
+                    "{leg:?}: the hook ran behind the pass's first read of the task row"
+                );
+                let before = placed.unwrap_or(before);
                 let tried = &fx.store.commit_attempts()[attempts..];
                 if cancelled {
-                    assert_eq!(pass.did, PassKind::Ended(EndCause::LeaseLost));
+                    assert_eq!(pass.did, PassKind::Ended(EndCause::LeaseLost), "{leg:?}");
                     assert!(
                         fx.log().contains(&RunEvent::Asked(1)),
                         "the effect request was handed over"
                     );
                     assert_eq!(locked(&fx.logged.answers).len(), answers, "no answer");
                     let fenced = matches!(tried, [Err(CommitError::Fenced(_))]);
-                    assert!(fenced, "the relay's fence check alone runs: {tried:?}");
+                    assert!(fenced, "{leg:?}: one fence check alone runs: {tried:?}");
                     assert_eq!(fx.stops(), 1);
                 } else {
                     let effect = turn(pass.did, RequestKind::RequestEffect);
                     assert_eq!(fx.store.ran().read_faults, 1, "the armed read failed");
                     assert_eq!(
                         (effect.refused, effect.dispatched),
-                        (Some(KernelError::Unavailable), false)
+                        (Some(KernelError::Unavailable), false),
+                        "{leg:?}"
                     );
                     assert_eq!(fx.reply(1), RunReply::Refused(RunRefusal::OutcomeUnknown));
-                    assert_eq!(tried, [], "no commit is tried behind the failed read");
+                    assert_eq!(
+                        tried,
+                        [],
+                        "{leg:?}: no commit is tried behind the failed read"
+                    );
                     assert_eq!(fx.stops(), 0, "the refusal keeps the run");
                 }
                 let rows = fx.rig.observer().scan(RecordKind::Operation).unwrap();
-                assert_eq!(rows, [], "{cancelled}: no operation is stored");
+                assert_eq!(rows, [], "{leg:?}: no operation is stored");
                 assert_eq!(
                     snapshot(fx.rig.observer()),
                     before,
-                    "{cancelled}: every row stands as it was"
+                    "{leg:?}: every row stands as it was"
                 );
                 assert_eq!(
                     *locked(&fx.blobs.puts),
                     Vec::<Vec<u8>>::new(),
-                    "{cancelled}: no payload is put"
+                    "{leg:?}: no payload is put"
                 );
                 assert_eq!(
                     fx.destination.calls(),
                     vec![],
-                    "{cancelled}: no lookup and no send"
+                    "{leg:?}: no lookup and no send"
                 );
                 assert_eq!(
                     fx.store.reads(&Key::Task(task)),
-                    reads + 1,
-                    "{cancelled}: the relay's read of the task row is the pass's one read of it"
+                    reads + 1 + usize::from(second),
+                    "{leg:?}: the pass reads the task row once for the relay and, behind a read that held, \
+                     once for the verb"
                 );
             }
         }
