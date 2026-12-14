@@ -2643,6 +2643,82 @@ mod acceptance {
             matches!(applied, [one] if !one.iter().any(fenced))
         }
 
+        /// The peer times out the wait after the registration commits and before the look's first read.
+        /// The task retains the lease token and expiry, and the store clock reads at or before `lease.expires_at`.
+        /// The look finds the completion beside the `TimedOut` wait, so its first plan commits the event alone.
+        /// The look's first attempt succeeds under the lease fence alone, and `register_wait` returns
+        /// `Ok(WaitState::TimedOut)`.
+        fn timed_out_ahead_of_a_look(n: u64) {
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let (kernel, hooked) = fx.hooked();
+            let correlation = fx.rig.correlation();
+            let taken = Arc::new(Mutex::new(vec![]));
+            completions_in_between(&fx, &hooked, &[correlation], "timed-out-ahead", &taken);
+            let ((peer, _), clock) = (fx.worker(), fx.rig.worker_store());
+            let shot = Arc::new(Mutex::new(None));
+            let after = shot.clone();
+            // Read hooks run last first: the empty hook runs at the verb's own read, the timeout at the look's.
+            hooked.before_read(move || {
+                clock.set(Timestamp::from_millis(DEADLINE));
+                let timed = peer.settle_wait(correlation, Settlement::Timeout);
+                assert_eq!(timed, Ok(SettleOutcome::Settled), "the peer's timeout");
+                *after.lock().unwrap() = Some(snapshot(&clock));
+            });
+            hooked.before_read(|| {});
+            let (mut watch, _) = commit_watch(&fx, &taken);
+            let look_guards = Arc::new(Mutex::new(vec![]));
+            let kept = look_guards.clone();
+            hooked.record_commits(move |transaction| {
+                watch(transaction);
+                kept.lock().unwrap().push(transaction.guards().to_vec());
+            });
+            let got = kernel.register_wait(&lease, wait_on(correlation, DEADLINE));
+            let ran = hooked.ran();
+            assert_eq!(
+                (ran.before_read, ran.before_commit),
+                (2, 1),
+                "every hook ran"
+            );
+            let timed = shot.lock().unwrap().take().expect("the timeout ran");
+            assert_eq!(got, Ok(WaitState::TimedOut), "the registration's answer");
+            assert_eq!(
+                hooked.commit_attempts(),
+                vec![Ok(()), Ok(())],
+                "the verb's commit, then the look's one attempt"
+            );
+            let look_applied = look_guards.lock().unwrap().clone();
+            let fence = vec![Guard::Fence(lease.task, lease.token)];
+            assert!(
+                matches!(&look_applied[..], [_, look] if *look == fence),
+                "the look's first plan commits the event under the fence alone: {look_applied:?}"
+            );
+            assert_eq!(fx.rig.wait(correlation).state, WaitState::TimedOut);
+            let [(id, _)] = taken.lock().unwrap()[..] else {
+                panic!("the hook stored one completion")
+            };
+            let event = fx.rig.event(id);
+            assert_eq!(
+                (event.status, event.task),
+                (EventStatus::Handled, Some(lease.task))
+            );
+            assert_eq!(
+                without_event(snapshot(fx.observer()), id),
+                without_event(timed, id),
+                "the look writes the completion's row alone"
+            );
+            let (row, _) = fx.rig.task(lease.task);
+            assert_eq!(
+                (row.fencing_token, row.lease_expires_at),
+                (lease.token, Some(lease.expires_at)),
+                "the task row holds the lease's token and expiry"
+            );
+            assert!(
+                fx.observer().now().unwrap() <= lease.expires_at,
+                "the store clock reads at or before the lease's expiry"
+            );
+        }
+
         /// A peer renews `lease` at the look's commit, so the look conflicts on `Key::Task(lease.task)` under a
         /// current token.
         /// After the retry, the look settles the wait, and the fence of `lease` is the first guard of that commit.
@@ -2945,6 +3021,7 @@ mod acceptance {
                 look_meets_a_timeout(n, registration);
                 look_meets_a_renewal(n, registration);
             }
+            timed_out_ahead_of_a_look(n);
             for during in [true, false] {
                 look_past_a_page(n, during);
             }
