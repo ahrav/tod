@@ -11,7 +11,8 @@ ahead of the call's first engine call, so a refused `open` opens no connection a
 writes the log and the index through their names, and the first connection to a quiescent store truncates the
 index, so a second link at either name would hand a file outside the store directory to the engine. A linked
 journal is refused here, as `NotRegularFile`, where it was refused later, as `Failed` at "refuse a rollback
-journal beside the store file"; a journal with one link keeps that answer.
+journal beside the store file"; a journal with one link keeps that answer. A read that races the engine's unlink
+of the log or the index at another connection's last close reports 0 links, and the check admits that count.
 
 `NotRegularFile` stands for both states because both name an entry at an engine file's name in a state that
 neither the store nor the engine leaves there, and a caller acts on both in one way: the store stays unopened and
@@ -25,7 +26,7 @@ one refusal and no flag.
 Neither store and no engine call makes a second link of an engine file, so a store that only this binary's
 processes wrote meets no refusal. A copy of a store directory by hard links, made while a log or an index stands
 (a handle is open, or a killed process left them), gives each a second link, and `open` then refuses the store
-until the copy's names are removed or, where a handle is open, until the last handle has closed, which removes
+until the copy's names are removed or, where a handle is open, until the last handle's clean close, which removes
 the store's own log and index. The way out keeps the stored bytes: while no handle is open, remove the other
 name, or put a copy of the linked file, which has one link, at the engine file's name. The next `open` of a store
 whose log or index was linked then reads everything the store acknowledged; a journal with one link is refused at

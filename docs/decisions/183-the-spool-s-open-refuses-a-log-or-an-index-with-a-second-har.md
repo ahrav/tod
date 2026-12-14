@@ -12,7 +12,9 @@ failed read of the log's does, and an index of another kind stays the engine's t
 journal's name is refused at "find the spool file without a rollback journal", whatever its link count, as
 before. The engine writes the log and the index through their names, and the first connection to a quiescent
 spool truncates the index, so a second link at either name would hand a file outside the spool's directory to the
-engine. The refused call changes no file.
+engine. The refused call changes no file. A read that races the engine's unlink of the log or the index at
+another connection's last close reports 0 links, and both checks admit that count: a check that admitted exactly
+one link refused a healthy spool 24 times in 37,353 opens of four threads that opened and dropped one spool.
 
 Both refusals answer `Failed` at "find the spool's log as a regular file" with code 0, the spool's answer for a
 log that is no regular file. The step's text names the log; the index is the log's index, and the step covers
@@ -20,9 +22,9 @@ both. No step text is added, since a caller acts on a linked log, a linked index
 the spool stays unopened and the directory is put right by hand.
 
 Neither the spool nor the engine makes a second link of the log or the index, so a spool that only this binary's
-processes wrote meets no refusal. A copy of a spool's directory by hard links, made while a log or an index stands
-(a handle is open, or a killed process left them), gives each a second link, and `open` then refuses the spool
-until the copy's names are removed or, where a handle is open, until the last handle has closed, which removes
-the spool's own log and index. The way out keeps the stored bytes: while no handle is open, remove the other
-name, or put a copy of the linked file, which has one link, at the engine file's name. The next `open` then reads
-every delivery the spool acknowledged.
+processes wrote meets no refusal. A copy of a spool's directory by hard links, made while a log or an index
+stands (a handle is open, or a killed process left them), gives each a second link, and `open` then refuses the
+spool until the copy's names are removed or, where a handle is open, until the last handle's clean close, which
+removes the spool's own log and index. The way out keeps the stored bytes: while no handle is open, remove the
+other name, or put a copy of the linked file, which has one link, at the engine file's name. The next `open` then
+reads every delivery the spool acknowledged.
