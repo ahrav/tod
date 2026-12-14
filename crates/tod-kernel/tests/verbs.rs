@@ -5351,6 +5351,68 @@ fn a_step_whose_later_effect_is_refused_stores_no_payload_of_an_earlier_one() {
     }
 }
 
+/// The lower operation id names a replacement out of its version range, and the higher one names a stored
+/// operation of another compartment. `commit_step` loads both rows before it checks a store version.
+#[test]
+fn a_step_refuses_a_row_of_another_compartment_behind_a_replacement_out_of_range() {
+    let rig = Rig::new();
+    let (lease, child) = rig.leased_apart();
+    let (task, _) = rig.task(lease.task);
+    let derived = |kind: &EffectKind| {
+        OperationId::derive(task.compartment, task.id, task.serves, kind, &tracker())
+    };
+    let effect =
+        |kind: &EffectKind, body: &[u8]| EffectRequest::new(kind.clone(), tracker(), body.to_vec());
+    let mut kinds = ["comment", "label"].map(|kind| EffectKind::new(kind).unwrap());
+    kinds.sort_by_key(|kind| derived(kind));
+    let [replaced, foreign] = kinds;
+    let intent = rig.kernel.request_effect(&lease, effect(&replaced, b"x"));
+    let (first, second) = (derived(&replaced), derived(&foreign));
+    assert_eq!(intent, Ok(first));
+    assert!(first < second, "the plan reaches the replacement first");
+    let elsewhere = CompartmentId::of(child);
+    assert_ne!(task.compartment, elsewhere);
+    let hash = rig.ports.ports().blob_store.put(elsewhere, b"old").unwrap();
+    let mut row = Operation::new(second, task.id, hash, tracker(), child, elsewhere, rig.at());
+    rig.put(Record::Operation(row.clone()));
+    // At three below the largest version a replacement's put would leave two, and a send needs three.
+    let store = Shifted::at(&rig, Key::Operation(first), u64::MAX - 3);
+    let (blobs, destination) = (BlobLog::over(&rig), Scripted::over(&rig, vec![]));
+    let mut ports: Ports = rig.ports.worker().ports();
+    ports.record_store = store.clone();
+    ports.blob_store = blobs.clone();
+    ports.destination = destination.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    let stepping = |park: bool, effects| {
+        let (waits, then) = if park {
+            let wait = wait_on(rig.correlation(), START + 50_000);
+            (vec![wait], StepEnd::Park)
+        } else {
+            (vec![], StepEnd::Continue)
+        };
+        Step::new(vec![], waits, effects, then)
+    };
+    let refused = |want: KernelError, park: bool, effects: Vec<EffectRequest>| {
+        let step = || kernel.commit_step(&lease, stepping(park, effects));
+        assert_refused(rig.observer(), &store.inner, &destination, want, step);
+        assert_eq!(blobs.stored(), vec![], "park: {park}: no payload put");
+    };
+    for park in [false, true] {
+        let alone = vec![effect(&replaced, b"y")];
+        refused(KernelError::OutOfRange, park, alone);
+        let both = vec![effect(&foreign, b"z"), effect(&replaced, b"y")];
+        refused(KernelError::WrongTask, park, both);
+    }
+    // When the second row belongs to `task.compartment`, `commit_step` returns `OutOfRange` for the replacement
+    // at `first`.
+    row.compartment = task.compartment;
+    rig.put(Record::Operation(row));
+    for park in [false, true] {
+        let both = vec![effect(&foreign, b"z"), effect(&replaced, b"y")];
+        refused(KernelError::OutOfRange, park, both);
+    }
+}
+
 #[test]
 fn a_state_only_answer_and_a_held_write_need_no_send_budget() {
     // A state-only answer writes nothing and stands at the largest version.
