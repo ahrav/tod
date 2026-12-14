@@ -34,6 +34,24 @@ width (64 digits for an operation id, 32 for the others), a space, the state's v
 probe's names deny the wildcard lints, so a state added later fails the build here. The checkpoint holds no destination, receipt, locator, version text or raw
 id byte: it names what is uncertain first, and the run reads every other fact through its replies and `read`.
 
+**One reserved buffer.** By the decision panel's ruling on this pull request, the checkpoint is rendered into one
+buffer whose room is reserved fallibly. `begin_run` sorts the wake context's rows in place, walks the lines once
+to sum their lengths, reserves exactly that many bytes, and walks the same lines again to write them, so the
+render makes one allocation, of the checkpoint's own length, beside the rows that `wake_context` holds, and the
+rows are released before the blob put. A refused
+reservation is `KernelError::Trace(TraceError::PromptTooLarge)`, the answer the rebuild of a prompt gives for a
+refused reservation (`39-a-model-request-is-a-trace-entry-whose-payload-is-a-manifest.md`), returned before the
+blob put and the commit, so no blob and no row is written. As in that entry, the refusal stands for a failed
+reservation alone: it sets no bound on a checkpoint's or a prompt's bytes, `wake_context`'s own collection of the
+rows stays as issue 57 has it, a blob adapter's copy of the bytes is the adapter's, and an allocator that
+overcommits memory can grant a reservation the host cannot back. The case stands in a test binary of its own,
+`crates/tod-kernel/tests/checkpoint_reservation.rs`, which installs a global allocator that refuses, on the
+thread that arms it, a byte-aligned request of at least a given size. This adds to the sentence of entry 39 on
+`crates/tod-core/tests/rebuild_reservation.rs`: the two test binaries are the workspace's files that hold
+`unsafe`, and as integration tests they stand outside the libraries' `#![forbid(unsafe_code)]`. The case refuses
+a request of the checkpoint's length and sees the typed answer with no blob put and no row; with room for one
+byte more the same call stores the checkpoint, of exactly the refused length.
+
 **Why stored once.** A request's prefix is the instruction text and the stored checkpoint. A confirmed operation
 or a bound event between two requests changes the wake context and leaves the stored checkpoint as it was, so
 request n + 1 keeps request n's bytes whole and a provider's cached prefix stays valid.

@@ -3,7 +3,7 @@
 
 use tod_core::ports::sandbox::Presence;
 use tod_core::records::{CorrelationId, Cost, OperationState, RunId, TraceId, WaitState};
-use tod_core::trace::{TraceContext, TraceLabel, run_entry_id};
+use tod_core::trace::{TraceContext, TraceError, TraceLabel, run_entry_id};
 use tod_core::verbs::{Lease, WakeContext};
 
 use crate::trace::{Written, kind_only};
@@ -31,7 +31,7 @@ impl Kernel {
             self.reads_own(&task, version)?;
             return Ok(id);
         }
-        let (wake, foreign_event) = self.wake_context_with_event_check(lease.task)?;
+        let (mut wake, foreign_event) = self.wake_context_with_event_check(lease.task)?;
         let home = wake.task.compartment;
         let foreign = foreign_event
             || wake.operations.iter().any(|row| row.compartment != home)
@@ -42,7 +42,9 @@ impl Kernel {
         let zero = Cost::from_billionths(0);
         let placed = &wake.task;
         let context = TraceContext::new(placed.id, run, zero, placed.scope, placed.compartment);
-        let bytes = checkpoint(&wake, jobs).into_bytes();
+        let refused = KernelError::Trace(TraceError::PromptTooLarge);
+        let bytes = checkpoint(&mut wake, jobs).ok_or(refused)?;
+        drop(wake);
         let kind = TraceLabel::Checkpoint.kind();
         let wrote = self.write_entry_at(id, &context, kind, &bytes, &[]);
         if wrote.map_err(kind_only)? != Written::New
@@ -60,77 +62,68 @@ impl Kernel {
 /// gone; operations `Intended`, `Failed` and `Confirmed`; jobs probed live; `Open` waits, then the others; the
 /// pending events. Within each group, operations, waits and events appear in ascending id order and jobs keep
 /// their input order. A line is a kind word, the id in lowercase hexadecimal at full width, the state's variant
-/// name and a line feed.
-fn checkpoint(wake: &WakeContext, jobs: &[(CorrelationId, Presence)]) -> String {
-    let mut text = String::new();
-    let operations = |text: &mut String, states: &[OperationState]| {
+/// name and a line feed. `checkpoint` sorts `wake.operations`, `wake.waits` and `wake.pending_events` in place
+/// even when buffer reservation fails and `checkpoint` returns `None`.
+fn checkpoint(wake: &mut WakeContext, jobs: &[(CorrelationId, Presence)]) -> Option<Vec<u8>> {
+    wake.operations.sort_unstable_by_key(|row| row.id);
+    wake.waits
+        .sort_unstable_by_key(|wait| (wait.state != WaitState::Open, wait.correlation_id));
+    wake.pending_events.sort_unstable();
+    let mut len = 0_usize;
+    lines(wake, jobs, &mut |kind, id, state| {
+        len = len.saturating_add(kind.len() + 2 * id.len() + state.len() + 3);
+    });
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    lines(wake, jobs, &mut |kind, id, state| {
+        bytes.extend_from_slice(kind.as_bytes());
+        bytes.push(b' ');
+        for byte in id {
+            bytes.push(HEX[usize::from(byte >> 4)]);
+            bytes.push(HEX[usize::from(byte & 15)]);
+        }
+        bytes.push(b' ');
+        bytes.extend_from_slice(state.as_bytes());
+        bytes.push(b'\n');
+    });
+    Some(bytes)
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+type Line<'a> = dyn FnMut(&str, &[u8], &str) + 'a;
+
+/// `checkpoint` uses the same line sequence to size and write the output buffer.
+fn lines(wake: &WakeContext, jobs: &[(CorrelationId, Presence)], line: &mut Line<'_>) {
+    let operations = |line: &mut Line<'_>, states: &[OperationState]| {
         for &state in states {
-            let mut ids: Vec<_> = wake
-                .operations
-                .iter()
-                .filter(|row| row.state == state)
-                .map(|row| row.id)
-                .collect();
-            ids.sort_unstable();
-            for id in ids {
-                line(
-                    text,
-                    "operation",
-                    &hex(id.as_bytes()),
-                    operation_state(state),
-                );
+            for row in wake.operations.iter().filter(|row| row.state == state) {
+                line("operation", row.id.as_bytes(), operation_state(state));
             }
         }
     };
-    let probed = |text: &mut String, probes: &[Presence]| {
+    let probed = |line: &mut Line<'_>, probes: &[Presence]| {
         for &presence in probes {
             for (id, _) in jobs.iter().filter(|(_, probe)| *probe == presence) {
-                line(text, "job", &id.to_string(), presence_name(presence));
+                line("job", &id.to_bytes(), presence_name(presence));
             }
         }
     };
-    operations(
-        &mut text,
-        &[OperationState::Unknown, OperationState::Dispatched],
-    );
-    probed(&mut text, &[Presence::Unknown, Presence::Gone]);
+    operations(line, &[OperationState::Unknown, OperationState::Dispatched]);
+    probed(line, &[Presence::Unknown, Presence::Gone]);
     let settled = [
         OperationState::Intended,
         OperationState::Failed,
         OperationState::Confirmed,
     ];
-    operations(&mut text, &settled);
-    probed(&mut text, &[Presence::Live]);
-    let mut waits: Vec<_> = wake
-        .waits
-        .iter()
-        .map(|wait| {
-            (
-                wait.state != WaitState::Open,
-                wait.correlation_id,
-                wait.state,
-            )
-        })
-        .collect();
-    waits.sort_unstable_by_key(|(closed, id, _)| (*closed, *id));
-    for (_, id, state) in waits {
-        line(&mut text, "wait", &id.to_string(), wait_state(state));
+    operations(line, &settled);
+    probed(line, &[Presence::Live]);
+    for wait in &wake.waits {
+        let id = wait.correlation_id.to_bytes();
+        line("wait", &id, wait_state(wait.state));
     }
-    let mut events = wake.pending_events.clone();
-    events.sort_unstable();
-    for id in events {
-        line(&mut text, "event", &id.to_string(), "Pending");
-    }
-    text
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn line(text: &mut String, kind: &str, id: &str, state: &str) {
-    for word in [kind, " ", id, " ", state, "\n"] {
-        text.push_str(word);
+    for id in &wake.pending_events {
+        line("event", &id.to_bytes(), "Pending");
     }
 }
 
