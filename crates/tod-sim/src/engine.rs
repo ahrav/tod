@@ -169,7 +169,7 @@ impl Core {
 pub(crate) type TestCheck = Box<dyn Fn(Option<&Snapshot>, &Snapshot, u64) -> Tally + Send + Sync>;
 
 #[cfg(test)]
-pub(crate) type TestRule = Box<dyn Fn(&Mark, &Snapshot, &Snapshot) -> Tally + Send + Sync>;
+pub(crate) type TestHanded = Box<dyn Fn(&Mark, &Snapshot, &Snapshot) + Send + Sync>;
 
 /// A unit test's view of each `after`, ahead of its snapshot: the slot, the call, the outcome and the stack.
 #[cfg(test)]
@@ -180,7 +180,7 @@ pub(crate) struct Hooks {
     #[cfg(test)]
     pub(crate) check: Option<TestCheck>,
     #[cfg(test)]
-    pub(crate) rule: Option<TestRule>,
+    pub(crate) handed: Option<TestHanded>,
     #[cfg(test)]
     pub(crate) watch: Option<TestWatch>,
     #[cfg(test)]
@@ -858,9 +858,8 @@ impl Run {
             );
         }
         #[cfg(test)]
-        if let (Some(rule), Some((mark, start))) = (&self.hooks.rule, registration) {
-            let tally = rule(mark, start, &after);
-            fold(&mut scratch, ordinal, &after, tally, None);
+        if let (Some(handed), Some((mark, start))) = (&self.hooks.handed, registration) {
+            handed(mark, start, &after);
         }
         self.merge(scratch);
     }

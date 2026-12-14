@@ -354,11 +354,9 @@ fn a_guard_only_commit_ahead_of_the_wait_keeps_the_registration_rule_on_the_crea
     );
 }
 
-/// What the test's rule read at one call: the mark, and the count of stored events in the snapshot at the
-/// mark's start and in the new snapshot.
+/// `Handed` records a call's mark and two event counts.
 type Handed = (crate::slot::Mark, [usize; 2]);
 
-/// What a run of `step_wait` hands back: its report and each call of the test's rule.
 type StepWait = (Report, Vec<Handed>);
 
 /// The commits of the scratch step of `step_wait`.
@@ -374,35 +372,14 @@ enum Commits {
     ThenAgain,
 }
 
-/// A scratch `commit_step` of slot 0 names one wait and stores it `Open` under its lease's task under the
-/// lease's fence, through the slot's wrapped record store: in the task's compartment, or with `elsewhere` in
-/// another one. `commits` states the step's commits. The role settles the wait by its timeout once the store's
-/// time reaches the deadline. The test's rule reads the registration rule's input and fails a wait that the
-/// mark names, that the start snapshot holds absent and that the new snapshot holds under the lease's task in
-/// a compartment other than that of the task's row.
 fn step_wait(commits: Commits, elsewhere: bool, oracle: Oracle) -> StepWait {
     use tod_core::records::{CompartmentId, Key, ScopeId};
     let (mut hooks, cell) = run_handle();
     let handed = Arc::new(Mutex::new(Vec::new()));
     let marks = Arc::clone(&handed);
-    hooks.rule = Some(Box::new(move |mark, start, after| {
+    hooks.handed = Some(Box::new(move |mark, start, after| {
         let events = [start.events().count(), after.events().count()];
         hold(&marks, "the handed marks").push((mark.clone(), events));
-        let mut tally = Tally::default();
-        let (Verb::CommitStep { waits, .. }, Some(lease)) = (&mark.verb, &mark.lease) else {
-            return tally;
-        };
-        let row = after.task(lease.task).map(|task| task.compartment);
-        for &id in waits {
-            let stored = after.wait(id).filter(|wait| wait.task == lease.task);
-            if start.wait(id).is_none() && stored.is_some_and(|wait| Some(wait.compartment) != row)
-            {
-                let concern = Concern::Key(Key::Wait(id));
-                let found = Violation::new("registration", "registration", concern);
-                tally.violations.push(found);
-            }
-        }
-        tally
     }));
     let mut attempted = false;
     let role = holder(move |ctx, _, lease| {
@@ -481,8 +458,8 @@ fn step_wait(commits: Commits, elsewhere: bool, oracle: Oracle) -> StepWait {
     (report, handed)
 }
 
-/// Asserts that the test's rule was called once, with the mark of slot 0's step that names the wait, and
-/// returns the counts of stored events it read.
+/// Asserts one recorded registration-rule call, with the mark of slot 0's step that names the wait, and returns
+/// the recorded call's event counts.
 fn one_step_mark(handed: &[Handed]) -> [usize; 2] {
     let [(mark, events)] = handed else {
         panic!("one mark is handed: {handed:?}");
