@@ -523,23 +523,52 @@ fn hidden_completion(rig: &Rig) -> (SourceId, CorrelationId, EventId, TaskId) {
     rig.kernel
         .register_wait(&lease, wait_on(id, START))
         .unwrap();
+    let (side, event) = hide_completion(rig, id, lease.task, other.task);
+    (side, id, event, other.task)
+}
+
+fn hide_completion(
+    rig: &Rig,
+    id: CorrelationId,
+    waiting: TaskId,
+    other: TaskId,
+) -> (SourceId, EventId) {
     for n in 0..PageLimit::MAX.get() {
         rig.take_in(
             arrival(&format!("wrong-{n}"))
                 .with_correlation_id(id)
-                .with_task(other.task),
+                .with_task(other),
         );
     }
     let side = source(rig, "side");
     rig.ports.clock().set(Timestamp::from_millis(START + 1));
     rig.ports.intake().push(
         &side,
-        arrival("right")
-            .with_task(lease.task)
-            .with_correlation_id(id),
+        arrival("right").with_task(waiting).with_correlation_id(id),
     );
     let event = rig.kernel.intake(&side, 1).unwrap().stored[0];
-    (side, id, event, other.task)
+    (side, event)
+}
+
+fn long_page(rig: &Rig, id: CorrelationId, completion: EventId) -> Vec<Versioned> {
+    let read = |after| {
+        let page = rig
+            .observer()
+            .pending_events_by_correlation(id, after, PageLimit::MAX);
+        page.unwrap()
+    };
+    let mut long = read(None);
+    let Some(Key::Event(full)) = long.last().map(|row| row.record().key()) else {
+        panic!("a full page of the id's pending events")
+    };
+    long.extend(read(Some(full)));
+    assert_eq!(long.len(), PageLimit::MAX.get() + 1);
+    assert_eq!(
+        long.last().map(|row| row.record().key()),
+        Some(Key::Event(completion)),
+        "the page's one eligible completion stands last"
+    );
+    long
 }
 
 fn hidden_first(rig: &Rig, id: CorrelationId) -> EventId {
@@ -1225,23 +1254,7 @@ fn a_correlation_page_outside_the_ports_contract_offers_nothing() {
 fn a_correlation_page_longer_than_its_limit_is_refused() {
     let rig = Rig::new();
     let (_, id, completion, _) = hidden_completion(&rig);
-    let read = |after| {
-        let page = rig
-            .observer()
-            .pending_events_by_correlation(id, after, PageLimit::MAX);
-        page.unwrap()
-    };
-    let mut long = read(None);
-    let Some(Key::Event(full)) = long.last().map(|row| row.record().key()) else {
-        panic!("a full page of the id's pending events")
-    };
-    long.extend(read(Some(full)));
-    assert_eq!(long.len(), PageLimit::MAX.get() + 1);
-    assert_eq!(
-        long.last().map(|row| row.record().key()),
-        Some(Key::Event(completion)),
-        "the page's one eligible completion stands last"
-    );
+    let long = long_page(&rig, id, completion);
     let mut ports = rig.worker_ports().0;
     let store = bent_due(&mut ports);
     let peer = kernel_of(&rig, store.clone(), rig.destination.clone());
@@ -1277,4 +1290,69 @@ fn a_correlation_page_longer_than_its_limit_is_refused() {
     assert_eq!((took.offered, took.settled), (1, 1));
     assert_eq!(rig.wait(id).state, WaitState::Completed);
     assert_eq!(rig.event(completion).status, EventStatus::Handled);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NewWait {
+    Registered,
+    Stepped,
+}
+
+#[test]
+fn a_correlation_page_longer_than_its_limit_stores_no_wait() {
+    for reach in [NewWait::Registered, NewWait::Stepped] {
+        let rig = Rig::new();
+        let lease = rig.leased_task("waiting");
+        let other = rig.leased_task("other");
+        let id = rig.correlation();
+        let (_, completion) = hide_completion(&rig, id, lease.task, other.task);
+        let long = long_page(&rig, id, completion);
+        let mut ports = rig.worker_ports().0;
+        let store = bent_due(&mut ports);
+        let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+        let create = || match reach {
+            NewWait::Registered => kernel.register_wait(&lease, wait_on(id, START)),
+            NewWait::Stepped => {
+                let step = Step::new(vec![], vec![wait_on(id, START)], vec![], StepEnd::Continue);
+                let stepped = kernel.commit_step(&lease, step);
+                stepped.map(|()| rig.wait(id).state)
+            }
+        };
+        let rows = || {
+            let kinds = [RecordKind::Wait, RecordKind::Event, RecordKind::Task];
+            kinds.map(|kind| rig.observer().scan(kind).unwrap())
+        };
+        let before = rows();
+        assert!(
+            before[0].is_empty(),
+            "{reach:?}: no wait is stored before the call"
+        );
+        *locked(&store.correlated) = Some(long);
+        assert_eq!(
+            create(),
+            Err(KernelError::Unavailable),
+            "{reach:?}: the search refuses the page, and the call completes no wait by its last row"
+        );
+        assert!(
+            locked(&store.correlated).is_none(),
+            "{reach:?}: the page was read"
+        );
+        assert_eq!(
+            rows(),
+            before,
+            "{reach:?}: no wait is stored, and every event and task stands at its version"
+        );
+        assert_eq!(
+            create(),
+            Ok(WaitState::Completed),
+            "{reach:?}: over pages within the limit the same call stores the wait completed"
+        );
+        assert_eq!(rig.wait(id).state, WaitState::Completed, "{reach:?}");
+        let handled = rig.event(completion);
+        assert_eq!(
+            (handled.status, handled.task),
+            (EventStatus::Handled, Some(lease.task)),
+            "{reach:?}"
+        );
+    }
 }
