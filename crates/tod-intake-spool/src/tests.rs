@@ -4365,6 +4365,16 @@ fn a_failed_sync_on_a_first_open_takes_the_log_it_made_away() {
     case.remove();
 }
 
+/// `AtClose` runs its function when the engine frees the SQL function that owns it, which `sqlite3_close`
+/// does after it has closed the connection's files.
+struct AtClose<F: Fn()>(F);
+
+impl<F: Fn()> Drop for AtClose<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 /// When the first opener's directory sync fails, the second opener's wait for the opening lock reaches the busy
 /// timeout before it can take a handle on the log.
 #[test]
@@ -4384,7 +4394,35 @@ fn a_second_opener_gets_no_handle_on_the_log_of_a_first_open_whose_sync_fails() 
         *second.borrow_mut() = Some((made, joined));
         Err(std::io::Error::from_raw_os_error(5))
     };
-    let refused = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &failed);
+    let closed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = |at: &Path| {
+        let connection = connect(at)?;
+        let (seen, dir, log) = (Arc::clone(&closed), dir.clone(), log.clone());
+        let close = AtClose(move || {
+            let held = File::open(&dir).is_ok_and(|second| {
+                matches!(
+                    second.try_lock_shared(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                )
+            });
+            if let Ok(mut seen) = seen.lock() {
+                seen.push((super::absent(&log), held));
+            }
+        });
+        connection
+            .create_scalar_function(
+                "spool_test_close",
+                0,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |_| {
+                    let _ = &close;
+                    Ok(0_i64)
+                },
+            )
+            .expect("make the function that the close frees");
+        Ok(connection)
+    };
+    let refused = IntakeSpool::enter(&dir, observed, |at: &Path| File::open(at), &failed);
     let (made, joined) = second.take().expect("the first open syncs its handle");
     assert!(made, "the first open's log stands while its sync runs");
     assert_eq!(
@@ -4406,6 +4444,12 @@ fn a_second_opener_gets_no_handle_on_the_log_of_a_first_open_whose_sync_fails() 
     assert!(
         super::absent(&log),
         "the refused connection closes before the lock's release and takes the log away"
+    );
+    assert_eq!(
+        *closed.lock().expect("the close's record"),
+        [(true, true)],
+        "at the refused connection's one close the log is gone and a second descriptor's shared try of \
+         the directory's lock is refused"
     );
     let opened = IntakeSpool::open(&dir).expect("the next open");
     assert_eq!(opened.last(&name), Ok(at(BASE + 1)), "the delivery stands");
