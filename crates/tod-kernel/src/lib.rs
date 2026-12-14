@@ -6,13 +6,17 @@
 //! and `dispatch` commits its mark before the destination call and the outcome after it; an error in
 //! one phase keeps the commits of the phases before it. `commit_step` and `register_wait` recheck each wait
 //! their first commit stored as `Open`. If the recheck read or settling commit fails, the call answers from
-//! what its first commit stored, and the host's poll settles the wait. On `Conflict`, or where the rows a verb
-//! read changed
-//! under it, the verb plans that transaction again from fresh reads; `ATTEMPTS` counts every plan of one
-//! transaction. A failure the verb cannot store as an outcome ends it with an error. `dispatch` stores a
-//! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
-//! unless the cursor holds newer evidence, and returns `SourceUnreadable`; an error of that storing commit
-//! takes its place.
+//! what the verb's first commit stored.
+//! On `Conflict`, or where the rows a verb read changed under it, the verb plans that transaction again from fresh reads.
+//! `ATTEMPTS` counts every plan of one transaction.
+//! A failure the verb cannot store as an outcome ends it with an error.
+//! `dispatch` stores a destination's refusal or unknown outcome and returns the stored state.
+//! `intake` stores a failed read and returns every chunk it knows was committed.
+//!
+//! `commit_step` and `register_wait` use the verb's lease to fence each recheck's settlement commit.
+//! Lease loss aborts that commit.
+//! A recheck commit that answers `Unavailable` may still have applied.
+//! `next_work` lists a due `Open` wait with the settlement a host can offer to `settle_wait`.
 //!
 //! `cancel_task` visits the named task and its descendants in parent-first order through `IndexEntry::ChildOf`.
 
@@ -72,9 +76,19 @@ pub enum KernelError {
     TaskCancelled,
     OutcomeUnknown,
     SourceUnreadable,
-    /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown.
+    /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown. A
+    /// compartment or destination mismatch on the path to `owner` also returns it, on each call that reaches
+    /// the same check over the same rows. An operation id derives from its destination and its task's
+    /// compartment. Planning a replacement of an `Intended` operation, through `request_effect` or a continuing
+    /// or parking step, returns it after the `OutOfRange` check where exactly one of the request and the stored
+    /// operation names `owner`.
+    /// Planning a new or replacement intent to `owner` then returns it where the compartment of the task's own
+    /// scope row differs from the task's.
     Unavailable,
-    /// The record a call names is absent from the store.
+    /// The record a call names is absent from the store. Planning a new or replacement intent to `owner`,
+    /// through `request_effect` or a continuing or parking step, also returns it with the key of the leased
+    /// task's own scope where that scope's row is absent; planning an intent to another destination reads no
+    /// scope row.
     NotFound(Key),
     /// A timeout asked to settle a wait whose deadline the store's clock has yet to reach.
     NotDue,
@@ -101,6 +115,8 @@ pub enum KernelError {
     /// its state-only answers and its admission, which come first. A payload replacement of an `Intended`
     /// operation that would leave fewer than three is refused the same way. An alert whose onset passes the
     /// time range of an id is refused by `raise_alerts` with no record committed.
+    /// For sends to `owner`, `dispatch` resolves state-only answers and admission before loading the payload,
+    /// then checks versions.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,

@@ -679,49 +679,129 @@ mod tests {
     }
 
     const ALONE: &str = "stores-alone-child";
+    const CONTROL: &str = "stores-alone-control";
+    /// The control reserves `SPARES` low descriptor numbers, so the wiring opens the parent above them.
+    const SPARES: usize = 32;
+
+    fn descriptors() -> Vec<i32> {
+        let listed: Vec<i32> = fs::read_dir("/dev/fd")
+            .expect("the process's descriptors list")
+            .map(|entry| {
+                let name = entry.expect("a descriptor's entry").file_name();
+                let number = name.to_str().and_then(|name| name.parse().ok());
+                number.expect("a descriptor's number")
+            })
+            .collect();
+        // The listing's own descriptor closed with the statement above, and its entry is gone.
+        let mut open: Vec<i32> = listed
+            .into_iter()
+            .filter(|fd| fs::symlink_metadata(format!("/dev/fd/{fd}")).is_ok())
+            .collect();
+        open.sort_unstable();
+        open
+    }
+
+    fn numbers(out: &str, word: &str) -> Vec<i32> {
+        let mark = format!("{ALONE} {word} ");
+        out.lines()
+            .filter_map(|line| line.split_once(&mark))
+            .map(|(_, rest)| {
+                let number = rest.split(' ').next().and_then(|fd| fd.parse().ok());
+                number.expect("a descriptor's number")
+            })
+            .collect()
+    }
 
     /// The child process runs this case alone, so each open takes the lowest free descriptor number.
     #[test]
     fn the_roots_parent_is_closed_before_either_store_is_made() {
         const CASE: &str = "stores::tests::the_roots_parent_is_closed_before_either_store_is_made";
         if !std::env::args().any(|arg| arg == ALONE) {
-            let binary = std::env::current_exe().expect("the test binary");
-            let child = std::process::Command::new(binary)
-                .args(["--exact", CASE, "--nocapture", "--test-threads=1", ALONE])
-                .output()
-                .expect("the child runs");
-            let out = String::from_utf8_lossy(&child.stdout);
-            let err = String::from_utf8_lossy(&child.stderr);
-            assert!(child.status.success(), "{out} {err}");
+            let alone = |mode: &[&str]| {
+                let binary = std::env::current_exe().expect("the test binary");
+                let child = std::process::Command::new(binary)
+                    .args(["--exact", CASE, "--nocapture", "--test-threads=1", ALONE])
+                    .args(mode)
+                    .output()
+                    .expect("the child runs");
+                let out = String::from_utf8_lossy(&child.stdout).into_owned();
+                let err = String::from_utf8_lossy(&child.stderr);
+                assert!(child.status.success(), "{out} {err}");
+                assert!(
+                    out.contains(&format!("{ALONE} listed the stores' descriptors\n")),
+                    "the child ran the case to its end: {out} {err}"
+                );
+                out
+            };
+            let (first, control) = (alone(&[]), alone(&[CONTROL]));
+            let kept = numbers(&first, "keeps");
+            assert!(!kept.is_empty(), "the stores keep descriptors: {first}");
+            assert_eq!(
+                numbers(&control, "duplicate"),
+                numbers(&first, "parent"),
+                "the control's duplicate takes the number of the parent's descriptor in the first run: \
+                 {first} {control}"
+            );
+            let beside = numbers(&control, "keeps");
             assert!(
-                out.contains(&format!("{ALONE} compared the two files\n")),
-                "the child ran the case to its end: {out} {err}"
+                beside.last() < numbers(&control, "parent").first(),
+                "the control's stores stand below the wiring's own handle on the parent, so that handle's \
+                 close moves none of them: {control}"
+            );
+            let lower: Vec<i32> = beside.iter().map(|fd| fd - 1).collect();
+            assert_eq!(
+                kept, lower,
+                "each descriptor the stores keep stands one number lower than in the control, whose stores \
+                 were made beside an open handle on the parent at the parent's number: {first} {control}"
             );
             return;
         }
+        let control = std::env::args().any(|arg| arg == CONTROL);
         let case = scratch("parent");
         let root = case.path().join("root");
-        let mut parent = None;
+        let spare = || File::open(case.path()).expect("the case's directory opens");
+        // The fill takes each free number below the highest open descriptor, so the free numbers are one range.
+        let highest = descriptors().last().copied();
+        let mut fill = Vec::new();
+        loop {
+            let file = spare();
+            if Some(file.as_raw_fd()) > highest {
+                break;
+            }
+            fill.push(file);
+        }
+        let before = descriptors();
+        let spares: Vec<File> = (0..if control { SPARES } else { 0 })
+            .map(|_| spare())
+            .collect();
+        let (mut parent, mut held) = (None, None);
         let made = create_with(&root, |dir| {
             parent = Some(dir.as_raw_fd());
+            drop(spares);
+            if control {
+                held = Some(dir.try_clone()?);
+            }
             dir.sync_all()
         })
         .expect("both stores are made");
         let fd = parent.expect("the sync ran");
-        let identity = |found: fs::Metadata| (found.dev(), found.ino());
-        let held = fs::metadata(format!("/dev/fd/{fd}")).map(identity);
-        let store = fs::metadata(root.join(RECORDS).join(tod_store_sqlite::FILE_NAME));
-        assert_eq!(
-            held.ok(),
-            Some(identity(store.expect("the record store's file"))),
-            "the record store's file takes the number of the parent's descriptor, closed behind its sync"
-        );
-        drop(made);
+        println!("{ALONE} parent {fd}");
+        let duplicate = held.as_ref().map(AsRawFd::as_raw_fd);
+        if let Some(fd) = duplicate {
+            println!("{ALONE} duplicate {fd}");
+        }
+        for fd in descriptors() {
+            if !before.contains(&fd) && Some(fd) != duplicate {
+                let target = fs::read_link(format!("/dev/fd/{fd}")).ok();
+                println!("{ALONE} keeps {fd} {target:?}");
+            }
+        }
+        drop((made, held, fill));
         case.remove_stores(&root, &[])
             .expect("the stores are removed by name");
         case.remove(&[], &[case.path().to_path_buf()])
             .expect("the case's directory is removed");
-        println!("{ALONE} compared the two files");
+        println!("{ALONE} listed the stores' descriptors");
     }
 
     #[test]
