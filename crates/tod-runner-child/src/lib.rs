@@ -294,9 +294,12 @@ mod tests {
 
     #[test]
     fn a_hand_over_reaches_the_reaper_that_submit_started() {
-        let runner = ChildRunner::new(roles::lingering(Duration::ZERO));
+        let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
         let id = run_id(1);
-        assert_eq!(runner.submit(id, task()), Ok(Submitted::New));
+        let submitted = call(&runner, "the submit", move |runner| {
+            runner.submit(id, task())
+        });
+        assert_eq!(submitted, Ok(Submitted::New));
         let run = runner.run(id).expect("the accepted run");
         let pid = run.pid().expect("the run holds its child");
         let ended = roles::guarded("the attempt", move || {
@@ -317,7 +320,7 @@ mod tests {
         );
         let mut polls = 0;
         let end = loop {
-            match runner.poll(id) {
+            match call(&runner, "a poll", move |runner| runner.poll(id)) {
                 Ok(poll) => break poll,
                 Err(error) => assert_eq!(
                     Err(error),
@@ -342,44 +345,56 @@ mod tests {
             "/nonexistent/tod-runner-child-program",
         )));
         let id = run_id(1);
-        let before = starts();
-        let refused = refusing(|| runner.submit(id, task()));
+        let refused_submit = |what: &str| {
+            call(&runner, what, move |runner| {
+                let before = starts();
+                let refused = refusing(|| runner.submit(id, task()));
+                (refused, starts() - before)
+            })
+        };
+        let (refused, started) =
+            refused_submit("the refused submit of a program that names no file");
         assert!(
             reaper_refused(&refused),
             "the reaper's refused start answers ahead of the start of a program that names no file: {refused:?}"
         );
         assert_eq!(
-            starts(),
-            before,
+            started, 0,
             "the refused submit attempts no start of the program that names no file"
         );
         runner.set_launch(roles::lingering(Duration::ZERO));
-        let refused = refusing(|| runner.submit(id, task()));
+        let (refused, started) = refused_submit("the refused submit of a launch that would start");
         assert!(
             reaper_refused(&refused),
             "a launch that would start answers the reaper's refusal: {refused:?}"
         );
         assert_eq!(
-            starts(),
-            before,
+            started, 0,
             "the refused submit attempts no start of the launch that would start, so no child of it stands"
         );
+        let polled = call(&runner, "the poll of the free id", move |runner| {
+            runner.poll(id)
+        });
         assert!(
-            matches!(runner.poll(id), Err(error) if error.kind() == PortErrorKind::Refused),
+            matches!(polled, Err(error) if error.kind() == PortErrorKind::Refused),
             "the refused submit leaves the id free"
         );
         assert!(
             format!("{runner:?}").contains("runs: 0"),
             "the refused submits record no run"
         );
+        let (submitted, started) = call(&runner, "the accepted submit", move |runner| {
+            let before = starts();
+            let submitted = runner.submit(id, task());
+            (submitted, starts() - before)
+        });
         assert_eq!(
-            runner.submit(id, task()),
+            submitted,
             Ok(Submitted::New),
             "with the reaper's start free, the id is new"
         );
         assert_eq!(
-            starts(),
-            before + 1,
+            started, 1,
             "the accepted submit makes the one start of the case"
         );
         let pid = runner
@@ -394,16 +409,27 @@ mod tests {
 
     #[test]
     fn the_drop_kills_each_run_at_its_own_grace_end() {
-        let runner = ChildRunner::new(roles::lingering(GRACE));
+        let runner = Arc::new(ChildRunner::new(roles::lingering(GRACE)));
         let (second, first) = (run_id(1), run_id(2));
-        assert_eq!(runner.submit(second, task()), Ok(Submitted::New));
+        let submitted = call(&runner, "the second run's submit", move |runner| {
+            runner.submit(second, task())
+        });
+        assert_eq!(submitted, Ok(Submitted::New));
         let second_run = runner.run(second).expect("the accepted run");
         let watched = second_run.pid().expect("the run holds its child");
         runner.set_launch(roles::watching(watched, Duration::ZERO));
-        assert_eq!(runner.submit(first, task()), Ok(Submitted::New));
+        let submitted = call(&runner, "the first run's submit", move |runner| {
+            runner.submit(first, task())
+        });
+        assert_eq!(submitted, Ok(Submitted::New));
         let first_run = runner.run(first).expect("the accepted run");
         let watcher = first_run.pid().expect("the run holds its child");
         first_run.preset(0, 1);
+        assert_eq!(
+            Arc::strong_count(&runner),
+            1,
+            "the case holds the adapter's one reference, so the drop thread's drop of it is the adapter's drop"
+        );
         let entry = Instant::now();
         child::set_clock(watched, Some(entry));
         let (done, dropped) = mpsc::channel();
