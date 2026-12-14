@@ -595,12 +595,13 @@ mod tests {
         let pid = child.id();
         let failed = super::fail_reads(pid);
         let clock = HeldClock(pid);
-        super::set_clock(pid, Some(Instant::now()));
+        let begun = Instant::now();
+        super::set_clock(pid, Some(begun));
+        let grace_end = begun + grace;
         let (done, result) = mpsc::channel();
         thread::spawn(move || {
-            let grace_end = Instant::now() + grace;
             let ended = end(&mut child, grace_end, grace_end + REAP_BOUND, true);
-            let _ = done.send((ended, grace_end, child));
+            let _ = done.send((ended, child));
         });
         let mut paces = 0;
         while !roles::exited(pid) && !roles::gone(pid) {
@@ -608,10 +609,14 @@ mod tests {
             assert!(paces < roles::BOUND, "the shell exits at its input's end");
             thread::sleep(PACE);
         }
-        drop(clock);
-        let ((killed, outcome), grace_end, mut child) = result
+        while Instant::now() < grace_end {
+            thread::sleep(PACE);
+        }
+        super::set_clock(pid, Some(grace_end));
+        let ((killed, outcome), mut child) = result
             .recv_timeout(roles::HANG_GUARD)
             .expect("end returns inside the hang guard");
+        drop(clock);
         assert!(
             matches!(outcome, Outcome::Reaped),
             "the attempt collects the child that exited inside its grace, though each read of its state fails"

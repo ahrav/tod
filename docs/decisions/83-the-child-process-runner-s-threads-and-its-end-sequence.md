@@ -72,8 +72,10 @@ Each run holds a clone of that sender, so a hand-over starts no thread: the end 
 its run through the channel. The reaper holds each child it was handed. For an entry that owes its kill it sends
 the kill ahead of the entry's first status read. While the system refuses that kill, it sends the kill again at
 each pace and reads the child's state behind each refusal, so a child that
-exits by itself behind a refused kill is collected and its run marked reaped, and a child that runs on keeps its
-entry and the owed kill. It reads the state of every
+exits by itself behind a refused kill is collected and its run marked reaped while its state read works, and a
+child that runs on keeps its entry and the owed kill. Where the system refuses that read as well, the exited child
+stays with the reaper, uncollected, as
+`83-the-child-process-runner-reads-a-child-s-state-by-one-waitid.md` states. It reads the state of every
 other held child at a pace of 1 ms until a read shows its exit and the wait collects it, then marks
 the run reaped. Where the read of a child that owes no kill fails, the wait answers in its place, so a killed
 child whose state the system refuses to report is collected all the same; a child whose read failed while its
@@ -104,8 +106,18 @@ is owed. No case drives a failed start of a drop thread.
 A refused kill ends the attempt at once, with no status wait behind it: `poll` and `stop` answer `Unavailable`
 with the system's error number and the child stays with the run, and a later call waits no grace and sends the
 kill again, which the system can refuse the same way. A kill that finds no process under the child's id counts
-as sent, and the status wait behind it reports that no such child stands. A refused status wait ends the attempt
-the same way, and a later call sends the kill only where no attempt sent one. A status read that fails is no
+as sent, and the status wait behind it reports that no such child stands. A refused status wait behind the grace's
+end ends the attempt the same way, and a later call sends the kill only where no attempt sent one. A refused
+status wait inside the grace ends no attempt there. Since 0d94d60 the grace loop of `end` takes every error of
+`status` for no news, the error of a wait in the same way as the error of a status read, which `status` returns
+in one form. The attempt paces on and makes the wait again at each pace. At the grace's end it sends the kill
+where one is owed, to a child that has exited, and its first status check behind the kill reports the wait's
+error where the wait is still refused; where the system refuses that kill, the kill's error is reported in its
+place, and where the deadline has passed by that check the attempt ends as late and the child goes to the reaper.
+A caller thus reads a wait refused inside the grace up to one grace late. The change that tells the two errors
+apart, a read error taken for a running child inside `status` while the kill is owed and a grace loop that ends
+the attempt at an error, stands on the follow-up list of the runner's next cycle with a seam that fails std's
+wait alone; no case fails that wait. A status read that fails is no
 refused wait: inside the grace it is no news and the kill goes out at the grace's end, and behind the kill the
 status wait answers in its place, as `83-the-child-process-runner-reads-a-child-s-state-by-one-waitid.md`
 states. `poll` and `stop` answer
