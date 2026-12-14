@@ -109,9 +109,6 @@ mod plan {
         }
     }
 
-    /// Over the seeds 0 to 63 the plans of each shape reach the sizes that decision 11 gives the effect rows:
-    /// two and three slots, one and two finding-serving tasks beside the goal pair, tasks of one and of two
-    /// rows, a first effect row at each destination, and both closing verbs.
     #[test]
     fn the_plans_of_the_seeds_reach_the_sizes_of_their_shape() {
         for (shape, case) in [(I2_SHAPE, I2), (crate::ALL_WORDS_SHAPE, crate::ALL_WORDS)] {

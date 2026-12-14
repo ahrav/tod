@@ -60,8 +60,6 @@ fn the_binary_replays_both_acceptance_cases_outside_the_normal_schedule() {
     }
 }
 
-/// With no `--case` the binary runs the cases of `cases::all()` in list order and no acceptance case of
-/// `replay_cases`, and each line it prints equals the line of that case run in process.
 #[test]
 fn the_binary_runs_its_listed_cases_alone_where_no_case_is_named() {
     let output = Command::new(env!("CARGO_BIN_EXE_tod-sim"))

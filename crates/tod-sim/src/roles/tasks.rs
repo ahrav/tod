@@ -755,7 +755,6 @@ mod tests {
         (method, Box::new(grant))
     }
 
-    /// The entry that grants `slot`'s next `method` call `FailBefore`.
     fn refuse(slot: SlotId, method: Method) -> Ahead {
         let grant = move |engine: &Scripted, nth| engine.grant(slot, nth, Grant::FailBefore);
         (method, Box::new(grant))
@@ -1135,8 +1134,6 @@ mod tests {
         }
     }
 
-    /// A slot on a planned task whose first `dispatch` wrote at the destination and lost its answer: the
-    /// operation is `Unknown` beside a held write.
     fn lost_answer(rig: &Rig, slot: &mut SlotContext) -> (ExpectedWork, TaskId, OperationId) {
         let (expected, task) = planned(rig, slot);
         assert_eq!(claim(slot, &expected), Ok(Did::Acted));
@@ -1147,8 +1144,6 @@ mod tests {
         (expected, task, id)
     }
 
-    /// While a task of the cancel set is not `Cancelled`, the host step makes no receipt call for its held
-    /// write. Behind the planned cancel the closing verb confirms the operation and counts row 4's witness.
     #[test]
     fn a_planned_cancel_write_takes_its_receipt_behind_the_cancel() {
         for (closing, counter) in [
@@ -1174,9 +1169,6 @@ mod tests {
         }
     }
 
-    /// A held write of a task outside the cancel set takes a late receipt by `reconcile`, which looks the write
-    /// up, or by `record_receipt`, as the slot draws. Each verb confirms the operation with the held receipt and
-    /// counts no witness of row 4.
     #[test]
     fn a_late_receipt_is_reconcile_or_record_receipt_by_the_slot_s_draw() {
         let mut verbs = BTreeSet::new();
@@ -1205,10 +1197,6 @@ mod tests {
         assert_eq!(verbs, BTreeSet::from([false, true]), "the verbs drawn");
     }
 
-    /// The first `dispatch` applies its mark and writes at the destination, and the commit of its outcome is
-    /// refused, so the operation stands `Dispatched` beside a held write. For a task outside the cancel set the
-    /// run step's next `dispatch` looks the write up and confirms it. For a task of the cancel set the run step
-    /// is idle on it, and the closing verb confirms it behind the cancel.
     #[test]
     fn a_dispatched_operation_with_a_held_write_is_the_closing_verb_s_in_the_cancel_set() {
         for closing in [None, Some(Closing::RecordReceipt), Some(Closing::Reconcile)] {
@@ -1248,8 +1236,6 @@ mod tests {
         }
     }
 
-    /// The run step dispatches a row's operation behind the row's step. An intent requested ahead stays
-    /// `Intended` until its step names it again, and that step alone counts `step.named_stored`.
     #[test]
     fn a_row_s_operation_is_dispatched_behind_its_step_in_both_forms() {
         for ahead in [true, false] {
@@ -1282,8 +1268,6 @@ mod tests {
         }
     }
 
-    /// The host step binds a first row's event that is stored unbound, once: with no event stored and with the
-    /// event bound it is idle and starts no `bind`.
     #[test]
     fn the_host_binds_a_first_row_s_event_that_is_not_bound() {
         let rig = rig();
@@ -1313,10 +1297,6 @@ mod tests {
         rig.engine.release();
     }
 
-    /// Where the run enables `duplicate`, the host step records the receipt of a `Confirmed` operation once
-    /// more and counts `fault.receipt_again`. It reports the word where the stored operation moved inside the
-    /// call, here by a put nested ahead of the verb's first port call, and reports none where the operation
-    /// stands as stored.
     #[test]
     fn a_receipt_recorded_again_reports_duplicate_where_the_operation_moved() {
         for moved in [false, true] {
@@ -1367,9 +1347,6 @@ mod tests {
         }
     }
 
-    /// Where the run enables `duplicate`, the run step makes a request again, with new bytes, for a row that
-    /// has an operation, once for each row: it is idle on a row with no operation and behind the repeat that
-    /// answered `Ok`. Where the run leaves the word out, the action is idle.
     #[test]
     fn a_request_is_made_again_once_for_a_row_that_has_an_operation() {
         for enabled in [true, false] {
@@ -1411,9 +1388,6 @@ mod tests {
         }
     }
 
-    /// `goal_pair` counts on the finish that leaves both goal-serving tasks `Done` in one compartment. The
-    /// finish of the first task counts nothing, and so does the finish of a pair whose second task was born of
-    /// the second source, which stands in a compartment of its own.
     #[test]
     fn the_goal_pair_counts_where_both_tasks_are_done_in_one_compartment() {
         for (other, counted) in [(0, 1), (1, 0)] {
