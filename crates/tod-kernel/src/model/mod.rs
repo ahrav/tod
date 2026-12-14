@@ -6,7 +6,7 @@ use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelRequest};
 use tod_core::ports::record_store::{Expect, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
     ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Key, PayloadRef, RunId, ScopeId,
-    Task, TraceEntry, TraceId,
+    Task, TaskState, TraceEntry, TraceId,
 };
 use tod_core::trace::{Manifest, TraceContext, TraceError, TraceLabel, run_entry_id};
 use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy};
@@ -262,6 +262,26 @@ impl Turn<'_> {
         run_entry_id(self.run, label, self.position)
     }
 
+    /// The answer for a write of the input or the request entry, which commits under the lease's fence.
+    fn taken(&self, written: Result<Written, TraceError>) -> Result<(), KernelError> {
+        match written.map_err(kind_only)? {
+            Written::New => Ok(()),
+            Written::Taken | Written::Guarded => Err(KernelError::Contended),
+            Written::Fenced => Err(self.lost()),
+        }
+    }
+
+    /// `renew`'s answer for a lease the fence refused: `TaskCancelled` where a fresh read finds the task
+    /// cancelled, and `LeaseLost` otherwise.
+    fn lost(&self) -> KernelError {
+        let held = self.kernel.fetch::<Task>(Key::Task(self.task.id));
+        if held.is_ok_and(|(task, _)| task.state == TaskState::Cancelled) {
+            KernelError::TaskCancelled
+        } else {
+            KernelError::LeaseLost
+        }
+    }
+
     fn send(
         &self,
         history: History,
@@ -283,7 +303,7 @@ impl Turn<'_> {
             .fold(self.admission.clone(), |tx, id| {
                 tx.check(Key::TraceEntry(id), Expect::Absent)
             });
-        taken(kernel.write_guarded_entry(input, &context, kind, append, &guarded))?;
+        self.taken(kernel.write_guarded_entry(input, &context, kind, append, &guarded))?;
         let mut parts = history.parts;
         parts.insert(0, EvidenceRef::Blob(instructions));
         parts.push(EvidenceRef::Trace(input));
@@ -294,7 +314,7 @@ impl Turn<'_> {
         let (written, stored) = kernel
             .record_request_at(request, &context, &manifest, &self.admission)
             .map_err(kind_only)?;
-        taken(Ok(written))?;
+        self.taken(Ok(written))?;
         let entry = kernel.trace_entry(request).map_err(kind_only)?;
         let task = self.task;
         let own = entry.task == task.id
@@ -360,7 +380,7 @@ impl Turn<'_> {
         let settled = kernel.settle_applied(self.scope, self.correlation, asked);
         match wrote.map_err(kind_only)? {
             Written::New => {}
-            Written::Taken | Written::Guarded => {
+            Written::Taken | Written::Guarded | Written::Fenced => {
                 let refused = PortError::new(PortErrorKind::Refused, "");
                 return Err(KernelError::Trace(TraceError::Port(refused)));
             }
@@ -381,12 +401,5 @@ impl Turn<'_> {
                 charge,
             },
         })
-    }
-}
-
-fn taken(written: Result<Written, TraceError>) -> Result<(), KernelError> {
-    match written.map_err(kind_only)? {
-        Written::New => Ok(()),
-        Written::Taken | Written::Guarded => Err(KernelError::Contended),
     }
 }

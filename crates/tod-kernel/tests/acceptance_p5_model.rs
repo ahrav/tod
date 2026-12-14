@@ -21,7 +21,7 @@ use tod_core::records::{
     SourceId, Spend, TaskId, TaskState, TraceEntry, TraceId, Wait, WaitState, WorkerId, encode,
 };
 use tod_core::trace::{Manifest, TraceError, TraceLabel, run_entry_id};
-use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy};
+use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelOutcome, ModelPolicy};
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
 mod support;
@@ -2997,6 +2997,87 @@ mod acceptance {
                 assert_eq!(case.entry(TraceLabel::Input, sent as u64), None);
                 let rule = "each turn ahead of the plant sent once";
                 assert_eq!(case.stand_in().calls().len(), sent, "{rule}");
+            }
+        }
+
+        #[test]
+        fn a_lease_lost_ahead_of_the_send_is_answered_as_lost() {
+            let mut draws = stream("a_lease_lost_ahead_of_the_send_is_answered_as_lost");
+            let policy = policy(&mut draws);
+            let append = text(&mut draws, "turn:");
+            let losses = [
+                ("a takeover", KernelError::LeaseLost),
+                ("a cancel", KernelError::TaskCancelled),
+            ];
+            for (loss, want) in losses {
+                for commit in [INPUT_COMMIT, REQUEST_COMMIT] {
+                    let case = Case::new(policy.clone(), ROOMY);
+                    let rig = &case.rig;
+                    let (handle, peer) = (case.handle(), case.handle());
+                    let lease = handle.worker.lease(rig, case.scope);
+                    handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                    let (taker, clock, task) =
+                        (peer.worker.kernel.clone(), rig.worker_store(), lease.task);
+                    let took = Arc::new(Mutex::new(Vec::new()));
+                    let kept = took.clone();
+                    before_commit(&handle.worker.store, commit, move || {
+                        let done = if loss == "a takeover" {
+                            // The store's clock passes the lease's expiry, so the peer's claim is granted.
+                            clock.advance(LEASE_TERM_MS + 1);
+                            taker.claim(task).map(|taken| taken.token)
+                        } else {
+                            taker.cancel_task(task).map(|()| lease.token)
+                        };
+                        kept.lock().unwrap().push(done);
+                    });
+                    let tried = handle.worker.hooked().commit_attempts().len();
+                    let answer = handle.call(&case, &lease, &append);
+                    let leg = format!("{loss} before commit {commit}");
+                    assert_eq!(answer, Err(want.clone()), "{leg}");
+                    let (stored, _) = rig.task(task);
+                    let token = lease.token.successor().unwrap();
+                    let done = took.lock().unwrap().clone();
+                    if loss == "a takeover" {
+                        assert_eq!(done, [Ok(token)], "{leg}: the peer's claim was granted");
+                        assert_eq!(stored.state, TaskState::Running, "{leg}");
+                    } else {
+                        assert_eq!(
+                            done,
+                            [Ok(lease.token)],
+                            "{leg}: the peer's cancel committed"
+                        );
+                        assert_eq!(stored.state, TaskState::Cancelled, "{leg}");
+                    }
+                    assert_eq!(
+                        stored.fencing_token, token,
+                        "{leg}: the stored token moved on"
+                    );
+                    let fenced = Err(CommitError::Fenced(task));
+                    let attempts = handle.worker.hooked().commit_attempts()[tried..].to_vec();
+                    let entered = commit - INPUT_COMMIT;
+                    let mut want = vec![Ok(()); 1 + entered];
+                    want.extend([fenced, Ok(())]);
+                    let rule = "the fence refused the turn's commit, and the settle followed";
+                    assert_eq!(attempts, want, "{leg}: {rule}");
+                    assert_eq!(
+                        handle.quotes.invoked(),
+                        0,
+                        "{leg}: the port's call is not invoked"
+                    );
+                    assert!(case.stand_in().calls().is_empty(), "{leg} sends nothing");
+                    assert_eq!(case.entry(TraceLabel::Request, 0), None, "{leg}");
+                    assert_eq!(
+                        case.entry(TraceLabel::Input, 0).is_some(),
+                        commit == REQUEST_COMMIT,
+                        "{leg}: the input stands where its commit came first"
+                    );
+                    let spend = case.spend();
+                    assert_eq!(
+                        (spend.holds.len(), spend.settled),
+                        (0, NOTHING),
+                        "{leg}: the hold is settled at nothing"
+                    );
+                }
             }
         }
 

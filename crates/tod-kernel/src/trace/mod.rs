@@ -214,6 +214,7 @@ impl Kernel {
         match self.ports.record_store.commit(put) {
             Ok(()) => Ok(Written::New),
             Err(CommitError::Conflict(key)) if key == Key::TraceEntry(id) => Ok(Written::Taken),
+            Err(CommitError::Fenced(_)) => Ok(Written::Fenced),
             Err(CommitError::Conflict(key))
                 if guards
                     .guards()
@@ -286,6 +287,8 @@ pub(crate) enum Written {
     New,
     Taken,
     Guarded,
+    /// The store's fence refused the lease token that `guards` hold.
+    Fenced,
 }
 
 /// `Conflict`, `Fenced` and `Invalid` leave every record unchanged, so they are `Refused`. `Unavailable` can be a

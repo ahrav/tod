@@ -22,3 +22,9 @@ worst case with the store's `TRANSACTION_BOUND` of 64 and answers `TooLarge` whe
 nothing quoted, minted, reserved or written. A chain of 56 scopes is the deepest that takes a model turn. The
 comparison uses the worst case whatever the run's history holds, so a run's first turn and a turn behind a
 fault get the same answer. `begin_run` makes no such commit and stores a checkpoint under a deeper chain.
+
+**A lost lease.** Where the store's fence refuses the input commit or the request commit, the lease was lost
+before the send. The turn settles its hold at nothing, sends nothing and answers `LeaseLost`, or
+`TaskCancelled` where a fresh read finds the task cancelled, as `renew` answers. The port refusal with an empty
+detail stays the answer of a write refused behind the send, so a host tells a lost lease with nothing sent from
+a sent turn whose entry was refused. The trace's public methods commit under no fence and keep their refusals.
