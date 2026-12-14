@@ -1250,7 +1250,9 @@ mod acceptance {
             world.stream.borrow_mut().shuffle(&mut rows);
             let before = world.state();
             for key in &rows {
-                assert!(world.kernel().read(home, key).is_ok(), "{key:?} is served");
+                let stored = rig.row(key).into_record();
+                let served = world.kernel().read(home, key);
+                assert_eq!(served, Ok(stored), "{key:?} is served as stored");
             }
             assert_eq!(
                 world.state(),
