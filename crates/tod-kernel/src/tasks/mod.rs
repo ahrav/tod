@@ -332,9 +332,27 @@ impl Kernel {
                     intents.push((request, current));
                 }
             }
-            // The bound check reserves one entry for the task before `plan_effect` stores any payload.
+            // The bound check reserves one entry for the task before `plan_effect` stores any payload. `rest`
+            // holds the puts that follow in the commit, in its order: each intent, each handled event and the
+            // task. The size refusal applies only to a plan whose completion choices and row expectations
+            // still hold.
             if transaction.len() + intents.len() + events.len() + 1 > TRANSACTION_BOUND {
-                return Err(KernelError::TooLarge);
+                let puts = intents.iter().map(|(request, current)| {
+                    let expect = current
+                        .as_ref()
+                        .map_or(Expect::Absent, |(_, expect)| *expect);
+                    (Key::Operation(operation_id(&task, request)), expect)
+                });
+                let marks = events.iter().map(|(&id, (_, event_version))| {
+                    (Key::Event(id), Expect::Version(*event_version))
+                });
+                let rest = puts
+                    .chain(marks)
+                    .chain([(Key::Task(task.id), Expect::Version(version))]);
+                if self.finds_again(&lookups)? && self.stands(&transaction)? && self.hold(rest)? {
+                    return Err(KernelError::TooLarge);
+                }
+                return Ok(Plan::Retry);
             }
             for (request, current) in intents {
                 if let Some((operation, expect)) = self.plan_effect(&task, request, current)? {
