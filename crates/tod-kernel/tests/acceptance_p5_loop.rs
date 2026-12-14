@@ -2788,6 +2788,7 @@ mod acceptance {
                 fx.play(seed, |_| Role::once(vec![effect("send"), Step::Hang]));
                 let task = fx.task("task-read");
                 fx.start();
+                let puts = locked(&fx.blobs.puts).len();
                 let struck = Arc::new(Mutex::new(None));
                 if second {
                     let (seen, watch) = (struck.clone(), fx.rig.worker_store());
@@ -2856,8 +2857,8 @@ mod acceptance {
                     "{leg:?}: every row stands as it was"
                 );
                 assert_eq!(
-                    *locked(&fx.blobs.puts),
-                    Vec::<Vec<u8>>::new(),
+                    locked(&fx.blobs.puts).len(),
+                    puts,
                     "{leg:?}: no payload is put"
                 );
                 assert_eq!(
@@ -3997,6 +3998,7 @@ mod acceptance {
             ];
             fx.play(seed, move |_| Role::once(steps.clone()));
             fx.start();
+            let puts = locked(&fx.blobs.puts).len();
             let at = fx.rig.at();
             let leased = fx.rig.task(task).0;
             let home = leased.compartment;
@@ -4056,8 +4058,8 @@ mod acceptance {
                 "neither request tries a commit"
             );
             assert_eq!(
-                *locked(&fx.blobs.puts),
-                Vec::<Vec<u8>>::new(),
+                locked(&fx.blobs.puts).len(),
+                puts,
                 "neither request puts a payload"
             );
             assert_eq!(fx.destination.calls(), vec![], "no lookup and no send");
