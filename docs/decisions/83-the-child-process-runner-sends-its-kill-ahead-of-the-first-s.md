@@ -19,7 +19,9 @@ status only once a read reports the child's exit. The wait of a child whose exit
 returns that exit and no stop. A traced child's stop reads as another report than an exit, and a leader that
 ended while a thread of its process runs on reads as running, so the attempt paces on to the grace's end in both
 states. A read that finds no child of the host under the id (`ECHILD`) counts as collected and sends no
-kill, so a process id that the system reaped and gave to another process receives no signal. At the grace's end
+kill, so a process id that the system reaped and gave to another process receives no signal; a unit case
+collects a shell by its own wait and holds that `end`, with the kill owed, then answers reaped with no kill
+sent. At the grace's end
 the attempt sends the kill and only then goes on with the status reads, at the pace of 1 ms until its deadline,
 and waits for the status behind the read of the exit. A read that fails inside the grace is no news, so the kill
 still goes out at the grace's end; behind the kill the wait answers in the place of a read that failed. The

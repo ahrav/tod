@@ -522,6 +522,39 @@ mod tests {
     }
 
     #[test]
+    fn end_counts_a_child_that_another_wait_collected_as_reaped_and_sends_no_kill() {
+        let (mut child, input, _output) = Launch::new("/bin/sh").start().expect("the shell starts");
+        drop(input);
+        let pid = child.id();
+        let (waited, read, (killed, outcome)) = roles::guarded("the wait and the end", move || {
+            let waited = child.wait();
+            let read = crate::status::read(pid);
+            let now = Instant::now();
+            (waited, read, end(&mut child, now, now + REAP_BOUND, true))
+        });
+        assert!(
+            matches!(&waited, Ok(status) if status.code() == Some(0)),
+            "the case's own wait collects the shell's exit at its input's end: {waited:?}"
+        );
+        assert!(
+            roles::gone(pid),
+            "the case's wait takes the id out of the process table"
+        );
+        assert!(
+            matches!(&read, Err(error) if error.raw_os_error() == Some(super::ECHILD)),
+            "a read of the state of an id that is no child of the host fails with ECHILD: {read:?}"
+        );
+        assert!(
+            matches!(outcome, Outcome::Reaped),
+            "end counts an id that is no child of the host as collected"
+        );
+        assert!(
+            killed.is_none(),
+            "end, with its kill owed, sends no kill to an id that is no child of the host"
+        );
+    }
+
+    #[test]
     fn end_sends_the_owed_kill_and_collects_the_child_where_every_state_read_fails() {
         let grace = Duration::from_millis(20);
         let (mut child, input, _output) = Launch::new("/bin/sh").start().expect("the shell starts");
