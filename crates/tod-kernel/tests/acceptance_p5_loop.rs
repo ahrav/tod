@@ -103,6 +103,7 @@ impl Fixture {
         let logged = Arc::new(Logged {
             inner: runner.clone(),
             submits: Mutex::new(vec![]),
+            submitted: Mutex::new(vec![]),
             submit_errors: Mutex::new(vec![]),
             stop_errors: Mutex::new(vec![]),
             polls: AtomicUsize::new(0),
@@ -243,6 +244,7 @@ impl Fixture {
 struct Logged {
     inner: Arc<InMemoryRunner>,
     submits: Mutex<Vec<(CorrelationId, TaskId)>>,
+    submitted: Mutex<Vec<Result<Submitted, PortErrorKind>>>,
     submit_errors: Mutex<Vec<PortErrorKind>>,
     stop_errors: Mutex<Vec<PortErrorKind>>,
     polls: AtomicUsize,
@@ -270,9 +272,9 @@ impl Runner for Logged {
             hook();
         }
         locked(&self.submits).push((run, task));
-        self.inner
-            .submit(run, task)
-            .inspect_err(|error| locked(&self.submit_errors).push(error.kind()))
+        let submitted = self.inner.submit(run, task);
+        locked(&self.submitted).push(submitted.as_ref().copied().map_err(PortError::kind));
+        submitted.inspect_err(|error| locked(&self.submit_errors).push(error.kind()))
     }
 
     fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError> {
@@ -3839,6 +3841,11 @@ mod acceptance {
                     fx.submits(),
                     [(minted, task)],
                     "the wake submits the seeded id once"
+                );
+                assert_eq!(
+                    *locked(&fx.logged.submitted),
+                    [failed.map_or(Ok(Submitted::Duplicate), Err)],
+                    "the seeded run answers the wake's submit Duplicate, or the armed failure answers it"
                 );
                 assert_eq!(
                     *locked(&before),
