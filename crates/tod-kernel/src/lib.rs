@@ -113,12 +113,7 @@ pub enum KernelError {
     TooLarge,
     /// Other handles changed the records the call read on each of its attempts.
     Contended,
-    /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, a lease
-    /// expiry leaves no later store time, or an operation's store version leaves too few versions for
-    /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
-    /// its state-only answers and its admission, which come first. A payload replacement of an `Intended`
-    /// operation that would leave fewer than three is refused the same way. An alert whose onset passes the
-    /// time range of an id is refused by `raise_alerts` with no record committed.
+    /// A time, fencing token, spend total, or required record version exceeds its representable range.
     /// For sends to `owner`, `dispatch` resolves state-only answers and admission before loading the payload,
     /// then checks versions.
     OutOfRange,
@@ -178,7 +173,7 @@ impl fmt::Display for KernelError {
             ),
             Self::Contended => f.write_str("the records kept changing under the call"),
             Self::OutOfRange => {
-                f.write_str("a clock, a token or an operation's store version is out of range")
+                f.write_str("a time, token, spend amount or record version is out of range")
             }
             Self::NotLeased => f.write_str("no claim granted the lease"),
             Self::Trace(error) => write!(f, "the trace refused: {error}"),

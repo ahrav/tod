@@ -139,17 +139,15 @@ impl Case {
         let quotes = Quotes::over(wired.model_access);
         let replies = LostReply::over(store.clone());
         let draws = Draws::over(wired.entropy);
-        let destination = rig.destination.sharing("worker", vec![]);
         wired.record_store = replies.clone();
         wired.blob_store = blobs.clone();
         wired.model_access = quotes.clone();
         wired.entropy = draws.clone();
-        wired.destination = destination.clone();
+        wired.destination = rig.destination.sharing("worker", vec![]);
         let id = WorkerId::mint(rig.at(), rig.draw()).unwrap();
         let kernel = Arc::new(Kernel::new(wired, id));
         let worker = Worker {
             ports,
-            destination,
             store,
             kernel,
         };
@@ -918,7 +916,7 @@ mod acceptance {
             let token = lease.token.successor().unwrap();
             let stale = Lease::new(lease.task, token, lease.expires_at);
             let (kernel, caller) = (handle.kernel(), handle.records());
-            let destination = &handle.worker.destination;
+            let destination = &rig.destination;
             let (run, policy) = (case.run, &case.policy);
             let checkpoint = Key::TraceEntry(run_entry_id(run, TraceLabel::Checkpoint, 0));
             let refusals = [
@@ -1392,7 +1390,7 @@ mod acceptance {
             let handle = parked.handle();
             let lease = handle.worker.lease(rig, parked.scope);
             let (kernel, caller) = (handle.kernel(), handle.records());
-            let destination = &handle.worker.destination;
+            let destination = &rig.destination;
             let states = [
                 (TaskState::Waiting, KernelError::IllegalTransition),
                 (TaskState::Cancelled, KernelError::TaskCancelled),
@@ -1477,7 +1475,7 @@ mod acceptance {
                 bare.authority = tod_core::records::Authority::empty();
                 rig.put(Record::Scope(bare));
                 let (kernel, caller) = (handle.kernel(), handle.records());
-                let destination = &handle.worker.destination;
+                let destination = &rig.destination;
                 let denied = KernelError::Denied(DenialKind::Read);
                 let policy = &revoked.policy;
                 let minted = handle.draws.drawn();
@@ -1657,7 +1655,7 @@ mod acceptance {
             let (mut held, _) = rig.task(lease.task);
             held.compartment = away;
             rig.put(Record::Task(held));
-            let (caller, destination) = (handle.records(), &handle.worker.destination);
+            let (caller, destination) = (handle.records(), &rig.destination);
             let (puts, minted) = (handle.blobs.puts().len(), handle.draws.drawn());
             let settled = strayed.spend().settled;
             let foreign = KernelError::Trace(TraceError::ForeignPart(1));
@@ -1715,8 +1713,8 @@ mod acceptance {
             );
             assert_eq!(
                 hooked.reads(&key),
-                reads + 4,
-                "the authority snapshot reads the task twice and each reservation plan reads it once"
+                reads + 5,
+                "the snapshot reads the task twice, the first reservation plan twice and the second once"
             );
             assert!(
                 spend_of(rig, retried.scope).is_none(),
@@ -1734,7 +1732,7 @@ mod acceptance {
             let handle = cancelled.handle();
             let lease = handle.worker.lease(rig, cancelled.scope);
             let (kernel, caller) = (handle.kernel(), handle.records());
-            let destination = &handle.worker.destination;
+            let destination = &rig.destination;
             assert_eq!(kernel.cancel_task(lease.task), Ok(()));
             let (task, _) = rig.task(lease.task);
             assert_eq!(task.state, TaskState::Cancelled);
@@ -1764,7 +1762,7 @@ mod acceptance {
             task.compartment = closed;
             rig.put(Record::Task(task));
             let (kernel, caller) = (handle.kernel(), handle.records());
-            let destination = &handle.worker.destination;
+            let destination = &rig.destination;
             let puts = handle.blobs.puts().len();
             let denied = KernelError::Denied(DenialKind::Read);
             assert_refused(rig.observer(), caller, destination, denied, || {
@@ -1834,7 +1832,7 @@ mod acceptance {
                     _ => foreign.kind = TraceLabel::Input.kind(),
                 }
                 rig.put(Record::TraceEntry(foreign));
-                let (caller, destination) = (handle.records(), &handle.worker.destination);
+                let (caller, destination) = (handle.records(), &rig.destination);
                 let puts = handle.blobs.puts().len();
                 assert_refused(
                     rig.observer(),
@@ -2089,7 +2087,7 @@ mod acceptance {
                     )
                 };
                 let before = seen();
-                let (caller, destination) = (second.records(), &second.worker.destination);
+                let (caller, destination) = (second.records(), &rig.destination);
                 let contended = KernelError::Contended;
                 assert_refused(rig.observer(), caller, destination, contended, || {
                     second.call(&case, &lease, &third)
@@ -2265,7 +2263,7 @@ mod acceptance {
                     orphan.id = run_entry_id(sibling.run, label, position);
                     orphan.kind = label.kind();
                     sibling.rig.put(Record::TraceEntry(orphan));
-                    let (caller, destination) = (handle.records(), &handle.worker.destination);
+                    let (caller, destination) = (handle.records(), &sibling.rig.destination);
                     let seen = || {
                         (
                             handle.draws.drawn(),
@@ -2988,7 +2986,7 @@ mod acceptance {
             );
 
             let caller = handle.records();
-            let destination = &handle.worker.destination;
+            let destination = &rig.destination;
             let denied = KernelError::Denied(DenialKind::Budget);
             let puts = handle.blobs.puts().len();
             assert_refused(rig.observer(), caller, destination, denied, || {
@@ -3134,7 +3132,7 @@ mod acceptance {
             let handle = case.handle();
             let lease = handle.worker.lease(rig, case.scope);
             let (kernel, caller) = (handle.kernel(), handle.records());
-            let destination = &handle.worker.destination;
+            let destination = &rig.destination;
             kernel.begin_run(&lease, case.run, &[]).unwrap();
             let answered = |append: &[u8]| {
                 let outcome = handle.call(&case, &lease, append);
@@ -3335,7 +3333,7 @@ mod acceptance {
                     )
                 };
                 let before = seen();
-                let (caller, destination) = (handle.records(), &handle.worker.destination);
+                let (caller, destination) = (handle.records(), &rig.destination);
                 let contended = KernelError::Contended;
                 assert_refused(rig.observer(), caller, destination, contended, || {
                     handle.call(&case, &lease, &appends[1])
@@ -3370,7 +3368,7 @@ mod acceptance {
                         )
                     };
                     let before = seen();
-                    let (caller, destination) = (turn.records(), &turn.worker.destination);
+                    let (caller, destination) = (turn.records(), &case.rig.destination);
                     let contended = KernelError::Contended;
                     assert_refused(case.rig.observer(), caller, destination, contended, || {
                         turn.call(case, lease, &appends[2])
@@ -3751,8 +3749,8 @@ mod acceptance {
                 assert_eq!(hooked.commit_attempts()[tried..], want, "{point}: {rule}");
                 assert_eq!(
                     hooked.reads(&key),
-                    reads + 5,
-                    "{point}: two snapshots read the task twice each, and the reservation once"
+                    reads + 6,
+                    "{point}: two snapshots and the reservation read the task twice each"
                 );
                 let input = case.entry(TraceLabel::Input, 0).expect("the turn's input");
                 assert_eq!(case.payload(&input), appends[0], "{point}");
@@ -3990,7 +3988,7 @@ mod acceptance {
                         )
                     };
                     let before = seen();
-                    let (caller, destination) = (handle.records(), &handle.worker.destination);
+                    let (caller, destination) = (handle.records(), &rig.destination);
                     let (observer, refused) = (rig.observer(), KernelError::IllegalTransition);
                     if verb == "begin_run" {
                         let call = || handle.kernel().begin_run(&lease, case.run, &[]);
@@ -4391,7 +4389,7 @@ mod acceptance {
                         )
                     };
                     let before = seen();
-                    let (caller, destination) = (handle.records(), &handle.worker.destination);
+                    let (caller, destination) = (handle.records(), &case.rig.destination);
                     let too_large = KernelError::TooLarge;
                     assert_refused(case.rig.observer(), caller, destination, too_large, || {
                         handle.call(case, lease, &appends[2])

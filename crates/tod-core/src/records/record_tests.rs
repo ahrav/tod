@@ -666,7 +666,7 @@ fn spend_builds_empty_and_full() {
     );
     spend.settled = Cost::from_billionths(9);
     spend.holds = vec![hold.clone()];
-    assert_eq!(spend.settled, Cost::from_billionths(9));
+    assert_eq!(spend.sum(), Some(Cost::from_billionths(14)));
     assert_eq!(spend.holds, [hold]);
 }
 

@@ -79,6 +79,12 @@ pub(crate) fn chain_reads(chain: &[(Scope, u64)], compartment: CompartmentId) ->
         .all(|(scope, _)| scope.authority.can_read(compartment))
 }
 
+pub(crate) fn is_canonical_store(scope: &Scope) -> bool {
+    let mut canonical = Scope::store(scope.created_at);
+    canonical.paused_at = scope.paused_at;
+    *scope == canonical
+}
+
 pub(crate) fn run_view(mut operation: Operation) -> Operation {
     if is_owner_bound(&operation.destination) {
         operation.payload_hash = ContentHash::of(&[]);
@@ -330,12 +336,10 @@ impl Kernel {
     /// so bind and the mark judge the pause from the store's own record shape alone.
     pub(crate) fn load_store_scope(&self) -> Result<Option<(Scope, u64)>, KernelError> {
         let loaded = self.load::<Scope>(&Key::Scope(ScopeId::STORE))?;
-        if let Some((scope, _)) = &loaded {
-            let mut canonical = Scope::store(scope.created_at);
-            canonical.paused_at = scope.paused_at;
-            if *scope != canonical {
-                return Err(KernelError::Unavailable);
-            }
+        if let Some((scope, _)) = &loaded
+            && !is_canonical_store(scope)
+        {
+            return Err(KernelError::Unavailable);
         }
         Ok(loaded)
     }
