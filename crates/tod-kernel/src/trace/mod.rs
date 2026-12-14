@@ -1,6 +1,6 @@
 //! The kernel's three trace methods. Each is a host-side write or read with no fence: the host calls them,
 //! supplies each entry's task, scope and compartment in a `TraceContext`, and authorizes every read of a rebuilt
-//! prompt, since no gate check stands in front of a rebuild. Beside the minted writes stand two crate-private
+//! prompt, since no gate check stands in front of a rebuild. Beside the minted writes stand three crate-private
 //! writes at an id the caller passes, which the model path uses for a run's derived ids.
 
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -44,9 +44,6 @@ impl Kernel {
         Ok(self.write_entry(context, TraceLabel::Request.kind(), payload)?)
     }
 
-    /// The checks of `record_model_request` before any write, then the put of the manifest's blob. It returns
-    /// the hash the blob store answered, which the request entry names as its payload, and the hash of the
-    /// manifest's bytes.
     pub(crate) fn request_blob(
         &self,
         context: &TraceContext,
@@ -182,8 +179,7 @@ impl Kernel {
     }
 
     /// `record_trace` of `bytes` at `id` in place of a minted id, committed with a check that each entry of
-    /// `absent` is still absent. A conflict on the entry's own key is `Written::Taken`, a conflict on an entry
-    /// of `absent` is `Written::Guarded`, and every other failure is refused as `record_trace` refuses it.
+    /// `absent` is still absent.
     pub(crate) fn write_entry_at(
         &self,
         id: TraceId,
@@ -210,7 +206,6 @@ impl Kernel {
         self.commit_entry(id, context, kind, stored, guards)
     }
 
-    /// The commit of `write_guarded_entry`, for a payload whose blob stands under `stored`.
     pub(crate) fn commit_entry(
         &self,
         id: TraceId,
@@ -290,14 +285,15 @@ pub(crate) fn stored_hash(
     }
 }
 
-/// What a write at a given id did: committed the entry, met the entry's key already taken, or met an entry
-/// it checked for absence standing.
+/// The outcome of a commit at a given trace id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Written {
+    /// The commit applied.
     New,
+    /// The store reported a conflict on the entry's own key.
     Taken,
     Guarded(Key),
-    /// The store's fence refused the lease token that `guards` hold.
+    /// The store's fence refused the lease token of the commit's guards.
     Fenced,
 }
 
@@ -789,9 +785,8 @@ mod tests {
         );
     }
 
-    /// A write at a given id answers by the key its commit met: `Taken` for the entry's own key, `Guarded` with
-    /// the key for a key its guards check, `Fenced` for a refused fence, and the refusal of `record_trace` for
-    /// every other key.
+    /// A write at a given id answers by the key its commit met: `Taken` for the entry's own key, `Guarded` for
+    /// an id of `absent`, and the refusal of `record_trace` for every other key.
     #[test]
     fn a_write_at_an_id_names_the_key_its_commit_met() {
         let memory = InMemoryPorts::new(3);
@@ -814,7 +809,6 @@ mod tests {
         assert_eq!(write(own, &[free]), Ok(Written::Taken));
         assert_eq!(entries(memory.record_store()).len(), 2);
 
-        // The caller's own guards: a checked key of any kind is named, and a refused fence has its own result.
         let task = Key::Task(home.task);
         let guarded = |guards: Transaction| {
             kernel.write_guarded_entry(free, &home, TraceLabel::Input.kind(), b"x", &guards)

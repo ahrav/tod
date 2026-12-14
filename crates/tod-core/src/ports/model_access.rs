@@ -520,11 +520,10 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
     }
 }
 
-/// For an answerable `request`, the suite checks that `call` answers within the quote for five breakpoint shapes.
-/// Four stand outside the shape of rule 2: empty, rising past the prompt's length, falling within a nonempty
-/// prompt, and falling after exceeding the prompt's length. The fifth stands inside it: two equal offsets at the
-/// prompt's length, `[0, 0]` for an empty prompt. The suite derives ids from `run` using draws starting at
-/// `0x8100`, so a caller over a shared adapter passes a fresh `run` to each invocation.
+/// For an answerable `request`, the suite checks that `call` answers within the quote for five breakpoint shapes:
+/// empty, rising past the prompt's length, falling within a nonempty prompt, falling after exceeding the
+/// prompt's length, and two equal offsets at the prompt's length. The suite derives ids from `run` using draws
+/// starting at `0x8100`, so a caller over a shared adapter passes a fresh `run` to each invocation.
 ///
 /// # Panics
 ///
@@ -1097,7 +1096,6 @@ mod tests {
         RefusesIrregular,
         RefusesFalling,
         RefusesPast,
-        /// Refuses offsets in shape that hold one offset twice.
         RefusesRepeated,
     }
 
@@ -1342,8 +1340,6 @@ mod tests {
             "an empty prompt takes four shapes, the rising one from 0"
         );
         conformance_offsets(&flawed(Flaw::RefusesPast), &empty, 1);
-        // Both sound adapters pass over the empty prompt, and the adapter that refuses equal offsets in shape
-        // fails it at `[0, 0]`.
         conformance_offsets(&flawed(Flaw::Sound), &empty, 1);
         let adapter = flawed(Flaw::RefusesRepeated);
         let payload = catch_unwind(AssertUnwindSafe(|| {
@@ -1352,7 +1348,6 @@ mod tests {
         .expect_err("the suite fails an adapter that refuses equal offsets of an empty prompt");
         let message = payload.downcast::<String>().unwrap();
         assert!(message.contains("offsets [0, 0] is answered"), "{message}");
-        // That adapter answers each of the suite's other shapes, and refuses equal offsets inside the prompt too.
         let adapter = flawed(Flaw::RefusesRepeated);
         let draws: [(u128, &[u64]); 6] = [
             (1, &[]),

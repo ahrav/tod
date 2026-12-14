@@ -17,8 +17,7 @@ use crate::{ATTEMPTS, DenialKind, Kernel, KernelError};
 
 const NOTHING: Cost = Cost::from_billionths(0);
 
-/// The most entries an input commit adds to its admission: the absence checks of the previous position's
-/// output and of the four siblings at its own position, and the put.
+/// An input commit adds at most six entries (`INPUT_ROOM`) to its admission: five absence checks and one put.
 const INPUT_ROOM: usize = 6;
 
 struct History {
@@ -37,8 +36,8 @@ fn grown(len: u64, more: usize) -> Result<u64, KernelError> {
 
 impl Kernel {
     /// The final scope read defines the snapshot. Each earlier row must still have its observed
-    /// version after that read, so the task and grants held together at that instant. A moved scope row is
-    /// `Contended`, and `None` reports that the task row alone moved.
+    /// version after that read, so the task and grants held together at that instant.
+    /// `reads_own` returns `Contended` when a scope row moved and `None` when only the task row moved.
     fn reads_own(&self, task: &Task, version: u64) -> Result<Option<Transaction>, KernelError> {
         let mut rows = vec![(Key::Task(task.id), Some(version))];
         let chain = self.scope_chain(task.scope, &mut rows)?;
@@ -61,10 +60,10 @@ impl Kernel {
         Ok(Some(checked))
     }
 
-    /// The snapshot of `reads_own` over `held`, the lease's task as `running` read it, with the task it
-    /// rests on. Where the task row alone moved under the snapshot, as a renewal moves it, `admitted` reads
-    /// the lease again and takes the snapshot again while the row keeps its scope and compartment. It takes
-    /// `ATTEMPTS` snapshots at most and then answers `Contended`, as it does for a row that moved elsewhere.
+    /// `admitted` returns the task read by `running` and the snapshot transaction from `reads_own` for that task.
+    /// When `reads_own` returns `None`, `admitted` calls `running` again and repeats `reads_own` on the fresh task.
+    /// `admitted` returns `Contended` if the fresh task's scope or compartment differs from the original task's.
+    /// `admitted` returns `Contended` if all `ATTEMPTS` calls to `reads_own` return `None`.
     pub(crate) fn admitted(
         &self,
         lease: &Lease,
@@ -83,7 +82,7 @@ impl Kernel {
         Err(KernelError::Contended)
     }
 
-    /// `admitted` for a model turn: an admission that leaves no room for the largest input commit is `TooLarge`.
+    /// `turn_admission` returns `TooLarge` if the remaining transaction capacity is less than `INPUT_ROOM`.
     fn turn_admission(
         &self,
         lease: &Lease,
@@ -298,10 +297,9 @@ impl Turn<'_> {
         run_entry_id(self.run, label, self.position)
     }
 
-    /// Commits the turn's entry of `label` under `admission` and the absence of each id of `absent`, which
-    /// admits the entry under the lease's fence and the snapshot's versions. A commit that met the task's row
-    /// moved, as a renewal moves it, takes the admission again from a fresh lease read while the row keeps the
-    /// turn's scope and compartment, and commits again. It makes `ATTEMPTS` commits at most.
+    /// `admit` commits the turn's `label` entry under `admission` and an absence check for each id of `absent`.
+    /// On a conflict on the task's key, `admit` calls `running` and takes a fresh `admission` from `turn_admission`.
+    /// `admit` returns `Contended` if the fresh task's scope or compartment differs from the turn's task's.
     fn admit(
         &self,
         admission: &mut Transaction,
@@ -332,8 +330,7 @@ impl Turn<'_> {
         Err(KernelError::Contended)
     }
 
-    /// `renew`'s answer for a lease the fence refused: `TaskCancelled` where a fresh read finds the task
-    /// cancelled, and `LeaseLost` otherwise.
+    /// `lost` returns `TaskCancelled` when a fresh read finds the task cancelled, and `LeaseLost` otherwise.
     fn lost(&self) -> KernelError {
         let held = self.kernel.fetch::<Task>(Key::Task(self.task.id));
         if held.is_ok_and(|(task, _)| task.state == TaskState::Cancelled) {
@@ -430,8 +427,10 @@ impl Turn<'_> {
         let write = |label: TraceLabel, absent: &[TraceId]| {
             kernel.write_entry_at(self.id(label), &context, label.kind(), payload, absent)
         };
-        // Each terminal write checks the position's other two terminal ids absent, so the turn writes one
-        // terminal entry at most. The next input alone, standing first, sends an answer to the late id.
+        // The output write requires the fault id, the late-output id and the next input's id to be absent.
+        // The fault write requires the output id and the late-output id to be absent.
+        // A conflict on the next input's id triggers the late-output write.
+        // The late-output write requires both the output and fault ids to be absent.
         let wrote = if label == TraceLabel::Output {
             let absent: Vec<TraceId> = next.into_iter().chain([fault, late]).collect();
             match write(label, &absent) {

@@ -110,6 +110,20 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
   `Unavailable`, as the kernel's `load` answers. The trace's own methods (`record_trace`, `record_model_request`,
   `rebuild_prompt`) keep returning the adapter's detail; the kind alone is the model path's rule. A fault's detail reaches no record, blob, payload or
   outcome. The base holds no relay, so no relay arm is added.
+- **Answers the two verbs reuse.** `model_call` and `begin_run` return five answers for causes that the rustdoc
+  of the variants states for other paths; this entry and the entries it names hold the causes of this path.
+  `KernelError::WrongTask`: an entry at one of a run's derived ids names another task, run or label, or, in
+  `begin_run`, an operation or a wait of the task stands in a compartment other than the task row's.
+  `KernelError::Contended`: beside records that kept changing, a turn that cannot be made as asked, which is an
+  instruction text other than the first part of the run's last recorded request, a position that holds an output
+  and a fault, a sibling entry at a position with no input, a task found in another scope or compartment than
+  the quote's, or a rebuilt prompt other than the quoted one; each such answer comes before the send.
+  `TraceError::PromptTooLarge`: in `begin_run`, a refused reservation of the checkpoint's buffer.
+  `TraceError::MalformedManifest` and `TraceError::MissingManifest`: the manifest a turn builds, and the stored
+  manifest of the run's last recorded request, which the path reads ahead of the quote. The crate-private write
+  at a given id reports a conflict on a key that one of its guards checks as `Written::Guarded` with that key,
+  for an entry checked absent and for the version of a task or a scope alike, and a fence the store refused as
+  `Written::Fenced`.
 - **The host parses no byte a run supplied.** The two verbs decide from their typed arguments, the port's typed
   answer (the stop reason, the cost, the model that served, the fault's class) and stored rows. They hash, measure,
   store and send `append`, an output and a stored part, and match on no byte of them.

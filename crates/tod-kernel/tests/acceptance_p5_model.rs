@@ -445,8 +445,6 @@ fn plant(case: &Case, label: TraceLabel, position: u64) -> impl FnOnce() + Send 
     }
 }
 
-/// As `plant`, with the input row read when the step runs, so a hook plants beside an input that a turn
-/// committed after the hook was made.
 fn plant_then(case: &Case, label: TraceLabel, position: u64) -> impl Fn() + Send + Sync + 'static {
     let (store, run) = (case.rig.worker_store(), case.run);
     move || {
@@ -462,7 +460,6 @@ fn plant_then(case: &Case, label: TraceLabel, position: u64) -> impl Fn() + Send
     }
 }
 
-/// The row `plant_then` commits at `position` under `label`: the input row there under that id and kind.
 fn planted_row(case: &Case, label: TraceLabel, position: u64) -> TraceEntry {
     let mut entry = case
         .entry(TraceLabel::Input, position)
@@ -472,7 +469,6 @@ fn planted_row(case: &Case, label: TraceLabel, position: u64) -> TraceEntry {
     entry
 }
 
-/// A step that renews `lease` through `peer`'s kernel, and the count of renewals the kernel granted.
 fn renewal(peer: &Handle, lease: &Lease) -> (Arc<dyn Fn() + Send + Sync>, Arc<AtomicUsize>) {
     let (kernel, lease) = (peer.worker.kernel.clone(), lease.clone());
     let granted = Arc::new(AtomicUsize::new(0));
@@ -490,7 +486,6 @@ fn renewal(peer: &Handle, lease: &Lease) -> (Arc<dyn Fn() + Send + Sync>, Arc<At
     (Arc::new(step), granted)
 }
 
-/// Arms `step` behind each of the next `left` reads of `key` through `store`.
 fn after_each_get(
     store: &Arc<Logged<Hooked>>,
     key: Key,
@@ -507,7 +502,6 @@ fn after_each_get(
     });
 }
 
-/// Arms `step` ahead of each of the next `left` commits through `store`.
 fn before_each_commit(store: &Arc<Logged<Hooked>>, left: usize, step: Arc<dyn Fn() + Send + Sync>) {
     if left == 0 {
         return;
@@ -519,8 +513,6 @@ fn before_each_commit(store: &Arc<Logged<Hooked>>, left: usize, step: Arc<dyn Fn
     });
 }
 
-/// Puts ancestors above the chain's root until the task's scope chain holds `depth` scopes, each reading the
-/// task's compartment. `root` is the chain's last scope, and the new last scope is returned.
 fn deepen(case: &Case, mut root: ScopeId, from: usize, depth: usize) -> ScopeId {
     let rig = &case.rig;
     for _ in from..depth {
@@ -1267,8 +1259,6 @@ mod acceptance {
                 "the scope's row settled the answer's cost"
             );
 
-            // The move lands behind the lease read, inside the authority snapshot, or behind the read of the
-            // run's checkpoint, between the snapshot and the reservation's first plan.
             let moments = ["the snapshot", "the first reservation plan"];
             for moment in moments {
                 let fled = Case::new(case.policy.clone(), ROOMY);
@@ -2318,7 +2308,6 @@ mod acceptance {
                 assert_eq!(handle.blobs.puts().len(), puts);
             }
 
-            // Intake binds an arrival that names the task and stores it in the source cursor's compartment.
             let listed = Case::new(policy, ROOMY);
             let rig = &listed.rig;
             let handle = listed.handle();
@@ -3053,8 +3042,8 @@ mod acceptance {
             );
             assert_eq!(case.stand_in().calls().len(), 2);
 
-            // A turn whose request commit loses to a peer's write of the scope row leaves its input and no
-            // request, so the run's last recorded request stands one position further back.
+            // A turn whose request commit loses to a peer's write leaves its input and no request, so the
+            // run's last recorded request stands one position further back.
             let (scope, version) = p5::scope_of(rig, case.scope);
             case.observer
                 .cap(case.scope, version + 1, scope.budget.cap());
@@ -3090,7 +3079,6 @@ mod acceptance {
                 "each answered turn sent once"
             );
 
-            // The last recorded request's row, put again in another compartment or with a pointer payload.
             for leg in ["another compartment", "a pointer payload"] {
                 let case = Case::new(case.policy.clone(), ROOMY);
                 let rig = &case.rig;
@@ -3233,7 +3221,6 @@ mod acceptance {
                 TraceLabel::LateOutput,
             ];
 
-            // A row planted inside the port's call, behind the request commit and ahead of the terminal write.
             let legs = [
                 (false, None),
                 (false, Some(TraceLabel::Fault)),
@@ -3314,8 +3301,6 @@ mod acceptance {
                 assert_eq!(attempts, want, "{leg}: {rule}");
             }
 
-            // The next turn's input stands first, so the answer goes to the late id. Ahead of that write a row
-            // lands at one of the position's terminal ids, or the late write's blob put fails.
             let behind_the_next_input = |planted: Option<TraceLabel>| {
                 let case = Case::new(policy.clone(), ROOMY);
                 let (first, second) = (case.handle(), case.handle());
@@ -3703,7 +3688,6 @@ mod acceptance {
                     let kept = took.clone();
                     before_commit(&handle.worker.store, commit, move || {
                         let done = if loss == "a takeover" {
-                            // The store's clock passes the lease's expiry, so the peer's claim is granted.
                             clock.advance(LEASE_TERM_MS + 1);
                             taker.claim(task).map(|taken| taken.token)
                         } else {
@@ -3762,8 +3746,6 @@ mod acceptance {
             }
         }
 
-        /// A chain of `DEEPEST` scopes leaves room for the largest input commit of a turn: the fence, the task's
-        /// check, one check a scope, five absence checks and the put.
         const DEEPEST: usize = TRANSACTION_BOUND - 8;
 
         #[test]
@@ -3807,7 +3789,6 @@ mod acceptance {
                 "behind a fault the input commit fills the transaction bound"
             );
 
-            // One scope more: the same run's next turn, behind an answer, and a run's first turn.
             let _ = deepen(&case, root, DEEPEST, DEEPEST + 1);
             let fresh = Case::new(policy.clone(), ROOMY);
             let _ = deepen(&fresh, fresh.scope, 1, DEEPEST + 1);
@@ -3821,7 +3802,6 @@ mod acceptance {
                     "begin_run and its repeat hold no bound of a turn's commit"
                 );
             }
-            // A faulted run under the deepest chain, then deepened: a turn behind a fault.
             let faulted = Case::new(policy, ROOMY);
             let top = deepen(&faulted, faulted.scope, 1, DEEPEST);
             let third = faulted.handle();
