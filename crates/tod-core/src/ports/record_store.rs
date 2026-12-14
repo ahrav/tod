@@ -739,11 +739,11 @@ impl InMemoryRecordStore {
         state.clock = state.clock.max(at);
     }
 
-    /// Fixtures use `set_version` to reach high versions in one step. The return value is `true` exactly when
-    /// the row at `key` exists.
+    /// `set_version` sets the version of the row at `key` to `version` and returns `true` when the row exists and
+    /// `version` is at or above the row's version; otherwise it changes nothing and returns `false`.
     pub fn set_version(&self, key: &Key, version: u64) -> bool {
         let mut state = self.lock();
-        let row = state.rows.get_mut(key);
+        let row = state.rows.get_mut(key).filter(|row| row.version <= version);
         row.map(|row| row.version = version).is_some()
     }
 
@@ -7082,7 +7082,9 @@ mod tests {
                     let reaching = puts.find(|put| put.expect.next() == Some(top))?;
                     let outcome = self.inner.commit(transaction.clone());
                     if outcome.is_ok() {
-                        assert!(self.inner.set_version(&reaching.key(), top - 1));
+                        let mut state = self.inner.lock();
+                        let row = state.rows.get_mut(&reaching.key());
+                        row.expect("the put landed").version = top - 1;
                     }
                     Some(outcome)
                 }
@@ -8579,6 +8581,9 @@ mod tests {
             assert!(store.worker().set_version(&key, version));
             holds(&store, &record, version, "the row reads at the set version");
         }
+        let rule = "a version under the row's leaves the row as it stands";
+        assert!(!store.set_version(&key, u64::MAX - 2), "{rule}");
+        holds(&store, &record, u64::MAX - 1, rule);
     }
 
     #[test]
