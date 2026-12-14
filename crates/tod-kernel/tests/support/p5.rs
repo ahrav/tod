@@ -263,7 +263,8 @@ fn judge_settle(before: &Spend, row: &Spend) {
     let raised = raised.expect("a settle raises settled");
     let gone = before.holds[at].amount.billionths();
     assert!(raised <= gone, "a charge at most its hold");
-    let (sum, was) = (row.sum(), before.sum());
+    let total = "a stored sum inside the range of Cost";
+    let (sum, was) = (row.sum().expect(total), before.sum().expect(total));
     assert!(sum <= was, "a settle leaves the sum no higher");
 }
 
