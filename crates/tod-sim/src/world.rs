@@ -194,7 +194,12 @@ impl World {
     }
 
     pub(crate) fn read(&self, key: &Key) -> Option<Record> {
-        stored(self.host.record_store().get(key)).map(Versioned::into_record)
+        self.stored(key).map(Versioned::into_record)
+    }
+
+    /// The record the store holds under `key` with its version, read through the host handle.
+    pub(crate) fn stored(&self, key: &Key) -> Option<Versioned> {
+        stored(self.host.record_store().get(key))
     }
 
     pub(crate) fn task(&self, id: TaskId) -> Option<Task> {

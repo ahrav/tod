@@ -34,6 +34,7 @@ mod nested;
 
 mod defining_commit;
 mod idle_marks;
+mod witness_table;
 
 type Stepped = Result<Did, crate::report::Failure>;
 
