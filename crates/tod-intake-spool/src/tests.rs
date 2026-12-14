@@ -6194,8 +6194,9 @@ fn a_refused_setting_of_the_automatic_checkpoint_fails_the_adoption() {
     let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
     assert!(super::absent(&log), "a clean close removes the log");
     let denied = Arc::new(AtomicU64::new(0));
+    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
     let deny = |at: &Path| {
-        let seen = Arc::clone(&denied);
+        let (seen, steps) = (Arc::clone(&denied), Arc::clone(&steps));
         let mut connection = connect(at)?;
         connection
             .authorizer(Some(move |context: AuthContext<'_>| match context.action {
@@ -6203,6 +6204,7 @@ fn a_refused_setting_of_the_automatic_checkpoint_fails_the_adoption() {
                     if pragma_name.eq_ignore_ascii_case("wal_autocheckpoint") =>
                 {
                     seen.fetch_add(1, Ordering::Relaxed);
+                    steps.lock().expect("the steps' lock").push("setting");
                     Authorization::Deny
                 }
                 _ => Authorization::Allow,
@@ -6213,6 +6215,7 @@ fn a_refused_setting_of_the_automatic_checkpoint_fails_the_adoption() {
     let synced = std::cell::Cell::new(0);
     let sync = |handle: &File| {
         synced.set(synced.get() + 1);
+        steps.lock().expect("the steps' lock").push("sync");
         handle.sync_all()
     };
     let refused = IntakeSpool::enter(&dir, deny, |at: &Path| File::open(at), &sync);
@@ -6231,6 +6234,11 @@ fn a_refused_setting_of_the_automatic_checkpoint_fails_the_adoption() {
             1
         ),
         "an open's refused setting answers its step behind the checked sync of the log it made"
+    );
+    assert_eq!(
+        *steps.lock().expect("the steps' lock"),
+        ["sync", "setting"],
+        "the open tries the setting once its directory sync has returned"
     );
     let opened = IntakeSpool::open(&dir).expect("the next open");
     assert_eq!(
