@@ -62,7 +62,8 @@ pub mod witness {
     pub const ROW_13_DISPATCH: &str = "row13.dispatch";
     pub const ROW_14: &str = "row14";
     pub const EPISODE_3: &str = "episode3";
-    /// Episode 4's lost answer, counted at the port call where the fault plan fires it.
+    /// Episode 4 counts a lost answer when the targeted `deliver` receives `ApplyAndFail`, answers a failure
+    /// and leaves the operation's write at the destination.
     pub const EPISODE_4: &str = "episode4";
     pub const NESTED_COMMIT: &str = "fault.nested_commit";
     pub const APPLIED_UNAVAILABLE: &str = "fault.applied_unavailable";
@@ -219,6 +220,8 @@ struct Core {
     crashed: BTreeSet<WorkerId>,
     taken_over: BTreeSet<TaskId>,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
+    /// Episode 4 uses this slot to match the targeted `deliver` to its outcome.
+    lost_answer: Option<SlotId>,
     stale: Option<StaleWatch>,
     last: Option<Arc<Snapshot>>,
     snapshots: u64,
@@ -466,6 +469,7 @@ pub(crate) fn execute(
         crashed: BTreeSet::new(),
         taken_over: BTreeSet::new(),
         lost_send: None,
+        lost_answer: None,
         stale: None,
         last: None,
         snapshots: 0,
@@ -1473,7 +1477,7 @@ impl Engine for Run {
                 }
                 let episode_4 = core.plan.episode() == Some(Episode::LostAnswer);
                 if !fired && core.plan.fired() && episode_4 {
-                    core.count(witness::EPISODE_4);
+                    core.lost_answer = Some(slot);
                 }
                 answer
             }
@@ -1557,6 +1561,19 @@ impl Engine for Run {
         }
         if wrote {
             self.written.fetch_add(1, Ordering::Relaxed);
+        }
+        if call.method == Method::Deliver && self.core().lost_answer == Some(slot) {
+            let held = matches!(&call.keys, Keys::Operation(id, _) if matches!(
+                self.world.read(&Key::Operation(*id)),
+                Some(Record::Operation(held)) if self.world.holds_write(&held)
+            ));
+            let mut core = self.core();
+            core.lost_answer = None;
+            let lost =
+                core.grants[at] == Grant::ApplyAndFail && matches!(outcome, Outcome::Failed(_));
+            if held && lost {
+                core.count(witness::EPISODE_4);
+            }
         }
         let (mark, first, mut positions) = {
             let mut core = self.core();

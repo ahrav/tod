@@ -82,12 +82,13 @@ pub fn cases() -> Vec<Case> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, Weak};
 
     use super::{I2, I2_SHAPE, run_shape, scenario};
-    use crate::engine::run;
+    use crate::engine::{Hooks, execute, run, witness};
+    use crate::faults::KIND_FIRED;
     use crate::plan_tasks::{TaskPlan, delivery};
-    use crate::ports::hold;
+    use crate::ports::{Grant, Keys, Method, Outcome, hold};
     use crate::report::{Decision, Failure, Oracle, Report};
     use crate::roles::intake::PUMP;
     use crate::roles::tasks::{
@@ -333,5 +334,127 @@ mod tests {
             !pumped_twice.is_empty(),
             "no pump acted in two steps running while its host step was enabled"
         );
+    }
+
+    /// `call` is the one-based index of the `deliver` among all port calls for `slot`. After `deliver` returns,
+    /// `failed` indicates whether the call returned `Outcome::Failed`, and `held` indicates whether the
+    /// destination holds the operation's write.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Delivered {
+        slot: u16,
+        call: u32,
+        grant: Grant,
+        failed: bool,
+        held: bool,
+    }
+
+    /// `force` names a slot's port call by its count and the grant that call receives in place of the fault
+    /// plan's.
+    fn delivered(seed: u64, force: Option<(u16, u32, Grant)>) -> (Report, Vec<Delivered>) {
+        let plan = TaskPlan::new(&I2_SHAPE, I2, seed);
+        let calls = Arc::new(Mutex::new(vec![0_u32; plan.slots]));
+        let seen = Arc::new(Mutex::new(Vec::<Delivered>::new()));
+        let engine = Arc::new(Mutex::new(Weak::new()));
+        let mut hooks = Hooks::default();
+        hooks.run = Some(Arc::clone(&engine));
+        let counted = Arc::clone(&calls);
+        hooks.forced = Some(Box::new(move |slot, _| {
+            let mut calls = hold(&counted, NOTES);
+            let call = &mut calls[usize::from(slot.0)];
+            *call += 1;
+            let forced = force.filter(|(aimed, at, _)| (*aimed, *at) == (slot.0, *call));
+            forced.map(|(_, _, grant)| grant)
+        }));
+        let log = Arc::clone(&seen);
+        hooks.grant = Some(Box::new(move |slot, call, grant| {
+            if call.method == Method::Deliver {
+                let call = hold(&calls, NOTES)[usize::from(slot.0)];
+                hold(&log, NOTES).push(Delivered {
+                    slot: slot.0,
+                    call,
+                    grant,
+                    failed: false,
+                    held: false,
+                });
+            }
+        }));
+        let log = Arc::clone(&seen);
+        hooks.watch = Some(Box::new(move |slot, call, outcome, _| {
+            let Keys::Operation(id, to) = &call.keys else {
+                return;
+            };
+            if call.method != Method::Deliver {
+                return;
+            }
+            let engine = hold(&engine, NOTES).upgrade().expect("the run");
+            let writes = engine.world().host().destination().writes(to);
+            let mut log = hold(&log, NOTES);
+            let own = log.iter_mut().rev().find(|seen| seen.slot == slot.0);
+            let own = own.expect("the grant of this deliver");
+            own.failed = matches!(outcome, Outcome::Failed(_));
+            own.held = writes.iter().any(|write| write.operation_id() == *id);
+        }));
+        let (report, _) = execute(scenario(&plan, &I2_SHAPE), I2, seed, Oracle::Off, hooks);
+        let seen = hold(&seen, NOTES).clone();
+        (report, seen)
+    }
+
+    fn firings(report: &Report) -> Vec<(u16, u32)> {
+        let fired = |d: &&Decision| d.kind == KIND_FIRED && d.value == 4;
+        let records = report.trace.records().iter().filter(fired);
+        records.map(|d| (d.slot, d.call)).collect()
+    }
+
+    /// At each seed of 0 to 63 where episode 4 fires, the `deliver` it fires at was granted `ApplyAndFail`,
+    /// answered a failure and left its write at the destination, and `episode4` counts 1. The forced runs
+    /// target the original firing's `(slot, call)`: `Proceed` keeps the write and its answer, and
+    /// `FailBefore` returns a failure before applying the write. Only the original run records the
+    /// `episode4` witness.
+    #[test]
+    fn episode_4_counts_a_held_write_whose_answer_was_lost() {
+        let counted = |report: &Report| report.witnesses.get(witness::EPISODE_4).copied();
+        let mut fired = Vec::new();
+        for seed in 0..64 {
+            let (report, seen) = delivered(seed, None);
+            assert_eq!(report.failure, None, "seed {seed}");
+            let plain = run_shape(&I2_SHAPE, I2, seed, Oracle::Off);
+            assert_eq!(report.digest(), plain.digest(), "seed {seed}: the hooks");
+            let Some(&(slot, call)) = firings(&report).first() else {
+                assert_eq!(counted(&report), None, "seed {seed}: no firing");
+                continue;
+            };
+            assert_eq!(firings(&report).len(), 1, "seed {seed}");
+            let at = |seen: &[Delivered]| {
+                let aimed = |d: &&Delivered| (d.slot, d.call) == (slot, call);
+                seen.iter().find(aimed).copied()
+            };
+            let lost = Delivered {
+                slot,
+                call,
+                grant: Grant::ApplyAndFail,
+                failed: true,
+                held: true,
+            };
+            assert_eq!(at(&seen), Some(lost), "seed {seed}");
+            assert_eq!(counted(&report), Some(1), "seed {seed}");
+            for (grant, failed, held) in [
+                (Grant::Proceed, false, true),
+                (Grant::FailBefore, true, false),
+            ] {
+                let (report, seen) = delivered(seed, Some((slot, call, grant)));
+                let name = format!("seed {seed}, {grant:?}");
+                assert_eq!(firings(&report), [(slot, call)], "{name}");
+                let forced = Delivered {
+                    grant,
+                    failed,
+                    held,
+                    ..lost
+                };
+                assert_eq!(at(&seen), Some(forced), "{name}");
+                assert_eq!(counted(&report), None, "{name}");
+            }
+            fired.push(seed);
+        }
+        assert!(!fired.is_empty(), "episode 4 fired at no seed");
     }
 }
