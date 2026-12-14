@@ -520,10 +520,9 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
     }
 }
 
-/// For an answerable `request`, the suite checks that `call` answers within the quote for five breakpoint shapes:
-/// empty, rising past the prompt's length, falling within a nonempty prompt, falling after exceeding the
-/// prompt's length, and two equal offsets at the prompt's length. The suite derives ids from `run` using draws
-/// starting at `0x8100`, so a caller over a shared adapter passes a fresh `run` to each invocation.
+/// For an answerable `request`, the suite checks that `call` answers within the quote for four breakpoint shapes
+/// when the prompt is empty and six otherwise. The suite derives ids from `run` using draws starting at
+/// `0x8100`, so a caller over a shared adapter passes a fresh `run` to each invocation.
 ///
 /// # Panics
 ///
@@ -532,12 +531,15 @@ pub fn conformance_offsets(model: &dyn ModelAccess, request: &ModelRequest<'_>, 
     let len = request.prompt.len() as u64;
     let first = len.min(1);
     let (rising_past, falling, mixed) = ([first, len + 1], [len, 0], [len + 1, 0]);
-    let equal = [len, len];
+    let (equal, whole) = ([len, len], [0, len]);
     let mut shapes: Vec<&[u64]> = vec![&[], &rising_past];
     if len > 0 {
         shapes.push(&falling);
     }
     shapes.extend([&mixed[..], &equal[..]]);
+    if len > 0 {
+        shapes.push(&whole);
+    }
     let quote = model.quote(request.model, len, request.max_output);
     for (draw, breakpoints) in (0x8100..).zip(shapes) {
         let correlation =
@@ -1097,6 +1099,7 @@ mod tests {
         RefusesFalling,
         RefusesPast,
         RefusesRepeated,
+        RefusesEmptyPrefix,
     }
 
     struct Flawed {
@@ -1148,7 +1151,8 @@ mod tests {
                 | Flaw::RefusesIrregular
                 | Flaw::RefusesFalling
                 | Flaw::RefusesPast
-                | Flaw::RefusesRepeated => ids.contains(&correlation),
+                | Flaw::RefusesRepeated
+                | Flaw::RefusesEmptyPrefix => ids.contains(&correlation),
                 Flaw::HighestIdSpent => ids.last().is_some_and(|top| correlation <= *top),
                 Flaw::LowestIdSpent => ids.first().is_some_and(|low| correlation >= *low),
                 Flaw::RequestKeyed => prompts.contains(request.prompt),
@@ -1177,6 +1181,10 @@ mod tests {
                 Flaw::RefusesRepeated => {
                     let twice = |pair: &[u64]| pair[0] == pair[1];
                     marked && request.breakpoints.windows(2).any(twice)
+                }
+                Flaw::RefusesEmptyPrefix => {
+                    let (first, last) = (request.breakpoints.first(), request.breakpoints.last());
+                    marked && first == Some(&0) && last.is_some_and(|&last| last > 0)
                 }
                 _ => false,
             };
@@ -1281,6 +1289,7 @@ mod tests {
             (Flaw::RefusesFalling, "[5, 0]"),
             (Flaw::RefusesPast, "[1, 6]"),
             (Flaw::RefusesRepeated, "[5, 5]"),
+            (Flaw::RefusesEmptyPrefix, "[0, 5]"),
         ] {
             let adapter = flawed(flaw);
             let payload = catch_unwind(AssertUnwindSafe(|| {
@@ -1304,12 +1313,13 @@ mod tests {
             prompt: b"",
             ..request
         };
-        let shapes: [(&ModelRequest<'_>, &'static [u64]); 9] = [
+        let shapes: [(&ModelRequest<'_>, &'static [u64]); 10] = [
             (&request, &[]),
             (&request, &[1, 6]),
             (&request, &[5, 0]),
             (&request, &[6, 0]),
             (&request, &[5, 5]),
+            (&request, &[0, 5]),
             (&empty, &[]),
             (&empty, &[0, 1]),
             (&empty, &[1, 0]),
@@ -1340,6 +1350,7 @@ mod tests {
             "an empty prompt takes four shapes, the rising one from 0"
         );
         conformance_offsets(&flawed(Flaw::RefusesPast), &empty, 1);
+        conformance_offsets(&flawed(Flaw::RefusesEmptyPrefix), &empty, 1);
         conformance_offsets(&flawed(Flaw::Sound), &empty, 1);
         let adapter = flawed(Flaw::RefusesRepeated);
         let payload = catch_unwind(AssertUnwindSafe(|| {
@@ -1365,6 +1376,25 @@ mod tests {
             };
             let refused = adapter.call(id, &shaped).is_err();
             assert_eq!(refused, draw == 6, "{breakpoints:?}");
+        }
+        let adapter = flawed(Flaw::RefusesEmptyPrefix);
+        let draws: [(u128, &[u64]); 7] = [
+            (1, &[]),
+            (2, &[1, 6]),
+            (3, &[5, 0]),
+            (4, &[6, 0]),
+            (5, &[5, 5]),
+            (6, &[0, 0]),
+            (7, &[0, 5]),
+        ];
+        for (draw, breakpoints) in draws {
+            let id = CorrelationId::mint(Timestamp::from_millis(0), draw).unwrap();
+            let shaped = ModelRequest {
+                breakpoints,
+                ..request
+            };
+            let refused = adapter.call(id, &shaped).is_err();
+            assert_eq!(refused, draw == 7, "{breakpoints:?}");
         }
     }
 
