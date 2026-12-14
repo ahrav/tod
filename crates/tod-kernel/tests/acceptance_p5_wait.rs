@@ -18,16 +18,19 @@ mod acceptance {
             InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRecovery,
             ModelRequest, Submitted,
         };
-        use tod_core::ports::record_store::{PageLimit, Record, RecordStore, Versioned};
+        use tod_core::ports::record_store::{
+            CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
+            RecordStore, Transaction, Versioned,
+        };
         use tod_core::ports::runner::{
             FailedCall, InMemoryRunner, PeerMove, RunEvent, ScriptedPeer,
         };
-        use tod_core::ports::sandbox::{COMMAND_V1, Submission};
+        use tod_core::ports::sandbox::{COMMAND_V1, Presence, Submission};
         use tod_core::ports::wiring::InMemoryPorts;
         use tod_core::records::{
-            Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, EffectKind,
-            EventId, InstructionVersion, Key, ModelVersion, Statement, TaskId, TaskState,
-            Timestamp, Trigger, Wait, WaitState,
+            Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
+            EffectKind, EventId, InstructionVersion, Key, ModelVersion, SourceId, Statement, Task,
+            TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
         };
         use tod_core::run::{RunRefusal, RunReply, RunRequest};
         use tod_core::verbs::{EffectRequest, ModelPolicy, Question, Step, StepEnd, ToolRequest};
@@ -55,6 +58,124 @@ mod acceptance {
         impl ScriptedPeer for Listed {
             fn next(&mut self, _reply: Option<&RunReply>) -> PeerMove {
                 self.0.pop_front().map_or(PeerMove::Exit, PeerMove::Ask)
+            }
+        }
+
+        /// Each `JobRead` targets the job named by the peer's latest `Correlation` reply.
+        struct OwnReader {
+            asks: VecDeque<RunRequest>,
+            own: Option<CorrelationId>,
+        }
+
+        impl ScriptedPeer for OwnReader {
+            fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+                if let Some(RunReply::Correlation(id)) = reply {
+                    self.own = Some(*id);
+                }
+                match self.asks.pop_front() {
+                    Some(RunRequest::JobRead { from, max, .. }) => {
+                        let job = self.own.expect("a call named the run's own job");
+                        PeerMove::Ask(RunRequest::JobRead { job, from, max })
+                    }
+                    Some(other) => PeerMove::Ask(other),
+                    None => PeerMove::Exit,
+                }
+            }
+        }
+
+        struct LostAnswer {
+            inner: Arc<Hooked>,
+            armed: Mutex<Option<CorrelationId>>,
+            lost: AtomicUsize,
+        }
+
+        impl LostAnswer {
+            fn arm(&self, wait: CorrelationId) {
+                *locked(&self.armed) = Some(wait);
+            }
+
+            fn lost(&self) -> usize {
+                self.lost.load(Ordering::SeqCst)
+            }
+        }
+
+        impl RecordStore for LostAnswer {
+            fn now(&self) -> Result<Timestamp, PortError> {
+                self.inner.now()
+            }
+
+            fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+                self.inner.get(key)
+            }
+
+            fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+                self.inner.scan(kind)
+            }
+
+            fn event_by_delivery(
+                &self,
+                delivery: &DeliveryId,
+            ) -> Result<Option<Versioned>, PortError> {
+                self.inner.event_by_delivery(delivery)
+            }
+
+            fn pending_event_summary(
+                &self,
+                source: &SourceId,
+            ) -> Result<PendingSummary, PortError> {
+                self.inner.pending_event_summary(source)
+            }
+
+            fn pending_events_by_correlation(
+                &self,
+                correlation: CorrelationId,
+                after: Option<EventId>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.inner
+                    .pending_events_by_correlation(correlation, after, limit)
+            }
+
+            fn open_waits_of_task(
+                &self,
+                task: TaskId,
+                after: Option<CorrelationId>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.inner.open_waits_of_task(task, after, limit)
+            }
+
+            fn records_with(
+                &self,
+                entry: &IndexEntry,
+                after: Option<&Key>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.inner.records_with(entry, after, limit)
+            }
+
+            fn records_due(
+                &self,
+                index: DueIndex,
+                through: Timestamp,
+                after: Option<&(Timestamp, Key)>,
+                limit: PageLimit,
+            ) -> Result<Vec<Versioned>, PortError> {
+                self.inner.records_due(index, through, after, limit)
+            }
+
+            fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+                let puts_armed = |armed: &mut CorrelationId| {
+                    let key = Key::Wait(*armed);
+                    transaction.puts().iter().any(|put| put.key() == key)
+                };
+                let armed = locked(&self.armed).take_if(puts_armed);
+                let answer = self.inner.commit(transaction);
+                if armed.is_some() && answer.is_ok() {
+                    self.lost.fetch_add(1, Ordering::SeqCst);
+                    return Err(CommitError::Unavailable);
+                }
+                answer
             }
         }
 
@@ -185,6 +306,7 @@ mod acceptance {
             peers: Arc<Mutex<VecDeque<Vec<RunRequest>>>>,
             worker: Worker,
             store: Arc<Hooked>,
+            lost: Arc<LostAnswer>,
             puts: Arc<Puts>,
             kept: Arc<Kept>,
             policy: ModelPolicy,
@@ -223,7 +345,12 @@ mod acceptance {
                 own.clock().set(rig.at());
                 let mut ports = own.ports();
                 let store = Hooked::over(rig.worker_store());
-                ports.record_store = store.clone();
+                let lost = Arc::new(LostAnswer {
+                    inner: store.clone(),
+                    armed: Mutex::new(None),
+                    lost: AtomicUsize::new(0),
+                });
+                ports.record_store = lost.clone();
                 ports.destination = rig.destination.clone();
                 let (spend, held) = (Key::Spend(rig.scope), rig.worker_store());
                 let kept = Arc::new(Kept {
@@ -263,6 +390,7 @@ mod acceptance {
                     peers,
                     worker,
                     store,
+                    lost,
                     puts,
                     kept,
                     policy,
@@ -1101,6 +1229,138 @@ mod acceptance {
             assert!(matches!(sent, RunReply::Effect(..)), "{sent:?}");
         }
 
+        fn open_wait(rig: &Rig, id: CorrelationId, owner: TaskId, placed: &Task) -> Record {
+            let deadline = Timestamp::from_millis(START + LONG);
+            let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+            let (scope, home) = (placed.scope, placed.compartment);
+            let wait = Wait::new(id, owner, trigger, deadline, rule, scope, home, rig.at());
+            Record::Wait(wait)
+        }
+
+        fn joined_before_a_refusal(seed: u64) {
+            let mut world = World::new(seed, cost(0));
+            let (absent, foreign) = (world.rig.correlation(), world.rig.correlation());
+            let event = world.rig.take_in(arrival("another goal"));
+            let other = world.rig.kernel.bind(event).unwrap().expect("a new task");
+            let (placed, _) = world.rig.task(other);
+            world
+                .rig
+                .put(open_wait(&world.rig, foreign, other, &placed));
+            let waits = vec![
+                wait_on(absent, START + LONG),
+                wait_on(foreign, START + LONG),
+            ];
+            let step = Step::new(vec![], waits, vec![], StepEnd::Continue);
+            let calls = [world.model_call(), world.model_call()];
+            let [first, second] = calls;
+            world.start(vec![RunRequest::CommitStep(step), first, second]);
+            let before = world.seen();
+            let turn = world.relayed();
+            assert_eq!(
+                turn.refused, None,
+                "the relay refuses the step before its verb"
+            );
+            let wrong = RunReply::Refused(RunRefusal::WrongTask);
+            assert_eq!(
+                world.reply(),
+                wrong,
+                "a step that names another task's wait"
+            );
+            assert_eq!(world.seen(), before, "the refused step commits nothing");
+            world.busy(
+                absent,
+                "the id before the refused one is loaded for the next model call",
+            );
+            let own = open_wait(&world.rig, absent, world.task, &placed);
+            world.rig.put(own);
+            world
+                .quiet("a model call under the wait stored at the joined id, with the budget zero");
+        }
+
+        fn lost_commit_answer(seed: u64, route: Route) {
+            let mut world = World::new(seed, cost(0));
+            let (store, named) = world.store(route);
+            let id = named.expect("a route that names its wait");
+            let call = world.model_call();
+            world.start(vec![store, call]);
+            world.lost.arm(id);
+            let turn = world.relayed();
+            assert_eq!(
+                world.lost.lost(),
+                1,
+                "{route:?}: the commit applied and lost its answer"
+            );
+            assert_eq!(turn.refused, Some(KernelError::Unavailable), "{route:?}");
+            let unknown = RunReply::Refused(RunRefusal::OutcomeUnknown);
+            assert_eq!(world.reply(), unknown, "{route:?}");
+            let stored = world.rig.wait(id);
+            assert_eq!(
+                (stored.state, stored.task),
+                (WaitState::Open, world.task),
+                "{route:?}: the lost commit stored the run's wait"
+            );
+            world.quiet(&format!(
+                "{route:?}: a model call behind the lost answer, with the budget zero"
+            ));
+        }
+
+        fn tool_result(job: CorrelationId, stored: &[u8]) -> Vec<u8> {
+            let id: String = job
+                .to_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let header = format!("<tool_result source=\"job {id}\">\n");
+            [header.as_bytes(), stored, b"\n</tool_result>\n"].concat()
+        }
+
+        fn own_job_read(seed: u64) {
+            let mut world = World::new(seed, cost(u64::MAX));
+            let tool = RunRequest::RunTool(world.tool());
+            let call = world.model_call();
+            let effect = RunRequest::RequestEffect(world.effect("send"));
+            let letters = world.bytes(8, 24);
+            let log: Vec<u8> = letters.iter().map(|byte| b'a' + byte % 26).collect();
+            let from = world.draws.between(0, log.len() as u64 - 1);
+            let max = u32::try_from(world.draws.between(1, log.len() as u64)).unwrap();
+            let read = |from, max| RunRequest::JobRead {
+                job: world.rig.correlation(),
+                from,
+                max,
+            };
+            let asks = vec![
+                tool,
+                call,
+                effect.clone(),
+                read(0, 0),
+                read(from, max),
+                effect,
+            ];
+            world.runner.on_submit(Box::new(move |_| {
+                Box::new(OwnReader {
+                    asks: asks.clone().into(),
+                    own: None,
+                })
+            }));
+            world.start(vec![]);
+            let job = world.stored(Route::Tool, None);
+            world.rig.ports.sandbox().append(job, &log);
+            let answer = world.answered("the call under the tool's wait");
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            world.quiet("an effect behind the budgeted call");
+            let presence = world.plans(&[], "the probe of the run's own job in read and plan");
+            assert_eq!(presence, RunReply::Presence(Presence::Live));
+            let served = world.plans(&[], "the log of the run's own job in read and plan");
+            let start = usize::try_from(from).unwrap();
+            let end = log.len().min(start + max as usize);
+            let expected = RunReply::JobLog {
+                bytes: tool_result(job, &log[start..end]),
+                next: end as u64,
+            };
+            assert_eq!(served, expected, "the tool result of the stored bytes");
+            world.quiet("an effect behind both reads of the run's own job");
+        }
+
         /// `Replaced` selects when the worker switches policy and budget during a run.
         #[derive(Debug, Clone, Copy)]
         enum Replaced {
@@ -1213,6 +1473,29 @@ mod acceptance {
             }
             uncounted(seed);
             read_joins_nothing(seed);
+        }
+
+        /// A step names an absent wait id before another task's wait. The relay refuses the step as
+        /// `WrongTask`, and the next model call loads the absent id.
+        #[test]
+        fn an_absent_wait_before_a_refused_one_stays_joined() {
+            joined_before_a_refusal(tod_seed());
+        }
+
+        /// The store commits a `RegisterWait` or a step that names a wait and returns `Unavailable`. Under a
+        /// zero budget the test expects `Refused(Quiet)` from the run's next model call.
+        #[test]
+        fn a_commit_that_lost_its_answer_leaves_its_wait_joined() {
+            for route in [Route::Register, Route::Step] {
+                lost_commit_answer(tod_seed(), route);
+            }
+        }
+
+        /// After a budgeted model call under its tool's wait, the run probes its own job and reads its log.
+        /// The test expects `Refused(Quiet)` from an effect requested after both reads.
+        #[test]
+        fn a_run_reads_its_own_job_while_it_reads_and_plans() {
+            own_job_read(tod_seed());
         }
     }
 }
