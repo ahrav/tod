@@ -2992,13 +2992,19 @@ mod acceptance {
             let completion = arrival("looked").with_correlation_id(looked);
             rig.ports.intake().push(&rig.source, completion);
             let (taker, source) = (rig.other_worker(), rig.source.clone());
+            let taken = Arc::new(Mutex::new(Vec::new()));
+            let kept = taken.clone();
             fx.hooked.before_commit(move || {
-                let stored = taker.intake(&source, 8).map(|outcome| outcome.stored.len());
-                assert_eq!(stored, Ok(1), "the hook takes the completion in");
+                let stored = taker.intake(&source, 8).map(|outcome| outcome.stored);
+                let stored = stored.expect("the hook's intake");
+                assert_eq!(stored.len(), 1, "the hook takes the completion in");
+                locked(&kept).extend(stored);
             });
             let (before, version) = rig.task(lease.task);
             let waits = vec![wait_on(looked, fx.claimed + LEASE_TERM_MS)];
             let step = Step::new(vec![], waits, vec![], StepEnd::Continue);
+            let committed = fx.committed();
+            let from = fx.hooked.commit_attempts().len();
             assert_eq!(
                 rig.kernel.commit_step(lease, step),
                 Ok(()),
@@ -3018,7 +3024,38 @@ mod acceptance {
             };
             let what =
                 "R13, the step's commit puts the task row as read and its look's sets the bit";
-            assert_eq!(rig.task(lease.task), (set, version + 2), "{run}: {what}");
+            assert_eq!(
+                rig.task(lease.task),
+                (set.clone(), version + 2),
+                "{run}: {what}"
+            );
+            let [completion] = locked(&taken)[..] else {
+                panic!("{run}: the hook stored one completion");
+            };
+            let task = Key::Task(lease.task);
+            assert_eq!(
+                fx.hooked.commit_attempts()[from..],
+                [Ok(()), Ok(())],
+                "{run}: one commit for the step and one for its look"
+            );
+            let settling = vec![Key::Event(completion), Key::Wait(looked), task.clone()];
+            assert_eq!(
+                put_keys(&committed),
+                vec![vec![Key::Wait(looked), task.clone()], settling],
+                "{run}: the look's one commit puts the event, the wait and the task together"
+            );
+            let look = locked(&committed)[1].clone();
+            assert_eq!(
+                look.guards(),
+                [Guard::Fence(lease.task, lease.token)],
+                "{run}: the look's commit runs under the step's fence alone"
+            );
+            let own = look.puts().iter().find(|put| put.key() == task);
+            assert_eq!(
+                own.map(|put| (put.record(), put.expect())),
+                Some((&Record::Task(set), Expect::Version(version + 1))),
+                "{run}: the commit that settles the wait puts the step's task row with the bit set"
+            );
             fx.parks_pending(&rig.kernel, lease, bare_park(), &run);
         }
 
