@@ -506,6 +506,15 @@ enum Settles {
     ByCompletion,
 }
 
+impl Settles {
+    fn stores(self) -> WaitState {
+        match self {
+            Self::ByTimeout => WaitState::TimedOut,
+            Self::ByCompletion => WaitState::Completed,
+        }
+    }
+}
+
 /// The selected commit updates the parker's task row after settlement and before `park`.
 #[derive(Clone, Copy, Debug)]
 enum Between {
@@ -598,13 +607,39 @@ impl Parker {
         (task.state, task.woken)
     }
 
+    fn other_wait(&self) -> (Wait, u64) {
+        let version = self.rig.row(&Key::Wait(self.other)).version();
+        (self.rig.wait(self.other), version)
+    }
+
+    /// Settlement sets the other wait's state to `settles.stores()`, preserves its other fields, and increments
+    /// its version by one. When `offer` is `Settlement::Completion(id)`, event `id` ends in
+    /// `EventStatus::Handled` with `task` set to `Some(self.lease.task)`.
+    #[track_caller]
+    fn other_settled(&self, open: &(Wait, u64), settles: Settles, offer: Settlement, run: &str) {
+        let settled = Wait {
+            state: settles.stores(),
+            ..open.0.clone()
+        };
+        let what = "the settlement stores its own wait settled, one version up";
+        assert_eq!(self.other_wait(), (settled, open.1 + 1), "{run}: {what}");
+        if let Settlement::Completion(id) = offer {
+            let event = self.rig.event(id);
+            let handled = (EventStatus::Handled, Some(self.lease.task));
+            let what = "the settling completion ends Handled and bound to the parker";
+            assert_eq!((event.status, event.task), handled, "{run}: {what}");
+        }
+    }
+
     /// `woken` completes the other wait while the parker runs and returns the resulting task row and its
     /// version.
     #[track_caller]
     fn woken(&self, run: &str) -> (Task, u64) {
+        let open = self.other_wait();
         let offer = self.offer(Settles::ByCompletion);
         let settled = self.rig.kernel.settle_wait(self.other, offer);
         assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}: the settlement");
+        self.other_settled(&open, Settles::ByCompletion, offer, run);
         let row = self.rig.task(self.lease.task);
         assert!(row.0.woken, "{run}: the settlement set the bit");
         row
@@ -2214,12 +2249,14 @@ mod acceptance {
                 let run = format!("{SETTLED_FIRST} at TOD_SEED={seed}, {settles:?}");
                 let fx = Parker::new(offset);
                 let (rig, lease) = (&fx.rig, &fx.lease);
+                let open = fx.other_wait();
                 let offer = fx.offer(settles);
                 let committed = fx.committed();
                 let from = fx.hooked.commit_attempts().len();
                 let (loaded, version) = rig.task(lease.task);
                 let settled = rig.kernel.settle_wait(fx.other, offer);
                 assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}: the settlement");
+                fx.other_settled(&open, settles, offer, &run);
                 let (before, set_at) = rig.task(lease.task);
                 let set = Task {
                     woken: true,
@@ -2295,6 +2332,7 @@ mod acceptance {
             for settles in [Settles::ByTimeout, Settles::ByCompletion] {
                 let run = format!("{SETTLED_INSIDE} at TOD_SEED={seed}, {settles:?}");
                 let fx = Parker::new(offset);
+                let open = fx.other_wait();
                 let offer = fx.offer(settles);
                 assert!(
                     !fx.task().woken,
@@ -2333,6 +2371,7 @@ mod acceptance {
                     ..settled
                 };
                 assert_eq!(fx.task(), woke, "{run}: the parked task");
+                fx.other_settled(&open, settles, offer, &run);
                 assert_eq!(fx.rig.wait(fx.witness).state, WaitState::Open, "{run}");
             }
         }
@@ -2401,9 +2440,11 @@ mod acceptance {
             for settles in [Settles::ByTimeout, Settles::ByCompletion] {
                 let run = format!("{NAMED} at TOD_SEED={seed}, {settles:?}");
                 let fx = Parker::new(offset);
+                let open = fx.other_wait();
                 let offer = fx.offer(settles);
                 let settled = fx.rig.kernel.settle_wait(fx.other, offer);
                 assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}: the settlement");
+                fx.other_settled(&open, settles, offer, &run);
                 let before = fx.task();
                 let named = fx.rig.correlation();
                 let waits = vec![wait_on(named, fx.claimed + LEASE_TERM_MS)];
