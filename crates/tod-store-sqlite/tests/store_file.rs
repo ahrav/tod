@@ -712,16 +712,26 @@ fn open_refuses_an_engine_file_with_a_second_link() {
         "store-file-second-link",
     );
     fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
-    let bytes = vec![0x5a_u8; 8192];
     let rows = [
-        ("log", "-wal", 0o600),
-        ("index", "-shm", 0o600),
-        ("journal", "-journal", 0o600),
-        ("grouped_log", "-wal", 0o640),
+        ("log", "-wal", 0o600, 8192, None),
+        ("index", "-shm", 0o600, 8192, None),
+        ("journal", "-journal", 0o600, 8192, None),
+        ("grouped_log", "-wal", 0o640, 8192, None),
+        ("empty_index", "-shm", 0o600, 0, None),
+        ("log_beside_an_index", "-wal", 0o600, 8192, Some("-shm")),
+        ("index_beside_a_log", "-shm", 0o600, 8192, Some("-wal")),
     ];
-    for (name, suffix, mode) in rows {
+    for (name, suffix, mode, length, beside) in rows {
+        let bytes = vec![0x5a_u8; length];
         let dir = case.store(name);
         drop(SqliteStore::create(&dir, clock()).expect("create"));
+        fs::set_permissions(dir.join(FILE_NAME), fs::Permissions::from_mode(mode))
+            .expect("set the store file's mode");
+        if let Some(beside) = beside {
+            let single = dir.join(format!("{FILE_NAME}{beside}"));
+            File::create_new(&single).expect("make the engine file with one name");
+            fs::set_permissions(&single, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        }
         let outside = case.store(&format!("{name}_outside"));
         owner_store(&outside, &bytes);
         let linked = outside.join(FILE_NAME);
@@ -739,6 +749,26 @@ fn open_refuses_an_engine_file_with_a_second_link() {
         assert_eq!(opened.expect_err(name), OpenError::NotRegularFile, "{name}");
         assert_eq!(listing(&dir), before, "{name}");
     }
+    case.remove();
+}
+
+#[test]
+fn open_admits_a_store_file_with_a_second_link() {
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-second-link-main",
+    );
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
+    let dir = case.store("store");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let file = dir.join(FILE_NAME);
+    let outside = case.store("outside");
+    fs::create_dir(&outside).expect("make the second name's directory");
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).expect("set 0700");
+    fs::hard_link(&file, outside.join(FILE_NAME)).expect("a second name");
+    let links = fs::metadata(&file).expect("read the store file").nlink();
+    assert_eq!(links, 2, "the fixture's count of links");
+    drop(SqliteStore::open(&dir, clock()).expect("open"));
     case.remove();
 }
 
