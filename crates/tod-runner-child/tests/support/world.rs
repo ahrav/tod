@@ -9,13 +9,14 @@
 pub mod script;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use tod_core::port_error::PortError;
 use tod_core::ports::intake::Arrival;
+use tod_core::ports::model_access::{ModelAccess, ModelAnswer, ModelError, ModelRequest};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary,
     Record, RecordKind, RecordStore, Transaction, Versioned,
@@ -23,12 +24,13 @@ use tod_core::ports::record_store::{
 use tod_core::ports::runner::{PeerMove, ScriptedPeer};
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
-    Authority, Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey,
-    DestinationId, EffectKind, EventId, EventKind, InstructionVersion, Key, ModelVersion,
-    OperationId, RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Task, TaskId, TaskState,
-    Timestamp, Wait, WaitState, WorkerId,
+    Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
+    DeliveryKey, DestinationId, EffectKind, EventId, EventKind, InstructionVersion, Key,
+    ModelVersion, Operation, OperationId, OperationState, RunId, Scope, ScopeId, SourceCursor,
+    SourceId, Statement, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
+    encode,
 };
-use tod_core::run::{RunRefusal, RunReply, RunRequest};
+use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{
     CallKind, EffectRequest, Lease, ModelOutcome, ModelPolicy, Question, Settlement, StepEnd,
     ToolRequest, call_note_id,
@@ -119,6 +121,7 @@ pub struct TaskPeer {
     waits: Vec<Wait>,
     tools: Vec<bool>,
     inner: Option<Box<dyn ScriptedPeer>>,
+    said: Vec<u8>,
 }
 
 impl TaskPeer {
@@ -130,6 +133,7 @@ impl TaskPeer {
             waits: Vec::new(),
             tools: Vec::new(),
             inner: None,
+            said: Vec::new(),
         }
     }
 
@@ -190,8 +194,11 @@ impl TaskPeer {
 
 impl ScriptedPeer for TaskPeer {
     fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        if let Some(RunReply::Model(bytes)) = reply {
+            self.said.clone_from(bytes);
+        }
         if let Some(inner) = &mut self.inner {
-            return inner.next(reply);
+            return carrying(inner.next(reply), &self.said);
         }
         match (&self.context, reply) {
             (None, None) => return PeerMove::Ask(RunRequest::WakeContext),
@@ -206,6 +213,17 @@ impl ScriptedPeer for TaskPeer {
             }
         }
         self.classify().unwrap_or_else(|| self.delegate())
+    }
+}
+
+fn carrying(step: PeerMove, said: &[u8]) -> PeerMove {
+    match step {
+        PeerMove::Ask(RunRequest::RequestEffect(effect)) => {
+            let payload = [&effect.payload[..], said].concat();
+            let effect = EffectRequest::new(effect.kind, effect.destination, payload);
+            PeerMove::Ask(RunRequest::RequestEffect(effect))
+        }
+        other => other,
     }
 }
 
@@ -332,6 +350,55 @@ impl RecordStore for Counted {
     }
 }
 
+pub struct Returned {
+    inner: Arc<dyn ModelAccess>,
+    task: Mutex<Option<String>>,
+    outputs: Mutex<Vec<(Option<String>, Vec<u8>)>>,
+}
+
+impl Returned {
+    fn in_run_of(&self, label: &str) {
+        let mut task = self.task.lock().unwrap_or_else(PoisonError::into_inner);
+        *task = Some(label.to_owned());
+    }
+
+    fn outputs(&self, label: &str) -> Vec<Vec<u8>> {
+        let outputs = self.outputs.lock().unwrap_or_else(PoisonError::into_inner);
+        let of_task = outputs
+            .iter()
+            .filter(|(task, _)| task.as_deref() == Some(label));
+        of_task.map(|(_, output)| output.clone()).collect()
+    }
+}
+
+impl ModelAccess for Returned {
+    fn submit(
+        &self,
+        correlation: CorrelationId,
+        request: &[u8],
+    ) -> Result<tod_core::ports::model_access::Submitted, PortError> {
+        self.inner.submit(correlation, request)
+    }
+
+    fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
+        self.inner.quote(model, prompt_len, max_output)
+    }
+
+    fn call(
+        &self,
+        correlation: CorrelationId,
+        request: &ModelRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        let returned = self.inner.call(correlation, request);
+        if let Ok(answer) = &returned {
+            let task = self.task.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut outputs = self.outputs.lock().unwrap_or_else(PoisonError::into_inner);
+            outputs.push((task.clone(), answer.output.clone()));
+        }
+        returned
+    }
+}
+
 /// One world of one seed: a scope that reads its own compartment and publishes to `tracker`, one source, the
 /// tasks that the goal arrivals of `labels` made, and the in-memory adapters every worker of the world shares.
 /// `ports` is the family's first worker; its record store is the observer handle that no kernel runs over.
@@ -344,6 +411,7 @@ pub struct World {
     pub policy: ModelPolicy,
     pub tasks: Vec<(String, TaskId)>,
     pub store: Arc<Counted>,
+    pub model: Arc<Returned>,
     host: InMemoryPorts,
     delivered: BTreeSet<CorrelationId>,
     /// Each task's store time at its creation and at the pass that saw it `Done`.
@@ -399,6 +467,11 @@ impl World {
         let host = ports.worker();
         host.clock().set(at);
         let store = Counted::over(ports.record_store().worker());
+        let returned = Arc::new(Returned {
+            inner: host.ports().model_access,
+            task: Mutex::new(None),
+            outputs: Mutex::new(Vec::new()),
+        });
         let model = ModelVersion::new("model-1").expect("a valid model");
         let rules = InstructionVersion::new("rules-1").expect("a valid version");
         let policy = ModelPolicy::new(model, rules, b"the host's rules".to_vec(), 16);
@@ -411,6 +484,7 @@ impl World {
             policy,
             tasks,
             store,
+            model: returned,
             host,
             delivered: BTreeSet::new(),
             times,
@@ -421,6 +495,7 @@ impl World {
     pub fn host_ports(&self) -> tod_core::ports::wiring::Ports {
         let mut ports = self.host.ports();
         ports.record_store = self.store.clone();
+        ports.model_access = self.model.clone();
         ports
     }
 
@@ -455,15 +530,8 @@ impl World {
     /// The lines of a checkpoint entry with each line's id left out: the kind word and the state name, in the
     /// checkpoint's order. Each contiguous run of closed wait lines sorts lexicographically; all other lines
     /// retain their checkpoint positions. Checkpoints that differ only in line ids produce the same text.
-    fn checkpoint_lines(&self, entry: &tod_core::records::TraceEntry) -> String {
-        let tod_core::records::PayloadRef::Stored(hash) = entry.payload_ref else {
-            return "a checkpoint held outside the blob store".to_owned();
-        };
-        let blobs = self.ports.ports().blob_store;
-        let bytes = blobs
-            .get(entry.compartment, &hash)
-            .expect("the blob store reads");
-        let text = String::from_utf8(bytes.expect("the checkpoint's blob stands")).expect("text");
+    fn checkpoint_lines(&self, entry: &tod_core::records::TraceEntry) -> (String, String) {
+        let text = String::from_utf8(self.payload(entry)).expect("text");
         let lines = text.lines().map(|line| {
             let words: Vec<&str> = line.split(' ').collect();
             format!(
@@ -473,6 +541,7 @@ impl World {
             )
         });
         let mut lines: Vec<String> = lines.collect();
+        let ordered = lines.join("; ");
         let closed = |line: &String| line.starts_with("wait ") && line != "wait Open";
         let mut at = 0;
         while at < lines.len() {
@@ -480,7 +549,109 @@ impl World {
             lines[at..end].sort_unstable();
             at = end.max(at + 1);
         }
-        lines.join("; ")
+        (ordered, lines.join("; "))
+    }
+
+    pub fn payload(&self, entry: &tod_core::records::TraceEntry) -> Vec<u8> {
+        let tod_core::records::PayloadRef::Stored(hash) = entry.payload_ref else {
+            panic!("the trace entry {entry:?} holds its payload outside the blob store");
+        };
+        let blobs = self.ports.ports().blob_store;
+        let bytes = blobs
+            .get(entry.compartment, &hash)
+            .expect("the blob store reads");
+        bytes.expect("the entry's payload stands")
+    }
+
+    fn put(&self, record: Record) {
+        let store = self.observer();
+        let stored = store.get(&record.key()).expect("the observer's read");
+        let expect = stored.map_or(Expect::Absent, |row| Expect::Version(row.version()));
+        let put = Transaction::new().put(record, expect);
+        assert_eq!(store.commit(put), Ok(()), "the fixture's put");
+    }
+
+    pub fn fill_frame(&self, task: TaskId) -> (usize, Wait) {
+        let stored = |record: &Record| encode(record).expect("a row the store takes").len();
+        let row = self.task(task);
+        let at = Timestamp::from_millis(START);
+        let kind = EffectKind::new("wide").expect("a valid effect kind");
+        let id = OperationId::derive(row.compartment, task, row.serves, &kind, &tracker());
+        let hash = ContentHash::of(b"wide");
+        let mut operation =
+            Operation::new(id, task, hash, tracker(), row.scope, row.compartment, at);
+        operation.state = OperationState::Confirmed;
+        let operation = Record::Operation(operation);
+        let mut sum = stored(&Record::Task(row.clone())) + stored(&operation);
+        self.put(operation);
+        let wait = |n: usize, extra: usize| {
+            let id = CorrelationId::mint(Timestamp::from_millis(2), n as u128);
+            let deadline = match extra {
+                0 => START + 600_000,
+                more => 1 << (14 + 7 * more),
+            };
+            let mut wait = Wait::new(
+                id.expect("a time inside the id range"),
+                task,
+                Trigger::CompletionEvent,
+                Timestamp::from_millis(deadline),
+                CancelRule::WithTask,
+                row.scope,
+                row.compartment,
+                at,
+            );
+            wait.state = WaitState::Cancelled;
+            wait
+        };
+        let short = stored(&Record::Wait(wait(0, 0)));
+        assert_eq!(stored(&Record::Wait(wait(0, 7))), short + 7);
+        let room = MAX_FRAME_BODY_LEN - sum;
+        let (count, mut rest) = (room / short, room % short);
+        assert!(
+            rest < 7 * (count - 1),
+            "the padding leaves the last wait short"
+        );
+        let mut last = None;
+        for n in 0..count {
+            let extra = rest.min(7);
+            rest -= extra;
+            let wait = wait(n, extra);
+            sum += stored(&Record::Wait(wait.clone()));
+            self.put(Record::Wait(wait.clone()));
+            last = Some(wait);
+        }
+        assert_eq!(sum, MAX_FRAME_BODY_LEN, "the stored rows fill the bound");
+        (count, last.expect("a stored wait"))
+    }
+
+    pub fn lengthen(&self, mut wait: Wait) {
+        let stored = |wait: &Wait| encode(&Record::Wait(wait.clone())).expect("a wait").len();
+        let short = stored(&wait);
+        wait.deadline = Timestamp::from_millis(1 << 21);
+        assert_eq!(stored(&wait), short + 1, "one byte more");
+        self.put(Record::Wait(wait));
+    }
+
+    pub fn keys(&self) -> Vec<Key> {
+        let kinds = RecordKind::ALL.into_iter();
+        let rows = kinds.flat_map(|kind| self.observer().scan(kind).expect("the observer's scan"));
+        rows.map(|row| row.record().key()).collect()
+    }
+
+    pub fn echoes(&self) -> Vec<(String, Vec<u8>, Vec<Vec<u8>>)> {
+        let writes = self.ports.destination().writes(&tracker());
+        let seeded = effect_payload(self.seed);
+        let echo = |(label, id): &(String, TaskId)| {
+            let task = self.task(*id);
+            let operation =
+                OperationId::derive(task.compartment, *id, task.serves, &comment(), &tracker());
+            let written = writes.iter().find(|w| w.operation_id() == operation);
+            let payload = written.expect("the task's effect is written").payload();
+            let said = payload.strip_prefix(&seeded[..]);
+            let said = said.expect("the write opens with the seed's payload");
+            (label.clone(), said.to_vec(), self.model.outputs(label))
+        };
+        self.tasks.iter().map(echo).collect()
     }
 
     pub fn rows(&self, kind: RecordKind) -> Vec<Record> {
@@ -680,8 +851,15 @@ impl World {
                 sum.0 += 1;
                 sum.1 += entry.cost.billionths();
                 if entry.kind == tod_core::trace::TraceLabel::Checkpoint.kind() {
-                    put(format!("{label} checkpoint"), self.checkpoint_lines(&entry));
+                    let (ordered, sorted) = self.checkpoint_lines(&entry);
+                    put(format!("{label} checkpoint"), sorted);
+                    put(format!("{label} checkpoint in order"), ordered);
                 }
+                let payload = hex(&self.payload(&entry));
+                put(
+                    format!("{label} payload {:?}", entry.kind),
+                    format!("{:?} {payload}", entry.id),
+                );
             }
             for (kind, (count, cost)) in traces {
                 put(
@@ -871,7 +1049,9 @@ impl Wired {
                 self.tally.host("reconcile_task");
                 self.tally.host("wake_context");
                 let label = self.current.map(|task| self.world.label(task).to_owned());
-                self.tally.session(&label.expect("a claimed task"));
+                let label = label.expect("a claimed task");
+                self.world.model.in_run_of(&label);
+                self.tally.session(&label);
             }
             PassKind::Relayed(turn) => {
                 self.tally.request(turn.request);
@@ -959,19 +1139,18 @@ pub struct Bare {
     pub world: World,
     kernel: Kernel,
     pub tally: Tally,
-    draws: u128,
 }
 
 impl Bare {
     pub fn new(world: World) -> Self {
-        let at = Timestamp::from_millis(START);
-        let worker = WorkerId::mint(at, 3).expect("a time inside the id range");
-        let kernel = Kernel::new(world.host_ports(), worker);
+        let ports = world.host_ports();
+        let draw = ports.entropy.next_u128();
+        let worker = WorkerId::mint(ports.clock.now(), draw).expect("a time inside the id range");
+        let kernel = Kernel::new(ports, worker);
         Self {
             world,
             kernel,
             tally: Tally::default(),
-            draws: 1,
         }
     }
 
@@ -1042,9 +1221,13 @@ impl Bare {
         self.tally.host("reconcile_task");
         self.tally.host("wake_context");
         self.tally.session(self.world.label(task));
-        self.draws += 1;
-        let at = Timestamp::from_millis(START);
-        let run = RunId::mint(at, self.draws).expect("a time inside the id range");
+        self.world.model.in_run_of(self.world.label(task));
+        let ports = self.world.host_ports();
+        let mint = || (ports.clock.now(), ports.entropy.next_u128());
+        let (at, draw) = mint();
+        CorrelationId::mint(at, draw).expect("a time inside the id range");
+        let (at, draw) = mint();
+        let run = RunId::mint(at, draw).expect("a time inside the id range");
         let jobs = self.kernel.jobs(task).expect("jobs");
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
         self.kernel

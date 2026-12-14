@@ -15,6 +15,7 @@ mod acceptance {
         use std::sync::{Arc, Mutex};
 
         use tod_core::port_error::{PortError, PortErrorKind};
+        use tod_core::ports::blob_store::BlobStore;
         use tod_core::ports::compute::Instance;
         use tod_core::ports::model_access::{ModelError, ModelFault, ModelRecovery};
         use tod_core::ports::record_store::{Record, RecordKind};
@@ -22,11 +23,14 @@ mod acceptance {
         use tod_core::ports::sandbox::{
             JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox, Submitted,
         };
-        use tod_core::ports::secrets::{InMemorySecrets, Secret};
-        use tod_core::records::{CorrelationId, OperationId, OperationState, TaskState, WaitState};
+        use tod_core::ports::secrets::{InMemorySecrets, Secret, Secrets};
+        use tod_core::records::{
+            CompartmentId, ContentHash, CorrelationId, OperationId, OperationState, ScopeId,
+            TaskState, WaitState, encode,
+        };
         use tod_core::run::{RunRefusal, RunReply, RunRequest};
         use tod_core::trace::TraceLabel;
-        use tod_core::verbs::ToolRequest;
+        use tod_core::verbs::{Step, StepEnd, ToolRequest};
         use tod_kernel::{EndCause, KernelError, PassKind};
         use tod_runner_child::Launch;
 
@@ -40,6 +44,8 @@ mod acceptance {
         /// the reply.
         const EFFECT_THEN_EXIT: &str = "effect-then-exit";
         const CANARY: &str = "canary_reaches_no_child";
+        const WIDE: &str = "wake_context_at_the_frame_bound_crosses_a_child_frame";
+        const WIDE_ROLE: &str = "wide-";
         /// The canary role asks a tool call, a model call and the reporting tool call.
         const CANARY_ROLE: &str = "canary";
 
@@ -59,6 +65,14 @@ mod acceptance {
                     Part::Script(Box::new(CanaryPeer::new(seed, hits, frames)), hook)
                 }
                 other => {
+                    let wide = other.strip_prefix(WIDE_ROLE);
+                    if let Some(waits) = wide.and_then(|count| count.parse().ok()) {
+                        return Part::script(WidePeer {
+                            waits,
+                            asked: 0,
+                            pending: Vec::new(),
+                        });
+                    }
                     world::role(other, seed).unwrap_or_else(|| panic!("no role is named {other}"))
                 }
             }
@@ -164,6 +178,14 @@ mod acceptance {
                 recovered(&unarmed.world),
                 "the unarmed script finishes its task"
             );
+            for (label, said, returned) in unarmed.world.echoes() {
+                assert_eq!(
+                    Some(&said),
+                    returned.first(),
+                    "{label}: the effect's write carries the bytes the stand-in returned to the task's \
+                     first model call"
+                );
+            }
             let mut starts = unarmed.starts;
             let mut most = unarmed.starts;
             let planned: u64 = runs.iter().map(|run| run.answers() + 1).sum();
@@ -198,10 +220,21 @@ mod acceptance {
                     } else {
                         missed.push(format!("run {at} site {site} ended {armed:?}"));
                     }
-                    if recovered(&wired.world) {
-                        healed += 1;
-                    } else {
+                    let later = &seen[at + 1..];
+                    let finished = later
+                        .last()
+                        .is_some_and(|run| run.end == EndCause::Finished);
+                    let succeeded = finished && wired.starts == seen.len() as u64;
+                    if !recovered(&wired.world) {
                         missed.push(format!("run {at} site {site} did not recover"));
+                    } else if site < unarmed_run.answers() && !succeeded {
+                        missed.push(format!(
+                            "run {at} site {site}: no run started behind the killed one finished the task: \
+                             {later:?} behind it, {} runs started",
+                            wired.starts
+                        ));
+                    } else {
+                        healed += 1;
                     }
                 }
             }
@@ -272,10 +305,103 @@ mod acceptance {
                 wrapped.tally.json(&wrapped.world),
             );
             assert_eq!(
+                bare.world.keys(),
+                wrapped.world.keys(),
+                "the two arms store rows under equal keys: the bare driver draws as the worker does, once \
+                 for its worker id and, in each wake, for the submit's id and the run's id"
+            );
+            for (arm, world) in [("bare", &bare.world), ("wrapped", &wrapped.world)] {
+                for (label, said, returned) in world.echoes() {
+                    assert_eq!(
+                        Some(&said),
+                        returned.first(),
+                        "{arm} {label}: the effect's write carries the bytes the stand-in returned to the \
+                         task's first model call"
+                    );
+                }
+            }
+            assert_eq!(
                 bare.world.outcome(),
                 wrapped.world.outcome(),
                 "the bare and the wrapped peer end the seed's tasks in equal outcomes"
             );
+        }
+
+        struct WidePeer {
+            waits: usize,
+            asked: u8,
+            pending: Vec<tod_core::records::EventId>,
+        }
+
+        impl ScriptedPeer for WidePeer {
+            fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+                self.asked += 1;
+                match (self.asked, reply) {
+                    (1, None) => PeerMove::Ask(RunRequest::WakeContext),
+                    (2, Some(RunReply::WakeContext(context)))
+                        if context.waits.len() == self.waits && context.operations.len() == 1 =>
+                    {
+                        self.pending.clone_from(&context.pending_events);
+                        PeerMove::Ask(RunRequest::WakeContext)
+                    }
+                    (3, Some(RunReply::Refused(RunRefusal::TooLarge))) => {
+                        let handled = std::mem::take(&mut self.pending);
+                        let step = Step::new(handled, vec![], vec![], StepEnd::Finish);
+                        PeerMove::Ask(RunRequest::CommitStep(step))
+                    }
+                    _ => PeerMove::Exit,
+                }
+            }
+        }
+
+        #[test]
+        fn wake_context_at_the_frame_bound_crosses_a_child_frame() {
+            peer::play(roles);
+            let seed = peer::seed();
+            let world = World::new(seed, &["wide-task".to_owned()]);
+            let (_, task) = world.tasks[0];
+            let mut wired = Wired::new(world, launch(WIDE, TASK_ROLE, seed));
+            let mut filled = None;
+            let relayed = |wired: &mut Wired| {
+                let did =
+                    wired.drive(|_, did| matches!(did, PassKind::Relayed(_) | PassKind::Ended(_)));
+                match did {
+                    PassKind::Relayed(turn) => turn,
+                    other => panic!("the pass relays a wake context: {other:?}"),
+                }
+            };
+            wired.drive(|wired, did| match did {
+                PassKind::Claimed => {
+                    let (count, last) = wired.world.fill_frame(task);
+                    let role = format!("{WIDE_ROLE}{count}");
+                    wired.runner.set_launch(launch(WIDE, &role, seed));
+                    filled = Some(last);
+                    false
+                }
+                PassKind::Started => true,
+                other => panic!("the wake starts a run: {other:?}"),
+            });
+            let last = filled.expect("the claim's pass filled the frame");
+            let at_bound = relayed(&mut wired);
+            assert_eq!(
+                (at_bound.request, at_bound.refused),
+                (tod_kernel::RequestKind::WakeContext, None),
+                "the context at the bound is relayed"
+            );
+            wired.world.lengthen(last);
+            let over = relayed(&mut wired);
+            assert_eq!(
+                (over.request, over.refused),
+                (tod_kernel::RequestKind::WakeContext, None),
+                "the relay refuses the context one byte past the bound behind the verb's answer"
+            );
+            let end = wired.drive(|_, did| matches!(did, PassKind::Ended(_)));
+            assert_eq!(
+                end,
+                PassKind::Ended(EndCause::Finished),
+                "the child read the whole context in one frame, then the refusal too large"
+            );
+            assert_eq!(wired.world.task(task).state, TaskState::Done);
         }
 
         /// The canary of `seed`: a text that both the host and the peer derive from the seed alone.
@@ -291,6 +417,19 @@ mod acceptance {
                 .filter(|window| *window == needle)
                 .count();
             u32::try_from(count).expect("a count of a frame's bytes fits 32 bits")
+        }
+
+        /// `held_by_process` checks the process's arguments, environment and descriptor targets for `needle`.
+        fn held_by_process(needle: &[u8]) -> (u32, u32) {
+            let args = std::env::args_os().map(std::ffi::OsString::into_encoded_bytes);
+            let pairs = std::env::vars_os();
+            let env = pairs
+                .flat_map(|(key, value)| [key.into_encoded_bytes(), value.into_encoded_bytes()]);
+            let fds = peer::descriptors().into_iter().map(|(_, target)| target);
+            let held: Vec<Vec<u8>> = args.chain(env).chain(fds).collect();
+            let hits = held.iter().map(|bytes| occurrences(bytes, needle)).sum();
+            let count = u32::try_from(held.len()).expect("a count of strings fits 32 bits");
+            (count, hits)
         }
 
         fn synthetic_terminal_ack(seed: u64, bytes: Vec<u8>) -> bool {
@@ -375,7 +514,10 @@ mod acceptance {
                         let hits = self.hits.load(Ordering::SeqCst).to_le_bytes();
                         let frames = self.frames.load(Ordering::SeqCst).to_le_bytes();
                         let pid = std::process::id().to_le_bytes();
-                        let input = [&[1][..], &hits, &frames, &self.replies, &pid].concat();
+                        let (held, own) = held_by_process(&canary(self.seed));
+                        let (held, own) = (held.to_le_bytes(), own.to_le_bytes());
+                        let fields = [&hits[..], &frames, &self.replies, &pid, &held, &own];
+                        let input = [&[1][..], &fields.concat()].concat();
                         PeerMove::Ask(RunRequest::RunTool(ToolRequest::new(input)))
                     }
                     4 if self.frames.load(Ordering::SeqCst) == 3
@@ -392,9 +534,36 @@ mod acceptance {
         /// `Unavailable` error whose text holds the canary.
         struct FailFirst {
             inner: Arc<dyn Sandbox>,
+            secrets: InMemorySecrets,
+            scope: ScopeId,
             canary: String,
             fired: AtomicBool,
+            read: AtomicBool,
             commands: Mutex<Vec<(CorrelationId, Vec<u8>)>>,
+        }
+
+        struct PutLog {
+            inner: Arc<dyn BlobStore>,
+            puts: Mutex<Vec<Vec<u8>>>,
+        }
+
+        impl BlobStore for PutLog {
+            fn put(
+                &self,
+                compartment: CompartmentId,
+                bytes: &[u8],
+            ) -> Result<ContentHash, PortError> {
+                self.puts.lock().expect("the put log").push(bytes.to_vec());
+                self.inner.put(compartment, bytes)
+            }
+
+            fn get(
+                &self,
+                compartment: CompartmentId,
+                hash: &ContentHash,
+            ) -> Result<Option<Vec<u8>>, PortError> {
+                self.inner.get(compartment, hash)
+            }
         }
 
         impl Sandbox for FailFirst {
@@ -408,6 +577,9 @@ mod acceptance {
                 commands.push((correlation, command.to_vec()));
                 drop(commands);
                 if !self.fired.swap(true, Ordering::SeqCst) {
+                    let held = self.secrets.get(self.scope, "canary");
+                    let canary = Secret::new(self.canary.clone().into_bytes());
+                    self.read.store(held == Ok(Some(canary)), Ordering::SeqCst);
                     return Err(PortError::new(PortErrorKind::Unavailable, &self.canary));
                 }
                 self.inner.submit(sandbox, correlation, command)
@@ -440,6 +612,8 @@ mod acceptance {
                 "the peer acknowledges only the clean terminal fixture"
             );
             let text = String::from_utf8(canary.clone()).expect("the canary is text");
+            let own = [&b"before "[..], &canary, b" after"].concat();
+            assert_eq!(occurrences(&own, &canary), 1, "the host's scan finds it");
             let world = World::new(seed, &["canary-task".to_owned()]);
             let secrets = InMemorySecrets::default();
             secrets.set(world.scope, "canary", Secret::new(canary.clone()));
@@ -451,11 +625,19 @@ mod acceptance {
             let mut ports = world.host_ports();
             let sandbox = Arc::new(FailFirst {
                 inner: ports.sandbox.clone(),
+                secrets,
+                scope: world.scope,
                 canary: text,
                 fired: AtomicBool::new(false),
+                read: AtomicBool::new(false),
                 commands: Mutex::new(Vec::new()),
             });
             ports.sandbox = sandbox.clone();
+            let blobs = Arc::new(PutLog {
+                inner: ports.blob_store.clone(),
+                puts: Mutex::new(Vec::new()),
+            });
+            ports.blob_store = blobs.clone();
             // The fourth request acknowledges all three scans. The turn cap stops it before relay.
             let limits = tod_kernel::RunLimits {
                 turns: 3,
@@ -485,6 +667,10 @@ mod acceptance {
                 sandbox.fired.load(Ordering::SeqCst),
                 "the sandbox fault fired"
             );
+            assert!(
+                sandbox.read.load(Ordering::SeqCst),
+                "the failing submit read the canary through the secrets port"
+            );
             let commands = sandbox.commands.lock().expect("the command log").clone();
             let [(failed, _), (_, report)] = &commands[..] else {
                 panic!("two submits, the failed one and the report: {commands:?}");
@@ -509,7 +695,7 @@ mod acceptance {
             assert_eq!(faults.count(), 1, "the scripted model fault fired");
             let word =
                 |at: usize| u32::from_le_bytes(report[at..at + 4].try_into().expect("four bytes"));
-            assert_eq!(report.len(), 15, "the report's fields: {report:?}");
+            assert_eq!(report.len(), 23, "the report's fields: {report:?}");
             assert_eq!(report[0], 1, "the report's command is of version 1");
             assert_eq!(
                 word(5),
@@ -522,6 +708,54 @@ mod acceptance {
                 "the two replies crossed as OutcomeUnknown and Recover"
             );
             assert_eq!(word(1), 0, "the first two frames hold no canary");
+            assert!(
+                word(15) >= 13,
+                "the peer scanned its arguments, its environment and its descriptors' targets: {}",
+                word(15)
+            );
+            assert_eq!(
+                word(19),
+                0,
+                "the peer's arguments, environment and descriptor targets hold no canary"
+            );
+            let world = &wired.world;
+            let rows = RecordKind::ALL
+                .into_iter()
+                .flat_map(|kind| world.rows(kind));
+            let rows: Vec<Vec<u8>> = rows
+                .map(|row| encode(&row).expect("a stored row encodes"))
+                .collect();
+            let entries = world.rows(RecordKind::TraceEntry).into_iter();
+            let payloads: Vec<Vec<u8>> = entries
+                .map(|row| match row {
+                    Record::TraceEntry(entry) => world.payload(&entry),
+                    other => panic!("{other:?} among the trace entries"),
+                })
+                .collect();
+            let puts = blobs.puts.lock().expect("the put log").clone();
+            let calls = world.ports.model_access().calls().into_iter();
+            let prompts: Vec<Vec<u8>> = calls.map(|call| call.prompt).collect();
+            let submitted: Vec<Vec<u8>> = commands.iter().map(|(_, c)| c.clone()).collect();
+            let job = commands[1].0;
+            let log = sandbox.inner.log(job, 0, usize::MAX);
+            let logs = vec![log.expect("the report job's log reads").bytes];
+            let floors = [
+                ("stored rows", rows, 6),
+                ("trace payloads", payloads, 4),
+                ("blob puts", puts, 4),
+                ("prompts", prompts, 1),
+                ("submitted commands", submitted, 2),
+                ("job logs", logs, 1),
+            ];
+            for (what, swept, least) in floors {
+                assert!(
+                    swept.len() >= least,
+                    "the sweep reads {} {what}, at least {least}",
+                    swept.len()
+                );
+                let hits: u32 = swept.iter().map(|bytes| occurrences(bytes, &canary)).sum();
+                assert_eq!(hits, 0, "the {what} hold no canary");
+            }
             let pid = word(11);
             drop(wired);
             assert!(
