@@ -1089,6 +1089,71 @@ fn a_cancel_refuses_an_absent_root_and_a_live_task_at_the_last_token() {
     refused(KernelError::OutOfRange, root);
 }
 
+/// A parent cycle that stored rows hold, a task that is its own parent and two tasks that are each other's
+/// parent, ends the cancel walk with every reached task `Cancelled`. The second read of a root's row panics, so
+/// a walk that comes back to a node fails the case at once, and so does a seventh indexed read: each of the three
+/// tasks has its children listed once and its open waits read once, so a walk that lists the children of a
+/// task it met again fails the case where it would otherwise run on.
+#[test]
+fn a_cancel_ends_on_a_stored_parent_cycle() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let created = rig.observer().now().unwrap();
+    let compartment = CompartmentId::of(rig.scope);
+    let mint = || TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let (own, first, second) = (mint(), mint(), mint());
+    let task = |id: TaskId, parent: TaskId| {
+        let mut task = Task::new(id, Serves::Goal, rig.scope, compartment, created);
+        task.parent_task = Some(parent);
+        Record::Task(task)
+    };
+    rig.put(task(own, own));
+    rig.put(task(first, second));
+    rig.put(task(second, first));
+    store.before_read(|| panic!("the walks make a seventh indexed read"));
+    for _ in 0..6 {
+        store.before_read(|| {});
+    }
+    for root in [own, first] {
+        let key = Key::Task(root);
+        store.before_get(key.clone(), || {});
+        store.before_get(key, move || panic!("the walk reads {root} a second time"));
+        assert_eq!(rig.kernel.cancel_task(root), Ok(()));
+    }
+    for id in [own, first, second] {
+        assert_eq!(rig.task(id).0.state, TaskState::Cancelled, "{id}");
+    }
+    assert_eq!(
+        store.ran().before_read,
+        6,
+        "six indexed reads in the two walks"
+    );
+}
+
+#[test]
+fn a_cancel_past_a_stored_parent_cycle_reaches_every_task_it_holds() {
+    let (rig, _) = Rig::over(NoScan::over);
+    let created = rig.observer().now().unwrap();
+    let compartment = CompartmentId::of(rig.scope);
+    let [second, low, first, high] = [1, 2, 3, 4]
+        .map(|millis| TaskId::mint(Timestamp::from_millis(millis), rig.draw()).unwrap());
+    let task = |id: TaskId, parent: TaskId| {
+        let mut task = Task::new(id, Serves::Goal, rig.scope, compartment, created);
+        task.parent_task = Some(parent);
+        Record::Task(task)
+    };
+    rig.put(task(first, second));
+    for child in [second, low, high] {
+        let parent = if child == second { first } else { second };
+        rig.put(task(child, parent));
+    }
+    assert_eq!(rig.kernel.cancel_task(first), Ok(()));
+    let rule = "the walk meets the task it began at between a child whose id sorts before that task and \
+                one whose id sorts after it, skips it and goes on";
+    for id in [first, second, low, high] {
+        assert_eq!(rig.task(id).0.state, TaskState::Cancelled, "{rule}: {id}");
+    }
+}
+
 #[test]
 fn a_token_that_no_claim_granted_is_refused() {
     let rig = Rig::new();
@@ -4825,64 +4890,36 @@ fn a_failure_queued_after_construction_answers_the_next_delivery_of_its_handle()
     assert_eq!(rig.destination.log().len(), 1, "one shared log");
 }
 
-/// A store handle over the rig's records that shows the rows of one key `offset` store versions above the
-/// stored ones, so a test puts an operation near the largest version. A put on that key under
-/// `Version(u64::MAX)` conflicts, as the store's contract has it for every key. Its `scan` panics, as `NoScan`'s
-/// does, so a version-edge case fails a verb that scans.
+/// `Shifted` makes a version-edge test panic if the kernel verb calls `scan`.
 struct Shifted {
     inner: tod_core::ports::record_store::InMemoryRecordStore,
     key: Key,
-    offset: u64,
 }
 
 impl Shifted {
-    /// A handle that shows `key`, which stands at its stored version now, at `version`.
     fn at(rig: &Rig, key: Key, version: u64) -> Arc<Self> {
-        let stored = rig.row(&key).version();
-        Arc::new(Self {
-            inner: rig.ports.record_store().worker(),
-            key,
-            offset: version - stored,
-        })
+        assert!(rig.ports.record_store().set_version(&key, version));
+        let inner = rig.ports.record_store().worker();
+        Arc::new(Self { inner, key })
     }
 
     /// The version this handle shows for its key.
     fn version(&self) -> u64 {
         self.get(&self.key).unwrap().unwrap().version()
     }
-
-    fn shown(&self, row: Versioned) -> Versioned {
-        if row.record().key() != self.key {
-            return row;
-        }
-        let version = row.version() + self.offset;
-        Versioned::new(row.into_record(), version)
-    }
-
-    /// The stored expectation for a shown one. `u64::MAX` is a version no stored row of the inner handle
-    /// holds, so a put under it, and a check below the offset, conflict there.
-    fn stored(&self, key: &Key, expect: Expect, put: bool) -> Expect {
-        match expect {
-            Expect::Version(version) if *key == self.key => {
-                let below = version.checked_sub(self.offset);
-                Expect::Version(
-                    below
-                        .filter(|_| !put || version < u64::MAX)
-                        .unwrap_or(u64::MAX),
-                )
-            }
-            expect => expect,
-        }
-    }
 }
 
 impl RecordStore for Shifted {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.inner.now()
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-        Ok(self.inner.get(key)?.map(|row| self.shown(row)))
+        self.inner.get(key)
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -4890,20 +4927,7 @@ impl RecordStore for Shifted {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-        let mut stored = Transaction::new();
-        for guard in transaction.guards() {
-            stored = match guard {
-                Guard::Check(key, expect) => {
-                    stored.check(key.clone(), self.stored(key, *expect, false))
-                }
-                Guard::Fence(task, token) => stored.fence(*task, *token),
-            };
-        }
-        for put in transaction.puts() {
-            let expect = self.stored(&put.key(), put.expect(), true);
-            stored = stored.put(put.record().clone(), expect);
-        }
-        self.inner.commit(stored)
+        self.inner.commit(transaction)
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {

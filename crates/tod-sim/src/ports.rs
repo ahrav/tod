@@ -312,6 +312,10 @@ fn wrapped<T: ?Sized>(gate: &Arc<Gate>, inner: Arc<T>) -> Arc<Wrapper<T>> {
 }
 
 impl RecordStore for Wrapper<dyn RecordStore> {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.gate
             .pass(&Call::plain(Method::Now), |_| self.inner.now())
@@ -984,6 +988,7 @@ mod tests {
             }
         });
         let store = &rig.a.record_store;
+        assert_eq!(store.max_version(), raw.record_store.max_version());
         assert_eq!(store.now(), Ok(Timestamp::from_millis(70)));
         let row = store.get(&Key::Task(task.id));
         assert_eq!(row, raw.record_store.get(&Key::Task(task.id)));

@@ -275,10 +275,10 @@ mod teardown {
         let own: Vec<_> = names.files.iter().filter(|file| !engine(file)).collect();
         assert_eq!(
             own.len(),
-            4,
-            "the spool's, the record store's, the layout and one blob file"
+            5,
+            "the spool's lock and file, the record store's, the layout and one blob file"
         );
-        assert!(own.iter().all(|file| stands(file)), "the four files stand");
+        assert!(own.iter().all(|file| stands(file)), "the five files stand");
         let standing: Vec<_> = names.files.iter().filter(|file| stands(file)).collect();
         let before = contents(&names);
         let writable = writable(&shared, &case);
