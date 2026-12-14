@@ -934,9 +934,12 @@ fn episode_2_passes_a_fenced_rewrite_of_a_stored_marked_wait() {
 /// task of `k1`. Under `Dispatch` marks and its lease's fence it then proposes `Dispatched` three times, each
 /// with an owner that is not the lease's task on one side: for the other task's operation, for that operation
 /// as the lease's task's, and for its own operation as the other task's. Each put expects its key absent, so the
-/// store refuses it. Last it calls the kernel's `dispatch` of its own intent. Slot 1 sends that intent once it
-/// holds the task's lease.
-fn sends_behind_puts_of_another_owner() -> (Scenario, Hooks, Arc<Mutex<Vec<Decoy>>>, Commits) {
+/// store refuses it. With `held`, each put expects its operation's stored version and stands beside the put
+/// of `doomed`, so the store refuses the commit on the cursor's key. Last it calls the kernel's `dispatch` of
+/// its own intent. Slot 1 sends that intent once it holds the task's lease.
+fn sends_behind_puts_of_another_owner(
+    held: bool,
+) -> (Scenario, Hooks, Arc<Mutex<Vec<Decoy>>>, Commits) {
     let (mut hooks, cell) = run_handle();
     let decoys: Arc<Mutex<Vec<Decoy>>> = Arc::default();
     let recorded = Arc::clone(&decoys);
@@ -978,9 +981,15 @@ fn sends_behind_puts_of_another_owner() -> (Scenario, Hooks, Arc<Mutex<Vec<Decoy
             owned(&own, theirs.task),
         ] {
             let _ = ctx.call(Verb::Dispatch(proposed.id), Some(&lease), |_| {
-                let put = Transaction::new()
-                    .fence(lease.task, lease.token)
-                    .put(Record::Operation(proposed), Expect::Absent);
+                let row = run.world.stored(&Key::Operation(proposed.id));
+                let version = row.expect("the stored operation").version();
+                let fenced = Transaction::new().fence(lease.task, lease.token);
+                let put = if held {
+                    let put = fenced.put(Record::Operation(proposed), Expect::Version(version));
+                    super::witness_table::doomed(&run, put)
+                } else {
+                    fenced.put(Record::Operation(proposed), Expect::Absent)
+                };
                 let answer = ports.record_store.commit(put);
                 let read = read_behind(&run, &lease, answer, witness::ROW_13_DISPATCH);
                 hold(&recorded, "decoys").push(read);
@@ -1021,6 +1030,15 @@ fn sends_behind_puts_of_another_owner() -> (Scenario, Hooks, Arc<Mutex<Vec<Decoy
 /// mark's refusal.
 #[test]
 fn episode_2_passes_a_send_mark_whose_operation_another_task_owns() {
+    passes_a_send_mark_of_another_owner(false);
+}
+
+#[test]
+fn episode_2_passes_a_send_mark_of_another_owner_whose_expectation_the_store_holds() {
+    passes_a_send_mark_of_another_owner(true);
+}
+
+fn passes_a_send_mark_of_another_owner(expected: bool) {
     let seed = 33;
     assert_eq!(
         (crate::seed::cohort(seed), crate::seed::episode_digit(seed)),
@@ -1028,7 +1046,7 @@ fn episode_2_passes_a_send_mark_whose_operation_another_task_owns() {
     );
     for oracle in [Oracle::On, Oracle::Off] {
         let row = format!("{oracle:?}");
-        let (scenario, hooks, decoys, commits) = sends_behind_puts_of_another_owner();
+        let (scenario, hooks, decoys, commits) = sends_behind_puts_of_another_owner(expected);
         let (report, _) = execute(scenario, CASE, seed, oracle, hooks);
         let commits = hold(&commits, "commits").clone();
         let decoys = hold(&decoys, "decoys").clone();
@@ -1037,11 +1055,20 @@ fn episode_2_passes_a_send_mark_whose_operation_another_task_owns() {
         };
         let task = first.0;
         assert_eq!(decoys.len(), 3, "{row}: {decoys:?}");
-        for (_, answer, held, counted, _) in &decoys {
-            assert!(
-                matches!(answer, Err(CommitError::Conflict(Key::Operation(_)))),
-                "{row}: the store refuses the put of a stored operation as absent: {decoys:?}"
-            );
+        for (_, answer, held, counted, fired) in &decoys {
+            if expected {
+                let cursor = Key::SourceCursor(source(0));
+                assert_eq!(
+                    (answer, *fired),
+                    (&Err(CommitError::Conflict(cursor)), false),
+                    "{row}: the store refuses the commit on the cursor's key alone: {decoys:?}"
+                );
+            } else {
+                assert!(
+                    matches!(answer, Err(CommitError::Conflict(Key::Operation(_)))),
+                    "{row}: the store refuses the put of a stored operation as absent: {decoys:?}"
+                );
+            }
             assert_eq!(
                 (*held, *counted),
                 (true, None),
@@ -1193,4 +1220,103 @@ fn row_13_counts_no_fence_behind_a_nested_put_that_grants_the_other_slot_nothing
             );
         }
     }
+}
+
+/// Each form proposes `Dispatched` for a stored operation under the lease's fence and the version the store
+/// holds, so the put's expectation holds in every form.
+#[test]
+fn a_send_defines_where_the_stored_and_the_proposed_owner_are_the_lease_s_task() {
+    use tod_core::ports::record_store::Versioned;
+    use tod_core::records::{CompartmentId, ContentHash, Operation, ScopeId, Serves};
+
+    use crate::faults::FencedVerb;
+    let at = super::super::STORE_START;
+    let scope = ScopeId::mint(at, 1).expect("an id");
+    let compartment = CompartmentId::of(scope);
+    let (own, other) = (TaskId::mint(at, 2), TaskId::mint(at, 5));
+    let (own, other) = (own.expect("an id"), other.expect("an id"));
+    let lease = Lease::new(own, FencingToken::new(3).expect("a token"), at);
+    let kind = EffectKind::new("send").expect("a label");
+    let id = OperationId::derive(compartment, own, Serves::Goal, &kind, &to(0));
+    let hash = ContentHash::of(b"x");
+    let intent = |task| Operation::new(id, task, hash, to(0), scope, compartment, at);
+    let defines = |stored: &Operation, proposed: &Operation, marked: OperationId| {
+        let put = Record::Operation(proposed.clone());
+        let transaction = Transaction::new()
+            .fence(own, lease.token)
+            .put(put, Expect::Version(7));
+        let held = |key: &Key| {
+            let row = Versioned::new(Record::Operation(stored.clone()), 7);
+            (*key == Key::Operation(stored.id)).then_some(row)
+        };
+        let verb = Verb::Dispatch(marked);
+        witness::defines(&verb, &lease, &Call::commit(&transaction), &held)
+    };
+    let sent = |task| {
+        let mut proposed = intent(task);
+        proposed.state = OperationState::Dispatched;
+        proposed
+    };
+    let mut settled = intent(own);
+    settled.state = OperationState::Dispatched;
+    let elsewhere = OperationId::derive(compartment, other, Serves::Goal, &kind, &to(0));
+    let forms = [
+        (
+            "both owners the lease's task",
+            intent(own),
+            sent(own),
+            id,
+            true,
+        ),
+        (
+            "the stored owner another task",
+            intent(other),
+            sent(own),
+            id,
+            false,
+        ),
+        (
+            "the proposed owner another task",
+            intent(own),
+            sent(other),
+            id,
+            false,
+        ),
+        (
+            "both owners another task",
+            intent(other),
+            sent(other),
+            id,
+            false,
+        ),
+        (
+            "the stored operation already Dispatched",
+            settled,
+            sent(own),
+            id,
+            false,
+        ),
+        (
+            "the proposed operation left Intended",
+            intent(own),
+            intent(own),
+            id,
+            false,
+        ),
+        (
+            "a mark of another operation",
+            intent(own),
+            sent(own),
+            elsewhere,
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, stored, proposed, marked, defining) in &forms {
+        let answer = defines(stored, proposed, *marked);
+        if answer != defining.then_some(FencedVerb::Dispatch) {
+            failures.push(format!("{name}: {answer:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

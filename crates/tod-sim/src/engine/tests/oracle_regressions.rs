@@ -330,27 +330,47 @@ fn a_guard_only_commit_ahead_of_the_wait_keeps_the_registration_rule_on_the_crea
     let control = guarded_registration(false);
     passed(&control);
     assert_eq!(
-        control.premises.get("registration").copied().unwrap_or(0),
-        0
+        control.premises.get("registration"),
+        Some(&0),
+        "the rule reads the creating commit and counts no premise: {}",
+        control.line()
     );
 }
 
-/// What a run of `step_wait` hands back: its report and each mark the engine handed the registration rule.
-type StepWait = (Report, Vec<crate::slot::Mark>);
+/// What the test's rule read at one call: the mark, and the count of stored events in the snapshot at the
+/// mark's start and in the new snapshot.
+type Handed = (crate::slot::Mark, [usize; 2]);
 
-/// A scratch `commit_step` of slot 0 names one wait and stores it `Open` under its lease's task in one commit
-/// under the lease's fence, through the slot's wrapped record store: in the task's compartment, or with
-/// `elsewhere` in another one. The role settles the wait by its timeout once the store's time reaches the
-/// deadline. The test's rule reads the registration rule's input and fails a wait that the mark names, that
-/// the start snapshot holds absent and that the new snapshot holds under the lease's task in a compartment
-/// other than that of the task's row.
-fn step_wait(elsewhere: bool, oracle: Oracle) -> StepWait {
+/// What a run of `step_wait` hands back: its report and each call of the test's rule.
+type StepWait = (Report, Vec<Handed>);
+
+/// The commits of the scratch step of `step_wait`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Commits {
+    /// One commit, which creates the wait.
+    Lone,
+    /// A commit that the store refuses, then the commit that creates the wait.
+    BehindARefusal,
+    /// Inside the step slot 1 stores a second arrival in a nested step, then the commit that creates the wait.
+    BehindANestedChange,
+    /// The commit that creates the wait, then a commit that puts the stored wait again at its version.
+    ThenAgain,
+}
+
+/// A scratch `commit_step` of slot 0 names one wait and stores it `Open` under its lease's task under the
+/// lease's fence, through the slot's wrapped record store: in the task's compartment, or with `elsewhere` in
+/// another one. `commits` states the step's commits. The role settles the wait by its timeout once the store's
+/// time reaches the deadline. The test's rule reads the registration rule's input and fails a wait that the
+/// mark names, that the start snapshot holds absent and that the new snapshot holds under the lease's task in
+/// a compartment other than that of the task's row.
+fn step_wait(commits: Commits, elsewhere: bool, oracle: Oracle) -> StepWait {
     use tod_core::records::{CompartmentId, Key, ScopeId};
     let (mut hooks, cell) = run_handle();
     let handed = Arc::new(Mutex::new(Vec::new()));
     let marks = Arc::clone(&handed);
     hooks.rule = Some(Box::new(move |mark, start, after| {
-        hold(&marks, "the handed marks").push(mark.clone());
+        let events = [start.events().count(), after.events().count()];
+        hold(&marks, "the handed marks").push((mark.clone(), events));
         let mut tally = Tally::default();
         let (Verb::CommitStep { waits, .. }, Some(lease)) = (&mark.verb, &mark.lease) else {
             return tally;
@@ -407,14 +427,32 @@ fn step_wait(elsewhere: bool, oracle: Oracle) -> StepWait {
                 compartment,
                 run.world.store_time(),
             );
-            let put = Transaction::new()
-                .fence(lease.task, lease.token)
-                .put(Record::Wait(wait), Expect::Absent);
-            ports
-                .record_store
-                .commit(put)
-                .map_err(|_| KernelError::Unavailable)
-                .map(|_| ())
+            let fenced = || Transaction::new().fence(lease.task, lease.token);
+            let key = Key::Wait(correlation());
+            match commits {
+                Commits::Lone | Commits::ThenAgain => {}
+                Commits::BehindARefusal => {
+                    let put = fenced().put(Record::Wait(wait.clone()), Expect::Version(1));
+                    let refused = ports.record_store.commit(put);
+                    assert_eq!(refused, Err(CommitError::Conflict(key.clone())));
+                }
+                Commits::BehindANestedChange => {
+                    run.world.push(0, arrival("k1"));
+                    assert_eq!(run.step(SlotId(1)), Did::Acted, "slot 1 stores the arrival");
+                }
+            }
+            let put = fenced().put(Record::Wait(wait.clone()), Expect::Absent);
+            let created = ports.record_store.commit(put);
+            created.map_err(|_| KernelError::Unavailable)?;
+            if commits == Commits::ThenAgain {
+                let version = run.world.stored(&key).expect("the stored wait").version();
+                let put = fenced().put(Record::Wait(wait), Expect::Version(version));
+                let again = ports.record_store.commit(put);
+                again.map_err(|_| KernelError::Unavailable)?;
+                let stored = run.world.stored(&key).expect("the stored wait");
+                assert_eq!(stored.version(), version + 1, "the second commit applies");
+            }
+            Ok(())
         });
         Some(taken(result))
     });
@@ -426,6 +464,20 @@ fn step_wait(elsewhere: bool, oracle: Oracle) -> StepWait {
     (report, handed)
 }
 
+/// Asserts that the test's rule was called once, with the mark of slot 0's step that names the wait, and
+/// returns the counts of stored events it read.
+fn one_step_mark(handed: &[Handed]) -> [usize; 2] {
+    let [(mark, events)] = handed else {
+        panic!("one mark is handed: {handed:?}");
+    };
+    let Verb::CommitStep { waits, .. } = &mark.verb else {
+        panic!("the mark of a step: {mark:?}");
+    };
+    assert_eq!(waits, &[correlation()]);
+    assert_eq!(mark.slot, SlotId(0));
+    *events
+}
+
 /// The engine hands the registration rule the `commit_step` mark at the applied commit that creates a wait the
 /// step names, with the snapshot at the mark's start: a step's wait in a compartment other than its task's
 /// fails the run under the rule at the wait's key, and a step's wait in the task's compartment passes. The
@@ -433,7 +485,7 @@ fn step_wait(elsewhere: bool, oracle: Oracle) -> StepWait {
 /// moves neither the digest nor the witness counts.
 #[test]
 fn a_step_that_stores_its_wait_is_handed_to_the_registration_rule() {
-    let (report, handed) = step_wait(true, Oracle::On);
+    let (report, handed) = step_wait(Commits::Lone, true, Oracle::On);
     let failure = report
         .failure
         .as_ref()
@@ -451,37 +503,78 @@ fn a_step_that_stores_its_wait_is_handed_to_the_registration_rule() {
         "the failure's state is the wait under its key: {}",
         failure.detail
     );
-    let step = |handed: &[crate::slot::Mark]| {
-        let [mark] = handed else {
-            panic!("one mark is handed: {handed:?}");
-        };
-        let Verb::CommitStep { waits, .. } = &mark.verb else {
-            panic!("the mark of a step: {mark:?}");
-        };
-        assert_eq!(waits, &[correlation()]);
-        assert_eq!(mark.slot, SlotId(0));
-    };
-    step(&handed);
+    one_step_mark(&handed);
     assert_eq!(report.premises["commit_step"], 1, "{}", report.line());
+    assert_eq!(
+        report.premises.get("registration"),
+        Some(&0),
+        "the engine's own point carries the step's mark: {}",
+        report.line()
+    );
     assert_eq!(report.witnesses[witness::ROW_2], 1, "{}", report.line());
 
-    let (control, handed) = step_wait(false, Oracle::On);
+    let (control, handed) = step_wait(Commits::Lone, false, Oracle::On);
     passed(&control);
-    step(&handed);
+    one_step_mark(&handed);
     assert_eq!(control.premises["commit_step"], 1, "{}", control.line());
     assert_eq!(
-        control.premises.get("registration").copied().unwrap_or(0),
-        0,
-        "the step form counts no premise: {}",
+        control.premises.get("registration"),
+        Some(&0),
+        "the engine's own point carries the step's mark, and the step form counts no premise: {}",
         control.line()
     );
     assert_eq!(control.witnesses[witness::ROW_2], 1, "{}", control.line());
 
     for elsewhere in [false, true] {
-        let (off, handed) = step_wait(elsewhere, Oracle::Off);
+        let (off, handed) = step_wait(Commits::Lone, elsewhere, Oracle::Off);
         passed(&off);
         assert_eq!(handed, [], "the oracle off judges nothing");
         assert_eq!(off.digest(), control.digest(), "elsewhere: {elsewhere}");
         assert_eq!(off.witnesses, control.witnesses, "elsewhere: {elsewhere}");
+    }
+}
+
+/// The rule's input follows the commit that creates the step's wait. Behind a refused commit and behind a
+/// nested change the engine hands the step's mark once, at the creating commit, with the snapshot at the
+/// mark's start: it holds the one event of the start, while the run's last snapshot ahead of the creating
+/// commit holds the nested step's second. A later commit of the step that puts the stored wait again hands
+/// nothing more. In each form the wait outside its task's compartment fails the run under the rule.
+#[test]
+fn the_registration_rule_reads_a_step_at_the_commit_that_creates_its_wait() {
+    for commits in [
+        Commits::BehindARefusal,
+        Commits::BehindANestedChange,
+        Commits::ThenAgain,
+    ] {
+        let nested = usize::from(commits == Commits::BehindANestedChange);
+        let (control, handed) = step_wait(commits, false, Oracle::On);
+        passed(&control);
+        assert_eq!(
+            one_step_mark(&handed),
+            [1, 1 + nested],
+            "{commits:?}: the start snapshot is the one at the step's mark"
+        );
+        assert_eq!(
+            (
+                control.premises["commit_step"],
+                control.premises.get("registration")
+            ),
+            (1, Some(&0)),
+            "{commits:?}: {}",
+            control.line()
+        );
+        let (report, handed) = step_wait(commits, true, Oracle::On);
+        let failure = report.failure.as_ref();
+        let failure = failure.unwrap_or_else(|| panic!("{commits:?}: the run fails"));
+        let id = FailureId::Clause("registration".to_owned());
+        assert_eq!(failure.id, id, "{commits:?}: {}", failure.detail);
+        one_step_mark(&handed);
+        for elsewhere in [false, true] {
+            let (off, handed) = step_wait(commits, elsewhere, Oracle::Off);
+            passed(&off);
+            assert_eq!(handed, [], "{commits:?}: the oracle off judges nothing");
+            assert_eq!(off.digest(), control.digest(), "{commits:?}, {elsewhere}");
+            assert_eq!(off.witnesses, control.witnesses, "{commits:?}, {elsewhere}");
+        }
     }
 }
