@@ -2238,51 +2238,52 @@ mod acceptance {
             let (kernel, hooked) = fx.hooked();
             let taken = Arc::new(Mutex::new(vec![]));
             let woken = watch_commits(&fx, &hooked, &taken);
-            let check =
-                |call: usize, hooks: usize, requested: &[CorrelationId], woke: TaskState| {
+            let check = |calls: usize, requested: &[CorrelationId], woke: TaskState| {
+                // Each call runs its own hook; the park's call also ran the reader of the parked row.
+                assert_eq!(
+                    hooked.ran().before_commit,
+                    calls + 1,
+                    "the hook ran inside call {calls}"
+                );
+                let taken = taken.lock().unwrap();
+                for &(id, correlation) in taken.iter() {
+                    completed_by(&fx, id, correlation, lease.task);
+                }
+                let woken = woken.lock().unwrap();
+                for &correlation in requested {
+                    let of = |&&(_, of): &&(EventId, CorrelationId)| of == correlation;
+                    let ids = taken.iter().filter(of).count();
+                    assert_eq!(ids, 1, "call {calls}: one completion of each requested id");
+                    let wait = fx.rig.wait(correlation).state;
                     assert_eq!(
-                        hooked.ran().before_commit,
-                        hooks,
-                        "call {call}: the hooks ran inside the calls"
+                        wait,
+                        WaitState::Completed,
+                        "call {calls}: the requested wait"
                     );
-                    let taken = taken.lock().unwrap();
-                    for &(id, correlation) in taken.iter() {
-                        completed_by(&fx, id, correlation, lease.task);
-                    }
-                    let woken = woken.lock().unwrap();
-                    for &correlation in requested {
-                        let of = |&&(_, of): &&(EventId, CorrelationId)| of == correlation;
-                        let ids = taken.iter().filter(of).count();
-                        assert_eq!(ids, 1, "call {call}: one completion of each requested id");
-                        let wait = fx.rig.wait(correlation).state;
-                        assert_eq!(
-                            wait,
-                            WaitState::Completed,
-                            "call {call}: the requested wait"
-                        );
-                        let found = fx.observer().pending_events_by_correlation(
-                            correlation,
-                            None,
-                            PageLimit::MAX,
-                        );
-                        assert_eq!(
-                            found.unwrap(),
-                            vec![],
-                            "call {call}: the completion is handled"
-                        );
-                        let states: Vec<TaskState> = woken
-                            .iter()
-                            .filter(|&&(woke, _)| woke == correlation)
-                            .map(|&(_, state)| state)
-                            .collect();
-                        assert_eq!(
-                            states,
-                            vec![woke],
-                            "call {call}: the task after the completing commit"
-                        );
-                    }
-                };
-            // The hook queued first runs at the second commit of the park: the look's, after the park's own.
+                    let found = fx.observer().pending_events_by_correlation(
+                        correlation,
+                        None,
+                        PageLimit::MAX,
+                    );
+                    assert_eq!(
+                        found.unwrap(),
+                        vec![],
+                        "call {calls}: the completion is handled"
+                    );
+                    let states: Vec<TaskState> = woken
+                        .iter()
+                        .filter(|&&(woke, _)| woke == correlation)
+                        .map(|&(_, state)| state)
+                        .collect();
+                    assert_eq!(
+                        states,
+                        vec![woke],
+                        "call {calls}: the task after the completing commit"
+                    );
+                }
+            };
+            // The hook queued last runs first: the completions' hook at the park's own commit, and the reader
+            // of the parked row at the second commit of the call, the look's.
             let parked_row = Arc::new(Mutex::new(None));
             let (row, observer, task) = (parked_row.clone(), fx.rig.worker_store(), lease.task);
             hooked.before_commit(move || {
@@ -2298,7 +2299,7 @@ mod acceptance {
                 StepEnd::Park,
             );
             assert_eq!(kernel.commit_step(&lease, park), Ok(()));
-            check(1, 2, &[parked], TaskState::Pending);
+            check(1, &[parked], TaskState::Pending);
             let Some(Record::Task(stored)) = parked_row.lock().unwrap().take() else {
                 panic!("the hook ahead of the look's commit read the task row")
             };
@@ -2307,45 +2308,38 @@ mod acceptance {
                 (TaskState::Waiting, false),
                 "the park's commit stored the task `Waiting` beside a clear bit"
             );
-            let (woke, _) = fx.rig.task(lease.task);
+            let looked = Task {
+                state: TaskState::Pending,
+                ..stored
+            };
             assert_eq!(
-                woke,
-                Task {
-                    state: TaskState::Pending,
-                    ..stored
-                },
+                fx.rig.task(lease.task).0,
+                looked,
                 "the look's commit put the task `Pending` with the bit clear"
             );
 
             let lease = fx.kernel().claim(lease.task).unwrap();
-            let running = |call: usize| {
-                let (held, _) = fx.rig.task(lease.task);
-                assert_eq!(
-                    (held.state, held.woken),
-                    (TaskState::Running, true),
-                    "call {call}: the look settled a wait of the running task"
-                );
+            let running = |calls: usize, what: &str| {
+                let held = fx.rig.task(lease.task).0;
+                let state = (held.state, held.woken);
+                assert_eq!(state, (TaskState::Running, true), "call {calls}: {what}");
             };
             let registered = fx.rig.correlation();
             completions_in_between(&fx, &hooked, &[registered], "registered", &taken);
             let got = kernel.register_wait(&lease, wait_on(registered, DEADLINE));
             assert_eq!(got, Ok(WaitState::Completed));
-            check(2, 3, &[registered], TaskState::Running);
-            running(2);
-            let rows = [
-                (StepEnd::Continue, 1, TaskState::Running),
-                (StepEnd::Continue, 2, TaskState::Running),
-            ];
-            for (call, (then, count, woke)) in (3..).zip(rows) {
+            check(2, &[registered], TaskState::Running);
+            running(2, "the look settled a wait of the running task");
+            for (calls, count) in (3..).zip([1, 2]) {
                 let correlations: Vec<CorrelationId> =
                     (0..count).map(|_| fx.rig.correlation()).collect();
-                let key = format!("{then:?}-{count}");
+                let key = format!("{:?}-{count}", StepEnd::Continue);
                 completions_in_between(&fx, &hooked, &correlations, &key, &taken);
                 let waits = correlations.iter().map(|&c| wait_on(c, DEADLINE)).collect();
-                let step = Step::new(vec![], waits, vec![], then);
+                let step = Step::new(vec![], waits, vec![], StepEnd::Continue);
                 assert_eq!(kernel.commit_step(&lease, step), Ok(()), "{key}");
-                check(call, call + 1, &correlations, woke);
-                running(call);
+                check(calls, &correlations, TaskState::Running);
+                running(calls, "the bit stays set");
             }
             assert_eq!(
                 taken.lock().unwrap().len(),

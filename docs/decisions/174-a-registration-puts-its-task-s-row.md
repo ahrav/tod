@@ -46,9 +46,3 @@ plan and its commit answers `LeaseLost` one plan sooner, and at the eighth plan 
   two plans again.
 - #52's decision 6 and its catalog record W-5: "The wait check holds where the calls under one lease do not
   overlap" now holds across them.
-
-**The cases.** Two hooked rows of the package 3 acceptance file hold the rule: a peer's registration under the
-same lease behind a finish's read of the task's open waits, with an open wait and with a pending completion as
-its inputs, and a renewal inside a registration's commit, behind which the stored task is the renewal's row one
-version above the renewal's. The verb test `no_verb_scans_a_record_kind` holds the commit's put keys, the
-task's and the wait's. The verb test of a finish inside a registration's commit stands as before, as a control.

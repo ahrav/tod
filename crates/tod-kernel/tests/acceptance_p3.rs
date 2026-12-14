@@ -565,8 +565,14 @@ impl Parker {
         }
     }
 
-    fn task(&self) -> (Task, u64) {
-        self.rig.task(self.lease.task)
+    fn task(&self) -> Task {
+        self.rig.task(self.lease.task).0
+    }
+
+    /// The stored task's state and bit.
+    fn state(&self) -> (TaskState, bool) {
+        let task = self.task();
+        (task.state, task.woken)
     }
 
     /// Hands each transaction that commits through the hooked store from now on to the returned log.
@@ -2036,7 +2042,25 @@ mod acceptance {
         fn a_registration_behind_a_finish_leaves_no_done_task_beside_an_open_wait() {
             let seed = tod_seed();
             let deadline = START + Stream::new(seed, BEHIND_FINISH).between(1, LEASE_TERM_MS);
-            for pending in [false, true] {
+            // The input, then the registration's stored wait, the finish's answer, its commit attempts behind
+            // a conflict on the task's key, and the task's state.
+            let inputs = [
+                (
+                    false,
+                    WaitState::Open,
+                    Err(KernelError::IllegalTransition),
+                    vec![],
+                    TaskState::Running,
+                ),
+                (
+                    true,
+                    WaitState::Completed,
+                    Ok(()),
+                    vec![Ok(())],
+                    TaskState::Done,
+                ),
+            ];
+            for (pending, stored, answer_of_finish, after, state) in inputs {
                 let run =
                     format!("{BEHIND_FINISH} at TOD_SEED={seed}, pending completion {pending}");
                 let (rig, hooked) = Rig::over(Hooked::over);
@@ -2051,7 +2075,7 @@ mod acceptance {
                     let registered = peer.register_wait(&held, wait_on(correlation, deadline));
                     *locked(&answered) = Some(registered);
                 });
-                let from = hooked.commit_attempts().len();
+                let (from, reads) = (hooked.commit_attempts().len(), hooked.wait_limits().len());
                 let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
                 let finished = rig.kernel.commit_step(&lease, finish);
                 assert_eq!(
@@ -2060,13 +2084,7 @@ mod acceptance {
                     "{run}: the registration ran behind the finish's read of the open waits"
                 );
                 let conflict = Err(CommitError::Conflict(Key::Task(lease.task)));
-                let (stored, answer_of_finish, attempts, state) = if pending {
-                    let attempts = vec![conflict, Ok(())];
-                    (WaitState::Completed, Ok(()), attempts, TaskState::Done)
-                } else {
-                    let refused = Err(KernelError::IllegalTransition);
-                    (WaitState::Open, refused, vec![conflict], TaskState::Running)
-                };
+                let attempts: Vec<_> = [conflict].into_iter().chain(after).collect();
                 assert_eq!(
                     *locked(&answer),
                     Some(Ok(stored)),
@@ -2080,7 +2098,7 @@ mod acceptance {
                 );
                 assert_eq!(
                     hooked.wait_limits().len(),
-                    2,
+                    reads + 2,
                     "{run}: the finish read the task's open waits a second time"
                 );
                 assert_eq!(rig.task(lease.task).0.state, state, "{run}: the task");
@@ -2138,12 +2156,12 @@ mod acceptance {
         const SETTLED_FIRST: &str = "acceptance::p3::a_park_behind_a_settlement_stores_pending";
 
         /// R13 and WT-2: the other wait of the running parker settles by a timeout or a completion, in one
-        /// commit that puts the event, where there is one, the wait and the task with its bit set. The unnamed
-        /// park behind it is one commit with one put of the task, which stores the row as read but `Pending`
-        /// with the bit clear. Behind the timeout's park, `next_work` lists nothing at the stored expiry and
-        /// the task one millisecond past it. Behind the completion's park, the kernel that made the first claim
-        /// claims the task again before the expiry, and the unnamed park under that claim meets a clear bit
-        /// and stores `Waiting`.
+        /// commit that puts the event, where there is one, the wait and the task as loaded with its bit set,
+        /// one version up. The unnamed park behind it is one commit with one put of the task, which stores the
+        /// row as read but `Pending` with the bit clear. Behind the timeout's park, `next_work` lists nothing at
+        /// the stored expiry and the task one millisecond past it. Behind the completion's park, the kernel that
+        /// made the first claim claims the task again before the expiry, and the unnamed park under that claim
+        /// meets a clear bit and stores `Waiting`.
         #[test]
         fn a_park_behind_a_settlement_stores_pending() {
             let seed = tod_seed();
@@ -2155,9 +2173,16 @@ mod acceptance {
                 let offer = fx.offer(settles);
                 let committed = fx.committed();
                 let from = fx.hooked.commit_attempts().len();
+                let (loaded, version) = rig.task(lease.task);
                 let settled = rig.kernel.settle_wait(fx.other, offer);
                 assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}: the settlement");
-                let (before, _) = fx.task();
+                let (before, set_at) = rig.task(lease.task);
+                let set = Task {
+                    woken: true,
+                    ..loaded
+                };
+                let what = "the settlement puts the loaded row with the bit set";
+                assert_eq!((&before, set_at), (&set, version + 1), "{run}: {what}");
                 let park = rig.kernel.commit_step(lease, bare_park());
                 assert_eq!(park, Ok(()), "{run}: the park");
                 let woke = Task {
@@ -2165,7 +2190,7 @@ mod acceptance {
                     woken: false,
                     ..before
                 };
-                assert_eq!(fx.task().0, woke, "{run}: the parked task");
+                assert_eq!(fx.task(), woke, "{run}: the parked task");
                 assert_eq!(
                     fx.hooked.commit_attempts()[from..],
                     [Ok(()), Ok(())],
@@ -2205,9 +2230,8 @@ mod acceptance {
                         );
                         let park = rig.kernel.commit_step(&again, bare_park());
                         assert_eq!(park, Ok(()), "{run}: the park under the second claim");
-                        let parked = fx.task().0;
-                        let state = (parked.state, parked.woken);
-                        assert_eq!(state, (TaskState::Waiting, false), "{run}");
+                        let state = (TaskState::Waiting, false);
+                        assert_eq!(fx.state(), state, "{run}: the second park");
                     }
                 }
             }
@@ -2229,7 +2253,7 @@ mod acceptance {
                 let fx = Parker::new(offset);
                 let offer = fx.offer(settles);
                 assert!(
-                    !fx.task().0.woken,
+                    !fx.task().woken,
                     "{run}: the bit is clear at the park's read"
                 );
                 let settled_row = Arc::new(Mutex::new(None));
@@ -2264,7 +2288,7 @@ mod acceptance {
                     woken: false,
                     ..settled
                 };
-                assert_eq!(fx.task().0, woke, "{run}: the parked task");
+                assert_eq!(fx.task(), woke, "{run}: the parked task");
                 assert_eq!(fx.rig.wait(fx.witness).state, WaitState::Open, "{run}");
             }
         }
@@ -2272,51 +2296,71 @@ mod acceptance {
         const NAMED: &str =
             "acceptance::p3::a_park_naming_only_its_new_wait_behind_a_settlement_stores_pending";
 
-        /// R13 and WT-2 for a park that names the wait it registers alone: a wait of the running parker settles,
-        /// and then the step registers a new wait and parks naming it. The park stores the task `Pending` with
-        /// the bit clear, and the new wait is `Open`.
+        /// R13 and WT-2 for a park that names the wait it registers alone: a wait of the running parker settles
+        /// by a timeout or a completion, and then the step registers a new wait and parks naming it. The park
+        /// stores the row as read but `Pending` with the bit clear, and the new wait is `Open`.
         #[test]
         fn a_park_naming_only_its_new_wait_behind_a_settlement_stores_pending() {
             let seed = tod_seed();
-            let run = format!("{NAMED} at TOD_SEED={seed}");
             let offset = Stream::new(seed, NAMED).between(1, LEASE_TERM_MS / 2);
-            let fx = Parker::new(offset);
-            let offer = fx.offer(Settles::ByCompletion);
-            let settled = fx.rig.kernel.settle_wait(fx.other, offer);
-            assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}: the settlement");
-            let named = fx.rig.correlation();
-            let waits = vec![wait_on(named, fx.claimed + offset)];
-            let park = Step::new(vec![], waits, vec![], StepEnd::Park);
-            assert_eq!(fx.rig.kernel.commit_step(&fx.lease, park), Ok(()), "{run}");
-            assert_eq!(
-                fx.rig.wait(named).state,
-                WaitState::Open,
-                "{run}: the named wait"
-            );
-            let parked = fx.task().0;
-            let state = (parked.state, parked.woken);
-            assert_eq!(state, (TaskState::Pending, false), "{run}: the parked task");
+            for settles in [Settles::ByTimeout, Settles::ByCompletion] {
+                let run = format!("{NAMED} at TOD_SEED={seed}, {settles:?}");
+                let fx = Parker::new(offset);
+                let offer = fx.offer(settles);
+                let settled = fx.rig.kernel.settle_wait(fx.other, offer);
+                assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}: the settlement");
+                let before = fx.task();
+                let named = fx.rig.correlation();
+                let waits = vec![wait_on(named, fx.claimed + LEASE_TERM_MS)];
+                let park = Step::new(vec![], waits, vec![], StepEnd::Park);
+                assert_eq!(fx.rig.kernel.commit_step(&fx.lease, park), Ok(()), "{run}");
+                let state = fx.rig.wait(named).state;
+                assert_eq!(state, WaitState::Open, "{run}: the named wait");
+                let woke = Task {
+                    state: TaskState::Pending,
+                    woken: false,
+                    ..before
+                };
+                assert_eq!(fx.task(), woke, "{run}: the parked task");
+            }
         }
 
         const UNLISTED: &str =
             "acceptance::p3::a_continuing_step_beside_an_unlisted_completion_sets_the_bit";
 
-        /// R13 and WT-2 (row C16): a continuing step stores one new wait `Completed` beside a completion it does
-        /// not list and another `Open`. Its one commit puts the task with the bit set, since its answer does not
-        /// tell the run that a wait was born settled, and the unnamed park behind it stores the task `Pending`.
+        /// R13 and WT-2 (row C16): a continuing step whose new wait is born `Completed` beside the completion it
+        /// lists leaves the bit clear. The next continuing step stores one new wait `Completed` beside a
+        /// completion it does not list and another `Open`, in one commit whose task put carries the bit set,
+        /// since its answer does not tell the run that a wait was born settled. A continuing step behind it
+        /// carries the bit, and the unnamed park behind that stores the task `Pending` with the bit clear.
         #[test]
         fn a_continuing_step_beside_an_unlisted_completion_sets_the_bit() {
             let seed = tod_seed();
             let run = format!("{UNLISTED} at TOD_SEED={seed}");
             let offset = Stream::new(seed, UNLISTED).between(1, LEASE_TERM_MS / 2);
             let fx = Parker::new(offset);
+            let deadline = fx.claimed + offset;
+            let step = |waits: &[CorrelationId], handled: Vec<EventId>| {
+                let waits = waits.iter().map(|&wait| wait_on(wait, deadline)).collect();
+                let step = Step::new(handled, waits, vec![], StepEnd::Continue);
+                fx.rig.kernel.commit_step(&fx.lease, step)
+            };
+            let listed = fx.rig.correlation();
+            let completion = fx
+                .rig
+                .take_in(arrival("listed").with_correlation_id(listed));
+            assert_eq!(step(&[listed], vec![completion]), Ok(()), "{run}");
+            assert_eq!(fx.rig.wait(listed).state, WaitState::Completed, "{run}");
+            let clear = (TaskState::Running, false);
+            assert_eq!(
+                fx.state(),
+                clear,
+                "{run}: a listed completion leaves the bit"
+            );
             let (born, open) = (fx.rig.correlation(), fx.rig.correlation());
             let completion = fx.rig.take_in(arrival("born").with_correlation_id(born));
             let committed = fx.committed();
-            let deadline = fx.claimed + offset;
-            let waits = vec![wait_on(born, deadline), wait_on(open, deadline)];
-            let step = Step::new(vec![], waits, vec![], StepEnd::Continue);
-            assert_eq!(fx.rig.kernel.commit_step(&fx.lease, step), Ok(()), "{run}");
+            assert_eq!(step(&[born, open], vec![]), Ok(()), "{run}");
             let states = (fx.rig.wait(born).state, fx.rig.wait(open).state);
             assert_eq!(states, (WaitState::Completed, WaitState::Open), "{run}");
             assert_eq!(
@@ -2324,27 +2368,98 @@ mod acceptance {
                 EventStatus::Handled,
                 "{run}"
             );
-            let put: Vec<Record> = (locked(&committed).iter())
-                .flat_map(|transaction| transaction.puts().iter().map(|put| put.record().clone()))
-                .filter(|record| matches!(record, Record::Task(_)))
-                .collect();
-            let [Record::Task(put)] = &put[..] else {
-                panic!("{run}: the step's one commit puts the task once: {put:?}");
-            };
-            let woken = (put.state, put.woken);
-            assert_eq!(
-                woken,
-                (TaskState::Running, true),
-                "{run}: the step's task put"
-            );
+            let keys = vec![
+                Key::Wait(born),
+                Key::Wait(open),
+                Key::Event(completion),
+                Key::Task(fx.lease.task),
+            ];
+            let what = "the step's one commit and its puts";
+            assert_eq!(put_keys(&committed), vec![keys], "{run}: {what}");
+            let set = (TaskState::Running, true);
+            assert_eq!(fx.state(), set, "{run}: the step's task put sets the bit");
+            let later = fx.rig.correlation();
+            assert_eq!(step(&[later], vec![]), Ok(()), "{run}");
+            assert_eq!(fx.state(), set, "{run}: a continuing step carries the bit");
             assert_eq!(
                 fx.rig.kernel.commit_step(&fx.lease, bare_park()),
                 Ok(()),
                 "{run}"
             );
-            let parked = fx.task().0;
-            let state = (parked.state, parked.woken);
-            assert_eq!(state, (TaskState::Pending, false), "{run}: the parked task");
+            let parked = (TaskState::Pending, false);
+            assert_eq!(fx.state(), parked, "{run}: the parked task");
+        }
+
+        const KEPT: &str =
+            "acceptance::p3::a_settlement_beside_a_set_bit_or_a_pending_task_leaves_the_task_row";
+
+        /// R13's set rule, in two rows that return by name: a settlement of a running task whose bit is set, and
+        /// a settlement of a `Pending` task's wait, each commit the event and the wait alone and leave the task
+        /// row and its version as stored. The holder's claim behind them and its park beside the witness meet a
+        /// clear bit, and the park stores `Waiting`.
+        #[test]
+        fn a_settlement_beside_a_set_bit_or_a_pending_task_leaves_the_task_row() {
+            let seed = tod_seed();
+            let run = format!("{KEPT} at TOD_SEED={seed}");
+            let offset = Stream::new(seed, KEPT).between(1, LEASE_TERM_MS / 2);
+            let fx = Parker::new(offset);
+            let (second, third) = (fx.rig.correlation(), fx.rig.correlation());
+            for correlation in [second, third] {
+                let request = wait_on(correlation, fx.claimed + LEASE_TERM_MS);
+                let registered = fx.rig.kernel.register_wait(&fx.lease, request);
+                assert_eq!(registered, Ok(WaitState::Open), "{run}");
+            }
+            // Settles `correlation` by a completion taken in for it and returns the put keys of the settling
+            // call's applied commits beside the keys of the event and the wait alone.
+            let settle = |correlation: CorrelationId| {
+                let arrival = arrival(&format!("completion-{correlation:?}"));
+                let event = fx.rig.take_in(arrival.with_correlation_id(correlation));
+                let committed = fx.committed();
+                let offer = Settlement::Completion(event);
+                let settled = fx.rig.kernel.settle_wait(correlation, offer);
+                assert_eq!(
+                    settled,
+                    Ok(SettleOutcome::Settled),
+                    "{run}: {correlation:?}"
+                );
+                let alone = vec![vec![Key::Event(event), Key::Wait(correlation)]];
+                (put_keys(&committed), alone)
+            };
+            let offer = fx.offer(Settles::ByCompletion);
+            let settled = fx.rig.kernel.settle_wait(fx.other, offer);
+            assert_eq!(
+                settled,
+                Ok(SettleOutcome::Settled),
+                "{run}: the first settlement"
+            );
+            let set = fx.rig.task(fx.lease.task);
+            assert!(set.0.woken, "{run}: the first settlement set the bit");
+            let (puts, alone) = settle(second);
+            assert_eq!(puts, alone, "{run}: the second settlement puts no task row");
+            assert_eq!(
+                fx.rig.task(fx.lease.task),
+                set,
+                "{run}: the task row and version"
+            );
+            assert_eq!(fx.rig.kernel.commit_step(&fx.lease, bare_park()), Ok(()));
+            let woke = fx.rig.task(fx.lease.task);
+            let state = (woke.0.state, woke.0.woken);
+            assert_eq!(state, (TaskState::Pending, false), "{run}: the park");
+            let (puts, alone) = settle(third);
+            assert_eq!(
+                puts, alone,
+                "{run}: the Pending task's settlement puts no task row"
+            );
+            assert_eq!(
+                fx.rig.task(fx.lease.task),
+                woke,
+                "{run}: the task row and version"
+            );
+            let again = fx.rig.kernel.claim(fx.lease.task);
+            let again = again.unwrap_or_else(|error| panic!("{run}: {error:?}"));
+            assert_eq!(fx.rig.kernel.commit_step(&again, bare_park()), Ok(()));
+            let parked = (TaskState::Waiting, false);
+            assert_eq!(fx.state(), parked, "{run}: the park beside the witness");
         }
     }
 }

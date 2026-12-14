@@ -1391,12 +1391,25 @@ impl Worker<'_> {
         } else {
             StepEnd::Finish
         };
+        let woken = self.fx.task_row().woken;
         let closing = Step::new(vec![], vec![], vec![], then);
         self.answered("the closing step", self.kernel.commit_step(lease, closing))?;
         if then == StepEnd::Finish {
             return Some(Woke::Done);
         }
-        if self.fx.task_row().state == TaskState::Pending {
+        let parked = if woken {
+            TaskState::Pending
+        } else {
+            TaskState::Waiting
+        };
+        assert_eq!(
+            self.fx.task_row().state,
+            parked,
+            "{}: the {} worker's closing park answers the task's bit",
+            self.fx.run,
+            self.label
+        );
+        if woken {
             self.parked_again(lease.task)?;
         }
         Some(Woke::Parked)

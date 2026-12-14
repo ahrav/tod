@@ -114,7 +114,9 @@ and a task that was `Waiting` before the change is woken by `settle_wait` as bef
 **The takeover cases (#59's entry).** `59-the-takeover-cases-script-host-loop-and-clock.md` says that "every
 case's sweep holds a park and a wake". That stays true. At the seeds whose script completes a wait inside the call
 that stored it, the further look sets the bit, and the run's one park stores the task `Pending`. The host loop's
-closing step then gains one branch: a holder whose park stored `Pending` claims its task again at once, through
+closing step reads the task's bit ahead of its park and holds the park to it, `Pending` where the bit was set and
+`Waiting` where it was clear, and it gains one branch: a holder whose park stored `Pending` claims its task again
+at once, through
 the loop's own claim step, so the clock rule and the tally of #59's entry apply to that claim as to every claim;
 it reads its waits by `wake_context` and parks again beside the open wait. A holder's claim under its own live
 lease is granted and raises the token. The second park meets a clear bit and stores `Waiting`, and the open wait
