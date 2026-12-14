@@ -404,7 +404,8 @@ mod tests {
     /// Before the first call matching `method` among slot `A`'s next 16 port calls, `at_first` passes the engine
     /// and the call's ordinal to `act`.
     fn at_first(rig: &Rig, method: Method, act: impl FnOnce(&Scripted, u32) + Send + 'static) {
-        let act: Box<dyn FnOnce(&Scripted, u32) + Send> = Box::new(act);
+        type Act = Box<dyn FnOnce(&Scripted, u32) + Send>;
+        let act: Act = Box::new(act);
         let act = Arc::new(Mutex::new(Some(act)));
         let first = before_calls(rig, A);
         for nth in first..first + 16 {
@@ -937,12 +938,12 @@ mod tests {
             !rig.engine.unused().contains(&(A, nth)),
             "the grant was taken at the park's commit"
         );
-        let answers = rig.engine.seen().into_iter().filter_map(|seen| match seen {
+        let mut answers = rig.engine.seen().into_iter().filter_map(|seen| match seen {
             Seen::After(_, call, outcome) if call.method == Method::Commit => Some(outcome),
             _ => None,
         });
         assert_eq!(
-            answers.last(),
+            answers.next_back(),
             Some(crate::ports::Outcome::Done),
             "the park's commit applied"
         );

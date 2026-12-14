@@ -476,8 +476,8 @@ fn a_completion_pushed_inside_a_registration_counts_a_racing_push_while_its_wait
             view.registering(id) && view.world.read(&Key::Wait(id)).is_some()
         })
     }
-    let conditions: [(fn() -> crate::scenarios::Read<bool>, u64); 2] =
-        [(registering, 1), (stored, 0)];
+    type Condition = fn() -> crate::scenarios::Read<bool>;
+    let conditions: [(Condition, u64); 2] = [(registering, 1), (stored, 0)];
     for (ready, racing) in conditions {
         for oracle in [Oracle::On, Oracle::Off] {
             let scenario = completed(vec![REGISTERS], ready());
