@@ -21,11 +21,21 @@ invalid scenario rejected before the catch are outside the report guarantee.
 The exact test name `engine::tests::nested_panic_fixture` names a test fixture, the nested-panic diagnostic
 case. The unit test of that name runs it at the seed that `TOD_SEED` gives, and `crates/tod-sim/tests/replay.rs`
 runs it in process through the library function `cli::run` with a case list that holds it, at the seed that
-`--seed` gives. Both use the case runner's report line, digest and failure text; the unit test fails and
-`cli::run` returns status 1 when the nested role panics. The failure text prints both replay lines, and the
-test's line is the one that replays the fixture: the binary resolves `--case` against `cases::all()` alone and
-answers the fixture's name as an unknown case. The diagnostic stays out of the graded case list so ordinary
-sweeps do not run it.
+`--seed` gives. Both use the case runner's report line, digest and failure text; `cli::run` returns status 1
+when the nested role panics, and the unit test fails there where the test binary is asked for it by its name.
+The failure text prints both replay lines, and the test's line is the one that replays the fixture: the binary
+resolves `--case` against `cases::all()` alone and answers the fixture's name as an unknown case. The
+diagnostic stays out of the graded case list so ordinary sweeps do not run it.
+
+The two panic fixtures read the seed of the whole test run, and a nested step panics at 31 of the seeds 0 to
+63: the nested-panic fixture's at 28 of them and the opaque-payload fixture's at 27. In a run of more tests
+each fixture's expectation therefore follows the seed: its run passes, or it fails with the id `panic` and the
+fixture's payload text, and any other failure fails the test. Asked for by its exact name, as the failure
+text's libtest line and the replaying tests ask, a fixture fails with the failure text. That replay form holds
+where the test binary's arguments hold `--exact` and one filter, the fixture's full name, and the process is
+none that nextest started. nextest starts one process for each test with those same arguments and sets the
+variable `NEXTEST` in it, so under nextest, as in a libtest run that is given both full names, each fixture's
+expectation follows the seed; the replaying tests start their child without that variable.
 
 The exact test name `engine::tests::opaque_panic_fixture` selects the opaque-payload panic, whose payload's own
 destructor panics, in the unit tests alone: its payload type stands in the test build, so the binary refuses the

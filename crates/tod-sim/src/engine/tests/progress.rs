@@ -1,7 +1,8 @@
 use super::*;
 use crate::engine::STORE_START;
-use tod_core::ports::record_store::{Expect, Transaction};
-use tod_core::records::Key;
+use tod_core::ports::record_store::{Expect, Record, Transaction};
+use tod_core::records::{Key, Timestamp, WaitState};
+use tod_core::verbs::Settlement;
 
 fn wait_at(deadline: u64) -> Scenario {
     scenario(
@@ -290,6 +291,12 @@ fn fill_offsets(seed: u64) -> [i64; 2] {
 /// Slot 0 keeps a wait `Open` at `deadline`; slot 1 records both slots' clock offsets from the store's time at
 /// its first step of the liveness phase.
 fn skewed_keeper(deadline: u64, seen: Arc<Mutex<Option<[i64; 2]>>>) -> Scenario {
+    skewed(keeper(deadline - STORE_START.as_millis()), seen)
+}
+
+/// Slot 0 pumps and runs `role`; slot 1 records both slots' clock offsets from the store's time at its first
+/// step of the liveness phase.
+fn skewed(role: Box<dyn Role>, seen: Arc<Mutex<Option<[i64; 2]>>>) -> Scenario {
     let observe = script(move |ctx| {
         let mut held = hold(&seen, "offsets");
         if ctx.phase() == Phase::Liveness && held.is_none() {
@@ -302,23 +309,18 @@ fn skewed_keeper(deadline: u64, seen: Arc<Mutex<Option<[i64; 2]>>>) -> Scenario 
         }
         Ok(Did::Idle)
     });
-    let keeper = keeper(deadline - STORE_START.as_millis());
     Scenario {
         profile: Profile {
             drawn_crashes: false,
             ..profile(&[])
         },
-        ..scenario(vec![vec![pump(), keeper], vec![observe]], one_arrival())
+        ..scenario(vec![vec![pump(), role], vec![observe]], one_arrival())
     }
 }
 
-/// After the final refill the liveness clock moves as far as the furthest-ahead slot's clock allows: for a
-/// slot ahead of the store by `A` beside one less far ahead, and for two slots behind the store by at least
-/// `B`, a wait one millisecond inside the reach is passed and one at the reach ends the phase `not-live` with
-/// its deadline, with the oracle off.
-#[test]
-fn the_liveness_clock_reaches_as_far_as_the_furthest_ahead_slot_clock_allows() {
-    let last = (1_u64 << 48) - 1;
+/// The skew cohort's first seed with one slot clock ahead of the store beside one less far ahead, and its first
+/// with both slot clocks behind the store.
+fn skewed_seeds() -> [u64; 2] {
     let skewed: Vec<u64> = (0..512).filter(|seed| seed % 8 == 4).collect();
     let ahead = skewed.iter().copied().find(|&seed| {
         let [a, b] = fill_offsets(seed);
@@ -328,11 +330,22 @@ fn the_liveness_clock_reaches_as_far_as_the_furthest_ahead_slot_clock_allows() {
         let [a, b] = fill_offsets(seed);
         a.max(b) < 0
     });
-    for seed in [ahead, behind].map(|seed| seed.expect("a seed of the skew cohort")) {
+    [ahead, behind].map(|seed| seed.expect("a seed of the skew cohort"))
+}
+
+/// After the final refill the liveness clock moves as far as the furthest-ahead slot's clock allows: for a
+/// slot ahead of the store by `A` beside one less far ahead, and for two slots behind the store by at least
+/// `B`, a wait one millisecond inside the reach is passed. One at the reach gets a move onto its deadline, and
+/// one a millisecond later gets no move; the keeper settles neither, so each ends the phase `not-live` with
+/// its deadline, with the oracle off.
+#[test]
+fn the_liveness_clock_reaches_as_far_as_the_furthest_ahead_slot_clock_allows() {
+    let last = (1_u64 << 48) - 1;
+    for seed in skewed_seeds() {
         let offsets = fill_offsets(seed);
         let furthest = i128::from(offsets[0].max(offsets[1]));
         let reach = u64::try_from(i128::from(last) - furthest - 1).expect("a deadline in range");
-        for (deadline, refused) in [(reach, false), (reach + 1, true)] {
+        for (deadline, refused) in [(reach, false), (reach + 1, true), (reach + 2, true)] {
             let seen = Arc::new(Mutex::new(None));
             let case = skewed_keeper(deadline, Arc::clone(&seen));
             let report = run(case, CASE, seed, Oracle::Off);
@@ -348,10 +361,147 @@ fn the_liveness_clock_reaches_as_far_as_the_furthest_ahead_slot_clock_allows() {
                     failure.detail
                 );
                 assert!(!moves.contains(&(deadline + 1)), "{at}: {moves:?}");
+                let onto = deadline == reach + 1;
+                assert_eq!(moves.last() == Some(&deadline), onto, "{at}: {moves:?}");
+                assert!(moves.iter().all(|at| *at <= reach + 1), "{at}: {moves:?}");
             } else {
                 passed(&report);
                 assert_eq!(moves.last(), Some(&(deadline + 1)), "{at}: {moves:?}");
             }
+        }
+    }
+}
+
+/// What the settling role saw: the store's time at its `settle_wait` call and the stored state behind it.
+type Settled = Arc<Mutex<Vec<(u64, Option<WaitState>)>>>;
+
+/// Registers one wait due at the time `deadline` and settles it by its timeout once the store's time stands at
+/// or past that deadline.
+fn settler(deadline: u64, settled: Settled) -> Box<dyn Role> {
+    let mut registered = false;
+    holder(move |ctx, _, lease| {
+        let key = Key::Wait(correlation());
+        match ctx.world().read(&key) {
+            None if !registered => {
+                registered = true;
+                let mut request = wait_request(ctx);
+                request.deadline = Timestamp::from_millis(deadline);
+                let verb = Verb::RegisterWait(correlation());
+                let result = ctx.call(verb, Some(&lease), |kernel| {
+                    kernel.register_wait(&lease, request)
+                });
+                Some(taken(result.map(|_| ())))
+            }
+            Some(Record::Wait(wait))
+                if wait.state == WaitState::Open && ctx.world().store_time() >= wait.deadline =>
+            {
+                let at = ctx.world().store_time().as_millis();
+                let verb = Verb::SettleWait(correlation(), Settlement::Timeout);
+                let result = ctx.call(verb, None, |kernel| {
+                    kernel.settle_wait(correlation(), Settlement::Timeout)
+                });
+                let state = match ctx.world().read(&key) {
+                    Some(Record::Wait(wait)) => Some(wait.state),
+                    _ => None,
+                };
+                hold(&settled, "settled").push((at, state));
+                Some(taken(result.map(|_| ())))
+            }
+            _ => None,
+        }
+    })
+}
+
+/// A wait due at the last millisecond the furthest-ahead slot clock can reach, with no skew, with one slot
+/// ahead of the store and with both behind it: the liveness clock moves onto the deadline itself, a role settles
+/// the wait by its timeout with the store's time on the deadline, and the run passes, with the oracle on and
+/// off. One millisecond earlier the clock moves past the deadline, as for every other wait.
+#[test]
+fn a_wait_due_at_the_clock_s_reach_is_settled_by_its_timeout_at_the_deadline() {
+    let last = (1_u64 << 48) - 1;
+    let [ahead, behind] = skewed_seeds();
+    for seed in [0, ahead, behind] {
+        let offsets = fill_offsets(seed);
+        let furthest = i128::from(offsets[0].max(offsets[1]));
+        let reach = u64::try_from(i128::from(last) - furthest).expect("a deadline in range");
+        for (deadline, target) in [(reach, reach), (reach - 1, reach)] {
+            for oracle in [Oracle::On, Oracle::Off] {
+                let at =
+                    format!("seed {seed}, offsets {offsets:?}, deadline {deadline}, {oracle:?}");
+                let seen = Arc::new(Mutex::new(None));
+                let settled = Settled::default();
+                let role = settler(deadline, Arc::clone(&settled));
+                let report = run(skewed(role, Arc::clone(&seen)), CASE, seed, oracle);
+                assert_eq!(*hold(&seen, "offsets"), Some(offsets), "{at}");
+                assert_eq!(report.failure, None, "{at}: {}", report.line());
+                let moves = clock_moves(&report);
+                let reached: Vec<&u64> = moves.iter().filter(|to| **to >= deadline).collect();
+                assert_eq!(reached, [&target], "{at}: one move, to {target}: {moves:?}");
+                assert_eq!(
+                    *hold(&settled, "settled"),
+                    [(target, Some(WaitState::TimedOut))],
+                    "{at}: the role settles the wait once, with the store's time at {target}"
+                );
+            }
+        }
+    }
+}
+
+/// One slot's pump rests until a flag is set; the other slot's role sets the flag at its first step of the
+/// liveness phase, with no port call, and reports that it acted. The engine observes no record version, push or
+/// clock move in that round. With the pump in the earlier slot the round's own steps leave it runnable, and the
+/// next round, which the acting step starts, drains the arrival. Both slot orders end with the delivery stored
+/// and acknowledged and the run passed, with the oracle on and off.
+#[test]
+fn a_round_in_which_a_role_acted_starts_another_in_either_slot_order() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for pump_first in [true, false] {
+        for oracle in [Oracle::On, Oracle::Off] {
+            let at = format!("pump first {pump_first}, {oracle:?}");
+            let (hooks, cell) = run_handle();
+            let released = Arc::new(AtomicBool::new(false));
+            let (flag, held) = (Arc::clone(&released), Arc::clone(&released));
+            let pump: Box<dyn Role> = Box::new(Pump {
+                batch: 1..=1,
+                hold: Box::new(move |_| !held.load(Ordering::Relaxed)),
+            });
+            let ends: Arc<Mutex<Option<(usize, u64, u64)>>> = Arc::default();
+            let seen = Arc::clone(&ends);
+            let release = script(move |ctx| {
+                if ctx.phase() == Phase::Fault {
+                    return Ok(Did::Idle);
+                }
+                let run = hold(&cell, "run").upgrade().unwrap();
+                let stored = match run.world.read(&Key::SourceCursor(source(0))) {
+                    Some(Record::SourceCursor(cursor)) => cursor.position.get(),
+                    _ => 0,
+                };
+                let acked = run.world.host().intake().acked(&source(0)).get();
+                let events = run.world.host().record_store().scan(RecordKind::Event);
+                *hold(&seen, "ends") = Some((events.expect("a read").len(), stored, acked));
+                Ok(if flag.swap(true, Ordering::Relaxed) {
+                    Did::Idle
+                } else {
+                    Did::Acted
+                })
+            });
+            let (pumping, releasing) = if pump_first { (0, 1) } else { (1, 0) };
+            let mut slots: Vec<Vec<Box<dyn Role>>> = vec![Vec::new(), Vec::new()];
+            slots[pumping].push(pump);
+            slots[releasing].push(release);
+            let (report, _) = execute(scenario(slots, one_arrival()), CASE, 0, oracle, hooks);
+            assert_eq!(report.failure, None, "{at}: {}", report.line());
+            assert_eq!(
+                report.fault_calls, 0,
+                "{at}: the pump rests through the fault phase"
+            );
+            assert_eq!(
+                *hold(&ends, "ends"),
+                Some((1, 1, 1)),
+                "{at}: the releasing slot's last step reads the event, the stored position and the \
+                 acknowledgement"
+            );
+            assert_eq!(clock_moves(&report), Vec::<u64>::new(), "{at}");
         }
     }
 }

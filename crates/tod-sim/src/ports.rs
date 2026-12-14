@@ -12,13 +12,13 @@ use tod_core::ports::destination::Destination;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::intake::{Batch, Intake};
 use tod_core::ports::record_store::{
-    CommitError, DueIndex, Guard, IndexEntry, PageLimit, PendingSummary, Put, RecordKind,
+    CommitError, DueIndex, Guard, IndexEntry, PageLimit, PendingSummary, Put, Record, RecordKind,
     RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DestinationId, EventId, FencingToken,
-    Key, Operation, OperationId, Position, Receipt, SourceId, TaskId, Timestamp,
+    Key, Operation, OperationId, OperationState, Position, Receipt, SourceId, TaskId, Timestamp,
 };
 use tod_core::verbs::{IntakeHealth, Lease, Settlement, StepEnd};
 
@@ -145,12 +145,14 @@ pub enum Keys {
 }
 
 /// `fences` holds a commit's fence guards in the transaction's order, so the engine reads which lease's task and
-/// token the forwarded transaction carries; every other call holds none.
+/// token the forwarded transaction carries; every other call holds none. `operations` holds, for each operation
+/// a commit puts, the id, the task, the state and the destination the put proposes, in the transaction's order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
     pub method: Method,
     pub keys: Keys,
     pub fences: Vec<(TaskId, FencingToken)>,
+    pub operations: Vec<(OperationId, TaskId, OperationState, DestinationId)>,
 }
 
 impl Call {
@@ -166,20 +168,32 @@ impl Call {
             method,
             keys: Keys::None,
             fences: Vec::new(),
+            operations: Vec::new(),
         }
     }
 
-    /// The commit of `transaction`: its put keys and its fences, each in the transaction's order.
+    /// The commit of `transaction`: its put keys, its fences and its operation puts, each in the transaction's
+    /// order.
     #[must_use]
     pub fn commit(transaction: &Transaction) -> Self {
         let fences = transaction.guards().iter().filter_map(|guard| match guard {
             Guard::Fence(task, token) => Some((*task, *token)),
             Guard::Check(..) => None,
         });
+        let operations = transaction
+            .puts()
+            .iter()
+            .filter_map(|put| match put.record() {
+                Record::Operation(held) => {
+                    Some((held.id, held.task, held.state, held.destination.clone()))
+                }
+                _ => None,
+            });
         Self {
             method: Method::Commit,
             keys: Keys::Puts(transaction.puts().iter().map(Put::key).collect()),
             fences: fences.collect(),
+            operations: operations.collect(),
         }
     }
 
@@ -197,6 +211,7 @@ impl Call {
             method,
             keys,
             fences: Vec::new(),
+            operations: Vec::new(),
         }
     }
 }
@@ -765,8 +780,8 @@ mod tests {
     use tod_core::ports::{blob_store, clock, destination, entropy, intake, record_store};
     use tod_core::records::{
         CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId,
-        EffectKind, EventKind, FencingToken, Key, Operation, OperationId, Position, ScopeId,
-        Serves, SourceId, Task, TaskId, Timestamp,
+        EffectKind, EventKind, FencingToken, Key, Operation, OperationId, OperationState, Position,
+        ScopeId, Serves, SourceId, Task, TaskId, Timestamp,
     };
     use tod_core::verbs::{HealthState, IntakeHealth, Lease};
 
@@ -883,6 +898,7 @@ mod tests {
             method,
             keys: Keys::None,
             fences: Vec::new(),
+            operations: Vec::new(),
         }
     }
 
@@ -2336,6 +2352,7 @@ mod tests {
                     method: Method::Commit,
                     keys: Keys::Puts(puts),
                     fences,
+                    operations: Vec::new(),
                 };
                 let result = rig.a.record_store.commit(transaction);
                 assert_eq!(result, Err(refusal.clone()), "{grant:?}");
@@ -2353,6 +2370,34 @@ mod tests {
             assert_eq!(rig.engine.seen(), seen, "{grant:?}: the store's own answer");
             assert_eq!(stored(&rig.adapters, &task), None, "{grant:?}");
         }
+    }
+
+    #[test]
+    fn a_commit_s_call_holds_each_operation_put_with_its_proposed_task_state_and_destination() {
+        let (task, intended, mut sent) = (task(2), operation(3, b"a"), operation(4, b"b"));
+        sent.state = OperationState::Dispatched;
+        let transaction = Transaction::new()
+            .put(Record::Operation(sent.clone()), Expect::Absent)
+            .put(Record::Task(task.clone()), Expect::Absent)
+            .put(Record::Operation(intended.clone()), Expect::Absent);
+        let call = Call::commit(&transaction);
+        let keys = vec![
+            Key::Operation(sent.id),
+            Key::Task(task.id),
+            Key::Operation(intended.id),
+        ];
+        assert_eq!(call.keys, Keys::Puts(keys));
+        assert_ne!(sent.task, intended.task, "each put names its own task");
+        let proposed = vec![
+            (sent.id, sent.task, OperationState::Dispatched, to()),
+            (intended.id, intended.task, OperationState::Intended, to()),
+        ];
+        assert_eq!(call.operations, proposed, "in the transaction's order");
+        assert_eq!(Call::commit(&put(&task)).operations, Vec::new());
+        let rig = rig();
+        assert_eq!(rig.a.record_store.commit(transaction), Ok(()));
+        let seen = before_after(A, &call, Outcome::Done);
+        assert_eq!(rig.engine.seen(), seen, "the wrapper passes the same call");
     }
 
     #[test]
