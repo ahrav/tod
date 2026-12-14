@@ -1,7 +1,8 @@
 //! Episode 2 uses `defines` to evaluate a proposed commit against pre-commit store state. The claim watch, the
 //! first-claim entry and the rows use `Ahead` and `Applied` to evaluate the records the store holds after an
 //! applied commit against the engine's reads before that commit. The row 13 watch and row 10 use `refusal` to
-//! evaluate the store's refusal of a holder's commit. The engine calls these functions outside its lock, with
+//! read a refusal from a call and its outcome alone. The engine runs store reads for `defines`, `Ahead`, and
+//! `Applied` outside its lock, with
 //! the oracle on and off alike, and keeps the counts. The engine counts the fault words and row 11 from its
 //! grants and marks.
 
