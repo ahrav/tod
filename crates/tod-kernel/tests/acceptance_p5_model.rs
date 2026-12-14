@@ -3126,6 +3126,40 @@ mod acceptance {
             let policy = policy(&mut draws);
             let appends = [0, 1, 2].map(|n| text(&mut draws, &format!("turn {n}:")));
             let fault = ModelFault::ALL[draws.index(ModelFault::ALL.len())];
+            // `sent` counts the turns sent before the plant. A turn on each handle behind the planted row
+            // returns `Contended`.
+            let refused_on_both = |case: &Case,
+                                   turns: [&Handle; 2],
+                                   lease: &Lease,
+                                   label: TraceLabel,
+                                   sent: usize| {
+                for turn in turns {
+                    let seen = || {
+                        (
+                            turn.draws.drawn(),
+                            turn.blobs.puts().len(),
+                            turn.quotes.seen().len(),
+                            turn.quotes.invoked(),
+                            case.stand_in().calls().len(),
+                        )
+                    };
+                    let before = seen();
+                    let (caller, destination) = (turn.records(), &turn.worker.destination);
+                    let contended = KernelError::Contended;
+                    assert_refused(case.rig.observer(), caller, destination, contended, || {
+                        turn.call(case, lease, &appends[2])
+                    });
+                    let rule = "mints no id, puts no blob, asks no quote and sends nothing";
+                    assert_eq!(
+                        seen(),
+                        before,
+                        "a planted {label:?}: the refused turn {rule}"
+                    );
+                }
+                assert_eq!(case.entry(TraceLabel::Input, sent as u64), None);
+                let rule = "each turn ahead of the plant sent once";
+                assert_eq!(case.stand_in().calls().len(), sent, "{rule}");
+            };
             // Each leg makes one turn, faulted where the leg's label is `Output` and answered where it is
             // `Fault`, so a planted row of that label completes the pair at position 0. When `behind == 1`,
             // the model answers the second turn while position 0 holds exactly one of `Output` and `Fault`.
@@ -3173,32 +3207,59 @@ mod acceptance {
                     stands(TraceLabel::Fault) && stands(TraceLabel::Output),
                     "position 0 holds an output and a fault"
                 );
-                for turn in [&handle, &second] {
-                    let seen = || {
-                        (
-                            turn.draws.drawn(),
-                            turn.blobs.puts().len(),
-                            turn.quotes.seen().len(),
-                            turn.quotes.invoked(),
-                            case.stand_in().calls().len(),
-                        )
-                    };
-                    let before = seen();
-                    let (caller, destination) = (turn.records(), &turn.worker.destination);
-                    let contended = KernelError::Contended;
-                    assert_refused(rig.observer(), caller, destination, contended, || {
-                        turn.call(&case, &lease, &appends[2])
-                    });
-                    let rule = "mints no id, puts no blob, asks no quote and sends nothing";
-                    assert_eq!(
-                        seen(),
-                        before,
-                        "a planted {label:?}: the refused turn {rule}"
+                refused_on_both(&case, [&handle, &second], &lease, label, sent);
+            }
+
+            // The second handle commits the input of position 1 ahead of the first handle's output commit, so
+            // the first handle's answer stands at the late-output id of position 0 and the output id stays free.
+            for behind in [0, 1] {
+                let case = Case::new(policy.clone(), ROOMY);
+                let (handle, second) = (case.handle(), case.handle());
+                let lease = handle.worker.lease(&case.rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let (racer, raced_lease, run) =
+                    (second.worker.kernel.clone(), lease.clone(), case.run);
+                let (raced_policy, successor) = (case.policy.clone(), appends[1].clone());
+                before_commit(&handle.worker.store, 4, move || {
+                    let outcome =
+                        racer.model_call(&raced_lease, run, &raced_policy, &successor, NO_LIMIT);
+                    assert!(outcome.is_ok(), "the next turn is served: {outcome:?}");
+                });
+                let outcome = handle.call(&case, &lease, &appends[0]);
+                assert!(
+                    matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+                    "the late write returns the answer: {outcome:?}"
+                );
+                let terminals = [
+                    TraceLabel::Output,
+                    TraceLabel::Fault,
+                    TraceLabel::LateOutput,
+                ];
+                let stands = || terminals.map(|label| case.entry(label, 0).is_some());
+                assert_eq!(
+                    stands(),
+                    [false, false, true],
+                    "position 0 holds its late output alone"
+                );
+                if behind == 1 {
+                    let outcome = second.call(&case, &lease, &appends[2]);
+                    assert!(
+                        matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+                        "behind a lone late output the next turn is answered: {outcome:?}"
                     );
+                    case.stores(2, &[0]);
                 }
-                assert_eq!(case.entry(TraceLabel::Input, sent as u64), None);
-                let rule = "each turn ahead of the plant sent once";
-                assert_eq!(case.stand_in().calls().len(), sent, "{rule}");
+                let sent = 2 + behind;
+                assert_eq!(case.stand_in().calls().len(), sent);
+                plant(&case, TraceLabel::Output, 0)();
+                assert_eq!(
+                    stands(),
+                    [true, false, true],
+                    "position 0 holds an output and a late output"
+                );
+                let holds = case.spend();
+                refused_on_both(&case, [&handle, &second], &lease, TraceLabel::Output, sent);
+                assert_eq!(case.spend(), holds, "the refused turns hold nothing");
             }
         }
 

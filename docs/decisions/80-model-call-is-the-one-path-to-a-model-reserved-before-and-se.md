@@ -73,17 +73,20 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
 - **A position holds an output or a fault.** By the decision panel's ruling on this pull request, history refuses
   a position that holds both. Derived ids and minted ids share one id space, so a row written outside the turn
   can stand at a faulted turn's output id with no row rewritten, while the kernel's own turn writes one of the
-  two. Where history finds a position's output, it reads that position's fault id before the output joins the
-  parts; a fault that stands there (and names the task, the run and the label, `WrongTask` otherwise) makes the
-  turn `Contended`, ahead of the quote and the reservation, with nothing written and nothing sent. This costs one
-  key read for each answered position of a turn. The check refuses the pair that stands at admission. Its write
-  side stands in the terminal commit: the output write checks the position's fault id and late-output id absent
-  beside the next input, the fault write checks the output id and the late-output id absent, and the late write
-  checks the output id and the fault id absent, so a turn writes one terminal entry at most and never the second
-  row of a pair. A conflict on the next input alone sends an answer to the late id. A conflict on a terminal id
+  two. Where history finds a position's output, it reads that position's fault id and its late-output id before
+  the output joins the parts; a fault or a late output that stands there (and names the task, the run and the
+  label, `WrongTask` otherwise) makes the turn `Contended`, ahead of the quote and the reservation, with nothing
+  written and nothing sent. This costs two key reads for each answered position of a turn. The check refuses the
+  pair that stands at admission. Its write side stands in the terminal commit: the output write checks the
+  position's fault id and late-output id absent beside the next input, the fault write checks the output id and
+  the late-output id absent, and the late write checks the output id and the fault id absent, so a turn writes
+  one terminal entry at most and never the second row of a pair. A conflict on the next input alone sends an
+  answer to the late id. A conflict on a terminal id
   that a row from outside the turn took behind the request commit is a refused write behind the send: the turn
-  settles by its outcome and returns the refused kind with an empty detail. A row that a later store write puts
-  beside a turn's terminal entry is met by the read check of the run's next turn.
+  settles by its outcome and returns the refused kind with an empty detail. The read check of the run's next
+  turn meets the pairs that hold an output: an output that a later store write puts beside a turn's fault or
+  late output, and a fault or a late output put beside a turn's output. Where a position holds no output, its
+  fault and its late output give the prompt no part, and history reads neither id.
 - **Every return after commit 1 settles once.** A failed put, write or rebuild before the send settles at nothing
   and returns its error, and the input stays where it was written. A failed output or fault write settles by the
   outcome and then returns the write's error. A failed settle returns the outcome with the hold's amount as its
@@ -116,8 +119,9 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
   `begin_run`, an operation or a wait of the task stands in a compartment other than the task row's.
   `KernelError::Contended`: beside records that kept changing, a turn that cannot be made as asked, which is an
   instruction text other than the first part of the run's last recorded request, a position that holds an output
-  and a fault, a sibling entry at a position with no input, a task found in another scope or compartment than
-  the quote's, or a rebuilt prompt other than the quoted one; each such answer comes before the send.
+  beside a fault or a late output, a sibling entry at a position with no input, a task found in another scope or
+  compartment than the quote's, or a rebuilt prompt other than the quoted one; each such answer comes before the
+  send.
   `TraceError::PromptTooLarge`: in `begin_run`, a refused reservation of the checkpoint's buffer.
   `TraceError::MalformedManifest` and `TraceError::MissingManifest`: the manifest a turn builds, and the stored
   manifest of the run's last recorded request, which the path reads ahead of the quote. The crate-private write

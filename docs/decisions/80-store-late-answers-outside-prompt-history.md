@@ -10,9 +10,10 @@ When the next input wins the output guard, the kernel records the answer under `
 turn's position. The write requires the ordinary output key, the fault key and the late-output key of that
 position to be absent, and only a conflict on the next input's key leads to it. The entry
 holds the answer bytes, cost and serving model in the same context as an ordinary output. A reader can recover
-it by derived id. Ordinary history still looks up only `output` for preceding answers, so a late output costs it
-no read. Where an output stands, history also reads that position's fault id, as
-`80-model-call-is-the-one-path-to-a-model-reserved-before-and-se.md` states.
+it by derived id. Ordinary history looks up `output` for each preceding answer. Where an output stands, history
+also reads that position's fault id and its late-output id, and an output beside either is `Contended`, as
+`80-model-call-is-the-one-path-to-a-model-reserved-before-and-se.md` states. Where no output stands, history
+reads neither id, so a lone late output costs it no read and the run goes on.
 
 A successful late write returns the answer. A taken output, fault or late-output key or a failed write still
 returns a trace error.
