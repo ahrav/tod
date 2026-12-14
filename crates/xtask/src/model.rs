@@ -5,49 +5,57 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use crate::formal::{Verdict, no_pin, pin, text};
-use crate::lanes::{Lane, MODEL};
-
-/// The port of Quint's default server endpoint, where the Apalache server that `quint verify` starts listens.
-pub const SERVER_PORT: &str = "8822";
+use crate::lanes::{Lane, MODEL, Tool};
 
 /// A run's scratch directory, with `tmp` inside it for `TMPDIR`; dropping it, on a return or in a panic's
 /// unwinding, removes the path it was made at.
 pub struct Scratch(PathBuf);
 
 impl Scratch {
-    /// The name `tod-formal-<process id>-<nanoseconds since the epoch>` under the system's temporary directory.
+    /// The name `tod-formal-<process id>-<nanoseconds since the epoch>` under the system's temporary directory,
+    /// made absolute against the runner's directory, since the children run in the scratch directory.
     pub fn name() -> PathBuf {
         let nanos = std::time::UNIX_EPOCH
             .elapsed()
             .map_or(0, |since| since.as_nanos());
-        std::env::temp_dir().join(format!("tod-formal-{}-{nanos}", std::process::id()))
+        let name = std::env::temp_dir().join(format!("tod-formal-{}-{nanos}", std::process::id()));
+        std::path::absolute(&name).unwrap_or(name)
     }
 
-    /// Makes `path` by `create_dir`, which fails where the name exists, then its `tmp`.
+    /// Makes `path` by `create_dir`, which fails where the name exists, then its `tmp`; where the second call
+    /// fails, the dropped value removes `path`.
     pub fn new(path: PathBuf) -> std::io::Result<Scratch> {
         std::fs::create_dir(&path)?;
         let scratch = Scratch(path);
         std::fs::create_dir(scratch.0.join("tmp")).map(|()| scratch)
     }
 
-    /// The scratch directory of a run whose lanes include the model's, or the line of its refusal.
+    /// The scratch directory of a run whose lanes include a model's lane, or the line of its refusal.
     pub fn of(lanes: &[Lane]) -> Result<Option<Scratch>, String> {
-        let path = Scratch::name();
-        if lanes.iter().all(|lane| lane.name != "model") {
+        if !lanes
+            .iter()
+            .any(|lane| matches!(lane.tool, Tool::Model { .. }))
+        {
             return Ok(None);
         }
+        let path = Scratch::name();
         Scratch::new(path.clone())
             .map(Some)
             .map_err(|error| format!("formal: scratch directory {}: {error}", path.display()))
     }
 
-    /// `program` started in the directory, with `PWD` naming it and `TMPDIR` its `tmp`.
+    /// `program` started in the directory, with `PWD` naming it, `TMPDIR` its `tmp`, the Quint home the probe
+    /// read, and `FORCE_COLOR=0`, so Quint writes its `[violation]` line with no colour code ahead of it.
     fn command(&self, program: &str) -> Command {
         let mut command = Command::new(program);
         command
             .current_dir(&self.0)
             .env("PWD", &self.0)
             .env("TMPDIR", self.0.join("tmp"));
+        command.env("FORCE_COLOR", "0");
+        if let Some(home) = quint_home() {
+            command.env("QUINT_HOME", home);
+        }
         command
     }
 }
@@ -58,8 +66,8 @@ impl Drop for Scratch {
     }
 }
 
-/// The model's lane: rule 2, the probes, then decision 7's command and its reader. The captured run comes back
-/// where the command started.
+/// The model's lane: rule 2, the probes in order, then decision 7's command and its reader. The captured run
+/// comes back where the command started.
 pub fn run(
     lane: &Lane,
     root: &Path,
@@ -71,62 +79,60 @@ pub fn run(
         let cause = no_pin(lane.tools, pins).unwrap_or_else(|| "no pin".into());
         return (Verdict::Unrun(cause), None);
     };
-    let first_line = |run: &Output| {
-        text(&run.stdout, "probe's standard output")
-            .map(|out| out.lines().next().unwrap_or("").to_string())
+    let probes = match quint_line(scratch) {
+        Err(cause) => Some(cause),
+        Ok(line) => quint_cause(line.as_deref(), quint)
+            .or_else(|| apalache_cause(quint_home().as_deref(), apalache))
+            .or_else(|| listener_cause(listening().as_deref())),
     };
-    let version = scratch
-        .command("quint")
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|run| run.status.success());
-    let line = match version.as_ref().map(first_line).transpose() {
-        Ok(line) => line,
-        Err(cause) => return (Verdict::Unrun(cause), None),
-    };
-    let ss = Command::new("ss")
-        .arg("-ltn")
-        .output()
-        .ok()
-        .filter(|run| run.status.success());
-    let ss = ss.map(|run| String::from_utf8_lossy(&run.stdout).into_owned());
-    let probes = quint_cause(line.as_deref(), quint)
-        .or_else(|| apalache_cause(quint_home().as_deref(), apalache))
-        .or_else(|| listener_cause(ss.as_deref()));
     if let Some(cause) = probes {
         return (Verdict::Unrun(cause), None);
     }
     let Ok(run) = command(scratch, root, apalache).output() else {
         return (verdict(states, None, ""), None);
     };
-    let read = text(&run.stdout, "command's standard output")
-        .and_then(|out| text(&run.stderr, "command's standard error").map(|_| out));
-    let verdict = read.map_or_else(Verdict::Unrun, |out| {
-        verdict(states, run.status.code(), out)
-    });
+    let out = text(&run.stdout, "command's standard output");
+    let err = text(&run.stderr, "command's standard error");
+    let verdict = match (out, err) {
+        (Ok(out), Ok(_)) => match verdict(states, run.status.code(), out) {
+            Verdict::Unrun(cause) => Verdict::Unrun(cause),
+            decided => apalache_run_cause(out, apalache).map_or(decided, Verdict::Unrun),
+        },
+        (Err(cause), _) | (_, Err(cause)) => Verdict::Unrun(cause),
+    };
     (verdict, Some(run))
 }
 
-/// The first line of `quint --version` holds the pinned version as a whole token, beside no letter, digit or
-/// dot; `None` is a probe that did not start or ended nonzero.
+/// The first line of `quint --version` in the scratch directory, `None` where the probe did not start or ended
+/// nonzero, or the `UNRUN` cause of a standard output that is no text.
+fn quint_line(scratch: &Scratch) -> Result<Option<String>, String> {
+    let run = scratch.command("quint").arg("--version").output().ok();
+    let Some(run) = run.filter(|run| run.status.success()) else {
+        return Ok(None);
+    };
+    let out = text(&run.stdout, "probe's standard output")?;
+    Ok(Some(out.lines().next().unwrap_or("").to_string()))
+}
+
+/// The pinned version is the first whitespace field of the probe's first line, behind a leading word `quint`
+/// where it stands; `None` is a probe that did not start or ended nonzero.
 pub fn quint_cause(line: Option<&str>, pinned: &str) -> Option<String> {
     let Some(line) = line else {
         return Some("quint absent".to_string());
     };
-    let free = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '.');
-    let whole = line.match_indices(pinned).any(|(at, _)| {
-        free(line[..at].chars().next_back()) && free(line[at + pinned.len()..].chars().next())
-    });
-    (!whole).then(|| format!("quint {line}, pinned {pinned}"))
+    let mut fields = line.split_whitespace().peekable();
+    fields.next_if_eq(&"quint");
+    (fields.next() != Some(pinned)).then(|| format!("quint {line}, pinned {pinned}"))
 }
 
-/// The Quint home: the directory `QUINT_HOME` names or, unset, `.quint` under the home directory.
+/// The Quint home: the directory `QUINT_HOME` names or, unset, `.quint` under the home directory, made absolute
+/// against the runner's directory.
 pub fn quint_home() -> Option<PathBuf> {
     let home = || std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".quint"));
-    std::env::var_os("QUINT_HOME")
+    let path = std::env::var_os("QUINT_HOME")
         .map(PathBuf::from)
-        .or_else(home)
+        .or_else(home)?;
+    Some(std::path::absolute(&path).unwrap_or(path))
 }
 
 /// The pinned distribution's `apalache-dist-<version>/apalache/bin/apalache-mc` is a file in the home.
@@ -136,15 +142,23 @@ pub fn apalache_cause(home: Option<&Path>, pinned: &str) -> Option<String> {
     (!held).then(|| "apalache absent".to_string())
 }
 
-/// A listener that `ss -ltn` shows on the server's port at a wildcard address, which every interface of the
-/// host reaches; `None` is an `ss` that did not start or ended nonzero.
+/// The standard output of `ss -ltn`, `None` where it did not start or ended nonzero.
+fn listening() -> Option<String> {
+    let run = Command::new("ss").arg("-ltn").output().ok()?;
+    run.status
+        .success()
+        .then(|| String::from_utf8_lossy(&run.stdout).into_owned())
+}
+
+/// A listener that `ss -ltn` shows on port 8822, the server's port at Quint's default endpoint, at a wildcard
+/// address, which every interface of the host reaches; `None` is an `ss` that did not start or ended nonzero.
 pub fn listener_cause(ss: Option<&str>) -> Option<String> {
     let Some(ss) = ss else {
         return Some("ss absent".to_string());
     };
     let wildcard = |local: &&str| {
         let (address, port) = local.rsplit_once(':').unwrap_or_default();
-        port == SERVER_PORT && matches!(address, "*" | "0.0.0.0" | "[::]")
+        port == "8822" && matches!(address, "*" | "0.0.0.0" | "[::]" | "::")
     };
     let mut locals = ss.lines().filter_map(|line| line.split_whitespace().nth(3));
     locals
@@ -152,22 +166,26 @@ pub fn listener_cause(ss: Option<&str>) -> Option<String> {
         .map(|local| format!("a listener on {local}"))
 }
 
+/// The check's own line `# APALACHE version: <version> | ...` names the pinned version, behind a `pass` or a
+/// `FAIL`: the server that translated the model is the pinned one.
+pub fn apalache_run_cause(out: &str, pinned: &str) -> Option<String> {
+    let start = "# APALACHE version: ";
+    let Some(line) = out.lines().find(|line| line.starts_with(start)) else {
+        return Some("apalache: no version line in the check's output".to_string());
+    };
+    let version = line[start.len()..].split_whitespace().next();
+    (version != Some(pinned)).then(|| format!("apalache {line}, pinned {pinned}"))
+}
+
 /// Decision 7's command with the model's path whole from the root, started in the scratch directory inside a
 /// new network namespace whose one interface is the loopback: the server listens on no other interface.
 pub fn command(scratch: &Scratch, root: &Path, apalache: &str) -> Command {
     let mut command = scratch.command("unshare");
-    command.args(["--user", "--map-root-user", "--net", "--", "sh", "-c"]);
-    command
-        .args(["ip link set lo up && exec \"$@\"", "sh", "quint", "verify"])
-        .arg(root.join(MODEL));
-    command.args([
-        "--main",
-        "main",
-        "--backend",
-        "tlc",
-        "--apalache-version",
-        apalache,
-    ]);
+    command.args(["--user", "--map-root-user", "--net", "--"]);
+    command.args(["sh", "-c", "ip link set lo up && exec \"$@\"", "sh"]);
+    command.args(["quint", "verify"]).arg(root.join(MODEL));
+    command.args(["--main", "main", "--backend", "tlc"]);
+    command.args(["--apalache-version", apalache]);
     command.args(["--invariants", "i2", "i3", "i6"]);
     command
 }
@@ -242,6 +260,11 @@ mod tests {
         );
         let indented = VIOLATION.replace("[violation]", " [violation]");
         assert_eq!(read(1, &indented), "UNRUN no complete run, exit 1");
+        assert_eq!(read(2, VIOLATION), "UNRUN no complete run, exit 2");
+        assert_eq!(
+            verdict(1000, None, VIOLATION).text(),
+            "UNRUN no complete run, exit none"
+        );
         assert_eq!(
             verdict(1000, None, &pass).text(),
             "UNRUN no complete run, exit none"
@@ -273,26 +296,86 @@ mod tests {
     }
 
     #[test]
-    fn the_quint_probe_needs_the_pinned_version_as_a_whole_token() {
+    fn the_quint_probe_needs_the_pinned_version_as_the_first_field_of_its_line() {
         assert_eq!(quint_cause(Some("0.35.0"), "0.35.0"), None);
         assert_eq!(quint_cause(Some("quint 0.35.0"), "0.35.0"), None);
-        assert_eq!(
-            quint_cause(Some("v0.35.0"), "0.35.0"),
-            Some("quint v0.35.0, pinned 0.35.0".into())
-        );
+        assert_eq!(quint_cause(Some("0.35.0 (build 1)"), "0.35.0"), None);
         for line in [
             "0.36.0",
+            "v0.35.0",
             "0.35.01",
             "10.35.0",
             "0.35.0.1",
-            "1.0.35.0",
             "0.35.0-rc",
+            "0.35.0+local",
+            "0.36.0 (0.35.0)",
+            "quint quint 0.35.0",
+            "",
         ] {
-            let off = (line != "0.35.0-rc").then(|| format!("quint {line}, pinned 0.35.0"));
-            assert_eq!(quint_cause(Some(line), "0.35.0"), off, "{line}");
+            let off = Some(format!("quint {line}, pinned 0.35.0"));
+            assert_eq!(quint_cause(Some(line), "0.35.0"), off, "{line:?}");
         }
-        assert_eq!(quint_cause(Some("0.36.0 (0.35.0)"), "0.35.0"), None);
         assert_eq!(quint_cause(None, "0.35.0"), Some("quint absent".into()));
+    }
+
+    #[test]
+    fn the_checks_own_apalache_line_must_name_the_pin() {
+        let line =
+            "# APALACHE version: 0.63.0 | build: 67b8ec6                       I@20:51:45.792";
+        assert_eq!(apalache_run_cause(&format!("x\n{line}\n"), "0.63.0"), None);
+        let other = line.replace("0.63.0", "0.62.4");
+        let off = Some(format!("apalache {other}, pinned 0.63.0"));
+        assert_eq!(
+            apalache_run_cause(&format!("{other}\n{line}\n"), "0.63.0"),
+            off
+        );
+        let none = Some("apalache: no version line in the check's output".to_string());
+        assert_eq!(apalache_run_cause(&format!(" {line}\n"), "0.63.0"), none);
+        let longer = line.replace("0.63.0", "0.63.0.1");
+        let off = Some(format!("apalache {longer}, pinned 0.63.0"));
+        assert_eq!(apalache_run_cause(&longer, "0.63.0"), off);
+    }
+
+    #[test]
+    fn the_commands_invariants_are_the_ones_the_lanes_bounds_name() {
+        let lane = crate::lanes::LANES
+            .iter()
+            .find(|l| l.name == "model")
+            .unwrap();
+        let named = lane.bounds.rsplit("; ").next().unwrap();
+        let scratch = Scratch::new(Scratch::name()).unwrap();
+        let command = command(&scratch, Path::new("/root"), "0.63.0");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = args.iter().position(|a| a == "--invariants").unwrap();
+        assert_eq!(args[at + 1..].join(" "), named);
+        assert_eq!(
+            args.iter().filter(|a| a.starts_with("--invariant")).count(),
+            1
+        );
+        let rows: Vec<String> = lane.rows.iter().map(|r| r.replace("model-", "")).collect();
+        assert_eq!(rows.join(" "), named);
+    }
+
+    #[test]
+    fn a_missing_pin_is_rule_2_before_any_probe() {
+        let lane = crate::lanes::LANES
+            .iter()
+            .find(|l| l.name == "model")
+            .unwrap();
+        let scratch = Scratch::new(Scratch::name()).unwrap();
+        let root = Path::new("/nonexistent-checkout");
+        for (pins, cause) in [
+            (&[("quint", "0.35.0")][..], "no pin for apalache"),
+            (&[("apalache", "0.63.0")], "no pin for quint"),
+            (&[], "no pin for quint"),
+        ] {
+            let (verdict, run) = run(lane, root, pins, &scratch, 1000);
+            assert_eq!(verdict, Verdict::Unrun(cause.to_string()), "{pins:?}");
+            assert!(run.is_none());
+        }
     }
 
     #[test]
@@ -317,7 +400,7 @@ mod tests {
     fn a_wildcard_listener_on_the_servers_port_refuses_the_lane() {
         let header = "State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n";
         assert_eq!(listener_cause(Some(header)), None);
-        for local in ["*:8822", "0.0.0.0:8822", "[::]:8822"] {
+        for local in ["*:8822", "0.0.0.0:8822", "[::]:8822", ":::8822"] {
             let ss = format!("{header}LISTEN 0 4096 {local} *:*\n");
             assert_eq!(
                 listener_cause(Some(&ss)),

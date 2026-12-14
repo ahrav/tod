@@ -261,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_prints_the_three_lines_of_issue_97() {
+    fn a_pass_prints_the_four_lane_lines() {
         let lines: Vec<String> = LANES
             .iter()
             .map(|lane| prefix(lane, PINS) + &Verdict::Pass.text())

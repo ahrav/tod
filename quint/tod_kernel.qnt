@@ -386,10 +386,11 @@ val wClaimRace = verdict == "ClaimConflict" and task.state == "Running" and task
 val wRegrant = not(hist.refused) and hist.grants == Set((0, 1), (1, 2)) and WORKERS.exists(w => task.holder == w and me(w).held == 2 and WORKERS.forall(v => v == w or me(v).held == 0))
 // The four actions whose loss from step leaves every invariant and every directed run as it was: each
 // witness's state is reached through its action alone. wRenewed: a fenced put logged on a Running task with no
-// wait and no operation, which the other five fenced puts each leave behind. wParked and wFinished: the one
-// action into Waiting and into Done. wReconciled: a confirmation after the holder's stale commit, which follows
-// a cancel since the holder still holds the task, with no late receipt logged; the other worker's send is
-// still marked, and no other step with the verdict Ok is enabled behind that stale commit.
+// wait and no operation: registerWait leaves a wait for good, requestEffect and mark an operation row, finish
+// the end state Done, and park needs an open wait. wParked and wFinished: the one action into Waiting and into
+// Done. wReconciled: a confirmation after the holder's stale commit, which follows a cancel since the holder
+// still holds the task, with no late receipt logged; no other step with the verdict Ok ends in this state, since
+// each conjunct shuts out one (expire, kill, the other worker's send, a receipt after the cancel).
 val wRenewed = task.state == "Running" and wait == "Absent" and ops.keys() == Set() and hist.fenced != Set()
 val wParked = task.state == "Waiting"
 val wFinished = task.state == "Done"
@@ -537,11 +538,14 @@ run cancelThenLateReceiptTest = init
   .expect(wLateReceipt and verdict == "Ok")
   .expect(stores({ state: "Cancelled", holder: "w1", token: 2, expired: false, ver: 2 }, "Absent", 0, Map(ROW -> { state: "Confirmed", version: 4 }), Set(ROW)))
 run receiptBeforeCancelTest = sending.then(send("w1", "lost")).then(recordReceipt(ROW)).then(cancelTask)
-  .expect(not(hist.late) and rowOf("w1") == { state: "Confirmed", version: 3 } and task.state == "Cancelled")
+  .expect(not(hist.late))
+  .expect(stores({ state: "Cancelled", holder: "w1", token: 2, expired: false, ver: 2 }, "Absent", 0, Map(ROW -> { state: "Confirmed", version: 3 }), Set(ROW)))
 
 // Steps the sheets disable, each tried where its other guards hold: `.fail()` ends a run, so each has its own,
 // named by the step and the guard that stops it. The last two runs read the fence history at a token's first put.
-run requestAtLookupHitTest = init.then(claimRead("w1")).then(claimCommit("w1")).then(requestEffect("w1")).then(expire).then(claimRead("w2")).then(claimCommit("w2")).expect(wOneRowStrict).then(requestEffect("w2").fail())
+run requestAtLookupHitTest = init.then(claimRead("w1")).then(claimCommit("w1")).then(requestEffect("w1")).then(expire).then(claimRead("w2")).then(claimCommit("w2"))
+  .expect(wOneRowStrict)
+  .then(requestEffect("w2").fail())
 run claimCommitNeedsReadTest = init.then(claimRead("w1")).then(claimCommit("w1")).then(claimCommit("w2").fail())
 run settleCommitNeedsReadTest = init.then(claimRead("w1")).then(claimCommit("w1")).then(registerWait("w1", false)).then(settleRead("w1", "Completed")).then(settleCommit("w1")).then(settleCommit("w2").fail())
 run secondKillTest = init.then(kill("w1")).then(kill("w2").fail())
@@ -555,8 +559,8 @@ run earlyRegistrationAndFinishLogFenceTest = init.then(claimRead("w1")).then(cla
 run parkLogsFenceTest = init.then(claimRead("w1")).then(claimCommit("w1")).then(registerWait("w1", false)).then(expire).then(claimRead("w2")).then(claimCommit("w2")).then(park("w2"))
   .expect(hist.fenced == Set((1, 1), (2, 2)))
   .expect(stores({ state: "Waiting", holder: "w2", token: 2, expired: false, ver: 2 }, "Open", 1, Map(), Set()))
-// Thirty-three runs from two starts that `quint test` does not select (held: w1 holds token 1; sending: w1's
-// first send is in flight). Twenty-one try a step that one guard more refuses, where the step's other guards
+// Thirty-three runs, all but two from two starts that `quint test` does not select (held: w1 holds token 1;
+// sending: w1's first send is in flight), and those two from init. Twenty-one try a step that one guard more refuses, where the step's other guards
 // hold: nine by the start bound while the worker's own send is in flight or its read is pending, five by a task
 // that is not Running, and seven by a dead holder, six of them fenced puts whose token still passes the fence
 // and a stale commit whose token a takeover passed.
@@ -596,7 +600,8 @@ run claimReadUnderLiveLeaseTest = held.then(claimRead("w2").fail())
 run killClearsFlightTest = sending.then(kill("w1"))
   .expect(me("w1") == { ...startWorker("w1"), alive: false, held: 1 })
   .expect(stores({ state: "Running", holder: "w1", token: 1, expired: false, ver: 1 }, "Absent", 0, Map(ROW -> { state: "Dispatched", version: 2 }), Set()))
-run killClearsReadTest = init.then(claimRead("w1")).then(kill("w1")).expect(me("w1") == { ...startWorker("w1"), alive: false })
+run killClearsReadTest = init.then(claimRead("w1")).then(kill("w1"))
+  .expect(me("w1") == { ...startWorker("w1"), alive: false })
 run finishRaisesVersionTest = held.then(expire).then(claimRead("w2")).then(finish("w1")).then(claimCommit("w2"))
   .expect(verdict == "ClaimConflict" and me("w2").held == 0)
   .expect(stores({ state: "Done", holder: "w1", token: 1, expired: true, ver: 1 }, "Absent", 0, Map(), Set()))

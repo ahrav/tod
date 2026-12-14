@@ -12,24 +12,25 @@ the ledger rows `model-i2`, `model-i3` and `model-i6`.
 - **Four witnesses** for the four actions whose loss from `step` left every invariant and every directed run as
   it was ("Each check of the model has a witness and a control, and eight more runs pin what no check
   rejected"). Each is a `val` of `module tod_kernel`, false at the start, whose state only its action reaches.
-  `wRenewed`: a fenced put logged on a `Running` task with no wait and no operation; of the six fenced puts,
-  `registerWait` leaves a wait, `requestEffect` and `mark` an operation row, `park` and `finish` another task
-  state, and none of these goes back. `wParked` and `wFinished`: a `Waiting` and a `Done` task, which `park`
+  `wRenewed`: a fenced put logged on a `Running` task with no wait and no operation; of the other five fenced
+  puts, `registerWait` leaves a wait for good, `requestEffect` and `mark` an operation row for good, `finish`
+  the end state `Done`, and `park` needs an open wait. `wParked` and `wFinished`: a `Waiting` and a `Done` task, which `park`
   and `finish` alone put. `wReconciled`: the verdict `Ok` on a `Cancelled` task whose holder holds no token,
   with an idle flight, beside the other worker's send still marked, a `Confirmed` row, no late receipt, both
   workers alive, no expiry and no wait. The holder dropped its token by a stale commit, which needs a token
-  the store no longer holds, so a cancel came after its grant; behind that stale commit no step with the verdict
-  `Ok` is enabled but a confirmation, and `recordReceipt` on a cancelled task logs a late receipt. So
-  `reconcile` is the last step.
+  the store no longer holds, so a cancel came after its grant. Behind that stale commit the steps with the
+  verdict `Ok` that stay enabled are `expire`, `kill`, the other worker's `send` and a confirmation, and each
+  conjunct shuts one out of the last step (no expiry, both alive, the send still marked, and `recordReceipt` on
+  a cancelled task logs a late receipt), so `reconcile` is the last step.
 - **The directed runs of `module main`.** `stores(...)` reads the stored state whole (the task row, the wait and
   its version, the operation rows and the held writes), and each run that puts a row ends with it, so a change
   of a field that the run's other expectations leave unnamed fails the run. Each expectation of a run stands on
   a line of its own. The comments that the last model commit of the model's ticket removed to hold 150 lines
   stand again (why directed run 3, the claim race, is not written; the heading of the nine further refused
   steps and the three read-backs), and the heading of the thirty-three runs from the starts `held` and
-  `sending` names all of them. `receiptBeforeCancelTest` is new: a receipt before the cancel logs no late
-  receipt. `module main` holds 199 lines of its bound of 220 (the lead's ruling for this ticket), and the
-  model with its header 404 of its 500.
+  `sending` names all of them and the two that start from `init`. `receiptBeforeCancelTest` is new: a receipt
+  before the cancel logs no late receipt. `module main` holds 203 lines of its bound of 220 (the lead's ruling
+  for this ticket), and the model with its header 405 of its 500.
 - **The task edge stays.** `taskEdge` is a fixed line of row `model-i6`, and by the lead's answer to this
   ticket's request no ticket changes a row's statement without a panel round. It admits `Running` to `Done` for
   any value of `opened`, where `machines::task` admits that edge only with no open wait since ticket 58. No path
@@ -43,7 +44,7 @@ and Java 21, one `quint verify` at a time, each `quint` command in a new scratch
 it, each `quint verify` inside a new network namespace whose one interface is the loopback, and each with
 `--apalache-version 0.63.0`, so the 0.63.0 server that the same invocation starts gave every translation; no run
 of this ticket goes through `quint compile`. Before is the model of the base, blob `5932c3f47d01` (commit
-`f1716f8c`); after is the model of this entry's commit, blob `c8f189d8c821`.
+`f1716f8c`); after is the model at the head of the pull request that adds this entry, blob `e05fd814d7b2`.
 
 | Check | Before | After |
 |---|---|---|
@@ -56,7 +57,7 @@ of this ticket goes through `quint compile`. Before is the model of the base, bl
 | the sixteen red runs of the ten wrong variants | each `[violation]`, status 1 | each `[violation]`, status 1 |
 
 The distinct-state count 5690695 that the model's lane pins was found on the models of commits `6593a980bc2f`
-and `f1716f8c` and on this entry's commit; the checker's printed depth can differ between runs with several
+and `f1716f8c` and on blob `e05fd814d7b2`; the checker's printed depth can differ between runs with several
 search threads, and the count is the figure to pin. The census and the variant runs of the model's strength step
 translated the model through `quint compile --target tlaplus`; its entry names neither the Apalache version that
 served those translations nor whether those runs stood in a namespace, and they were not repeated here. The
