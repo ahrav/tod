@@ -148,8 +148,9 @@ impl Kernel {
     /// One page of the keys of the rows that `wake_context` holds for `task`: the task's key, then the keys of
     /// its operations, of its waits and of its pending events, each kind in key order. The page holds the keys
     /// behind `after`, at most `limit` of them, and `true` where a key stands behind its last. `after` is `None`
-    /// for the first page and the last key of the page before for each later one; `row_keys` returns `None` for
-    /// an `after` that no page lists, a key of another kind or another task's key. Each page runs the read
+    /// for the first page and the previous page's last key thereafter. `row_keys` treats any operation, wait or
+    /// event key as a cursor and returns the keys that follow it. It returns
+    /// `None` for a key of another kind and for a task key other than `task`. Each page runs the read
     /// check of `wake_context` and follows the version check of the task and its scope chain, which returns
     /// `Contended` on a change. `limit` is at least 1.
     pub(crate) fn row_keys(

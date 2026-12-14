@@ -299,7 +299,7 @@ fn context(kernel: &Kernel, task: TaskId) -> Result<RunReply, Refused> {
     }
 }
 
-/// One page of the keys of the task's rows behind `after`, or `Invalid` for an `after` that no page lists.
+/// `row_keys` treats `after` as an exclusive cursor: the reply starts with the next key.
 fn row_keys(kernel: &Kernel, task: TaskId, after: Option<&Key>) -> Result<RunReply, Refused> {
     match verb(kernel.row_keys(task, after, MAX_ROW_KEYS))? {
         Some((keys, more)) => Ok(RunReply::RowKeys { keys, more }),
