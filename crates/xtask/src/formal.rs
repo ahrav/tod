@@ -14,6 +14,9 @@ use crate::model::{self, Scratch};
 
 const USAGE: &str = "usage: cargo xtask formal [--row <ledger row id> | --record]";
 
+/// What follows the cause of a version line missing from a run's own standard output.
+const RUN_OUTPUT: &str = " from the command's standard output";
+
 /// The project file whose `tools` lines hold the pins, from the root.
 const PROJECT: &str = "verification/project.yaml";
 
@@ -183,25 +186,21 @@ pub fn no_pin(tools: &[&str], pins: &[(&str, &str)]) -> Option<String> {
         .map(|tool| format!("no pin for {tool}"))
 }
 
-/// Rules 3 and 4 over the probe's standard output, `None` where the probe did not start or ended nonzero. Over a
-/// run's own standard output, `run` names that stream in the cause of a missing version line, since only the
-/// worker's setup was measured to print the version lines at a harness run's head.
+/// Rules 3 and 4 over the probe's standard output, `None` where the probe did not start or ended nonzero.
+/// `place` follows the cause of a missing version line: empty for the probe, and the stream's name for a run's
+/// own standard output, since only the worker's setup was measured to print the version lines at a harness
+/// run's head. A tool with no pin reads `no pin for <tool>`, which rule 2 decides first on every lane.
 pub fn probe_cause(
     tools: &[&str],
     pins: &[(&str, &str)],
     probe: Option<&str>,
-    run: bool,
+    place: &str,
 ) -> Option<String> {
     let version_line = |tool: &str| {
         let start = kani::version_line_start(tool)?;
         probe?.lines().find(|line| line.starts_with(start))
     };
     if let Some(tool) = tools.iter().find(|tool| version_line(tool).is_none()) {
-        let place = if run {
-            " from the command's standard output"
-        } else {
-            ""
-        };
         return Some(format!("{tool} absent{place}"));
     }
     tools.iter().find_map(|tool| {
@@ -235,7 +234,7 @@ fn run_lane(lane: &Lane, root: &Path, pins: &[(&str, &str)]) -> (Verdict, Option
     let probe = probe
         .as_ref()
         .map(|run| text(&run.stdout, "probe's standard output"));
-    let rules_3_and_4 = |probe| probe_cause(lane.tools, pins, probe, false);
+    let rules_3_and_4 = |probe| probe_cause(lane.tools, pins, probe, "");
     if let Some(cause) = probe.transpose().map_or_else(Some, rules_3_and_4) {
         return (Verdict::Unrun(cause), None);
     }
@@ -257,7 +256,7 @@ pub fn read(lane: &Lane, pins: &[(&str, &str)], run: &Output) -> Verdict {
         (Ok(out), Ok(err)) => match kani::verdict(covers, run.status.code(), out, err) {
             Verdict::Unrun(cause) => Verdict::Unrun(cause),
             decided => {
-                probe_cause(lane.tools, pins, Some(out), true).map_or(decided, Verdict::Unrun)
+                probe_cause(lane.tools, pins, Some(out), RUN_OUTPUT).map_or(decided, Verdict::Unrun)
             }
         },
         (Err(cause), _) | (_, Err(cause)) => Verdict::Unrun(cause),
@@ -301,7 +300,7 @@ mod tests {
     const PROBE: &str = "Kani Rust Verifier 0.68.0 (cargo plugin)\nCBMC 6.11.0\n";
 
     fn cause(probe: Option<&str>) -> Option<String> {
-        probe_cause(&["kani", "cbmc"], PINS, probe, false)
+        probe_cause(&["kani", "cbmc"], PINS, probe, "")
     }
 
     #[test]
@@ -447,13 +446,13 @@ mod tests {
         );
         assert_eq!(no_pin(&["kani", "cbmc"], PINS), None);
         let only_kani = [("kani", "0.68.0")];
-        let cbmc = probe_cause(&["kani", "cbmc"], &only_kani, Some(PROBE), false);
+        let cbmc = probe_cause(&["kani", "cbmc"], &only_kani, Some(PROBE), "");
         assert_eq!(cbmc, Some("no pin for cbmc".to_string()));
         let run = probe_cause(
             &["kani", "cbmc"],
             PINS,
             Some("Kani Rust Verifier 0.68.0\n"),
-            true,
+            RUN_OUTPUT,
         );
         let absent = "cbmc absent from the command's standard output";
         assert_eq!(run, Some(absent.to_string()));
@@ -567,6 +566,20 @@ mod tests {
         fragments.into_iter().map(row).collect()
     }
 
+    /// A row with a second `kind` line is refused by the reader, whose filters read that line.
+    #[test]
+    #[should_panic(expected = "one kind line")]
+    fn the_ledger_reader_refuses_a_row_with_two_kind_lines() {
+        let ledger = include_str!("../../../verification/ledger.json");
+        let doubled = ledger.replacen(
+            "\n   \"kind\": \"harness\",",
+            "\n   \"kind\": \"harness\",\n   \"kind\": \"model\",",
+            1,
+        );
+        assert_ne!(doubled, ledger);
+        ledger_rows(&doubled);
+    }
+
     /// The text of the ledger row `id`, bounded to that row.
     fn ledger_row<'a>(ledger: &'a str, id: &str) -> Option<&'a str> {
         let rows = ledger_rows(ledger);
@@ -618,17 +631,19 @@ mod tests {
     }
 
     /// Reads `proofs` as text and returns the attribute run and body of the function `harness`, or its
-    /// refusals. The attribute run is the consecutive lines right above the header line `fn <harness>() {`
-    /// that start with `#[`; an attribute above a blank or comment line over the run is unread. The body is a
-    /// textual slice: it ends at the first literal line feed, closing brace, line feed after the header line,
-    /// or at once where the header line is followed directly by a line that is a closing brace (an empty
-    /// body). The helper requires one header, exactly one proof attribute in the run with only lines that
-    /// start `#[kani::unwind(` beside it, and the name once in `proofs`. A configuration on a run line of its
-    /// own is refused; one behind the unwind prefix on the same line is accepted, since the line starts with
-    /// that prefix. Hiding the proof line (in a block comment, or apart from the run) is refused; hiding the
-    /// whole item (inside a block comment, or behind a disabled configuration above a blank or comment line)
-    /// is accepted, and so is a proof in another file in every hiding layout: the runner's rule 8 judges what
-    /// the prover's filter matched at run time.
+    /// refusals. The attribute run is the consecutive lines above the header line `fn <harness>() {` that start
+    /// with `#[`; one blank line between the run and the header is passed over and two end it, so an attribute
+    /// above two blank lines or a comment line over the run is unread. The body is a textual slice: it ends at
+    /// the first literal line feed, closing brace, line feed after the header line, or at once where the header
+    /// line is followed directly by a line that is a closing brace (an empty body). The helper requires one
+    /// header, exactly one proof attribute in the run with only lines that start `#[kani::unwind(` beside it,
+    /// and the name once in `proofs`. A configuration on a run line of its own is refused; one behind the
+    /// unwind prefix on the same line is accepted, since the line starts with that prefix. A proof line moved
+    /// apart from the run, or inside a block comment that closes on a line of its own, is refused; a block
+    /// comment that closes at the end of an unwind line keeps the commented proof line in the run and is
+    /// accepted. Hiding the whole item (inside a block comment, or behind a disabled configuration above a
+    /// blank or comment line) is accepted, and so is a proof in another file in every hiding layout: the
+    /// runner's rule 8 judges what the prover's filter matched at run time.
     fn enrolled_harness<'a>(
         proofs: &'a str,
         harness: &str,
@@ -760,27 +775,87 @@ mod tests {
                 lane.name
             );
         }
-        let identity = ledger_row(ledger, "i2-operation-identity").unwrap();
-        let mut cut = String::new();
-        let mut skipping = false;
-        for line in identity.split_inclusive('\n') {
-            if line.starts_with("   \"statement\": {") || line.starts_with("   \"mutant\": {") {
-                skipping = true;
-            } else if !skipping {
-                cut.push_str(line);
-            }
-            if skipping && (line == "   },\n" || line == "   }\n") {
-                skipping = false;
-            }
-        }
-        assert!(
-            !cut.contains("\"statement\"") && !cut.contains("\"mutant\""),
-            "{cut}"
-        );
-        let lacking = ledger.replacen(identity, &cut, 1);
+        // Each check of the oracle refuses its own change, and the row's text is bounded: a ledger whose
+        // identity row lacks its statement, or its statement and its mutant, fails on that row, where a reader
+        // of the ledger's tail would read the state row's text.
         let kani_i2 = LANES.iter().find(|l| l.name == "kani-i2").unwrap();
-        let cause = harness_text_cause(proofs, &lacking, kani_i2);
-        assert_eq!(cause, Err("i2-operation-identity: no mutant".to_string()));
+        let identity = ledger_row(ledger, "i2-operation-identity").unwrap();
+        let cut = |keys: &[&str]| {
+            let (mut kept, mut skipping) = (String::new(), false);
+            for line in identity.split_inclusive('\n') {
+                if keys
+                    .iter()
+                    .any(|key| line.starts_with(&format!("   \"{key}\": {{")))
+                {
+                    skipping = true;
+                } else if !skipping {
+                    kept.push_str(line);
+                }
+                if skipping && (line == "   },\n" || line == "   }\n") {
+                    skipping = false;
+                }
+            }
+            assert!(
+                keys.iter().all(|key| !kept.contains(&format!("\"{key}\""))),
+                "{kept}"
+            );
+            ledger.replacen(identity, &kept, 1)
+        };
+        for (keys, cause) in [
+            (&["statement"][..], "i2-operation-identity: no statement"),
+            (&["statement", "mutant"], "i2-operation-identity: no mutant"),
+        ] {
+            let lacking = cut(keys);
+            let found = harness_text_cause(proofs, &lacking, kani_i2);
+            assert_eq!(found, Err(cause.to_string()), "{keys:?}");
+        }
+        let header = "\nfn kani_i2_operation_identity() {\n";
+        let (above, body) = proofs.split_once(header).unwrap();
+        let state = ledger_row(ledger, "i2-operation-state").unwrap();
+        let expect = state.split_once("\"mutant\"").unwrap().1;
+        let message = expect
+            .split_once("\"expect\": \"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        let message_line = body
+            .lines()
+            .find(|l| l.contains(&format!("\"{message}\"")))
+            .unwrap();
+        let statement = identity.split_once("\"statement\": {").unwrap().1;
+        let text = statement.split_once("\"text\": \"").unwrap().1;
+        let first = text
+            .split("\\n")
+            .find(|l| !l.contains('"') && !l.trim().is_empty())
+            .unwrap();
+        let harness = "kani_i2_operation_identity";
+        for (changed, cause) in [
+            (
+                body.replacen("kani::cover!(", "kani::cover_none!(", 1),
+                format!("{harness}: the cover count"),
+            ),
+            (
+                format!("    kani::assume(true);\n{body}"),
+                format!("{harness}: the bounds text , unwind 75, 3 assumptions"),
+            ),
+            (
+                body.replacen(message_line, &format!("{message_line}\n{message_line}"), 1),
+                format!("i2-operation-state: the message in {harness}"),
+            ),
+            (
+                body.replacen(first.trim(), &format!("{} // changed", first.trim()), 1),
+                format!("i2-operation-identity: the fixed block in {harness}"),
+            ),
+        ] {
+            let text = format!("{above}{header}{changed}");
+            assert_eq!(
+                harness_text_cause(&text, ledger, kani_i2),
+                Err(cause.clone()),
+                "{cause}"
+            );
+        }
     }
 
     #[test]
@@ -840,6 +915,18 @@ mod tests {
             format!("{proof}\n#[kani::unwind(3)] #[cfg(any())]\nfn h() {{\n    work();\n}}\n");
         let (run, _) = enrolled_harness(&unwound, "h").unwrap();
         assert_eq!(run[1], "#[kani::unwind(3)] #[cfg(any())]");
+        let one_blank = format!("{proof}\n\nfn h() {{\n    work();\n}}\n");
+        assert!(enrolled_harness(&one_blank, "h").is_ok());
+        let none = Some(vec!["h: 0 proof attributes".to_string()]);
+        let two_blanks = format!("{proof}\n\n\nfn h() {{\n    work();\n}}\n");
+        assert_eq!(enrolled_harness(&two_blanks, "h").err(), none);
+        let commented = format!("{proof}\n// note\nfn h() {{\n    work();\n}}\n");
+        assert_eq!(enrolled_harness(&commented, "h").err(), none);
+        // A known limit, stated in the decision entry: a block comment that closes at the end of an unwind
+        // line keeps the commented proof line in the run.
+        let closed_on_unwind =
+            format!("/*\n{proof}\n#[kani::unwind(3)] */\nfn h() {{\n    work();\n}}\n");
+        assert!(enrolled_harness(&closed_on_unwind, "h").is_ok());
     }
 
     #[test]

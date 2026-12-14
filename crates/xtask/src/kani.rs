@@ -469,20 +469,12 @@ mod tests {
     const ROOT: &str = include_str!("../../../Cargo.toml");
     const CORE: &str = include_str!("../../tod-core/Cargo.toml");
 
-    /// The first spelling of a line break inside a literal, or a line whose quotes do not pair: a harness
-    /// message must stand on one line, since the reader matches a failed check's message on one line.
+    /// The first escape that can spell a line break inside a literal (`\n`, `\r`, any `\x` or `\u{` escape, a
+    /// raw string), or a line whose quotes do not pair: a harness message must stand on one line, since the
+    /// reader matches a failed check's message on one line. The harness file holds no `\x` or `\u{` escape, so
+    /// the check refuses each of them whole, with no decoding.
     fn message_break(text: &str) -> Option<String> {
-        let spellings = [
-            "\\n",
-            "\\r",
-            "\\x0a",
-            "\\x0A",
-            "\\x0d",
-            "\\u{a}",
-            "\\u{0a}",
-            "\\u{000a}",
-            "r#\"",
-        ];
+        let spellings = ["\\n", "\\r", "\\x", "\\u{", "r#\""];
         if let Some(spelling) = spellings.iter().find(|s| text.contains(**s)) {
             return Some(format!("the spelling {spelling}"));
         }
@@ -499,17 +491,19 @@ mod tests {
         assert_eq!(message_break(proofs), None);
         let message = "        assert!(ok, \"i3: settled wait refuses every move\");\n";
         assert_eq!(message_break(message), None);
-        for spelling in [
-            "\\n",
-            "\\r",
-            "\\x0a",
-            "\\x0A",
-            "\\x0d",
-            "\\u{a}",
-            "\\u{0a}",
-            "\\u{000a}",
+        for (escape, spelling) in [
+            ("\\n", "\\n"),
+            ("\\r", "\\r"),
+            ("\\x0a", "\\x"),
+            ("\\x0D", "\\x"),
+            ("\\u{a}", "\\u{"),
+            ("\\u{A}", "\\u{"),
+            ("\\u{00a}", "\\u{"),
+            ("\\u{0000a}", "\\u{"),
+            ("\\u{d}", "\\u{"),
+            ("\\u{a_}", "\\u{"),
         ] {
-            let broken = message.replace("refuses ", &format!("refuses{spelling}"));
+            let broken = message.replace("refuses ", &format!("refuses{escape}"));
             assert_eq!(
                 message_break(&broken),
                 Some(format!("the spelling {spelling}")),
@@ -543,6 +537,10 @@ mod tests {
             plain(&dir, project).as_deref(),
             Some("tools:\n  - kani 0.68.0\n")
         );
+        let other = dir.join("other");
+        std::fs::rename(dir.join("verification"), &other).unwrap();
+        symlink(&other, dir.join("verification")).unwrap();
+        assert_eq!(plain(&dir, project), None, "a linked directory on the path");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -881,14 +879,10 @@ mod tests {
             verdict(7, Some(1), &format!("{listed}{unlisted}"), ""),
             fail("\"i3: settled wait refuses every move\"")
         );
-        // Rule 10's exact block on standard error beside a passing standard output, and the exact memory line
-        // there: each decides nothing. On standard output beside a listed failed check at exit 1, the memory
+        // Rule 10's exact block on standard error beside a passing standard output decides nothing, as the
+        // exact memory line there does in the loop above. On standard output beside a listed failed check at exit 1, the memory
         // line is rule 5 and comes before rule 7.
         assert_eq!(verdict(7, Some(0), PASS, UNREACHABLE), Verdict::Pass);
-        assert_eq!(
-            verdict(7, Some(0), PASS, &format!("{marker}\n")),
-            Verdict::Pass
-        );
         let killed_beside_listed = format!("{marker}\n{FAILED_CHECK}");
         let memory = unrun("CBMC appears to have run out of memory");
         assert_eq!(verdict(7, Some(1), &killed_beside_listed, ""), memory);

@@ -19,7 +19,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const STAND_IN: &str = "#!/bin/sh\n\
@@ -510,18 +510,18 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
         let full = fs::OpenOptions::new().write(true).open("/dev/full");
+        assert!(
+            full.is_ok() || !cfg!(target_os = "linux"),
+            "/dev/full opens on Linux"
+        );
         if let Ok(full) = full {
             let output = command().stderr(full).output().unwrap();
             assert_eq!(output.status.code(), Some(2), "{args:?}");
             assert!(output.stdout.is_empty(), "{args:?}");
         }
-        let mut child = command()
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        drop(child.stderr.take());
-        let output = child.wait_with_output().unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = command().stderr(writer).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
     }
