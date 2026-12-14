@@ -11,7 +11,7 @@ mod conformance {
         use rusqlite::Connection;
         use tod_core::ports::record_store::{
             CommitError, Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
-            conformance, conformance_indexed,
+            conformance, conformance_indexed, conformance_max_version,
         };
         use tod_core::records::{
             Alias, CompartmentId, FencingToken, Key, ScopeId, Serves, Subject, SubjectId,
@@ -26,7 +26,7 @@ mod conformance {
         /// The extended code of a commit that the engine's commit hook refused.
         const COMMIT_HOOK: i32 = 531;
 
-        /// A new case directory that holds the store directory `store`. commentlint: allow(JUDGE)
+        /// A new case directory that holds the store directory `store`.
         fn fresh(name: &str) -> Scratch {
             let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), name);
             case.store("store");
@@ -66,7 +66,23 @@ mod conformance {
             store
         }
 
-        fn suites(dir: &Path, clock: &HostClock, runs: [u64; 2]) {
+        fn plant(dir: &Path, key: &Key, version: u64) {
+            let connection = Connection::open(dir.join(FILE_NAME)).expect("open the store");
+            let version = i64::try_from(version).expect("the signed column holds the version");
+            let row = rusqlite::params![version, key.kind().code(), key.to_bytes()];
+            let changed = connection
+                .execute(
+                    "UPDATE record SET version = ?1 WHERE kind = ?2 AND key = ?3",
+                    row,
+                )
+                .expect("set the version");
+            assert_eq!(
+                changed, 1,
+                "the fixture route finds the row the suite stored"
+            );
+        }
+
+        fn suites(dir: &Path, clock: &HostClock, runs: [u64; 3]) {
             let store = SqliteStore::open(dir, Arc::clone(clock)).expect("open the store");
             let other = SqliteStore::open(dir, Arc::clone(clock)).expect("a second handle");
             conformance(&store, &other, runs[0]);
@@ -74,18 +90,17 @@ mod conformance {
             let behind = SqliteStore::open(dir, fixed(1)).expect("a handle with a clock behind");
             let stopped = quarantined(dir, fixed(1));
             conformance_indexed(&store, &behind, &stopped, runs[1]);
+            conformance_max_version(&store, &|key, version| plant(dir, key, version), runs[2]);
         }
 
-        /// Both suites run on a fresh store and again after all handles close and new handles reopen the same
-        /// file.
         #[test]
         fn sqlite() {
             let case = fresh("conformance-sqlite");
             let dir = case.path().join("store");
             let clock = stepped(1_700_000_000_000);
             drop(SqliteStore::create(&dir, Arc::clone(&clock)).expect("create the store"));
-            suites(&dir, &clock, [1, 2]);
-            suites(&dir, &clock, [3, 4]);
+            suites(&dir, &clock, [1, 2, 5]);
+            suites(&dir, &clock, [3, 4, 6]);
             case.remove();
         }
 

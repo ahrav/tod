@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
-    Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
-    Versioned,
+    CommitError, Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore, TRANSACTION_BOUND,
+    Transaction, Versioned,
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
@@ -122,16 +122,26 @@ fn stored<T>(read: Result<T, tod_core::port_error::PortError>) -> T {
 }
 
 impl World {
+    /// Builds a world from a known-valid scenario fixture. For caller-supplied fixtures use [`Self::try_new`].
+    ///
     /// # Panics
     ///
-    /// Where `start` lies outside the time range of an id, and where the fixture lists a source twice.
+    /// Panics if `start` is outside the id time range or the store refuses a fixture record, as it does where
+    /// the fixture lists a source twice.
     pub fn new(seed: u64, start: Timestamp, fixture: Fixture) -> Self {
+        Self::try_new(seed, start, fixture)
+            .expect("a fresh store takes the fixture's records, each source named once")
+    }
+
+    /// Builds a private world, returning it only after all fixture records have been committed.
+    /// Returns [`CommitError::Invalid`] if `start` falls outside the `ScopeId` time range.
+    pub fn try_new(seed: u64, start: Timestamp, fixture: Fixture) -> Result<Self, CommitError> {
         let host = InMemoryPorts::new(seed).worker();
         host.record_store().set(start);
         let entropy = host.ports().entropy;
-        let scope = || checked(ScopeId::mint(start, entropy.next_u128()));
-        let root = scope();
-        let scopes: Vec<ScopeId> = fixture.sources.iter().map(|_| scope()).collect();
+        let scope = || ScopeId::mint(start, entropy.next_u128());
+        let root = scope().ok_or(CommitError::Invalid)?;
+        let scopes: Vec<ScopeId> = fixture.sources.iter().map(|_| checked(scope())).collect();
         let compartments = scopes.iter().copied().chain([root]).map(CompartmentId::of);
         let authority = compartments.fold(Authority::empty(), Authority::with_read);
         let publish = fixture.destinations.iter().cloned();
@@ -159,8 +169,7 @@ impl World {
         for chunk in records.chunks(TRANSACTION_BOUND) {
             let puts = chunk.iter().cloned();
             let setup = puts.fold(Transaction::new(), |t, r| t.put(r, Expect::Absent));
-            let committed = host.record_store().commit(setup);
-            committed.expect("a fresh store takes the fixture's records, each source named once");
+            host.record_store().commit(setup)?;
         }
         let names = Names {
             sources: fixture
@@ -171,7 +180,7 @@ impl World {
                 .collect(),
             destinations: fixture.destinations.iter().cloned().collect(),
         };
-        Self {
+        Ok(Self {
             #[cfg(test)]
             snapshot_builds: None,
             host,
@@ -180,7 +189,7 @@ impl World {
             pushes: Mutex::new(BTreeMap::new()),
             seats: Mutex::new(BTreeMap::new()),
             names: Arc::new(Mutex::new(names)),
-        }
+        })
     }
 
     /// The unwrapped host handle, for the observer's reads and a test's setup. Arrivals go through `push`, which
@@ -291,7 +300,8 @@ impl World {
             Some(Record::SourceCursor(cursor)) => cursor.position,
             _ => Position::START,
         };
-        self.pushed_on(source) > length(position) || self.host.intake().acked(source) < position
+        let pushed = u64::try_from(self.pushed_on(source)).expect("a count of pushes fits in u64");
+        pushed > position.get() || self.host.intake().acked(source) < position
     }
 
     /// # Panics
@@ -747,6 +757,36 @@ mod tests {
     }
 
     #[test]
+    fn fixture_admission_checks_the_complete_scope_body() {
+        let at = Timestamp::from_millis(0);
+        let destinations = (0..4064)
+            .map(|i| DestinationId::new(&format!("{i:0256}")).unwrap())
+            .collect();
+        let mut fixture = super::Fixture {
+            destinations,
+            sources: vec![],
+            subjects: 0,
+        };
+        assert!(matches!(
+            World::try_new(5, Timestamp::from_millis(1 << 48), fixture.clone()),
+            Err(super::CommitError::Invalid)
+        ));
+        // With the other 4,063 destinations at 256 bytes, 210 bytes fills the root body exactly.
+        fixture.destinations[0] = DestinationId::new(&"x".repeat(210)).unwrap();
+        assert!(World::try_new(5, at, fixture.clone()).is_ok());
+        for len in [211, 246] {
+            fixture.destinations[0] = DestinationId::new(&"x".repeat(len)).unwrap();
+            assert!(
+                matches!(
+                    World::try_new(5, at, fixture.clone()),
+                    Err(super::CommitError::Invalid)
+                ),
+                "destination length {len}"
+            );
+        }
+    }
+
+    #[test]
     fn a_fixture_past_the_transaction_bound_is_written_whole() {
         let mut large = fixture();
         large.subjects = TRANSACTION_BOUND;
@@ -928,6 +968,42 @@ mod tests {
             }
         }
         assert_eq!(declared.sources().len(), 2);
+    }
+
+    #[test]
+    fn a_stored_position_past_u32_max_needs_a_pump_only_with_a_stored_failure() {
+        use tod_core::port_error::{PortError, PortErrorKind};
+        use tod_core::records::IntakeFailure;
+        let world = World::new(5, START, fixture());
+        for key in ["k1", "k2", "k3"] {
+            world.push(0, arrival(key));
+        }
+        let store = world.host().record_store();
+        let key = Key::SourceCursor(source(0));
+        let row = store.get(&key).expect("a read").expect("the cursor");
+        let Record::SourceCursor(mut cursor) = row.record().clone() else {
+            panic!("a cursor under the cursor's key");
+        };
+        let far = Position::new(u64::from(u32::MAX) + 7).expect("a position");
+        cursor.position = far;
+        let held = Record::SourceCursor(cursor.clone());
+        let put = Transaction::new().put(held, Expect::Version(row.version()));
+        store.commit(put).expect("the store takes the cursor");
+        let acked = world.host().intake().ack(&source(0), far);
+        acked.expect("the source takes the acknowledgement");
+        assert!(
+            !world.needs_pump(&source(0)),
+            "three pushes against a stored position of u32::MAX + 7, acknowledged at that position"
+        );
+        let error = PortError::new(PortErrorKind::Unavailable, "a failed read");
+        cursor.last_failure = Some(IntakeFailure::new(START, error));
+        let failed = Record::SourceCursor(cursor);
+        let put = Transaction::new().put(failed, Expect::Version(row.version() + 1));
+        store.commit(put).expect("the store takes the cursor");
+        assert!(
+            world.needs_pump(&source(0)),
+            "the same cursor with a stored failure"
+        );
     }
 
     /// The stray destination's log holds the send of the dropped request and the landed write, whose operation
