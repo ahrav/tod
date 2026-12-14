@@ -117,19 +117,13 @@ pub fn check() -> Result<(), Refusal> {
 #[cfg(target_os = "linux")]
 pub fn inherited() -> Result<Vec<u32>, Refusal> {
     let mask = CLOSE_ON_EXEC.ok_or(Refusal::Unreadable)?;
-    let entries = std::fs::read_dir("/proc/self/fd").map_err(|_| Refusal::Unreadable)?;
-    let mut fds = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|_| Refusal::Unreadable)?;
-        let name = entry.file_name();
-        let fd = name.to_str().and_then(|name| name.parse::<u32>().ok());
-        fds.push(fd.ok_or(Refusal::Unreadable)?);
-    }
-    fds.sort_unstable();
+    let entries = std::fs::read_dir("/proc/thread-self/fd").map_err(|_| Refusal::Unreadable)?;
+    let names = entries.map(|entry| entry.map(|entry| entry.file_name()));
+    let fds = listed_fds(names)?;
     let mut open = Vec::new();
     for fd in fds.into_iter().filter(|fd| *fd > 2) {
-        let info = head(&format!("/proc/self/fdinfo/{fd}"));
-        let listed = || std::fs::symlink_metadata(format!("/proc/self/fd/{fd}")).map(|_| ());
+        let info = head(&format!("/proc/thread-self/fdinfo/{fd}"));
+        let listed = || std::fs::symlink_metadata(format!("/proc/thread-self/fd/{fd}")).map(|_| ());
         if judged(info, listed, mask)? == Some(true) {
             open.push(fd);
         }
@@ -169,15 +163,33 @@ fn judged(
         }
         Err(_) => return Err(Refusal::Unreadable),
     };
-    let text = std::str::from_utf8(&info).map_err(|_| Refusal::Unreadable)?;
     // A line cut at the head's end holds no whole value, so only complete lines count.
-    let flags = text
-        .split_inclusive('\n')
-        .filter(|line| line.ends_with('\n'))
-        .find_map(|line| line.strip_prefix("flags:"))
+    let flags = info
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter(|line| line.ends_with(b"\n"))
+        .find_map(|line| line.strip_prefix(b"flags:"))
+        .and_then(|flags| std::str::from_utf8(flags).ok())
         .and_then(|flags| u32::from_str_radix(flags.trim(), 8).ok())
         .ok_or(Refusal::Unreadable)?;
     Ok(Some(flags & mask == 0))
+}
+
+/// The listed descriptor numbers in ascending order.
+#[cfg(target_os = "linux")]
+fn listed_fds(
+    names: impl Iterator<Item = std::io::Result<std::ffi::OsString>>,
+) -> Result<Vec<u32>, Refusal> {
+    let mut fds = Vec::new();
+    for name in names {
+        let name = name.map_err(|_| Refusal::Unreadable)?;
+        let fd = name.to_str().and_then(|name| name.parse::<u32>().ok());
+        fds.push(fd.ok_or(Refusal::Unreadable)?);
+    }
+    if fds.is_empty() {
+        return Err(Refusal::Unreadable);
+    }
+    fds.sort_unstable();
+    Ok(fds)
 }
 
 /// A target without the Linux process filesystem has no table that `inherited` reads.
@@ -194,7 +206,7 @@ pub const fn inherited() -> Result<Vec<u32>, Refusal> {
 mod tests {
     use std::io::{Error, ErrorKind};
 
-    use super::{Refusal, judged};
+    use super::{Refusal, judged, listed_fds};
 
     const MASK: u32 = 0o2_000_000;
 
@@ -217,6 +229,22 @@ mod tests {
         assert_eq!(judged(missing(), || Ok(()), MASK), Err(Refusal::Unreadable));
         let denied = || Err(Error::from(ErrorKind::PermissionDenied));
         assert_eq!(judged(missing(), denied, MASK), Err(Refusal::Unreadable));
+    }
+
+    #[test]
+    fn a_listing_reads_in_order_and_an_empty_one_refuses() {
+        let names = ["7", "0", "12"].map(|name| Ok(name.into()));
+        assert_eq!(listed_fds(names.into_iter()), Ok(vec![0, 7, 12]));
+        assert_eq!(listed_fds(std::iter::empty()), Err(Refusal::Unreadable));
+        let odd = [Ok("fd".into())];
+        assert_eq!(listed_fds(odd.into_iter()), Err(Refusal::Unreadable));
+    }
+
+    #[test]
+    fn a_tail_that_is_not_text_leaves_the_flags_line_to_judge() {
+        let mut set = b"pos:\t0\nflags:\t02100002\n".to_vec();
+        set.extend([0xff, 0xfe, b'\n', 0xe2, 0x82]);
+        assert_eq!(judged(Ok(set), gone, MASK), Ok(Some(false)));
     }
 
     #[test]

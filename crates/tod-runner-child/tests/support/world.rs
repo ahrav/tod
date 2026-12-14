@@ -1012,7 +1012,10 @@ impl Bare {
                 StepEnd::Continue => panic!("a wake of the bare driver ended without its step"),
             }
         }
-        panic!("the bare driver's {bound} rounds end with a task not done");
+        assert!(
+            self.world.all_done(),
+            "the bare driver's {bound} rounds end with a task not done"
+        );
     }
 
     /// Stores each pushed arrival's event, binds it and settles the wait its correlation id names.

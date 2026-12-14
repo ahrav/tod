@@ -66,8 +66,12 @@ impl Kernel {
                 return Ok(history);
             }
             history.parts.push(EvidenceRef::Trace(input));
-            // Each output write requires its successor input to be absent. An input at this position therefore
-            // makes earlier output guards redundant.
+            // An output write requires its successor input to be absent.
+            if let Some(&previous) = history.absent.first()
+                && self.run_entry(previous, task, run, TraceLabel::Output)?
+            {
+                return Err(KernelError::Contended);
+            }
             history.absent.clear();
             let output = run_entry_id(run, TraceLabel::Output, position);
             if self.run_entry(output, task, run, TraceLabel::Output)? {
@@ -90,7 +94,7 @@ impl Kernel {
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
         let mut charged = NOTHING;
-        self.turn(lease, run, policy, append, limit, &mut charged)
+        self.turn(lease, run, policy, append, Some(limit), &mut charged)
     }
 
     pub(crate) fn charged_model_call(
@@ -99,7 +103,7 @@ impl Kernel {
         run: RunId,
         policy: &ModelPolicy,
         append: &[u8],
-        limit: Cost,
+        limit: Option<Cost>,
     ) -> (Result<ModelOutcome, KernelError>, Cost) {
         let mut charged = NOTHING;
         let outcome = self.turn(lease, run, policy, append, limit, &mut charged);
@@ -112,11 +116,12 @@ impl Kernel {
         run: RunId,
         policy: &ModelPolicy,
         append: &[u8],
-        limit: Cost,
+        limit: Option<Cost>,
         charged: &mut Cost,
     ) -> Result<ModelOutcome, KernelError> {
         let (task, _) = self.running(lease)?;
-        let chain = self.scope_chain(task.scope, &mut Vec::new())?;
+        let mut chain_rows = Vec::new();
+        let chain = self.scope_chain(task.scope, &mut chain_rows)?;
         if !chain.is_some_and(|chain| chain_reads(&chain, task.compartment)) {
             return Err(KernelError::Denied(DenialKind::Read));
         }
@@ -139,7 +144,7 @@ impl Kernel {
         let len = grown(len, append.len())?;
         let model = &self.ports.model_access;
         let hold = model.quote(&policy.model, len, policy.max_output);
-        if hold > limit {
+        if limit.is_none_or(|limit| hold > limit) {
             return Ok(ModelOutcome::OverLimit);
         }
         let hash = hasher.finish();
@@ -155,6 +160,7 @@ impl Kernel {
             correlation,
             scope,
             hold,
+            chain: &chain_rows,
         };
         match turn.send(history, append, len, hash) {
             Ok(sent) => turn.settle(sent, charged),
@@ -177,6 +183,7 @@ struct Turn<'a> {
     correlation: CorrelationId,
     scope: ScopeId,
     hold: Cost,
+    chain: &'a [(Key, Option<u64>)],
 }
 
 impl Turn<'_> {
@@ -221,7 +228,7 @@ impl Turn<'_> {
         let quoted = prompt.bytes().len() as u64 == len
             && prompt.breakpoint_offsets() == [cut, len]
             && ContentHash::of(prompt.bytes()) == hash;
-        if !quoted {
+        if !quoted || !kernel.unchanged(self.chain)? {
             return Err(KernelError::Contended);
         }
         let sent = ModelRequest {

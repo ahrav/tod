@@ -150,10 +150,7 @@ impl Rule {
             let limit = Cost::from_billionths(u64::MAX);
             return Ok(kernel.model_call(lease, self.run_id, model, bytes, limit));
         }
-        if budget.billionths() == 0 {
-            return Ok(Ok(ModelOutcome::OverLimit));
-        }
-        let limit = rest(*budget, self.charged);
+        let limit = (budget.billionths() > 0).then(|| rest(*budget, self.charged));
         let (outcome, charge) = kernel.charged_model_call(lease, self.run_id, model, bytes, limit);
         if !matches!(outcome, Ok(ModelOutcome::OverLimit)) {
             self.charged = sum(self.charged, charge);

@@ -26,11 +26,11 @@ fn role() {
     std::process::exit(code);
 }
 
-/// Starts the role under `sh -c "exec <binary> <opens> --exact role"`, with `opens` the shell's redirections.
-fn started(opens: &str) -> i32 {
+/// Starts the role under `<shell> -c "exec <binary> <opens> --exact role"`, with `opens` the shell's redirections.
+fn started(shell: &str, opens: &str) -> i32 {
     let exe = std::env::current_exe().expect("the test binary's path");
     let line = format!("exec \"$0\" --exact role {opens}");
-    let status = Command::new("/bin/sh")
+    let status = Command::new(shell)
         .args(["-c", &line])
         .arg(exe)
         .env(ROLE, "start")
@@ -42,18 +42,23 @@ fn started(opens: &str) -> i32 {
 #[test]
 fn a_descriptor_open_across_exec_refuses_the_runner() {
     let held = descriptors::inherited().expect("the descriptor table reads");
+    let shell = if held.iter().all(|fd| *fd <= 9) {
+        "/bin/sh"
+    } else {
+        "/bin/bash"
+    };
     let closing = |fds: &mut dyn Iterator<Item = &u32>| -> String {
         fds.map(|fd| format!(" {fd}<&-")).collect()
     };
     let others = closing(&mut held.iter().filter(|fd| **fd != 7));
     assert_eq!(
-        started(&format!("7</dev/null{others}")),
+        started(shell, &format!("7</dev/null{others}")),
         7,
-        "the routine refuses descriptor 7"
+        "the routine refuses descriptor 7, the harness holding {held:?}"
     );
     assert_eq!(
-        started(&closing(&mut held.iter())),
+        started(shell, &closing(&mut held.iter())),
         0,
-        "with no such descriptor the routine builds the runner"
+        "with no such descriptor the routine builds the runner, the harness holding {held:?}"
     );
 }

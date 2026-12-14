@@ -1,6 +1,8 @@
 //! The wired acceptance cases step the kernel's worker over `ChildRunner`, whose peer is this test binary
 //! started again under a role. Each case reads `TOD_SEED` and draws its whole workload from it.
 
+#![cfg(target_os = "linux")]
+
 #[path = "support/peer.rs"]
 mod peer;
 #[path = "support/world.rs"]
@@ -108,11 +110,13 @@ mod acceptance {
                                 wired.world.deliver();
                             }
                             EndCause::Finished => wired.world.mark_done(),
-                            EndCause::PeerGone | EndCause::AnswerFailed => {
+                            EndCause::PeerGone | EndCause::AnswerFailed
+                                if arm.as_ref().is_some_and(|(run, _)| *run == started) =>
+                            {
                                 let task = wired.current.expect("a claimed task");
                                 wired.world.expire(task);
                             }
-                            other => panic!("a run of the sweep ended {other:?}"),
+                            other => panic!("run {started} of the sweep ended {other:?}"),
                         }
                     }
                     PassKind::Idle | PassKind::Quiet => {}
