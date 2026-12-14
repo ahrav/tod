@@ -93,6 +93,8 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
     );
     let next = reopened(&next_dir, next, NOW + 2);
     assert_eq!(next.last(&name), Ok(first), "the position after a reopen");
+    let caller = (stored_rows(&next_dir), stored_base(&next_dir));
+    let caller_bytes = stored_bytes(&next_dir);
     let taken = next.replacement(&dir, Timestamp::from_millis(NOW + 4));
     assert_eq!(
         taken.err(),
@@ -104,6 +106,12 @@ fn a_replacement_less_than_two_milliseconds_later_is_refused_and_makes_no_path()
     assert!(
         stored_bytes(&dir) == bytes,
         "the old spool's file and log keep their bytes"
+    );
+    let called = (stored_rows(&next_dir), stored_base(&next_dir));
+    assert_eq!(called, caller, "the calling spool's rows and base stand");
+    assert!(
+        stored_bytes(&next_dir) == caller_bytes,
+        "the calling spool's file and log keep their bytes"
     );
     let kept = old.read(&name, at(BASE), 4).expect("read the old spool");
     assert_eq!(kept.arrivals(), [arrival("a")], "the old delivery stands");
