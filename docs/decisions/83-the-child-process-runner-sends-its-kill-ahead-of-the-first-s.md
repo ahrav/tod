@@ -124,7 +124,11 @@ pieces: a wait status built with `ExitStatusExt::from_raw` for a stop (`0x137f`,
 (`0xffff`) classifies as stopped, and an exit code or a terminating signal as collected; and a stop status
 given to the reaper's entry of a killed child takes the entry out and leaves the final result, which a later
 `poll` and `stop` read. No case drives a stop status out of a real wait, since the kernel of the
-measurement gave none behind a kill and the wait now runs behind a read of the exit or behind the kill.
+measurement gave none behind a kill and the wait now runs behind a read of the exit or behind the kill. Behind a
+kill that the system refuses and a read that fails, the collecting wait runs in its place, where a traced child's
+stop reads as running; the status case
+`the_collecting_wait_takes_a_traced_stop_and_leaves_the_process_signalable` takes such a stop out of that wait
+over a real child.
 
 The cases of a stop from the wait and of the refused kill. Eight unit cases hold them. A stop status given to an
 end attempt inside its grace, through a `cfg(test)` flag of the status read that first collects the exited

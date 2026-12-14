@@ -102,7 +102,9 @@ repository, the runs were made once on one host and one kernel, and no case of t
 What left. `exited`, `departed` and the gate on `/proc/self` left `src/child.rs` with their two unit cases, and
 so did the result of a stop ahead of the kill: `Outcome::StoppedAhead`, its detail "a stop of the child was read
 ahead of the kill", and the reaper's choice between two results. A stop status can no longer be read ahead of a
-kill, since ahead of a kill the wait runs only behind a read of an exit. Two unit cases held that result and now
+kill, since ahead of a kill the wait runs only behind a read of an exit. Behind a kill that the system refuses and
+a read that fails, the collecting wait runs in its place: a stop it takes reads as running and leaves std's `Child`
+with no status, so a later kill still signals the child. Two unit cases held that result and now
 hold what the code does: a stop status given to an end attempt inside its grace, through the `cfg(test)` flag of
 the status read, and a stop status given to a reaper's entry that still owes its kill each leave the one final
 result of a stop, "the killed child reported a stop: it is dead or dying, and its process entry stays until the
