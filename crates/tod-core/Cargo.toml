@@ -11,6 +11,10 @@ layer = "core"
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
+[features]
+# `fixtures` compiles `InMemoryRecordStore::set_version`, which sets a row's version outside a commit.
+fixtures = []
+
 [dependencies]
 blake3 = { version = "1.8", default-features = false }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
@@ -18,4 +22,6 @@ serde = { version = "1.0", default-features = false, features = ["derive", "allo
 
 [dev-dependencies]
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+# The self-dependency exposes `InMemoryRecordStore::set_version` to `tod-core` tests.
+tod-core = { path = ".", features = ["fixtures"] }
 tod-kernel = { path = "../tod-kernel" }

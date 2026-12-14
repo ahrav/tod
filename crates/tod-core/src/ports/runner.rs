@@ -62,9 +62,13 @@ pub trait Runner: Send + Sync {
     /// `Submitted` for the repeat rule. One id is one run, and the run reports its end through `poll`.
     fn submit(&self, correlation: CorrelationId, task: TaskId) -> Result<Submitted, PortError>;
 
-    /// `poll` returns at once: `Idle` while the run lives and the peer has asked nothing new, `Asked` with the
-    /// outstanding request, or `Ended` with the first cause. Its errors carry the kinds `Unavailable` and
-    /// `Refused` alone.
+    /// `poll` never waits for a request: `Idle` while the run lives and the peer has asked nothing new, `Asked`
+    /// with the outstanding request, or `Ended` with the first cause. An adapter whose run holds a process ends it
+    /// inside the poll that first observes the end, and a poll beside another call's end returns with that end. A
+    /// call that ends a process-backed run returns within one bound that the adapter states (10,000 ms for the
+    /// child-process runner) and answers `Unavailable` where the reap has not finished by then; the adapter
+    /// finishes the reap, and a later call reads the end. Its errors carry the kinds `Unavailable` and `Refused`
+    /// alone.
     fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError>;
 
     /// `answer` delivers `reply` to the peer once for the outstanding request `seq` and returns `Ok`. While the
@@ -79,7 +83,12 @@ pub trait Runner: Send + Sync {
     /// If `run` holds accepted work when `stop` is called, every later successful poll of `run` returns `Idle`
     /// or `Ended`, whatever that `stop` call returns.
     /// After `stop` returns `Ok`, a successful poll of that run returns `Ended` with the run's first cause.
-    /// On an ended run `stop` returns `Ok`, and the first cause stays.
+    /// On an ended run `stop` keeps the first cause and returns `Ok` once any required cleanup is complete.
+    /// For a process-backed run, `stop` returns with an end already at work and within the adapter's bound for a
+    /// call that ends the run: where the killed process outlasts that bound, `stop` returns `Unavailable`, the
+    /// adapter reaps the process with no second kill, and a later call reads the end. If the system refuses the
+    /// kill, `stop` returns `Unavailable` and the process stays with the run; a later call sends the kill with no
+    /// new grace, inside the adapter's bound for the kill and the reap.
     /// For an id with no accepted work, `stop` returns an error of kind `Refused` and the id stays free.
     fn stop(&self, run: CorrelationId) -> Result<(), PortError>;
 }
@@ -429,7 +438,8 @@ impl Runner for InMemoryRunner {
 /// submits only under correlation ids it mints from `run`, so a caller over a shared runner passes a fresh `run`
 /// for each call. The rules hold within one adapter value, so a caller checks their reach by passing the same
 /// `run` to a second value, where every first submission answers `New`. The suite stops none of the five runs it
-/// accepts; they stand until the caller stops them or drops the adapter value.
+/// accepts, and each id stays accepted for the adapter value's life. A run ends when its peer exits or the
+/// caller calls `stop`.
 /// The five ids are `CorrelationId::mint(Timestamp::from_millis(millis), (u128::from(run) << 16) | draw)`:
 /// the draws 1, 3, 2 and 0 at 0 ms and the draw 1 at 1 ms.
 pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
@@ -456,25 +466,27 @@ pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
 /// `Duplicate` and a repeat of answer 1 is `Ok`, each leaving request 2 outstanding and equal; after the last
 /// reply the run ends as `Exited` for good, refuses answers, takes `stop` and answers a repeated `submit` with
 /// `Duplicate`.
+/// The `Echo` run's requests 2 and 3 show that its own peer received replies 1 and 2 meanwhile.
+/// After the `Echo` run ends as `Exited`, a poll of the first `AskThenHang` run returns request 1 again.
 /// An `AskThenHang` run polls `Idle` after its answer and `Ended(Stopped)` after `stop`.
 /// The first `AskThenHang` run and the `Echo` run both have request 1 outstanding when the `Echo` run receives
 /// reply 1.
-/// The `Echo` run's requests 2 and 3 show that its own peer received replies 1 and 2 meanwhile.
-/// After the `Echo` run ends as `Exited`, a poll of the first `AskThenHang` run returns request 1 again.
-/// The second `AskThenHang` run starts after the first run receives its answer.
-/// The first run polls `Idle` after the second run's fresh `submit`, while the second run has request 1 outstanding.
-/// The second run keeps request 1 outstanding while the first run polls `Idle`, stops, rejects another `answer`
-/// for request 1, and remains `Stopped` after a second `stop`.
+/// Submitting the second `AskThenHang` run keeps the answered first `AskThenHang` run `Idle` while the second
+/// has request 1 outstanding.
+/// The second `AskThenHang` run keeps request 1 outstanding while the first `AskThenHang` run polls `Idle`, stops,
+/// rejects another `answer` for request 1, and remains `Stopped` after a second `stop`.
 ///
-/// While the fourth id is free, `poll`, `answer` and `stop` under it each return `Refused`, and each call
-/// leaves request 1 outstanding on the second run. A `submit` under the fourth id then answers `New`, and its
-/// run hands over request 1 while the second run has its own request 1 outstanding. The answer to the fourth
-/// run leaves the second run's request outstanding, and the fourth run polls `Idle`. The second run, stopped
-/// with request 1 outstanding, refuses its answer, and a repeated `submit` of a stopped run answers `Duplicate`
-/// and keeps `Stopped`. The fourth run polls `Ended(Stopped)` after its `stop`. On a normal return every run
-/// the suite accepted has ended.
-/// The `stop` of the asking second run and the two repeated submits leave the fourth run live and idle until its
-/// own `stop`.
+/// While the fourth id is free, `poll`, `answer` and `stop` under it each return `Refused` and leave request 1
+/// outstanding on the second `AskThenHang` run. A `submit` under the fourth id then answers `New`; the run under
+/// the fourth id and the second `AskThenHang` run then both have request 1 outstanding, and an answer to the
+/// newer run leaves the older run's request outstanding. Consecutive `Idle` polls under the fourth id preserve
+/// request 1 on the second `AskThenHang` run. Repeated submits of an asking run and of an exited run answer
+/// `Duplicate` and leave the polls of both the repeated run and the idle run as they were; these polls read
+/// reported states, so an asking run restarted to the same request 1 polls as it was. The second `AskThenHang` run,
+/// stopped with request 1 outstanding, refuses its answer, and a repeated `submit` of a stopped run answers
+/// `Duplicate` and keeps `Stopped`. On a normal return every run the suite accepted has ended.
+/// The `stop` of the asking second `AskThenHang` run and the two repeated submits leave the run under the fourth
+/// id live and idle until its own `stop`.
 pub fn conformance_polls(
     runner: &dyn Runner,
     arm: &dyn Fn(SuiteScript),
@@ -520,7 +532,7 @@ pub fn conformance_polls(
         );
     }
 
-    // `hang` has request 1 outstanding at every answer to `echo`.
+    // `hang` has request 1 outstanding at each of the three accepted answers to `echo`.
     start(SuiteScript::AskThenHang, hang);
     assert_eq!(wait_for(hang), first, "the first request is number 1");
 
@@ -615,7 +627,7 @@ pub fn conformance_polls(
     );
     assert_eq!(
         runner.poll(echo),
-        Ok(exited),
+        Ok(exited.clone()),
         "the repeat restarts nothing and the first cause stays"
     );
     assert_eq!(
@@ -725,6 +737,38 @@ pub fn conformance_polls(
         Ok(RunPoll::Idle),
         "after its accepted answer the run polls Idle"
     );
+    assert_eq!(
+        runner.poll(fresh),
+        Ok(RunPoll::Idle),
+        "a second poll of an idle run beside an older asking run stays Idle"
+    );
+    assert_eq!(
+        runner.poll(stopped),
+        Ok(first.clone()),
+        "an Idle poll of a newer run leaves this run's request outstanding"
+    );
+    // A repeated `submit` of a live or an ended run leaves the polls of that run and of an idle live run as they
+    // were.
+    for (run, state, kind) in [
+        (stopped, first.clone(), "an asking"),
+        (echo, exited, "an exited"),
+    ] {
+        assert_eq!(
+            runner.submit(run, task),
+            Ok(Submitted::Duplicate),
+            "a repeated submit of {kind} run is Duplicate"
+        );
+        assert_eq!(
+            runner.poll(fresh),
+            Ok(RunPoll::Idle),
+            "a repeated submit of {kind} run leaves an idle live run Idle"
+        );
+        assert_eq!(
+            runner.poll(run),
+            Ok(state),
+            "a repeated submit of {kind} run beside an idle run leaves the repeated run's poll as it was"
+        );
+    }
 
     // Step 5 (continued).
     assert_eq!(
@@ -750,7 +794,7 @@ pub fn conformance_polls(
         assert_eq!(
             runner.poll(run),
             Ok(stopped_end.clone()),
-            "the repeat restarts nothing and the first cause stays"
+            "a repeated submit of a stopped run restarts nothing and keeps Stopped"
         );
     }
     assert_eq!(
@@ -758,6 +802,7 @@ pub fn conformance_polls(
         Ok(RunPoll::Idle),
         "a stop of an asking run and the repeated submits behind it leave an idle live run Idle"
     );
+    // After `stop` returned `Refused` for the free id, the caller stops the run later submitted under it.
     assert_eq!(runner.stop(fresh), Ok(()), "stop on a live run is Ok");
     assert_eq!(
         runner.poll(fresh),
