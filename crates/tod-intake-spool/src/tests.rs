@@ -3905,7 +3905,6 @@ fn a_spool_at_its_budget_refuses_an_append_and_runs_no_checkpoint() {
             statements.freelist.load(Ordering::Relaxed),
         )
     };
-    let events = |from: usize| statements.order()[from..].to_vec();
     let key = DeliveryKey::new("page").expect("a valid key");
     let kind = EventKind::new("failure-bundle").expect("a valid kind");
     let page = Arrival::new(key, kind, Vec::new(), vec![7; 520]);
@@ -3915,7 +3914,7 @@ fn a_spool_at_its_budget_refuses_an_append_and_runs_no_checkpoint() {
         "an append of one page under the budget"
     );
     assert_eq!(
-        (seen(), events(0)),
+        (seen(), statements.take()),
         ((1, [0, 0, 0], 0), vec!["BEGIN", "page_count"]),
         "the append under the budget: one BEGIN, no checkpoint statement, no free-list reading"
     );
@@ -3923,14 +3922,14 @@ fn a_spool_at_its_budget_refuses_an_append_and_runs_no_checkpoint() {
     let log = super::sidecar(&path, "-wal");
     let length = || std::fs::metadata(&log).expect("the log stands").len();
     let before = length();
-    let mark = statements.order().len();
+    statements.take();
     assert_eq!(
         hooked.append(&name, &arrival("b")),
         file_full(),
         "an append at the budget on the hooked handle"
     );
     assert_eq!(
-        (seen(), events(mark)),
+        (seen(), statements.take()),
         (
             (2, [0, 0, 0], 1),
             vec!["BEGIN", "page_count", "freelist_count"]
@@ -3945,7 +3944,7 @@ fn a_spool_at_its_budget_refuses_an_append_and_runs_no_checkpoint() {
     assert_eq!(
         pragma(&hooked, "main.wal_checkpoint(NOOP)"),
         0,
-        "a reading of the log"
+        "the NOOP reading is not busy"
     );
     assert_eq!(
         seen(),
@@ -3960,14 +3959,14 @@ fn a_spool_at_its_budget_refuses_an_append_and_runs_no_checkpoint() {
         Ok(false),
         "the log has no room for an append's reserve"
     );
-    let mark = statements.order().len();
+    statements.take();
     assert_eq!(
         hooked.append(&name, &arrival("b")),
         file_full(),
         "an append at the budget beside a full log"
     );
     assert_eq!(
-        (seen(), events(mark)),
+        (seen(), statements.take()),
         (
             (3, [1, 0, 0], 2),
             vec!["BEGIN", "page_count", "freelist_count"]
@@ -3987,14 +3986,15 @@ fn a_spool_at_its_budget_refuses_an_append_and_runs_no_checkpoint() {
         [arrival("a"), page],
         "the refused handle reads"
     );
-    let ((begins, counts, freelist), mark) = (seen(), statements.order().len());
+    let (begins, counts, freelist) = seen();
+    statements.take();
     assert_eq!(
         hooked.ack(&name, at(BASE + 1)),
         Ok(()),
         "the refused handle acknowledges"
     );
     assert_eq!(
-        (seen(), events(mark)),
+        (seen(), statements.take()),
         ((begins + 1, counts, freelist), vec!["BEGIN", "page_count"]),
         "the acknowledgement at the budget reads no free-list count"
     );
@@ -4872,8 +4872,8 @@ impl Statements {
         self.order.lock().expect("the order's lock").push(event);
     }
 
-    fn order(&self) -> Vec<&'static str> {
-        self.order.lock().expect("the order's lock").clone()
+    fn take(&self) -> Vec<&'static str> {
+        std::mem::take(&mut *self.order.lock().expect("the order's lock"))
     }
 
     fn deny(&self, mode: Option<&'static str>) {
@@ -4908,14 +4908,14 @@ fn counted(dir: &Path, wait: Duration) -> (IntakeSpool, Arc<Statements>) {
                         return Authorization::Deny;
                     }
                 }
-                AuthAction::Pragma {
-                    pragma_name: "page_count",
-                    ..
-                } => seen.push("page_count"),
-                AuthAction::Pragma {
-                    pragma_name: "freelist_count",
-                    ..
-                } => {
+                AuthAction::Pragma { pragma_name, .. }
+                    if pragma_name.eq_ignore_ascii_case("page_count") =>
+                {
+                    seen.push("page_count");
+                }
+                AuthAction::Pragma { pragma_name, .. }
+                    if pragma_name.eq_ignore_ascii_case("freelist_count") =>
+                {
                     seen.freelist.fetch_add(1, Ordering::Relaxed);
                     seen.push("freelist_count");
                 }

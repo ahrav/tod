@@ -7,21 +7,21 @@ an append was accepted until the main file held 268,386,270 pages, and past that
 behind a truncating checkpoint and a second try that could not help; past 268,394,462 pages every advancing
 acknowledgement answered `LOG_FULL` too while the stored deliveries stayed readable, so nothing drained.
 
-**The budget counts used pages.** The used pages are the database's page count less its free-list count. An
-append answers `Unavailable` with the public detail `FILE_FULL`, "the spool's file has reached its size
-budget", where (a) the used pages stand at 4,194,304 or more, or (b) the page count with the append's reserve of
-16,384 frames passes the handle's frame bound of 268,402,654. The room check that `append` calls under its
-`BEGIN IMMEDIATE`, before its first write statement, reads `PRAGMA page_count` through the log in the write's own
-transaction, and reads `PRAGMA freelist_count` there only where the page count has reached the budget; no code of
-the crate holds a page count against the budget or a cutoff outside a write's transaction. Both causes are
-decided before the log's length is read, so a spool at its budget beside a full log answers `FILE_FULL` and runs
-no checkpoint statement in any mode, the frame reading included. One private variant of the crate's fault,
-`FileFull`, carries the answer: it keeps the connection and is no cause for the write path's truncating checkpoint
-and second try, which `LOG_FULL`'s variant alone starts. Where the spool stands at its budget when the call
-begins, the call issues no position, writes nothing and runs no checkpoint statement and no second try. A call
-whose first try meets a full log runs the truncating checkpoint, and its second try reads both counts again, so
-another handle's commit between the two can make that try answer `FILE_FULL` behind the checkpoint. `append`
-alone answers it; `ack` reads no budget and never answers it.
+**The budget counts used pages.** The used pages are the database's page count less its free-list count. An append
+answers `Unavailable` with the public detail `FILE_FULL`, "the spool's file has reached its size budget", where (a)
+the used pages stand at 4,194,304 or more, or (b) the page count with the append's reserve of 16,384 frames passes
+the handle's frame bound of 268,402,654. The room check that `append` calls under its `BEGIN IMMEDIATE`, before its
+first write statement, reads `PRAGMA page_count` through the log in the write's own transaction, and reads `PRAGMA
+freelist_count` there only where the page count has reached the budget; no code of the crate holds a page count
+against the budget or a cutoff outside a write's transaction. Both causes are decided before the log's length is
+read, so a spool at its budget beside a full log answers `FILE_FULL` and runs no checkpoint statement in any mode,
+the frame reading included. One private variant of the crate's fault, `FileFull`, carries the answer: it keeps the
+connection and is no cause for the write path's truncating checkpoint and second try, which `LOG_FULL`'s variant
+alone starts. Where the call's first write transaction finds the spool at its budget, the call issues no position,
+writes nothing and runs no checkpoint statement and no second try. A call whose first try meets a full log runs the
+truncating checkpoint, and its second try reads both counts again, so another handle's commit between the two can
+make that try answer `FILE_FULL` behind the checkpoint. `append` alone answers it; `ack` reads no budget and never
+answers it.
 
 **The order of `append`'s answers** is: a closed handle; the two size refusals of an arrival; a write lock not
 free within the busy timeout; damage; `EXHAUSTED`; `FILE_FULL`; a failed read of the log's metadata or header;
@@ -47,19 +47,19 @@ the host feeds is drained and `append` still answers `FILE_FULL`, the host makes
 disk is an engine error of the write, after which the handle has failed.
 
 **An advancing acknowledgement reserves 8,192 frames and the lesser of the page count and 255,852,544.** The
-constant is 244 frames for each of the 2^20 deliveries a source can hold, the private constant `DRAIN`, 244 *
-2^20. 244 is 2 * (5 * 20 + 2) + 40: one delete in the table and one in the index, each with at most 5 pages of a
-balance at each of 20 levels and the entry's page and the leaf whose cell moves up, and 40 trunk pages of a freed
-overflow chain. The 40 trunk pages hold at a usable size equal to the page size, the size `create` lays with no
-reserve: on 512-byte pages a trunk lists 120 leaves, an overflow page holds 508 bytes, and the largest row's chain
-of at most 4,129 pages writes at most 36 trunk pages. The bound was read from the engine's delete and rebalance rules on a build without secure delete.
-It rests on two facts of the build: a freed page is written only where it becomes a trunk of the free list, unless
-secure delete is on; the workspace's bundled engine is compiled with neither `SQLITE_SECURE_DELETE` nor
-`SQLITE_FAST_SECURE_DELETE`, and the spool sets no `secure_delete` by pragma. On 512-byte pages, an acknowledgement
-of one delivery at both size bounds of `append` left 39 frames in a truncated log, and one of four such deliveries
-142. The charge is never above the earlier one, the page count and 8,192, and equals it for a file of fewer pages
-than the constant. The largest reserve is 255,860,736 frames; two constant assertions hold it and the budget's
-reserve, 4,194,304 + 16,384 frames, at or under the frame bound.
+constant is 244 frames for each of the 2^20 deliveries a source can hold, the private constant `DRAIN`, 244 * 2^20.
+244 is 2 * (5 * 20 + 2) + 40: one delete in the table and one in the index, each with at most 5 pages of a balance
+at each of 20 levels and the entry's page and the leaf whose cell moves up, and 40 trunk pages of a freed overflow
+chain. The 40 trunk pages hold at a usable size equal to the page size, the size `create` lays with no reserve: on
+512-byte pages a trunk lists 120 leaves, an overflow page holds 508 bytes, and the largest row's chain of at most
+4,129 pages writes at most 36 trunk pages. The bound was read from the engine's delete and rebalance rules on a
+build without secure delete. It rests on two facts of the build: a freed page is written only where it becomes a
+trunk of the free list, unless secure delete is on; the workspace's bundled engine is compiled with neither
+`SQLITE_SECURE_DELETE` nor `SQLITE_FAST_SECURE_DELETE`, and the spool sets no `secure_delete` by pragma. On
+512-byte pages, an acknowledgement of one delivery at both size bounds of `append` left 39 frames in a truncated
+log, and one of four such deliveries 142. The charge is never above the earlier one, the page count and 8,192, and
+equals it for a file of fewer pages than the constant. The largest reserve is 255,860,736 frames; two constant
+assertions hold it and the budget's reserve, 4,194,304 + 16,384 frames, at or under the frame bound.
 
 **The drain's promise.** So, on a handle the crate makes, no write answers `LOG_FULL` beside an empty log, and each
 stored delivery that is read can be acknowledged in one commit, provided that nothing holds the full-log checkpoint
@@ -97,8 +97,9 @@ append with `FILE_FULL`, takes the advancing acknowledgement, keeps a free-list 
 least the planted one, and a new `open` keeps the acknowledged position. The control
 `an_acknowledgement_of_the_largest_deliveries_writes_fewer_frames_than_its_charge` leaves at most 976 frames in a
 truncated log behind one acknowledgement of four deliveries at both size bounds, on 512-byte pages; it is the
-tree's one guard of the constant 244, and it reads `PRAGMA secure_delete` as 0 on its handle. No case plants a file at the engine's last page with no free page, no case
-holds a truncation back above 255,852,544 pages, and no case holds the charge to a frame.
+tree's one guard of the constant 244, and it reads `PRAGMA secure_delete` as 0 on its handle. No case plants a
+file at the engine's last page with no free page, no case holds a truncation back above 255,852,544 pages, and no
+case holds the charge to a frame.
 
 This file replaces sentences of these entries:
 
