@@ -1267,32 +1267,70 @@ mod acceptance {
                 "the scope's row settled the answer's cost"
             );
 
-            let fled = Case::new(case.policy.clone(), ROOMY);
-            let rig = &fled.rig;
-            let other = new_scope(rig, &fled.observer, ROOMY);
-            let handle = fled.handle();
-            let lease = handle.worker.lease(rig, fled.scope);
-            handle.kernel().begin_run(&lease, fled.run, &[]).unwrap();
-            let (mut held, _) = rig.task(lease.task);
-            held.scope = other;
-            handle
-                .worker
-                .hooked()
-                .after_get(Key::Task(lease.task), peer_put(rig, Record::Task(held)));
-            let answer = handle.call(&fled, &lease, &appends[0]);
-            assert_eq!(
-                answer,
-                Err(KernelError::Contended),
-                "the task moved under the quote"
-            );
-            for scope in [fled.scope, other] {
-                assert!(spend_of(rig, scope).is_none(), "no scope's row took a hold");
+            // The move lands behind the lease read, inside the authority snapshot, or behind the read of the
+            // run's checkpoint, between the snapshot and the reservation's first plan.
+            let moments = ["the snapshot", "the first reservation plan"];
+            for moment in moments {
+                let fled = Case::new(case.policy.clone(), ROOMY);
+                let rig = &fled.rig;
+                let other = new_scope(rig, &fled.observer, ROOMY);
+                let handle = fled.handle();
+                let lease = handle.worker.lease(rig, fled.scope);
+                handle.kernel().begin_run(&lease, fled.run, &[]).unwrap();
+                let (mut held, _) = rig.task(lease.task);
+                held.scope = other;
+                let key = Key::Task(lease.task);
+                let armed = if moment == "the snapshot" {
+                    key.clone()
+                } else {
+                    Key::TraceEntry(run_entry_id(fled.run, TraceLabel::Checkpoint, 0))
+                };
+                let hooked = handle.worker.hooked();
+                hooked.after_get(armed, peer_put(rig, Record::Task(held)));
+                let seen = || {
+                    (
+                        hooked.ran().after_get,
+                        hooked.reads(&key),
+                        handle.quotes.seen().len(),
+                        handle.draws.drawn(),
+                        hooked.commit_attempts().len(),
+                    )
+                };
+                let (ran, reads, quotes, minted, tried) = seen();
+                let puts = handle.blobs.puts().len();
+                let answer = handle.call(&fled, &lease, &appends[0]);
+                assert_eq!(
+                    answer,
+                    Err(KernelError::Contended),
+                    "the task moved under the quote"
+                );
+                let planned = usize::from(moment != "the snapshot");
+                let want = (
+                    ran + 1,
+                    reads + 3,
+                    quotes + planned,
+                    minted + planned,
+                    tried,
+                );
+                let rule =
+                    "the move fired once, the task was read three times, and no commit was tried";
+                assert_eq!(seen(), want, "{moment}: {rule}");
+                let (task, _) = rig.task(lease.task);
+                assert_eq!(
+                    (task.compartment, task.scope, task.fencing_token),
+                    (fled.compartment(), other, lease.token),
+                    "{moment}: the scope alone moved, inside the call"
+                );
+                for scope in [fled.scope, other] {
+                    assert!(spend_of(rig, scope).is_none(), "no scope's row took a hold");
+                }
+                assert_eq!(handle.blobs.puts().len(), puts, "the turn put no blob");
+                assert!(
+                    fled.stand_in().calls().is_empty(),
+                    "the moved turn sends nothing"
+                );
+                assert_eq!(fled.entry(TraceLabel::Input, 0), None);
             }
-            assert!(
-                fled.stand_in().calls().is_empty(),
-                "the moved turn sends nothing"
-            );
-            assert_eq!(fled.entry(TraceLabel::Input, 0), None);
 
             let parked = Case::new(case.policy.clone(), ROOMY);
             let rig = &parked.rig;
@@ -1476,42 +1514,69 @@ mod acceptance {
                 "the turn's own settle posted nothing"
             );
 
-            let shifted = Case::new(case.policy.clone(), ROOMY);
-            let rig = &shifted.rig;
-            let away = CompartmentId::of(new_scope(rig, &shifted.observer, ROOMY));
-            shifted.reads_also(away);
-            let handle = shifted.handle();
-            let lease = handle.worker.lease(rig, shifted.scope);
-            handle.kernel().begin_run(&lease, shifted.run, &[]).unwrap();
-            let (mut held, _) = rig.task(lease.task);
-            held.compartment = away;
-            handle
-                .worker
-                .hooked()
-                .after_get(Key::Task(lease.task), peer_put(rig, Record::Task(held)));
-            let puts = handle.blobs.puts().len();
-            let answer = handle.call(&shifted, &lease, &appends[0]);
-            assert_eq!(
-                answer,
-                Err(KernelError::Contended),
-                "the task changed compartment under the quote"
-            );
-            let (task, _) = rig.task(lease.task);
-            assert_eq!(
-                (task.compartment, task.scope, task.fencing_token),
-                (away, shifted.scope, lease.token),
-                "the compartment alone moved, inside the call"
-            );
-            assert!(
-                spend_of(rig, shifted.scope).is_none(),
-                "the scope's row took no hold"
-            );
-            assert_eq!(handle.blobs.puts().len(), puts, "the turn put no blob");
-            assert!(
-                shifted.stand_in().calls().is_empty(),
-                "the moved turn sends nothing"
-            );
-            assert_eq!(shifted.entry(TraceLabel::Input, 0), None);
+            for moment in moments {
+                let shifted = Case::new(case.policy.clone(), ROOMY);
+                let rig = &shifted.rig;
+                let away = CompartmentId::of(new_scope(rig, &shifted.observer, ROOMY));
+                shifted.reads_also(away);
+                let handle = shifted.handle();
+                let lease = handle.worker.lease(rig, shifted.scope);
+                handle.kernel().begin_run(&lease, shifted.run, &[]).unwrap();
+                let (mut held, _) = rig.task(lease.task);
+                held.compartment = away;
+                let key = Key::Task(lease.task);
+                let armed = if moment == "the snapshot" {
+                    key.clone()
+                } else {
+                    Key::TraceEntry(run_entry_id(shifted.run, TraceLabel::Checkpoint, 0))
+                };
+                let hooked = handle.worker.hooked();
+                hooked.after_get(armed, peer_put(rig, Record::Task(held)));
+                let seen = || {
+                    (
+                        hooked.ran().after_get,
+                        hooked.reads(&key),
+                        handle.quotes.seen().len(),
+                        handle.draws.drawn(),
+                        hooked.commit_attempts().len(),
+                    )
+                };
+                let (ran, reads, quotes, minted, tried) = seen();
+                let puts = handle.blobs.puts().len();
+                let answer = handle.call(&shifted, &lease, &appends[0]);
+                assert_eq!(
+                    answer,
+                    Err(KernelError::Contended),
+                    "the task changed compartment under the quote"
+                );
+                let planned = usize::from(moment != "the snapshot");
+                let want = (
+                    ran + 1,
+                    reads + 3,
+                    quotes + planned,
+                    minted + planned,
+                    tried,
+                );
+                let rule =
+                    "the move fired once, the task was read three times, and no commit was tried";
+                assert_eq!(seen(), want, "{moment}: {rule}");
+                let (task, _) = rig.task(lease.task);
+                assert_eq!(
+                    (task.compartment, task.scope, task.fencing_token),
+                    (away, shifted.scope, lease.token),
+                    "the compartment alone moved, inside the call"
+                );
+                assert!(
+                    spend_of(rig, shifted.scope).is_none(),
+                    "the scope's row took no hold"
+                );
+                assert_eq!(handle.blobs.puts().len(), puts, "the turn put no blob");
+                assert!(
+                    shifted.stand_in().calls().is_empty(),
+                    "the moved turn sends nothing"
+                );
+                assert_eq!(shifted.entry(TraceLabel::Input, 0), None);
+            }
 
             let strayed = Case::new(case.policy.clone(), ROOMY);
             let rig = &strayed.rig;
