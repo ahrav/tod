@@ -22,6 +22,7 @@ mod acceptance {
         use std::sync::{Arc, Mutex};
 
         use tod_core::port_error::{PortError, PortErrorKind};
+        use tod_core::ports::blob_store::BlobStore;
         use tod_core::ports::clock::Clock;
         use tod_core::ports::failure_bundles::{
             BundleKey, FailureBundle, MAX_ARTIFACTS, MAX_BUILD_LEN, MAX_INVARIANT_LEN,
@@ -31,7 +32,7 @@ mod acceptance {
             CommitError, Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore,
             Transaction, Versioned,
         };
-        use tod_core::ports::wiring::InMemoryPorts;
+        use tod_core::ports::wiring::{InMemoryPorts, Ports};
         use tod_core::records::{
             Authority, Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
             DeliveryKey, Event, EventId, EventKind, EventStatus, IntakeFailure, Key, Locator,
@@ -240,6 +241,37 @@ mod acceptance {
             }
         }
 
+        struct CountedBlobs {
+            inner: Arc<dyn BlobStore>,
+            calls: Mutex<usize>,
+        }
+
+        impl CountedBlobs {
+            fn calls(&self) -> usize {
+                *lock(&self.calls)
+            }
+        }
+
+        impl BlobStore for CountedBlobs {
+            fn put(
+                &self,
+                compartment: CompartmentId,
+                bytes: &[u8],
+            ) -> Result<ContentHash, PortError> {
+                *lock(&self.calls) += 1;
+                self.inner.put(compartment, bytes)
+            }
+
+            fn get(
+                &self,
+                compartment: CompartmentId,
+                hash: &ContentHash,
+            ) -> Result<Option<Vec<u8>>, PortError> {
+                *lock(&self.calls) += 1;
+                self.inner.get(compartment, hash)
+            }
+        }
+
         /// One scope with its compartment, a kernel over the first worker's ports with the scripted intake, a
         /// second kernel handle over a second worker's ports behind the first worker's clock, and the store's
         /// clock at `start` with both workers' clocks `skew` milliseconds past it.
@@ -359,13 +391,33 @@ mod acceptance {
                 store: Arc<dyn RecordStore>,
                 draw: u128,
             ) -> (Kernel, InMemoryPorts) {
+                let (ports, worker) = self.worker_ports(store);
+                let id = WorkerId::mint(self.now(), draw).unwrap();
+                (Kernel::new(ports, id), worker)
+            }
+
+            fn worker_ports(&self, store: Arc<dyn RecordStore>) -> (Ports, InMemoryPorts) {
                 let worker = self.ports.worker();
                 worker.clock().set(self.ports.clock().now());
                 let mut ports = worker.ports();
                 ports.record_store = store;
                 ports.intake = self.intake.clone();
+                (ports, worker)
+            }
+
+            fn counted_over(
+                &self,
+                store: Arc<dyn RecordStore>,
+                draw: u128,
+            ) -> (Kernel, Arc<CountedBlobs>) {
+                let (mut ports, _) = self.worker_ports(store);
+                let blobs = Arc::new(CountedBlobs {
+                    inner: ports.blob_store.clone(),
+                    calls: Mutex::default(),
+                });
+                ports.blob_store = blobs.clone();
                 let id = WorkerId::mint(self.now(), draw).unwrap();
-                (Kernel::new(ports, id), worker)
+                (Kernel::new(ports, id), blobs)
             }
 
             fn peer_put_of_cursor(&self, source: &SourceId) -> impl FnOnce() + Send + 'static {
@@ -2013,7 +2065,7 @@ mod acceptance {
                 // Between the read's first page and its second, a peer puts the cursor and stores two events of
                 // the source: `early` sorts ahead of the first page, and `late` behind every stored id.
                 let store = world.hooked();
-                let reader = world.kernel_over(store.clone(), 4);
+                let (reader, blobs) = world.counted_over(store.clone(), 4);
                 let peer = world.ports.record_store().worker();
                 let moved = world.peer_put_of_cursor(&ci);
                 let first_page_id = stored[usize::from(handled == 0)];
@@ -2041,7 +2093,10 @@ mod acceptance {
                     assert_eq!(peer.commit(put), Ok(()));
                 });
                 let calls = world.intake.calls();
+                let cursor = Key::SourceCursor(ci.clone());
+                let point_reads = |reads: usize| vec![cursor.clone(); reads];
                 let listed = reader.pending_events(&ci);
+                assert_eq!(store.gets(), point_reads(1), "one point read, the cursor's");
                 assert_eq!(
                     store.ran().after_read,
                     1,
@@ -2063,6 +2118,7 @@ mod acceptance {
                 let mut pending = [vec![early], stored.clone(), vec![late]].concat();
                 pending.retain(|id| *id != stored[handled] && *id != first_page_id);
                 assert_eq!(reader.pending_events(&ci), Ok(pending));
+                assert_eq!(store.gets(), point_reads(2));
 
                 let entry = IndexEntry::PendingSource(ci.clone());
                 let (faults, failing) = (store.clone(), entry.clone());
@@ -2076,6 +2132,15 @@ mod acceptance {
                 assert_eq!(store.faults_at(), [(entry, PortErrorKind::Unavailable)]);
                 assert_eq!(store.commit_attempts(), [], "the reads commit nothing");
                 assert_eq!(world.intake.calls(), calls, "the reads call no source");
+                assert_eq!(
+                    store.gets(),
+                    point_reads(3),
+                    "each read's one point read is the cursor's"
+                );
+                assert_eq!(blobs.calls(), 0, "the reads call no blob port");
+                world.push(&ci, arrival("counted", b"counted"));
+                reader.intake(&ci, 1).unwrap();
+                assert_eq!(blobs.calls(), 1, "the reader's blob calls are counted");
             });
         }
     }
