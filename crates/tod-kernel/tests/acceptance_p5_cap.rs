@@ -589,15 +589,19 @@ fn renewed_before_commit(case: &Case, amount: u64) -> usize {
     let lease = w.lease(rig, scope);
     let (before, renewing) = (rig.task(lease.task), lease.clone());
     let other = peer.kernel.clone();
-    w.hooked().before_commit(move || {
+    let renew = move || {
         let renewed = other.renew(&renewing).expect("the lease renews");
         assert_eq!(renewed.token, renewing.token, "a renewal keeps the token");
-    });
+    };
+    w.hooked().before_get(Key::Scope(scope), renew.clone());
+    w.hooked().before_commit(renew);
     let from = w.hooked().commit_attempts().len();
     let answer = w
         .kernel
         .reserve_spend(&lease, rig.correlation(), cost(amount));
     assert_eq!(answer, Ok(()), "a renewal beside a reservation");
+    assert_eq!(w.hooked().ran().before_get, 1);
+    assert_eq!(w.store.reads_of(&Key::Spend(scope)), [None]);
     assert_eq!(
         w.hooked().ran().before_commit,
         1,
@@ -732,6 +736,36 @@ mod acceptance {
                 + refusals_race_for_one_note(&case, &one_note)
                 + lost_between_reads(&case, &held, Exit::Held);
             assert_eq!(case.observer.runs(), runs);
+        }
+
+        #[test]
+        fn racing_reserves_refuse_a_cap_raised_after_park() {
+            use tod_core::verbs::{Step, StepEnd};
+
+            let amount = stream("racing_reserves_refuse_a_cap_raised_after_park").between(1, 1_000);
+            let case = Case::new();
+            let rig = &case.rig;
+            let scope = new_scope(rig, &case.observer, 0);
+            let (worker, peer) = (case.worker(), case.worker());
+            let lease = worker.lease(rig, scope);
+            let parking = lease.clone();
+            let wait = support::wait_on(rig.correlation(), rig.at().as_millis() + 1_000);
+            let raise = cap_commit(rig, &case.observer, scope, amount);
+            worker.hooked().before_get(Key::Scope(scope), move || {
+                let step = Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+                peer.kernel.commit_step(&parking, step).unwrap();
+                raise();
+            });
+
+            let answer = worker
+                .kernel
+                .reserve_spend(&lease, rig.correlation(), cost(amount));
+            let (parked, _) = rig.task(lease.task);
+            assert_eq!(parked.state, TaskState::Waiting);
+            assert_eq!(parked.fencing_token, lease.token);
+            assert_eq!(scope_of(rig, scope).0.budget.cap(), cost(amount));
+            assert_eq!(answer, Err(KernelError::IllegalTransition));
+            assert!(spend_of(rig, scope).is_none());
         }
 
         #[test]
@@ -947,6 +981,42 @@ mod acceptance {
                 "a reservation of another scope reads no pause"
             );
             assert_eq!(case.observer.runs(), 7);
+        }
+
+        #[test]
+        fn moving_a_scope_preserves_the_old_ledger_and_refuses_new_holds() {
+            let mut draws = stream("moving_a_scope_preserves_the_old_ledger_and_refuses_new_holds");
+            let cap = draws.between(2, 1_000);
+            let amount = draws.between(1, cap - 1);
+            let charge = draws.between(0, amount);
+            let case = Case::new();
+            let rig = &case.rig;
+            let scope = new_scope(rig, &case.observer, cap);
+            let worker = case.worker();
+            let lease = worker.lease(rig, scope);
+            let held = rig.correlation();
+            assert_eq!(
+                worker.kernel.reserve_spend(&lease, held, cost(amount)),
+                Ok(())
+            );
+            let before = spend_of(rig, scope).unwrap();
+
+            let (mut moved, version) = scope_of(rig, scope);
+            moved.compartment = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
+            assert_ne!(moved.compartment, before.0.compartment);
+            case.observer.cap(scope, version + 1, moved.budget.cap());
+            rig.put(Record::Scope(moved));
+
+            refused_through_failing(&case, scope, &[1, cap], &KernelError::Unavailable);
+            assert_eq!(spend_of(rig, scope).unwrap(), before);
+            assert_eq!(
+                worker.kernel.settle_spend(scope, held, cost(charge)),
+                Ok(())
+            );
+            let settled = case.spend(scope);
+            assert_eq!(settled.compartment, before.0.compartment);
+            assert_eq!(settled.settled, cost(charge));
+            assert!(settled.holds.is_empty());
         }
 
         #[test]

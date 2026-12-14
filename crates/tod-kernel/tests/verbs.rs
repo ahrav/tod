@@ -3299,7 +3299,7 @@ fn each_kernel_error_states_its_refusal_in_its_text() {
         ),
         (
             KernelError::OutOfRange,
-            "a clock, a token or an operation's store version is out of range".to_owned(),
+            "a time, token, spend amount or record version is out of range".to_owned(),
         ),
         (
             KernelError::NotLeased,

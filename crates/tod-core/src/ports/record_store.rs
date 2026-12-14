@@ -43,6 +43,12 @@ pub const PAGE_BOUND: usize = TRANSACTION_BOUND;
 /// [`RecordStore::records_due`] uses the `(time, key)` pair for ordering and pagination. For
 /// all four reads a page shorter than its limit is the last one.
 pub trait RecordStore: Send + Sync {
+    /// The largest inclusive row version the store can persist. Adapters with a narrower version column
+    /// report its limit here; wrappers report the limit of the store they wrap.
+    fn max_version(&self) -> u64 {
+        u64::MAX
+    }
+
     /// Readings of `now` on one handle form a nondecreasing sequence.
     fn now(&self) -> Result<Timestamp, PortError>;
 
@@ -381,8 +387,7 @@ impl Transaction {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitError {
-    /// A check or a put found its key in an unexpected state, or a put under `Version(u64::MAX)` found no later
-    /// version to store.
+    /// A check or put found an unexpected key state, or the put needs a successor above [`RecordStore::max_version`].
     Conflict(Key),
     /// The fenced task is absent or holds a different fencing token.
     Fenced(TaskId),

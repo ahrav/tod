@@ -572,6 +572,10 @@ fn limit(limit: PageLimit) -> i64 {
 }
 
 impl RecordStore for SqliteStore {
+    fn max_version(&self) -> u64 {
+        i64::MAX as u64
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         Self::now(self)
     }

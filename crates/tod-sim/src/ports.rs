@@ -312,6 +312,10 @@ fn wrapped<T: ?Sized>(gate: &Arc<Gate>, inner: Arc<T>) -> Arc<Wrapper<T>> {
 }
 
 impl RecordStore for Wrapper<dyn RecordStore> {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.gate
             .pass(&Call::plain(Method::Now), |_| self.inner.now())
