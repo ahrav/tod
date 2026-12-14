@@ -353,8 +353,8 @@ struct Clocked {
     fail_summary: AtomicBool,
     /// The count of `records_due` reads that answer before one fails `Unavailable`.
     fail_due: Mutex<Option<usize>>,
-    /// The next `ClaimableFrom` page opens with this row, within the read's limit.
-    show_claimable: Mutex<Option<Versioned>>,
+    /// The next `ClaimableFrom` read consumes the stored pair and inserts the row at the stored index.
+    show_claimable: Mutex<Option<(usize, Versioned)>>,
 }
 
 impl RecordStore for Clocked {
@@ -451,9 +451,9 @@ impl RecordStore for Clocked {
         drop(armed);
         let mut page = self.inner.records_due(index, through, after, limit)?;
         if index == DueIndex::ClaimableFrom
-            && let Some(row) = locked(&self.show_claimable).take()
+            && let Some((at, row)) = locked(&self.show_claimable).take()
         {
-            page.insert(0, row);
+            page.insert(at, row);
             page.truncate(limit.get());
         }
         Ok(page)
@@ -2098,42 +2098,64 @@ mod acceptance {
             assert_eq!(fx.rig.task(task).0.state, TaskState::Pending);
             assert_eq!(fx.did(), PassKind::Claimed);
 
-            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
-            let lease = fx.rig.leased_task("parked");
-            let awaited = fx.rig.correlation();
-            let wait = wait_on(awaited, START + LONG);
-            let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
-            fx.rig.kernel.commit_step(&lease, park).unwrap();
-            let parked = fx.rig.row(&Key::Task(lease.task));
-            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Waiting);
-            let listed = fx.task("listed");
-            *locked(&fx.clocked.show_claimable) = Some(parked.clone());
-            assert_eq!(
-                fx.did(),
-                PassKind::Idle,
-                "a first claim page that shows a parked task's row is a failed read"
-            );
-            assert!(
-                locked(&fx.clocked.show_claimable).is_none(),
-                "the page was read"
-            );
-            assert_eq!(
-                fx.rig.row(&Key::Task(lease.task)),
-                parked,
-                "the parked task stands as stored"
-            );
-            assert_eq!(fx.rig.wait(awaited).state, WaitState::Open);
-            assert_eq!(
-                fx.rig.task(listed).0.state,
-                TaskState::Pending,
-                "the pass claims no row of the refused page"
-            );
-            assert_eq!(
-                fx.did(),
-                PassKind::Claimed,
-                "the next pass reads the first page again"
-            );
-            assert_eq!(fx.rig.task(listed).0.state, TaskState::Running);
+            for at in [0, 1] {
+                let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                let lease = fx.rig.leased_task("parked");
+                let awaited = fx.rig.correlation();
+                let wait = wait_on(awaited, START + LONG);
+                let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+                fx.rig.kernel.commit_step(&lease, park).unwrap();
+                let parked = fx.rig.row(&Key::Task(lease.task));
+                assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Waiting);
+                let listed = fx.task("listed");
+                let ready = fx.rig.row(&Key::Task(listed));
+                fx.at(LEASE_TERM_MS + 1);
+                assert!(
+                    fx.expiry(lease.task) < fx.now() && fx.now() < START + LONG,
+                    "row {at}: the parked task's lease has ended and its wait is not yet due"
+                );
+                let taken = fx.store.commit_attempts().len();
+                fx.worker.take_in();
+                let taken = fx.store.commit_attempts().len() - taken;
+                *locked(&fx.clocked.show_claimable) = Some((at, parked.clone()));
+                let attempts = fx.store.commit_attempts().len();
+                assert_eq!(
+                    fx.did(),
+                    PassKind::Idle,
+                    "row {at}: a first claim page that shows a parked task's row is a failed read"
+                );
+                assert!(
+                    locked(&fx.clocked.show_claimable).is_none(),
+                    "row {at}: the page was read"
+                );
+                assert_eq!(
+                    fx.store.commit_attempts().len() - attempts,
+                    taken,
+                    "row {at}: the pass attempts its take-in's commits and no claim commit"
+                );
+                assert_eq!(
+                    fx.rig.row(&Key::Task(lease.task)),
+                    parked,
+                    "row {at}: the parked task stands as stored, at its version"
+                );
+                assert_eq!(fx.rig.wait(awaited).state, WaitState::Open, "row {at}");
+                assert_eq!(
+                    fx.rig.row(&Key::Task(listed)),
+                    ready,
+                    "row {at}: the pass claims no row of the refused page"
+                );
+                assert_eq!(
+                    fx.did(),
+                    PassKind::Claimed,
+                    "row {at}: the next pass reads the first page again"
+                );
+                assert_eq!(fx.rig.task(listed).0.state, TaskState::Running, "row {at}");
+                assert_eq!(
+                    fx.rig.row(&Key::Task(lease.task)),
+                    parked,
+                    "row {at}: the next pass leaves the parked task as stored"
+                );
+            }
         }
 
         #[test]
