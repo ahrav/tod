@@ -2001,10 +2001,21 @@ mod acceptance {
         /// of each pair in `taken` must have a row. The returned log holds the task state read after each commit
         /// that completes a wait, beside that wait's correlation ID.
         fn watch_commits(fx: &Fx, hooked: &Hooked, taken: &Taken) -> Woken {
+            let (watch, woken) = commit_watch(fx, taken);
+            hooked.record_commits(watch);
+            woken
+        }
+
+        /// `commit_watch` returns the observer of `watch_commits` and its log, so a case can wrap the observer
+        /// before registering it with `record_commits`.
+        fn commit_watch(
+            fx: &Fx,
+            taken: &Taken,
+        ) -> (impl FnMut(&Transaction) + Send + 'static, Woken) {
             let (observer, taken) = (fx.rig.worker_store(), taken.clone());
             let woken = Arc::new(Mutex::new(vec![]));
             let log = woken.clone();
-            hooked.record_commits(move |transaction| {
+            let watch = move |transaction: &Transaction| {
                 let puts = transaction.puts();
                 for put in puts {
                     let Record::Wait(wait) = put.record() else {
@@ -2052,8 +2063,8 @@ mod acceptance {
                         assert_ne!(wait.state, WaitState::Open, "a handled completion's wait");
                     }
                 }
-            });
-            woken
+            };
+            (watch, woken)
         }
 
         #[track_caller]
@@ -2380,6 +2391,7 @@ mod acceptance {
 
         /// The peer's timeout at the look's commit causes a conflict on `Key::Wait(correlation)` under a current token.
         /// After the retry, the wait remains `TimedOut` and the completion is bound to `lease.task`.
+        /// The lease fence still applies when the retry updates only the event after the wait times out.
         /// The peer's timeout applies one unfenced commit.
         fn look_meets_a_timeout(n: u64, registration: bool) {
             let fx = Fx::new(n);
@@ -2403,7 +2415,13 @@ mod acceptance {
                 *after.lock().unwrap() = Some(snapshot(&clock));
             });
             let taken = Arc::new(Mutex::new(vec![]));
-            watch_commits(&fx, &hooked, &taken);
+            let (mut watch, _) = commit_watch(&fx, &taken);
+            let look_guards = Arc::new(Mutex::new(vec![]));
+            let kept = look_guards.clone();
+            hooked.record_commits(move |transaction| {
+                watch(transaction);
+                kept.lock().unwrap().push(transaction.guards().to_vec());
+            });
             let label = format!("timed-out-{key}");
             completions_in_between(&fx, &hooked, &[correlation], &label, &taken);
             let request = wait_on(correlation, DEADLINE);
@@ -2423,6 +2441,12 @@ mod acceptance {
                 hooked.ran().recorded,
                 2,
                 "{key}: the observer judged both commits"
+            );
+            let look_applied = look_guards.lock().unwrap().clone();
+            let fence = vec![Guard::Fence(lease.task, lease.token)];
+            assert!(
+                matches!(&look_applied[..], [_, retry] if *retry == fence),
+                "{key}: the look's retry commits the event under the fence alone: {look_applied:?}"
             );
             assert_eq!(fx.rig.wait(correlation).state, WaitState::TimedOut, "{key}");
             let [(id, _)] = taken.lock().unwrap()[..] else {
@@ -2504,6 +2528,13 @@ mod acceptance {
             assert!(
                 matches!(&applied[..], [_, look] if look.first() == Some(&fence)),
                 "{key}: the look's applied commit starts with the fence: {applied:?}"
+            );
+            let (_, version) = fx.rig.task(lease.task);
+            let task_check = Guard::Check(Key::Task(lease.task), Expect::Version(version));
+            let settling = vec![fence, task_check];
+            assert!(
+                matches!(&applied[..], [_, look] if *look == settling),
+                "{key}: the look's applied commit holds the fence and the task check alone: {applied:?}"
             );
             let [(id, _)] = taken.lock().unwrap()[..] else {
                 panic!("{key}: the hook stored one completion")
