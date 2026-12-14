@@ -197,9 +197,9 @@ mod tests {
     };
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
-        CompartmentId, ContentHash, Cost, EvidenceRef, InstructionVersion, Key, Locator,
-        ModelVersion, PayloadRef, RunId, ScopeId, TaskId, Timestamp, TraceEntry, TraceId,
-        TraceKind, WorkerId,
+        CompartmentId, ContentHash, Cost, DeliveryId, DeliveryKey, Event, EventId, EventKind,
+        EvidenceRef, InstructionVersion, Key, Locator, ModelVersion, PayloadRef, RunId, ScopeId,
+        SourceId, TaskId, Timestamp, TraceEntry, TraceId, TraceKind, WorkerId,
     };
     use tod_core::trace::{
         MANIFEST_FORMAT, MAX_MANIFEST_LEN, Manifest, ManifestError, TraceContext, TraceError,
@@ -356,6 +356,10 @@ mod tests {
     }
 
     impl RecordStore for Flaky {
+        fn max_version(&self) -> u64 {
+            self.inner.max_version()
+        }
+
         fn now(&self) -> Result<Timestamp, PortError> {
             if *locked(&self.fail_now) {
                 return Err(PortError::new(PortErrorKind::Unavailable, READ_FAILED));
@@ -694,6 +698,67 @@ mod tests {
             (prompt.bytes(), prompt.breakpoint_offsets()),
             (&[][..], &[][..])
         );
+    }
+
+    /// Recording and rebuilding a request both reject a foreign event or trace entry even when the request's
+    /// compartment holds identical bytes.
+    #[test]
+    fn a_part_is_read_in_the_requests_compartment_alone() {
+        let ports = InMemoryPorts::new(3).ports();
+        let kernel = kernel(ports.clone());
+        let (home, away) = (context(1), context(100));
+        assert_ne!(home.compartment, away.compartment);
+        let event = |draw: u128, context: &TraceContext| {
+            let hash = ports
+                .blob_store
+                .put(context.compartment, b"event")
+                .expect("the blob store takes the blob");
+            let id = EventId::mint(at(1), draw).expect("time 1 has ids");
+            let delivery = DeliveryId::new(
+                SourceId::new("session").expect("a source name"),
+                DeliveryKey::new(&format!("d{draw}")).expect("a delivery key"),
+            );
+            let kind = EventKind::new("message").expect("a label");
+            let (scope, compartment) = (context.scope, context.compartment);
+            let record = Event::new(id, delivery, kind, hash, scope, compartment, at(1));
+            let put = Transaction::new().put(Record::Event(record), Expect::Absent);
+            ports.record_store.commit(put).expect("the event commits");
+            id
+        };
+        let request = |parts: Vec<EvidenceRef>| {
+            Manifest::new(parts, vec![], 11, ContentHash::of(b"eventanswer"))
+                .expect("no breakpoints")
+        };
+        let local = request(vec![
+            EvidenceRef::Event(event(1, &home)),
+            EvidenceRef::Trace(output(&kernel, &home, b"answer")),
+        ]);
+        let id = kernel
+            .record_model_request(&home, &local)
+            .expect("the request is recorded");
+        let prompt = kernel.rebuild_prompt(id).expect("the prompt rebuilds");
+        assert_eq!(prompt.bytes(), b"eventanswer");
+
+        let (foreign_event, foreign_entry) = (event(2, &away), output(&kernel, &away, b"answer"));
+        let rows = [
+            (vec![EvidenceRef::Event(foreign_event), local.parts()[1]], 0),
+            (vec![local.parts()[0], EvidenceRef::Trace(foreign_entry)], 1),
+        ];
+        for (parts, index) in rows {
+            let manifest = request(parts);
+            assert_eq!(
+                refusal(kernel.record_model_request(&home, &manifest)),
+                TraceError::ForeignPart(index)
+            );
+            let payload = TracePayload::Bytes(bytes_of(&manifest));
+            let id = kernel
+                .record_trace(&home, TraceLabel::Request.kind(), payload)
+                .expect("the entry is recorded");
+            assert_eq!(
+                refusal(kernel.rebuild_prompt(id)),
+                TraceError::ForeignPart(index)
+            );
+        }
     }
 
     /// The bound is checked before any part is read: the parts name nothing stored, and the refusal is the

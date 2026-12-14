@@ -1418,7 +1418,7 @@ fn shared_operation_at(oracle: Oracle, seed: u64) -> (Report, Schedule) {
 }
 
 /// The seed at which the fault plan nests slot 1's step at slot 0's blob put in `shared_operation_at`.
-const SHARED_OPERATION_SEED: u64 = 217;
+const SHARED_OPERATION_SEED: u64 = 25;
 
 fn shared_operation(oracle: Oracle) -> Shown {
     let seed = seed_of(1, 3, SHARED_OPERATION_SEED);
@@ -1511,7 +1511,7 @@ fn claimed_under_a_clock_move() -> (Scenario, Hooks, Overtaken) {
 /// commit. The lease was live when the commit entered the engine, and the claim is the task's first grant.
 #[test]
 fn a_claim_whose_commit_a_clock_move_overtakes_is_still_a_grant() {
-    for seed in [3, 42] {
+    for seed in [165, 335] {
         for oracle in [Oracle::On, Oracle::Off] {
             let (scenario, hooks, seen) = claimed_under_a_clock_move();
             let (report, _) = execute(scenario, CASE, seed, oracle, hooks);

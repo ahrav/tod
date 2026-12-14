@@ -25,16 +25,18 @@ formula. The panel held the decline, both holding seats named this change, and t
 The figures of the case, in `engine/tests/waves.rs`, at seed 0 with the oracle on and off: one planned task with
 one effect row has a planned figure of 56. Eight deliveries of its key stand unacknowledged at the stop, behind a
 pump of batch one and a worker that both rest through the fault phase. The pump makes 57 port calls, eight for
-the first delivery and seven for each repeat, and the worker 25 for its bind, claim, step, dispatch and finish:
-82 in all. Under the issue's formula the run failed with `liveness-bound` at 56 calls while the round in progress
+the first delivery and seven for each repeat, and the worker 29 for its bind, claim, step, dispatch and finish:
+86 in all. Under the issue's formula the run failed with `liveness-bound` at 56 calls while the round in progress
 still changed a record version, with eight deliveries stored and seven acknowledged. The intake cost is 70, eight
 calls for each of the eight arrivals and six for the backlog, and the bound is 126; the case
-`eight_deliveries_of_one_planned_key_finish_inside_the_bound_with_its_intake_term` passes at 82 calls.
+`eight_deliveries_of_one_planned_key_finish_inside_the_bound_with_its_intake_term` passes at 86 calls. The
+worker's figure is the reference kernel's on the default branch at 804f30c, where a bind makes six port calls
+and a dispatch ten; it was 25, and the run's 82, on the kernel this entry was first written against.
 
 The second case, `a_delivery_past_the_bound_with_its_intake_term_fails_with_liveness_bound`, holds the sum to its
 value. The engine charges each arrival it pushes, so the case adds deliveries of the key that reach the source
-through the world's handle, which the intake cost holds no charge for. Six of them end at 124 calls and pass.
-The seventh ends the run with `liveness-bound` at 126 calls, and the failure's detail names both terms: `the
+through the world's handle, which the intake cost holds no charge for. Five of them end at 121 calls and pass.
+The sixth ends the run with `liveness-bound` at 126 calls, and the failure's detail names both terms: `the
 liveness phase reached its bound of 126 port calls, 56 planned and 70 for the intake of its arrivals`. The detail
 names the two terms where the run plans a task and the intake cost is above zero, and keeps its earlier text
 elsewhere.
