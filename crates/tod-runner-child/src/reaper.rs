@@ -112,7 +112,7 @@ static UNKILLABLE: AtomicU32 = AtomicU32::new(0);
 static REFUSALS: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(test)]
-static COLLECTED: Mutex<BTreeMap<u32, ExitStatus>> = Mutex::new(BTreeMap::new());
+static COLLECTED: Mutex<BTreeMap<u32, (child::Wait, ExitStatus)>> = Mutex::new(BTreeMap::new());
 
 #[cfg(test)]
 mod tests {
@@ -127,7 +127,7 @@ mod tests {
     use tod_core::ports::runner::{RunEnd, RunPoll};
 
     use super::{COLLECTED, Handed, PACE, REFUSALS, UNKILLABLE};
-    use crate::child::{self, Launch, Status};
+    use crate::child::{self, Launch, Status, Wait};
     use crate::pump::Run;
     use crate::roles::{self, Identity};
 
@@ -201,13 +201,13 @@ mod tests {
     }
 
     #[track_caller]
-    fn collected_code(pid: u32) -> (Option<i32>, Option<i32>) {
-        let collected = COLLECTED
+    fn collected_code(pid: u32) -> (Wait, Option<i32>, Option<i32>) {
+        let (wait, collected) = COLLECTED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&pid)
             .expect("the reaper collected the child's exit status");
-        (collected.code(), collected.signal())
+        (wait, collected.code(), collected.signal())
     }
 
     #[track_caller]
@@ -265,15 +265,10 @@ mod tests {
                 RunPoll::Ended(RunEnd::Stopped),
                 "a poll behind the reaper's collection reads the run's end"
             );
-            let collected = COLLECTED
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&pid)
-                .expect("the reaper collected the child's exit status");
             assert_eq!(
-                (collected.code(), collected.signal()),
-                (None, Some(9)),
-                "the kill, the reaper's own where the hand-over owed it ({owed}), ended the child"
+                collected_code(pid),
+                (Wait::Std, None, Some(9)),
+                "the kill, the reaper's own where the hand-over owed it ({owed}), ended the child, and behind the kill the wait of the standard library collected it"
             );
             drop(failed);
         }
@@ -321,8 +316,8 @@ mod tests {
         );
         assert_eq!(
             collected_code(pid),
-            (Some(0), None),
-            "the wait collects the shell's own exit at its input's end"
+            (Wait::Raw, Some(0), None),
+            "the collecting wait, which runs behind the refused kill and the failed read, collects the shell's own exit at its input's end"
         );
         let polled = roles::guarded("the poll", move || run.poll());
         assert_eq!(
@@ -353,8 +348,8 @@ mod tests {
         );
         assert_eq!(
             collected_code(pid),
-            (Some(0), None),
-            "the wait collects the shell's own exit at its input's end: the kill reached a child that had exited"
+            (Wait::Std, Some(0), None),
+            "the wait of the standard library, which runs behind a kill that went out, collects the shell's own exit at its input's end: the kill reached a child that had exited"
         );
         let polled = roles::guarded("the poll", move || run.poll());
         assert_eq!(
@@ -379,8 +374,8 @@ mod tests {
         );
         assert_eq!(
             collected_code(pid),
-            (Some(0), None),
-            "the reaper thread collects the shell's own exit"
+            (Wait::Raw, Some(0), None),
+            "the reaper thread collects the shell's own exit by the collecting wait"
         );
         drop(failed);
     }
@@ -424,15 +419,10 @@ mod tests {
             RunPoll::Ended(RunEnd::Stopped),
             "a poll behind the reaper's collection reads the run's end"
         );
-        let collected = COLLECTED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&pid)
-            .expect("the reaper collected the child's exit status");
         assert_eq!(
-            (collected.code(), collected.signal()),
-            (Some(roles::WATCH_CODE), None),
-            "the reaper collects the child with the code of its own exit: no signal ended it"
+            collected_code(pid),
+            (Wait::Std, Some(roles::WATCH_CODE), None),
+            "the reaper collects the child with the code of its own exit: no signal ended it, and the wait of the standard library runs behind the read of its exit"
         );
         UNKILLABLE.store(0, Ordering::SeqCst);
     }
@@ -480,8 +470,8 @@ mod tests {
         );
         assert_eq!(
             collected_code(pid),
-            (Some(roles::WATCH_CODE), None),
-            "the reaper collects the child with the code of its own exit: no signal ended it"
+            (Wait::Raw, Some(roles::WATCH_CODE), None),
+            "the reaper collects the child with the code of its own exit by the collecting wait: no signal ended it"
         );
         let (refusals, signals) = child::kills(own);
         assert_eq!(

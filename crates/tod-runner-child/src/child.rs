@@ -416,10 +416,19 @@ pub(crate) fn raw_exit(pid: u32) -> Option<ExitStatus> {
         .remove(&pid)
 }
 
+/// `Wait` identifies where `collected` recovered the exit status: `raw_exit` (`Raw`) or `Child::try_wait` (`Std`).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wait {
+    Raw,
+    Std,
+}
+
 /// Tests use `collected` to recover an available exit status after `Status::Collected`.
 #[cfg(test)]
-pub(crate) fn collected(child: &mut Child) -> Option<ExitStatus> {
-    raw_exit(child.id()).or_else(|| child.try_wait().ok().flatten())
+pub(crate) fn collected(child: &mut Child) -> Option<(Wait, ExitStatus)> {
+    let raw = raw_exit(child.id()).map(|exit| (Wait::Raw, exit));
+    raw.or_else(|| Some((Wait::Std, child.try_wait().ok().flatten()?)))
 }
 
 #[cfg(test)]
