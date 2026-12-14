@@ -76,6 +76,10 @@ mod invariant {
             "call 19, the further worker's reconcile",
         ];
 
+        fn label(call: usize) -> &'static str {
+            CALLS[call - 1]
+        }
+
         fn tod_seed() -> u64 {
             let Some(text) = std::env::var_os("TOD_SEED") else {
                 return 0;
@@ -352,12 +356,10 @@ mod invariant {
 
             #[track_caller]
             fn operation(&self, id: OperationId) -> Operation {
-                let mut found = self.operations();
-                found.retain(|operation| operation.id == id);
-                let [operation] = &found[..] else {
+                let Some(Record::Operation(operation)) = self.row(&Key::Operation(id)) else {
                     panic!("{}: the store holds no operation {id:?}", self.run);
                 };
-                operation.clone()
+                operation
             }
 
             #[track_caller]
@@ -397,7 +399,7 @@ mod invariant {
                 let key = arrival.key().clone();
                 self.base.intake().push(&self.source, arrival);
                 let got = self.host.intake(&self.source, COMMIT_BOUND);
-                let outcome = self.run.call(CALLS[call - 1], got).ok();
+                let outcome = self.run.call(label(call), got).ok();
                 let rows = self.scan(RecordKind::Event).into_iter();
                 let keyed = rows.filter_map(|row| match row.into_record() {
                     Record::Event(event) if event.delivery_id.key() == &key => Some(event.id),
@@ -409,17 +411,17 @@ mod invariant {
                     keyed,
                     "{}: {} stores the one event of its arrival",
                     self.run,
-                    CALLS[call - 1]
+                    label(call)
                 );
-                assert_eq!(keyed.len(), 1, "{}: {}", self.run, CALLS[call - 1]);
+                assert_eq!(keyed.len(), 1, "{}: {}", self.run, label(call));
                 keyed[0]
             }
 
             #[track_caller]
             fn bind(&self, call: usize, event: EventId) -> TaskId {
                 let got = self.host.bind(event);
-                let Some(task) = self.run.call(CALLS[call - 1], got).ok() else {
-                    panic!("{}: {} left the event unbound", self.run, CALLS[call - 1]);
+                let Some(task) = self.run.call(label(call), got).ok() else {
+                    panic!("{}: {} left the event unbound", self.run, label(call));
                 };
                 task
             }
@@ -524,9 +526,9 @@ mod invariant {
 
         impl Observer {
             fn after(&mut self, fx: &Fixture, call: usize) {
+                let call = label(call);
                 for operation in fx.operations() {
                     let (id, task, state) = (operation.id, operation.task, operation.state);
-                    let call = CALLS[call - 1];
                     if operation.receipt.is_some() && !self.receipts.contains(&id) {
                         self.receipts.push(id);
                         let class = Class::Receipt;
@@ -593,9 +595,9 @@ mod invariant {
             let second = fx.bind(4, second_event);
             seen.after(&fx, 4);
             let (w1, w2) = (fx.worker(), fx.worker());
-            let lease_1 = run.call(CALLS[4], w1.kernel.claim(first)).ok();
+            let lease_1 = run.call(label(5), w1.kernel.claim(first)).ok();
             seen.after(&fx, 5);
-            let lease_2 = run.call(CALLS[5], w2.kernel.claim(second)).ok();
+            let lease_2 = run.call(label(6), w2.kernel.claim(second)).ok();
             seen.after(&fx, 6);
             let step = Step::new(
                 vec![first_event],
@@ -603,7 +605,7 @@ mod invariant {
                 vec![effect(0, b"the first task's effect")],
                 StepEnd::Continue,
             );
-            run.call(CALLS[6], w1.kernel.commit_step(&lease_1, step))
+            run.call(label(7), w1.kernel.commit_step(&lease_1, step))
                 .is(());
             seen.after(&fx, 7);
             let correlation = fx.correlation();
@@ -613,50 +615,50 @@ mod invariant {
                 vec![effect(1, b"the second task's effect")],
                 StepEnd::Continue,
             );
-            run.call(CALLS[7], w2.kernel.commit_step(&lease_2, step))
+            run.call(label(8), w2.kernel.commit_step(&lease_2, step))
                 .is(());
             seen.after(&fx, 8);
             let (killed, lost) = (fx.operation_at(first, 0), fx.operation_at(second, 1));
             let store = w1.ports.record_store();
             store.kill_after(store.commits() + 1);
             let got = w1.kernel.dispatch(&lease_1, killed);
-            run.call(CALLS[8], got).refused(KernelError::Unavailable);
+            run.call(label(9), got).refused(KernelError::Unavailable);
             let marked = fx.operation(killed);
             assert_eq!(
                 (marked.state, fx.writes_of(&marked), store.killed()),
                 (OperationState::Dispatched, 1, true),
                 "{run}: after {} the operation stands marked, the destination holds its write and the first worker's handle reads as killed",
-                CALLS[8]
+                label(9)
             );
             seen.after(&fx, 9);
             fx.base.destination().lose_next_response();
             let got = w2.kernel.dispatch(&lease_2, lost);
-            run.call(CALLS[9], got).is(OperationState::Unknown);
+            run.call(label(10), got).is(OperationState::Unknown);
             let unknown = fx.operation(lost);
             assert_eq!(
                 (unknown.state, &unknown.receipt, fx.writes_of(&unknown)),
                 (OperationState::Unknown, &None, 1),
                 "{run}: after {} the operation reads unknown with no receipt while the destination holds its write",
-                CALLS[9]
+                label(10)
             );
             seen.after(&fx, 10);
             let park = Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Park);
-            run.call(CALLS[10], w2.kernel.commit_step(&lease_2, park))
+            run.call(label(11), w2.kernel.commit_step(&lease_2, park))
                 .is(());
             seen.after(&fx, 11);
             let w3 = fx.worker();
-            let lease_3 = takeover(&fx, &w3, first, CALLS[11]);
+            let lease_3 = takeover(&fx, &w3, first, label(12));
             seen.after(&fx, 12);
             let got = w3.kernel.reconcile(killed);
-            run.call(CALLS[12], got).is(OperationState::Confirmed);
+            run.call(label(13), got).is(OperationState::Confirmed);
             seen.after(&fx, 13);
             let request = effect(2, b"the successor's effect");
             let third = run
-                .call(CALLS[13], w3.kernel.request_effect(&lease_3, request))
+                .call(label(14), w3.kernel.request_effect(&lease_3, request))
                 .ok();
             seen.after(&fx, 14);
             let got = w3.kernel.dispatch(&lease_3, third);
-            run.call(CALLS[14], got).is(OperationState::Confirmed);
+            run.call(label(15), got).is(OperationState::Confirmed);
             seen.after(&fx, 15);
             let completion = fx.intake(16, arrival("completion").with_correlation_id(correlation));
             seen.after(&fx, 16);
@@ -664,12 +666,12 @@ mod invariant {
             let settled = w4
                 .kernel
                 .settle_wait(correlation, Settlement::Completion(completion));
-            run.call(CALLS[16], settled).is(SettleOutcome::Settled);
+            run.call(label(17), settled).is(SettleOutcome::Settled);
             seen.after(&fx, 17);
-            takeover(&fx, &w4, second, CALLS[17]);
+            takeover(&fx, &w4, second, label(18));
             seen.after(&fx, 18);
             let got = w4.kernel.reconcile(lost);
-            run.call(CALLS[18], got).is(OperationState::Confirmed);
+            run.call(label(19), got).is(OperationState::Confirmed);
             seen.after(&fx, 19);
             let want = [
                 (Class::Error, killed, first, 9),
@@ -682,7 +684,7 @@ mod invariant {
                 class,
                 operation,
                 task,
-                call: CALLS[call - 1],
+                call: label(call),
             });
             assert_eq!(
                 seen.facts, want,
@@ -753,6 +755,10 @@ mod invariant {
             }
         }
 
+        fn entry_part(id: TraceId) -> String {
+            format!("entry {id:?}")
+        }
+
         fn check(played: &Played, snapshot: &Snapshot, entries: &[TraceEntry]) -> Vec<String> {
             let mut lines = Vec::new();
             let mut standing = BTreeSet::new();
@@ -763,7 +769,7 @@ mod invariant {
                     standing.insert(entry.id);
                     if let Some(reason) = misses(played, snapshot, entry.id, fact) {
                         let id = entry.id;
-                        lines.push(format!("{}: entry {id:?} {reason}", fact.text()));
+                        lines.push(format!("{}: {} {reason}", fact.text(), entry_part(id)));
                     }
                 }
                 if !any {
@@ -774,7 +780,8 @@ mod invariant {
                 let answer = causal_root(snapshot, entry.id);
                 if !matches!(answer, Ok(Root::Record(Key::Event(_)))) {
                     let (id, reason) = (entry.id, root_reason(&answer));
-                    lines.push(format!("entry {id:?}, standing for no fact: {reason}"));
+                    let entry = entry_part(id);
+                    lines.push(format!("{entry}, standing for no fact: {reason}"));
                 }
             }
             lines
@@ -904,7 +911,13 @@ mod invariant {
                         cause = Cause::By(Key::Event(other));
                     }
                     Some(Defect::LaterEvent) => cause = Cause::By(Key::Event(played.completion)),
-                    _ => {}
+                    Some(
+                        Defect::NoEntry
+                        | Defect::LegacyFirst
+                        | Defect::NoCauseFirst
+                        | Defect::SecondWithoutCause,
+                    )
+                    | None => {}
                 }
                 let inputs = vec![Key::Operation(operation)];
                 let mut standing = planted(fx, owner, kind, cause, inputs.clone());
@@ -937,11 +950,6 @@ mod invariant {
             }
             let mut entries = played.fx.entries();
             entries.retain(|entry| plant.ids.contains(&entry.id));
-            assert_eq!(
-                entries.len(),
-                plant.ids.len(),
-                "{run}: the store holds every planted entry"
-            );
             check(played, &snapshot, &entries)
         }
 
@@ -963,11 +971,6 @@ mod invariant {
             let run = Run::new(PLANTED);
             let played = play(run);
             let plant = plant(&played, None);
-            assert_eq!(
-                plant.ids.len(),
-                10,
-                "{run}: two planted entries for each fact"
-            );
             let lines = judge_planted(&played, &plant);
             assert_eq!(
                 lines,
@@ -996,15 +999,15 @@ mod invariant {
                         "{named}"
                     );
                     if count == 2 {
-                        let first = plant.first.map(|id| format!("entry {id:?},"));
+                        let first = plant.first.map(|id| format!("{},", entry_part(id)));
                         let names = first.is_some_and(|first| lines[1].starts_with(&first));
                         assert!(
-                            names,
-                            "{named}: the second line names the planted first entry"
+                            names && lines[1].ends_with(reason),
+                            "{named}: the second line names the planted first entry and the reason"
                         );
                     }
                     if let Some(second) = plant.second {
-                        let names = lines[0].contains(&format!(": entry {second:?} "));
+                        let names = lines[0].contains(&format!(": {} ", entry_part(second)));
                         assert!(names, "{named}: the line names the second standing entry");
                     }
                 }

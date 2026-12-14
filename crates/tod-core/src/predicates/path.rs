@@ -23,8 +23,7 @@ pub enum PathFault {
     NoCause(TraceId),
     /// `Dangling` identifies the entry whose `cause` or `inputs` references a missing record.
     Dangling(TraceId),
-    /// `NoRootKind` identifies the entry whose cause resolves to a stored `Scope`, `Task`, `Wait`, `Operation`,
-    /// `Subject`, `Link`, `Claim`, `SourceCursor` or `Note`.
+    /// `NoRootKind` identifies the entry whose cause names a stored record of a kind that the root rule refuses.
     NoRootKind(TraceId),
     /// `Cycle` identifies the entry whose cause names an entry the walk has passed.
     Cycle(TraceId),
@@ -127,23 +126,32 @@ mod tests {
 
     #[test]
     fn a_join_checks_each_input_at_every_entry_and_follows_its_cause() {
-        let mut fixture = with_event();
-        fixture.wait(1, 1, 50, WaitState::Completed);
-        fixture.event(2, ("alpha", "a2"), EventStatus::Handled, Some(1), Some(1));
-        fixture.entry(1, by(event(1)), Vec::new());
-        fixture.entry(5, by(event(1)), Vec::new());
-        let inputs = vec![Key::Wait(correlation(1)), event(2), entry(5)];
-        fixture.entry(2, by(entry(1)), inputs.clone());
-        fixture.entry(3, by(entry(2)), Vec::new());
-        for n in [2, 3] {
-            assert_eq!(walk(&fixture, n), Ok(Root::Record(event(1))), "entry {n}");
-        }
-        for input in &inputs {
-            let mut cut = fixture.clone();
-            cut.remove(input);
+        let joins = [
+            (by(entry(1)), Root::Record(event(1))),
+            (by(event(1)), Root::Record(event(1))),
+            (Cause::Legacy, Root::Legacy(trace_id(2))),
+        ];
+        for (join, root) in joins {
+            let mut fixture = with_event();
+            fixture.wait(1, 1, 50, WaitState::Completed);
+            fixture.event(2, ("alpha", "a2"), EventStatus::Handled, Some(1), Some(1));
+            fixture.entry(1, by(event(1)), Vec::new());
+            fixture.entry(5, by(event(1)), Vec::new());
+            let inputs = vec![Key::Wait(correlation(1)), event(2), entry(5)];
+            fixture.entry(2, join.clone(), inputs.clone());
+            fixture.entry(3, by(entry(2)), Vec::new());
             for n in [2, 3] {
-                let dangling = Err(PathFault::Dangling(trace_id(2)));
-                assert_eq!(walk(&cut, n), dangling, "{input:?} cut, from entry {n}");
+                let want = Ok(root.clone());
+                assert_eq!(walk(&fixture, n), want, "{join:?}, entry {n}");
+            }
+            for input in &inputs {
+                let mut cut = fixture.clone();
+                cut.remove(input);
+                for n in [2, 3] {
+                    let dangling = Err(PathFault::Dangling(trace_id(2)));
+                    let walked = walk(&cut, n);
+                    assert_eq!(walked, dangling, "{join:?}, {input:?} cut, from entry {n}");
+                }
             }
         }
     }
