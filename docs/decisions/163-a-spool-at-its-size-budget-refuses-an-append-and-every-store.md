@@ -163,22 +163,36 @@ statement on a hooked handle whose budget the page count has reached.
 counts 4,194,305, 268,386,271, 268,394,462 and 268,394,463: the file opens, reads its delivery, refuses an
 append with `FILE_FULL`, answers `LOG_FULL` to the advancing acknowledgement beside an empty log under a frame
 bound one frame below its charge, takes it at a bound of the charge, keeps a free-list count of 0 and a page count
-at least the planted one, and a new `open` keeps the acknowledged position. The control
+at least the planted one, and a new `open` keeps the acknowledged position; a second source's two deliveries
+stay stored behind that acknowledgement and are released by one acknowledgement behind the new `open`, and the
+helper's guard leaves the main file at no length. The control
 `an_acknowledgement_of_the_largest_deliveries_writes_fewer_frames_than_its_charge` leaves at most 976 frames in a
 truncated log behind one acknowledgement of four deliveries at both size bounds, on 512-byte pages, and moves the
 cursor to the fourth position with no delivery left; it is the tree's one guard of the constant 244, and it reads
 `PRAGMA secure_delete` as 0 on its handle.
 `a_peer_commit_before_the_write_lock_meets_the_budget_under_it` commits a peer's append from the hooked handle's
 `BEGIN` authorization: at the call's first `BEGIN` the append answers `FILE_FULL`, and at the retry's `BEGIN`
-behind a completed truncation it answers `LOG_FULL`, then a fresh append answers `FILE_FULL` with one `BEGIN`.
+behind a completed truncation it answers `LOG_FULL`, then a fresh append answers `FILE_FULL` with one `BEGIN`;
+where a peer's write at a later retry's `BEGIN` leaves the source's row damaged, that retry answers damage and
+the handle closes.
 `file_full_answers_ahead_of_a_failed_read_of_the_logs_metadata` points a hooked handle's log at a name too long to
 read, and then at a dangling link whose header cannot be opened: each cause answers `FILE_FULL` ahead of the
 metadata, the used pages ahead of the header, and with neither the append fails at that step and closes the
 handle. `a_free_list_count_at_or_above_the_page_count_is_damage` plants free-list counts of 4 and 1 under the
 page count, the page count, one above it, 2^31 and 2^32 - 1 at the budget.
 `the_capped_charge_holds_on_a_plain_file_with_one_row_a_position` lays files at 268,394,462 pages with full secure
-delete, with auto-vacuum, and with a repeated delivery row and no unique index: the first two answer `LOG_FULL`
-beside a frame bound of the capped charge, and the third answers damage with its cursor and rows unchanged.
+delete, with full and with incremental auto-vacuum, with fast secure delete, and with a repeated delivery row and
+no unique index: the first three answer `LOG_FULL` beside a frame bound of the capped charge and beside one a
+frame under the page count's charge, and pass at that charge; the file with fast secure delete passes at the
+capped charge; and the last answers damage with its cursor and rows unchanged.
+`an_acknowledgement_runs_its_added_statements_only_above_the_constant` plants 255,852,544 and 255,852,545 pages
+under a hooked handle: at the first count the acknowledgement reads the page count alone behind its `BEGIN`, and
+at the second it reads `auto_vacuum` and `secure_delete` too and prepares more `SELECT` statements.
+`at_the_budget_damage_and_exhausted_answer_ahead_of_file_full` holds the order of `append`'s answers for each
+cause of `FILE_FULL`: where a source with positions left answers `FILE_FULL`, a damaged source answers damage
+and closes the handle, and an exhausted source answers `EXHAUSTED`.
+`a_file_of_the_layouts_five_pages_is_sound_at_the_budget` reads a new spool as five pages with no free page: it
+answers `FILE_FULL` at a budget of five and takes an append at a budget of six.
 `an_acknowledgement_that_widens_the_source_row_on_a_full_leaf_takes_two_pages` is
 the drain's third condition. No case plants a file at the engine's last page with no free page, and no case holds
 a truncation back above 255,852,544 pages.

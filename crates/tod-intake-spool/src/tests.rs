@@ -4006,7 +4006,7 @@ fn a_spool_at_its_budget_refuses_an_append_and_runs_no_checkpoint() {
     assert_eq!(
         ((after, kept, read), statements.take()),
         ((begins + 1, counts, freelist), vec!["BEGIN", "page_count"]),
-        "the acknowledgement at the budget reads no free-list count"
+        "the acknowledgement at the budget: one more BEGIN, no free-list count, no auto-vacuum or secure-delete reading"
     );
     assert_eq!(
         hooked.acked(&name),
@@ -4138,8 +4138,10 @@ fn a_file_between_the_two_cutoffs_opens_and_drains() {
     for pages in [4_194_305, APPEND_CUTOFF + 1, ACK_CUTOFF, ACK_CUTOFF + 1] {
         let mut case = case("between-cutoffs");
         let (dir, handle) = small_pages(&mut case);
-        let name = source("producer");
+        let (name, peer) = (source("producer"), source("peer"));
         handle.append(&name, &arrival("a")).expect("append");
+        handle.append(&peer, &arrival("p")).expect("append");
+        handle.append(&peer, &arrival("q")).expect("append");
         drop(handle);
         let sparse = grow(&dir.join(FILE_NAME), pages);
         let mut handle = IntakeSpool::open(&dir).expect("the file opens");
@@ -4203,6 +4205,12 @@ fn a_file_between_the_two_cutoffs_opens_and_drains() {
             [],
             "the delivery is released at {pages} pages"
         );
+        let batch = handle.read(&peer, Position::START, 4).expect("read");
+        assert_eq!(
+            batch.arrivals(),
+            [arrival("p"), arrival("q")],
+            "the other source's deliveries stay stored at {pages} pages"
+        );
         assert!(
             pragma(&handle, "page_count") >= u64::from(pages),
             "the page count stands at {pages} or above"
@@ -4224,7 +4232,24 @@ fn a_file_between_the_two_cutoffs_opens_and_drains() {
             full,
             "an append after the new open at {pages} pages"
         );
+        assert_eq!(
+            handle.ack(&peer, at(BASE + 2)),
+            Ok(()),
+            "one acknowledgement of the other source's two deliveries at {pages} pages"
+        );
+        let batch = handle.read(&peer, Position::START, 4).expect("read");
+        assert_eq!(
+            batch.arrivals(),
+            [],
+            "the other source's deliveries are released at {pages} pages"
+        );
         drop((handle, sparse));
+        let left = std::fs::metadata(dir.join(FILE_NAME)).expect("the main file stands");
+        assert_eq!(
+            left.len(),
+            0,
+            "the guard cut the main file to no length at {pages} pages"
+        );
         case.remove();
     }
 }
@@ -4400,6 +4425,38 @@ fn a_peer_commit_before_the_write_lock_meets_the_budget_under_it() {
         seen(),
         (4, [0, 0, 1], 0),
         "the fresh append: one more BEGIN, four in all, and no further checkpoint statement"
+    );
+    hooked.budget = super::BUDGET;
+    full_log(&mut hooked, 2 * super::GROWTH);
+    let edit = other(&dir, Duration::from_secs(5));
+    let stored = name.clone();
+    statements.on_begin(6, move || {
+        edit.execute(
+            "UPDATE source SET acked = 1 WHERE name = ?1",
+            [stored.as_str().as_bytes()],
+        )
+        .expect("store an acknowledged position under the base");
+    });
+    let closed = |detail| {
+        Err(tod_core::port_error::PortError::new(
+            PortErrorKind::Unavailable,
+            detail,
+        ))
+    };
+    assert_eq!(
+        hooked.append(&name, &arrival("c")),
+        closed("the source's stored deliveries are damaged"),
+        "the retry behind the truncation meets a damaged source and answers damage"
+    );
+    assert_eq!(
+        seen(),
+        (6, [0, 0, 2], 0),
+        "two more BEGINs around one more truncating checkpoint, six in all, and no write statement"
+    );
+    assert_eq!(
+        hooked.last(&name),
+        closed("the spool handle closed after an engine error"),
+        "the retry's damage closed the handle"
     );
     drop((hooked, peer));
     case.remove();
@@ -4591,12 +4648,38 @@ fn the_capped_charge_holds_on_a_plain_file_with_one_row_a_position() {
         PortErrorKind::Unavailable,
         super::LOG_FULL,
     ));
-    let rows: [(&str, &str, &str); 3] = [
-        ("secure delete", "", "PRAGMA secure_delete = 1"),
-        ("auto-vacuum", "PRAGMA auto_vacuum = FULL", ""),
-        ("a repeated row", "", ""),
+    let rows: [(&str, &str, &str, &str, u64); 5] = [
+        (
+            "secure delete",
+            "",
+            "PRAGMA secure_delete = 1",
+            "secure_delete",
+            1,
+        ),
+        (
+            "auto-vacuum",
+            "PRAGMA auto_vacuum = FULL",
+            "",
+            "auto_vacuum",
+            1,
+        ),
+        (
+            "incremental auto-vacuum",
+            "PRAGMA auto_vacuum = INCREMENTAL",
+            "",
+            "auto_vacuum",
+            2,
+        ),
+        (
+            "fast secure delete",
+            "",
+            "PRAGMA secure_delete = FAST",
+            "secure_delete",
+            2,
+        ),
+        ("a repeated row", "", "", "auto_vacuum", 0),
     ];
-    for (row, before, after) in rows {
+    for (row, before, after, setting, value) in rows {
         let mut case = case("capped-charge");
         let dir = unlaid(&mut case);
         let connection = connect(&dir.join(FILE_NAME)).expect("connect");
@@ -4627,6 +4710,11 @@ fn the_capped_charge_holds_on_a_plain_file_with_one_row_a_position() {
                 .execute_batch(after)
                 .expect("set the pragma");
         }
+        assert_eq!(
+            pragma(&handle, setting),
+            value,
+            "{row}: the handle's connection reads {setting}"
+        );
         handle.frames = capped;
         let answer = handle.ack(&name, at(BASE + 1));
         if row == "a repeated row" {
@@ -4649,6 +4737,18 @@ fn the_capped_charge_holds_on_a_plain_file_with_one_row_a_position() {
                 .expect("read the rows");
             assert_eq!(rows, (base, 2), "{row}: the cursor and both rows stand");
             drop(read);
+        } else if row == "fast secure delete" {
+            assert_eq!(
+                answer,
+                Ok(()),
+                "{row}: the acknowledgement takes the capped charge"
+            );
+            assert_eq!(
+                handle.acked(&name),
+                Ok(at(BASE + 1)),
+                "{row}: the cursor moved"
+            );
+            drop(handle);
         } else {
             assert_eq!(
                 answer, log_full,
@@ -4659,11 +4759,170 @@ fn the_capped_charge_holds_on_a_plain_file_with_one_row_a_position() {
                 Ok(at(BASE)),
                 "{row}: the cursor stands"
             );
+            let charge = u64::from(pages) + 8_192;
+            handle.frames = charge - 1;
+            assert_eq!(
+                handle.ack(&name, at(BASE + 1)),
+                log_full,
+                "{row}: a frame bound one frame under the page count's charge"
+            );
+            handle.frames = charge;
+            assert_eq!(
+                handle.ack(&name, at(BASE + 1)),
+                Ok(()),
+                "{row}: the acknowledgement passes at the page count's charge"
+            );
+            assert_eq!(
+                handle.acked(&name),
+                Ok(at(BASE + 1)),
+                "{row}: the cursor moved"
+            );
             drop(handle);
         }
         drop(sparse);
         case.remove();
     }
+}
+
+#[test]
+fn an_acknowledgement_runs_its_added_statements_only_above_the_constant() {
+    let rows = [
+        (255_852_544, vec!["BEGIN", "page_count"]),
+        (
+            255_852_545,
+            vec!["BEGIN", "page_count", "auto_vacuum", "secure_delete"],
+        ),
+    ];
+    let mut selects = Vec::new();
+    for (pages, events) in rows {
+        let mut case = case("added-statements");
+        let (dir, handle) = small_pages(&mut case);
+        let name = source("producer");
+        handle.append(&name, &arrival("a")).expect("append");
+        drop(handle);
+        let sparse = grow(&dir.join(FILE_NAME), pages);
+        let (hooked, statements) = counted(&dir, Duration::from_millis(20));
+        assert_eq!(
+            pragma(&hooked, "page_count"),
+            u64::from(pages),
+            "the engine reads the planted count"
+        );
+        statements.take();
+        let before = statements.selects.load(Ordering::Relaxed);
+        assert_eq!(
+            hooked.ack(&name, at(BASE + 1)),
+            Ok(()),
+            "an advancing acknowledgement at {pages} pages"
+        );
+        assert_eq!(
+            statements.take(),
+            events,
+            "the acknowledgement's BEGIN and pragma readings at {pages} pages"
+        );
+        selects.push(statements.selects.load(Ordering::Relaxed) - before);
+        drop((hooked, sparse));
+        case.remove();
+    }
+    assert!(
+        selects[0] < selects[1],
+        "the count of covered rows adds a SELECT above 255,852,544 pages alone: {selects:?}"
+    );
+}
+
+#[test]
+fn at_the_budget_damage_and_exhausted_answer_ahead_of_file_full() {
+    let mut case = case("budget-order");
+    let (dir, created) = spool(&mut case);
+    let pages = pragma(&created, "page_count");
+    drop(created);
+    let (name, done, broken) = (source("producer"), source("done"), source("broken"));
+    let top = i64::try_from(BASE + (1 << 20)).expect("fits");
+    let edit = other(&dir, Duration::from_secs(5));
+    edit.execute(
+        "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2), (?3, ?2, 1)",
+        params![done.as_str().as_bytes(), top, broken.as_str().as_bytes()],
+    )
+    .expect("store an exhausted source and a damaged one");
+    drop(edit);
+    let answer = |kind, detail| Err(tod_core::port_error::PortError::new(kind, detail));
+    let rows = [
+        ("used pages", pages, super::MAX_FRAMES),
+        ("page count", super::BUDGET, pages + 2 * super::GROWTH - 1),
+    ];
+    for (cause, budget, frames) in rows {
+        let mut handle = IntakeSpool::open(&dir).expect("open");
+        (handle.budget, handle.frames) = (budget, frames);
+        assert_eq!(
+            handle.append(&name, &arrival("a")),
+            file_full(),
+            "the {cause}: a source with positions left answers FILE_FULL"
+        );
+        assert_eq!(
+            handle.append(&broken, &arrival("a")),
+            answer(
+                PortErrorKind::Unavailable,
+                "the source's stored deliveries are damaged"
+            ),
+            "the {cause}: a damaged source answers damage ahead of FILE_FULL"
+        );
+        assert_eq!(
+            handle.last(&name),
+            answer(
+                PortErrorKind::Unavailable,
+                "the spool handle closed after an engine error"
+            ),
+            "the {cause}: damage closed the handle"
+        );
+        drop(handle);
+        let mut handle = IntakeSpool::open(&dir).expect("open");
+        (handle.budget, handle.frames) = (budget, frames);
+        assert_eq!(
+            handle.append(&done, &arrival("a")),
+            answer(PortErrorKind::Refused, super::EXHAUSTED),
+            "the {cause}: an exhausted source answers EXHAUSTED ahead of FILE_FULL"
+        );
+        assert_eq!(
+            (handle.last(&done), handle.last(&name)),
+            (Ok(at(BASE + (1 << 20))), Ok(at(BASE))),
+            "the {cause}: the handle goes on and no position issued"
+        );
+        drop(handle);
+    }
+    case.remove();
+}
+
+#[test]
+fn a_file_of_the_layouts_five_pages_is_sound_at_the_budget() {
+    let mut case = case("layout-pages");
+    let (_, mut handle) = spool(&mut case);
+    let name = source("producer");
+    assert_eq!(
+        (
+            pragma(&handle, "page_count"),
+            pragma(&handle, "freelist_count")
+        ),
+        (5, 0),
+        "a new spool holds the layout's five pages and no free page"
+    );
+    handle.budget = 5;
+    assert_eq!(
+        handle.append(&name, &arrival("a")),
+        file_full(),
+        "an append at a budget of the five used pages"
+    );
+    assert_eq!(
+        handle.last(&name),
+        Ok(at(BASE)),
+        "the handle goes on and no position issued"
+    );
+    handle.budget = 6;
+    assert_eq!(
+        handle.append(&name, &arrival("a")),
+        Ok(at(BASE + 1)),
+        "an append one used page under the budget"
+    );
+    drop(handle);
+    case.remove();
 }
 
 #[test]
@@ -5473,6 +5732,7 @@ struct Statements {
     begins: AtomicU64,
     freelist: AtomicU64,
     writes: AtomicU64,
+    selects: AtomicU64,
     order: std::sync::Mutex<Vec<&'static str>>,
     denied: std::sync::Mutex<Option<&'static str>>,
     at_begin: std::sync::Mutex<Option<(u64, Action)>>,
@@ -5540,11 +5800,6 @@ fn counted(dir: &Path, wait: Duration) -> (IntakeSpool, Arc<Statements>) {
                     }
                 }
                 AuthAction::Pragma { pragma_name, .. }
-                    if pragma_name.eq_ignore_ascii_case("page_count") =>
-                {
-                    seen.push("page_count");
-                }
-                AuthAction::Pragma { pragma_name, .. }
                     if pragma_name.eq_ignore_ascii_case("freelist_count") =>
                 {
                     seen.freelist.fetch_add(1, Ordering::Relaxed);
@@ -5552,6 +5807,17 @@ fn counted(dir: &Path, wait: Duration) -> (IntakeSpool, Arc<Statements>) {
                     if seen.denies(Some("freelist_count")) {
                         return Authorization::Deny;
                     }
+                }
+                AuthAction::Pragma { pragma_name, .. } => {
+                    let read = ["page_count", "auto_vacuum", "secure_delete"]
+                        .into_iter()
+                        .find(|name| pragma_name.eq_ignore_ascii_case(name));
+                    if let Some(name) = read {
+                        seen.push(name);
+                    }
+                }
+                AuthAction::Select => {
+                    seen.selects.fetch_add(1, Ordering::Relaxed);
                 }
                 AuthAction::Insert {
                     table_name: "source" | "delivery",
