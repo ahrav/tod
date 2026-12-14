@@ -66,8 +66,7 @@ pub enum Rows {
 }
 
 /// When `ahead` is true, the run step registers each wait and requests each intent before the row's step.
-/// When `early_first` is true, the plan's first wait row is early and registered ahead, so each run makes a
-/// `register_wait` that starts with its completion pending.
+/// A forced wait row has `class == Class::Early` and `ahead == true`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Waits {
     pub rows: Rows,

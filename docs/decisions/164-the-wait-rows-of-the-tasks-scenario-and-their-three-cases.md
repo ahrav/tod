@@ -25,7 +25,10 @@ names its rows: effect rows alone (the effect-row cases, drawn as before), wait 
 plan each row's kind is drawn, two effect rows at most a task, and the first finding-serving task holds a wait
 row first and an effect row second, so the plan holds both kinds and a cancelled first task has an effect row
 for its cancel point. With `ahead` the run step registers every wait and requests every intent ahead of its
-step. With `early_first` the plan's first wait row is early and registered ahead.
+step. With `early_first` the plan's first wait row is early and registered ahead where the run enables `reorder`;
+in a run without that word the row keeps its drawn class, since a completion stored ahead of its wait is a
+reordering (36e4455). The all-words case enables every word at every seed, so its first wait row is forced at
+every seed.
 
 The plan records its draws in the trace ahead of the first fill under the kinds `0x0520` to `0x0523`: the slot
 count and the closing verb, each task, each row, and each wait row's deadline. The effect-row cases record theirs

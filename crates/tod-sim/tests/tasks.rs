@@ -128,14 +128,23 @@ mod plan {
     /// Literal bounds keep the test's size limits independent of the planner's constants.
     #[test]
     fn each_plan_keeps_its_sizes() {
+        let by_cohort = Shape {
+            profile: tod_sim::faults::Profile {
+                all_words: false,
+                ..crate::ALL_WORDS_SHAPE.profile
+            },
+            ..crate::ALL_WORDS_SHAPE
+        };
         let shapes = [
             (I2_SHAPE, I2),
             (crate::ALL_WORDS_SHAPE, crate::ALL_WORDS),
+            (by_cohort, "plan::early_first_by_cohort"),
             (waits::I3_SHAPE, waits::I3),
             (waits::I6_CRASH_SHAPE, waits::I6_CRASH),
             (waits::I6_STALE_SHAPE, waits::I6_STALE),
         ];
         for (shape, case) in shapes {
+            let mut forced_rows = BTreeSet::new();
             for seed in 0..64 {
                 let plan = TaskPlan::new(&shape, case, seed);
                 let at = format!("{case} seed {seed}");
@@ -209,7 +218,15 @@ mod plan {
                     let row = first.and_then(|task| task.rows.first()).copied();
                     let early =
                         matches!(row, Some(RowPlan::Wait(w)) if w.class == Class::Early && w.ahead);
-                    assert!(early, "{at}: the first wait row is early and ahead");
+                    assert_eq!(
+                        early, reorder,
+                        "{at}: the first wait row is early and ahead where the run enables reorder"
+                    );
+                    assert!(
+                        reorder || !shape.profile.all_words,
+                        "{at}: every word is enabled"
+                    );
+                    forced_rows.insert(early);
                 }
                 let findings: Vec<_> = plan.tasks.iter().filter_map(|task| task.finding).collect();
                 assert_eq!(findings, (0..plan.findings).collect::<Vec<_>>(), "{at}");
@@ -223,6 +240,15 @@ mod plan {
                 let cancelled = plan.tasks.iter().filter(|task| task.cancelled).count();
                 assert_eq!(cancelled, usize::from(shape.cancel), "{at}");
             }
+            let expected_rows: BTreeSet<bool> = match shape.waits.early_first {
+                true if shape.profile.all_words => [true].into(),
+                true => [false, true].into(),
+                false => BTreeSet::new(),
+            };
+            assert_eq!(
+                forced_rows, expected_rows,
+                "{case}: the seeds with a forced early row and those without"
+            );
         }
     }
 
