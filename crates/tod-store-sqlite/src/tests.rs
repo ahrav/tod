@@ -3416,8 +3416,6 @@ fn a_second_link_is_two_names_or_more() {
     remove(&dir);
 }
 
-/// `open` resolves the store directory once. Its checks and the engine's open read that one path while a link
-/// above the store changes between them.
 mod one_path {
     use std::cell::Cell;
     use std::fs::{self, File};
@@ -3475,17 +3473,40 @@ mod one_path {
         inner.connection.as_ref()?.path().map(PathBuf::from)
     }
 
-    /// The hook runs between the checks and the engine's open and points the link above the store at the
-    /// other directory.
+    /// The stable-link test serves as the control for the moved-link test.
     #[test]
-    fn a_link_above_the_store_that_moves_behind_the_checks_leaves_the_engine_on_the_checked_store()
-    {
+    fn a_store_opens_through_a_link_above_it_at_its_canonical_path() {
+        let (mut case, [checked_above, checked, ..]) = fixture("one-path-stable-link");
+        let link = case.path().join("link");
+        symlink(&checked_above, &link).expect("link to the directory above the checked store");
+        case.planted("link");
+        let store = SqliteStore::open(&link.join("store"), clock()).expect("open through the link");
+        let canonical = fs::canonicalize(&checked).expect("the checked store's canonical path");
+        assert_eq!(main_file(&store), Some(canonical.join(FILE_NAME)));
+        assert_eq!(store.fault(), None);
+        assert!(store.get(&subject(1).key()).expect("get").is_some());
+        drop(store);
+        case.remove();
+    }
+
+    /// The hook runs between the checks and the engine's open and points the link above the store at the
+    /// other directory. `SqliteStore::enter` returns `Err(OpenError::NotRegularFile)`, preserving both stores,
+    /// their logs, and the linked file.
+    #[test]
+    fn a_link_above_the_store_that_moves_behind_the_checks_is_refused() {
         let (mut case, [checked_above, checked, other_above, other, linked]) =
             fixture("one-path-moved-link");
         let link = case.path().join("link");
         symlink(&checked_above, &link).expect("link to the directory above the checked store");
         case.planted("link");
-        let before = (store_and_log(&other), fs::read(&linked).expect("read"));
+        let stores = || {
+            (
+                store_and_log(&checked),
+                store_and_log(&other),
+                fs::read(&linked).expect("read"),
+            )
+        };
+        let before = stores();
         let moved = Cell::new(0);
         let moves = |path: &Path| {
             let handle = File::open(path);
@@ -3494,35 +3515,24 @@ mod one_path {
             moved.set(moved.get() + 1);
             handle
         };
-        let store = SqliteStore::enter(&link.join("store"), clock(), &moves, &File::sync_all)
-            .expect("the store the checks read opens");
+        let answer =
+            SqliteStore::enter(&link.join("store"), clock(), &moves, &File::sync_all).map(drop);
         assert_eq!(
             (moved.get(), fs::read_link(&link).expect("read the link")),
             (1, other_above),
             "the hook ran once and left the link at the other directory"
         );
-        let canonical = fs::canonicalize(&checked).expect("the checked store's canonical path");
-        assert_eq!(
-            main_file(&store),
-            Some(canonical.join(FILE_NAME)),
-            "the engine opened the file of the directory the checks read"
-        );
-        assert_eq!(store.fault(), None);
-        assert!(store.get(&subject(1).key()).expect("get").is_some());
-        assert!(store.get(&subject(2).key()).expect("get").is_none());
-        drop(store);
-        let after = (store_and_log(&other), fs::read(&linked).expect("read"));
-        assert!(
-            after == before,
-            "the other store and the linked file changed"
-        );
-        assert!(!other.join(format!("{FILE_NAME}-shm")).exists());
+        assert_eq!(answer, Err(OpenError::NotRegularFile));
+        assert!(stores() == before, "a store or the linked file changed");
+        for dir in [&checked, &other] {
+            assert!(!dir.join(format!("{FILE_NAME}-shm")).exists());
+        }
         case.remove();
     }
 
-    /// The hook moves the directory above the store aside and puts a link to the other directory at its name,
-    /// so the resolved path holds a link when the engine opens the file. The engine rejects the symlink, and
-    /// both stores keep their bytes.
+    /// The hook moves the directory above the store aside and puts a link to the other directory at its name.
+    /// The named path and the previously resolved path both reach the other store when the engine attempts the
+    /// open. The engine rejects the symlink, and both stores keep their bytes.
     #[test]
     fn a_link_that_takes_a_name_of_the_resolved_path_behind_the_checks_is_refused_by_the_engine() {
         let (case, [checked_above, checked, other_above, other, linked]) =
@@ -3565,18 +3575,27 @@ mod one_path {
 
     #[test]
     fn a_store_directory_that_cannot_be_opened_is_answered_at_the_resolution() {
-        let (case, [_, checked, ..]) = fixture("one-path-unreadable");
+        let (mut case, [_, checked, ..]) = fixture("one-path-unreadable");
+        let empty = case.store("empty");
+        fs::create_dir(&empty).expect("make a directory with no store file");
         let before = store_and_log(&checked);
         owner_only(&checked, 0o300);
+        owner_only(&empty, 0o300);
         let privileged = File::open(&checked).is_ok();
-        let answer = SqliteStore::open(&checked, clock()).map(drop);
+        let answers = [&checked, &empty].map(|dir| SqliteStore::open(dir, clock()).map(drop));
         owner_only(&checked, 0o700);
+        owner_only(&empty, 0o700);
         let refused = OpenError::Failed {
             step: "resolve the store directory",
             class: ErrorClass::Io,
             code: 13,
         };
-        assert_eq!(answer, if privileged { Ok(()) } else { Err(refused) });
+        let opened = if privileged { Ok(()) } else { Err(refused) };
+        assert_eq!(
+            answers,
+            [opened, Err(OpenError::NotRegularFile)],
+            "a sound store, and a directory whose earlier check refuses it"
+        );
         assert!(store_and_log(&checked) == before, "the store changed");
         case.remove();
     }

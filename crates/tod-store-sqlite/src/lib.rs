@@ -173,8 +173,10 @@ impl SqliteStore {
         // `create` reapplies both modes because the umask can clear owner bits.
         fs::set_permissions(dir, Permissions::from_mode(OWNER_DIR))
             .map_err(OpenError::io("set the store directory's mode"))?;
-        let path = resolve(dir)?.0.join(FILE_NAME);
         let held = open(dir);
+        let resolved = resolve(dir)?;
+        same_directory(dir, &resolved)?;
+        let path = resolved.join(FILE_NAME);
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -222,8 +224,7 @@ impl SqliteStore {
     }
 
     /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
-    /// or another non-directory entry, where the canonical path of `dir` names a different directory, or when
-    /// `dir/store.db` is absent or is
+    /// or another non-directory entry, or when `dir/store.db` is absent or is
     /// no regular file, or where an engine file beside it (the log, its shared-memory index, a rollback
     /// journal) has an irregular file type or is a regular file with more than one hard link. `open` returns
     /// `ModeBits` where `dir`, `store.db` or an engine file
@@ -250,6 +251,9 @@ impl SqliteStore {
     /// write.
     ///
     /// `open` refuses a main file without the owner's write bit for every process, a privileged one included.
+    ///
+    /// Before the engine opens `store.db`, `open` returns `NotRegularFile` if the named and resolved
+    /// directories have different device or inode numbers.
     ///
     /// `open` refuses as `Damaged` a main file whose length is no whole number of pages, with or without a log
     /// beside it, also where the engine's own recovery could rebuild the cut page from the log: the adapter
@@ -297,14 +301,14 @@ impl SqliteStore {
     ) -> Result<Self, OpenError> {
         let dir = &absolute(dir)?;
         // A trailing separator makes lstat follow the final symbolic link on Unix.
-        match fs::symlink_metadata(dir.components().as_path()) {
-            Ok(found) if found.is_dir() => {}
+        let directory = match fs::symlink_metadata(dir.components().as_path()) {
+            Ok(found) if found.is_dir() => found,
             Err(error) if !absent(&error) => {
                 return Err(OpenError::io("read the store directory's metadata")(error));
             }
             _ => return Err(OpenError::NotRegularFile),
-        }
-        let (dir, directory) = &resolve(dir)?;
+        };
+        let (named, dir) = (dir, &resolve(dir)?);
         let path = dir.join(FILE_NAME);
         let Some(file) = regular(&path)? else {
             return Err(OpenError::NotRegularFile);
@@ -334,6 +338,7 @@ impl SqliteStore {
             return Err(OpenError::setting(OPEN_FILE));
         }
         let held = open(dir);
+        same_directory(named, dir)?;
         let connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| validate(&connection, layout::STEPS, &path));
@@ -923,29 +928,32 @@ fn absolute(dir: &Path) -> Result<PathBuf, OpenError> {
     std::path::absolute(dir).map_err(OpenError::io("resolve the store directory"))
 }
 
-/// `resolve` returns the canonical path for `dir` and the metadata from the handle opened at that path.
-/// `resolve` accepts the canonical path only when that handle and a handle opened at `dir` have the same
-/// device and inode numbers.
-/// `resolve` returns `NotRegularFile` if the canonical path names a different directory or the entry is missing.
-fn resolve(dir: &Path) -> Result<(PathBuf, fs::Metadata), OpenError> {
-    let failed = |error: std::io::Error| {
-        if absent(&error) {
-            return OpenError::NotRegularFile;
-        }
-        OpenError::io("resolve the store directory")(error)
+/// `resolve` returns the canonical path for `dir`, or `NotRegularFile` if the entry is missing.
+fn resolve(dir: &Path) -> Result<PathBuf, OpenError> {
+    fs::canonicalize(dir).map_err(unresolved)
+}
+
+/// Distinct mount views can share a directory's device and inode numbers while exposing different `store.db`
+/// files.
+fn same_directory(named: &Path, resolved: &Path) -> Result<(), OpenError> {
+    let (named, resolved) = (File::open(named), File::open(resolved));
+    let (named, resolved) = (named.map_err(unresolved)?, resolved.map_err(unresolved)?);
+    let identity = |handle: &File| {
+        let found = handle.metadata().map_err(unresolved)?;
+        Ok::<_, OpenError>((found.dev(), found.ino()))
     };
-    let path = fs::canonicalize(dir).map_err(failed)?;
-    let named = File::open(dir).map_err(failed)?;
-    let found = File::open(&path).map_err(failed)?;
-    let (named, found) = (
-        named.metadata().map_err(failed)?,
-        found.metadata().map_err(failed)?,
-    );
-    if (named.dev(), named.ino()) == (found.dev(), found.ino()) {
-        Ok((path, found))
+    if identity(&named)? == identity(&resolved)? {
+        Ok(())
     } else {
         Err(OpenError::NotRegularFile)
     }
+}
+
+fn unresolved(error: std::io::Error) -> OpenError {
+    if absent(&error) {
+        return OpenError::NotRegularFile;
+    }
+    OpenError::io("resolve the store directory")(error)
 }
 
 fn regular(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
