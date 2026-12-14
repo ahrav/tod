@@ -5848,7 +5848,8 @@ mod tests {
         RecordStore, TRANSACTION_BOUND, Transaction, Versioned, conformance, conformance_indexed,
         correlation_id, equal_read_holds_its_rules, equal_reads, exact_time_reads, filtered_scan,
         holds, index_entries, judge, land_paged, leaves_in_the_commit_that_changes_it, put_new,
-        read_in_pages, scan, touched, wait_of, waits_of_a_task, with_schema,
+        read_in_pages, scan, source_holds_its_rules, source_pages_are_slices, touched, wait_of,
+        waits_of_a_task, with_schema,
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
@@ -6546,6 +6547,15 @@ mod tests {
         /// After the stopped handle's first refused commit, each `Source` query keeps the keys of its first
         /// answer, with each key's current version.
         StoppedFreezesSourceKeysAtItsStop,
+        /// The live handle's `Source` rows keep a key's last-read row across a put that changes the named field
+        /// of its cursor and leaves the other two of position, check and failure as read.
+        SourceLosesAChangeOfOnly(Lone),
+        /// A `Source` page at a limit under the largest holds at most half the page bound's records.
+        /// `run_faulty` gives the fault to the stopped handle.
+        SourceHalvesAPageUnderTheLargestLimit,
+        /// The handle built with a peer returns the row its peer read last for a key whose stored cursor
+        /// differs from that row in the position alone. The peer keeps each `Source` row it reads.
+        StoppedReadsAPositionOnceItsPeerHas,
         WithLeavesOutAKey,
         WithReturnsAnotherVersionOfAKey,
         GetChangesTheBodyOfAKey,
@@ -6616,6 +6626,29 @@ mod tests {
         PendingAlertAt,
     }
 
+    /// `Lone` names the one field of position, check and failure in which two rows of a cursor differ.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Lone {
+        Position,
+        Check,
+        Failure,
+    }
+
+    impl Lone {
+        /// Whether `old` and `new` are cursors that differ in this field and agree in the other two.
+        fn alone_changed(self, old: &Record, new: &Record) -> bool {
+            let (Record::SourceCursor(old), Record::SourceCursor(new)) = (old, new) else {
+                return false;
+            };
+            let changed = [
+                old.position != new.position,
+                old.checked_at != new.checked_at,
+                old.last_failure != new.last_failure,
+            ];
+            changed == [Self::Position, Self::Check, Self::Failure].map(|field| field == self)
+        }
+    }
+
     /// Each `Fault` injects a `RecordStore` contract violation for `conformance` or `conformance_indexed` to detect.
     /// The caching faults keep indexed answers by query on their own handle and drop them on that handle's
     /// successful commits.
@@ -6642,6 +6675,8 @@ mod tests {
         sources: Mutex<BTreeMap<Key, Versioned>>,
         /// Whether the handle has refused a commit with `Unavailable`.
         stopped: Mutex<bool>,
+        /// The handle whose `sources` the fault `StoppedReadsAPositionOnceItsPeerHas` reads.
+        peer: Option<&'a Self>,
     }
 
     impl<'a> Faulty<'a> {
@@ -6665,6 +6700,7 @@ mod tests {
                 refused: Mutex::new(Vec::new()),
                 sources: Mutex::new(BTreeMap::new()),
                 stopped: Mutex::new(false),
+                peer: None,
             }
         }
 
@@ -7613,6 +7649,42 @@ mod tests {
                     };
                     return Ok(rows.into_iter().map(held).collect());
                 }
+                (Fault::SourceLosesAChangeOfOnly(lone), _) if *entry == IndexEntry::Source => {
+                    let rows = self.inner.records_with(entry, after, limit)?;
+                    let mut kept = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+                    let held = |row: Versioned| {
+                        let key = row.record().key();
+                        let lost = |old: &Versioned| lone.alone_changed(old.record(), row.record());
+                        if !kept.get(&key).is_some_and(lost) {
+                            kept.insert(key.clone(), row);
+                        }
+                        kept[&key].clone()
+                    };
+                    return Ok(rows.into_iter().map(held).collect());
+                }
+                (Fault::SourceHalvesAPageUnderTheLargestLimit, _)
+                    if *entry == IndexEntry::Source && limit != PageLimit::MAX =>
+                {
+                    let rows = self.inner.records_with(entry, after, limit)?;
+                    return Ok(rows.into_iter().take(PAGE_BOUND / 2).collect());
+                }
+                (Fault::StoppedReadsAPositionOnceItsPeerHas, _) if *entry == IndexEntry::Source => {
+                    let rows = self.inner.records_with(entry, after, limit)?;
+                    let Some(peer) = self.peer else {
+                        let mut kept = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+                        kept.extend(rows.iter().map(|row| (row.record().key(), row.clone())));
+                        return Ok(rows);
+                    };
+                    let kept = peer.sources.lock().unwrap_or_else(PoisonError::into_inner);
+                    let read = |row: Versioned| {
+                        let behind = |old: &&Versioned| {
+                            Lone::Position.alone_changed(old.record(), row.record())
+                        };
+                        let old = kept.get(&row.record().key()).filter(behind).cloned();
+                        old.unwrap_or(row)
+                    };
+                    return Ok(rows.into_iter().map(read).collect());
+                }
                 (Fault::StoppedEndsSourceAtItsFirstPage, Some(_))
                     if *entry == IndexEntry::Source =>
                 {
@@ -8060,8 +8132,17 @@ mod tests {
             | Fault::StoppedKeepsSourceBodies
             | Fault::StoppedEndsSourceAtItsFirstPage
             | Fault::StoppedEndsSourceAtTheLargestLimit
-            | Fault::StoppedFreezesSourceKeysAtItsStop => {
+            | Fault::StoppedFreezesSourceKeysAtItsStop
+            | Fault::SourceHalvesAPageUnderTheLargestLimit => {
                 conformance_indexed(&inner, &worker, &Faulty::new(&stopped, fault), 1);
+            }
+            Fault::StoppedReadsAPositionOnceItsPeerHas => {
+                let live = Faulty::new(&inner, fault);
+                let halted = Faulty {
+                    peer: Some(&live),
+                    ..Faulty::new(&stopped, fault)
+                };
+                conformance_indexed(&live, &worker, &halted, 1);
             }
             _ => conformance_indexed(&Faulty::new(&inner, fault), &worker, &stopped, 1),
         }
@@ -8803,6 +8884,79 @@ mod tests {
     )]
     fn the_second_suite_catches_a_stopped_handle_that_freezes_its_source_keys_at_its_stop() {
         run_faulty(Fault::StoppedFreezesSourceKeysAtItsStop);
+    }
+
+    /// The first of the three puts on the changed cursor moves its position alone.
+    #[test]
+    #[should_panic(expected = "keeps it in the read, read before any scan")]
+    fn the_second_suite_catches_a_source_row_that_loses_a_change_of_its_position_alone() {
+        run_faulty(Fault::SourceLosesAChangeOfOnly(Lone::Position));
+    }
+
+    /// The second of the three puts sets the cursor's check alone.
+    #[test]
+    #[should_panic(expected = "keeps it in the read, read before any scan")]
+    fn the_second_suite_catches_a_source_row_that_loses_a_change_of_its_check_alone() {
+        run_faulty(Fault::SourceLosesAChangeOfOnly(Lone::Check));
+    }
+
+    /// The third of the three puts gives a failure to a cursor that held none, so the row before it and the
+    /// row behind it differ in the failure.
+    #[test]
+    #[should_panic(expected = "keeps it in the read, read before any scan")]
+    fn the_second_suite_catches_a_source_row_that_loses_the_first_failure_of_its_cursor() {
+        run_faulty(Fault::SourceLosesAChangeOfOnly(Lone::Failure));
+    }
+
+    /// The stopped handle's walks take a limit of more than half the page bound and under the largest.
+    #[test]
+    #[should_panic(
+        expected = "Source: the stopped handle pages the cursors as the live handle does"
+    )]
+    fn the_second_suite_catches_a_stopped_handle_that_cuts_a_source_page_to_half_the_bound() {
+        run_faulty(Fault::SourceHalvesAPageUnderTheLargestLimit);
+    }
+
+    /// The slices rule walks one limit of more than half the page bound and under the largest.
+    #[test]
+    #[should_panic(expected = "Source: each page of 33 equals the same slice of a filter of scan")]
+    fn source_slices_reject_a_page_under_the_largest_limit_cut_to_half_the_bound() {
+        let inner = InMemoryRecordStore::new();
+        let mut mint = Mint::new(Timestamp::from_millis(0), 1);
+        for _ in 0..=PAGE_BOUND / 2 {
+            put_new(&inner, &mint.record(RecordKind::SourceCursor, false));
+        }
+        let expected = scan(&inner, RecordKind::SourceCursor);
+        let store = Faulty::new(&inner, Fault::SourceHalvesAPageUnderTheLargestLimit);
+        source_pages_are_slices(&store, &PagedRead::With(IndexEntry::Source), &expected);
+    }
+
+    /// The stopped handle reads first behind the put that moves the cursor's position.
+    #[test]
+    #[should_panic(
+        expected = "Source: after a put, the stopped handle pages the changed cursor as the live handle does"
+    )]
+    fn the_second_suite_catches_a_stopped_handle_that_reads_a_position_once_the_live_handle_has() {
+        run_faulty(Fault::StoppedReadsAPositionOnceItsPeerHas);
+    }
+
+    /// The source rule's fixture on a scratch store: four cursors past a full page, a failure on every third,
+    /// one cursor committed between two pages, and one failure set by the last of the three puts.
+    #[test]
+    fn the_source_fixture_stores_the_bound_plus_four_cursors_and_a_failure_on_every_third() {
+        let store = InMemoryRecordStore::new();
+        let (worker, stopped) = (store.worker(), store.worker());
+        stopped.kill_after(0);
+        let mut mint = Mint::new(Timestamp::from_millis(0), 1);
+        source_holds_its_rules(&store, &worker, &stopped, &mut mint);
+        let cursors = scan(&store, RecordKind::SourceCursor);
+        assert_eq!(cursors.len(), PAGE_BOUND + 4 + 1);
+        let failed = |row: &&Versioned| match row.record() {
+            Record::SourceCursor(cursor) => cursor.last_failure.is_some(),
+            _ => false,
+        };
+        let failed = cursors.iter().filter(failed).count();
+        assert_eq!(failed, (PAGE_BOUND + 4).div_ceil(3) + 1);
     }
 
     #[test]
