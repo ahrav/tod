@@ -89,12 +89,15 @@ a usable `spool.lock` with the file removed by name and with a link at the name,
 The umask case asserts the file's mode, and the case on openers of a refused file compares the log's index.
 The case
 `a_lock_file_with_a_second_hard_link_admits_one_handle_and_the_engine_keeps_its_lock_on_the_main_file` puts a
-second name of `spool.db` at the lock file's name while no handle is open, and reads the process's record
-locks on `spool.db` from the system's lock table, `/proc/locks`. The handle that `open` returns holds the lock
-that a handle under a lock file of one link holds, behind `open`'s return and behind a second `open` of the
-same process, which is refused at the directory's lock. That handle holds the directory's lock exclusively and
-reads the delivery an earlier handle accepted, and its close leaves every entry of the directory and every
-byte of the main file as they were; a later handle appends, reads and acknowledges. A last row gives a lock
+second name of `spool.db` at the lock file's name while no handle is open, and reads the record locks that the
+process's own descriptors on `spool.db` hold, from the lock lines of `/proc/self/fdinfo`. A first form of the
+case read the system's lock table, `/proc/locks`, and failed in 20 of 40 workspace test runs that ran eight at
+a time: the table's listing showed a line twice or missed it while other processes' locks changed it. The
+handle that `open` returns holds the lock that a handle under a lock file of one link holds, behind `open`'s
+return and behind a second `open` of the same process, which is refused at the directory's lock. That handle
+holds the directory's lock exclusively and reads the delivery an earlier handle accepted, and its close leaves
+every entry of the directory and every byte of the main file as they were; a later handle appends, reads and
+acknowledges. A last row gives a lock
 file on an inode of its own a spare name, and its handle holds the directory's lock exclusively too. On the
 code before this rule the case fails at its first comparison: the process holds no record lock on `spool.db`
 behind `open`'s return. On a form that opens the file and reads the count of the opened descriptor it fails

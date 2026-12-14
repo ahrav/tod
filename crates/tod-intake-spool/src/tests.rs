@@ -5474,30 +5474,29 @@ fn a_directory_without_a_usable_opening_lock_opens_one_handle_at_a_time() {
     });
 }
 
-/// `record_locks` returns `(mode, start, end)` for POSIX locks that match this process's PID and `path`'s inode
-/// number, including matches on other devices.
+/// `record_locks` returns `(mode, start, end)` for each POSIX lock that `/proc/self/fdinfo` lists under a
+/// descriptor of this process whose device and inode are those of `path`.
 fn record_locks(path: &Path) -> Vec<(String, String, String)> {
     use std::os::unix::fs::MetadataExt;
-    let inode = std::fs::symlink_metadata(path)
-        .expect("read the file's metadata")
-        .ino()
-        .to_string();
-    let process = std::process::id().to_string();
-    let table = std::fs::read_to_string("/proc/locks").expect("read the system's lock table");
-    let mut found: Vec<_> = table
-        .lines()
-        .filter_map(|line| {
+    let file = std::fs::symlink_metadata(path).expect("read the file's metadata");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fd").expect("list the process's descriptors") {
+        let entry = entry.expect("a descriptor's entry");
+        let Ok(open) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+        if (open.dev(), open.ino()) != (file.dev(), file.ino()) {
+            continue;
+        }
+        let info = std::fs::read_to_string(Path::new("/proc/self/fdinfo").join(entry.file_name()))
+            .expect("read the descriptor's lock lines");
+        for line in info.lines() {
             let fields: Vec<&str> = line.split_whitespace().collect();
-            match fields[..] {
-                [_, "POSIX", _, mode, holder, file, start, end]
-                    if holder == process && file.rsplit(':').next() == Some(inode.as_str()) =>
-                {
-                    Some((mode.to_owned(), start.to_owned(), end.to_owned()))
-                }
-                _ => None,
+            if let ["lock:", _, "POSIX", _, mode, _, _, start, end] = fields[..] {
+                found.push((mode.to_owned(), start.to_owned(), end.to_owned()));
             }
-        })
-        .collect();
+        }
+    }
     found.sort();
     found
 }
@@ -5557,8 +5556,8 @@ fn a_lock_file_with_a_second_hard_link_admits_one_handle_and_the_engine_keeps_it
     let engine = record_locks(&path);
     assert!(
         unlocked.is_empty() && !engine.is_empty() && shared("beside the gated handle"),
-        "under a lock file of one link the handle shares the directory's lock, and the lock table shows \
-         the engine's lock on the main file beside the handle alone: {unlocked:?}, {engine:?}"
+        "under a lock file of one link the handle shares the directory's lock, and the process's \
+         descriptors show the engine's lock on the main file beside the handle alone: {unlocked:?}, {engine:?}"
     );
     drop(gated);
     std::fs::remove_file(&lock).expect("remove spool.lock by name");
