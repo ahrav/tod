@@ -1483,10 +1483,12 @@ mod acceptance {
                 .kernel()
                 .begin_run(&lease, vanished.run, &[])
                 .unwrap();
-            let (settler, scope) = (peer.worker.kernel.clone(), vanished.scope);
+            let (settler, scope) = (Arc::downgrade(&peer.worker.kernel), vanished.scope);
+            let watched = settler.clone();
             let stand_in = Arc::downgrade(vanished.stand_in());
             vanished.stand_in().on_call(Box::new(move || {
                 let sent = stand_in.upgrade().unwrap().calls().pop().unwrap();
+                let settler = settler.upgrade().expect("the peer's kernel stands");
                 let settled = settler.settle_spend(scope, sent.correlation, NOTHING);
                 assert_eq!(
                     settled,
@@ -1518,6 +1520,11 @@ mod acceptance {
                 (spend.holds.len(), spend.settled, version),
                 (0, NOTHING, 2),
                 "the turn's own settle posted nothing"
+            );
+            drop(peer);
+            assert!(
+                watched.upgrade().is_none(),
+                "the stand-in's hook holds the peer's kernel weakly"
             );
 
             for moment in moments {
