@@ -33,8 +33,11 @@ lead's rulings for the port's first caller after the review of the port's pull r
    nonempty prompt, and with offsets that pass the prompt and fall, each under a fresh id it mints from `run` with
    the draws from `0x8100` up, and each must be answered within its quote and refused by none. The rising probe
    is `[first, len + 1]`, where `first` is 1 for a nonempty prompt, a positive cut inside it, and 0 for an empty
-   one: an adapter that refuses a cut past the end only behind a nonempty instruction prefix meets it. An empty
-   prompt takes three shapes, since no offsets fall inside it. The case
+   one: an adapter that refuses a cut past the end only behind a nonempty instruction prefix meets it. Its last
+   probe stands inside the shape: two equal offsets at the prompt's length, `[len, len]`, which is `[0, 0]` for an
+   empty prompt. The kernel sends that form where the checkpoint and the append are empty, so an adapter that
+   refuses equal offsets in shape fails the suite. An empty prompt takes four shapes, since no offsets fall
+   inside it. The case
    `conformance::model_access::in_memory_answers_offsets_out_of_shape_within_the_quote` runs it over the stand-in;
    it shows acceptance and pricing of those shapes, and the instruction role stays for the first adapter that
    encodes roles to test.
@@ -43,9 +46,11 @@ lead's rulings for the port's first caller after the review of the port's pull r
    its spent ids with `submit`. The sentence of that entry on the unit test thus reads: an adapter that keys spent
    calls by request, treats every id up to its highest or from its lowest spent id as spent, forgets an id after
    one `Invalid` or shares the ids of `submit` fails a single run. A further unit test runs `conformance_offsets`
-   over four adapters that refuse a request with no breakpoint, with any offsets out of shape, with falling
-   offsets inside the prompt alone, or with a cut past the prompt behind a positive first cut inside it alone, and
-   each fails it at its shape; the last passes the suite over an empty prompt, whose rising probe starts at 0.
+   over five adapters that refuse a request with no breakpoint, with any offsets out of shape, with falling
+   offsets inside the prompt alone, with a cut past the prompt behind a positive first cut inside it alone, or
+   with offsets in shape that hold one offset twice alone, and each fails it at its shape; the fourth passes the
+   suite over an empty prompt, whose rising probe starts at 0, and the fifth fails it there at `[0, 0]`. The
+   stand-in and the test's sound adapter pass the suite over both prompts.
 
 The kernel's model path uses the shape control in the case `model_call_is_charged_to_its_task`, where the answer
 comes from another model than the policy asks, one answer is refused and each holds a cached count; the ticket's

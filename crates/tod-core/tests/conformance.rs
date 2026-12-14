@@ -1417,7 +1417,7 @@ mod conformance {
                 .into_iter()
                 .map(|sent| sent.breakpoints)
                 .collect();
-            let shapes = [vec![], vec![1, 16], vec![15, 0], vec![16, 0]];
+            let shapes = [vec![], vec![1, 16], vec![15, 0], vec![16, 0], vec![15, 15]];
             assert_eq!(logged, shapes, "the suite sent each shape");
 
             // A second run over the same adapter is answered, since its ids differ from the first run's.
@@ -1430,7 +1430,7 @@ mod conformance {
             let suite_id = |run: u128, draw: u128| {
                 CorrelationId::mint(Timestamp::from_millis(0), (run << 16) | draw).unwrap()
             };
-            let draws = [0x8100, 0x8101, 0x8102, 0x8103];
+            let draws = [0x8100, 0x8101, 0x8102, 0x8103, 0x8104];
             let minted: Vec<CorrelationId> = [1, 2]
                 .into_iter()
                 .flat_map(|run| draws.map(|draw| suite_id(run, draw)))
