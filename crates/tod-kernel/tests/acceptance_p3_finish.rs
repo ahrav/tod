@@ -1252,6 +1252,140 @@ mod acceptance {
             }
         }
 
+        /// A full `OwnerLinkTo` page of `cites` links precedes one owner `judges` link that lacks a result.
+        /// Before the finish reads the second page, one peer commit makes the first link a `judges` link and
+        /// gives the second-page link the origin `Agent`. Each committed state fails `ProtectedCheck`, and the
+        /// finish fails it too.
+        fn link_leaves_behind_a_full_page(n: u64) {
+            let fx = Fx::new(n);
+            let finding = fx.subject("finding");
+            let lease = fx.task(Serves::Finding(finding));
+            for index in 0..PageLimit::MAX.get() {
+                let copy = fx.bytes(&format!("a cited copy {index}"));
+                let evidence = vec![EvidenceRef::Blob(ContentHash::of(&copy))];
+                fx.link_of(finding, Origin::Owner, "cites", evidence, fx.home());
+            }
+            fx.link(
+                finding,
+                Origin::Owner,
+                &fx.bytes("an unjudged copy"),
+                fx.home(),
+            );
+            let entry = IndexEntry::OwnerLinkTo(finding);
+            let page = fx.holding(entry.clone());
+            assert_eq!(page.len(), PageLimit::MAX.get(), "the first page is full");
+            let cursor = page.last().map(|row| row.record().key());
+            let past = fx
+                .observer()
+                .records_with(&entry, cursor.as_ref(), PageLimit::MAX);
+            let past = past.unwrap();
+            assert_eq!(past.len(), 1, "one link stands past the first page");
+            let link_at = |row: &Versioned| match row.record() {
+                Record::Link(link) => link.clone(),
+                other => panic!("OwnerLinkTo holds links, found {other:?}"),
+            };
+            let (mut first, mut last) = (link_at(&page[0]), link_at(&past[0]));
+            assert_eq!(
+                last.kind.as_str(),
+                "judges",
+                "the judge sorts past the first page"
+            );
+            first.kind = LinkKind::new("judges").unwrap();
+            last.origin = Origin::Agent;
+            let (kernel, probe, hooked) = fx.probed(false);
+            let (handoff, store) = (Handoff::new(), fx.rig.worker_store());
+            let observer = fx.rig.worker_store();
+            let swap = Arc::new(Mutex::new(Some((
+                first,
+                last,
+                handoff.clone(),
+                observer,
+                store,
+            ))));
+            let walked = Arc::new(Mutex::new(None));
+            for _ in 0..8 {
+                let (swap, walked) = (swap.clone(), walked.clone());
+                let (probe, entry) = (probe.clone(), entry.clone());
+                hooked.before_read(move || {
+                    // The probe logs a read before this hook runs, so 2 names the second page.
+                    if probe.reads_of(&entry) != 2 {
+                        return;
+                    }
+                    let taken = swap.lock().unwrap().take();
+                    let Some((first, last, handed, observer, store)) = taken else {
+                        return;
+                    };
+                    let version = |key: &Key| store.get(key).unwrap().unwrap().version();
+                    let (a, b) = (Key::Link(first.id), Key::Link(last.id));
+                    let both = Transaction::new()
+                        .put(Record::Link(first), Expect::Version(version(&a)))
+                        .put(Record::Link(last), Expect::Version(version(&b)));
+                    assert_eq!(store.commit(both), Ok(()));
+                    let left = store.records_with(&entry, None, PageLimit::MAX).unwrap();
+                    *walked.lock().unwrap() = Some(left.len());
+                    handed.hand(&observer);
+                });
+            }
+            let records = hooked.records();
+            let commit = || kernel.commit_step(&lease, finish(vec![], vec![]));
+            let destination = &fx.rig.destination;
+            assert_refused_after_hook(
+                fx.observer(),
+                records,
+                destination,
+                &handoff,
+                UNPROVEN,
+                commit,
+            );
+            let left = *walked.lock().unwrap();
+            assert_eq!(
+                left,
+                Some(PageLimit::MAX.get()),
+                "the peer's commit leaves one full page under OwnerLinkTo"
+            );
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
+        }
+
+        /// For 30 owner links, the finish transaction contains `TRANSACTION_BOUND - 1` entries. One handled event
+        /// raises the count to `TRANSACTION_BOUND`. Both finishes commit with the same number of reads of the
+        /// scope row.
+        fn at_the_bound(n: u64) {
+            let mut reads = Vec::new();
+            for handled in [false, true] {
+                let fx = Fx::new(n);
+                let finding = fx.subject("finding");
+                let lease = fx.task(Serves::Finding(finding));
+                let verifier = fx.verifier();
+                for index in 0..30 {
+                    let copy = fx.bytes(&format!("the protected copy of check {index}"));
+                    fx.link(finding, Origin::Owner, &copy, fx.home());
+                    fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
+                }
+                let events = if handled {
+                    vec![fx.event("finish", Some(lease.task), None)]
+                } else {
+                    vec![]
+                };
+                let (kernel, probe, hooked) = fx.probed(false);
+                let lens = Arc::new(Mutex::new(Vec::new()));
+                let seen = lens.clone();
+                hooked.record_commits(move |transaction| {
+                    seen.lock().unwrap().push(transaction.len());
+                });
+                let committed = kernel.commit_step(&lease, finish(events, vec![]));
+                assert_eq!(committed, Ok(()), "handled {handled}");
+                let bound = tod_core::ports::record_store::TRANSACTION_BOUND;
+                let want = bound - usize::from(!handled);
+                assert_eq!(*lens.lock().unwrap(), vec![want], "handled {handled}");
+                assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
+                reads.push(probe.gets_of(&Key::Scope(fx.rig.scope)));
+            }
+            assert_eq!(
+                reads[1], reads[0],
+                "at the bound the scope row is read as below it"
+            );
+        }
+
         /// Two tasks serve one finding, and the first holds the effect that the second's finish names. That
         /// finish fails `Evidence` while the operation is `Unknown` and commits once a lookup confirms it; the
         /// operation retains `holder.task` after the finisher commits.
@@ -1295,11 +1429,11 @@ mod acceptance {
 
         fn results_unread(n: u64) {
             let rows = [
-                (Origin::Owner, "judges", 1),
-                (Origin::Owner, "cites", 0),
-                (Origin::Agent, "judges", 0),
+                (Origin::Owner, "judges", 1, 2),
+                (Origin::Owner, "cites", 0, 1),
+                (Origin::Agent, "judges", 0, 1),
             ];
-            for (origin, kind, reads) in rows {
+            for (origin, kind, reads, walks) in rows {
                 let fx = Fx::new(n);
                 let finding = fx.subject("finding");
                 let lease = fx.task(Serves::Finding(finding));
@@ -1323,6 +1457,8 @@ mod acceptance {
                 assert_eq!(committed, Ok(()), "{origin:?} {kind}");
                 let results = probe.reads_of(&IndexEntry::ResultOf(finding));
                 assert_eq!(results, reads, "{origin:?} {kind}");
+                let links = probe.reads_of(&IndexEntry::OwnerLinkTo(finding));
+                assert_eq!(links, walks, "{origin:?} {kind}: reads of the links");
                 let commits = commits.lock().unwrap();
                 let checked = commits
                     .iter()
@@ -1491,6 +1627,26 @@ mod acceptance {
             assert!(*fired.lock().unwrap(), "the peer's commit ran");
             assert_eq!(probe.reads_of(&IndexEntry::ResultOf(finding)), 1);
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
+        }
+
+        fn full_page_counts_nothing(n: u64) {
+            let fx = Fx::new(n);
+            let finding = fx.subject("finding");
+            let lease = fx.task(Serves::Finding(finding));
+            for index in 0..PageLimit::MAX.get() {
+                let copy = fx.bytes(&format!("a cited copy {index}"));
+                let evidence = vec![EvidenceRef::Blob(ContentHash::of(&copy))];
+                fx.link_of(finding, Origin::Owner, "cites", evidence, fx.home());
+            }
+            let entry = IndexEntry::OwnerLinkTo(finding);
+            let stored = fx.holding(entry.clone()).len();
+            assert_eq!(stored, PageLimit::MAX.get(), "the links fill one page");
+            let (kernel, probe, _hooked) = fx.probed(false);
+            let committed = kernel.commit_step(&lease, finish(vec![], vec![]));
+            assert_eq!(committed, Ok(()), "a full page of uncounted links");
+            assert_eq!(probe.reads_of(&entry), 4, "two walks of two pages");
+            assert_eq!(probe.reads_of(&IndexEntry::ResultOf(finding)), 0);
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
         }
 
         /// A peer moves a dispute across a page cursor of `ResultOf` in one commit; the finish fails
@@ -1766,6 +1922,8 @@ mod acceptance {
             link_turns_judge(n);
             link_arrives(n);
             links_swap_across_page(n);
+            full_page_counts_nothing(n);
+            link_leaves_behind_a_full_page(n);
             dispute_across_page(n);
             for both_pass in [true, false] {
                 refusal_rechecks(n, both_pass);
@@ -1794,6 +1952,7 @@ mod acceptance {
             disputed_over_bound(n);
             scope_moved_over_bound(n);
             lost_behind_the_size_check(n);
+            at_the_bound(n);
             finish_lost(n);
         }
 

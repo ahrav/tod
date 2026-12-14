@@ -5,7 +5,7 @@
 use tod_core::ports::record_store::{IndexEntry, PageLimit};
 use tod_core::records::{
     Claim, ClaimState, ContentHash, EvidenceRef, Key, Link, Operation, OperationId, OperationState,
-    Origin, Serves, Task, TaskId,
+    Origin, Serves, Task,
 };
 
 use crate::gate::chain_reads;
@@ -38,23 +38,28 @@ impl Kernel {
         task: &Task,
         requested: impl Iterator<Item = &'a OperationId>,
     ) -> Result<Option<Vec<(Key, u64)>>, KernelError> {
-        if self.holds_unconfirmed(task.id, requested)? {
+        if self.holds_unconfirmed(task, requested)? {
             return Err(KernelError::Unproven(CheckStage::Evidence));
         }
         self.protected_check(task)
     }
 
-    /// `true` when `task` holds an operation that is not `Confirmed`, or one of `requested` names an operation
-    /// that is absent or not `Confirmed`.
+    /// An operation counts as evidence for `task` when it is `Confirmed` in the task's compartment.
+    /// `holds_unconfirmed` returns `true` when an operation indexed under `task`, or one that `requested` names,
+    /// belongs to a different compartment or has a state other than `Confirmed`, and when `load` finds no row
+    /// for a requested id.
     pub(super) fn holds_unconfirmed<'a>(
         &self,
-        task: TaskId,
+        task: &Task,
         requested: impl Iterator<Item = &'a OperationId>,
     ) -> Result<bool, KernelError> {
-        let confirmed = |operation: &Operation| operation.state == OperationState::Confirmed;
+        let confirmed = |operation: &Operation| {
+            operation.state == OperationState::Confirmed
+                && operation.compartment == task.compartment
+        };
         let mut unconfirmed = false;
         self.visit_holding(
-            &IndexEntry::OperationTask(task),
+            &IndexEntry::OperationTask(task.id),
             |operation: Operation, _| {
                 unconfirmed |= !confirmed(&operation);
             },
