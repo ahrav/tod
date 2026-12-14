@@ -20,10 +20,12 @@ first, so a file past the frame bound's cutoff reads no free-list count. Both ca
 decided before the log's length is read, so a spool at its budget beside a full log answers `FILE_FULL` and runs
 no checkpoint statement in any mode, the frame reading included. One private variant of the crate's fault,
 `FileFull`, carries the answer: it keeps the connection and is no cause for the write path's truncating checkpoint
-and second try, which `LOG_FULL`'s variant alone starts. The call issued no position, wrote nothing and ran no
-checkpoint statement. Where a full log's truncation completes and the second try meets the budget, because a
-peer's commit reached it in between, the call answers `LOG_FULL`, so a `FILE_FULL` answer always comes from the
-call's first try. `append` alone answers it; `ack` reads no budget and never answers it.
+and second try, which `LOG_FULL`'s variant alone starts. Where the call's first write transaction finds the spool
+at its budget, the call issues no position, writes nothing and runs no checkpoint statement and no second try. A
+call whose first try meets a full log runs the truncating checkpoint, and its second try reads both counts again;
+where that try meets the budget, because another handle's commit reached it in between, the call answers
+`LOG_FULL`, so a `FILE_FULL` answer always comes from the call's first try. `append` alone answers it; `ack`
+reads no budget and never answers it.
 
 **The order of `append`'s answers** is: a closed handle; the two size refusals of an arrival; a write lock not
 free within the busy timeout; damage; `EXHAUSTED`; `FILE_FULL`, with the damage of an impossible free-list count
@@ -60,10 +62,12 @@ cell moves up; and 40 pages of the free list. A balance that takes a page from t
 trunk and writes the page it takes, which its 5 pages at that level count. A page freed onto the free list as a
 leaf adds no frame of its own: the engine frames only the pages that the transaction changed, a freed overflow
 page that the delete only read stays unchanged, and a page that the transaction had changed is counted already.
-The free list's first trunk and each new trunk are changed pages. One delivery frees at most 4,406 overflow pages
-of its row, 2 of its index entry, whose source runs to 256 bytes, and 2 pages at each of 20 levels of each tree's
-balance, 4,488 pages; at 120 leaves a trunk on 512-byte pages they make at most 38 new trunks, 39 trunk pages
-with the first, under 40, and a larger page holds more leaves a trunk and needs fewer overflow pages. Page 1,
+The free list's first trunk and each new trunk are changed pages. At a usable size equal to the page size, the
+size `create` lays with no reserve, a trunk on 512-byte pages lists 120 leaves and an overflow page holds 508
+bytes, so one delivery frees at most 4,129 overflow pages of its row, 2 of its index entry, whose source runs to
+256 bytes, and 2 pages at each of 20 levels of each tree's balance, 4,211 pages; they make at most 35 new trunks,
+36 trunk pages with the first, under 40, and a larger page holds more leaves a trunk and needs fewer overflow
+pages. Page 1,
 the source row's leaf and its balance, the commit frame's copy and the sector padding change once for the whole
 transaction and stand in `GROWTH`. The derivation rests on two facts of the build: secure delete writes every
 freed page, and the workspace's bundled engine is compiled with neither `SQLITE_SECURE_DELETE` nor
@@ -132,7 +136,8 @@ bound one frame below its charge, takes it at a bound of the charge, keeps a fre
 at least the planted one, and a new `open` keeps the acknowledged position. The control
 `an_acknowledgement_of_the_largest_deliveries_writes_fewer_frames_than_its_charge` leaves at most 976 frames in a
 truncated log behind one acknowledgement of four deliveries at both size bounds, on 512-byte pages, and moves the
-cursor to the fourth position with no delivery left; it is the tree's one guard of the constant 244.
+cursor to the fourth position with no delivery left; it is the tree's one guard of the constant 244, and it reads
+`PRAGMA secure_delete` as 0 on its handle.
 `a_peer_commit_before_the_write_lock_meets_the_budget_under_it` commits a peer's append from the hooked handle's
 `BEGIN` authorization: at the call's first `BEGIN` the append answers `FILE_FULL`, and at the retry's `BEGIN`
 behind a completed truncation it answers `LOG_FULL`, then a fresh append answers `FILE_FULL` with one `BEGIN`.
@@ -155,8 +160,8 @@ This file replaces sentences of these entries:
   producer keeps the arrival for the replacement spool, as with `EXHAUSTED`; the acknowledgements still drain the
   spool" is replaced: that refusal is cause (b) of `FILE_FULL`, and the drain holds under the three conditions
   above.
-- `67-the-spool-s-writes-keep-the-log-within-the-frame-bound.md`: in the reserve's derivation, "One write so adds at
-  most the page count before it and 4,655 frames" stands for an append. An advancing acknowledgement changes at
+- `67-the-spool-s-writes-keep-the-log-within-the-frame-bound.md`: in the reserve's derivation, "One write so adds
+  at most the page count before it and 4,655 frames" stands for an append. An advancing acknowledgement changes at
   most the lesser of the page count and 244 pages for each delivery it releases, of at most 2^20, beside the
   frames that `GROWTH` covers, so its charge counts the lesser of the page count and 255,852,544. Its sentence
   "An acknowledgement's `UPDATE` rewrites the source row at its size, since every position is an eight-byte
@@ -179,8 +184,8 @@ This file replaces sentences of these entries:
 - `67-an-append-reserves-the-room-of-the-acknowledgement-that-drai.md`: its sentence on `within`, which answers
   that a reserve above the bound leaves no room before it reads the log's header, stands for an acknowledgement;
   an append with that reserve answers `FILE_FULL` before `within` runs.
-- `67-log-full-answers-unavailable-and-keeps-the-handle.md`: the private variant it names `Full` is named `LogFull`,
-  beside `FileFull`.
+- `67-log-full-answers-unavailable-and-keeps-the-handle.md`: the private variant it names `Full` is named
+  `LogFull`, beside `FileFull`.
 - `162-replace-a-spool-through-one-checked-call-on-its-handle.md`: in step (1) of the host's order, "a refusal of
   `append` that lasts because of the file's size" reads `FILE_FULL`. Its sentences "A spool that refuses appends
   for `EXHAUSTED`, or for its size while an acknowledgement's smaller reserve still fits, drains by the same calls.
