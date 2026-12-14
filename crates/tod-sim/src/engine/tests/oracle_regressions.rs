@@ -2,7 +2,7 @@ use super::*;
 use crate::roles::step_verb;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{Position, Timestamp, Wait, WaitState};
-use tod_core::verbs::{HealthState, IntakeHealth};
+use tod_core::verbs::{HealthState, IntakeHealth, SettleOutcome, Settlement};
 
 #[test]
 fn failed_probe_reports_source_answer_and_cursor() {
@@ -32,8 +32,11 @@ fn failed_probe_reports_source_answer_and_cursor() {
     }
 }
 
+/// Slot 0 creates the wait under its lease. Slot 1 stores the matching completion and claims the task. The
+/// creating call settles the wait through `settle_wait` after slot 1 claims the task.
 fn late_completion(step: bool) -> Report {
     let (mut hooks, cell) = run_handle();
+    let handle = Arc::clone(&cell);
     let ingest = Arc::new(AtomicBool::new(false));
     let ready = Arc::clone(&ingest);
     let peer = script(move |ctx| {
@@ -85,22 +88,36 @@ fn late_completion(step: bool) -> Report {
             return None;
         }
         let wait = wait_request(ctx);
+        let settle = |kernel: &tod_kernel::Kernel| {
+            let run = hold(&handle, "run").upgrade().unwrap();
+            let held = run.world.snapshot();
+            let mut stored = held.events();
+            let completion = stored.find(|event| event.correlation_id == Some(correlation()));
+            let completion = completion.expect("the completion that slot 1 stored").id;
+            kernel.settle_wait(correlation(), Settlement::Completion(completion))
+        };
         let result = if step {
             let step = Step::new(vec![], vec![wait], vec![], StepEnd::Continue);
             ctx.call(step_verb(&step), Some(&lease), |kernel| {
-                kernel.commit_step(&lease, step)
+                kernel.commit_step(&lease, step)?;
+                settle(kernel)
             })
         } else {
             ctx.call(Verb::RegisterWait(correlation()), Some(&lease), |kernel| {
-                kernel.register_wait(&lease, wait)
+                kernel.register_wait(&lease, wait)?;
+                settle(kernel)
             })
-            .map(|_| ())
         };
+        assert_eq!(
+            result,
+            Ok(SettleOutcome::Settled),
+            "the wait stands Open behind the creating verb, and the call's own offer settles it"
+        );
         seen.store(
             ctx.world().snapshot().wait(correlation()).unwrap().state == WaitState::Completed,
             Ordering::Relaxed,
         );
-        Some(taken(result))
+        Some(taken(result.map(|_| ())))
     });
     let setup = scenario(vec![vec![pump(), role], vec![peer]], one_arrival());
     let (report, _) = execute(setup, CASE, 0, Oracle::On, hooks);

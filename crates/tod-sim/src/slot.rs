@@ -884,6 +884,7 @@ mod tests {
         }
         let twice = Mark {
             verb: Verb::CommitStep {
+                then: StepEnd::Continue,
                 handled: Vec::new(),
                 waits: vec![second, first, second],
                 destinations: Vec::new(),
