@@ -111,8 +111,8 @@ struct Core {
     snapshots: u64,
     /// Applied commits, applied acknowledgements and deliveries that reached their adapter.
     effects: u64,
-    /// The generation of the fault phase's idle marks: `effects` with pushes, store clock moves, refills and
-    /// role steps that acted, top-level and nested.
+    /// The generation of the fault phase's idle marks: `effects` with pushes, store clock moves, refills, role
+    /// steps that acted, top-level and nested, and crash grants returned to a wrapper.
     changes: u64,
 }
 
@@ -755,6 +755,7 @@ impl Run {
         match (grant, call.method) {
             (Grant::Crash, method) => {
                 core.crashed.extend(core.workers[at]);
+                core.changed();
                 if after_commit {
                     core.count(witness::CRASH_AFTER_COMMIT);
                 }
