@@ -2485,13 +2485,11 @@ fn lost_claim_scenario() -> (Scenario, Arc<Mutex<LostClaim>>) {
     (scenario, seen)
 }
 
-/// The liveness clock advances one millisecond past `expiry` because the lease remains live at `expiry`. In seed
-/// 1114 the fault plan answers slot 1's claim commit with apply-and-fail and later moves the store clock onto
-/// the stored expiry, so the liveness phase starts at that instant with a lease that no slot holds.
+/// The liveness clock advances one millisecond past `expiry` because the lease remains live at `expiry`.
 #[test]
 fn a_lease_whose_claim_reply_was_lost_moves_the_liveness_clock_past_its_exact_expiry() {
     use crate::faults::{ANSWERED, KIND_MOVE};
-    let seed = 1114;
+    let seed = 826;
     assert_eq!(crate::seed::cohort(seed), 2, "duplicate and delay");
     let (scenario, seen) = lost_claim_scenario();
     let report = run(scenario, CASE, seed, Oracle::On);
