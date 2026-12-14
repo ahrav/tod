@@ -5636,6 +5636,16 @@ fn a_lock_file_with_a_second_hard_link_admits_one_handle_and_the_engine_keeps_it
             }
         }
     };
+    let exclusive = |when: &str| {
+        let second = File::open(&dir).expect("open the spool directory");
+        match second.try_lock() {
+            Ok(()) => true,
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(std::fs::TryLockError::Error(error)) => {
+                panic!("try the directory's lock exclusively {when}: {error}")
+            }
+        }
+    };
     let entries = || {
         let mut found: Vec<_> = std::fs::read_dir(&dir)
             .expect("list the directory")
@@ -5672,7 +5682,15 @@ fn a_lock_file_with_a_second_hard_link_admits_one_handle_and_the_engine_keeps_it
         "under a lock file of one link the handle shares the directory's lock, and the process's \
          descriptors show the engine's lock on the main file beside the handle alone: {unlocked:?}, {engine:?}"
     );
+    assert!(
+        !exclusive("beside the gated handle"),
+        "the gated handle holds the lock it shares: a second descriptor's exclusive try is refused"
+    );
     drop(gated);
+    assert!(
+        exclusive("behind the gated handle's drop"),
+        "the dropped handle was the lock's holder"
+    );
     std::fs::remove_file(&lock).expect("remove spool.lock by name");
     std::fs::hard_link(&path, &lock)
         .expect("put a second name of spool.db at the lock file's name");
@@ -5860,6 +5878,16 @@ fn a_first_open_keeps_the_directory_exclusive_through_its_sync_and_shares_it_at_
         inside.set(Some(shared("inside the sync")));
         handle.sync_all()
     };
+    let exclusive = |when: &str| {
+        let second = File::open(&dir).expect("open the spool directory");
+        match second.try_lock() {
+            Ok(()) => true,
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(std::fs::TryLockError::Error(error)) => {
+                panic!("try the directory's lock exclusively {when}: {error}")
+            }
+        }
+    };
     let opened =
         IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &sync).expect("open");
     assert_eq!(
@@ -5867,7 +5895,15 @@ fn a_first_open_keeps_the_directory_exclusive_through_its_sync_and_shares_it_at_
         (Some(false), true),
         "a second descriptor's shared try is refused inside the first open's sync and passes once the open has returned"
     );
+    assert!(
+        !exclusive("behind the open"),
+        "the returned handle holds the lock it shares: a second descriptor's exclusive try is refused"
+    );
     drop(opened);
+    assert!(
+        exclusive("behind the handle's drop"),
+        "the dropped handle was the lock's holder"
+    );
     case.remove();
 }
 
