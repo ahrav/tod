@@ -700,6 +700,10 @@ mod recovery {
     }
 
     impl RecordStore for Faulty {
+        fn max_version(&self) -> u64 {
+            self.uncounted(|store| store.max_version())
+        }
+
         fn now(&self) -> Result<Timestamp, PortError> {
             self.uncounted(|store| store.now())
         }

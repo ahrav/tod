@@ -35,6 +35,8 @@ use error::{busy, code, port};
 
 /// The name of the spool's file inside its directory.
 pub const FILE_NAME: &str = "spool.db";
+/// Paths using `LOCK_FILE` resolve relative to the spool directory.
+pub const LOCK_FILE: &str = "spool.lock";
 /// `append` accepts at most `MAX_SUBJECTS` subjects per arrival; at 16 bytes a subject the bound leaves 4,096
 /// bytes of an event's 1,048,576-byte stored body for the event's other fields.
 pub const MAX_SUBJECTS: usize = 65_280;
@@ -71,7 +73,6 @@ const LIVE: &str = "hold the live spool";
 const LOG: &str = "find the spool's log as a regular file";
 const HEADER: &str = "read the log's header";
 const TIMEOUT: &str = "set the busy timeout";
-const LOCK_FILE: &str = "spool.lock";
 const THRESHOLD: u64 = 1_000;
 const STEP: Duration = Duration::from_micros(100);
 /// The pinned engine's Unix index stores its count of mapped 32 KiB regions in the 16-bit `nRegion` field.
@@ -382,7 +383,7 @@ impl IntakeSpool {
             hold,
             sync,
             std::time::Instant::now,
-            |elapsed, _| wait_to_retry(elapsed, std::thread::sleep),
+            sleep_to_retry,
         )
     }
 
@@ -1439,6 +1440,12 @@ fn until(
             answer => return answer.map_err(|error| OpenError::io(LIVE)(error.into())),
         }
     }
+}
+
+/// `sleep_to_retry` caps the `RETRY` sleep at the time remaining before `BUSY_TIMEOUT` and returns `true` only
+/// if time remains afterward.
+fn sleep_to_retry(elapsed: &dyn Fn() -> Duration, _answer: &OpenError) -> bool {
+    wait_to_retry(elapsed, std::thread::sleep)
 }
 
 fn wait_to_retry(elapsed: impl Fn() -> Duration, sleep: impl FnOnce(Duration)) -> bool {
