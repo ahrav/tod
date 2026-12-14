@@ -11,8 +11,9 @@
 //! them as those flags and shift the remaining fields. A field added at a later level stands after
 //! `schema_version`, as "The rules that keep stored bytes stable" in `docs/decisions/` has it; the four fields of
 //! `Scope` behind `budget` joined its level 1 shape before the first deployment, as "`Scope` gains four fields in
-//! its level 1 shape" there has it. Each `new` follows the rule under "What a record's constructor takes" in
-//! `docs/decisions/`.
+//! its level 1 shape" there has it. `Scope`'s `paused_at` stands behind those four at level 1 by the same rule,
+//! so a store whose `Scope` layout predates it is discarded too. Each `new` follows the rule under "What a
+//! record's constructor takes" in `docs/decisions/`.
 
 use super::{
     Alias, AliasSet, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,
@@ -29,13 +30,15 @@ use super::{
 ///
 /// `parent` is the delegator's scope and is `None` for a root scope. `authority` is what this scope grants; a
 /// task's effective authority is the intersection of the grants from its scope to the root. `budget` holds the
-/// spend cap. A scope's own `scope`
-/// field equals its `id` (see [`Scope::is_well_formed`]).
+/// spend cap. `paused_at` is the store's time of the pause this scope holds, `None` while it holds none: a
+/// scope chain is paused while the store's scope ([`ScopeId::STORE`]) holds a time, or while the walk resolves
+/// the whole chain and a scope of it holds one. On a chain the walk cannot resolve, the store's pause alone
+/// counts. A scope's own `scope` field equals its `id` (see [`Scope::is_well_formed`]).
 ///
 /// `name` is what the scope is called, `aliases` its other names, `purpose` one line on what it is for, and
 /// `state` whether it is `Active` or `Archived`. The four fields describe the scope. The gate reads the scope's
-/// `parent` and `authority`, and the kernel's verbs run an `Archived` scope's tasks as they run an `Active`
-/// scope's. Scopes may share names and aliases. A host changes one of them by a store commit
+/// `parent`, `authority` and `paused_at`, and the kernel's verbs run an `Archived` scope's tasks as they run an
+/// `Active` scope's. Scopes may share names and aliases. A host changes one of them by a store commit
 /// that puts the scope as read, with that field changed, under the version read; it never builds the scope anew
 /// with [`Scope::new`], which would drop its parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +52,7 @@ pub struct Scope {
     pub aliases: AliasSet,
     pub purpose: Option<Purpose>,
     pub state: ScopeState,
+    pub paused_at: Option<Timestamp>,
     pub scope: ScopeId,
     pub compartment: CompartmentId,
     pub created_at: Timestamp,
@@ -221,10 +225,10 @@ pub struct Claim {
 }
 
 impl Scope {
-    /// Builds a root scope: `parent` is `None` and `scope` is `id`. A delegated scope is built the same way and
-    /// then given its `parent`. The scope is `Active`, named [`ScopeName::of`] its `id`, with no alias and no
-    /// purpose; a scope built from another scope's fields under a new id carries that scope's name until its
-    /// builder sets one.
+    /// Builds a root scope: `parent` is `None`, `paused_at` is `None` and `scope` is `id`. A delegated scope is
+    /// built the same way and then given its `parent`. The scope is `Active`, named [`ScopeName::of`] its `id`,
+    /// with no alias and no purpose; a scope built from another scope's fields under a new id carries that
+    /// scope's name until its builder sets one.
     #[must_use]
     pub fn new(
         id: ScopeId,
@@ -243,11 +247,33 @@ impl Scope {
             aliases: AliasSet::empty(),
             purpose: None,
             state: ScopeState::Active,
+            paused_at: None,
             scope: id,
             compartment,
             created_at,
             schema_version: SchemaVersion::INITIAL,
         }
+    }
+
+    /// The store's own scope record at `created_at`: the id [`ScopeId::STORE`], no parent, the empty
+    /// authority, a budget of zero, no pause time and the compartment of its own id. The kernel's chain walk
+    /// stops at its id as an unresolved chain before it loads the row. Its writers reserve the key: the operator's
+    /// `pause` and `resume` of U8, a later unit, are to be its only writers, and neither `ScopeId::mint` nor the
+    /// record's validation enforces it.
+    ///
+    /// The record's `state` is `Active`, its `name` is [`ScopeName::of`] its id, its `aliases` set is empty and
+    /// its `purpose` is `None`.
+    #[must_use]
+    pub fn store(created_at: Timestamp) -> Self {
+        let id = ScopeId::STORE;
+        let budget = Budget::capped_at(Cost::from_billionths(0));
+        Self::new(
+            id,
+            Authority::empty(),
+            budget,
+            CompartmentId::of(id),
+            created_at,
+        )
     }
 
     /// `true` when `scope` equals `id`. It reads no other field.
