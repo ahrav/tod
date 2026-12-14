@@ -88,7 +88,10 @@ impl Kernel {
     /// a park of a task whose bit is set stores it `Pending` with the bit clear, and a continuing step that
     /// stores a new wait `Completed` beside a completion it does not list sets the bit. A wait this commit
     /// stores `Open` takes one further look for its completion after the commit.
-    /// `Ok(())` reports step success regardless of whether `look_again` finds a completion.
+    /// Each commit of that look requires the fencing token of `lease`.
+    /// The store refuses the look's commits after the lease is lost.
+    /// Once the store acknowledges the step's own commit, `commit_step` returns `Ok(())` even if a recheck fails.
+    /// If the store returns `Unavailable` for the step's commit, `commit_step` skips the rechecks and returns that error even if the commit applied.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         let planned = self.attempt(|| self.plan_step(lease, &step));
         let opened = self.size_under(lease, planned)?;
@@ -302,7 +305,10 @@ impl Kernel {
     /// `Open` takes one further look for a completion after the commit, under the fence of `lease`.
     /// The call returns the state that look settles or finds, or `Open` where the look finds no completion or
     /// its read or commit fails.
-    /// After a restart, the lease's task recovers its wait's state by registering the same `correlation_id` again.
+    /// Under a lease that holds the task's current fencing token, a repeat by the lease's task returns the stored state.
+    /// For a repeat, `answer_under` binds the stored wait state to the task row version read by `leased`.
+    /// `register_wait` returns `WrongTask` if another task registered the same `correlation_id`.
+    /// A new wait needs a `Running` task.
     pub fn register_wait(
         &self,
         lease: &Lease,
@@ -482,8 +488,9 @@ impl Kernel {
         self.settle_under(None, correlation_id, settlement)
     }
 
-    /// With `Some(lease)`, `settle_under` adds the lease fence as the first guard of each transaction, so the
-    /// further look sets the bit of its running task under its verb's fence.
+    /// With `Some(lease)`, `settle_under` adds the lease fence as the first guard of each transaction.
+    /// The fence judges the token of `lease.task` alone, so it guards the settlement of that task's waits,
+    /// and the further look sets the bit of its running task under its verb's fence.
     fn settle_under(
         &self,
         lease: Option<&Lease>,
@@ -497,6 +504,10 @@ impl Kernel {
             let settled = SettleOutcome::AlreadySettled(wait.state);
             let mut transaction = Transaction::new();
             if let Some(lease) = lease {
+                debug_assert_eq!(
+                    lease.task, wait.task,
+                    "a fenced settlement names a wait of the lease's task"
+                );
                 transaction = transaction.fence(lease.task, lease.token);
             }
             let to = match settlement {

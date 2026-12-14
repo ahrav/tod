@@ -2,6 +2,8 @@
 //! the first check it fails (W-5), a completion leaves `Pending` only beside its settled wait (W-6), and a
 //! `Continue` step that marks an event handled names the wait or the effect that continues it (W-7). Every
 //! kernel handle runs over a store whose `scan` panics; stored state is read through the observer handle.
+//! For a valid transaction on an available store, a look's first commit attempt after lease loss returns `Fenced`.
+//! The kernel maps `Fenced` to `LeaseLost` and stops retrying.
 
 mod support;
 
@@ -2161,13 +2163,32 @@ mod acceptance {
         /// `Handled`, the event carries the pair's correlation ID and that ID's wait is stored settled. The event
         /// of each pair in `taken` must have a row. The returned log holds the task state read after each commit
         /// that completes a wait, beside that wait's correlation ID.
+        /// Guard uniqueness applies to every applied commit, including the initial plan's commit and the commit
+        /// that wakes a `Waiting` task.
         fn watch_commits(fx: &Fx, hooked: &Hooked, taken: &Taken) -> (Woken, TaskPuts) {
+            let (watch, woken, task_puts) = commit_watch(fx, taken);
+            hooked.record_commits(watch);
+            (woken, task_puts)
+        }
+
+        /// `commit_watch` returns the observer of `watch_commits` and its two logs, so a case can wrap the
+        /// observer before registering it with `record_commits`.
+        fn commit_watch(
+            fx: &Fx,
+            taken: &Taken,
+        ) -> (impl FnMut(&Transaction) + Send + 'static, Woken, TaskPuts) {
             let (observer, taken) = (fx.rig.worker_store(), taken.clone());
             let woken = Arc::new(Mutex::new(vec![]));
             let log = woken.clone();
             let task_puts = Arc::new(Mutex::new(vec![]));
             let task_log = task_puts.clone();
-            hooked.record_commits(move |transaction| {
+            let watch = move |transaction: &Transaction| {
+                let guards = transaction.guards();
+                let repeated = (1..guards.len()).any(|at| guards[..at].contains(&guards[at]));
+                assert!(
+                    !repeated,
+                    "an applied commit holds each guard once: {guards:?}"
+                );
                 let puts = transaction.puts();
                 let tasks = puts.iter().filter_map(|put| match put.record() {
                     Record::Task(task) => Some(task.clone()),
@@ -2220,8 +2241,8 @@ mod acceptance {
                         assert_ne!(wait.state, WaitState::Open, "a handled completion's wait");
                     }
                 }
-            });
-            (woken, task_puts)
+            };
+            (watch, woken, task_puts)
         }
 
         #[track_caller]
@@ -2240,56 +2261,73 @@ mod acceptance {
         /// The park's row runs first, so the park meets a clear bit: its commit stores the task `Waiting`, and the
         /// further look's commit puts it `Pending` with the bit clear, a settlement that wakes a `Waiting` task.
         /// The holder claims the task again, and behind the registration and each continuing step the task is
-        /// `Running` with the bit set, since the look settled a wait of the running task.
+        /// `Running` with the bit set, since the look settled a wait of the running task. Each look's guards are
+        /// the fence of the call's lease, then the check of the task's row where the look meets a running task
+        /// whose bit is already set; a look that wakes a `Waiting` task or sets the bit puts the row instead.
         fn further_look(n: u64) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
             let (kernel, hooked) = fx.hooked();
             let taken = Arc::new(Mutex::new(vec![]));
-            let (woken, task_puts) = watch_commits(&fx, &hooked, &taken);
-            let check = |calls: usize, requested: &[CorrelationId], woke: TaskState| {
-                assert_eq!(
-                    hooked.ran().before_commit,
-                    calls,
-                    "the hook ran inside call {calls}"
-                );
-                let taken = taken.lock().unwrap();
-                for &(id, correlation) in taken.iter() {
-                    completed_by(&fx, id, correlation, lease.task);
-                }
-                let woken = woken.lock().unwrap();
-                for &correlation in requested {
-                    let of = |&&(_, of): &&(EventId, CorrelationId)| of == correlation;
-                    let ids = taken.iter().filter(of).count();
-                    assert_eq!(ids, 1, "call {calls}: one completion of each requested id");
-                    let wait = fx.rig.wait(correlation).state;
+            let (mut watch, woken, task_puts) = commit_watch(&fx, &taken);
+            let guard_log = Arc::new(Mutex::new(vec![]));
+            let kept = guard_log.clone();
+            hooked.record_commits(move |transaction| {
+                watch(transaction);
+                kept.lock().unwrap().push(transaction.guards().to_vec());
+            });
+            let check =
+                |calls: usize, requested: &[CorrelationId], woke: TaskState, look: &[Guard]| {
                     assert_eq!(
-                        wait,
-                        WaitState::Completed,
-                        "call {calls}: the requested wait"
+                        hooked.ran().before_commit,
+                        calls,
+                        "the hook ran inside call {calls}"
                     );
-                    let found = fx.observer().pending_events_by_correlation(
-                        correlation,
-                        None,
-                        PageLimit::MAX,
-                    );
+                    let taken = taken.lock().unwrap();
+                    for &(id, correlation) in taken.iter() {
+                        completed_by(&fx, id, correlation, lease.task);
+                    }
+                    let woken = woken.lock().unwrap();
+                    for &correlation in requested {
+                        let of = |&&(_, of): &&(EventId, CorrelationId)| of == correlation;
+                        let ids = taken.iter().filter(of).count();
+                        assert_eq!(ids, 1, "call {calls}: one completion of each requested id");
+                        let wait = fx.rig.wait(correlation).state;
+                        assert_eq!(
+                            wait,
+                            WaitState::Completed,
+                            "call {calls}: the requested wait"
+                        );
+                        let found = fx.observer().pending_events_by_correlation(
+                            correlation,
+                            None,
+                            PageLimit::MAX,
+                        );
+                        assert_eq!(
+                            found.unwrap(),
+                            vec![],
+                            "call {calls}: the completion is handled"
+                        );
+                        let states: Vec<TaskState> = woken
+                            .iter()
+                            .filter(|&&(woke, _)| woke == correlation)
+                            .map(|&(_, state)| state)
+                            .collect();
+                        assert_eq!(
+                            states,
+                            vec![woke],
+                            "call {calls}: the task after the completing commit"
+                        );
+                    }
+                    // The verb's own commit applies first in each call, so the looks' commits start at index 1.
+                    let looks = vec![look.to_vec(); requested.len()];
+                    let commits = std::mem::take(&mut *guard_log.lock().unwrap());
                     assert_eq!(
-                        found.unwrap(),
-                        vec![],
-                        "call {calls}: the completion is handled"
+                        commits.get(1..),
+                        Some(&looks[..]),
+                        "call {calls}: the guards of each look: {commits:?}"
                     );
-                    let states: Vec<TaskState> = woken
-                        .iter()
-                        .filter(|&&(woke, _)| woke == correlation)
-                        .map(|&(_, state)| state)
-                        .collect();
-                    assert_eq!(
-                        states,
-                        vec![woke],
-                        "call {calls}: the task after the completing commit"
-                    );
-                }
-            };
+                };
             let parked = fx.rig.correlation();
             completions_in_between(&fx, &hooked, &[parked], "Park-1", &taken);
             let park = Step::new(
@@ -2300,7 +2338,8 @@ mod acceptance {
             );
             let from = task_puts.lock().unwrap().len();
             assert_eq!(kernel.commit_step(&lease, park), Ok(()));
-            check(1, &[parked], TaskState::Pending);
+            let fence = Guard::Fence(lease.task, lease.token);
+            check(1, &[parked], TaskState::Pending, &[fence]);
             let applied = task_puts.lock().unwrap()[from..].to_vec();
             let [park_puts, look_puts] = &applied[..] else {
                 panic!(
@@ -2336,7 +2375,13 @@ mod acceptance {
             completions_in_between(&fx, &hooked, &[registered], "registered", &taken);
             let got = kernel.register_wait(&lease, wait_on(registered, DEADLINE));
             assert_eq!(got, Ok(WaitState::Completed));
-            check(2, &[registered], TaskState::Running);
+            let fence = Guard::Fence(lease.task, lease.token);
+            check(
+                2,
+                &[registered],
+                TaskState::Running,
+                std::slice::from_ref(&fence),
+            );
             running(2, "the look settled a wait of the running task");
             for (calls, count) in (3..).zip([1, 2]) {
                 let correlations: Vec<CorrelationId> =
@@ -2346,7 +2391,10 @@ mod acceptance {
                 let waits = correlations.iter().map(|&c| wait_on(c, DEADLINE)).collect();
                 let step = Step::new(vec![], waits, vec![], StepEnd::Continue);
                 assert_eq!(kernel.commit_step(&lease, step), Ok(()), "{key}");
-                check(calls, &correlations, TaskState::Running);
+                let (_, version) = fx.rig.task(lease.task);
+                let task_check = Guard::Check(Key::Task(lease.task), Expect::Version(version));
+                let look = [fence.clone(), task_check];
+                check(calls, &correlations, TaskState::Running, &look);
                 running(calls, "the bit stays set");
             }
             assert_eq!(
@@ -2512,7 +2560,10 @@ mod acceptance {
             }
         }
 
-        /// If a peer cancels the task at the further look's commit, `register_wait` still returns `Ok(WaitState::Open)`.
+        /// A peer cancels the task at the further look's commit, so the fence refuses that commit.
+        /// `register_wait` returns `Ok(WaitState::Open)` even when the fence refuses the further look's commit.
+        /// The completion remains `Pending` and unbound after the peer cancels the wait.
+        /// The commit observer records the host's offer even when `settle_wait` returns `Ok(AlreadySettled(Cancelled))`.
         fn look_meets_a_cancel(n: u64) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
@@ -2546,19 +2597,294 @@ mod acceptance {
             };
             let event = fx.rig.event(id);
             assert_eq!((event.status, event.task), (EventStatus::Pending, None));
-            let offered = fx
-                .kernel()
-                .settle_wait(correlation, Settlement::Completion(id));
+            let refused = vec![Ok(()), Err(CommitError::Fenced(task))];
+            assert_eq!(
+                hooked.commit_attempts(),
+                refused,
+                "the verb's commit, then the look's"
+            );
+            let before = snapshot(fx.observer());
+            let recorded = hooked.ran().recorded;
+            let offered = kernel.settle_wait(correlation, Settlement::Completion(id));
             let cancelled = SettleOutcome::AlreadySettled(WaitState::Cancelled);
             assert_eq!(
                 offered,
                 Ok(cancelled),
                 "the host's offer behind the refused look"
             );
+            assert_eq!(
+                hooked.ran().recorded,
+                recorded + 1,
+                "the commit observer judged the offer's commit"
+            );
+            assert_eq!(
+                without_event(snapshot(fx.observer()), id),
+                without_event(before, id),
+                "the offer writes the completion's row alone"
+            );
             let event = fx.rig.event(id);
             assert_eq!(
                 (event.status, event.task),
                 (EventStatus::Handled, Some(task))
+            );
+        }
+
+        fn without_event(rows: Vec<Versioned>, id: EventId) -> Vec<Versioned> {
+            let other = |row: &Versioned| row.record().key() != Key::Event(id);
+            rows.into_iter().filter(other).collect()
+        }
+
+        /// The peer's timeout at the look's commit causes a conflict on `Key::Wait(correlation)` under a current token.
+        /// After the retry, the wait remains `TimedOut` and the completion is bound to `lease.task`.
+        /// The lease fence still applies when the retry updates only the event after the wait times out.
+        /// The peer's timeout applies one unfenced commit.
+        fn look_meets_a_timeout(n: u64, registration: bool) {
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let (kernel, hooked) = fx.hooked();
+            let correlation = fx.rig.correlation();
+            let key = if registration { "registration" } else { "step" };
+            let ((peer, timing), clock) = (fx.hooked(), fx.rig.worker_store());
+            let timed_guards = Arc::new(Mutex::new(vec![]));
+            let log = timed_guards.clone();
+            timing.record_commits(move |transaction| {
+                log.lock().unwrap().push(transaction.guards().to_vec());
+            });
+            let shot = Arc::new(Mutex::new(None));
+            let after = shot.clone();
+            // Hooks run last first, so the timeout runs at the look's commit.
+            hooked.before_commit(move || {
+                clock.set(Timestamp::from_millis(DEADLINE));
+                let timed = peer.settle_wait(correlation, Settlement::Timeout);
+                assert_eq!(timed, Ok(SettleOutcome::Settled), "the peer's timeout");
+                *after.lock().unwrap() = Some(snapshot(&clock));
+            });
+            let taken = Arc::new(Mutex::new(vec![]));
+            let (mut watch, _, _) = commit_watch(&fx, &taken);
+            let look_guards = Arc::new(Mutex::new(vec![]));
+            let kept = look_guards.clone();
+            hooked.record_commits(move |transaction| {
+                watch(transaction);
+                kept.lock().unwrap().push(transaction.guards().to_vec());
+            });
+            let label = format!("timed-out-{key}");
+            completions_in_between(&fx, &hooked, &[correlation], &label, &taken);
+            let request = wait_on(correlation, DEADLINE);
+            let answer = if registration {
+                kernel.register_wait(&lease, request).map(Some)
+            } else {
+                let step = Step::new(vec![], vec![request], vec![], StepEnd::Continue);
+                kernel.commit_step(&lease, step).map(|()| None)
+            };
+            assert_eq!(hooked.ran().before_commit, 2, "{key}: both hooks ran");
+            let timed_out = registration.then_some(WaitState::TimedOut);
+            assert_eq!(answer, Ok(timed_out), "{key}: the verb's answer");
+            let conflict = Err(CommitError::Conflict(Key::Wait(correlation)));
+            let attempts = vec![Ok(()), conflict, Ok(())];
+            assert_eq!(hooked.commit_attempts(), attempts, "{key}: the attempts");
+            assert_eq!(
+                hooked.ran().recorded,
+                2,
+                "{key}: the observer judged both commits"
+            );
+            let look_applied = look_guards.lock().unwrap().clone();
+            let fence = vec![Guard::Fence(lease.task, lease.token)];
+            assert!(
+                matches!(&look_applied[..], [_, retry] if *retry == fence),
+                "{key}: the look's retry commits the event under the fence alone: {look_applied:?}"
+            );
+            assert_eq!(fx.rig.wait(correlation).state, WaitState::TimedOut, "{key}");
+            let [(id, _)] = taken.lock().unwrap()[..] else {
+                panic!("{key}: the hook stored one completion")
+            };
+            let event = fx.rig.event(id);
+            let handled = (EventStatus::Handled, Some(lease.task));
+            assert_eq!((event.status, event.task), handled, "{key}: the completion");
+            let timed = shot.lock().unwrap().take();
+            let timed = timed.unwrap_or_else(|| panic!("{key}: the timeout hook ran"));
+            assert_eq!(
+                without_event(snapshot(fx.observer()), id),
+                without_event(timed, id),
+                "{key}: the look's retry writes the completion's row alone"
+            );
+            let (row, _) = fx.rig.task(lease.task);
+            assert_eq!(row.fencing_token, lease.token, "{key}: the lease's token");
+            let applied = timed_guards.lock().unwrap().clone();
+            assert!(
+                one_unfenced(&applied),
+                "{key}: the peer's timeout is one commit with no fence: {applied:?}"
+            );
+        }
+
+        fn one_unfenced(applied: &[Vec<Guard>]) -> bool {
+            let fenced = |guard: &Guard| matches!(guard, Guard::Fence(..));
+            matches!(applied, [one] if !one.iter().any(fenced))
+        }
+
+        /// The peer times out the wait after the registration commits and before the look's first read.
+        /// The task retains the lease token and expiry, and the store clock reads at or before `lease.expires_at`.
+        /// The look finds the completion beside the `TimedOut` wait, so its first plan commits the event alone.
+        /// The look's first attempt succeeds under the lease fence alone, and `register_wait` returns
+        /// `Ok(WaitState::TimedOut)`.
+        fn timed_out_ahead_of_a_look(n: u64) {
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let (kernel, hooked) = fx.hooked();
+            let correlation = fx.rig.correlation();
+            let taken = Arc::new(Mutex::new(vec![]));
+            completions_in_between(&fx, &hooked, &[correlation], "timed-out-ahead", &taken);
+            let ((peer, _), clock) = (fx.worker(), fx.rig.worker_store());
+            let shot = Arc::new(Mutex::new(None));
+            let after = shot.clone();
+            // Read hooks run last first: the empty hook runs at the verb's own read, the timeout at the look's.
+            hooked.before_read(move || {
+                clock.set(Timestamp::from_millis(DEADLINE));
+                let timed = peer.settle_wait(correlation, Settlement::Timeout);
+                assert_eq!(timed, Ok(SettleOutcome::Settled), "the peer's timeout");
+                *after.lock().unwrap() = Some(snapshot(&clock));
+            });
+            hooked.before_read(|| {});
+            let (mut watch, _, _) = commit_watch(&fx, &taken);
+            let look_guards = Arc::new(Mutex::new(vec![]));
+            let kept = look_guards.clone();
+            hooked.record_commits(move |transaction| {
+                watch(transaction);
+                kept.lock().unwrap().push(transaction.guards().to_vec());
+            });
+            let got = kernel.register_wait(&lease, wait_on(correlation, DEADLINE));
+            let ran = hooked.ran();
+            assert_eq!(
+                (ran.before_read, ran.before_commit),
+                (2, 1),
+                "every hook ran"
+            );
+            let timed = shot.lock().unwrap().take().expect("the timeout ran");
+            assert_eq!(got, Ok(WaitState::TimedOut), "the registration's answer");
+            assert_eq!(
+                hooked.commit_attempts(),
+                vec![Ok(()), Ok(())],
+                "the verb's commit, then the look's one attempt"
+            );
+            let look_applied = look_guards.lock().unwrap().clone();
+            let fence = vec![Guard::Fence(lease.task, lease.token)];
+            assert!(
+                matches!(&look_applied[..], [_, look] if *look == fence),
+                "the look's first plan commits the event under the fence alone: {look_applied:?}"
+            );
+            assert_eq!(fx.rig.wait(correlation).state, WaitState::TimedOut);
+            let [(id, _)] = taken.lock().unwrap()[..] else {
+                panic!("the hook stored one completion")
+            };
+            let event = fx.rig.event(id);
+            assert_eq!(
+                (event.status, event.task),
+                (EventStatus::Handled, Some(lease.task))
+            );
+            assert_eq!(
+                without_event(snapshot(fx.observer()), id),
+                without_event(timed, id),
+                "the look writes the completion's row alone"
+            );
+            let (row, _) = fx.rig.task(lease.task);
+            assert_eq!(
+                (row.fencing_token, row.lease_expires_at),
+                (lease.token, Some(lease.expires_at)),
+                "the task row holds the lease's token and expiry"
+            );
+            assert!(
+                fx.observer().now().unwrap() <= lease.expires_at,
+                "the store clock reads at or before the lease's expiry"
+            );
+        }
+
+        /// A peer renews `lease` at the look's commit, so the look conflicts on `Key::Task(lease.task)` under a
+        /// current token.
+        /// After the retry, the look settles the wait, and the fence of `lease` is the first guard of that commit.
+        /// The task is `Running` with its bit clear, so the retry's one guard is the fence and its commit puts the
+        /// renewal's row with the bit set under the renewal's version.
+        fn look_meets_a_renewal(n: u64, registration: bool) {
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let (kernel, hooked) = fx.hooked();
+            let correlation = fx.rig.correlation();
+            let key = if registration { "registration" } else { "step" };
+            let ((peer, _), clock) = (fx.worker(), fx.rig.worker_store());
+            let renewal = Arc::new(Mutex::new(None));
+            let (grant, held) = (renewal.clone(), lease.clone());
+            // Hooks run last first, so the renewal runs at the look's commit.
+            hooked.before_commit(move || {
+                clock.set(Timestamp::from_millis(START + 1));
+                *grant.lock().unwrap() = Some(peer.renew(&held));
+            });
+            let guards = Arc::new(Mutex::new(vec![]));
+            let kept = guards.clone();
+            hooked.record_commits(move |transaction| {
+                let tasks = transaction
+                    .puts()
+                    .iter()
+                    .filter_map(|put| match put.record() {
+                        Record::Task(task) => Some((task.clone(), put.expect())),
+                        _ => None,
+                    });
+                let tasks: Vec<(Task, Expect)> = tasks.collect();
+                kept.lock()
+                    .unwrap()
+                    .push((transaction.guards().to_vec(), tasks));
+            });
+            let taken = Arc::new(Mutex::new(vec![]));
+            let label = format!("renewed-{key}");
+            completions_in_between(&fx, &hooked, &[correlation], &label, &taken);
+            let request = wait_on(correlation, DEADLINE);
+            let answer = if registration {
+                kernel.register_wait(&lease, request).map(Some)
+            } else {
+                let step = Step::new(vec![], vec![request], vec![], StepEnd::Continue);
+                kernel.commit_step(&lease, step).map(|()| None)
+            };
+            assert_eq!(hooked.ran().before_commit, 2, "{key}: both hooks ran");
+            let renewal = renewal.lock().unwrap().take();
+            let renewed = renewal
+                .unwrap_or_else(|| panic!("{key}: the renewal hook ran"))
+                .unwrap_or_else(|error| panic!("{key}: the peer's renewal: {error:?}"));
+            assert_eq!(renewed.token, lease.token, "{key}: the renewal's token");
+            assert!(
+                renewed.expires_at > lease.expires_at,
+                "{key}: the renewal moved the expiry"
+            );
+            let completed = registration.then_some(WaitState::Completed);
+            assert_eq!(answer, Ok(completed), "{key}: the verb's answer");
+            let conflict = Err(CommitError::Conflict(Key::Task(lease.task)));
+            let attempts = vec![Ok(()), conflict, Ok(())];
+            assert_eq!(hooked.commit_attempts(), attempts, "{key}: the attempts");
+            let applied = guards.lock().unwrap().clone();
+            let fence = Guard::Fence(lease.task, lease.token);
+            assert!(
+                matches!(&applied[..], [_, (look, _)] if look.first() == Some(&fence)),
+                "{key}: the look's applied commit starts with the fence: {applied:?}"
+            );
+            assert!(
+                matches!(&applied[..], [_, (look, _)] if *look == [fence.clone()]),
+                "{key}: the look's applied commit holds the fence alone: {applied:?}"
+            );
+            let (row, version) = fx.rig.task(lease.task);
+            let renewed_row = Expect::Version(version - 1);
+            assert!(
+                matches!(&applied[..], [_, (_, puts)] if *puts == [(row.clone(), renewed_row)]),
+                "{key}: the look's applied commit puts the task's row once, under the renewal's version: {applied:?}"
+            );
+            let [(id, _)] = taken.lock().unwrap()[..] else {
+                panic!("{key}: the hook stored one completion")
+            };
+            completed_by(&fx, id, correlation, lease.task);
+            assert_eq!(
+                (row.fencing_token, row.lease_expires_at),
+                (lease.token, Some(renewed.expires_at)),
+                "{key}: the task row is the renewal's"
+            );
+            assert_eq!(
+                (row.state, row.woken),
+                (TaskState::Running, true),
+                "{key}: the look set the bit of the running task"
             );
         }
 
@@ -2792,6 +3118,11 @@ mod acceptance {
             failed_look(n);
             failed_read(n);
             look_meets_a_cancel(n);
+            for registration in [true, false] {
+                look_meets_a_timeout(n, registration);
+                look_meets_a_renewal(n, registration);
+            }
+            timed_out_ahead_of_a_look(n);
             for during in [true, false] {
                 look_past_a_page(n, during);
             }
@@ -2858,25 +3189,68 @@ mod acceptance {
             AheadOfReads,
         }
 
-        /// The verb answers from its own commit, and the store keeps the claim's snapshot after the refused look.
-        fn look_under_lost_lease(n: u64, registration: bool, at: ClaimAt) {
+        /// `Stale` selects the call whose further look attempts to commit after the claim.
+        #[derive(Debug, Clone, Copy)]
+        enum Stale {
+            Registration,
+            Step,
+            /// The `Park` step names two new waits, and the claiming worker parks the task again after its claim.
+            Park,
+        }
+
+        /// `Claimant` determines whether the stale kernel shares the claimer's `WorkerId`.
+        #[derive(Debug, Clone, Copy)]
+        enum Claimant {
+            Successor,
+            /// The lease's holder claims again, and the stale kernel runs under the holder's worker id.
+            Holder,
+        }
+
+        /// The verb answers from its own commit, and the store keeps the claim's snapshot after each refused look.
+        fn look_under_lost_lease(n: u64, verb: Stale, at: ClaimAt, who: Claimant) {
             let fx = Fx::new(n);
-            let lease = fx.task(Serves::Goal);
-            let (kernel, hooked) = fx.hooked();
-            let correlation = fx.rig.correlation();
-            let input = if registration { "registration" } else { "step" };
-            let key = format!("{input}-{at:?}");
+            let key = format!("{verb:?}-{at:?}-{who:?}");
             let worker = WorkerId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
             let (ports, _) = fx.rig.worker_ports();
-            let successor = Kernel::new(ports, worker);
+            let claimer = Kernel::new(ports, worker);
+            let (lease, kernel, hooked) = match who {
+                Claimant::Successor => {
+                    let lease = fx.task(Serves::Goal);
+                    let (kernel, hooked) = fx.hooked();
+                    (lease, kernel, hooked)
+                }
+                Claimant::Holder => {
+                    let id = TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+                    let row = Task::new(id, Serves::Goal, fx.rig.scope, fx.home(), fx.rig.at());
+                    fx.rig.put(Record::Task(row));
+                    let lease = claimer.claim(id).expect("the holder's first claim");
+                    let hooked = Hooked::over(fx.rig.worker_store());
+                    let (mut ports, _) = fx.rig.worker_ports();
+                    ports.record_store = hooked.clone();
+                    (lease, Kernel::new(ports, worker), hooked)
+                }
+            };
+            let (then, waits) = match verb {
+                Stale::Registration => (None, 1),
+                Stale::Step => (Some(StepEnd::Continue), 1),
+                Stale::Park => (Some(StepEnd::Park), 2),
+            };
+            let parks = then == Some(StepEnd::Park);
+            let correlations: Vec<CorrelationId> =
+                (0..waits).map(|_| fx.rig.correlation()).collect();
             let claimed = Arc::new(Mutex::new(None));
             let (grant, store, task) = (claimed.clone(), fx.rig.worker_store(), lease.task);
             let past = Timestamp::from_millis(lease.expires_at.as_millis() + 1);
             let claim = move || {
                 store.set(past);
-                let granted = successor
+                let granted = claimer
                     .claim(task)
-                    .expect("the successor claims the task");
+                    .expect("the claiming worker claims the task");
+                if parks {
+                    let park = Step::new(vec![], vec![], vec![], StepEnd::Park);
+                    let parked = claimer.commit_step(&granted, park);
+                    assert_eq!(parked, Ok(()), "the claiming worker parks the task");
+                }
                 *grant.lock().unwrap() = Some((granted, snapshot(&store)));
             };
             let mut ahead = match at {
@@ -2896,13 +3270,19 @@ mod acceptance {
                 }
             });
             let taken = Arc::new(Mutex::new(vec![]));
-            completions_in_between(&fx, &hooked, &[correlation], &key, &taken);
-            let request = wait_on(correlation, past.as_millis() + 50);
-            let answer = if registration {
-                kernel.register_wait(&lease, request).map(Some)
-            } else {
-                let step = Step::new(vec![], vec![request], vec![], StepEnd::Continue);
-                kernel.commit_step(&lease, step).map(|()| None)
+            completions_in_between(&fx, &hooked, &correlations, &key, &taken);
+            let mut requests = correlations
+                .iter()
+                .map(|&correlation| wait_on(correlation, past.as_millis() + 50));
+            let answer = match then {
+                Some(then) => {
+                    let step = Step::new(vec![], requests.collect(), vec![], then);
+                    kernel.commit_step(&lease, step).map(|()| None)
+                }
+                None => {
+                    let request = requests.next().expect("a registration names one wait");
+                    kernel.register_wait(&lease, request).map(Some)
+                }
             };
             let hooks = match at {
                 ClaimAt::LookCommit => 2,
@@ -2911,13 +3291,18 @@ mod acceptance {
             assert_eq!(hooked.ran().before_commit, hooks, "{key}: every hook ran");
             let claimed = claimed.lock().unwrap().take();
             let (granted, handed) = claimed.unwrap_or_else(|| panic!("{key}: the claim ran"));
-            let open = registration.then_some(WaitState::Open);
+            assert_ne!(
+                granted.token, lease.token,
+                "{key}: the claim raised the token"
+            );
+            let open = then.is_none().then_some(WaitState::Open);
             assert_eq!(
                 answer,
                 Ok(open),
                 "{key}: the verb answers from its own commit"
             );
-            let attempts = vec![Ok(()), Err(CommitError::Fenced(task))];
+            let mut attempts = vec![Ok(())];
+            attempts.extend((0..waits).map(|_| Err(CommitError::Fenced(task))));
             assert_eq!(hooked.commit_attempts(), attempts, "{key}: the attempts");
             let applied = guards.lock().unwrap().clone();
             let fence = Guard::Fence(task, lease.token);
@@ -2930,25 +3315,51 @@ mod acceptance {
                 handed,
                 "{key}: the look writes nothing"
             );
-            assert_eq!(fx.rig.wait(correlation).state, WaitState::Open, "{key}");
-            let [(id, _)] = taken.lock().unwrap()[..] else {
-                panic!("{key}: the hook stored one completion")
-            };
-            let event = fx.rig.event(id);
-            let unbound = (EventStatus::Pending, None);
-            assert_eq!((event.status, event.task), unbound, "{key}: the completion");
+            let taken = taken.lock().unwrap().clone();
+            assert_eq!(taken.len(), waits, "{key}: one completion of each wait");
+            assert_eq!(
+                hooked.reads(&Key::Task(task)),
+                1 + waits,
+                "{key}: the task reads of the verb and each look"
+            );
+            for &(id, correlation) in &taken {
+                assert_eq!(fx.rig.wait(correlation).state, WaitState::Open, "{key}");
+                assert_eq!(
+                    hooked.reads(&Key::Event(id)),
+                    1,
+                    "{key}: the look's read of its completion"
+                );
+                let event = fx.rig.event(id);
+                let unbound = (EventStatus::Pending, None);
+                assert_eq!((event.status, event.task), unbound, "{key}: the completion");
+            }
             let (row, _) = fx.rig.task(task);
             assert_eq!(
                 (row.lease_holder, row.fencing_token, row.lease_expires_at),
                 (Some(worker), granted.token, Some(granted.expires_at)),
                 "{key}: the task row is the claim's"
             );
-            host_settles_unfenced(&fx, correlation, id, &key);
-            completed_by(&fx, id, correlation, task);
+            for &(id, correlation) in &taken {
+                host_settles_unfenced(&fx, correlation, id, SettleOutcome::Settled, &key);
+                completed_by(&fx, id, correlation, task);
+            }
+            let woken = if parks {
+                TaskState::Pending
+            } else {
+                TaskState::Running
+            };
+            let (row, _) = fx.rig.task(task);
+            assert_eq!(row.state, woken, "{key}: the task after the host settles");
         }
 
-        /// After the lease fence rejects the look, `settle_wait` settles the pending wait in one applied commit.
-        fn host_settles_unfenced(fx: &Fx, correlation: CorrelationId, id: EventId, key: &str) {
+        /// The host's `settle_wait` returns `want` after one unfenced commit.
+        fn host_settles_unfenced(
+            fx: &Fx,
+            correlation: CorrelationId,
+            id: EventId,
+            want: SettleOutcome,
+            key: &str,
+        ) {
             let (host, watched) = fx.hooked();
             let settling = Arc::new(Mutex::new(vec![]));
             let log = settling.clone();
@@ -2956,29 +3367,141 @@ mod acceptance {
                 log.lock().unwrap().push(transaction.guards().to_vec());
             });
             let offered = host.settle_wait(correlation, Settlement::Completion(id));
-            assert_eq!(
-                offered,
-                Ok(SettleOutcome::Settled),
-                "{key}: the host's settlement"
-            );
+            assert_eq!(offered, Ok(want), "{key}: the host's settlement");
             let applied = settling.lock().unwrap().clone();
-            let fenced = |guard: &Guard| matches!(guard, Guard::Fence(..));
             assert!(
-                matches!(&applied[..], [one] if !one.iter().any(fenced)),
+                one_unfenced(&applied),
                 "{key}: the host's settlement is one commit with no fence: {applied:?}"
+            );
+        }
+
+        /// After the look reads pending events, the peer settles the wait with the completion captured by
+        /// `completions_in_between` and claims `lease.task`.
+        /// After the peer claims `lease.task`, the look returns the stored `WaitState::Completed`; the verb makes the sole commit attempt.
+        fn settled_ahead_of_a_stale_look(n: u64) {
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let (kernel, hooked) = fx.hooked();
+            let correlation = fx.rig.correlation();
+            let taken = Arc::new(Mutex::new(vec![]));
+            completions_in_between(&fx, &hooked, &[correlation], "settled-ahead", &taken);
+            let ((peer, _), store) = (fx.worker(), fx.rig.worker_store());
+            let (held, task) = (taken, lease.task);
+            let past = Timestamp::from_millis(lease.expires_at.as_millis() + 1);
+            let claimed = Arc::new(Mutex::new(None));
+            let grant = claimed.clone();
+            // Read hooks run last first: the empty hook runs at the verb's own read, this one at the look's.
+            hooked.after_read(move || {
+                let [(id, _)] = held.lock().unwrap()[..] else {
+                    panic!("the hook stored one completion")
+                };
+                let settled = peer.settle_wait(correlation, Settlement::Completion(id));
+                assert_eq!(settled, Ok(SettleOutcome::Settled), "the peer's settlement");
+                store.set(past);
+                let granted = peer.claim(task).expect("the peer claims the task");
+                *grant.lock().unwrap() = Some((granted, snapshot(&store), id));
+            });
+            hooked.after_read(|| {});
+            let request = wait_on(correlation, past.as_millis() + 50);
+            let got = kernel.register_wait(&lease, request);
+            assert_eq!(hooked.ran().after_read, 2, "both read hooks ran");
+            let claimed = claimed.lock().unwrap().take();
+            let (granted, handed, id) = claimed.expect("the claim ran");
+            assert!(
+                granted.token.get() > lease.token.get(),
+                "the claim raised the token"
+            );
+            assert_eq!(
+                got,
+                Ok(WaitState::Completed),
+                "the look answers the stored state"
+            );
+            assert_eq!(
+                hooked.commit_attempts(),
+                vec![Ok(())],
+                "the verb's own commit alone"
+            );
+            assert_eq!(
+                snapshot(fx.observer()),
+                handed,
+                "the look leaves the claim's rows"
+            );
+            completed_by(&fx, id, correlation, task);
+        }
+
+        /// Before the look's first read, a peer cancels `lease.task`, and the look finds the completion beside the
+        /// `Cancelled` wait.
+        /// The fence rejects the look's commit, and `register_wait` returns `Ok(WaitState::Open)`.
+        /// The host's offer then returns `AlreadySettled(Cancelled)` after one unfenced commit.
+        fn cancelled_ahead_of_a_stale_look(n: u64) {
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let (kernel, hooked) = fx.hooked();
+            let correlation = fx.rig.correlation();
+            let key = "cancelled-ahead";
+            let taken = Arc::new(Mutex::new(vec![]));
+            completions_in_between(&fx, &hooked, &[correlation], key, &taken);
+            let ((peer, _), store, task) = (fx.worker(), fx.rig.worker_store(), lease.task);
+            let cancelled = Arc::new(Mutex::new(None));
+            let shot = cancelled.clone();
+            // Read hooks run last first: the empty hook runs at the verb's own read, the cancel at the look's.
+            hooked.before_read(move || {
+                assert_eq!(peer.cancel_task(task), Ok(()), "the peer's cancel");
+                *shot.lock().unwrap() = Some(snapshot(&store));
+            });
+            hooked.before_read(|| {});
+            let got = kernel.register_wait(&lease, wait_on(correlation, DEADLINE));
+            let ran = hooked.ran();
+            assert_eq!(
+                (ran.before_read, ran.before_commit),
+                (2, 1),
+                "every hook ran"
+            );
+            let handed = cancelled.lock().unwrap().take().expect("the cancel ran");
+            assert_eq!(got, Ok(WaitState::Open), "the registration's answer");
+            let attempts = vec![Ok(()), Err(CommitError::Fenced(task))];
+            assert_eq!(
+                hooked.commit_attempts(),
+                attempts,
+                "the verb's commit, then the look's"
+            );
+            assert_eq!(snapshot(fx.observer()), handed, "the look writes nothing");
+            assert_eq!(fx.rig.wait(correlation).state, WaitState::Cancelled);
+            let [(id, _)] = taken.lock().unwrap()[..] else {
+                panic!("the hook stored one completion")
+            };
+            let event = fx.rig.event(id);
+            assert_eq!((event.status, event.task), (EventStatus::Pending, None));
+            let settled = SettleOutcome::AlreadySettled(WaitState::Cancelled);
+            host_settles_unfenced(&fx, correlation, id, settled, key);
+            let event = fx.rig.event(id);
+            assert_eq!(
+                (event.status, event.task),
+                (EventStatus::Handled, Some(task))
+            );
+            assert_eq!(
+                without_event(snapshot(fx.observer()), id),
+                without_event(handed, id),
+                "the offer writes the completion's row alone"
             );
         }
 
         /// If another worker claims the task before the look's reads or at its commit, the look preserves the stored
         /// state for both steps and registrations.
+        /// If the peer settles the wait and then claims the task after the registration look's read, the look preserves the peer's stored state.
+        /// A second claim by the lease's holder also fences the registration look.
+        /// The registration look preserves a cancellation that occurs before the look's first read.
         #[test]
         fn a_look_under_a_lost_lease_writes_nothing() {
             let n = Stream::new(tod_seed(), LOST).between(0, u64::from(u32::MAX));
             for at in [ClaimAt::LookCommit, ClaimAt::AheadOfReads] {
-                for registration in [false, true] {
-                    look_under_lost_lease(n, registration, at);
+                for verb in [Stale::Step, Stale::Registration, Stale::Park] {
+                    look_under_lost_lease(n, verb, at, Claimant::Successor);
                 }
+                look_under_lost_lease(n, Stale::Registration, at, Claimant::Holder);
             }
+            settled_ahead_of_a_stale_look(n);
+            cancelled_ahead_of_a_stale_look(n);
         }
 
         /// What a run called ahead of its step, named again in the step as that step's continuation.
