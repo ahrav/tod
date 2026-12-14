@@ -6,38 +6,47 @@
 //! and `dispatch` commits its mark before the destination call and the outcome after it; an error in
 //! one phase keeps the commits of the phases before it. `commit_step` and `register_wait` recheck each wait
 //! their first commit stored as `Open`. If the recheck read or settling commit fails, the call answers from
-//! what its first commit stored, and the host's poll settles the wait. On `Conflict`, or where the rows a verb
-//! read changed
-//! under it, the verb plans that transaction again from fresh reads; `ATTEMPTS` counts every plan of one
-//! transaction. A failure the verb cannot store as an outcome ends it with an error. `dispatch` stores a
-//! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
-//! unless the cursor holds newer evidence, and returns `SourceUnreadable`; an error of that storing commit
-//! takes its place.
+//! what the verb's first commit stored.
+//! On `Conflict`, or where the rows a verb read changed under it, the verb plans that transaction again from fresh reads.
+//! `ATTEMPTS` counts every plan of one transaction.
+//! A failure the verb cannot store as an outcome ends it with an error.
+//! `dispatch` stores a destination's refusal or unknown outcome and returns the stored state.
+//! `intake` stores a failed read and returns every chunk it knows was committed.
+//!
+//! `commit_step` and `register_wait` use the verb's lease to fence each recheck's settlement commit.
+//! Lease loss aborts that commit.
+//! A recheck commit that answers `Unavailable` may still have applied.
+//! `next_work` lists a due `Open` wait with the settlement a host can offer to `settle_wait`.
 //!
 //! `cancel_task` visits the named task and its descendants in parent-first order through `IndexEntry::ChildOf`.
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Borrow;
 use std::fmt;
 
 use tod_core::machines;
 use tod_core::port_error::PortError;
 use tod_core::ports::record_store::{
-    CommitError, IndexEntry, PageLimit, Record, RecordKind, Transaction, Versioned,
+    CommitError, Expect, Guard, IndexEntry, PageLimit, Record, RecordKind, Transaction, Versioned,
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
+    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Spend, Task, Timestamp,
+    TraceEntry, Wait, WorkerId,
 };
 use tod_core::trace::TraceError;
 
+mod context;
 mod gate;
 mod intake;
 mod leases;
 mod ledger;
+mod model;
 mod operator;
 mod queue;
 mod router;
+mod spend;
 mod tasks;
 mod tools;
 mod trace;
@@ -75,9 +84,19 @@ pub enum KernelError {
     TaskCancelled,
     OutcomeUnknown,
     SourceUnreadable,
-    /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown.
+    /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown. A
+    /// compartment or destination mismatch on the path to `owner` also returns it, on each call that reaches
+    /// the same check over the same rows. An operation id derives from its destination and its task's
+    /// compartment. Planning a replacement of an `Intended` operation, through `request_effect` or a continuing
+    /// or parking step, returns it after the `OutOfRange` check where exactly one of the request and the stored
+    /// operation names `owner`.
+    /// Planning a new or replacement intent to `owner` then returns it where the compartment of the task's own
+    /// scope row differs from the task's.
     Unavailable,
-    /// The record a call names is absent from the store.
+    /// The record a call names is absent from the store. Planning a new or replacement intent to `owner`,
+    /// through `request_effect` or a continuing or parking step, also returns it with the key of the leased
+    /// task's own scope where that scope's row is absent; planning an intent to another destination reads no
+    /// scope row.
     NotFound(Key),
     /// A timeout asked to settle a wait whose deadline the store's clock has yet to reach.
     NotDue,
@@ -93,17 +112,16 @@ pub enum KernelError {
     NotCorrelated,
     /// The blob store holds no bytes for the payload hash an operation names.
     PayloadMissing,
-    /// The call's commit holds more guards and puts than the transaction bound or a body past `MAX_BODY_LEN`,
-    /// or intake met an unbound arrival whose event would pass `MAX_BODY_LEN` once a task is bound to it.
+    /// A step's planned transaction exceeds `TRANSACTION_BOUND` while each check and put expectation in it, and
+    /// each counted row of a finish, holds; a submitted commit exceeds `TRANSACTION_BOUND` or holds a body past
+    /// `MAX_BODY_LEN`; or intake met an unbound arrival whose event would pass `MAX_BODY_LEN` once a task is
+    /// bound to it.
     TooLarge,
     /// Other handles changed the records the call read on each of its attempts.
     Contended,
-    /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, a lease
-    /// expiry leaves no later store time, or an operation's store version leaves too few versions for
-    /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
-    /// its state-only answers and its admission, which come first. A payload replacement of an `Intended`
-    /// operation that would leave fewer than three is refused the same way. An alert whose onset passes the
-    /// time range of an id is refused by `raise_alerts` with no record committed.
+    /// A time, fencing token, spend total, or required record version exceeds its representable range.
+    /// For sends to `owner`, `dispatch` resolves state-only answers and admission before loading the payload,
+    /// then checks versions.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,
@@ -117,6 +135,7 @@ pub enum DenialKind {
     Publish,
     /// A run's request to change a scope or a judge record.
     Oversight,
+    Budget,
 }
 
 /// The stages a finishing `commit_step` judges from stored records.
@@ -144,6 +163,7 @@ impl fmt::Display for KernelError {
             Self::Denied(DenialKind::Read) => f.write_str("read denied"),
             Self::Denied(DenialKind::Publish) => f.write_str("publish denied"),
             Self::Denied(DenialKind::Oversight) => f.write_str("the change needs the owner"),
+            Self::Denied(DenialKind::Budget) => f.write_str("budget denied"),
             Self::Unproven(stage) => write!(f, "the finish fails the {stage:?} stage"),
             Self::LeaseLost => f.write_str("the lease is lost"),
             Self::LeaseHeld => f.write_str("another worker holds the lease"),
@@ -157,10 +177,12 @@ impl fmt::Display for KernelError {
             Self::WrongTask => f.write_str("the record is not bound to the call's task"),
             Self::NotCorrelated => f.write_str("the event lacks the wait's correlation id"),
             Self::PayloadMissing => f.write_str("the payload's bytes are missing"),
-            Self::TooLarge => f.write_str("the commit exceeds the transaction bound"),
+            Self::TooLarge => f.write_str(
+                "the commit exceeds the transaction bound or a record's stored body exceeds its bound",
+            ),
             Self::Contended => f.write_str("the records kept changing under the call"),
             Self::OutOfRange => {
-                f.write_str("a clock, a token or an operation's store version is out of range")
+                f.write_str("a time, token, spend amount or record version is out of range")
             }
             Self::NotLeased => f.write_str("no claim granted the lease"),
             Self::Trace(error) => write!(f, "the trace refused: {error}"),
@@ -236,7 +258,9 @@ stored!(
     SourceCursor,
     Link,
     Claim,
-    Note
+    Note,
+    Spend,
+    TraceEntry
 );
 
 /// A row of another variant under a key of `T::KIND` breaks the store's contract and ends the verb with
@@ -270,12 +294,37 @@ impl Kernel {
     /// Store versions only rise, so equal versions show that the rows held those values together at one
     /// instant between the reads and this check.
     fn unchanged(&self, rows: &[(Key, Option<u64>)]) -> Result<bool, KernelError> {
-        for (key, version) in rows {
-            if self.get(key)?.map(|row| row.version()) != *version {
+        let expect = |version: Option<u64>| version.map_or(Expect::Absent, Expect::Version);
+        self.hold(rows.iter().map(|(key, version)| (key, expect(*version))))
+    }
+
+    /// `hold` tests expectations in iteration order, each against the state at that key's own read, and stops
+    /// at the first that misses.
+    fn hold<K: Borrow<Key>>(
+        &self,
+        rows: impl IntoIterator<Item = (K, Expect)>,
+    ) -> Result<bool, KernelError> {
+        for (key, expect) in rows {
+            if !expect.holds(self.get(key.borrow())?.map(|row| row.version())) {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// Reads again, by key, each row that `transaction` checks and then each row it puts, and answers `Ok(true)`
+    /// when each row meets its entry's expectation, a version or absence, at the time of its own read. The step's
+    /// task put carries the version read with the lease's token, so a moved token fails that put's expectation.
+    fn stands(&self, transaction: &Transaction) -> Result<bool, KernelError> {
+        let checks = transaction.guards().iter().filter_map(|guard| match guard {
+            Guard::Check(key, expect) => Some((key.clone(), *expect)),
+            Guard::Fence(..) => None,
+        });
+        let puts = transaction
+            .puts()
+            .iter()
+            .map(|put| (put.key(), put.expect()));
+        self.hold(checks.chain(puts))
     }
 
     /// `visit_holding` hands every record that holds `entry` to `visit` in key order with its store version, as
@@ -426,7 +475,7 @@ mod tests {
         assert_eq!(store.commits(), 0);
     }
 
-    /// A crate outside the core builds `Ports` from eight trait objects through its public fields.
+    /// A crate outside the core builds `Ports` from nine trait objects through its public fields.
     fn kernel_over(ports: &InMemoryPorts, at: Timestamp) -> Kernel {
         let held = ports.ports();
         let wired = Ports {
@@ -438,6 +487,7 @@ mod tests {
             destination: held.destination,
             sandbox: held.sandbox,
             compute: held.compute,
+            model_access: held.model_access,
         };
         Kernel::new(
             wired,

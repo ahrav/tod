@@ -501,6 +501,7 @@ pub fn slot_ports(
         destination: wrapped(&gate, adapters),
         sandbox: inner.sandbox,
         compute: inner.compute,
+        model_access: inner.model_access,
     };
     (ports, gate)
 }

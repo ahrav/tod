@@ -618,6 +618,24 @@ mod mix {
             case.remove_stores(&root, &[compartment])
                 .expect("the stores are removed by name");
 
+            let root = case.path().join("bare");
+            drop(stores::create(&root).expect("both stores are made"));
+            drop(stores::open(&root).expect("both stores open again"));
+            let held = pair_bytes(&root);
+            assert_eq!(
+                stores::create(&root).err(),
+                Some(Error::Records(OpenError::PathExists)),
+                "create refuses existing stores that hold no payload"
+            );
+            assert!(
+                pair_bytes(&root) == held,
+                "create's refusal keeps the files and bytes of stores that hold no payload: {:?} {:?}",
+                names(&root.join(RECORDS)),
+                names(&root.join(BLOBS))
+            );
+            case.remove_stores(&root, &[])
+                .expect("the stores that hold no payload are removed by name");
+
             let pair = case.path().join("dotdot");
             private_dir(&pair);
             private_dir(&pair.join("anchor"));
@@ -788,6 +806,25 @@ mod mix {
             assert_eq!(names(&root), [BLOBS, RECORDS], "the root's two names");
             case.remove_stores(&root, &[compartment])
                 .expect("the root is removed");
+
+            let root = case.path().join("nosync-bare");
+            private_dir(&root);
+            drop(SqliteStore::create(&root.join(RECORDS), clock()).expect("a record store"));
+            drop(FsBlobStore::create(&root.join(BLOBS), Durability::NoSync).expect("a blob store"));
+            let held = pair_bytes(&root);
+            assert_eq!(
+                stores::open(&root).err(),
+                Some(Error::NotFull(Durability::NoSync)),
+                "open refuses a blob store of another durability that holds no payload"
+            );
+            assert!(
+                pair_bytes(&root) == held,
+                "open's refusal keeps the files and bytes of stores that hold no payload: {:?} {:?}",
+                names(&root.join(RECORDS)),
+                names(&root.join(BLOBS))
+            );
+            case.remove_stores(&root, &[])
+                .expect("the root that holds no payload is removed");
             close(case);
         }
 
@@ -1787,16 +1824,11 @@ mod mix {
                         main();
                     }
                 })*
-                const BUDGET_MAINS: [(&str, fn()); 4] = [$((stringify!($name), $name::run)),*];
+                const BUDGET_MAINS: [(&str, fn()); 1] = [$((stringify!($name), $name::run)),*];
             };
         }
 
-        budget_mains!(
-            burst_intake,
-            recovery_throughput,
-            oldest_pending_age,
-            cost_per_accepted_report
-        );
+        budget_mains!(cost_per_accepted_report);
 
         fn child(name: &str) -> std::process::Output {
             const CASE: &str =
@@ -1870,24 +1902,10 @@ mod mix {
 
         #[test]
         fn a_budget_bench_prints_its_one_line() {
-            let lines = [
-                (
-                    "burst_intake",
-                    r#"tod-measure {"measure": "burst_intake", "value": 32}"#,
-                ),
-                (
-                    "recovery_throughput",
-                    r#"tod-measure {"measure": "recovery_throughput", "value": 32}"#,
-                ),
-                (
-                    "oldest_pending_age",
-                    r#"tod-measure {"measure": "oldest_pending_age", "value": 60}"#,
-                ),
-                (
-                    "cost_per_accepted_report",
-                    r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
-                ),
-            ];
+            let lines = [(
+                "cost_per_accepted_report",
+                r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
+            )];
             let budgets = tod::BUDGETS.map(|(name, _)| name);
             assert_eq!(
                 lines.map(|(name, _)| name),
@@ -2251,6 +2269,10 @@ mod mix {
         }
 
         impl RecordStore for Watched {
+            fn max_version(&self) -> u64 {
+                self.records.max_version()
+            }
+
             fn now(&self) -> Result<Timestamp, PortError> {
                 let nth = self.log(Call::Now);
                 if self.refuse == Refuse::Now(nth) {

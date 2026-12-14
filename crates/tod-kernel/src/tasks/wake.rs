@@ -2,6 +2,7 @@ use tod_core::ports::record_store::IndexEntry;
 use tod_core::records::{Event, Key, Operation, OperationState, Task, TaskId, Wait, WaitState};
 use tod_core::verbs::WakeContext;
 
+use crate::gate::run_view;
 use crate::{DenialKind, Kernel, KernelError};
 
 const DENIED: KernelError = KernelError::Denied(DenialKind::Read);
@@ -30,8 +31,10 @@ impl Kernel {
         {
             return Err(DENIED);
         }
-        let mut operations: Vec<Operation> =
-            self.holding_as(&IndexEntry::OperationTask(task.id), |(row, _)| row)?;
+        let mut operations: Vec<Operation> = self
+            .holding_as(&IndexEntry::OperationTask(task.id), |(row, _)| {
+                run_view(row)
+            })?;
         operations.sort_unstable_by_key(|operation| (rank(operation.state), operation.id));
         let mut waits: Vec<Wait> =
             self.holding_as(&IndexEntry::WaitTask(task.id), |(row, _)| row)?;

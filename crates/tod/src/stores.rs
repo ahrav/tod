@@ -6,6 +6,7 @@
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions};
 use std::io::{self, ErrorKind};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -135,25 +136,35 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn make_private_root(root: &Path) -> io::Result<()> {
+    let uid = run_user()?;
     match DirBuilder::new().mode(0o700).create(root) {
-        Ok(()) => restore_private(root, |dir, mode| fs::set_permissions(dir, mode)).map(drop)?,
+        Ok(()) => _ = restore_private(root, uid, |dir, mode| fs::set_permissions(dir, mode))?,
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
     check_private_root(root).map(drop)
 }
 
+fn run_user() -> io::Result<u32> {
+    let (read, _) = io::pipe()?;
+    Ok(File::from(OwnedFd::from(read)).metadata()?.uid())
+}
+
 fn restore_private(
     dir: &Path,
+    uid: u32,
     set: impl FnOnce(&Path, Permissions) -> io::Result<()>,
 ) -> io::Result<Metadata> {
     let made = fs::symlink_metadata(dir)?;
     let same = |now: &Metadata| now.is_dir() && (now.dev(), now.ino()) == (made.dev(), made.ino());
     if same(&made) {
+        if made.uid() != uid {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         if made.mode() & 0o777 == 0o700 {
             return Ok(made);
         }
-        if refused(dir, dir.parent().unwrap_or(dir), made.uid()).is_some() {
+        if refused(dir, dir.parent().unwrap_or(dir), uid).is_some() {
             return Err(ErrorKind::PermissionDenied.into());
         }
         set(dir, Permissions::from_mode(0o700))?;
@@ -212,7 +223,7 @@ pub struct Unremoved(pub Place, pub ErrorKind);
 
 static MADE: AtomicU64 = AtomicU64::new(0);
 
-/// One run's scratch directory under a scratch root, and the user that owns the directory.
+/// One run's scratch directory under a scratch root, and the run's user, which owns the directory.
 #[derive(Debug)]
 pub struct Scratch {
     root: PathBuf,
@@ -225,13 +236,15 @@ impl Scratch {
     /// `DirBuilder::create`, which fails where the name exists; the count rises by one with each call in the
     /// process. The process's user owns the new directory. `remove` checks ancestor directories for the same
     /// owner. Where the process's umask masks an owner permission bit, `new` restores mode 0700.
-    /// That change of mode goes by path and follows a link at the name, so `root` must stay in place and
-    /// writable by its owner alone until `new` returns.
+    /// `fs::set_permissions` follows symlinks at the directory path, so `root` must stay in place until `new`
+    /// returns. Throughout the call, the run's user must own `root` and have exclusive write access to it.
     ///
     /// # Errors
     ///
     /// `new` returns `InvalidInput` where the name with its suffix is more than one plain path component, and
     /// the error of the clock reading, of resolving `root` or of making the directory.
+    /// `new` propagates errors from `run_user` and returns `PermissionDenied` if the new directory's owner UID
+    /// differs from the UID returned by `run_user`.
     /// Ahead of a change of mode, `new` returns `PermissionDenied` where `root` or a directory above it fails
     /// the check `remove` runs.
     pub fn new(root: &Path, name: &str) -> io::Result<Self> {
@@ -248,8 +261,9 @@ impl Scratch {
             return Err(ErrorKind::InvalidInput.into());
         }
         let dir = root.join(name);
+        let uid = run_user()?;
         DirBuilder::new().mode(0o700).create(&dir)?;
-        let uid = restore_private(&dir, |dir, mode| fs::set_permissions(dir, mode))?.uid();
+        restore_private(&dir, uid, |dir, mode| fs::set_permissions(dir, mode))?;
         Ok(Self { root, dir, uid })
     }
 
@@ -372,7 +386,9 @@ mod tests {
             .and_then(|mut made| made.write_all(b"a file"))
             .expect("a regular file");
         fs::set_permissions(&file, Permissions::from_mode(0o640)).expect("the mode is set");
-        let refused = restore_private(&file, set).err().map(|error| error.kind());
+        let refused = restore_private(&file, case.uid, set)
+            .err()
+            .map(|error| error.kind());
         assert_eq!(
             refused,
             Some(ErrorKind::NotADirectory),
@@ -387,7 +403,9 @@ mod tests {
         fs::set_permissions(&target, Permissions::from_mode(0o750)).expect("the mode is set");
         let link = case.path().join("link");
         symlink(&target, &link).expect("a link to the directory");
-        let refused = restore_private(&link, set).err().map(|error| error.kind());
+        let refused = restore_private(&link, case.uid, set)
+            .err()
+            .map(|error| error.kind());
         assert_eq!(refused, Some(ErrorKind::NotADirectory), "a link is refused");
         assert_eq!(mode(&target), 0o750, "the link's target keeps its mode");
         case.remove(&[file, link], &[target, case.path().to_path_buf()])
@@ -411,7 +429,7 @@ mod tests {
             fs::set_permissions(dir, Permissions::from_mode(at)).expect("the mode is set");
         }
         let mut calls = 0;
-        let kept = restore_private(&made, |dir, mode| {
+        let kept = restore_private(&made, case.uid, |dir, mode| {
             calls += 1;
             fs::rename(dir, &aside)?;
             symlink(&other, dir)?;
@@ -428,7 +446,7 @@ mod tests {
         assert_eq!((kept.dev(), kept.ino()), (found.dev(), found.ino()));
         assert_eq!(mode(&made), 0o700);
         let mut calls = 0;
-        let changed = restore_private(&masked, |dir, mode| {
+        let changed = restore_private(&masked, case.uid, |dir, mode| {
             calls += 1;
             set(dir, mode)
         });
@@ -455,7 +473,7 @@ mod tests {
             fs::set_permissions(dir, Permissions::from_mode(at)).expect("the mode is set");
         }
         let mut calls = 0;
-        let refused = restore_private(&masked, |dir, mode| {
+        let refused = restore_private(&masked, case.uid, |dir, mode| {
             calls += 1;
             fs::rename(dir, &aside)?;
             symlink(&other, dir)?;
@@ -477,8 +495,28 @@ mod tests {
             "the refusal precedes the change of mode"
         );
         fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
+        for target in [&other, &aside] {
+            let mut calls = 0;
+            let swapped = restore_private(&masked, case.uid, |dir, _| {
+                calls += 1;
+                fs::rename(dir, &aside)?;
+                symlink(target, dir)
+            });
+            assert_eq!(
+                swapped.err().map(|error| error.kind()),
+                Some(ErrorKind::NotADirectory),
+                "{target:?}: a link planted behind the first read fails the second read"
+            );
+            assert_eq!(
+                (calls, mode(&other), mode(&aside)),
+                (1, 0o750, 0o600),
+                "{target:?}: the link's target and the directory moved aside keep their modes"
+            );
+            fs::remove_file(&masked).expect("the link is removed");
+            fs::rename(&aside, &masked).expect("the directory moves back");
+        }
         let mut calls = 0;
-        let changed = restore_private(&masked, |dir, mode| {
+        let changed = restore_private(&masked, case.uid, |dir, mode| {
             calls += 1;
             set(dir, mode)
         });
@@ -489,6 +527,46 @@ mod tests {
             "beneath the same parent at mode 0700 the directory takes mode 0700 by one change"
         );
         case.remove(&[], &[masked, open, other, case.path().to_path_buf()])
+            .expect("the case's directories are removed");
+    }
+
+    #[test]
+    fn a_new_directory_of_another_user_than_the_runs_is_refused() {
+        let case = scratch("run-user");
+        let (made, masked) = (case.path().join("made"), case.path().join("masked"));
+        let (other, aside) = (case.path().join("other"), case.path().join("aside"));
+        for (dir, at) in [(&made, 0o700), (&masked, 0o600), (&other, 0o750)] {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("a directory");
+            fs::set_permissions(dir, Permissions::from_mode(at)).expect("the mode is set");
+        }
+        let planted = case.uid.max(1) + 1;
+        println!(
+            "this worker makes no directory that another user owns, so the case plants the run's user: \
+             it passes `restore_private` another user's id as the run's user"
+        );
+        for (dir, at) in [(&made, 0o700), (&masked, 0o600)] {
+            let mut calls = 0;
+            let refused = restore_private(dir, planted, |dir, mode| {
+                calls += 1;
+                fs::rename(dir, &aside)?;
+                symlink(&other, dir)?;
+                set(dir, mode)
+            });
+            assert_eq!(
+                refused.err().map(|error| error.kind()),
+                Some(ErrorKind::PermissionDenied),
+                "{at:o}: a directory that another user than the run's owns is refused"
+            );
+            assert_eq!(
+                (calls, mode(&other), mode(dir)),
+                (0, 0o750, at),
+                "{at:o}: the refusal precedes the change of mode, and the link's target keeps its mode"
+            );
+        }
+        case.remove(&[], &[made, masked, other, case.path().to_path_buf()])
             .expect("the case's directories are removed");
     }
 
@@ -601,49 +679,129 @@ mod tests {
     }
 
     const ALONE: &str = "stores-alone-child";
+    const CONTROL: &str = "stores-alone-control";
+    /// The control reserves `SPARES` low descriptor numbers, so the wiring opens the parent above them.
+    const SPARES: usize = 32;
+
+    fn descriptors() -> Vec<i32> {
+        let listed: Vec<i32> = fs::read_dir("/dev/fd")
+            .expect("the process's descriptors list")
+            .map(|entry| {
+                let name = entry.expect("a descriptor's entry").file_name();
+                let number = name.to_str().and_then(|name| name.parse().ok());
+                number.expect("a descriptor's number")
+            })
+            .collect();
+        // The listing's own descriptor closed with the statement above, and its entry is gone.
+        let mut open: Vec<i32> = listed
+            .into_iter()
+            .filter(|fd| fs::symlink_metadata(format!("/dev/fd/{fd}")).is_ok())
+            .collect();
+        open.sort_unstable();
+        open
+    }
+
+    fn numbers(out: &str, word: &str) -> Vec<i32> {
+        let mark = format!("{ALONE} {word} ");
+        out.lines()
+            .filter_map(|line| line.split_once(&mark))
+            .map(|(_, rest)| {
+                let number = rest.split(' ').next().and_then(|fd| fd.parse().ok());
+                number.expect("a descriptor's number")
+            })
+            .collect()
+    }
 
     /// The child process runs this case alone, so each open takes the lowest free descriptor number.
     #[test]
     fn the_roots_parent_is_closed_before_either_store_is_made() {
         const CASE: &str = "stores::tests::the_roots_parent_is_closed_before_either_store_is_made";
         if !std::env::args().any(|arg| arg == ALONE) {
-            let binary = std::env::current_exe().expect("the test binary");
-            let child = std::process::Command::new(binary)
-                .args(["--exact", CASE, "--nocapture", "--test-threads=1", ALONE])
-                .output()
-                .expect("the child runs");
-            let out = String::from_utf8_lossy(&child.stdout);
-            let err = String::from_utf8_lossy(&child.stderr);
-            assert!(child.status.success(), "{out} {err}");
+            let alone = |mode: &[&str]| {
+                let binary = std::env::current_exe().expect("the test binary");
+                let child = std::process::Command::new(binary)
+                    .args(["--exact", CASE, "--nocapture", "--test-threads=1", ALONE])
+                    .args(mode)
+                    .output()
+                    .expect("the child runs");
+                let out = String::from_utf8_lossy(&child.stdout).into_owned();
+                let err = String::from_utf8_lossy(&child.stderr);
+                assert!(child.status.success(), "{out} {err}");
+                assert!(
+                    out.contains(&format!("{ALONE} listed the stores' descriptors\n")),
+                    "the child ran the case to its end: {out} {err}"
+                );
+                out
+            };
+            let (first, control) = (alone(&[]), alone(&[CONTROL]));
+            let kept = numbers(&first, "keeps");
+            assert!(!kept.is_empty(), "the stores keep descriptors: {first}");
+            assert_eq!(
+                numbers(&control, "duplicate"),
+                numbers(&first, "parent"),
+                "the control's duplicate takes the number of the parent's descriptor in the first run: \
+                 {first} {control}"
+            );
+            let beside = numbers(&control, "keeps");
             assert!(
-                out.contains(&format!("{ALONE} compared the two files\n")),
-                "the child ran the case to its end: {out} {err}"
+                beside.last() < numbers(&control, "parent").first(),
+                "the control's stores stand below the wiring's own handle on the parent, so that handle's \
+                 close moves none of them: {control}"
+            );
+            let lower: Vec<i32> = beside.iter().map(|fd| fd - 1).collect();
+            assert_eq!(
+                kept, lower,
+                "each descriptor the stores keep stands one number lower than in the control, whose stores \
+                 were made beside an open handle on the parent at the parent's number: {first} {control}"
             );
             return;
         }
+        let control = std::env::args().any(|arg| arg == CONTROL);
         let case = scratch("parent");
         let root = case.path().join("root");
-        let mut parent = None;
+        let spare = || File::open(case.path()).expect("the case's directory opens");
+        // The fill takes each free number below the highest open descriptor, so the free numbers are one range.
+        let highest = descriptors().last().copied();
+        let mut fill = Vec::new();
+        loop {
+            let file = spare();
+            if Some(file.as_raw_fd()) > highest {
+                break;
+            }
+            fill.push(file);
+        }
+        let before = descriptors();
+        let spares: Vec<File> = (0..if control { SPARES } else { 0 })
+            .map(|_| spare())
+            .collect();
+        let (mut parent, mut held) = (None, None);
         let made = create_with(&root, |dir| {
             parent = Some(dir.as_raw_fd());
+            drop(spares);
+            if control {
+                held = Some(dir.try_clone()?);
+            }
             dir.sync_all()
         })
         .expect("both stores are made");
         let fd = parent.expect("the sync ran");
-        let identity = |found: fs::Metadata| (found.dev(), found.ino());
-        let held = fs::metadata(format!("/dev/fd/{fd}")).map(identity);
-        let store = fs::metadata(root.join(RECORDS).join(tod_store_sqlite::FILE_NAME));
-        assert_eq!(
-            held.ok(),
-            Some(identity(store.expect("the record store's file"))),
-            "the record store's file takes the number of the parent's descriptor, closed behind its sync"
-        );
-        drop(made);
+        println!("{ALONE} parent {fd}");
+        let duplicate = held.as_ref().map(AsRawFd::as_raw_fd);
+        if let Some(fd) = duplicate {
+            println!("{ALONE} duplicate {fd}");
+        }
+        for fd in descriptors() {
+            if !before.contains(&fd) && Some(fd) != duplicate {
+                let target = fs::read_link(format!("/dev/fd/{fd}")).ok();
+                println!("{ALONE} keeps {fd} {target:?}");
+            }
+        }
+        drop((made, held, fill));
         case.remove_stores(&root, &[])
             .expect("the stores are removed by name");
         case.remove(&[], &[case.path().to_path_buf()])
             .expect("the case's directory is removed");
-        println!("{ALONE} compared the two files");
+        println!("{ALONE} listed the stores' descriptors");
     }
 
     #[test]

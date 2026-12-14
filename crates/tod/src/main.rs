@@ -10,6 +10,7 @@ use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::destination::InMemoryDestination;
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::InMemoryIntake;
+use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::Timestamp;
@@ -31,7 +32,8 @@ fn main() -> ExitCode {
                 // source and send nothing; `no_command_calls_an_unused_port` counts zero calls on each of
                 // these four ports for the four commands. A command that mints ids from the worker's clock or
                 // entropy needs host ports in their place first, and one that claims a lease needs a worker id
-                // that tells claimants apart, which the fixed id of `operator::run` does not.
+                // that tells claimants apart, which the fixed id of `operator::run` does not. No command calls
+                // the model stand-in.
                 let compute = Arc::new(InMemoryCompute::default());
                 let ports = Ports {
                     record_store: Arc::new(stores.records),
@@ -42,6 +44,7 @@ fn main() -> ExitCode {
                     destination: Arc::new(InMemoryDestination::new()),
                     sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
                     compute,
+                    model_access: Arc::new(InMemoryModelAccess::default()),
                 };
                 operator::run(&command, &ports, &mut out, &mut err)
             }

@@ -43,6 +43,7 @@ pub struct Hooked {
     gets: Mutex<Vec<Key>>,
     clock_reads: Mutex<usize>,
     commits: Mutex<Vec<Result<(), CommitError>>>,
+    replies_before_loss: Mutex<Option<usize>>,
     before_read: Mutex<Vec<Hook>>,
     after_read: Mutex<Vec<Hook>>,
     read_faults: Mutex<Vec<PortErrorKind>>,
@@ -77,6 +78,7 @@ impl Hooked {
             gets: Mutex::new(vec![]),
             clock_reads: Mutex::new(0),
             commits: Mutex::new(vec![]),
+            replies_before_loss: Mutex::default(),
             before_read: Mutex::new(vec![]),
             after_read: Mutex::new(vec![]),
             read_faults: Mutex::new(vec![]),
@@ -157,6 +159,11 @@ impl Hooked {
             .count()
     }
 
+    /// The key of each read through this handle, in the order of the reads.
+    pub fn gets(&self) -> Vec<Key> {
+        locked(&self.gets).clone()
+    }
+
     /// `clock_reads` includes calls that return `PortError`.
     pub fn clock_reads(&self) -> usize {
         *locked(&self.clock_reads)
@@ -165,6 +172,11 @@ impl Hooked {
     /// The result of each commit attempt through this handle, applied or refused, in order.
     pub fn commit_attempts(&self) -> Vec<Result<(), CommitError>> {
         locked(&self.commits).clone()
+    }
+
+    /// After `count` successful commits, the next successful commit returns `Unavailable` once.
+    pub fn lose_commit_reply_after(&self, count: usize) {
+        *locked(&self.replies_before_loss) = Some(count);
     }
 
     /// From now on, each commit that applies hands its transaction to `record` after it applied.
@@ -241,6 +253,10 @@ fn hook_for(hooks: &Mutex<Vec<(Key, Hook)>>, key: &Key) -> Option<Hook> {
 }
 
 impl RecordStore for Hooked {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         *locked(&self.clock_reads) += 1;
         self.inner.now()
@@ -345,14 +361,26 @@ impl RecordStore for Hooked {
             locked(&self.ran).before_commit += 1;
         }
         let kept = locked(&self.record).is_some().then(|| transaction.clone());
-        let result = self.inner.commit(transaction);
-        locked(&self.commits).push(result.clone());
-        result?;
-        if let (Some(kept), Some(record)) = (kept, locked(&self.record).as_mut()) {
-            record(&kept);
-            locked(&self.ran).recorded += 1;
-        }
-        Ok(())
+        let reply = self.inner.commit(transaction).and_then(|()| {
+            if let (Some(kept), Some(record)) = (kept, locked(&self.record).as_mut()) {
+                record(&kept);
+                locked(&self.ran).recorded += 1;
+            }
+            let mut remaining = locked(&self.replies_before_loss);
+            match remaining.as_mut() {
+                Some(0) => {
+                    *remaining = None;
+                    Err(CommitError::Unavailable)
+                }
+                Some(n) => {
+                    *n -= 1;
+                    Ok(())
+                }
+                None => Ok(()),
+            }
+        });
+        locked(&self.commits).push(reply.clone());
+        reply
     }
 }
 
@@ -373,6 +401,10 @@ impl NoScan {
 }
 
 impl RecordStore for NoScan {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.inner.now()
     }

@@ -24,6 +24,26 @@
 //! linked among them, and the root's own entry too where it installed a store and passes it to `open`,
 //! since `create` syncs the root's parent and the root, and `open` runs no sync.
 //!
+//! Each of those syncs runs on a held handle: `create` opens the parent's handle before it makes the root and
+//! the root's handle before it writes the marker, and keeps the root's; `open` opens the root's handle before it
+//! reads the marker and keeps it; a compartment's first put on a handle syncs that kept handle, under the store's
+//! lock, and then compares the kept handle's device and inode with the entry at the root's path, no link
+//! followed. A directory handle's sync reports each writeback error of the directory recorded since the
+//! handle's open, once. It can also report one recorded before its open that no descriptor had been told of. It
+//! never reports one that another descriptor was told of before this handle opened. The engine's own directory
+//! sync is such a descriptor.
+//!
+//! After a failed sync of the root or of its parent, the caller counts the failed `create` or `put` as having
+//! stored nothing and puts nothing more under that root as it stands, through any handle. After a failed
+//! `create` it removes what the call left only where that call made it and the caller has had exclusive access
+//! since, and creates the store again; the marker can already stand. After a failed `put` it copies the store,
+//! after every handle on it is dropped, into a new directory in the order of the restore paragraph below, before
+//! it commits a record that names a payload put after the failure. A later sync of that directory that passes
+//! shows only that no further error was recorded. A new `open` of the same root returns a handle with no memory
+//! of the failure, so the duty binds the caller. A `create` again at a root that a failed `create` left standing
+//! is no evidence for the root's entry, so where the caller cannot remove that root it creates the store at
+//! another path.
+//!
 //! In both modes, a restore copies one snapshot of the root into a new directory and places the marker
 //! last, so that a restore cut off before the marker leaves a root that `open` refuses, and it closes every
 //! descriptor it opened on a restored file before any connection opens that file, since closing a
@@ -111,7 +131,8 @@
 //! frames until a checkpoint completes, except the frames of a pass that ended before the log's live end,
 //! the second limit above. From the quarantine on, each put of the handle, in
 //! every compartment, returns `Unavailable` before any engine or filesystem call, while `get` still
-//! answers and [`FsBlobStore::fault`] names the first error.
+//! answers and [`FsBlobStore::fault`] names the first error. A failed sync of the root or its parent leaves the
+//! caller the duty stated under "Order for callers".
 //!
 //! # The root's namespace
 //!
@@ -150,6 +171,7 @@ mod tests;
 mod write;
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -183,6 +205,9 @@ pub struct FsBlobStore {
     root: PathBuf,
     durability: Durability,
     bound: file::Bound,
+    /// The root's handle, which `create` synced and `open` opened before it read the marker, or the fault of
+    /// its failed open.
+    root_handle: Result<File, Fault>,
     state: Mutex<State>,
 }
 
@@ -208,11 +233,12 @@ impl std::fmt::Debug for FsBlobStore {
 }
 
 impl FsBlobStore {
-    fn new(root: PathBuf, durability: Durability) -> Self {
+    fn new(root: PathBuf, durability: Durability, root_handle: Result<File, Fault>) -> Self {
         Self {
             root,
             durability,
             bound: file::BOUND,
+            root_handle,
             state: Mutex::new(State {
                 open: BTreeMap::new(),
                 fault: None,
@@ -226,7 +252,8 @@ impl FsBlobStore {
         self.durability
     }
 
-    /// The error that quarantined this handle, or `None` while puts still reach the engine.
+    /// The error that quarantined this handle, or `None` while puts still reach the engine. A handle whose root
+    /// never opened at `open` reads `None` before its first put, which answers that open's fault.
     #[must_use]
     pub fn fault(&self) -> Option<Fault> {
         self.lock().fault

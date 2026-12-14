@@ -26,8 +26,9 @@ fn only_blob(evidence: &[EvidenceRef]) -> Option<ContentHash> {
 
 impl Kernel {
     /// Judges `Evidence` and then `ProtectedCheck` for `task`, whose step names the operations `requested`, and
-    /// returns the keys and store versions the finishing commit checks: each scope of the chain, each counted
-    /// link and the result it counted. `judge_finish` returns `None` when the two walks yield different sequences
+    /// returns the keys and store versions the verdict counted: each scope of the chain first, then each counted
+    /// link and the result it counted. The step's plan checks the counted rows while its commit has room and
+    /// reads the rest again by key. `judge_finish` returns `None` when the two walks yield different sequences
     /// of (id, store version) pairs or a refusal finds a moved scope row.
     /// `judge_finish` walks the links again if any link counts or the links fill at least one page. It walks the
     /// results again if they fill at least one page. A stage that fails returns `Unproven` with its name; a

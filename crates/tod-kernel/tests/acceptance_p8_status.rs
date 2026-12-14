@@ -162,6 +162,10 @@ impl FailsAt {
 }
 
 impl RecordStore for FailsAt {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
     fn now(&self) -> Result<Timestamp, PortError> {
         self.read()?.now()
     }

@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use tod_core::message::is_owner_bound;
 use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
 use tod_core::records::{
-    ClaimState, CompartmentId, CorrelationId, DestinationId, Key, Note, Scope, ScopeId, Task,
-    TaskId,
+    ClaimState, CompartmentId, ContentHash, CorrelationId, DestinationId, Key, Note, Operation,
+    Scope, ScopeId, Task, TaskId,
 };
 use tod_core::verbs::{ChangeRequest, Lease, NOTE_CHAIN_DEPTH};
 
@@ -78,6 +79,19 @@ pub(crate) fn chain_reads(chain: &[(Scope, u64)], compartment: CompartmentId) ->
         .all(|(scope, _)| scope.authority.can_read(compartment))
 }
 
+pub(crate) fn is_canonical_store(scope: &Scope) -> bool {
+    let mut canonical = Scope::store(scope.created_at);
+    canonical.paused_at = scope.paused_at;
+    *scope == canonical
+}
+
+pub(crate) fn run_view(mut operation: Operation) -> Operation {
+    if is_owner_bound(&operation.destination) {
+        operation.payload_hash = ContentHash::of(&[]);
+    }
+    operation
+}
+
 /// `true` for a claim with `untrusted_origin` set that is not `Verified` and stands in a scope other than
 /// `reader`, the scope of the actor's task.
 fn flagged_elsewhere(record: &Record, reader: ScopeId) -> bool {
@@ -94,7 +108,8 @@ fn flagged_elsewhere(record: &Record, reader: ScopeId) -> bool {
         | Record::Subject(_)
         | Record::Link(_)
         | Record::SourceCursor(_)
-        | Record::Note(_) => false,
+        | Record::Note(_)
+        | Record::Spend(_) => false,
     }
 }
 
@@ -110,7 +125,8 @@ fn untrusted(record: &Record) -> bool {
         | Record::Subject(_)
         | Record::Link(_)
         | Record::SourceCursor(_)
-        | Record::Note(_) => false,
+        | Record::Note(_)
+        | Record::Spend(_) => false,
     }
 }
 
@@ -128,6 +144,7 @@ fn compartment(record: &Record) -> CompartmentId {
         Record::Claim(record) => record.compartment,
         Record::SourceCursor(record) => record.compartment,
         Record::Note(record) => record.compartment,
+        Record::Spend(record) => record.compartment,
     }
 }
 
@@ -171,6 +188,9 @@ impl Kernel {
     /// meet a moved row or a conflict `read` returns `Contended`; any other failure of the put returns
     /// `Unavailable` and serves nothing.
     /// The fact commit conflicts if any judged scope's version differs from the version the pass read.
+    ///
+    /// For an operation to `owner`, the returned row's `payload_hash` is `ContentHash::of(&[])`, and the stored
+    /// row keeps its own.
     pub fn read(&self, actor: TaskId, key: &Key) -> Result<Record, KernelError> {
         let served = self.attempt(|| {
             let mut pass = Pass::default();
@@ -185,6 +205,10 @@ impl Kernel {
                 version,
                 chain,
             } = judged?;
+            let record = match record {
+                Record::Operation(operation) => Record::Operation(run_view(operation)),
+                record => record,
+            };
             let facts = (
                 task.exposed || pass.exposed,
                 task.read_private || pass.read_private,
@@ -312,12 +336,10 @@ impl Kernel {
     /// so bind and the mark judge the pause from the store's own record shape alone.
     pub(crate) fn load_store_scope(&self) -> Result<Option<(Scope, u64)>, KernelError> {
         let loaded = self.load::<Scope>(&Key::Scope(ScopeId::STORE))?;
-        if let Some((scope, _)) = &loaded {
-            let mut canonical = Scope::store(scope.created_at);
-            canonical.paused_at = scope.paused_at;
-            if *scope != canonical {
-                return Err(KernelError::Unavailable);
-            }
+        if let Some((scope, _)) = &loaded
+            && !is_canonical_store(scope)
+        {
+            return Err(KernelError::Unavailable);
         }
         Ok(loaded)
     }
@@ -358,6 +380,71 @@ impl Kernel {
         self.running(lease)?;
         Err(KernelError::Denied(DenialKind::Oversight))
     }
+}
+
+use tod_core::verbs::Denial;
+
+impl Kernel {
+    /// The rule of the gate that denies a send of `task` to `to` on the rows as they stand, or `None` where the
+    /// chain resolves, every scope of it grants `to` and the task's row holds at most one of the two facts. A
+    /// task row that holds both `exposed` and `read_private` answers `Denial::Hold` ahead of any chain read; a
+    /// chain that `scope_chain` cannot resolve answers `Denial::Chain`; and a chain with a scope that lacks
+    /// `to` answers `Denial::Publish` with the first such scope from the task's own and the chain's effective
+    /// publish set. A task with no stored row answers `NotFound` with the task's key. The hold reads the same two
+    /// facts as the `Defer` arm of `admission`.
+    ///
+    /// The read is host-side: it takes no lease, judges no task state, commits nothing and calls no port but
+    /// the record store's `get`. An answer stands once the task row and every scope row the walk loaded still
+    /// hold the versions the pass read; a mismatch starts a fresh pass, and after `ATTEMPTS` passes the read
+    /// returns `Contended`.
+    ///
+    /// `Ok(None)` means the chain resolved, every scope granted `to`, and the task row held at most one of
+    /// `exposed` and `read_private` on the versions the pass confirmed. A later write can change the gate's
+    /// decision before dispatch.
+    pub fn publish_denial(
+        &self,
+        task: TaskId,
+        to: &DestinationId,
+    ) -> Result<Option<Denial>, KernelError> {
+        self.attempt(|| {
+            let key = Key::Task(task);
+            let (row, version) = self.fetch::<Task>(key.clone())?;
+            let mut rows = vec![(key, Some(version))];
+            let answer = if row.exposed && row.read_private {
+                Some(Denial::Hold)
+            } else {
+                match self.scope_chain(row.scope, &mut rows)? {
+                    None => Some(Denial::Chain),
+                    Some(chain) => publish_rule(&chain, to),
+                }
+            };
+            if !self.unchanged(&rows)? {
+                return Ok(Plan::Retry);
+            }
+            Ok(Plan::Done(answer))
+        })
+    }
+}
+
+/// The publish rule's answer over a resolved `chain`: the first scope that lacks `to`, with the destinations
+/// that every scope of the chain grants, or `None` where every scope grants `to`.
+fn publish_rule(chain: &[(Scope, u64)], to: &DestinationId) -> Option<Denial> {
+    let grants = |candidate: &DestinationId| {
+        chain
+            .iter()
+            .all(|(scope, _)| scope.authority.can_publish(candidate))
+    };
+    let (lacking, _) = chain
+        .iter()
+        .find(|(scope, _)| !scope.authority.can_publish(to))?;
+    let allowed = lacking
+        .authority
+        .publish_set()
+        .filter(|&candidate| grants(candidate));
+    Some(Denial::Publish {
+        scope: lacking.id,
+        allowed: allowed.cloned().collect(),
+    })
 }
 
 #[cfg(test)]
