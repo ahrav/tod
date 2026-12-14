@@ -693,6 +693,13 @@ fn paused_row(row: &Row, stream: &mut Stream) {
     let rule = "with the store's row absent, one read gets the task, the store's scope and each chain scope, \
                 then each again";
     assert_gets(rule, lease.task, None, &twice);
+    let mut first = Scope::store(row.rig.at());
+    first.paused_at = Some(row.rig.at());
+    let first = row.peer(vec![Record::Scope(first)]);
+    let moves = vec![(Key::Scope(ScopeId::STORE), first)];
+    let rule = "the store's first row, paused, stored behind the read's sample of the absent key";
+    let want = Ok(pause_of(ScopeId::STORE));
+    row.assert_read_across(rule, moves, lease.task, &asked, want);
     placement(ScopeId::STORE);
     let rule = "with the store's row stored, one read gets the task, the store's scope and each chain scope, \
                 then each again";
