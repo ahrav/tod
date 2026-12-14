@@ -3386,6 +3386,8 @@ mod acceptance {
                 (TraceLabel::Output, 1),
                 (TraceLabel::Fault, 0),
                 (TraceLabel::Fault, 1),
+                (TraceLabel::LateOutput, 0),
+                (TraceLabel::LateOutput, 1),
             ];
             for (label, behind) in legs {
                 let case = Case::new(policy.clone(), ROOMY);
@@ -3421,9 +3423,14 @@ mod acceptance {
                 let sent = 1 + behind;
                 assert_eq!(case.stand_in().calls().len(), sent);
                 plant(&case, label, 0)();
+                let beside = if label == TraceLabel::LateOutput {
+                    TraceLabel::LateOutput
+                } else {
+                    TraceLabel::Fault
+                };
                 assert!(
-                    stands(TraceLabel::Fault) && stands(TraceLabel::Output),
-                    "position 0 holds an output and a fault"
+                    stands(beside) && stands(TraceLabel::Output),
+                    "position 0 holds an output and a {beside:?}"
                 );
                 refused_on_both(&case, [&handle, &second], &lease, label, sent);
             }
