@@ -13,18 +13,18 @@ pub(crate) const OWNER_FILE: u32 = 0o600;
 const MARKER_BOUND: u64 = 64;
 
 impl FsBlobStore {
-    /// `create` accepts an absent path or an empty directory, and gives the root mode 0700. It syncs the commentlint: allow(JUDGE)
-    /// root's parent, writes the marker under the private name `.new-LAYOUT` and syncs it, links it to commentlint: allow(JUDGE)
-    /// `LAYOUT`, removes the private name and syncs the root, so a root that holds `LAYOUT` has its marker's commentlint: allow(JUDGE)
-    /// bytes and its own entry behind a completed sync. "The marker" in `docs/decisions/` gives the reasons. commentlint: allow(JUDGE)
+    /// `create` accepts an absent path or an empty directory, and gives the root mode 0700. It syncs the
+    /// root's parent, writes the marker under the private name `.new-LAYOUT` and syncs it, links it to
+    /// `LAYOUT`, removes the private name and syncs the root, so a root that holds `LAYOUT` has its marker's
+    /// bytes and its own entry behind a completed sync. "The marker" in `docs/decisions/` gives the reasons.
     ///
     /// # Errors
     ///
-    /// `PathExists` for a path that holds anything but an empty directory, and for a create that loses a commentlint: allow(JUDGE)
-    /// race for the marker; `Failed` with the step that failed. What a failed call leaves depends on the commentlint: allow(JUDGE)
-    /// step: up to the parent sync, an empty root, which a retry can use; from the private marker to the commentlint: allow(JUDGE)
-    /// link, the private name, which `open` refuses with `NoMarker` and a retry with `PathExists`; after the commentlint: allow(JUDGE)
-    /// link, a root that `open` accepts whose marker entry a power loss can still erase. commentlint: allow(JUDGE)
+    /// `PathExists` for a path that holds anything but an empty directory, and for a create that loses a
+    /// race for the marker; `Failed` with the step that failed. What a failed call leaves depends on the
+    /// step: up to the parent sync, an empty root, which a retry can use; from the private marker to the
+    /// link, the private name, which `open` refuses with `NoMarker` and a retry with `PathExists`; after the
+    /// link, a root that `open` accepts whose marker entry a power loss can still erase.
     pub fn create(root: &Path, durability: Durability) -> Result<Self, OpenError> {
         let root = absolute(root)?;
         match DirBuilder::new().mode(OWNER_DIR).create(&root) {
@@ -76,14 +76,14 @@ impl FsBlobStore {
         Ok(Self::new(root, durability))
     }
 
-    /// `open` reads the existing store's marker and runs no sync. A compartment's file opens at the first commentlint: allow(JUDGE)
-    /// call that names the compartment. A path with a trailing slash names the same entry as without it. commentlint: allow(JUDGE)
+    /// `open` reads the existing store's marker and runs no sync. A compartment's file opens at the first
+    /// call that names the compartment. A path with a trailing slash names the same entry as without it.
     /// A restore copies one snapshot into a new directory, places the marker last and closes every
     /// descriptor it opened on a restored file before any connection opens that file; under
-    /// [`Durability::Full`] it syncs the restored files, any log beside them and the root, then syncs the commentlint: allow(JUDGE)
-    /// marker under a private name, renames it into place last and syncs the root again, with no marker where commentlint: allow(JUDGE)
-    /// a sync failed before the rename, all before any connection opens a restored file, `open`'s included, as commentlint: allow(JUDGE)
-    /// the crate's restore paragraph states. commentlint: allow(JUDGE)
+    /// [`Durability::Full`] it syncs the restored files, any log beside them and the root, then syncs the
+    /// marker under a private name, renames it into place last and syncs the root again, with no marker where
+    /// a sync failed before the rename, all before any connection opens a restored file, `open`'s included, as
+    /// the crate's restore paragraph states.
     ///
     /// # Errors
     ///

@@ -47,7 +47,7 @@ fn fault_of(store: &SqliteStore) -> Option<(Phase, ErrorClass, i32)> {
         .map(|fault| (fault.phase(), fault.class(), fault.code()))
 }
 
-/// The cases that `fresh` started and `remove` has yet to end, each under the store directory `fresh` returned. commentlint: allow(JUDGE)
+/// The cases that `fresh` started and `remove` has yet to end, each under the store directory `fresh` returned.
 static CASES: Mutex<Vec<(PathBuf, Scratch)>> = Mutex::new(Vec::new());
 
 fn cases() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Scratch)>> {
@@ -70,8 +70,8 @@ fn fresh(name: &str) -> PathBuf {
     dir
 }
 
-/// Ends the case that `fresh` started for `store`: its teardown unlinks the store's files by name and removes commentlint: allow(JUDGE)
-/// `store` and the case's directory, each empty. commentlint: allow(JUDGE)
+/// Ends the case that `fresh` started for `store`: its teardown unlinks the store's files by name and removes
+/// `store` and the case's directory, each empty.
 fn remove(store: &Path) {
     let case = {
         let mut cases = cases();
@@ -84,8 +84,8 @@ fn remove(store: &Path) {
     case.remove();
 }
 
-/// The hooks a case arms after adoption: which transaction statement the authorizer answers, with what, and commentlint: allow(JUDGE)
-/// a count of the statements the connection prepares while counting is on. commentlint: allow(JUDGE)
+/// The hooks a case arms after adoption: which transaction statement the authorizer answers, with what, and
+/// a count of the statements the connection prepares while counting is on.
 #[derive(Default)]
 struct Hooks {
     target: AtomicU8,
@@ -151,8 +151,8 @@ fn adopt(dir: &Path, clock: HostClock) -> (SqliteStore, Arc<Hooks>) {
     (store, hooks)
 }
 
-/// A peer commits within its busy timeout and finds `absent` missing, before any further call on the failed commentlint: allow(JUDGE)
-/// handle, so no transaction of that handle holds the write lock or a staged put. commentlint: allow(JUDGE)
+/// A peer commits within its busy timeout and finds `absent` missing, before any further call on the failed
+/// handle, so no transaction of that handle holds the write lock or a staged put.
 fn peer_commits(dir: &Path, absent: &Record, fresh: Record, rule: &str) {
     let peer = SqliteStore::open(dir, clock()).expect("a peer");
     let started = Instant::now();
@@ -172,9 +172,9 @@ fn peer_commits(dir: &Path, absent: &Record, fresh: Record, rule: &str) {
     );
 }
 
-/// An ignored `BEGIN` or `COMMIT` returns no error and leaves the autocommit state as it was. The commit commentlint: allow(JUDGE)
-/// returns `Unavailable`, quarantines the handle with class `Other` and code 0 at that phase, and leaves no commentlint: allow(JUDGE)
-/// transaction open and no put visible to a peer. commentlint: allow(JUDGE)
+/// An ignored `BEGIN` or `COMMIT` returns no error and leaves the autocommit state as it was. The commit
+/// returns `Unavailable`, quarantines the handle with class `Other` and code 0 at that phase, and leaves no
+/// transaction open and no put visible to a peer.
 #[test]
 fn a_transaction_statement_that_changes_no_state_quarantines() {
     for (target, phase, conflicting) in
@@ -294,7 +294,7 @@ fn a_failed_rollback_after_an_engine_error_keeps_the_first_fault() {
     }
 }
 
-/// `scan` and the four indexed reads, each with its result reduced to whether it answered. commentlint: allow(JUDGE)
+/// `scan` and the four indexed reads, each with its result reduced to whether it answered.
 fn retired_reads(store: &SqliteStore) -> [Result<(), PortError>; 5] {
     let at = Timestamp::from_millis(1_700_000_000_000);
     let source = SourceId::new("source").expect("a valid source");

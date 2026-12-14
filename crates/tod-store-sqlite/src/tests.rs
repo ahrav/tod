@@ -43,11 +43,11 @@ fn after_steps(later: &[&'static str]) -> Vec<&'static str> {
 #[path = "../tests/scratch/mod.rs"]
 mod scratch;
 
-/// The cases that `fresh` started and `remove` has yet to end, each under the store directory `fresh` returned. commentlint: allow(JUDGE)
+/// The cases that `fresh` started and `remove` has yet to end, each under the store directory `fresh` returned.
 static CASES: std::sync::Mutex<Vec<(PathBuf, scratch::Scratch)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Each case's own directory holds one store directory, `store`, which `remove` takes. commentlint: allow(JUDGE)
+/// Each case's own directory holds one store directory, `store`, which `remove` takes.
 fn fresh(name: &str) -> PathBuf {
     let parent = PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -67,8 +67,8 @@ fn cases() -> std::sync::MutexGuard<'static, Vec<(PathBuf, scratch::Scratch)>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Ends the case that `fresh` started for `store`: its teardown unlinks the store's files by name and removes commentlint: allow(JUDGE)
-/// `store` and the case's directory, each empty. commentlint: allow(JUDGE)
+/// Ends the case that `fresh` started for `store`: its teardown unlinks the store's files by name and removes
+/// `store` and the case's directory, each empty.
 fn remove(store: &std::path::Path) {
     let case = {
         let mut cases = cases();
@@ -280,8 +280,8 @@ fn open_file_reads_the_engine_default_synchronous_full_on_a_wal_store() {
         2,
         "the setting after the journal mode reads wal"
     );
-    // The read of a store table loads the schema and opens the log, where the engine applies its default for a commentlint: allow(JUDGE)
-    // write-ahead-log pager (`SQLITE_DEFAULT_WAL_SYNCHRONOUS`). commentlint: allow(JUDGE)
+    // The read of a store table loads the schema and opens the log, where the engine applies its default for a
+    // write-ahead-log pager (`SQLITE_DEFAULT_WAL_SYNCHRONOUS`).
     let mark: i64 = connection
         .query_row("SELECT clock_mark FROM main.meta", [], |row| row.get(0))
         .expect("read the meta row");
@@ -301,8 +301,8 @@ fn open_file_reads_the_engine_default_synchronous_full_on_a_wal_store() {
     remove(&dir);
 }
 
-/// The bundled engine compiles `FULL` (2) as two defaults: the ordinary default, which a rollback-journal commentlint: allow(JUDGE)
-/// pager runs at, and the write-ahead-log default, which the engine applies when it opens a store's log. commentlint: allow(JUDGE)
+/// The bundled engine compiles `FULL` (2) as two defaults: the ordinary default, which a rollback-journal
+/// pager runs at, and the write-ahead-log default, which the engine applies when it opens a store's log.
 #[test]
 fn the_engine_compiles_full_as_the_ordinary_and_the_write_ahead_log_default() {
     let options: Vec<String> = Connection::open_in_memory()
@@ -582,8 +582,8 @@ fn migrate_judges_the_store_under_the_write_lock() {
     remove(&dir);
 }
 
-/// The schema check reads one row past the layout's count: a view sorts after every object of the layout, so it commentlint: allow(JUDGE)
-/// is the first row past that count, and the store is refused as `Schema`. commentlint: allow(JUDGE)
+/// The schema check reads one row past the layout's count: a view sorts after every object of the layout, so it
+/// is the first row past that count, and the store is refused as `Schema`.
 #[test]
 fn the_schema_check_sees_one_object_past_the_layout() {
     let dir = fresh("one-object-past");
@@ -1154,8 +1154,8 @@ mod adapter {
         connect(dir).execute_batch(text).expect(text);
     }
 
-    /// Rewrites `table`'s stored text with `from` replaced by `to`, runs `edit` without the table's `STRICT` commentlint: allow(JUDGE)
-    /// typing, and restores the text, so a cell keeps another storage class. commentlint: allow(JUDGE)
+    /// Rewrites `table`'s stored text with `from` replaced by `to`, runs `edit` without the table's `STRICT`
+    /// typing, and restores the text, so a cell keeps another storage class.
     fn unstrict(dir: &Path, table: &str, from: &str, to: &str, edit: &str) {
         let path = dir.join(FILE_NAME);
         let rewrite = |from: &str, to: &str| {
@@ -1185,8 +1185,8 @@ mod adapter {
             .map(|fault| (fault.phase(), fault.class(), fault.code()))
     }
 
-    /// A connection in exclusive locking mode is refused; a connection in normal mode lets a second handle commentlint: allow(JUDGE)
-    /// commit while it stays open. commentlint: allow(JUDGE)
+    /// A connection in exclusive locking mode is refused; a connection in normal mode lets a second handle
+    /// commit while it stays open.
     #[test]
     fn an_exclusive_connection_is_refused() {
         let (dir, store) = store_with("exclusive", subject(1));
@@ -1216,8 +1216,8 @@ mod adapter {
         remove(&dir);
     }
 
-    /// A connection adopted with `count_changes` on commits an insert, a versioned update and a clock-only commentlint: allow(JUDGE)
-    /// commit, and a put that changes no row still conflicts without a fault. commentlint: allow(JUDGE)
+    /// A connection adopted with `count_changes` on commits an insert, a versioned update and a clock-only
+    /// commit, and a put that changes no row still conflicts without a fault.
     #[test]
     fn count_changes_on_an_adopted_connection_changes_no_result() {
         let (dir, store) = store_with("count-changes", subject(1));
@@ -1256,9 +1256,9 @@ mod adapter {
         remove(&dir);
     }
 
-    /// A stored version of 0 or below, planted past the layout's check, is damage: a check on it quarantines commentlint: allow(JUDGE)
-    /// the handle at the guard and applies no put, a read of it quarantines at the read, and a put under commentlint: allow(JUDGE)
-    /// `Version(0)` conflicts and leaves the row as it stands. commentlint: allow(JUDGE)
+    /// A stored version of 0 or below, planted past the layout's check, is damage: a check on it quarantines
+    /// the handle at the guard and applies no put, a read of it quarantines at the read, and a put under
+    /// `Version(0)` conflicts and leaves the row as it stands.
     #[test]
     fn a_stored_version_below_one_is_damage() {
         for planted in [0, -1] {
@@ -1312,8 +1312,8 @@ mod adapter {
         }
     }
 
-    /// A schema change by another connection after the handle's checks, here a trigger that undoes every insert commentlint: allow(JUDGE)
-    /// with the `meta` row unchanged, quarantines the handle at its next commit, which changes nothing. commentlint: allow(JUDGE)
+    /// A schema change by another connection after the handle's checks, here a trigger that undoes every insert
+    /// with the `meta` row unchanged, quarantines the handle at its next commit, which changes nothing.
     #[test]
     fn a_schema_change_after_open_quarantines_the_next_commit() {
         let edits = [
@@ -1397,8 +1397,8 @@ mod adapter {
         }
     }
 
-    /// A clock mark that is negative or text is damage: a commit quarantines at the `meta` row and applies commentlint: allow(JUDGE)
-    /// nothing, and `now` quarantines at the read and leaves the last reading. commentlint: allow(JUDGE)
+    /// A clock mark that is negative or text is damage: a commit quarantines at the `meta` row and applies
+    /// nothing, and `now` quarantines at the read and leaves the last reading.
     #[test]
     fn a_damaged_clock_mark_quarantines() {
         let negative = |dir: &Path| {
@@ -1638,9 +1638,9 @@ mod adapter {
         remove(&dir);
     }
 
-    /// A stored body one byte past `MAX_BODY_LEN`, or twice that bound, is damage to a read, and a scan stops at commentlint: allow(JUDGE)
-    /// the first row it refuses. The engine loads either cell, within its own bound, and the adapter refuses it commentlint: allow(JUDGE)
-    /// with the code 0 of a check of its own. commentlint: allow(JUDGE)
+    /// A stored body one byte past `MAX_BODY_LEN`, or twice that bound, is damage to a read, and a scan stops at
+    /// the first row it refuses. The engine loads either cell, within its own bound, and the adapter refuses it
+    /// with the code 0 of a check of its own.
     #[test]
     fn an_oversized_stored_body_is_damage() {
         use tod_core::records::{FormError, decode};
@@ -1819,8 +1819,8 @@ mod adapter {
         remove(&dir);
     }
 
-    /// A record cell of another storage class, a version stored as text or a pending time stored as text, is commentlint: allow(JUDGE)
-    /// damage: the read returns `Unavailable`, the fault names the read, and the next commit is refused. commentlint: allow(JUDGE)
+    /// A record cell of another storage class, a version stored as text or a pending time stored as text, is
+    /// damage: the read returns `Unavailable`, the fault names the read, and the next commit is refused.
     #[test]
     fn a_record_cell_of_another_storage_class_is_damage() {
         let pending = Record::Event(event(1, "pending"));
@@ -1870,8 +1870,8 @@ mod adapter {
         }
     }
 
-    /// An index column that disagrees with its row's body is damage: each indexed read that returns records commentlint: allow(JUDGE)
-    /// checks that the decoded record holds the entry the read selected it by. commentlint: allow(JUDGE)
+    /// An index column that disagrees with its row's body is damage: each indexed read that returns records
+    /// checks that the decoded record holds the entry the read selected it by.
     #[test]
     fn an_index_column_that_disagrees_with_its_body_is_damage() {
         use tod_core::ports::record_store::{DueIndex, IndexEntry, PageLimit};
@@ -2049,8 +2049,8 @@ mod adapter {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// A summary whose count and time disagree is damage, also when a valid time of the same source stands commentlint: allow(JUDGE)
-    /// beside the damaged one. commentlint: allow(JUDGE)
+    /// A summary whose count and time disagree is damage, also when a valid time of the same source stands
+    /// beside the damaged one.
     #[test]
     fn a_summary_beside_a_damaged_time_is_damage() {
         let (older, newer) = (event(1, "older"), event(2, "newer"));
@@ -2095,8 +2095,8 @@ mod adapter {
         }
     }
 
-    /// A task body whose tag is above the binary's level is `Refused` by a read, which quarantines nothing, and commentlint: allow(JUDGE)
-    /// is damage to a fence, which quarantines the handle at the guard and applies nothing. commentlint: allow(JUDGE)
+    /// A task body whose tag is above the binary's level is `Refused` by a read, which quarantines nothing, and
+    /// is damage to a fence, which quarantines the handle at the guard and applies nothing.
     #[test]
     fn a_newer_task_body_under_a_fence_is_damage() {
         let owner = task(1);
@@ -2128,8 +2128,8 @@ mod adapter {
         remove(&dir);
     }
 
-    /// A pending event with a correlation id stores its delivery bytes, its source's text, its `created_at` and commentlint: allow(JUDGE)
-    /// the id's 16 bytes; put again as handled it keeps the delivery bytes and clears the pending columns. commentlint: allow(JUDGE)
+    /// A pending event with a correlation id stores its delivery bytes, its source's text, its `created_at` and
+    /// the id's 16 bytes; put again as handled it keeps the delivery bytes and clears the pending columns.
     #[test]
     fn a_handled_event_leaves_the_pending_indexes() {
         let correlation = CorrelationId::mint(at(), 9).expect("an id time inside the id range");
@@ -2568,8 +2568,8 @@ fn a_refused_migration_beside_a_log_keeps_the_store_file_and_the_log() {
     }
 }
 
-/// The scratch helper's teardown checks each directory without following a link before it goes one level in, commentlint: allow(JUDGE)
-/// and a name of more than one component fails the case with the path. commentlint: allow(JUDGE)
+/// The scratch helper's teardown checks each directory without following a link before it goes one level in,
+/// and a name of more than one component fails the case with the path.
 mod teardown {
     use std::fs;
     use std::os::unix::fs::symlink;
@@ -2599,7 +2599,7 @@ mod teardown {
             .expect("a panic message")
     }
 
-    /// A case directory outside the case under test, with a store directory whose store file is the sentinel. commentlint: allow(JUDGE)
+    /// A case directory outside the case under test, with a store directory whose store file is the sentinel.
     fn outside(name: &str) -> (Scratch, PathBuf) {
         let mut outside = Scratch::new(&parent(), name);
         let store = outside.store("store");
@@ -2666,7 +2666,7 @@ mod teardown {
             .expect("read a birth time")
     }
 
-    /// A case whose directory is born after `than`, so a directory moved in from `than` is older than the case. commentlint: allow(JUDGE)
+    /// A case whose directory is born after `than`, so a directory moved in from `than` is older than the case.
     fn newer_case(name: &str, than: &Path) -> Scratch {
         for _ in 0..100_000 {
             let case = Scratch::new(&parent(), name);
@@ -2678,8 +2678,8 @@ mod teardown {
         panic!("no case directory is born after {}", than.display());
     }
 
-    /// A directory that stood before the case, moved to a recorded name, stops teardown before it unlinks commentlint: allow(JUDGE)
-    /// anything inside: at a store directory and at a directory that holds one. commentlint: allow(JUDGE)
+    /// A directory that stood before the case, moved to a recorded name, stops teardown before it unlinks
+    /// anything inside: at a store directory and at a directory that holds one.
     #[test]
     fn an_older_directory_at_a_recorded_name_stops_teardown_before_any_unlink() {
         let (outside, target) = outside("teardown-outside-older");
