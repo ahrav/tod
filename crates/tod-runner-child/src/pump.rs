@@ -509,7 +509,8 @@ mod tests {
     #[track_caller]
     fn asked(run: &Arc<Run>) {
         for _ in 0..BOUND {
-            match run.poll() {
+            let polled = Arc::clone(run);
+            match roles::guarded("a poll", move || polled.poll()) {
                 Ok(RunPoll::Idle) => thread::sleep(PACE),
                 polled => {
                     let first = RunPoll::Asked {
@@ -999,7 +1000,9 @@ mod tests {
         drop((writer, gate_reader));
         let reply = RunReply::Model(vec![7; MAX_FRAME_BODY_LEN - 8]);
         let frame = wire::reply_frame(&reply).expect("the reply encodes");
-        assert_eq!(run.answer(1, &reply), Ok(()), "answer 1 is accepted");
+        let answering = Arc::clone(&run);
+        let answered = roles::guarded("the answer", move || answering.answer(1, &reply));
+        assert_eq!(answered, Ok(()), "answer 1 is accepted");
         let mut paces = 0;
         loop {
             let state = run.lock();

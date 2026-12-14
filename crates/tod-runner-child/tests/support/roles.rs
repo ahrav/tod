@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
@@ -35,6 +36,17 @@ fn launch(role: &str, grace: Duration) -> Launch {
 /// The child keeps running after its input closes.
 pub(crate) fn lingering(grace: Duration) -> Launch {
     launch("sleep", grace)
+}
+
+/// `player` builds a command to run only `roles::play` in this test binary. When `stalls` is true, the command
+/// assigns the child the `sleep` role.
+pub(crate) fn player(stalls: bool) -> Command {
+    let mut player = Command::new(std::env::current_exe().expect("the test binary's path"));
+    player.args(["--exact", "roles::play"]).env_remove(ROLE);
+    if stalls {
+        player.env(ROLE, "sleep");
+    }
+    player
 }
 
 /// The child exits once no process stands under `pid`.

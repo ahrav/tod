@@ -177,6 +177,7 @@ fn end_by(run: &Arc<Run>, grace_end: Instant) {
 #[cfg(test)]
 mod tests {
     use std::io::{PipeReader, Read};
+    use std::os::unix::process::ExitStatusExt;
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -252,7 +253,10 @@ mod tests {
     fn asking_run(runner: &Arc<ChildRunner>, id: CorrelationId) -> (Arc<Run>, u32, PipeReader) {
         let (witness, writer) = std::io::pipe().expect("a witness pipe");
         runner.set_launch(roles::asking(&writer, GRACE));
-        assert_eq!(runner.submit(id, task()), Ok(Submitted::New));
+        let submitted = call(runner, "the submit", move |runner| {
+            runner.submit(id, task())
+        });
+        assert_eq!(submitted, Ok(Submitted::New));
         let mut polls = 0;
         let asked = loop {
             match call(runner, "a poll", move |runner| runner.poll(id)) {
@@ -334,7 +338,9 @@ mod tests {
 
     #[test]
     fn a_reaper_that_cannot_start_refuses_the_submit_and_starts_no_child() {
-        let runner = ChildRunner::new(Launch::new("/nonexistent/tod-runner-child-program"));
+        let runner = Arc::new(ChildRunner::new(Launch::new(
+            "/nonexistent/tod-runner-child-program",
+        )));
         let id = run_id(1);
         let before = starts();
         let refused = refusing(|| runner.submit(id, task()));
@@ -381,7 +387,8 @@ mod tests {
             .expect("the accepted run")
             .pid()
             .expect("the run holds its child");
-        assert_eq!(runner.stop(id), Ok(()), "stop on the live run is Ok");
+        let stopped = call(&runner, "the stop", move |runner| runner.stop(id));
+        assert_eq!(stopped, Ok(()), "stop on the live run is Ok");
         assert!(roles::gone(pid), "the stop reaps the child");
     }
 
@@ -452,25 +459,56 @@ mod tests {
 
     #[test]
     fn a_repeated_submit_attempts_no_start() {
-        let runner = ChildRunner::new(roles::lingering(Duration::ZERO));
+        let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
         let id = run_id(1);
-        let before = starts();
-        assert_eq!(runner.submit(id, task()), Ok(Submitted::New));
-        assert_eq!(starts(), before + 1, "the first submit makes one start");
-        for _ in 0..2 {
-            assert_eq!(runner.submit(id, task()), Ok(Submitted::Duplicate));
-        }
+        let submit = |what: &str| {
+            call(&runner, what, move |runner| {
+                let before = starts();
+                let submitted = runner.submit(id, task());
+                (submitted, starts() - before)
+            })
+        };
         assert_eq!(
-            starts(),
-            before + 1,
-            "a repeated submit of a live run attempts no start"
+            submit("the first submit"),
+            (Ok(Submitted::New), 1),
+            "the first submit makes one start"
         );
-        assert_eq!(runner.stop(id), Ok(()), "stop on the live run is Ok");
-        assert_eq!(runner.submit(id, task()), Ok(Submitted::Duplicate));
+        for _ in 0..2 {
+            assert_eq!(
+                submit("a repeated submit"),
+                (Ok(Submitted::Duplicate), 0),
+                "a repeated submit of a live run attempts no start"
+            );
+        }
+        let stopped = call(&runner, "the stop", move |runner| runner.stop(id));
+        assert_eq!(stopped, Ok(()), "stop on the live run is Ok");
         assert_eq!(
-            starts(),
-            before + 1,
+            submit("a repeated submit"),
+            (Ok(Submitted::Duplicate), 0),
             "a repeated submit of an ended run attempts no start"
+        );
+    }
+
+    #[test]
+    fn a_run_of_the_silence_check_that_stalls_is_killed_and_collected() {
+        let mut stalled = roles::player(true);
+        let ended = roles::guarded("the bounded run", move || {
+            silence::bounded(&mut stalled, 20)
+        });
+        let killed = ended.expect_err("a run that stands behind 20 paces is no finished run");
+        assert_eq!(
+            killed.status.signal(),
+            Some(9),
+            "the driver kills the stalled run and collects its status"
+        );
+        let mut finished = roles::player(false);
+        let ended = roles::guarded("the bounded run", move || {
+            silence::bounded(&mut finished, silence::LIFE)
+        });
+        let ended = ended.expect("a run that ends inside its paces is a finished run");
+        assert!(
+            ended.status.success() && !ended.stdout.is_empty(),
+            "the driver returns the finished run's status and its drained output: {ended:?}"
         );
     }
 
