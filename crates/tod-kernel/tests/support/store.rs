@@ -157,6 +157,11 @@ impl Hooked {
             .count()
     }
 
+    /// The key of each read through this handle, in the order of the reads.
+    pub fn gets(&self) -> Vec<Key> {
+        locked(&self.gets).clone()
+    }
+
     /// `page_reads` returns each `records_with` call's entry and limit in call order. The list includes a call
     /// that a queued fault fails.
     pub fn page_reads(&self) -> Vec<(IndexEntry, usize)> {
