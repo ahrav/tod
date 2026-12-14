@@ -52,7 +52,9 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
   be encoded is refused in that walk, before the hold and the input: a history whose parts leave the turn's own
   input no place among the 61,676 trace parts that a turn's manifest holds within `MAX_MANIFEST_LEN` at every
   prompt length answers `MalformedManifest(TooLong)` ahead of every part read, the quote, the reservation and
-  the input entry, with nothing written and nothing sent. The path reads each stored
+  the input entry, with nothing written and nothing sent. A run whose history stands at that bound answers the
+  refusal at every further call and writes nothing, and the host starts a new run, with a fresh `run` and a
+  checkpoint of its own. The path reads each stored
   part once and feeds the instruction text, the parts and `append` in order to an incremental hash and a checked
   length sum, so the only whole copy of the request is the rebuild's; it quotes the policy's model, that length and
   the output limit, and above `limit` it returns `OverLimit` with nothing written and no id minted. Then: commit 1,
