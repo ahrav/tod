@@ -478,6 +478,8 @@ mod acceptance {
             "acceptance::p3::a_park_over_the_bound_repeats_the_lookup_of_each_new_wait";
         const PAST_PAGE: &str =
             "acceptance::p3::a_step_over_the_bound_finds_a_completion_past_a_page_again";
+        const EACH_LOOKUP: &str =
+            "acceptance::p3::a_step_over_the_bound_whose_lookup_differs_in_each_plan_is_contended";
 
         /// `Taken` pairs each stored event's ID with the correlation ID of its arrival at the hook's intake.
         type Taken = Arc<Mutex<Vec<(EventId, CorrelationId)>>>;
@@ -2488,6 +2490,47 @@ mod acceptance {
                 probe.log().correlation_reads,
                 8,
                 "the plan's lookup and the size check's each walk two pages twice"
+            );
+            let attempts = hooked.commit_attempts();
+            assert_eq!(attempts, vec![], "the call ends before any commit attempt");
+        }
+
+        #[test]
+        fn a_step_over_the_bound_whose_lookup_differs_in_each_plan_is_contended() {
+            let (n, _) = seeded(EACH_LOOKUP);
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let correlation = fx.rig.correlation();
+            let handled = bound_events(&fx, lease.task, 62);
+            let (kernel, probe, hooked) = fx.probed(false);
+            let handoff = Handoff::new();
+            for plan in 0..8 {
+                let mut earlier = fx.rig.event(handled[0]);
+                earlier.id =
+                    EventId::mint(Timestamp::from_millis(8 - plan), fx.rig.draw()).unwrap();
+                let key = DeliveryKey::new(&format!("earlier-{plan}-{n}")).unwrap();
+                earlier.delivery_id = DeliveryId::new(fx.rig.source.clone(), key);
+                (earlier.task, earlier.correlation_id) = (None, Some(correlation));
+                let put = peer_put(&fx.rig, Record::Event(earlier));
+                let (handed, observer) = (handoff.clone(), fx.rig.worker_store());
+                hooked.after_get(Key::Event(handled[0]), move || {
+                    put();
+                    handed.hand(&observer);
+                });
+            }
+            let waits = vec![wait_on(correlation, DEADLINE)];
+            let step = Step::new(handled, waits, vec![], StepEnd::Continue);
+            let call = || kernel.commit_step(&lease, step.clone());
+            fx.refused_after_hook(&hooked, &handoff, KernelError::Contended, call);
+            assert_eq!(
+                hooked.ran().after_get,
+                8,
+                "behind each plan's lookup a peer stored a completion under an earlier key"
+            );
+            assert_eq!(
+                probe.log().correlation_reads,
+                16,
+                "each of the call's eight plans made its lookup and the size check's"
             );
             let attempts = hooked.commit_attempts();
             assert_eq!(attempts, vec![], "the call ends before any commit attempt");
