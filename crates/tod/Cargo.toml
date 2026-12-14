@@ -51,7 +51,9 @@ tod-store-sqlite = { path = "../tod-store-sqlite", optional = true }
 tod-blob-fs = { path = "../tod-blob-fs", optional = true }
 
 [dev-dependencies]
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+tod-core = { path = "../tod-core" }
+tod-destination-file = { path = "../tod-destination-file" }
+tod-kernel = { path = "../tod-kernel" }
 # The row count of a compartment's file in `tests/mix.rs` reads it through a connection of the test's own.
 rusqlite.workspace = true
-serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
-tod-destination-file = { path = "../tod-destination-file" }

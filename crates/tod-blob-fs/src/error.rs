@@ -55,7 +55,7 @@ pub enum OpenError {
     PathExists,
     /// `open` requires a directory at the root path.
     NotDirectory,
-    /// The root, the marker, a compartment's file or an engine file beside it has a group or other mode bit. commentlint: allow(JUDGE)
+    /// The root, the marker, a compartment's file or an engine file beside it has a group or other mode bit.
     ModeBits,
     /// `open` requires the marker `LAYOUT` in the root.
     NoMarker,
@@ -69,8 +69,8 @@ pub enum OpenError {
     NotRegularFile,
     /// The engine reads the file as damaged or as no database; `code` is the engine's extended result code.
     Damaged { code: i32 },
-    /// The file's application id must be the blob store's `0x546F6442`; `found` is 0 for a file that holds commentlint: allow(JUDGE)
-    /// none, a file of 0 or 1 bytes included. commentlint: allow(JUDGE)
+    /// The file's application id must be the blob store's `0x546F6442`; `found` is 0 for a file that holds
+    /// none, a file of 0 or 1 bytes included.
     ApplicationId { found: i64 },
     /// The file is longer than 2^41 - 512 bytes, past which the engine's 32-bit page count can wrap to 0, or
     /// contains more than 2^31 pages; `found` is the file's length in bytes.
@@ -89,9 +89,9 @@ pub enum OpenError {
     InTransaction,
     /// `adopt` named a compartment whose file the handle holds open.
     AlreadyOpen,
-    /// The store refuses the connection at the named check; `adopt` and the lazy open list the checks. commentlint: allow(JUDGE)
+    /// The store refuses the connection at the named check; `adopt` and the lazy open list the checks.
     Unsupported { check: &'static str },
-    /// `adopt` received a connection on a file other than the compartment's file under this root. commentlint: allow(JUDGE)
+    /// `adopt` received a connection on a file other than the compartment's file under this root.
     OtherFile,
     /// An engine or filesystem error at a named step; `code` is the engine's extended result code, the
     /// operating system's error number, or 0.

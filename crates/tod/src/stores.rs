@@ -6,6 +6,7 @@
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions};
 use std::io::{self, ErrorKind};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -87,8 +88,9 @@ fn create_with(root: &Path, sync: impl FnOnce(&File) -> io::Result<()>) -> Resul
     if one_of_two(&root)? {
         return Err(Error::Records(tod_store_sqlite::OpenError::PathExists));
     }
-    let parent = File::open(root.join("..")).map_err(root_error)?;
-    sync(&parent).map_err(root_error)?;
+    File::open(root.join(".."))
+        .and_then(|parent| sync(&parent))
+        .map_err(root_error)?;
     let records =
         SqliteStore::create(&root.join(RECORDS), Arc::new(system_clock)).map_err(Error::Records)?;
     check_fault(&records)?;
@@ -134,19 +136,38 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn make_private_root(root: &Path) -> io::Result<()> {
+    let uid = run_user()?;
     match DirBuilder::new().mode(0o700).create(root) {
-        Ok(()) => restore_private(root).map(drop)?,
+        Ok(()) => _ = restore_private(root, uid, |dir, mode| fs::set_permissions(dir, mode))?,
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
     check_private_root(root).map(drop)
 }
 
-fn restore_private(dir: &Path) -> io::Result<Metadata> {
+fn run_user() -> io::Result<u32> {
+    let (read, _) = io::pipe()?;
+    Ok(File::from(OwnedFd::from(read)).metadata()?.uid())
+}
+
+fn restore_private(
+    dir: &Path,
+    uid: u32,
+    set: impl FnOnce(&Path, Permissions) -> io::Result<()>,
+) -> io::Result<Metadata> {
     let made = fs::symlink_metadata(dir)?;
     let same = |now: &Metadata| now.is_dir() && (now.dev(), now.ino()) == (made.dev(), made.ino());
     if same(&made) {
-        fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+        if made.uid() != uid {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if made.mode() & 0o777 == 0o700 {
+            return Ok(made);
+        }
+        if refused(dir, dir.parent().unwrap_or(dir), uid).is_some() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        set(dir, Permissions::from_mode(0o700))?;
         let now = fs::symlink_metadata(dir)?;
         if same(&now) {
             return Ok(now);
@@ -180,6 +201,7 @@ fn one_of_two(root: &Path) -> Result<bool, Error> {
 /// `Place` identifies where a `Scratch` removal stopped by filesystem role or argument index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
+    /// The scratch root or a directory above it.
     Root,
     Run,
     /// The record store's directory or one of its files.
@@ -192,6 +214,7 @@ pub enum Place {
     Stores,
     /// The name at this index of the files and then the directories `remove` takes.
     Named(usize),
+    Above,
 }
 
 /// `Unremoved` names the place where a `Scratch` removal stopped and the `ErrorKind` that stopped it.
@@ -200,7 +223,7 @@ pub struct Unremoved(pub Place, pub ErrorKind);
 
 static MADE: AtomicU64 = AtomicU64::new(0);
 
-/// One run's scratch directory under a scratch root, and the user that owns the directory.
+/// One run's scratch directory under a scratch root, and the run's user, which owns the directory.
 #[derive(Debug)]
 pub struct Scratch {
     root: PathBuf,
@@ -212,24 +235,35 @@ impl Scratch {
     /// `new` makes `root/<name>-<process id>-<nanoseconds since the epoch>-<count>` with mode 0700 through
     /// `DirBuilder::create`, which fails where the name exists; the count rises by one with each call in the
     /// process. The process's user owns the new directory. `remove` checks ancestor directories for the same
-    /// owner.
+    /// owner. Where the process's umask masks an owner permission bit, `new` restores mode 0700.
+    /// `fs::set_permissions` follows symlinks at the directory path, so `root` must stay in place until `new`
+    /// returns. Throughout the call, the run's user must own `root` and have exclusive write access to it.
     ///
     /// # Errors
     ///
     /// `new` returns `InvalidInput` where the name with its suffix is more than one plain path component, and
     /// the error of the clock reading, of resolving `root` or of making the directory.
+    /// `new` propagates errors from `run_user` and returns `PermissionDenied` if the new directory's owner UID
+    /// differs from the UID returned by `run_user`.
+    /// Ahead of a change of mode, `new` returns `PermissionDenied` where `root` or a directory above it fails
+    /// the check `remove` runs.
     pub fn new(root: &Path, name: &str) -> io::Result<Self> {
-        let root = resolve(root)?;
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         let nanos = since.map_err(io::Error::other)?.as_nanos();
         let count = MADE.fetch_add(1, Ordering::Relaxed);
         let name = format!("{name}-{}-{nanos}-{count}", std::process::id());
-        if Path::new(&name).file_name() != Some(name.as_ref()) {
+        Self::at(root, &name)
+    }
+
+    pub(crate) fn at(root: &Path, name: &str) -> io::Result<Self> {
+        let root = resolve(root)?;
+        if Path::new(name).file_name() != Some(name.as_ref()) {
             return Err(ErrorKind::InvalidInput.into());
         }
         let dir = root.join(name);
+        let uid = run_user()?;
         DirBuilder::new().mode(0o700).create(&dir)?;
-        let uid = restore_private(&dir)?.uid();
+        restore_private(&dir, uid, |dir, mode| fs::set_permissions(dir, mode))?;
         Ok(Self { root, dir, uid })
     }
 
@@ -240,25 +274,25 @@ impl Scratch {
 
     pub fn remove(&self, files: &[PathBuf], dirs: &[PathBuf]) -> Result<(), Unremoved> {
         let names: Vec<&PathBuf> = files.iter().chain(dirs).collect();
-        let place = |at, path: &Path| match names.iter().position(|name| *name == path) {
+        let place = |path: &Path| match names.iter().position(|name| *name == path) {
             _ if path == self.dir => Place::Run,
             Some(named) => Place::Named(named),
-            None if path.starts_with(&self.dir) => Place::Named(at),
+            None if path.starts_with(&self.dir) => Place::Above,
             None => Place::Root,
         };
-        let gone = |at, path: &Path, done: io::Result<()>| match done.map_err(|e| e.kind()) {
-            Err(kind) if kind != ErrorKind::NotFound => Err(Unremoved(place(at, path), kind)),
-            _ => Ok(()),
+        let gone = |path: &Path, done: io::Result<()>| match done.map_err(|e| e.kind()) {
+            Err(ErrorKind::NotFound) if path != self.dir => Ok(()),
+            done => done.map_err(|kind| Unremoved(place(path), kind)),
         };
-        for (at, path) in names.iter().enumerate() {
+        for path in &names {
             self.check_above(path)
-                .map_err(|(dir, kind)| Unremoved(place(at, dir), kind))?;
+                .map_err(|(dir, kind)| Unremoved(place(dir), kind))?;
         }
-        for (at, file) in files.iter().enumerate() {
-            gone(at, file, fs::remove_file(file))?;
+        for file in files {
+            gone(file, fs::remove_file(file))?;
         }
-        for (at, dir) in (files.len()..).zip(dirs) {
-            gone(at, dir, fs::remove_dir(dir))?;
+        for dir in dirs {
+            gone(dir, fs::remove_dir(dir))?;
         }
         Ok(())
     }
@@ -288,20 +322,31 @@ impl Scratch {
         if !confined.is_ok_and(|below| below.iter().all(|part| part != "..")) {
             return Err((path, ErrorKind::InvalidInput));
         }
-        let above = path.ancestors().skip(1);
-        for dir in above.take_while(|dir| dir.starts_with(&self.root)) {
-            match check_private_root(dir) {
-                Ok(found) if found.uid() != self.uid => {
-                    return Err((dir, ErrorKind::PermissionDenied));
-                }
-                Err(error) if error.kind() != ErrorKind::NotFound => {
-                    return Err((dir, error.kind()));
-                }
-                _ => {}
-            }
+        let beneath = |dir: &Path| dir != self.dir && dir.starts_with(&self.dir);
+        match refused(path, &self.root, self.uid) {
+            Some((dir, ErrorKind::NotFound)) if beneath(dir) => Ok(()),
+            first => first.map_or(Ok(()), Err),
         }
-        Ok(())
     }
+}
+
+fn refused<'a>(path: &'a Path, root: &Path, uid: u32) -> Option<(&'a Path, ErrorKind)> {
+    let chain: Vec<&Path> = path.ancestors().skip(1).collect();
+    chain.into_iter().rev().find_map(|dir| {
+        let above = !dir.starts_with(root);
+        let kind = match fs::symlink_metadata(dir) {
+            Err(error) => error.kind(),
+            Ok(found) if !found.is_dir() => ErrorKind::NotADirectory,
+            Ok(found) if closed(found.uid(), found.mode(), above, uid) => return None,
+            Ok(_) => ErrorKind::PermissionDenied,
+        };
+        Some((dir, kind))
+    })
+}
+
+fn closed(owner: u32, mode: u32, above: bool, uid: u32) -> bool {
+    let owned = owner == uid || (above && owner == 0);
+    owned && (mode & 0o022 == 0 || (above && mode & 0o1000 != 0))
 }
 
 pub(crate) const ENGINE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -315,10 +360,13 @@ fn engine_files(dir: &Path, base: &str) -> impl Iterator<Item = PathBuf> {
 mod tests {
     use std::fs::{self, DirBuilder, File, Permissions};
     use std::io::{ErrorKind, Write};
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
 
-    use super::{BLOBS, Error, RECORDS, Scratch, create_with, restore_private};
+    use super::{
+        BLOBS, Error, Place, RECORDS, Scratch, Unremoved, closed, create_with, restore_private,
+    };
 
     fn scratch(case: &str) -> Scratch {
         let binary = std::env::current_exe().expect("the test binary");
@@ -338,7 +386,9 @@ mod tests {
             .and_then(|mut made| made.write_all(b"a file"))
             .expect("a regular file");
         fs::set_permissions(&file, Permissions::from_mode(0o640)).expect("the mode is set");
-        let refused = restore_private(&file).err().map(|error| error.kind());
+        let refused = restore_private(&file, case.uid, set)
+            .err()
+            .map(|error| error.kind());
         assert_eq!(
             refused,
             Some(ErrorKind::NotADirectory),
@@ -353,11 +403,325 @@ mod tests {
         fs::set_permissions(&target, Permissions::from_mode(0o750)).expect("the mode is set");
         let link = case.path().join("link");
         symlink(&target, &link).expect("a link to the directory");
-        let refused = restore_private(&link).err().map(|error| error.kind());
+        let refused = restore_private(&link, case.uid, set)
+            .err()
+            .map(|error| error.kind());
         assert_eq!(refused, Some(ErrorKind::NotADirectory), "a link is refused");
         assert_eq!(mode(&target), 0o750, "the link's target keeps its mode");
         case.remove(&[file, link], &[target, case.path().to_path_buf()])
             .expect("the case's names are removed");
+    }
+
+    fn set(dir: &Path, mode: Permissions) -> std::io::Result<()> {
+        fs::set_permissions(dir, mode)
+    }
+
+    #[test]
+    fn a_directory_made_at_0700_takes_no_change_of_mode() {
+        let case = scratch("unchanged");
+        let (made, aside) = (case.path().join("made"), case.path().join("aside"));
+        let (other, masked) = (case.path().join("other"), case.path().join("masked"));
+        for (dir, at) in [(&made, 0o700), (&other, 0o750), (&masked, 0o600)] {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("a directory");
+            fs::set_permissions(dir, Permissions::from_mode(at)).expect("the mode is set");
+        }
+        let mut calls = 0;
+        let kept = restore_private(&made, case.uid, |dir, mode| {
+            calls += 1;
+            fs::rename(dir, &aside)?;
+            symlink(&other, dir)?;
+            set(dir, mode)
+        });
+        assert_eq!(calls, 0, "a directory of mode 0700 takes no change of mode");
+        assert_eq!(
+            mode(&other),
+            0o750,
+            "a link planted behind the read keeps its target's mode"
+        );
+        let kept = kept.expect("the directory of mode 0700 is accepted");
+        let found = fs::symlink_metadata(&made).expect("the directory reads");
+        assert_eq!((kept.dev(), kept.ino()), (found.dev(), found.ino()));
+        assert_eq!(mode(&made), 0o700);
+        let mut calls = 0;
+        let changed = restore_private(&masked, case.uid, |dir, mode| {
+            calls += 1;
+            set(dir, mode)
+        });
+        assert!(changed.is_ok(), "{changed:?}");
+        assert_eq!(
+            (calls, mode(&masked)),
+            (1, 0o700),
+            "a directory whose owner bits a mask took takes mode 0700 by one change"
+        );
+        case.remove(&[], &[made, other, masked, case.path().to_path_buf()])
+            .expect("the case's directories are removed");
+    }
+
+    #[test]
+    fn a_correction_beneath_a_group_writable_parent_changes_no_mode() {
+        let case = scratch("open-parent");
+        let (open, other) = (case.path().join("open"), case.path().join("other"));
+        let (masked, aside) = (open.join("masked"), open.join("aside"));
+        for (dir, at) in [(&open, 0o770), (&masked, 0o600), (&other, 0o750)] {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("a directory");
+            fs::set_permissions(dir, Permissions::from_mode(at)).expect("the mode is set");
+        }
+        let mut calls = 0;
+        let refused = restore_private(&masked, case.uid, |dir, mode| {
+            calls += 1;
+            fs::rename(dir, &aside)?;
+            symlink(&other, dir)?;
+            set(dir, mode)
+        });
+        assert_eq!(
+            mode(&other),
+            0o750,
+            "a link planted behind the first read keeps its target's mode"
+        );
+        assert_eq!(
+            refused.err().map(|error| error.kind()),
+            Some(ErrorKind::PermissionDenied),
+            "a parent of mode 0770 is refused"
+        );
+        assert_eq!(
+            (calls, mode(&masked)),
+            (0, 0o600),
+            "the refusal precedes the change of mode"
+        );
+        fs::set_permissions(&open, Permissions::from_mode(0o700)).expect("the mode is set");
+        for target in [&other, &aside] {
+            let mut calls = 0;
+            let swapped = restore_private(&masked, case.uid, |dir, _| {
+                calls += 1;
+                fs::rename(dir, &aside)?;
+                symlink(target, dir)
+            });
+            assert_eq!(
+                swapped.err().map(|error| error.kind()),
+                Some(ErrorKind::NotADirectory),
+                "{target:?}: a link planted behind the first read fails the second read"
+            );
+            assert_eq!(
+                (calls, mode(&other), mode(&aside)),
+                (1, 0o750, 0o600),
+                "{target:?}: the link's target and the directory moved aside keep their modes"
+            );
+            fs::remove_file(&masked).expect("the link is removed");
+            fs::rename(&aside, &masked).expect("the directory moves back");
+        }
+        let mut calls = 0;
+        let changed = restore_private(&masked, case.uid, |dir, mode| {
+            calls += 1;
+            set(dir, mode)
+        });
+        assert!(changed.is_ok(), "{changed:?}");
+        assert_eq!(
+            (calls, mode(&masked)),
+            (1, 0o700),
+            "beneath the same parent at mode 0700 the directory takes mode 0700 by one change"
+        );
+        case.remove(&[], &[masked, open, other, case.path().to_path_buf()])
+            .expect("the case's directories are removed");
+    }
+
+    #[test]
+    fn a_new_directory_of_another_user_than_the_runs_is_refused() {
+        let case = scratch("run-user");
+        let (made, masked) = (case.path().join("made"), case.path().join("masked"));
+        let (other, aside) = (case.path().join("other"), case.path().join("aside"));
+        for (dir, at) in [(&made, 0o700), (&masked, 0o600), (&other, 0o750)] {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("a directory");
+            fs::set_permissions(dir, Permissions::from_mode(at)).expect("the mode is set");
+        }
+        let planted = case.uid.max(1) + 1;
+        println!(
+            "this worker makes no directory that another user owns, so the case plants the run's user: \
+             it passes `restore_private` another user's id as the run's user"
+        );
+        for (dir, at) in [(&made, 0o700), (&masked, 0o600)] {
+            let mut calls = 0;
+            let refused = restore_private(dir, planted, |dir, mode| {
+                calls += 1;
+                fs::rename(dir, &aside)?;
+                symlink(&other, dir)?;
+                set(dir, mode)
+            });
+            assert_eq!(
+                refused.err().map(|error| error.kind()),
+                Some(ErrorKind::PermissionDenied),
+                "{at:o}: a directory that another user than the run's owns is refused"
+            );
+            assert_eq!(
+                (calls, mode(&other), mode(dir)),
+                (0, 0o750, at),
+                "{at:o}: the refusal precedes the change of mode, and the link's target keeps its mode"
+            );
+        }
+        case.remove(&[], &[made, masked, other, case.path().to_path_buf()])
+            .expect("the case's directories are removed");
+    }
+
+    #[test]
+    fn a_directory_of_another_owner_is_refused() {
+        let case = scratch("owner");
+        let file = case.path().join("file");
+        File::create_new(&file)
+            .and_then(|mut made| made.write_all(b"kept"))
+            .expect("a regular file");
+        let found = fs::symlink_metadata(case.path()).expect("the run's directory reads");
+        let (user, bits) = (found.uid(), found.mode());
+        let other = user.max(1) + 1;
+        println!(
+            "this worker makes no directory that another user owns, so the case plants the owner ids: \
+             it passes `closed` another user's id as a directory's owner, and gives a `Scratch` \
+             another user's id as the run's user"
+        );
+        for above in [false, true] {
+            assert!(closed(user, bits, above, user), "{above}: the run's user");
+            assert!(!closed(other, bits, above, user), "{above}: another user");
+        }
+        assert!(
+            closed(0, bits, true, other),
+            "user 0 owns a directory above the scratch root"
+        );
+        assert!(
+            !closed(0, bits, false, other),
+            "user 0 owns a directory at or below the scratch root of another user's run"
+        );
+        let planted = Scratch {
+            root: case.root.clone(),
+            dir: case.dir.clone(),
+            uid: other,
+        };
+        assert_eq!(
+            planted.remove(std::slice::from_ref(&file), &[]),
+            Err(Unremoved(Place::Root, ErrorKind::PermissionDenied)),
+            "a run of another user takes no removal beneath the worker's directories"
+        );
+        assert_eq!(
+            fs::read(&file).ok(),
+            Some(b"kept".to_vec()),
+            "the file keeps its bytes"
+        );
+        case.remove(&[file], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn a_name_that_exists_is_refused_and_kept() {
+        let parent = scratch("exists-parent");
+        fs::set_permissions(parent.path(), Permissions::from_mode(0o2700))
+            .expect("the parent's mode is set");
+        let inherited = mode(parent.path()) & 0o2000;
+        let case = Scratch::new(parent.path(), "stores-exists").expect("a new scratch directory");
+        let held = case.path().join("held");
+        let file = held.join("file");
+        DirBuilder::new()
+            .mode(0o750)
+            .create(&held)
+            .expect("a directory at the name");
+        fs::set_permissions(&held, Permissions::from_mode(0o750)).expect("the mode is set");
+        File::create_new(&file)
+            .and_then(|mut made| made.write_all(b"kept"))
+            .expect("a file in the directory");
+        let names = |dir: &Path| {
+            let listed = fs::read_dir(dir).expect("the directory lists");
+            let mut names: Vec<_> = listed
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let identity = |path: &Path| {
+            let found = fs::symlink_metadata(path).expect("the directory reads");
+            (found.dev(), found.ino(), found.mode() & 0o7777)
+        };
+        let before = identity(&held);
+        assert_eq!(
+            mode(case.path()) & !inherited,
+            0o700,
+            "the root is owner-only beside the set-group-id bit of its parent"
+        );
+        let refused = Scratch::at(case.path(), "held")
+            .err()
+            .map(|error| error.kind());
+        assert_eq!(refused, Some(ErrorKind::AlreadyExists), "the name exists");
+        assert_eq!(
+            identity(&held),
+            before,
+            "the directory keeps its inode and mode"
+        );
+        assert_eq!(names(&held), ["file"], "the directory keeps its one entry");
+        assert_eq!(
+            fs::read(&file).ok(),
+            Some(b"kept".to_vec()),
+            "the file keeps its bytes"
+        );
+        assert_eq!(
+            names(case.path()),
+            ["held"],
+            "nothing else is made beneath the root"
+        );
+        case.remove(&[file], &[held, case.path().to_path_buf()])
+            .expect("the case's names are removed");
+        parent
+            .remove(&[], &[parent.path().to_path_buf()])
+            .expect("the parent is removed");
+    }
+
+    const ALONE: &str = "stores-alone-child";
+
+    /// The child process runs this case alone, so each open takes the lowest free descriptor number.
+    #[test]
+    fn the_roots_parent_is_closed_before_either_store_is_made() {
+        const CASE: &str = "stores::tests::the_roots_parent_is_closed_before_either_store_is_made";
+        if !std::env::args().any(|arg| arg == ALONE) {
+            let binary = std::env::current_exe().expect("the test binary");
+            let child = std::process::Command::new(binary)
+                .args(["--exact", CASE, "--nocapture", "--test-threads=1", ALONE])
+                .output()
+                .expect("the child runs");
+            let out = String::from_utf8_lossy(&child.stdout);
+            let err = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success(), "{out} {err}");
+            assert!(
+                out.contains(&format!("{ALONE} compared the two files\n")),
+                "the child ran the case to its end: {out} {err}"
+            );
+            return;
+        }
+        let case = scratch("parent");
+        let root = case.path().join("root");
+        let mut parent = None;
+        let made = create_with(&root, |dir| {
+            parent = Some(dir.as_raw_fd());
+            dir.sync_all()
+        })
+        .expect("both stores are made");
+        let fd = parent.expect("the sync ran");
+        let identity = |found: fs::Metadata| (found.dev(), found.ino());
+        let held = fs::metadata(format!("/dev/fd/{fd}")).map(identity);
+        let store = fs::metadata(root.join(RECORDS).join(tod_store_sqlite::FILE_NAME));
+        assert_eq!(
+            held.ok(),
+            Some(identity(store.expect("the record store's file"))),
+            "the record store's file takes the number of the parent's descriptor, closed behind its sync"
+        );
+        drop(made);
+        case.remove_stores(&root, &[])
+            .expect("the stores are removed by name");
+        case.remove(&[], &[case.path().to_path_buf()])
+            .expect("the case's directory is removed");
+        println!("{ALONE} compared the two files");
     }
 
     #[test]

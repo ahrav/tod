@@ -310,9 +310,9 @@ fn from_connection_refuses_the_target_of_a_leaked_backup_and_attempts_no_write()
     });
 }
 
-/// A connection with an attached database in write-ahead-log mode at `synchronous=OFF`, beside a main file with commentlint: allow(JUDGE)
-/// no log, is refused at the attachment check; the attached database's log, which holds a peer's commit made at commentlint: allow(JUDGE)
-/// FULL, keeps its bytes, since the refused connection closes without the checkpoint. commentlint: allow(JUDGE)
+/// A connection with an attached database in write-ahead-log mode at `synchronous=OFF`, beside a main file with
+/// no log, is refused at the attachment check; the attached database's log, which holds a peer's commit made at
+/// FULL, keeps its bytes, since the refused connection closes without the checkpoint.
 #[test]
 fn an_attachment_refusal_keeps_the_attached_log_beside_an_empty_main_log() {
     let mut case = scratch::Scratch::new(
