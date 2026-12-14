@@ -792,11 +792,16 @@ mod acceptance {
             paused.paused_at = Some(rig.at());
             rig.put(Record::Scope(paused));
             case.observer.cap(store, scope_of(rig, store).1, cost(0));
-            let zero = w.kernel.reserve_spend(&lease, rig.correlation(), cost(0));
+            let id = rig.correlation();
+            let zero = w.kernel.reserve_spend(&lease, id, cost(0));
             let rule = "a paused store row keeps the store's shape and its cap";
             assert_eq!(zero, Ok(()), "{rule}");
             let answer = w.kernel.reserve_spend(&lease, rig.correlation(), cost(1));
             assert_eq!(answer, Err(DENIED), "{rule}");
+            let held = case.spend(store).holds.len();
+            assert_eq!(w.kernel.settle_spend(store, id, cost(0)), Ok(()));
+            let rule = "a settle reads no pause";
+            assert_eq!(case.spend(store).holds.len() + 1, held, "{rule}");
             let beside = taker
                 .kernel
                 .reserve_spend(&taken, rig.correlation(), cost(0));
@@ -805,7 +810,7 @@ mod acceptance {
                 Ok(()),
                 "a reservation of another scope reads no pause"
             );
-            assert_eq!(case.observer.runs(), 6);
+            assert_eq!(case.observer.runs(), 7);
         }
 
         #[test]
@@ -925,6 +930,9 @@ mod acceptance {
             );
             let call = || other.kernel.reserve_spend(&taken, four, cost(fourth));
             let (caller, want) = (other.hooked().records(), KernelError::IllegalTransition);
+            assert_refused(rig.observer(), caller, &rig.destination, want, call);
+            let call = || other.kernel.reserve_spend(&taken, four, cost(cap + 1));
+            let want = KernelError::IllegalTransition;
             assert_refused(rig.observer(), caller, &rig.destination, want, call);
 
             let (settler, peer) = (case.worker(), case.worker());
