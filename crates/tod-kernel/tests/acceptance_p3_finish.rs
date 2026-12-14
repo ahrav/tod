@@ -467,6 +467,8 @@ mod acceptance {
             "acceptance::p3::a_park_over_the_bound_beside_a_late_completion_plans_again";
         const TOGETHER: &str =
             "acceptance::p3::a_step_over_the_bound_beside_completions_of_one_commit_plans_again";
+        const BEHIND: &str =
+            "acceptance::p3::a_task_row_moved_behind_the_size_check_keeps_too_large";
 
         /// `Taken` pairs each stored event's ID with the correlation ID of its arrival at the hook's intake.
         type Taken = Arc<Mutex<Vec<(EventId, CorrelationId)>>>;
@@ -2538,6 +2540,55 @@ mod acceptance {
             );
             let attempts = hooked.commit_attempts();
             assert_eq!(attempts, vec![], "the call ends before any commit attempt");
+        }
+
+        #[test]
+        fn a_task_row_moved_behind_the_size_check_keeps_too_large() {
+            let (n, _) = seeded(BEHIND);
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let handled = bound_events(&fx, lease.task, 63);
+            let (kernel, hooked) = fx.hooked();
+            let (peer, _) = fx.worker();
+            let (held, key) = (lease.clone(), Key::Task(lease.task));
+            let effect = fx.effect("comment", "the peer's work");
+            let intent = fx.operation_id(lease.task, Serves::Goal, "comment");
+            hooked.after_get(key.clone(), || {});
+            hooked.after_get(key.clone(), move || {
+                assert_eq!(peer.request_effect(&held, effect), Ok(intent));
+            });
+            let version = fx.rig.task(lease.task).1;
+            let answer = kernel.commit_step(&lease, finish(handled.clone(), vec![]));
+            let ran = hooked.ran().after_get;
+            assert_eq!(
+                ran, 2,
+                "the peer's intent ran behind the second read of the task row"
+            );
+            assert_eq!(
+                answer,
+                Err(KernelError::TooLarge),
+                "the size rule narrows R10 to the size check's read of the task row: a change of the task row \
+                 behind that read is ordered behind the answer"
+            );
+            assert_eq!(
+                hooked.reads(&key),
+                3,
+                "the plan, the size check and the lease's second acceptance read the task row"
+            );
+            let (task, moved) = fx.rig.task(lease.task);
+            assert_eq!(
+                (task.fencing_token, moved),
+                (lease.token, version + 1),
+                "the task row moved under the same token"
+            );
+            let attempts = hooked.commit_attempts();
+            assert_eq!(attempts, vec![], "the call ends before any commit attempt");
+            let next = kernel.commit_step(&lease, finish(handled, vec![]));
+            assert_eq!(
+                next,
+                Err(UNEVIDENCED),
+                "the next call meets the peer's intent"
+            );
         }
 
         /// When binding the completion to the task pushes its size above `MAX_BODY_LEN`, registration makes one
