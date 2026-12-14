@@ -124,6 +124,8 @@ fn source(source: u64) -> Result<SourceId, Error> {
 /// `footprint` puts payloads in `dir/blobs` with `Durability::NoSync` and commits at most `CHUNK` events per
 /// transaction, after their payloads' puts. `dir/records` and `dir/blobs` must be absent; `footprint` makes
 /// `dir` if it is missing.
+/// The parent of a `dir` that `footprint` makes must stay in place and writable by its owner alone until
+/// `footprint` has made `dir`.
 ///
 /// # Errors
 ///
