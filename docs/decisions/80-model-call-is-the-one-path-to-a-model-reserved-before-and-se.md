@@ -39,7 +39,11 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
   part. The manifest's breakpoints are the part counts 1 and the part count, so the request that `call` takes
   holds the instruction text's length and the request's length as end offsets.
 - **The steps and their commits.** The lease read comes first, as in `begin_run`; a missing checkpoint is
-  `NotFound` of its key. The position is the first with no input entry, by key reads. The path reads each stored
+  `NotFound` of its key. The position is the first with no input entry, by key reads. A call whose request cannot
+  be encoded is refused in that walk, before the hold and the input: a history whose parts leave the turn's own
+  input no place among the 61,676 trace parts that a turn's manifest holds within `MAX_MANIFEST_LEN` at every
+  prompt length answers `MalformedManifest(TooLong)` ahead of every part read, the quote, the reservation and
+  the input entry, with nothing written and nothing sent. The path reads each stored
   part once and feeds the instruction text, the parts and `append` in order to an incremental hash and a checked
   length sum, so the only whole copy of the request is the rebuild's; it quotes the policy's model, that length and
   the output limit, and above `limit` it returns `OverLimit` with nothing written and no id minted. Then: commit 1,
