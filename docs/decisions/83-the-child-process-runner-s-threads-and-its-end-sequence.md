@@ -75,7 +75,9 @@ each pace and reads the child's state behind each refusal, so a child that
 exits by itself behind a refused kill is collected and its run marked reaped, and a child that runs on keeps its
 entry and the owed kill. It reads the state of every
 other held child at a pace of 1 ms until a read shows its exit and the wait collects it, then marks
-the run reaped, and it keeps a child whose status read failed for the next read. An entry whose wait reports a
+the run reaped. Where the read of a child that owes no kill fails, the wait answers in its place, so a killed
+child whose state the system refuses to report is collected all the same; a child whose read failed while its
+kill is owed, or whose wait failed, keeps its entry for the next pace. An entry whose wait reports a
 stop leaves the reaper with the run's final result. The reaper blocks on the channel while it holds no child,
 and it returns once every sender has dropped and it holds no child. Each held entry holds its run, each run holds
 a sender, and the loop holds no call that panics, so the channel stays open while the reaper holds an entry and
@@ -103,12 +105,15 @@ A refused kill ends the attempt at once, with no status wait behind it: `poll` a
 with the system's error number and the child stays with the run, and a later call waits no grace and sends the
 kill again, which the system can refuse the same way. A kill that finds no process under the child's id counts
 as sent, and the status wait behind it reports that no such child stands. A refused status wait ends the attempt
-the same way, and a later call sends the kill only where no attempt sent one. `poll` and `stop` answer
+the same way, and a later call sends the kill only where no attempt sent one. A status read that fails is no
+refused wait: inside the grace it is no news and the kill goes out at the grace's end, and behind the kill the
+status wait answers in its place, as `83-the-child-process-runner-reads-a-child-s-state-by-one-waitid.md`
+states. `poll` and `stop` answer
 `Unavailable` in each of these cases, and both `answer` calls that end a run, the one that finds the run ended
 and the one that refuses a reply, answer `Refused` with a detail that names the failed end.
 Only an exit code or a terminating signal counts as the child's collection. A traced child's stop reaches no
-status wait, since that wait is made only behind a status read of the child's exit, and the kill ends a child in
-a tracing stop; a stop status that a wait reports all the same gives
+status wait ahead of the kill, since while the kill is owed that wait is made only behind a status read of the
+child's exit, and the kill ends a child in a tracing stop; a stop status that a wait reports all the same gives
 the run a final `Unavailable`, as the entry on the kill's order states. A start whose reader or writer thread fails to begin ends its
 child with no grace, since the child holds no request yet and the launch's lock stands across the start. Where
 a status read finds no child of the host under the child's id, the end sequence counts the child as collected

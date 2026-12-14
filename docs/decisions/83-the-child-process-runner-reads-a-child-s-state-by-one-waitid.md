@@ -42,22 +42,41 @@ under the campaign's policy reports advisories ok, bans ok, licenses ok and sour
 
 What the status read answers. Each place that asked whether a child had exited asks `read`: an end attempt at
 each pace of its grace and, behind its kill, at each pace until its deadline; and the reaper for each child it
-holds. `Child::try_wait` runs only behind a read of an exit, so std keeps no stop, and `Child::kill`, which stays
-the kill, signals every child that stands. A traced child's stop reads as no exit: the attempt paces on, sends
-its kill at the grace's end and collects the child. A leader that ended while a thread of its process runs on
-reads as running until that thread ends. `ECHILD` from the read counts as collected, as it does from the wait,
-and any other error ends the attempt as a refused status wait did. Behind a refused owed kill the reaper reads
-the child's state the same way: an exit is collected and the run reads `Ended`; a running child keeps its entry
-and the owed kill. Neither the end sequence nor the reaper reads `/proc`.
+holds. While a kill is owed, `Child::try_wait` runs only behind a read of an exit, so std keeps no stop ahead of
+a kill, and `Child::kill`, which stays the kill, signals every child that stands. A traced child's stop reads as
+no exit: the attempt paces on, sends its kill at the grace's end and collects the child. A leader that ended
+while a thread of its process runs on reads as running until that thread ends. `ECHILD` from the read counts as
+collected, as it does from the wait. Behind a refused owed kill the reaper reads the child's state the same way:
+an exit is collected and the run reads `Ended`; a running child keeps its entry and the owed kill. Neither the
+end sequence nor the reaper reads `/proc`.
+
+A read that fails. Any other error of the read is no news while the kill is owed: the attempt paces on and sends
+its kill at the grace's end, and the reaper keeps an entry whose kill the system refuses. Once the kill is sent,
+`Child::try_wait` answers in the place of a read that failed: in the attempt behind its kill, in a later attempt
+of a run that counts a kill, and in the reaper for an entry that owes none. On a host that refuses `waitid` and
+permits the kill and the wait, each child is thus killed and collected, and a stop that this wait keeps costs no
+signal, since the kill is out. Where the system refuses both the kill and the read, the child stays with its run
+or with the reaper, and each later call and each pace of the reaper tries both again; no wait is made there,
+since a wait ahead of the kill could keep a traced child's stop. From the change to the status read until the
+review's eighth round, a failed read ended the attempt ahead of its kill, each later call met the same read
+first, and a killed child whose read failed stayed with the reaper uncollected. Two unit cases fail every read of
+one child through a `cfg(test)` set of process ids and leave the kill and std's wait as they are. An end attempt
+of a shell that runs on sends its kill no sooner than the grace's end and collects signal 9, and an attempt of a
+shell that exits inside its grace, with its clock held there until the exit shows, makes no wait while it owes
+the kill, sends the kill at the grace's end and collects the shell's own code. The reaper collects a handed child
+with signal 9 and its run reads `Ended`, with no port call, both where the hand-over owes the kill and where an
+attempt under the failing read sent it and handed the child over at a reap bound of zero. In each the child's id
+leaves the process table.
 
 What left. `exited`, `departed` and the gate on `/proc/self` left `src/child.rs` with their two unit cases, and
 so did the result of a stop ahead of the kill: `Outcome::StoppedAhead`, its detail "a stop of the child was read
 ahead of the kill", and the reaper's choice between two results. A stop status can no longer be read ahead of a
-kill, since the wait runs only behind a read of an exit. Two unit cases held that result and now hold what the
-code does: a stop status given to an end attempt inside its grace, through the `cfg(test)` flag of the status
-read, and a stop status given to a reaper's entry that still owes its kill each leave the one final result of a
-stop, "the killed child reported a stop: it is dead or dying, and its process entry stays until the host exits".
-No real wait returns a stop behind a read of an exit; the flag alone drives that result.
+kill, since ahead of a kill the wait runs only behind a read of an exit. Two unit cases held that result and now
+hold what the code does: a stop status given to an end attempt inside its grace, through the `cfg(test)` flag of
+the status read, and a stop status given to a reaper's entry that still owes its kill each leave the one final
+result of a stop, "the killed child reported a stop: it is dead or dying, and its process entry stays until the
+host exits". No real wait returns a stop behind a read of an exit; the flag alone drives that result, and no case
+drives a stop out of the wait behind a read that failed.
 
 The trial behind the ruling. One seat built a scratch program on aarch64 Linux with the pinned toolchain and
 `libc` 0.2.191: the peer a traced process whose image a thread other than the leader replaces, read with no

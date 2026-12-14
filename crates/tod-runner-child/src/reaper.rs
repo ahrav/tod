@@ -54,7 +54,7 @@ impl Handed {
         if self.kill && self.signal().is_ok() {
             self.kill = false;
         }
-        let status = child::status(&mut self.child);
+        let status = child::status(&mut self.child, self.kill);
         #[cfg(test)]
         if matches!(status, Ok(Status::Collected))
             && let Ok(Some(waited)) = self.child.try_wait()
@@ -126,11 +126,80 @@ mod tests {
     use tod_core::ports::runner::{RunEnd, RunPoll};
 
     use super::{COLLECTED, PACE, REFUSALS, UNKILLABLE};
-    use crate::child::Status;
+    use crate::child::{self, Status};
     use crate::pump::Run;
     use crate::roles;
 
     const FINAL: &str = "the killed child reported a stop: it is dead or dying, and its process entry stays until the host exits";
+    const OVERRUN: &str = "the killed child outlasted the end bound; the adapter finishes its reap";
+
+    #[track_caller]
+    fn marked(run: &Arc<Run>) -> RunPoll {
+        let mut polls = 0;
+        loop {
+            let polled = Arc::clone(run);
+            match roles::guarded("a poll", move || polled.poll()) {
+                Ok(poll) => return poll,
+                Err(error) => assert_eq!(
+                    error.kind(),
+                    PortErrorKind::Unavailable,
+                    "a poll before the reaper marks the run reads the unfinished end"
+                ),
+            }
+            polls += 1;
+            assert!(polls < roles::BOUND, "the reaper marks the run reaped");
+            thread::sleep(PACE);
+        }
+    }
+
+    #[test]
+    fn a_handed_child_is_killed_and_collected_where_every_state_read_fails() {
+        let reaper = super::start().expect("the reaper thread starts");
+        for owed in [true, false] {
+            let run = Run::start(&roles::lingering(Duration::ZERO), reaper.clone())
+                .expect("the shell starts");
+            let pid = run.pid().expect("the run holds its child");
+            let failed = child::fail_reads(pid);
+            run.close(RunEnd::Stopped);
+            if owed {
+                run.abandon();
+            } else {
+                let ending = Arc::clone(&run);
+                let ended = roles::guarded("the attempt", move || {
+                    ending.finish(ending.grace(), Duration::ZERO)
+                });
+                assert!(
+                    matches!(&ended, Err(error) if error.kind() == PortErrorKind::Unavailable
+                        && error.detail() == OVERRUN),
+                    "a failed read is no news to the attempt, which sends its kill and, at a reap bound of zero, hands the killed child over: {ended:?}"
+                );
+                assert!(
+                    run.trace().last().is_some_and(|last| last.killed.is_some()),
+                    "the attempt sent the run's kill"
+                );
+            }
+            roles::await_gone(
+                pid,
+                "the reaper collects the handed child with no port call, though each read of its state fails",
+            );
+            assert_eq!(
+                marked(&run),
+                RunPoll::Ended(RunEnd::Stopped),
+                "a poll behind the reaper's collection reads the run's end"
+            );
+            let collected = COLLECTED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&pid)
+                .expect("the reaper collected the child's exit status");
+            assert_eq!(
+                (collected.code(), collected.signal()),
+                (None, Some(9)),
+                "the kill, the reaper's own where the hand-over owed it ({owed}), ended the child"
+            );
+            drop(failed);
+        }
+    }
 
     #[test]
     fn a_child_that_exits_behind_a_refused_kill_is_collected_with_no_port_call() {
@@ -165,23 +234,8 @@ mod tests {
             pid,
             "the reaper collects the child that exited by itself behind its refused kill, with no port call",
         );
-        let mut polls = 0;
-        let end = loop {
-            let polled = Arc::clone(&run);
-            match roles::guarded("a poll", move || polled.poll()) {
-                Ok(poll) => break poll,
-                Err(error) => assert_eq!(
-                    error.kind(),
-                    PortErrorKind::Unavailable,
-                    "a poll before the reaper marks the run reads the unfinished end"
-                ),
-            }
-            polls += 1;
-            assert!(polls < roles::BOUND, "the reaper marks the run reaped");
-            thread::sleep(PACE);
-        };
         assert_eq!(
-            end,
+            marked(&run),
             RunPoll::Ended(RunEnd::Stopped),
             "a poll behind the reaper's collection reads the run's end"
         );

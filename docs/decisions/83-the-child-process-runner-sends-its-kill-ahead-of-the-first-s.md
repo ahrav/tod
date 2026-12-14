@@ -21,7 +21,8 @@ ended while a thread of its process runs on reads as running, so the attempt pac
 states. A read that finds no child of the host under the id (`ECHILD`) counts as collected and sends no
 kill, so a process id that the system reaped and gave to another process receives no signal. At the grace's end
 the attempt sends the kill and only then goes on with the status reads, at the pace of 1 ms until its deadline,
-and waits for the status behind the read of the exit. The
+and waits for the status behind the read of the exit. A read that fails inside the grace is no news, so the kill
+still goes out at the grace's end; behind the kill the wait answers in the place of a read that failed. The
 reaper thread sends the kill that a hand-over owes ahead of its first status read of that child. While the
 system refuses that kill, the reaper sends it again at each pace and makes a status read behind each refusal:
 a child that exits by itself behind a refused kill is collected and its run marked reaped, a child that runs on
@@ -67,8 +68,9 @@ started as `python3 -c` that calls `ptrace(PTRACE_TRACEME)` through `ctypes` and
 The measurement ran once, on one host and one kernel; it shows no other kernel's order of a kill and a stop
 report.
 
-A stop status from a wait. No run of the measurement read one behind a kill, and a status wait now runs only
-behind a status read of the child's exit, so the system has the exit to report. Where a wait reports a
+A stop status from a wait. No run of the measurement read one behind a kill, and a status wait now runs behind
+a status read of the child's exit, so the system has the exit to report, or behind the kill where a status read
+failed. Where a wait reports a
 stop all the same, the process is dead by that read, and std keeps the stop, so the adapter
 collects no exit of it. The attempt, or the reaper for an entry it holds, then gives the run a final result:
 `Unavailable` with the detail "the killed child reported a stop: it is dead or dying, and its process entry
@@ -115,7 +117,7 @@ pieces: a wait status built with `ExitStatusExt::from_raw` for a stop (`0x137f`,
 (`0xffff`) classifies as stopped, and an exit code or a terminating signal as collected; and a stop status
 given to the reaper's entry of a killed child takes the entry out and leaves the final result, which a later
 `poll` and `stop` read. No case drives a stop status out of a real wait, since the kernel of the
-measurement gave none behind a kill and the wait now runs behind a read of the exit alone.
+measurement gave none behind a kill and the wait now runs behind a read of the exit or behind the kill.
 
 The cases of a stop from the wait and of the refused kill. Five unit cases hold them. A stop status given to an
 end attempt inside its grace, through a `cfg(test)` flag of the status read that first collects the exited
@@ -130,5 +132,6 @@ zombies counted, with no port call; the reaper collected the code of the child's
 `a_refused_kill_leaves_the_child_with_its_run_until_a_later_call_ends_it`, where `stop`, `poll` and both
 `answer` calls name the system's error number while the kill is refused and a later call ends the child, and
 `a_caller_behind_a_refused_kill_returns_the_attempts_own_error_with_it`. The cases of the status read over four
-real children stand in `tests/status.rs`.
+real children stand in `tests/status.rs`, and the entry on the status read states the two unit cases of a read
+that fails every time.
 No case drives a kill that the system itself refuses.
