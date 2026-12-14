@@ -67,7 +67,15 @@ whose read comes first. A caller with no limit passes the largest `Cost`.
   a left-out output settles at nothing, sends nothing and returns `Contended`, so a new call rebuilds with the
   output; an output that meets the next input, or its own id taken, settles by the outcome and returns the refused
   kind with an empty detail, so `Contended` always means that nothing was sent, and that output never enters a
-  later prefix. A fault entry is no part and takes no check.
+  later prefix. A fault entry is no part.
+- **A position holds an output or a fault.** By the decision panel's ruling on this pull request, history refuses
+  a position that holds both. Derived ids and minted ids share one id space, so a row written outside the turn
+  can stand at a faulted turn's output id with no row rewritten, while the kernel's own turn writes one of the
+  two. Where history finds a position's output, it reads that position's fault id before the output joins the
+  parts; a fault that stands there (and names the task, the run and the label, `WrongTask` otherwise) makes the
+  turn `Contended`, ahead of the quote and the reservation, with nothing written and nothing sent. This costs one
+  key read for each answered position of a turn. The check refuses the pair that stands at admission; a row that
+  lands behind that read is met by the run's next turn.
 - **Every return after commit 1 settles once.** A failed put, write or rebuild before the send settles at nothing
   and returns its error, and the input stays where it was written. A failed output or fault write settles by the
   outcome and then returns the write's error. A failed settle returns the outcome with the hold's amount as its

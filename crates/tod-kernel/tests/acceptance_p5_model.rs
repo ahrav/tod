@@ -426,15 +426,20 @@ fn replace_request(
 }
 
 fn plant_output(case: &Case, position: u64) -> impl FnOnce() + Send + 'static {
+    plant(case, TraceLabel::Output, position)
+}
+
+/// A direct store commit of a copy of the input row at `position` under `label` at that position.
+fn plant(case: &Case, label: TraceLabel, position: u64) -> impl FnOnce() + Send + 'static {
     let mut entry = case
         .entry(TraceLabel::Input, position)
         .expect("the input stands");
-    entry.id = run_entry_id(case.run, TraceLabel::Output, position);
-    entry.kind = TraceLabel::Output.kind();
+    entry.id = run_entry_id(case.run, label, position);
+    entry.kind = label.kind();
     let store = case.rig.worker_store();
     move || {
         let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
-        assert_eq!(store.commit(put), Ok(()), "the planted output commits");
+        assert_eq!(store.commit(put), Ok(()), "the planted {label:?} commits");
     }
 }
 
@@ -2776,6 +2781,86 @@ mod acceptance {
                 3,
                 "each answered turn sent once"
             );
+        }
+
+        #[test]
+        fn a_position_holds_an_output_or_a_fault() {
+            let mut draws = stream("a_position_holds_an_output_or_a_fault");
+            let policy = policy(&mut draws);
+            let appends = [0, 1].map(|n| text(&mut draws, &format!("turn {n}:")));
+            let fault = ModelFault::ALL[draws.index(ModelFault::ALL.len())];
+            // Each leg makes one turn, faulted where the leg's label is `Output` and answered where it is
+            // `Fault`, so a planted row of that label completes the pair at position 0.
+            let legs = [
+                (TraceLabel::Output, false),
+                (TraceLabel::Output, true),
+                (TraceLabel::Fault, false),
+                (TraceLabel::Fault, true),
+            ];
+            for (label, planted) in legs {
+                let case = Case::new(policy.clone(), ROOMY);
+                let rig = &case.rig;
+                let (handle, second) = (case.handle(), case.handle());
+                let lease = handle.worker.lease(rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let faulted = label == TraceLabel::Output;
+                if faulted {
+                    case.stand_in()
+                        .fail_next(ModelError::new(fault, "a placed fault"));
+                }
+                let outcome = handle.call(&case, &lease, &appends[0]).unwrap();
+                assert_eq!(
+                    matches!(outcome, ModelOutcome::Faulted { .. }),
+                    faulted,
+                    "{outcome:?}"
+                );
+                let stands = |label| case.entry(label, 0).is_some();
+                assert_eq!(
+                    (stands(TraceLabel::Fault), stands(TraceLabel::Output)),
+                    (faulted, !faulted),
+                    "the turn left one of the two rows"
+                );
+                if !planted {
+                    let outcome = second.call(&case, &lease, &appends[1]);
+                    assert!(
+                        matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+                        "with no {label:?} planted the next turn is answered: {outcome:?}"
+                    );
+                    case.stores(1, if faulted { &[0] } else { &[] });
+                    assert_eq!(case.stand_in().calls().len(), 2);
+                    continue;
+                }
+                plant(&case, label, 0)();
+                assert!(
+                    stands(TraceLabel::Fault) && stands(TraceLabel::Output),
+                    "position 0 holds an output and a fault"
+                );
+                for turn in [&handle, &second] {
+                    let seen = || {
+                        (
+                            turn.draws.drawn(),
+                            turn.blobs.puts().len(),
+                            turn.quotes.seen().len(),
+                            turn.quotes.invoked(),
+                            case.stand_in().calls().len(),
+                        )
+                    };
+                    let before = seen();
+                    let (caller, destination) = (turn.records(), &turn.worker.destination);
+                    let contended = KernelError::Contended;
+                    assert_refused(rig.observer(), caller, destination, contended, || {
+                        turn.call(&case, &lease, &appends[1])
+                    });
+                    let rule = "mints no id, puts no blob, asks no quote and sends nothing";
+                    assert_eq!(
+                        seen(),
+                        before,
+                        "a planted {label:?}: the refused turn {rule}"
+                    );
+                }
+                assert_eq!(case.entry(TraceLabel::Input, 1), None);
+                assert_eq!(case.stand_in().calls().len(), 1, "the one turn sent once");
+            }
         }
     }
 }

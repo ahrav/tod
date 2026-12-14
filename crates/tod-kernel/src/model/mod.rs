@@ -92,14 +92,20 @@ impl Kernel {
             Ok(())
         };
         keep(&mut history, checkpoint)?;
-        let mut previous: Option<TraceId> = None;
+        let mut previous: Option<[TraceId; 2]> = None;
         loop {
             let position = history.position;
             let input = run_entry_id(run, TraceLabel::Input, position);
             let stands = self.run_entry(input, task, run, TraceLabel::Input)?;
-            if let Some(output) = previous.take() {
+            if let Some([output, fault]) = previous.take() {
                 match self.run_entry(output, task, run, TraceLabel::Output)? {
                     Some(entry) => {
+                        if self
+                            .run_entry(fault, task, run, TraceLabel::Fault)?
+                            .is_some()
+                        {
+                            return Err(KernelError::Contended);
+                        }
                         history.parts.push(EvidenceRef::Trace(output));
                         keep(&mut history, &entry)?;
                     }
@@ -119,7 +125,8 @@ impl Kernel {
             };
             history.parts.push(EvidenceRef::Trace(input));
             keep(&mut history, &entry)?;
-            previous = Some(run_entry_id(run, TraceLabel::Output, position));
+            let ends = [TraceLabel::Output, TraceLabel::Fault];
+            previous = Some(ends.map(|label| run_entry_id(run, label, position)));
             history.position = position.checked_add(1).ok_or(KernelError::OutOfRange)?;
         }
     }
