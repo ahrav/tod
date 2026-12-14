@@ -36,14 +36,15 @@ The way out keeps the stored bytes, and each of its steps runs while no handle i
 `open`. Where it is unknown whose file the linked inode is, its bytes are first copied to a new file outside the
 store directory, so neither removal below loses them. Where it is the store's own engine file, which a copy of the
 directory by hard links gives, the way that is safe at every point removes the names outside the store directory,
-every name of the copy, which changes no byte of the store. Where another file is linked at the engine file's
-name, removing the engine file's name leaves that file whole at its own name, and the store goes on without the
-engine file it never had. Where a name of the copy must stay, the store directory's handle is opened first; the
-store's own engine file is copied under a new name in the store directory at mode 0600, read back against it and
-synced, and renamed over the engine file's name, and that handle is synced. The second name keeps the original
-bytes through every step, and on any failure the store stays unopened. `open` admits an absent or short log and
-reads the store as of the last whole commit in it, so a log put in place in another order can lose acknowledged
-records; the promise below holds on storage that keeps a synced file and a synced directory.
+every name of the copy, which changes no byte of the store. Where another file is linked at the engine file's name,
+removing the engine file's name leaves that file whole at its own name; where that link replaced the store's own
+log, the frames that log held went with the replaced name, and the store opens as of its main file. Where a name of
+the copy must stay, the store directory's handle is opened first; the store's own engine file, the one beside its
+main file since the store's last commit, is copied under a new name in the store directory at mode 0600, read back
+against it and synced, and renamed over the engine file's name, and that handle is synced. The second name keeps
+the original bytes through every step, and on any failure the store stays unopened. `open` admits an absent or
+short log and reads the store as of the last whole commit in it, so a log put in place in another order can lose
+acknowledged records; the promise below holds on storage that keeps a synced file and a synced directory.
 
 A copy of the directory by hard links also shares the main file with the store, and no way out above makes it a
 second store: the engine ties a log to its main file by name alone, so an `open` of the copy can pair the copy's

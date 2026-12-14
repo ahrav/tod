@@ -33,15 +33,16 @@ The way out keeps the stored bytes, and each of its steps runs while no handle i
 `open`. Where it is unknown whose file the linked inode is, its bytes are first copied to a new file outside the
 spool's directory, so neither removal below loses them. Where it is the spool's own log or index, which a copy of
 the directory by hard links gives, the way that is safe at every point removes the names outside the spool's
-directory, every name of the copy, which changes no byte of the spool. Where another file is linked at the log's
-or the index's name, removing that name in the spool's directory leaves the file whole at its own name, and the
-spool goes on without the engine file it never had. Where a name of the copy must stay, the spool directory's
-handle is opened first; the spool's own log or index is copied under a new name in the spool's directory at mode
-0600, read back against it and synced, and renamed over the engine file's name, and that handle is synced. The
-second name keeps the original bytes through every step, and on any failure the spool stays unopened. `open`
-admits an absent log as an empty one and a log of one link of any length, and reads the spool as of the last
-whole commit in it, so a log put in place in another order can lose acknowledged deliveries; the promise below
-holds on storage that keeps a synced file and a synced directory.
+directory, every name of the copy, which changes no byte of the spool. Where another file is linked at the log's or
+the index's name, removing that name in the spool's directory leaves the file whole at its own name; where that
+link replaced the spool's own log, the frames that log held went with the replaced name, and the spool opens as of
+`spool.db`. Where a name of the copy must stay, the spool directory's handle is opened first; the spool's own log
+or index, the one beside `spool.db` since its last commit, is copied under a new name in the spool's directory at
+mode 0600, read back against it and synced, and renamed over the engine file's name, and that handle is synced. The
+second name keeps the original bytes through every step, and on any failure the spool stays unopened. `open` admits
+an absent log as an empty one and a log of one link of any length, and reads the spool as of the last whole commit
+in it, so a log put in place in another order can lose acknowledged deliveries; the promise below holds on storage
+that keeps a synced file and a synced directory.
 
 A copy of the directory by hard links also shares `spool.db` with the spool, and no way out above makes it a
 second spool: the engine ties a log to its main file by name alone, so an `open` of the copy can pair the copy's
