@@ -63,8 +63,6 @@ impl Fixture {
         Self::over(Arc::new(InMemoryRunner::default()), limits, skew, extra)
     }
 
-    /// The fixture whose worker submits to `runner`, so two fixtures share one runner; each has its own rig,
-    /// store and port families of the same seed.
     fn over(runner: Arc<InMemoryRunner>, limits: RunLimits, skew: i64, extra: &[&str]) -> Self {
         let rig = Rig::new();
         let mut sources = vec![rig.source.clone()];

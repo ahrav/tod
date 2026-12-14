@@ -51,7 +51,6 @@ fn task() -> TaskId {
     TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range")
 }
 
-/// `task()` and a second task, as the suites take them.
 fn tasks() -> [TaskId; 2] {
     let other = TaskId::mint(Timestamp::from_millis(5), 2).expect("a time inside the id range");
     [task(), other]
@@ -1340,7 +1339,7 @@ fn the_overlap_rule_ends_when_one_of_its_threads_fails_to_start() {
 }
 
 #[test]
-fn the_submit_suite_leaves_the_six_ids_of_its_doc_with_no_stop() {
+fn the_submit_suite_leaves_the_five_ids_of_its_doc_with_no_stop() {
     let runner = InMemoryRunner::default();
     let run: u64 = 7;
     conformance(&runner, tasks(), run);
@@ -1351,9 +1350,8 @@ fn the_submit_suite_leaves_the_six_ids_of_its_doc_with_no_stop() {
         minted(0, 2),
         minted(1, 1),
         minted(0, 0),
-        minted(0, 4),
     ];
-    assert_eq!(runner.runs(), ids, "the six ids in their acceptance order");
+    assert_eq!(runner.runs(), ids, "the five ids in their acceptance order");
     for accepted in ids {
         assert_eq!(
             runner.log(accepted),

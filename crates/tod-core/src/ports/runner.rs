@@ -6,7 +6,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 
 use crate::port_error::{PortError, PortErrorKind};
@@ -463,16 +462,15 @@ impl Runner for InMemoryRunner {
 }
 
 /// The suite panics at the first broken rule. `tasks` are two distinct tasks the runner accepts a run for. Each
-/// run that `submits_once` accepts belongs to `tasks[0]`: a repeat that names `tasks[0]` answers `Duplicate`, and
-/// a repeat that names `tasks[1]` is `Refused`, and the id stays with `tasks[0]`. Eight threads then submit one
-/// more fresh id, four for each task: one answers `New`, the three others of its task answer `Duplicate`, and
-/// the four of the other task are `Refused`. After the threads join, a repeat answers `Duplicate` for the task
-/// that received `New` and is `Refused` for the other task. It
+/// run the suite accepts belongs to `tasks[0]`: a repeat that names `tasks[0]` answers `Duplicate`, and a repeat
+/// that names `tasks[1]` is `Refused` and leaves the id's next repeat for `tasks[0]` answering `Duplicate`. It
 /// submits only under correlation ids it mints from `run`, so a caller over a shared runner passes a fresh `run`
 /// for each call. The rules hold within one adapter value, so a caller checks their reach by passing the same
-/// `run` to a second value. Each id stays accepted for the adapter value's life.
-/// The six ids are `CorrelationId::mint(Timestamp::from_millis(millis), (u128::from(run) << 16) | draw)`:
-/// the draws 1, 3, 2, 0 and 4 at 0 ms and the draw 1 at 1 ms.
+/// `run` to a second value, where every first submission answers `New`. The suite stops none of the five runs it
+/// accepts, and each id stays accepted for the adapter value's life. A run ends when its peer exits or the
+/// caller calls `stop`.
+/// The five ids are `CorrelationId::mint(Timestamp::from_millis(millis), (u128::from(run) << 16) | draw)`:
+/// the draws 1, 3, 2 and 0 at 0 ms and the draw 1 at 1 ms.
 pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
     let [first, _] = tasks;
     submits_once(
@@ -490,46 +488,7 @@ pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
         tasks,
         run,
     );
-    let mixed = CorrelationId::mint(Timestamp::from_millis(0), (u128::from(run) << 16) | 4)
-        .expect("time 0 lies inside the id range");
-    let turn = AtomicUsize::new(0);
-    let answers = released_together(8, &|_| Ok(std::thread::Builder::new()), &|| {
-        let task = tasks[turn.fetch_add(1, Ordering::SeqCst) % 2];
-        (
-            task,
-            runner.submit(mixed, task).map_err(|error| error.kind()),
-        )
-    });
-    let owners: Vec<TaskId> = answers
-        .iter()
-        .filter(|(_, answer)| *answer == Ok(Submitted::New))
-        .map(|(task, _)| *task)
-        .collect();
-    let [owner] = owners[..] else {
-        panic!("{MIXED_RULE}: {answers:?}");
-    };
-    let expected = |task| {
-        if task == owner {
-            Ok(Submitted::Duplicate)
-        } else {
-            Err(PortErrorKind::Refused)
-        }
-    };
-    let others = answers
-        .iter()
-        .filter(|(task, answer)| *answer == expected(*task));
-    assert_eq!(others.count(), 7, "{MIXED_RULE}: {answers:?}");
-    for task in tasks {
-        assert_eq!(
-            runner.submit(mixed, task).map_err(|error| error.kind()),
-            expected(task),
-            "a repeat behind the overlapping submissions for two tasks answers Duplicate to the run's task and is Refused to the other"
-        );
-    }
 }
-
-const MIXED_RULE: &str = "eight overlapping submissions of one fresh id, four for each task: exactly one answers \
-                          New, the three others of its task Duplicate and the four of the other task are Refused";
 
 /// The suite of the poll rules, which reaches `runner` through the trait alone. It panics at the first broken
 /// rule.

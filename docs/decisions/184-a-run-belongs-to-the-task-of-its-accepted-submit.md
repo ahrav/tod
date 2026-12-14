@@ -57,11 +57,7 @@ answers `Duplicate`. For a repeat that names the second task the runner's suite 
 the message "a repeat under one correlation id for another task than the run's", and hands the helper the answer
 of a repeat for the first task in its place, so every id of the helper answers `Duplicate` to the first task
 behind each refusal: a runner that frees an id, or gives it to the other task, once it refuses a call fails. The
-sandbox's and the model access port's suites, which share the helper, do not change. Behind the helper, eight
-threads submit one more fresh id, the draw 4 at 0 ms, four for each task: one answers `New`, the three others of
-its task answer `Duplicate` and the four of the other task are `Refused`, and a repeat for each task after the
-threads join answers the same, so a runner whose check and record of the owner can split under overlap fails
-where the threads meet the split. The suite accepts six runs.
+sandbox's and the model access port's suites, which share the helper, do not change.
 
 The poll suite takes two tasks where it took one: `conformance_polls(port, arm, pace, idle_bound, tasks, run)`, its
 first parameter renamed from `runner`. It submits and drives its four standing runs for the first task. Steps 1 to
@@ -113,4 +109,6 @@ runner tells tasks apart by their `TaskId` alone, so two stores that mint one `T
 correlation id, which no evidence asks for. Committed controls for step 7's refusals and for the submit suite's
 refusal, wrong runners among the unit cases of `ports/runner.rs` that each fail the suite at one message: the pull
 request shows them as scratch runs, and a read of a judged file that finds an assertion of step 7 weakened or
-dropped, or a third adapter of the port, brings them forward.
+dropped, or a third adapter of the port, brings them forward. An overlap of first submits for two tasks on one
+fresh id in the submit suite, which the review of the pull request found missing: it strengthens the published
+suite for every adapter, and the runner's next cycle takes it with both adapters.

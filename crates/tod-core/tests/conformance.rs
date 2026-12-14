@@ -2359,13 +2359,13 @@ mod conformance {
             conformance(&fresh, tasks, 1);
             assert_eq!(
                 runner.runs().len(),
-                12,
-                "each call of the submit suite accepts six runs"
+                10,
+                "each call of the submit suite accepts five runs"
             );
             assert_eq!(
                 fresh.runs().len(),
-                6,
-                "the second value accepts its own six runs"
+                5,
+                "the second value accepts its own five runs"
             );
 
             let made = Arc::new(AtomicU32::new(0));
@@ -2403,8 +2403,6 @@ mod conformance {
                 TaskId::mint(Timestamp::from_millis(5), draw).expect("a time inside the id range")
             }
 
-            /// The in-memory runner whose `poll`, `answer` and `stop` name `task(1)`, the task of every run that
-            /// the cases below poll.
             #[derive(Default)]
             struct Host(InMemoryRunner);
 
