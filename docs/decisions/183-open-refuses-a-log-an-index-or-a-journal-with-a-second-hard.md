@@ -44,7 +44,9 @@ main file since the store's last commit, is copied under a new name in the store
 against it and synced, and renamed over the engine file's name, and that handle is synced. The second name keeps
 the original bytes through every step, and on any failure the store stays unopened. `open` admits an absent or
 short log and reads the store as of the last whole commit in it, so a log put in place in another order can lose
-acknowledged records; the promise below holds on storage that keeps a synced file and a synced directory.
+acknowledged records; the promise below holds on storage that keeps a synced file and a synced directory. A log or
+a main file that an outside write truncated, or that a replaced log left part-way through a checkpoint, is a
+damaged store, which the engine's tools repair.
 
 A copy of the directory by hard links also shares the main file with the store, and no way out above makes it a
 second store: the engine ties a log to its main file by name alone, so an `open` of the copy can pair the copy's
