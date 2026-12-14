@@ -16,6 +16,11 @@ use crate::{DenialKind, Kernel, KernelError, Plan, commit_error, unavailable};
 /// settles an `Unknown` outcome.
 const SEND_VERSIONS: u64 = 3;
 
+/// Callers must pass the record store's `max_version()` as `max`.
+pub(crate) fn has_version_room(version: u64, needed: u64, max: u64) -> bool {
+    version.checked_add(needed).is_some_and(|last| last <= max)
+}
+
 /// What `dispatch` found before any destination call.
 #[expect(
     clippy::large_enum_variant,
@@ -142,8 +147,9 @@ impl Kernel {
         {
             return Ok(None);
         }
+        let max = self.ports.record_store.max_version();
         if let Some((_, Expect::Version(version))) = &current
-            && version.checked_add(1 + SEND_VERSIONS).is_none()
+            && !has_version_room(*version, 1 + SEND_VERSIONS, max)
         {
             return Err(KernelError::OutOfRange);
         }
@@ -289,6 +295,7 @@ impl Kernel {
         } else {
             None
         };
+        let max = self.ports.record_store.max_version();
         if !first {
             // If a row this pass read has changed, `dispatch` plans again before the destination's lookup.
             if !self.unchanged(&rows)? {
@@ -297,13 +304,13 @@ impl Kernel {
             let found = self.ports.destination.lookup(&operation);
             if let Some(receipt) = found.map_err(unavailable)? {
                 // The confirmation takes one store version of the operation.
-                if version == u64::MAX {
+                if !has_version_room(version, 1, max) {
                     return Err(KernelError::OutOfRange);
                 }
                 return Ok(Plan::Done(Mark::Held(receipt)));
             }
         }
-        if version.checked_add(SEND_VERSIONS).is_none() {
+        if !has_version_room(version, SEND_VERSIONS, max) {
             return Err(KernelError::OutOfRange);
         }
         let store_version = store.map(|(_, version)| version);

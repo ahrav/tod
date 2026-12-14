@@ -11,7 +11,7 @@ use tod_core::records::{
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, ToolRequest, WaitRequest};
 
 use crate::leases::guarded;
-use crate::ledger::operation_id;
+use crate::ledger::{has_version_room, operation_id};
 use crate::{Kernel, KernelError, Plan, advances, unavailable, unpack};
 
 mod finish;
@@ -31,12 +31,13 @@ const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
 /// The store versions a replaced intent needs above its stored one: its own put and the three of a send.
 const REPLACEMENT_VERSIONS: u64 = 4;
 
-/// The step checks every intent before `plan_effect` stores the first payload.
-fn puts_intent(current: Option<&(Operation, Expect)>) -> Result<bool, KernelError> {
+/// The step checks every intent before `plan_effect` stores the first payload. `max` is the record store's
+/// `max_version`.
+fn puts_intent(current: Option<&(Operation, Expect)>, max: u64) -> Result<bool, KernelError> {
     match current {
         Some((operation, _)) if operation.state != OperationState::Intended => Ok(false),
         Some((_, Expect::Version(version)))
-            if version.checked_add(REPLACEMENT_VERSIONS).is_none() =>
+            if !has_version_room(*version, REPLACEMENT_VERSIONS, max) =>
         {
             Err(KernelError::OutOfRange)
         }
@@ -327,8 +328,9 @@ impl Kernel {
                 stored.push((request, self.stored_operation(&task, id)?));
             }
             let mut intents = Vec::new();
+            let max = self.ports.record_store.max_version();
             for (request, current) in stored {
-                if puts_intent(current.as_ref())? {
+                if puts_intent(current.as_ref(), max)? {
                     intents.push((request, current));
                 }
             }
