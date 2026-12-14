@@ -513,6 +513,23 @@ fn before_each_commit(store: &Arc<Logged<Hooked>>, left: usize, step: Arc<dyn Fn
     });
 }
 
+fn then_fail_read(
+    step: Arc<dyn Fn() + Send + Sync>,
+    count: &Arc<AtomicUsize>,
+    last: usize,
+    handle: &Handle,
+    key: Key,
+) -> Arc<dyn Fn() + Send + Sync> {
+    let (count, replies) = (count.clone(), handle.replies.clone());
+    Arc::new(move || {
+        step();
+        if count.load(Ordering::SeqCst) == last {
+            let fault = PortError::new(PortErrorKind::Unavailable, "a placed fault");
+            replies.refuse_get_of(key.clone(), fault);
+        }
+    })
+}
+
 fn deepen(case: &Case, mut root: ScopeId, from: usize, depth: usize) -> ScopeId {
     let rig = &case.rig;
     for _ in from..depth {
@@ -3546,15 +3563,26 @@ mod acceptance {
                 assert_eq!(bytes, next_prompt(&prefix, &appends[1]), "{point}: {rule}");
             }
 
+            // When `read_fails` is true, the fault must remain armed: another task read after the final
+            // renewal would consume it.
+            let bounds = [
+                (KERNEL_ATTEMPTS - 1, false),
+                (KERNEL_ATTEMPTS, false),
+                (KERNEL_ATTEMPTS, true),
+            ];
             for commit in [INPUT_COMMIT, REQUEST_COMMIT] {
-                for renewals in [KERNEL_ATTEMPTS - 1, KERNEL_ATTEMPTS] {
+                for (renewals, read_fails) in bounds {
                     let Fixture {
                         case,
                         handle,
                         peer,
                         lease,
                     } = begun();
-                    let (renew, granted) = renewal(&peer, &lease);
+                    let (mut renew, granted) = renewal(&peer, &lease);
+                    if read_fails {
+                        let key = Key::Task(lease.task);
+                        renew = then_fail_read(renew, &granted, renewals, &handle, key);
+                    }
                     let chain = handle.worker.store.clone();
                     before_commit(&handle.worker.store, commit, move || {
                         renew();
@@ -3563,8 +3591,9 @@ mod acceptance {
                     let hooked = handle.worker.hooked();
                     let tried = hooked.commit_attempts().len();
                     let answer = handle.call(&case, &lease, &appends[0]);
-                    let leg =
-                        format!("{renewals} renewals, one before each try of commit {commit}");
+                    let leg = format!(
+                        "{renewals} renewals, one before each try of commit {commit}, a failing read {read_fails}"
+                    );
                     assert_eq!(granted.load(Ordering::SeqCst), renewals, "{leg}");
                     let mut want = vec![Ok(()); commit - 1];
                     want.extend(vec![conflict(&lease); renewals]);
@@ -3590,19 +3619,25 @@ mod acceptance {
                     }
                     assert_eq!(case.stand_in().calls().len(), usize::from(sent), "{leg}");
                     assert_eq!(handle.quotes.invoked(), usize::from(sent), "{leg}");
+                    let rule = "the turn reads the task no more behind its last conflict";
+                    assert_eq!(handle.replies.get_armed(), read_fails, "{leg}: {rule}");
                 }
             }
 
+            let bounds = bounds.map(|(renewals, read_fails)| (2 * renewals, read_fails));
             for verb in ["model_call", "begin_run"] {
-                for renewals in [2 * (KERNEL_ATTEMPTS - 1), 2 * KERNEL_ATTEMPTS] {
+                for (renewals, read_fails) in bounds {
                     let Fixture {
                         case,
                         handle,
                         peer,
                         lease,
                     } = begun();
-                    let (renew, granted) = renewal(&peer, &lease);
+                    let (mut renew, granted) = renewal(&peer, &lease);
                     let key = Key::Task(lease.task);
+                    if read_fails {
+                        renew = then_fail_read(renew, &granted, renewals, &handle, key.clone());
+                    }
                     after_each_get(&handle.worker.store, key, renewals, renew);
                     let seen = || {
                         (
@@ -3617,7 +3652,9 @@ mod acceptance {
                     let before = seen();
                     let id = run_entry_id(case.run, TraceLabel::Checkpoint, 0);
                     let passes = renewals < 2 * KERNEL_ATTEMPTS;
-                    let leg = format!("{verb}, a renewal behind each of {renewals} task reads");
+                    let leg = format!(
+                        "{verb}, a renewal behind each of {renewals} task reads, a failing read {read_fails}"
+                    );
                     if verb == "begin_run" {
                         let answer = handle.kernel().begin_run(&lease, case.run, &[]);
                         let want = if passes {
@@ -3642,6 +3679,8 @@ mod acceptance {
                         );
                     }
                     assert_eq!(granted.load(Ordering::SeqCst), renewals, "{leg}");
+                    let rule = "the verb reads the task no more behind its last snapshot";
+                    assert_eq!(handle.replies.get_armed(), read_fails, "{leg}: {rule}");
                 }
             }
 

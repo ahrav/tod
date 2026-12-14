@@ -61,7 +61,6 @@ impl Kernel {
     }
 
     /// `admitted` returns the task read by `running` and the snapshot transaction from `reads_own` for that task.
-    /// When `reads_own` returns `None`, `admitted` calls `running` again and repeats `reads_own` on the fresh task.
     /// `admitted` returns `Contended` if the fresh task's scope or compartment differs from the original task's.
     /// `admitted` returns `Contended` if all `ATTEMPTS` calls to `reads_own` return `None`.
     pub(crate) fn admitted(
@@ -69,14 +68,16 @@ impl Kernel {
         lease: &Lease,
         mut held: (Task, u64),
     ) -> Result<(Task, Transaction), KernelError> {
-        for _ in 0..ATTEMPTS {
+        for attempt in 1..=ATTEMPTS {
             if let Some(admission) = self.reads_own(&held.0, held.1)? {
                 return Ok((held.0, admission));
             }
-            let placed = (held.0.scope, held.0.compartment);
-            held = self.running(lease)?;
-            if (held.0.scope, held.0.compartment) != placed {
-                return Err(KernelError::Contended);
+            if attempt < ATTEMPTS {
+                let placed = (held.0.scope, held.0.compartment);
+                held = self.running(lease)?;
+                if (held.0.scope, held.0.compartment) != placed {
+                    return Err(KernelError::Contended);
+                }
             }
         }
         Err(KernelError::Contended)
@@ -302,7 +303,6 @@ impl Turn<'_> {
     }
 
     /// `admit` commits the turn's `label` entry under `admission` and an absence check for each id of `absent`.
-    /// On a conflict on the task's key, `admit` calls `running` and takes a fresh `admission` from `turn_admission`.
     /// `admit` returns `Contended` if the fresh task's scope or compartment differs from the turn's task's.
     fn admit(
         &self,
@@ -313,21 +313,21 @@ impl Turn<'_> {
         absent: &[TraceId],
     ) -> Result<(), KernelError> {
         let (kernel, task, id) = (self.kernel, self.task, self.id(label));
-        for _ in 0..ATTEMPTS {
+        for attempt in 1..=ATTEMPTS {
             let guarded = absent.iter().fold(admission.clone(), |tx, &id| {
                 tx.check(Key::TraceEntry(id), Expect::Absent)
             });
             let wrote = kernel.commit_entry(id, context, label.kind(), stored, &guarded);
             match wrote.map_err(kind_only)? {
                 Written::New => return Ok(()),
-                Written::Guarded(Key::Task(_)) => {
+                Written::Guarded(Key::Task(_)) if attempt < ATTEMPTS => {
                     let held = kernel.running(self.lease)?;
                     if (held.0.scope, held.0.compartment) != (task.scope, task.compartment) {
                         return Err(KernelError::Contended);
                     }
                     *admission = kernel.turn_admission(self.lease, held)?.1;
                 }
-                Written::Taken | Written::Guarded(_) => return Err(KernelError::Contended),
+                Written::Taken | Written::Guarded(_) => break,
                 Written::Fenced => return Err(self.lost()),
             }
         }
