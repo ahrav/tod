@@ -1,8 +1,9 @@
 # The denial read names a pause
 Area: Tasks, ledger and gate
 
-Since ticket 70 the dispatch mark answers `Denied(DenialKind::Publish)` for a task while the store's own scope or a
-scope of the task's chain holds a pause time, and `Kernel::publish_denial` read no pause: under such a pause it
+Since ticket 70 the dispatch mark answers `Denied(DenialKind::Publish)` for an operation past its checks of step 1
+below while the store's own scope or a scope of the task's chain holds a pause time, and `Kernel::publish_denial`
+read no pause: under such a pause, for a task that is not held and whose resolved chain grants the destination, it
 answered `Ok(None)`. Ticket 186 gives the read the pause. This entry extends "A denied publish is explained by one
 read beside the unchanged error" (`138-a-denied-publish-is-explained-by-one-read-beside-the-unchang.md`) by the
 further cause that its entry "A further cause" foresees: one appended variant of `Denial`, its branch in the read
@@ -51,10 +52,10 @@ at the store's key whose fields other than `created_at` and `paused_at` differ f
   scope of its chain is paused, the read answers `Denial::Hold` and reads no scope row. The hold is the task's own
   and no resume lifts it, so a paused scope's id would send the caller to wait for a resume after which the send
   is still denied. The mark meets the pause first: it hands a paused chain to the admission as none, which the
-  admission blocks ahead of a defer. `dispatch` answers `Denied(Publish)` under either order, so the two orders
-  differ in the read's answer alone. Ticket 138's entry answers the hold ahead of the chain, and an assertion of
-  N2 holds that a held task's read makes no `get` of a scope key of its chain, which a chain scope's pause
-  answered first would break.
+  admission blocks ahead of a defer. `dispatch` answers `Denied(Publish)` under either order for an operation past
+  the mark's checks of step 1, so the two orders differ in the read's answer alone. Ticket 138's entry answers the
+  hold ahead of the chain, and an assertion of N2 holds that a held task's read makes no `get` of a scope key of
+  its chain, which a chain scope's pause answered first would break.
 - **Behind the hold, the mark's order.** The store's pause, then a chain that does not resolve, then the first
   paused scope of the resolved chain, as `Denial::Publish` names the first scope that lacks the grant, then the
   publish rule. The store's pause stands ahead of a chain that does not resolve, as `bind` and the mark count the
@@ -62,24 +63,27 @@ at the store's key whose fields other than `created_at` and `paused_at` differ f
   admitted, so a list of allowed destinations would mislead, as ticket 138's entry says of the hold.
 - **A row at the store's key in another shape.** For a task that is not held the read answers `Unavailable`, the
   answer of `bind` and the mark, by the function they call. A held task is answered ahead of the store's scope: the
-  pass loads no scope row, the store's among them, and the read keeps its 2 `get` calls. So over such a row the
-  read answers `Denial::Hold` for a held task, and `dispatch` answers `Unavailable` for that task's operation.
+  pass loads no scope row, the store's among them, and a pass that confirms keeps its 2 `get` calls. So over such a
+  row the read answers `Denial::Hold` for a held task, and `dispatch` answers `Unavailable` for that task's
+  operation once the mark is past its checks of step 1 and reaches `load_store_scope`.
   Loading the store's scope ahead of the hold was weighed: it answers `Unavailable` as the mark does and costs every
   held task's read one more row.
 - **What the read costs.** For a task that is not held, a pass reads one row more than before: the store's scope,
-  loaded once and confirmed once. Every row of a pass costs two `get` calls, one that loads it and one that
-  confirms it. For a chain of n scopes that resolves, under no pause, one read took n + 1 rows by 2n + 2 `get`
-  calls before this change and takes n + 2 rows by 2n + 4 calls with it. A held task's read makes 2 calls before
-  and after. Where the store is paused the pass still walks the chain, as the mark does.
+  loaded once and confirmed once. Every row of a pass that confirms costs two `get` calls, one that loads it and
+  one that confirms it. For a chain of n scopes that resolves, under no pause, one pass that confirms took n + 1
+  rows by 2n + 2 `get` calls before this change and takes n + 2 rows by 2n + 4 calls with it. A held task's pass
+  that confirms makes 2 calls before and after. The confirmation stops at the first row that moved, and the pass
+  runs again, so one read makes at most the kernel's attempt bound of passes (step 9). Where the store is paused
+  the pass still walks the chain, as the mark does.
 - **The fourth cause of `Denial::Chain`.** Beside an absent or ill-formed scope and a walk that meets a scope
   twice, a walk that reaches the store's own id `ScopeId::STORE` resolves no chain: since ticket 70 `scope_chain`
   stops at that id before it loads the row. The doc of `Denial::Chain` names the four causes.
-- **What the doc of the read leaves to this entry.** The doc of `publish_denial` states the order and what
-  `Ok(None)` means. The rows an answer stands on, the `Unavailable` answer for a row at the store's key in another
-  shape and the `Contended` answer after the attempt bound are those of steps 3 and 9 above.
+- **What the doc of the read leaves to this entry.** The doc of `publish_denial` states the order, what `Ok(None)`
+  means, the retry of a pass whose rows moved and the `Contended` answer. The rows an answer stands on and the
+  `Unavailable` answer for a row at the store's key in another shape are those of steps 3 and 9 above.
 - **One judgment of the pause.** The read finds the paused scope over the same rows from which `judged_chain`
-  computes the flag `paused` that `bind` and the mark take, and in a debug build an assertion checks on every pass
-  that the two agree, so the read and the mark judge one pause.
+  computes the flag `paused` that `bind` and the mark take, and in a debug build an assertion checks, on every pass
+  that walks the chain, that the two agree, so the read and the mark judge one pause.
 - **What stays.** `dispatch`, `bind` and every other verb answer as before, and the ledger module is unchanged.
   `KernelError` and `DenialKind` keep their variants. `Denial::Hold`, `Denial::Publish` and `Denial::Chain` keep
   their shapes and, for a task under no pause whose store's row is absent or in the store's own shape, their
@@ -91,5 +95,6 @@ at the store's key whose fields other than `created_at` and `paused_at` differ f
   that of `Denial::Publish`: the read is host-side, and what a relay passes on to a run stays the relay's ticket's
   decision.
 - **The case.** N2, `acceptance::p6::denial_names_the_rule_and_what_is_allowed`, gains its sixth row, "the pause".
-  `acceptance::p8::a_pause_changes_no_other_verb` names the read as the third verb that reads the store's scope,
-  and under each of its two pauses reads the denial of a new task of the root scope, with nothing written.
+  `acceptance::p8::a_pause_changes_no_other_verb` names the read, for a task that is not held, as the third verb
+  that reads the store's scope, and under each of its two pauses reads the denial of a new task of the root scope,
+  with nothing written.

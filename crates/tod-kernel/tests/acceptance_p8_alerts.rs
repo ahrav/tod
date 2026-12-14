@@ -1567,6 +1567,7 @@ mod acceptance {
                     "{held:?}: the stores differ in the paused scope alone"
                 );
                 let task = paused.task_in(paused.rig.scope);
+                let puts = paused.puts();
                 let read = paused.unwritten("publish_denial", &[], || {
                     paused.kernel().publish_denial(task, &tracker())
                 });
@@ -1575,6 +1576,8 @@ mod acceptance {
                     read, named,
                     "{held:?}: publish_denial names the paused scope"
                 );
+                let rule = "publish_denial puts no blob";
+                assert_eq!(paused.puts(), puts, "{held:?}: {rule}");
             }
         }
 

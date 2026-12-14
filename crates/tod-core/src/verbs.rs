@@ -222,12 +222,12 @@ pub enum Denial {
         scope: ScopeId,
         allowed: Vec<DestinationId>,
     },
-    /// The kernel's `scope_chain` returned `None` for the task's scope: a scope of the chain is absent or
-    /// ill-formed, the chain returns to a scope it holds, or the walk reaches the store's own scope
-    /// [`ScopeId::STORE`].
+    /// The read returns `Chain` if the walk encounters a missing or malformed scope, revisits a scope, or
+    /// reaches [`ScopeId::STORE`]. A hold or a pause of the store's scope takes precedence over `Chain`.
     Chain,
-    /// `scope` has `paused_at` set: [`ScopeId::STORE`] where the store's scope row has it set, else the first scope
-    /// of the task's resolved chain, from the task's own scope toward the root, that has it set.
+    /// If the store's scope row has the store's record shape and a `paused_at` time, `scope` is
+    /// [`ScopeId::STORE`]. Otherwise `scope` is the first scope of the task's resolved chain, from the task's own
+    /// scope toward the root, with a `paused_at` time.
     Paused { scope: ScopeId },
 }
 

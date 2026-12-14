@@ -324,7 +324,7 @@ impl Kernel {
 
     /// The store's scope with its store version, `None` where no pause was ever written. A row at the key
     /// whose fields other than `created_at` and `paused_at` differ from [`Scope::store`]'s is `Unavailable`,
-    /// so bind and the mark judge the pause from the store's own record shape alone.
+    /// so bind, the mark and `publish_denial` judge the pause from the store's own record shape alone.
     pub(crate) fn load_store_scope(&self) -> Result<Option<(Scope, u64)>, KernelError> {
         let loaded = self.load::<Scope>(&Key::Scope(ScopeId::STORE))?;
         if let Some((scope, _)) = &loaded {
@@ -385,21 +385,24 @@ impl Kernel {
 use tod_core::verbs::Denial;
 
 impl Kernel {
-    /// The read returns the first denial that applies to a send of `task` to `to`. A
-    /// task row that holds both `exposed` and `read_private` answers `Denial::Hold` ahead of any chain read; a
-    /// pause time on the store's scope answers `Denial::Paused` with `ScopeId::STORE`; a chain that `scope_chain`
-    /// cannot resolve answers `Denial::Chain`; a pause time on a resolved chain's scope answers `Denial::Paused`
-    /// with the first paused scope from the task's own. For a resolved, unpaused chain, the read returns
-    /// `publish_rule`'s result: `Denial::Publish` with the first scope that lacks `to` and the chain's effective
-    /// publish set. A task with no stored row answers `NotFound` with the task's key. The hold reads the same two
-    /// facts as the `Defer` arm of `admission`.
+    /// The read returns the first hold, pause, chain or publish denial for a send of `task` to `to`. If the task
+    /// row holds both `exposed` and `read_private`, the read returns `Denial::Hold` before reading any scope.
+    /// If the store's scope row has the store's record shape and a `paused_at` time, the read returns
+    /// `Denial::Paused` with `ScopeId::STORE`. If the chain does not resolve, it returns `Denial::Chain`. If a
+    /// scope of the resolved chain has a `paused_at` time, it returns `Denial::Paused` with the first such scope
+    /// from the task's own. If a scope of the resolved, unpaused chain lacks `to`, it returns `Denial::Publish`
+    /// with the first such scope from the task's own and the chain's effective publish set. A task with no
+    /// stored row answers `NotFound` with the task's key. The hold reads the same two facts as the gate's defer
+    /// of a held task.
     ///
-    /// The host reads and confirms rows through the record store's `get`.
+    /// The host confirms row versions through the record store's `get` and retries the pass if a version
+    /// changes. If a version changes on every one of the `ATTEMPTS` passes, the read returns `Contended`.
     ///
-    /// `Ok(None)` means the chain resolved, the store's scope and each scope of the chain held no `paused_at` time,
-    /// `publish_rule` returned `None` for the chain and `to`, and the task row held at most one of
-    /// `exposed` and `read_private` on the versions the pass confirmed. A later write can change the gate's
-    /// decision before dispatch.
+    /// `Ok(None)` means the chain resolved, the store's scope and each scope of the chain held no `paused_at`
+    /// time, every scope of the chain granted `to`, and the task row held at most one of `exposed` and
+    /// `read_private` on the versions the pass confirmed. `dispatch` also judges the task's state, its lease and
+    /// the operation, such as the header of a send to `owner`, and a later write can change the gate's decision
+    /// before dispatch.
     pub fn publish_denial(
         &self,
         task: TaskId,
@@ -419,7 +422,12 @@ impl Kernel {
                     .chain(judged.chain.iter().flatten())
                     .find(|(scope, _)| scope.paused_at.is_some())
                     .map(|(scope, _)| scope.id);
-                debug_assert_eq!(paused.is_some(), judged.paused);
+                debug_assert_eq!(
+                    paused.is_some(),
+                    judged.paused,
+                    "the read's paused scope {paused:?} against judged_chain's flag, for the chain of {:?}",
+                    row.scope
+                );
                 match (paused, judged.chain) {
                     (Some(scope), _) => Some(Denial::Paused { scope }),
                     (None, None) => Some(Denial::Chain),
