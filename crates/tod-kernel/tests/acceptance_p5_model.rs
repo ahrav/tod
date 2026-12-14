@@ -2787,17 +2787,18 @@ mod acceptance {
         fn a_position_holds_an_output_or_a_fault() {
             let mut draws = stream("a_position_holds_an_output_or_a_fault");
             let policy = policy(&mut draws);
-            let appends = [0, 1].map(|n| text(&mut draws, &format!("turn {n}:")));
+            let appends = [0, 1, 2].map(|n| text(&mut draws, &format!("turn {n}:")));
             let fault = ModelFault::ALL[draws.index(ModelFault::ALL.len())];
             // Each leg makes one turn, faulted where the leg's label is `Output` and answered where it is
-            // `Fault`, so a planted row of that label completes the pair at position 0.
+            // `Fault`, so a planted row of that label completes the pair at position 0. When `behind == 1`,
+            // the model answers the second turn while position 0 holds exactly one of `Output` and `Fault`.
             let legs = [
-                (TraceLabel::Output, false),
-                (TraceLabel::Output, true),
-                (TraceLabel::Fault, false),
-                (TraceLabel::Fault, true),
+                (TraceLabel::Output, 0),
+                (TraceLabel::Output, 1),
+                (TraceLabel::Fault, 0),
+                (TraceLabel::Fault, 1),
             ];
-            for (label, planted) in legs {
+            for (label, behind) in legs {
                 let case = Case::new(policy.clone(), ROOMY);
                 let rig = &case.rig;
                 let (handle, second) = (case.handle(), case.handle());
@@ -2820,16 +2821,16 @@ mod acceptance {
                     (faulted, !faulted),
                     "the turn left one of the two rows"
                 );
-                if !planted {
+                if behind == 1 {
                     let outcome = second.call(&case, &lease, &appends[1]);
                     assert!(
                         matches!(outcome, Ok(ModelOutcome::Answered { .. })),
                         "with no {label:?} planted the next turn is answered: {outcome:?}"
                     );
                     case.stores(1, if faulted { &[0] } else { &[] });
-                    assert_eq!(case.stand_in().calls().len(), 2);
-                    continue;
                 }
+                let sent = 1 + behind;
+                assert_eq!(case.stand_in().calls().len(), sent);
                 plant(&case, label, 0)();
                 assert!(
                     stands(TraceLabel::Fault) && stands(TraceLabel::Output),
@@ -2849,7 +2850,7 @@ mod acceptance {
                     let (caller, destination) = (turn.records(), &turn.worker.destination);
                     let contended = KernelError::Contended;
                     assert_refused(rig.observer(), caller, destination, contended, || {
-                        turn.call(&case, &lease, &appends[1])
+                        turn.call(&case, &lease, &appends[2])
                     });
                     let rule = "mints no id, puts no blob, asks no quote and sends nothing";
                     assert_eq!(
@@ -2858,8 +2859,9 @@ mod acceptance {
                         "a planted {label:?}: the refused turn {rule}"
                     );
                 }
-                assert_eq!(case.entry(TraceLabel::Input, 1), None);
-                assert_eq!(case.stand_in().calls().len(), 1, "the one turn sent once");
+                assert_eq!(case.entry(TraceLabel::Input, sent as u64), None);
+                let rule = "each turn ahead of the plant sent once";
+                assert_eq!(case.stand_in().calls().len(), sent, "{rule}");
             }
         }
     }
