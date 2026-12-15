@@ -1800,10 +1800,13 @@ fn a_stored_record_outside_the_compartment_of_the_lease_s_task_defines_nothing()
     let (home, away) = (CompartmentId::of(scope), CompartmentId::of(elsewhere));
     let task = TaskId::mint(at, 2).expect("an id");
     let lease = Lease::new(task, FencingToken::new(3).expect("a token"), at);
-    let leased = || Record::Task(Task::new(task, Serves::Goal, scope, home, at));
-    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
-    let mut wait = Wait::new(correlation(), task, trigger, at, rule, scope, home, at);
-    wait.state = WaitState::Completed;
+    let leased = |held: CompartmentId| Record::Task(Task::new(task, Serves::Goal, scope, held, at));
+    let wait = |state: WaitState, proposed: CompartmentId| {
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let mut wait = Wait::new(correlation(), task, trigger, at, rule, scope, proposed, at);
+        wait.state = state;
+        Record::Wait(wait)
+    };
     let completion = |compartment: CompartmentId| {
         let delivery = DeliveryId::new(source(0), DeliveryKey::new("c0").expect("a valid key"));
         let kind = EventKind::new("reply").expect("a valid label");
@@ -1812,22 +1815,34 @@ fn a_stored_record_outside_the_compartment_of_the_lease_s_task_defines_nothing()
         pending.correlation_id = Some(correlation());
         pending
     };
-    let mut consumed = completion(home);
-    (consumed.status, consumed.task) = (EventStatus::Handled, Some(task));
+    let consumed = |proposed: CompartmentId| {
+        let mut consumed = completion(proposed);
+        (consumed.status, consumed.task) = (EventStatus::Handled, Some(task));
+        Record::Event(consumed)
+    };
     let kind = EffectKind::new("send").expect("a label");
     let id = OperationId::derive(home, task, Serves::Goal, &kind, &to(0));
     let intent = |compartment: CompartmentId| {
         let hash = ContentHash::of(b"x");
         Operation::new(id, task, hash, to(0), scope, compartment, at)
     };
-    let mut sent = intent(home);
-    sent.state = OperationState::Dispatched;
+    let sent = |proposed: CompartmentId| {
+        let mut sent = intent(proposed);
+        sent.state = OperationState::Dispatched;
+        Record::Operation(sent)
+    };
     let fenced = || Transaction::new().fence(task, lease.token);
-    let registers = fenced()
-        .put(Record::Wait(wait), Expect::Absent)
-        .put(Record::Event(consumed), Expect::Version(7));
-    let requests = fenced().put(Record::Operation(intent(home)), Expect::Version(7));
-    let sends = fenced().put(Record::Operation(sent), Expect::Version(7));
+    let (stored, absent) = (Expect::Version(7), Expect::Absent);
+    let registers = |proposed: CompartmentId| {
+        let created = wait(WaitState::Completed, proposed);
+        fenced()
+            .put(created, absent)
+            .put(consumed(proposed), stored)
+    };
+    let requests = |proposed| fenced().put(Record::Operation(intent(proposed)), stored);
+    let sends = |proposed| fenced().put(sent(proposed), stored);
+    let opens = |proposed| fenced().put(wait(WaitState::Open, proposed), absent);
+    let fresh = |proposed| fenced().put(Record::Operation(intent(proposed)), absent);
     let defines = |verb: &Verb, proposal: &Transaction, rows: &[Record]| {
         let held = |key: &Key| {
             let row = rows.iter().find(|row| row.key() == *key)?;
@@ -1842,53 +1857,114 @@ fn a_stored_record_outside_the_compartment_of_the_lease_s_task_defines_nothing()
         Verb::RequestEffect(to(0)),
     );
     let dispatch = Verb::Dispatch(id);
-    let proposals = [
+    type Proposal<'a> = &'a dyn Fn(CompartmentId) -> Transaction;
+    type Held<'a> = &'a dyn Fn(CompartmentId) -> Record;
+    type Form = (&'static str, Vec<Record>, Transaction, Option<FencedVerb>);
+    let proposals: [(&str, &Verb, Proposal<'_>, Held<'_>, FencedVerb); 3] = [
         (
             "register_wait",
             &register,
             &registers,
-            pending(home),
-            pending(away),
+            &pending,
             FencedVerb::RegisterWait,
         ),
         (
             "request_effect",
             &request,
             &requests,
-            intended(home),
-            intended(away),
+            &intended,
             FencedVerb::RequestEffect,
         ),
         (
             "dispatch",
             &dispatch,
             &sends,
-            intended(home),
-            intended(away),
+            &intended,
             FencedVerb::Dispatch,
         ),
     ];
+    let creations: [(&str, &Verb, Proposal<'_>, FencedVerb); 2] = [
+        (
+            "an Open creation",
+            &register,
+            &opens,
+            FencedVerb::RegisterWait,
+        ),
+        (
+            "a fresh intent",
+            &request,
+            &fresh,
+            FencedVerb::RequestEffect,
+        ),
+    ];
     let mut failures = Vec::new();
-    for (name, verb, proposal, kept, moved, fenced) in proposals {
-        let forms = [
-            (
-                "the stored record in the task's compartment",
-                vec![leased(), kept.clone()],
-                Some(fenced),
-            ),
-            (
-                "the stored record in another compartment",
-                vec![leased(), moved],
-                None,
-            ),
-            ("no row of the lease's task", vec![kept], None),
-        ];
-        for (form, rows, defining) in forms {
-            let answer = defines(verb, proposal, &rows);
+    let mut judge = |name: &str, verb: &Verb, forms: Vec<Form>| {
+        for (form, rows, proposal, defining) in forms {
+            let answer = defines(verb, &proposal, &rows);
             if answer != defining {
                 failures.push(format!("{name}, {form}: {answer:?}"));
             }
         }
+    };
+    for (name, verb, proposal, held, fenced) in proposals {
+        let forms = vec![
+            (
+                "the stored record in the task's compartment",
+                vec![leased(home), held(home)],
+                proposal(home),
+                Some(fenced),
+            ),
+            (
+                "the stored record in another compartment",
+                vec![leased(home), held(away)],
+                proposal(home),
+                None,
+            ),
+            (
+                "no row of the lease's task",
+                vec![held(home)],
+                proposal(home),
+                None,
+            ),
+            (
+                "the task's row alone in another compartment",
+                vec![leased(away), held(home)],
+                proposal(home),
+                None,
+            ),
+            (
+                "the task's row, the stored record and the proposal in one compartment, which the task's \
+                 scope does not bound",
+                vec![leased(away), held(away)],
+                proposal(away),
+                Some(fenced),
+            ),
+        ];
+        judge(name, verb, forms);
+    }
+    for (name, verb, proposal, fenced) in creations {
+        let forms = vec![
+            (
+                "the row of the lease's task alone",
+                vec![leased(home)],
+                proposal(home),
+                Some(fenced),
+            ),
+            ("an empty store", Vec::new(), proposal(home), None),
+            (
+                "the task's row alone in another compartment",
+                vec![leased(away)],
+                proposal(home),
+                None,
+            ),
+            (
+                "the task's row and the proposal in one compartment, which the task's scope does not bound",
+                vec![leased(away)],
+                proposal(away),
+                Some(fenced),
+            ),
+        ];
+        judge(name, verb, forms);
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
