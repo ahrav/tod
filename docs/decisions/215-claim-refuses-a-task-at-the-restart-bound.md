@@ -58,8 +58,12 @@ other than a cancel or a step is no ticket's yet.
 **`status` lists such a task.** `Kernel::status` walks the claimable index behind the sources' alerts and lists, in
 the index's order, each task whose count is at or above the bound and whose claimable time is at or before the
 read's clock, as a standing alert of the kind `restarts`, and writes no note: `recorded` says whether the read's
-lookup found the stand's note. The walk reads every due task, so `status` gains a read that grows with the backlog,
-and `tod status` reads `Kernel::status` twice, once for its sources ahead of `raise_alerts` and once for what it
+lookup found the stand's note. The walk reads every due task, so `status` gains a read that grows with the backlog;
+and the page of 64 rows bounds one read of the index and not the listing's memory, which grows with the number of
+tasks at the restart bound that `status` lists: the kernel keeps one alert for each, and the binary holds the
+rendered lines until it prints them. A `status` of bounded memory changes the kernel's return type and the answer
+of the specification's operator endpoint together, and is no part of this ticket.
+`tod status` reads `Kernel::status` twice, once for its sources ahead of `raise_alerts` and once for what it
 prints, so the command walks the claimable index twice. The walk reads page by page: a row that a commit moves
 between two pages is read twice, which lists its task once, or at neither page, and a later read lists it while it
 stays due at the bound.
