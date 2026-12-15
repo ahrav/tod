@@ -4,6 +4,7 @@ mod scratch;
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use rusqlite::Connection;
 use tod_core::ports::record_store::{
@@ -13,7 +14,7 @@ use tod_core::records::{
     Cause, ContentHash, Cost, DeliveryId, DeliveryKey, Event, EventId, EventKind, EventStatus, Key,
     PayloadRef, RunId, Timestamp, TraceEntry, TraceId, TraceKind, decode,
 };
-use tod_store_sqlite::{FILE_NAME, SqliteStore};
+use tod_store_sqlite::{ErrorClass, FILE_NAME, OpenError, SqliteStore};
 
 use level_1::Fixture;
 use scratch::Scratch;
@@ -182,6 +183,60 @@ fn an_old_store_opens_raised_reads_filled_and_takes_level_2_rows() {
     peer.close()
         .map_err(|(_, error)| error)
         .expect("close the peer");
+    case.remove();
+}
+
+#[test]
+fn an_old_store_under_a_held_write_lock_fails_busy_and_stays_at_level_1() {
+    let mut case = case("old-store-held-lock");
+    let dir = case.store("store");
+    level_1::build(&dir);
+    let path = dir.join(FILE_NAME);
+    let writer = Connection::open(&path).expect("open a writer");
+    let before = (level_1::meta(&writer), level_1::cells(&writer));
+    assert_eq!(before.0[2], 1, "the fixture's meta row stands at level 1");
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the write lock");
+    let connection = Connection::open(&path).expect("open");
+    connection
+        .busy_timeout(Duration::from_millis(1))
+        .expect("set a short timeout");
+    let refused = SqliteStore::from_connection(connection, level_1::clock())
+        .expect_err("the raise needs the write lock a peer holds");
+    assert!(
+        matches!(
+            refused,
+            OpenError::Failed {
+                step: "run the pending layout steps",
+                class: ErrorClass::Busy,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    writer
+        .execute_batch("ROLLBACK")
+        .expect("release the write lock");
+    assert_eq!(
+        (level_1::meta(&writer), level_1::cells(&writer)),
+        before,
+        "the refused open writes nothing"
+    );
+    drop(
+        SqliteStore::open(&dir, level_1::clock())
+            .expect("the old store opens once the lock is free"),
+    );
+    let [id, layout, _, mark] = before.0;
+    assert_eq!(
+        (level_1::meta(&writer), level_1::cells(&writer)),
+        ([id, layout, 2, mark], before.1),
+        "the later open raises the store and keeps every cell"
+    );
+    writer
+        .close()
+        .map_err(|(_, error)| error)
+        .expect("close the writer");
     case.remove();
 }
 

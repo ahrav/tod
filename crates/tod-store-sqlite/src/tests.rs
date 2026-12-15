@@ -33,6 +33,10 @@ const LEVEL_KEEPING_STEP: &str =
     "CREATE TRIGGER meta_level_kept BEFORE UPDATE OF form_level ON meta
 WHEN NEW.form_level > OLD.form_level BEGIN SELECT RAISE(IGNORE); END;";
 
+const LEVEL_REFUSING_STEP: &str =
+    "CREATE TRIGGER meta_level_refused BEFORE UPDATE OF form_level ON meta
+WHEN NEW.form_level > OLD.form_level BEGIN SELECT RAISE(ABORT, 'the level stays'); END;";
+
 const DEFERRED_VIOLATION: &str = "CREATE TABLE parent (id INTEGER PRIMARY KEY) STRICT;
 CREATE TABLE child (parent INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED) STRICT;
 INSERT INTO child SELECT kind FROM record;";
@@ -726,6 +730,40 @@ fn a_raise_that_leaves_the_level_below_this_binary_s_is_refused() {
     assert_eq!(
         SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a kept level"),
         OpenError::setting(PENDING_STEPS)
+    );
+    let peer = connect(&dir);
+    assert_eq!(state(&peer), before);
+    assert_eq!(rows(&peer), held);
+    drop(peer);
+    remove(&dir);
+}
+
+#[test]
+fn a_raise_that_the_engine_refuses_fails_at_the_pending_steps() {
+    let (dir, held) = store_with_rows("level-refused");
+    let steps = after_steps(&[LEVEL_REFUSING_STEP]);
+    drop(SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 3"));
+    connect(&dir)
+        .execute_batch("UPDATE meta SET form_level = 1")
+        .expect("lower the form level");
+    let before = state(&connect(&dir));
+    assert_eq!(before.2, (1, 3, 1, MARK));
+    let refused = OpenError::Failed {
+        step: PENDING_STEPS,
+        class: ErrorClass::Other,
+        code: rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER,
+    };
+    let connection = connect(&dir);
+    assert_eq!(
+        migrate(&connection, &steps, &dir.join(FILE_NAME)),
+        Err(refused.clone()),
+        "the raise's own engine error carries the step text"
+    );
+    assert!(connection.is_autocommit());
+    drop(connection);
+    assert_eq!(
+        SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a refused raise"),
+        refused
     );
     let peer = connect(&dir);
     assert_eq!(state(&peer), before);
