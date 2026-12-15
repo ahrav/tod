@@ -181,6 +181,12 @@ pub(crate) fn step_and_dispatch(
                 rig.shared.world.holds_write(&stored),
                 "a confirmed send holds its write"
             );
+            let host = rig.shared.world.host();
+            let writes = host.destination().writes(destination_of(row));
+            assert!(
+                writes.iter().any(|write| write.operation_id() == operation),
+                "the row's destination holds a write of the dispatched operation: {writes:?}"
+            );
         }
         OperationState::Unknown => assert!(
             matches!(
