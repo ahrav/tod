@@ -1369,6 +1369,7 @@ mod acceptance {
 
         #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
         mod level_1_prompt_rebuilt_exactly {
+            use std::os::unix::fs::MetadataExt;
             use std::path::Path;
             use std::sync::Arc;
 
@@ -1384,15 +1385,35 @@ mod acceptance {
 
             type Pair = (Arc<SqliteStore>, Arc<FsBlobStore>);
             type Row = (u8, Vec<u8>, Vec<u8>);
+            /// `Made` stores `(device, inode)` pairs for the record store file first and its directory second.
+            type Made = [(u64, u64); 2];
 
             const NEW_ENTRY_TAIL: [u8; 7] = [0, 1, 0, 0, 0, 0, 0];
 
-            fn connect(root: &Path) -> Connection {
-                Connection::open_with_flags(
+            fn identities(root: &Path) -> Made {
+                let dir = root.join(stores::RECORDS);
+                [dir.join(FILE_NAME), dir].map(|path| {
+                    let found = std::fs::symlink_metadata(&path)
+                        .expect("the record store's directory and file read");
+                    (found.dev(), found.ino())
+                })
+            }
+
+            fn connect(root: &Path, made: Made) -> Connection {
+                // The test resolves symlinks in `root` so SQLite receives the resolved root when opening the store
+                // with `SQLITE_OPEN_NOFOLLOW`.
+                let root = std::fs::canonicalize(root).expect("the case's root resolves");
+                let connection = Connection::open_with_flags(
                     root.join(stores::RECORDS).join(FILE_NAME),
-                    OpenFlags::SQLITE_OPEN_READ_WRITE,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
                 )
-                .expect("the test's own connection opens the record store's file")
+                .expect("the test's own connection opens the record store's file");
+                assert_eq!(
+                    identities(&root),
+                    made,
+                    "the record store's directory and file are those `stores::create` made"
+                );
+                connection
             }
 
             fn rows(connection: &Connection) -> Vec<Row> {
@@ -1498,14 +1519,19 @@ mod acceptance {
 
                 let memory = InMemoryPorts::new(seed);
                 let mut held: Option<Pair> = None;
+                let mut made: Option<Made> = None;
                 let mut lowered: Vec<Row> = Vec::new();
                 let mut opens = 0;
                 scenario(seed, &mut || {
                     let opened = match held.take() {
-                        None => stores::create(&root).expect("both stores are made"),
+                        None => {
+                            let opened = stores::create(&root).expect("both stores are made");
+                            made = Some(identities(&root));
+                            opened
+                        }
                         Some(pair) => {
                             drop(last_references(pair));
-                            let connection = connect(&root);
+                            let connection = connect(&root, made.expect("the stores were made"));
                             assert_eq!(form_level(&connection), 2, "the store was made at level 2");
                             lowered = lower(&connection);
                             let changed = connection
@@ -1538,7 +1564,7 @@ mod acceptance {
                     events >= 1 && entries >= 1,
                     "lowered {events} events and {entries} trace entries"
                 );
-                let connection = connect(&root);
+                let connection = connect(&root, made.expect("the stores were made"));
                 assert_eq!(
                     form_level(&connection),
                     2,

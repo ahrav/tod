@@ -5971,6 +5971,291 @@ fn open_refuses_a_log_that_is_no_regular_file_at_once() {
     case.remove();
 }
 
+/// An entry's name, its inode number, link count and mode, and its bytes.
+type Listed = (std::ffi::OsString, (u64, u64, u32), Vec<u8>);
+
+fn listing(dir: &Path) -> Vec<Listed> {
+    use std::os::unix::fs::MetadataExt;
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .expect("list the spool directory")
+        .map(|entry| {
+            let entry = entry.expect("an entry");
+            let kind = entry.file_type().expect("read an entry's type");
+            assert!(kind.is_file(), "{:?} is a regular file", entry.file_name());
+            let read = entry.metadata().expect("read an entry's metadata");
+            let bytes = std::fs::read(entry.path()).expect("read an entry");
+            let identity = (read.ino(), read.nlink(), read.mode());
+            (entry.file_name(), identity, bytes)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// `open` refuses a spool whose log or index shares its inode with a file outside the spool's directory as
+/// `Failed { step: LOG, code: 0 }` before opening a directory handle or connection. The refusal keeps the linked
+/// file's bytes and each entry's name, inode number, link count, mode and bytes in the spool's directory. If the
+/// rollback journal has two hard links, or if a rollback journal with one hard link accompanies a log or index
+/// with two, `open` returns `Failed { step: "find the spool file without a rollback journal", code: 0 }`.
+#[test]
+fn open_refuses_a_log_or_an_index_with_a_second_link() {
+    use std::os::unix::fs::MetadataExt;
+    let mut case = case("second-link");
+    let log = "find the spool's log as a regular file";
+    let journal = "find the spool file without a rollback journal";
+    let rows = [
+        ("log", "-wal", 8192, None, log),
+        ("index", "-shm", 8192, None, log),
+        ("empty_log", "-wal", 0, None, log),
+        ("empty_index", "-shm", 0, None, log),
+        ("index_beside_a_log", "-shm", 8192, Some("-wal"), log),
+        ("log_beside_an_index", "-wal", 8192, Some("-shm"), log),
+        ("journal", "-journal", 8192, None, journal),
+        ("journal_and_log", "-wal", 8192, Some("-journal"), journal),
+        ("journal_and_index", "-shm", 8192, Some("-journal"), journal),
+    ];
+    let three_names = [("three_names_log", "-wal"), ("three_names_index", "-shm")]
+        .map(|(name, suffix)| ((name, suffix, 8192, None, log), 3));
+    let rows = rows.map(|row| (row, 2)).into_iter().chain(three_names);
+    for ((name, suffix, length, beside, step), names) in rows {
+        let bytes = vec![0x5a_u8; length];
+        let dir = case.spool(name);
+        drop(IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create"));
+        if let Some(beside) = beside {
+            let single = super::sidecar(&dir.join(FILE_NAME), beside);
+            File::create_new(&single).expect("make the engine file with one name");
+            std::fs::set_permissions(&single, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .expect("set 0600");
+        }
+        let linked = case.file(case.path().join(format!("{name}-linked")));
+        std::fs::write(&linked, &bytes).expect("write the linked file");
+        std::fs::set_permissions(&linked, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("set 0600");
+        std::fs::hard_link(&linked, super::sidecar(&dir.join(FILE_NAME), suffix))
+            .expect("link the engine file's name");
+        if names == 3 {
+            let third = case.file(case.path().join(format!("{name}-third")));
+            std::fs::hard_link(&linked, third).expect("a third name");
+        }
+        let links = std::fs::metadata(&linked).expect("read the linked file");
+        assert_eq!(links.nlink(), names, "{name}: the fixture's count of links");
+        let before = listing(&dir);
+        let opened = IntakeSpool::open(&dir);
+        let found = std::fs::read(&linked).expect("read the linked file");
+        assert!(
+            found == bytes,
+            "{name}: the linked file changed, to {} bytes",
+            found.len()
+        );
+        let refused = OpenError::Failed { step, code: 0 };
+        assert_eq!(opened.map(drop), Err(refused.clone()), "{name}");
+        let reached = std::cell::Cell::new(0);
+        let entered = IntakeSpool::enter(
+            &dir,
+            |at: &Path| {
+                reached.set(reached.get() + 1);
+                connect(at)
+            },
+            |at: &Path| {
+                reached.set(reached.get() + 1);
+                File::open(at)
+            },
+            &File::sync_all,
+        );
+        assert_eq!(
+            (entered.map(drop), reached.get()),
+            (Err(refused), 0),
+            "{name}: no directory handle and no kept connection ahead of the refusal"
+        );
+        assert_eq!(listing(&dir), before, "{name}");
+    }
+    case.remove();
+}
+
+thread_local! {
+    static FAIL_METADATA: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn symlink_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    if FAIL_METADATA.with_borrow_mut(|fail| fail.take_if(|at| at == path).is_some()) {
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    std::fs::symlink_metadata(path)
+}
+
+#[test]
+fn open_reports_a_failed_index_metadata_read() {
+    let mut case = case("index-metadata-error");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let index = dir
+        .canonicalize()
+        .expect("the spool path")
+        .join("spool.db-shm");
+    FAIL_METADATA.set(Some(index));
+    assert_eq!(
+        IntakeSpool::open(&dir).map(drop),
+        Err(OpenError::Failed {
+            step: "read the spool's metadata",
+            code: 5,
+        })
+    );
+    case.remove();
+}
+
+#[test]
+fn a_second_link_is_two_names_or_more() {
+    use std::os::unix::fs::MetadataExt;
+    let mut case = case("second-link-count");
+    let names = ["one", "two", "three"].map(|name| case.file(case.path().join(name)));
+    let held = File::create_new(&names[0]).expect("make the file");
+    let counted = |links: u64| {
+        let found = held.metadata().expect("read the held file");
+        assert_eq!(found.nlink(), links, "the fixture's count of links");
+        super::has_second_link(&found)
+    };
+    assert!(!counted(1));
+    std::fs::hard_link(&names[0], &names[1]).expect("a second name");
+    assert!(counted(2));
+    std::fs::hard_link(&names[0], &names[2]).expect("a third name");
+    assert!(counted(3));
+    for name in &names {
+        std::fs::remove_file(name).expect("remove a name");
+    }
+    assert!(!counted(0));
+    case.remove();
+}
+
+/// `sound` accepts a FIFO with two hard links at the index path, and a symbolic link there to a regular file with
+/// two hard links.
+#[test]
+fn sound_passes_an_index_of_another_kind_with_two_names() {
+    use std::os::unix::fs::MetadataExt;
+    let mut case = case("second-link-fifo");
+    let dir = case.spool("spool");
+    drop(IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create"));
+    let fifo = case.file(case.path().join("fifo"));
+    mkfifo(&fifo);
+    let file = dir.join(FILE_NAME);
+    let index = super::sidecar(&file, "-shm");
+    std::fs::hard_link(&fifo, &index).expect("link the index's name");
+    let found = std::fs::symlink_metadata(&index).expect("read the index's metadata");
+    assert_eq!(
+        (found.is_file(), found.nlink()),
+        (false, 2),
+        "a FIFO with two names"
+    );
+    let length = std::fs::metadata(&file).expect("read the spool file").len();
+    assert_eq!(super::sound(&file), Ok((length, 0)));
+    std::fs::remove_file(&index).expect("remove the FIFO's second name");
+    let target = case.file(case.path().join("target"));
+    File::create_new(&target).expect("make the link's target");
+    std::fs::hard_link(&target, case.file(case.path().join("second"))).expect("a second name");
+    std::os::unix::fs::symlink(&target, &index).expect("link the index's name");
+    let followed = std::fs::metadata(&index).expect("read the link's target");
+    assert_eq!(
+        (followed.is_file(), followed.nlink()),
+        (true, 2),
+        "a link to a regular file with two names"
+    );
+    assert_eq!(super::sound(&file), Ok((length, 0)));
+    case.remove();
+}
+
+/// If a callback gives the log or index a second hard link, `open` returns `Failed { step: LOG, code: 0 }`.
+/// If the directory-handle callback creates the link, `open` returns the error before opening the kept
+/// connection. If the connection callback creates it, `open` returns the error after that one connection opens.
+/// The linked file keeps its bytes.
+#[test]
+fn open_refuses_a_second_link_made_behind_its_first_check() {
+    use std::os::unix::fs::MetadataExt;
+    let mut case = case("second-link-late");
+    let bytes = vec![0x5a_u8; 8192];
+    let refused = OpenError::Failed {
+        step: "find the spool's log as a regular file",
+        code: 0,
+    };
+    let rows = [
+        ("log_held", "-wal", false),
+        ("index_held", "-shm", false),
+        ("log_kept", "-wal", true),
+        ("index_kept", "-shm", true),
+    ];
+    for (name, suffix, kept) in rows {
+        let dir = case.spool(name);
+        drop(IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create"));
+        let linked = case.file(case.path().join(format!("{name}-linked")));
+        std::fs::write(&linked, &bytes).expect("write the linked file");
+        std::fs::set_permissions(&linked, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("set 0600");
+        let engine_file = super::sidecar(&dir.join(FILE_NAME), suffix);
+        let link =
+            || std::fs::hard_link(&linked, &engine_file).expect("link the engine file's name");
+        let planted = std::fs::metadata(&linked).expect("read the linked file");
+        let mut expected = listing(&dir);
+        let linked_name = engine_file.file_name().expect("the engine file's name");
+        let identity = (planted.ino(), 2, planted.mode());
+        expected.push((linked_name.to_owned(), identity, bytes.clone()));
+        expected.sort();
+        let connections = std::cell::Cell::new(0);
+        let entered = IntakeSpool::enter(
+            &dir,
+            |at: &Path| {
+                connections.set(connections.get() + 1);
+                let connection = connect(at);
+                if kept {
+                    link();
+                }
+                connection
+            },
+            |at: &Path| {
+                if !kept {
+                    link();
+                }
+                File::open(at)
+            },
+            &File::sync_all,
+        );
+        assert_eq!(
+            (entered.map(drop), connections.get()),
+            (Err(refused.clone()), usize::from(kept)),
+            "{name}: the answer, and the kept connections opened ahead of it"
+        );
+        let links = std::fs::symlink_metadata(&engine_file)
+            .expect("read the engine file's name")
+            .nlink();
+        assert_eq!(links, 2, "{name}: the callback's link stands");
+        let found = std::fs::read(&linked).expect("read the linked file");
+        assert!(
+            found == bytes,
+            "{name}: the linked file changed, to {} bytes",
+            found.len()
+        );
+        assert_eq!(
+            listing(&dir),
+            expected,
+            "{name}: the entries as they stood, with the callback's link"
+        );
+    }
+    case.remove();
+}
+
+#[test]
+fn open_admits_a_spool_file_with_a_second_link() {
+    use std::os::unix::fs::MetadataExt;
+    let mut case = case("second-link-main");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let file = dir.join(FILE_NAME);
+    std::fs::hard_link(&file, case.file(case.path().join("second"))).expect("a second name");
+    let links = std::fs::metadata(&file)
+        .expect("read the spool file")
+        .nlink();
+    assert_eq!(links, 2, "the fixture's count of links");
+    drop(IntakeSpool::open(&dir).expect("open"));
+    case.remove();
+}
+
 /// `commit_size` sets the database size that the log's last frame commits to `pages` and recomputes the
 /// checksums of every frame, by the byte order that the header's magic names.
 fn commit_size(log: &mut [u8], pages: u32) {
