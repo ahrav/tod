@@ -7,13 +7,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::InMemoryClock;
+use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::destination::InMemoryDestination;
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::{Batch, COMMIT_BOUND, Intake};
+use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::record_store::{
     CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, RecordStore,
     Transaction, Versioned,
 };
+use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, EventId, Key, Position, SourceId,
@@ -244,6 +247,7 @@ pub fn ports(
     entropy: u64,
 ) -> Ports {
     let seam = || Arc::clone(seam);
+    let compute = Arc::new(InMemoryCompute::default());
     Ports {
         record_store: Arc::new(SeamRecords {
             inner: records,
@@ -260,5 +264,8 @@ pub fn ports(
             seam: seam(),
         }),
         destination: Arc::new(InMemoryDestination::new()),
+        sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
+        compute,
+        model_access: Arc::new(InMemoryModelAccess::default()),
     }
 }

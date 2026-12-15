@@ -548,8 +548,11 @@ mod disk {
     use std::time::Instant;
 
     use tod_core::ports::clock::InMemoryClock;
+    use tod_core::ports::compute::InMemoryCompute;
     use tod_core::ports::destination::InMemoryDestination;
     use tod_core::ports::entropy::InMemoryEntropy;
+    use tod_core::ports::model_access::InMemoryModelAccess;
+    use tod_core::ports::sandbox::InMemorySandbox;
     use tod_core::ports::wiring::Ports;
     use tod_core::records::CompartmentId;
     use tod_intake_spool::IntakeSpool;
@@ -582,6 +585,7 @@ mod disk {
         let spool = IntakeSpool::create(&dir.join(SPOOL), now).map_err(Error::Spool)?;
         let spool = Arc::new(spool);
         let made = stores::create(&dir.join(STORES)).map_err(Error::Stores)?;
+        let compute = Arc::new(InMemoryCompute::default());
         let ports = Ports {
             record_store: Arc::new(made.records),
             blob_store: Arc::new(made.blobs),
@@ -589,6 +593,9 @@ mod disk {
             entropy: Arc::new(InMemoryEntropy::new(SEED)),
             intake: Arc::clone(&spool) as _,
             destination: Arc::new(InMemoryDestination::new()),
+            sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
+            compute,
+            model_access: Arc::new(InMemoryModelAccess::default()),
         };
         let origin = Instant::now();
         let push = |source: &_, arrival: &_| spool.append(source, arrival);

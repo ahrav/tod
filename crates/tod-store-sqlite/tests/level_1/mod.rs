@@ -1,8 +1,10 @@
+use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use rusqlite::Connection;
 use rusqlite::types::Value;
+use rusqlite::{Connection, OpenFlags};
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::records::{Event, Serves, Task, Timestamp, TraceEntry, decode};
 use tod_store_sqlite::{FILE_NAME, HostClock, SqliteStore};
@@ -79,6 +81,16 @@ pub fn decoded() -> Fixture {
 pub fn build(dir: &Path) -> Fixture {
     let fixture = decoded();
     let store = SqliteStore::create(dir, clock()).expect("create the store");
+    // `SQLITE_OPEN_NOFOLLOW` rejects symbolic links in any path component, so the test canonicalizes `dir` before
+    // reopening the file.
+    let resolved = fs::canonicalize(dir).expect("resolve the store directory");
+    let path = resolved.join(FILE_NAME);
+    let identity = || {
+        let found = fs::symlink_metadata(&path).expect("read the store file's metadata");
+        (found.dev(), found.ino(), found.nlink())
+    };
+    let made = identity();
+    assert_eq!(made.2, 1, "the store file `create` made has one link");
     let transaction = fixture
         .records()
         .into_iter()
@@ -87,7 +99,14 @@ pub fn build(dir: &Path) -> Fixture {
         });
     store.commit(transaction).expect("commit the three records");
     drop(store);
-    let connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let mut connection = Connection::open_with_flags(&path, flags).expect("open the store file");
+    assert_eq!(
+        identity(),
+        made,
+        "the store file's name holds the file `create` made, with one link"
+    );
+    let lowering = connection.transaction().expect("begin the lowering");
     for (kind, key, body) in [
         (
             RecordKind::Event,
@@ -100,7 +119,7 @@ pub fn build(dir: &Path) -> Fixture {
             &fixture.entry_body,
         ),
     ] {
-        let changed = connection
+        let changed = lowering
             .execute(
                 "UPDATE record SET body = ?1 WHERE kind = ?2 AND key = ?3",
                 (body, kind.code(), key.as_slice()),
@@ -108,9 +127,10 @@ pub fn build(dir: &Path) -> Fixture {
             .expect("set a body cell");
         assert_eq!(changed, 1, "{kind:?}");
     }
-    connection
+    lowering
         .execute_batch("UPDATE meta SET form_level = 1")
         .expect("set the form level");
+    lowering.commit().expect("commit the lowering");
     connection.close().expect("close the store file");
     fixture
 }

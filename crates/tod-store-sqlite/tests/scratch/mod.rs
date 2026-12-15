@@ -163,6 +163,22 @@ impl Scratch {
         path
     }
 
+    pub fn fifo(&mut self, within: Dir, name: &'static str) -> PathBuf {
+        let path = self.dir_path(within).join(name);
+        single(&self.dir_path(within), OsStr::new(name));
+        self.dirs[within.0].files.push(name);
+        let program = ["/usr/bin/mkfifo", "/bin/mkfifo"].map(Path::new);
+        let program = program.into_iter().find(|at| at.is_file());
+        let program = program.expect("mkfifo stands at a fixed system path");
+        let made = std::process::Command::new(program).arg(&path).status();
+        assert!(
+            made.is_ok_and(|status| status.success()),
+            "mkfifo makes the FIFO {}",
+            path.display()
+        );
+        path
+    }
+
     pub fn remove(self) {
         match fs::symlink_metadata(&self.root) {
             Ok(found) if found.is_dir() && (found.dev(), found.ino()) == self.identity => {}
