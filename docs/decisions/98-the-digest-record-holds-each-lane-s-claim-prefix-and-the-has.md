@@ -17,8 +17,9 @@ read that fails has the value `unreadable`: a name that holds no regular file (a
 them), a link at the name whose target is missing, or a read that fails. The runner reads a name's type before
 it opens the name, so the runner's own reads never open a named pipe; that check holds for a path that stays in
 place while it runs. A lane's checker opens its files itself, and a checker that waits on such a file holds its
-caller, since the runner sets no time limit (decision 10). The runner's reads follow links and read a file
-whole. `unreadable` equals no digest and no `absent`, and an `unreadable` file is stale against every record,
+caller, since the runner sets no time limit (decision 10). The digest reader follows links. It applies the
+model lane's 1 MiB limit when hashing the model; a larger model reads as `unreadable`. Other lane files are
+hashed in full. `unreadable` equals no digest and no `absent`, and an `unreadable` file is stale against every record,
 one that holds `unreadable` for it included, so a full run names its lanes stale; `--record` refuses to record
 it, below: a record holds only bytes the runner read. At this head the record holds seventeen entries in
 nineteen lines. The claim prefix is rendered from the table and the pins, so a changed pin, bound or pinned count
@@ -54,8 +55,9 @@ difference prints one line, the record's lines read without a trailing comma:
   reads `unreadable`, an entry the record lacks, and an entry of the record whose lane and key the rendering
   lacks.
 - `formal: digest stale: verification/digests.json` for a line of the record that is no entry of the form above
-  (the first `[` and the last `]` aside), and where every entry is current and the bytes differ, as for entries
-  in another order or one entry twice. A line is an entry only where each of its three strings is `plain`, so a
+  (the first `[` and the last `]` aside), and where the sets of entries match but the bytes differ, as for entries
+  in another order or a missing final line feed. This diagnostic can accompany an unreadable path's own line.
+  A line is an entry only where each of its three strings is `plain`, so a
   line with an invalid byte, a control character or a character outside ASCII is no entry, and no such text is
   printed.
 
@@ -70,9 +72,10 @@ result speaks for the record's commit at a checkout of that commit that no edit 
 **`--record`** (`P-RUN-RECORD`) runs every lane and the subject list's check and prints no stale digest line. It
 renders the entries before the first lane and again after the last, the second time from the project file's
 pins as they read then; the project file is read through the same reader as the lanes' files, so a name there
-that holds no regular file gives no pins. The lanes' scratch directory is removed behind the last lane, ahead of
-the second rendering. The run writes the rendering, whole, only where the two renderings are equal, the lanes are
-the table's own, in its order and known by their claim prefixes, with one `pass` each, and no file of the sets
+that holds no regular file gives no pins. After the last lane and before the second rendering, the runner attempts
+scratch cleanup. If removal fails, it reports the error and continues. The run writes the rendering, whole, only
+where the two renderings are equal, the lanes are the table's own, in its order and known by their claim prefixes,
+with one `pass` each, and no file of the sets
 reads `unreadable`: a pure function of the lanes, the verdicts and the two renderings. It then prints `formal:
 digests recorded`. Decision 10 names two conditions for the write, every lane's pass and equal renderings; this
 entry adds the third, that every file was read or is absent, since a record holds only bytes the runner read.
@@ -111,7 +114,7 @@ its lanes' verdicts: a Kani lane's pass comes from the prover's build in the tar
 `97-run-the-prover-in-the-checkout-that-built-the-runner.md`, whose freshness cargo judges by file times, so a
 subject whose bytes change while its file time stays older than that build's is judged by the earlier build.
 The record holds the bytes the runner hashed. A ticket that records after such a change (a copy that keeps file
-times, as `cp -p`, `rsync -a` or an archive does) runs its record in a target directory of its own. Two runs at
+times, as `cp -p`, `rsync -a` or an archive does) runs `--record` with a fresh, empty `CARGO_TARGET_DIR`. Two runs at
 once in one checkout, and a hand edit of the record that keeps it current, are observed by no check: review holds
 them.
 

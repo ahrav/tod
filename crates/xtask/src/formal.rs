@@ -72,8 +72,7 @@ pub fn main(args: &[String]) -> u8 {
         }
     };
     let project = project(root);
-    let pins = pins(&project);
-    let pins = &pins;
+    let pins = &pins(&project);
     if mode == Mode::Line {
         return line_check(&lanes[0], pins);
     }
@@ -84,7 +83,6 @@ pub fn main(args: &[String]) -> u8 {
             return 2;
         }
     };
-    // The closure owns the scratch directory, so `run` removes it behind the last lane, before the records.
     let (status, lines) = run(lanes, mode, root, pins, move |lane| {
         let (verdict, run) = match (&lane.tool, &scratch) {
             (Tool::Kani { .. }, _) => run_lane(lane, root, pins),
@@ -112,9 +110,6 @@ pub fn main(args: &[String]) -> u8 {
     status
 }
 
-/// `run` gives each lane to `lane`, drops `lane` behind the last, and returns the status and the records' lines.
-/// `pins` are the project file's as read at the start. Full and record modes render the entries before the first
-/// lane; full compares the record with them, and record renders again and writes where `write_cause` admits.
 pub fn run(
     lanes: &[Lane],
     mode: Mode,

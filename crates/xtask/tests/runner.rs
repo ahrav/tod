@@ -502,6 +502,7 @@ fn a_binary_built_in_another_checkout_is_refused_before_any_probe() {
         assert!(output.stdout.is_empty(), "{args:?}");
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(stand.calls().is_empty(), "{args:?}");
+        assert!(stand.quint_calls().is_empty(), "{args:?}");
     }
     assert_eq!(record_bytes(), record);
     let odd = "/else\"where\n\\x/crates/xtask";
@@ -1293,6 +1294,7 @@ fn a_command_line_out_of_form_is_refused_with_the_usage_line_before_any_probe() 
         assert!(output.stdout.is_empty(), "{args:?}");
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(stand.calls().is_empty(), "{args:?}");
+        assert!(stand.quint_calls().is_empty(), "{args:?}");
         assert_eq!(record_bytes(), record, "{args:?}");
     }
 }

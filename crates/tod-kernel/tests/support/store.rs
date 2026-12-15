@@ -1,13 +1,14 @@
 //! Two record stores over a worker's in-memory handle: the hooked store, which runs a case's hooks inside
-//! its calls and records each applied commit, and a wrapper that forwards every read and commit. `scan` panics
-//! on both, so a kernel verb that scans fails its case; a returned error would read as `Unavailable`.
+//! its calls and records each applied commit, and a wrapper that states a
+//! largest version, the handle's or a lower one. `scan` panics on both, so a kernel verb that scans fails its
+//! case; a returned error would read as `Unavailable`.
 
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{
-    CommitError, DueIndex, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary, RecordKind,
-    RecordStore, Transaction, Versioned,
+    CommitError, DueIndex, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary, Put,
+    RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::records::{CorrelationId, DeliveryId, EventId, Key, SourceId, TaskId, Timestamp};
 
@@ -25,6 +26,8 @@ pub struct Ran {
     pub repeated: usize,
     /// Applied commits handed to the commit record.
     pub recorded: usize,
+    /// The count includes calls to `Hooked::now` that return `Err`.
+    pub now: usize,
 }
 
 /// The function a hooked store calls with each transaction after that commit applied.
@@ -41,6 +44,8 @@ pub struct Hooked {
     after_get: Mutex<Vec<(Key, Hook)>>,
     get_fault: Mutex<Option<(Key, PortErrorKind)>>,
     gets: Mutex<Vec<Key>>,
+    page_reads: Mutex<Vec<(IndexEntry, usize)>>,
+    lookups: Mutex<Vec<DeliveryId>>,
     clock_reads: Mutex<usize>,
     commits: Mutex<Vec<Result<(), CommitError>>>,
     replies_before_loss: Mutex<Option<usize>>,
@@ -76,6 +81,8 @@ impl Hooked {
             after_get: Mutex::new(vec![]),
             get_fault: Mutex::new(None),
             gets: Mutex::new(vec![]),
+            page_reads: Mutex::new(vec![]),
+            lookups: Mutex::new(vec![]),
             clock_reads: Mutex::new(0),
             commits: Mutex::new(vec![]),
             replies_before_loss: Mutex::default(),
@@ -162,6 +169,17 @@ impl Hooked {
     /// The key of each read through this handle, in the order of the reads.
     pub fn gets(&self) -> Vec<Key> {
         locked(&self.gets).clone()
+    }
+
+    /// `page_reads` returns each `records_with` call's entry and limit in call order. The list includes a call
+    /// that a queued fault fails.
+    pub fn page_reads(&self) -> Vec<(IndexEntry, usize)> {
+        locked(&self.page_reads).clone()
+    }
+
+    /// `event_by_delivery` records each `DeliveryId` before `read_hook` can return an error.
+    pub fn lookups(&self) -> Vec<DeliveryId> {
+        locked(&self.lookups).clone()
     }
 
     /// `clock_reads` includes calls that return `PortError`.
@@ -258,6 +276,7 @@ impl RecordStore for Hooked {
     }
 
     fn now(&self) -> Result<Timestamp, PortError> {
+        locked(&self.ran).now += 1;
         *locked(&self.clock_reads) += 1;
         self.inner.now()
     }
@@ -288,6 +307,7 @@ impl RecordStore for Hooked {
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        locked(&self.lookups).push(delivery.clone());
         self.read_hook()?;
         self.read_done(self.inner.event_by_delivery(delivery))
     }
@@ -328,6 +348,7 @@ impl RecordStore for Hooked {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        locked(&self.page_reads).push((entry.clone(), limit.get()));
         self.read_hook()?;
         let fault = {
             let mut faults = locked(&self.entry_faults);
@@ -384,25 +405,45 @@ impl RecordStore for Hooked {
     }
 }
 
-/// A store over a worker's handle whose `scan` panics and which forwards every other method unchanged.
+/// A store over a worker's handle whose `scan` panics and which forwards every other read unchanged. It states
+/// `bound` as its largest version. Under a bound below the handle's, a commit that holds a put past the bound
+/// answers `Conflict` on that put's key and leaves the handle unreached; every other commit is forwarded. It
+/// logs the result of each commit attempt.
 pub struct NoScan {
     inner: InMemoryRecordStore,
+    bound: u64,
+    commits: Mutex<Vec<Result<(), CommitError>>>,
 }
 
 impl NoScan {
     pub fn over(records: InMemoryRecordStore) -> Arc<Self> {
-        Arc::new(Self { inner: records })
+        let bound = records.max_version();
+        Self::capped(records, bound)
+    }
+
+    /// The wrapper with `bound` as its largest version.
+    pub fn capped(records: InMemoryRecordStore, bound: u64) -> Arc<Self> {
+        Arc::new(Self {
+            inner: records,
+            bound,
+            commits: Mutex::new(vec![]),
+        })
     }
 
     /// The worker's handle the store forwards to.
     pub fn records(&self) -> &InMemoryRecordStore {
         &self.inner
     }
+
+    /// The result of each commit attempt through this store, forwarded or answered at the bound, in order.
+    pub fn commit_attempts(&self) -> Vec<Result<(), CommitError>> {
+        locked(&self.commits).clone()
+    }
 }
 
 impl RecordStore for NoScan {
     fn max_version(&self) -> u64 {
-        self.inner.max_version()
+        self.bound
     }
 
     fn now(&self) -> Result<Timestamp, PortError> {
@@ -464,6 +505,14 @@ impl RecordStore for NoScan {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-        self.inner.commit(transaction)
+        let past = |put: &&Put| put.expect().next().is_none_or(|next| next > self.bound);
+        let reply = match transaction.puts().iter().find(past) {
+            Some(put) if self.bound < self.inner.max_version() => {
+                Err(CommitError::Conflict(put.key()))
+            }
+            _ => self.inner.commit(transaction),
+        };
+        locked(&self.commits).push(reply.clone());
+        reply
     }
 }

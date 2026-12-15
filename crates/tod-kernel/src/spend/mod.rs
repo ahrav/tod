@@ -1,0 +1,189 @@
+//! `reserve_spend` holds an amount against a scope's cap for a request in flight, and `settle_spend` replaces
+//! that hold by the request's charge.
+
+use tod_core::ports::record_store::{Expect, Record, Transaction};
+use tod_core::records::{
+    Admit, Alert, CompartmentId, CorrelationId, Cost, Hold, Key, Note, Scope, ScopeId, Settle,
+    Spend, Task, TaskState,
+};
+use tod_core::verbs::Lease;
+
+use crate::gate::is_canonical_store;
+use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
+
+const DENIED: KernelError = KernelError::Denied(DenialKind::Budget);
+
+impl Kernel {
+    /// An admitted hold commits under the lease's fence and a check of the scope row at the version the plan
+    /// read, so a lowered cap or a stale lease refuses the commit. The first over-cap denial for a scope
+    /// version records the budget alert's note.
+    ///
+    /// # Errors
+    ///
+    /// `reserve_spend` returns `TaskCancelled` ahead of the lease's errors, and `IllegalTransition` for a task
+    /// that is not `Running`. It returns `Unavailable` for a scope row that fails `Scope::is_well_formed`,
+    /// `IllegalTransition` if a hold already uses `correlation`, and `Denied(Budget)` above the cap. An
+    /// over-cap request returns `OutOfRange` if `alert.note(...)` returns `None`, propagates errors from the
+    /// note lookup, and maps a blob put error through `unavailable`.
+    ///
+    /// A fitting reservation returns `OutOfRange` if its put and settlements would exceed the store's version ceiling.
+    /// A compartment mismatch between an existing spend row and its scope returns `Unavailable`.
+    pub fn reserve_spend(
+        &self,
+        lease: &Lease,
+        correlation: CorrelationId,
+        amount: Cost,
+    ) -> Result<(), KernelError> {
+        self.reserve_placed(lease, correlation, amount, None)
+            .map(|_| ())
+    }
+
+    /// `reserve_spend`, with each plan's first read of the task also checked against `quoted`, the scope and
+    /// the compartment the caller quoted from: a task found elsewhere is `Contended` before any write. It
+    /// returns the scope whose spend row took the hold.
+    pub(crate) fn reserve_placed(
+        &self,
+        lease: &Lease,
+        correlation: CorrelationId,
+        amount: Cost,
+        quoted: Option<(ScopeId, CompartmentId)>,
+    ) -> Result<ScopeId, KernelError> {
+        self.attempt(|| {
+            let task_key = Key::Task(lease.task);
+            let held = self.fetch::<Task>(task_key.clone())?;
+            let (vt, compartment) = (held.1, held.0.compartment);
+            let scope_id = self.reservation_scope(lease, held)?;
+            if quoted.is_some_and(|quoted| quoted != (scope_id, compartment)) {
+                return Err(KernelError::Contended);
+            }
+            let scope_key = Key::Scope(scope_id);
+            let (scope, vs) = self.fetch::<Scope>(scope_key.clone())?;
+            let placed = match scope_id {
+                ScopeId::STORE => is_canonical_store(&scope),
+                _ => scope.is_well_formed(),
+            };
+            if !placed {
+                return Err(KernelError::Unavailable);
+            }
+            let stored = self.load::<Spend>(&Key::Spend(scope_id))?;
+            let now = self.now()?;
+            let refuse = |reason| {
+                let read = [(task_key.clone(), Some(vt)), (scope_key.clone(), Some(vs))];
+                if self.unchanged(&read)? {
+                    Err(reason)
+                } else {
+                    Ok(Plan::Retry)
+                }
+            };
+            let (row, expect) = match stored {
+                Some((row, _)) if row.compartment != scope.compartment => {
+                    return refuse(KernelError::Unavailable);
+                }
+                Some((row, version)) => (row, Expect::Version(version)),
+                None => (Spend::new(scope_id, scope.compartment, now), Expect::Absent),
+            };
+            let fenced = Transaction::new()
+                .fence(lease.task, lease.token)
+                .check(scope_key.clone(), Expect::Version(vs));
+            // A task version change can leave the lease valid. The reservation may proceed if
+            // the lease still passes fencing and the task is running in the original scope.
+            let still_eligible = || -> Result<bool, KernelError> {
+                let current = self.fetch::<Task>(task_key.clone())?;
+                Ok(current.1 == vt || self.reservation_scope(lease, current)? == scope_id)
+            };
+            let refusal = match row.admit(scope.budget.cap(), Hold::new(correlation, amount, now)) {
+                Admit::Held => KernelError::IllegalTransition,
+                Admit::Admitted(grown) => {
+                    // The put takes one store version of the row, and each hold's settle takes one more.
+                    let holds = u64::try_from(grown.holds.len()).ok();
+                    let last = expect
+                        .next()
+                        .zip(holds)
+                        .and_then(|(put, n)| put.checked_add(n));
+                    if last.is_some_and(|v| v <= self.ports.record_store.max_version()) {
+                        if !still_eligible()? {
+                            return Ok(Plan::Retry);
+                        }
+                        let put = fenced.put(Record::Spend(grown), expect);
+                        return Ok(Plan::Commit(put, Ok(scope_id)));
+                    }
+                    KernelError::OutOfRange
+                }
+                Admit::OverCap => {
+                    let alert = Alert::Budget {
+                        scope: scope.id,
+                        onset: scope.created_at,
+                        version: vs,
+                    };
+                    match alert.note(scope.scope, scope.compartment, now) {
+                        None => KernelError::OutOfRange,
+                        Some(note) if self.load::<Note>(&Key::Note(note.id))?.is_some() => DENIED,
+                        Some(note) => {
+                            if !still_eligible()? {
+                                return Ok(Plan::Retry);
+                            }
+                            let text = alert.text().as_bytes();
+                            match self.ports.blob_store.put(scope.compartment, text) {
+                                Err(error) => unavailable(error),
+                                Ok(_) => {
+                                    let put = fenced.put(Record::Note(note), Expect::Absent);
+                                    return Ok(Plan::Commit(put, Err(DENIED)));
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            refuse(refusal)
+        })?
+    }
+
+    fn reservation_scope(&self, lease: &Lease, held: (Task, u64)) -> Result<ScopeId, KernelError> {
+        if held.0.state == TaskState::Cancelled {
+            return Err(KernelError::TaskCancelled);
+        }
+        let (task, _) = self.fenced(lease, held)?;
+        if task.state != TaskState::Running {
+            return Err(KernelError::IllegalTransition);
+        }
+        Ok(task.scope)
+    }
+
+    /// If the spend row is missing, or `Spend::settle` finds no hold under `correlation`, `settle_spend` returns
+    /// `Ok(())` and skips the commit.
+    ///
+    /// # Errors
+    ///
+    /// `settle_spend` returns `OutOfRange` when `Spend::settle` reports overflow.
+    pub fn settle_spend(
+        &self,
+        scope: ScopeId,
+        correlation: CorrelationId,
+        charge: Cost,
+    ) -> Result<(), KernelError> {
+        self.settle_applied(scope, correlation, charge).map(|_| ())
+    }
+
+    /// `settle_applied` returns `Ok(true)` when the spend update commits and `Ok(false)` when the spend row or
+    /// matching hold is missing.
+    pub(crate) fn settle_applied(
+        &self,
+        scope: ScopeId,
+        correlation: CorrelationId,
+        charge: Cost,
+    ) -> Result<bool, KernelError> {
+        self.attempt(|| {
+            let Some((row, version)) = self.load::<Spend>(&Key::Spend(scope))? else {
+                return Ok(Plan::Done(false));
+            };
+            match row.settle(correlation, charge) {
+                Settle::NoHold => Ok(Plan::Done(false)),
+                Settle::Overflow => Err(KernelError::OutOfRange),
+                Settle::Settled(next) => {
+                    let put = Transaction::new().put(Record::Spend(next), Expect::Version(version));
+                    Ok(Plan::Commit(put, true))
+                }
+            }
+        })
+    }
+}
