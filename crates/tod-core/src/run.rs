@@ -21,8 +21,8 @@ use crate::verbs::{EffectRequest, Question, Step, ToolRequest, WaitRequest, Wake
 /// Increase `RECORD_REPLY_ENVELOPE_LEN` to six if the `RunReply::Record` variant number reaches 128.
 pub const RECORD_REPLY_ENVELOPE_LEN: usize = 5;
 
-/// `MAX_FRAME_BODY_LEN` limits the byte length of one complete `postcard`-encoded value. Every record the
-/// store admits fits in one frame as a `RunReply::Record`.
+/// `MAX_FRAME_BODY_LEN` limits the byte length of one complete `postcard`-encoded value. A record whose body
+/// holds at most `records::MAX_BODY_LEN` bytes fits in one frame as a `RunReply::Record`.
 pub const MAX_FRAME_BODY_LEN: usize = records::MAX_BODY_LEN + RECORD_REPLY_ENVELOPE_LEN;
 
 /// `MAX_RESULT_STORED_LEN` bounds the stored bytes of one job read, so its `RunReply::JobLog` fits one frame. A
