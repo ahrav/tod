@@ -567,10 +567,12 @@ pub(super) mod fixture {
 
 #[cfg(test)]
 mod tests {
-    use super::fixture::{Fixture, MAIL, at, correlation, destination, operation_id, source};
+    use super::fixture::{
+        Fixture, MAIL, at, correlation, destination, operation_id, source, trace_id,
+    };
     use super::{DestinationLog, RecordDiff, Snapshot, SourceLog};
     use crate::ports::record_store::Versioned;
-    use crate::records::{DeliveryKey, Key, WaitState};
+    use crate::records::{Cause, DeliveryKey, Key, WaitState};
 
     fn key(text: &str) -> DeliveryKey {
         DeliveryKey::new(text).expect("a short key")
@@ -610,6 +612,28 @@ mod tests {
         assert_eq!(later.sources(), snapshot.sources());
         assert_eq!(later.destinations(), snapshot.destinations());
         assert_eq!(later.stamped(at(10)), snapshot);
+    }
+
+    #[test]
+    fn the_read_of_trace_entries_yields_each_stored_entry_in_key_order() {
+        let mut fixture = Fixture::new(10);
+        fixture.cursor("alpha", 1, None, None);
+        for n in 1..=3 {
+            fixture.wait(n, 1, 50, WaitState::Open);
+        }
+        assert_eq!(fixture.snapshot().trace_entries().count(), 0);
+        for n in [3, 1, 2] {
+            fixture.entry(n, Cause::Legacy, vec![Key::Wait(correlation(n))]);
+        }
+        let snapshot = fixture.snapshot();
+        let read: Vec<_> = snapshot.trace_entries().collect();
+        let ids: Vec<_> = read.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, [trace_id(1), trace_id(2), trace_id(3)]);
+        for (n, entry) in (1..).zip(read) {
+            assert_eq!(entry.inputs, [Key::Wait(correlation(n))], "entry {n}");
+            assert_eq!(snapshot.trace_entry(entry.id), Some(entry), "entry {n}");
+        }
+        assert_eq!(snapshot.trace_entry(trace_id(4)), None);
     }
 
     #[test]
