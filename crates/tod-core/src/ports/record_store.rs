@@ -6853,7 +6853,7 @@ mod tests {
         PutComparesLow32Bits,
         CheckComparesLow32Bits,
         ScanInCommitOrder(RecordKind),
-        CheckPassesTheVersionBefore,
+        CheckPassesTheVersionBefore(RecordKind),
         KeepsADeadlineOfMax,
         KeepsADeadlineOfZero,
         SettledHeldAsADouble,
@@ -7485,14 +7485,14 @@ mod tests {
                 }
                 Fault::PutComparesLow32Bits
                 | Fault::CheckComparesLow32Bits
-                | Fault::CheckPassesTheVersionBefore => {
+                | Fault::CheckPassesTheVersionBefore(_) => {
                     let passing = |key: &Key, expect: Expect| {
                         let (Expect::Version(asked), Some(row)) = (expect, held(key)) else {
                             return expect;
                         };
                         let version = row.version();
-                        let passes = if self.fault == Fault::CheckPassesTheVersionBefore {
-                            version > 2 && version - 1 == asked
+                        let passes = if let Fault::CheckPassesTheVersionBefore(kind) = self.fault {
+                            row.record().kind() == kind && version > 2 && version - 1 == asked
                         } else {
                             (asked ^ version) << 32 == 0
                         };
@@ -8801,8 +8801,14 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "Version(2) conflicts on a Connection in any state")]
-    fn the_first_suite_catches_a_check_that_passes_the_version_before() {
-        run_first_faulty(Fault::CheckPassesTheVersionBefore);
+    fn the_first_suite_catches_a_check_that_passes_the_version_before_on_a_connection() {
+        run_first_faulty(Fault::CheckPassesTheVersionBefore(RecordKind::Connection));
+    }
+
+    #[test]
+    #[should_panic(expected = "Version(2) conflicts on a Claim in any state")]
+    fn the_first_suite_catches_a_check_that_passes_the_version_before_on_a_claim() {
+        run_first_faulty(Fault::CheckPassesTheVersionBefore(RecordKind::Claim));
     }
 
     #[test]
