@@ -1,0 +1,177 @@
+# A chunk's new payloads are stored by one batch put
+Area: Local blob store
+
+The blob store port gains `put_batch(compartment, payloads) -> Result<Vec<ContentHash>, PortError>`, for one
+compartment, with a default body. The port's sentence is the one ruled under `ask:c24-batch-put`, and no other:
+on `Ok` every payload of the batch is stored as `put` stores it, the hashes stand in input order, and the
+compartment keeps one blob a hash; an `Err` leaves open which of the payloads were stored, as a failed run of
+puts does. The sentence of `put` keeps its words. The kind of a batch's `Err` is that of the step that failed:
+under the default body, the kind of the `put` that failed, returned unchanged, with the payloads ahead of it
+stored (Q22 of issue 213). A repeat of the batch is safe, since a payload that a failed call stored is a repeat
+and keeps one blob.
+
+The default body calls `put` once a payload in input order, stops at the first `Err` and returns it, and
+answers `Ok` with no hash for an empty batch. A default body keeps the port's other 18 `impl BlobStore` blocks
+as they stand: the judged hand-over cases reach the blob store through a wrapper of their own, and the kernel's
+cases that count blob calls through doubles, and a required method would break each of them. Its cost: a store
+behind a wrapper that has no override, or an adapter with no override, stays at one sync a payload with every
+test green. The file adapter, `FsBlobStore`, alone overrides the method.
+
+## The file adapter's batch
+
+Its own sentence, which the crate's documentation states and the port does not: of a batch's payloads that are
+new at the write lock, all are stored or none, and no earlier blob changes. The sentence is scoped as `put`'s
+"whole or absent", to a failed step and a killed process; the default body cannot keep it, so it is no sentence
+of the port. In order:
+
+- An empty batch answers `Ok` with no hash and makes no engine or filesystem call, on a quarantined handle too.
+- A quarantined handle answers `Unavailable` for every batch that holds a payload, before any engine or
+  filesystem call.
+- The compartment's file is opened or built, and the handle's first-use syncs run, through the path `put` uses;
+  a batch of payloads that the file all holds answers only behind them.
+- Each payload is probed outside a transaction. The probe is advice: where the file holds every payload, the
+  batch takes no write lock, commits nothing and answers the hashes.
+- Otherwise the batch is one `BEGIN IMMEDIATE` transaction at the handle's sync level: for each payload that the
+  first probe did not find stored, in input order, the upsert and a second probe of the written row, then one
+  `COMMIT`. No statement sets a sync level. Two equal payloads in one batch are one row and two equal hashes.
+- Each failure takes `put`'s class, quarantine and fault: a payload over the length limit answers `Refused` and
+  leaves the handle usable, at the probe's bind or at the row's write; a busy probe or `BEGIN` answers
+  `Unavailable` and leaves it usable; an engine error of a step, the page cap among them, answers `Unavailable`
+  and quarantines; an error from `COMMIT`, or a `COMMIT` that leaves its transaction open, answers
+  `OutcomeUnknown` and quarantines. After a failed step the adapter rolls back and reads the connection's
+  autocommit state, as `put` does, so no row of a failed batch is stored by a later commit.
+
+`put` and the batch share one write path over a list of rows, `put` with a list of one, so `put`'s existing
+cases judge the batch's statements for a busy lock, the page cap and a failed sync. Every case of `put` passed
+unedited on the shared path before the batch's own cases ran.
+
+The batch's durable point under the full mode is the engine's one sync of the log at the commit, ahead of the
+batch's `Ok`; beside it stand, as for a put, the header's sync of a log that restarts and the syncs of a
+checkpoint the commit triggers. A batch larger than the connection's page cache writes frames into the log ahead
+of its commit; they carry no commit mark, and the one sync covers them.
+
+What each answer leaves stored. At the port (PB-2 of issue 213's catalog): after `Ok`, every payload of the
+batch; after an `Err`, any subset of the batch, each payload whole or absent. At the adapter (PB-4): after
+`Refused`, `Unavailable`, or a kill ahead of the commit's frames, none of the batch's new payloads; after a kill
+behind them, all of them; after `OutcomeUnknown`, all or none.
+
+## The kernel's call
+
+Each run of the chunk's step, `take_chunk` in `crates/tod-kernel/src/intake/mod.rs`, builds one plan and
+collects that plan's pending payloads, those with no stored event, in arrival order. Where the list is empty it
+makes no blob call. Otherwise it makes one `put_batch` call with the cursor's compartment and no single `put`;
+a plan narrowed behind a refused arrival runs the step again and so calls the batch again with the prefix.
+Every `Err` fails the chunk with `Unavailable`, stores no failure, commits nothing and leaves the deliveries in
+the source. An `Ok` with another count of hashes than pending payloads fails the chunk the same way, ahead of
+every mint, the reading of the events' date and the commit; hash `i` goes to pending arrival `i`. Behind the
+batch's `Ok` the step mints the ids, reads the events' date, judges and builds the commit as before, and the
+acknowledgement follows the commit. The one reading of the store's time ahead of the lookups stays where it was.
+The chunk's step is the port's only caller of the method, and its bound of 30 deliveries a chunk bounds a batch
+at 30 payloads.
+
+Callers see three changes. Inside a chunk every payload is put ahead of every event id's mint, so a failed batch
+draws no event id where a failed put had drawn some. A store that answers another count of hashes than payloads
+fails the chunk with `Unavailable`. Over the file adapter a chunk's new payloads are one transaction: after a
+kill a whole batch can stand unreferenced where one payload could, and the open log grows to its largest batch.
+
+## The landed sentences it replaces and the ones read with it
+
+Two landed sentences are replaced; each replaced entry keeps its bytes.
+
+- In "A payload is a row of its compartment's file" (`38-a-payload-is-a-row-of-its-compartment-s-file.md`),
+  "no put of several payloads" no longer holds: the file adapter keeps a put of several payloads, the batch
+  above.
+- In "Two durability modes" (`38-two-durability-modes.md`), "one log sync for each new payload" becomes one log
+  sync for each commit, a put's or a batch's, beside the header syncs of a log restart and the syncs of each
+  checkpoint.
+
+These landed sentences are read with the batch and keep their words:
+
+- The sentences of "A refused arrival is a stored failure and its prefix is taken"
+  (`173-a-refused-arrival-is-a-stored-failure-and-its-prefix-is-take.md`) that name a chunk's payload puts are
+  each read with "the chunk's batch".
+- The sentences of ticket 38's entries on the order for callers (`38-the-order-for-callers.md`), on the
+  quarantine (`38-the-quarantine-and-its-results.md`), on a repeat
+  (`38-a-repeat-is-found-by-comparing-bytes-in-the-engine.md`) and on a handle's first put into a compartment
+  (`38-two-durability-modes.md`), and those of
+  `160-the-blob-store-keeps-the-root-s-handle-and-compares-it-with.md` on a compartment's first put on a
+  handle, each hold for a batch that holds a payload, taken as a whole; an empty batch stands outside the
+  quarantine's sentence.
+- The rule after a failed sync inside `COMMIT` (`38-after-a-failed-sync-inside-commit.md`) takes the batch as
+  its unit: no live handle sees the batch's transaction, and a later recovery of the file may apply all of it.
+- The error kinds' "the call took no effect" (`crates/tod-core/src/port_error.rs`), for a batch, speaks of the
+  step that failed (Q22); a clause in the kinds' own text waits for a recorded ruling.
+
+Read with these: the open log grows to the frames of its largest batch and keeps that length until the
+compartment's last connection closes. The engine's automatic checkpoint behind a batch's commit copies the whole
+batch inside the call, its result unobserved as before. The handle's lock and the file's write lock are held
+through the batch. After a kill a whole batch can stand unreferenced, which the published specification of
+issue 53 admits for one payload ("a payload may stand unreferenced after a put").
+
+## The limits of its evidence
+
+A kill case reads the files back on the same running kernel, whose page cache keeps every write the killed
+process made, so it cannot tell a synced commit from an unsynced one. The sync of each commit is shown by the
+trace below, by the read-back of the store's sync level behind a batch, and by the review of the changed lines.
+A trace shows which sync calls were made, on which file and in which order, for the workload the bench runs; it
+does not show that the storage made the bytes durable. No check observes: a power loss; a missing sync; a kill
+inside the engine's commit, a checkpoint or the build of a file; a put that fails under the default body;
+another writer between a batch's probe and its write lock; a busy lock, the page cap and a failed sync met by a
+batch of several rows, a batch of stored payloads on a quarantined handle, and that a first batch of stored
+payloads in the mode with no sync makes no sync of the log, all of which `put`'s cases hold only while the
+write path is shared; a plan narrowed behind a refused arrival; that an empty batch makes no call on a sound
+handle; that a wiring hands the kernel a store whose batch reaches the override, which the trace's 88 payload
+commits show for the bench's wiring alone.
+
+## The span's syncs at the base and at the head
+
+A system-call trace of one run of the burst bench, from the binary that `cargo bench -p tod --bench
+burst_intake --no-run` names, built with cargo started at the root of the commit's tree and `LIBSQLITE3_FLAGS`
+unset, at the base `9479c911` and at the head of this change. The span starts behind the sync of the commit that
+stores the cursors and ends ahead of the stores' close, as issue 213 defines it; a commit is a sync of a log
+directly behind a write of frames to that log. Every sync of the bench's process is an `fsync` call at both ends.
+
+| In the span, each an `fsync` call | Base | Head |
+|---|---|---|
+| Blob logs of the four compartment files: payload commits | 1,920 | 88 |
+| Blob logs: first use, log restarts and checkpoints | 16 | 8 |
+| Blob compartment files: checkpoints | 4 | 0 |
+| The four files being built: the file, its journal, its log's layout commit, its log's other syncs | 12, 8, 4, 8 | 12, 8, 4, 8 |
+| The blob store's root directory | 16 | 16 |
+| Record store: log commits; other log syncs; file syncs | 96; 6; 3 | 96; 6; 3 |
+| Spool: acknowledgements; other log syncs; file syncs | 88; 2; 1 | 88; 2; 1 |
+| Sum of sync calls | 2,184 | 340 |
+| Syncs of blob logs that grow their file; that overwrite; with no write | 1,101; 835; 12 | 100; 0; 8 |
+| Syncs of the record log that grow their file, of all its syncs | 34 of 102 | 34 of 102 |
+
+At the head each chunk with a new payload takes one payload commit, its record commit follows it, and the
+acknowledgement's sync follows the record commit: no record sync stands ahead of its chunk's payload sync and no
+acknowledgement's sync ahead of its chunk's record sync. The 1,832 payload commits that leave, and the 12 syncs
+of the blob files' checkpoints that leave the span with them (4 of the files and 8 of their logs), are term
+B1's part under the ruling `ask:c24-batch-put`. Every other row reads the same at both ends. No line of this
+change syncs or sets a sync level: the batch's one sync is the engine's sync of the log at the `COMMIT` of the
+shared write path, a line that `put` already ran, and the first-use syncs keep their lines. The base's figures
+equal those that issue 213 read at `140dd3a`, the commit of the burst pair's derived limit's byte counts; the
+base holds the landings of tickets 190 and 206, which lengthen every stored event (206 by 7 bytes), so the byte
+counts of the derived limit are those of `140dd3a`.
+
+## The burst pair's readings and the terms that remain
+
+The derived limits are those of "The burst pair's derived limit is 18 synced commits": 240,484 events/s for
+`burst_intake` and 0.008 s for `oldest_pending_age`, with the byte counts of `140dd3a`. READINGS
+
+The burst pair reads `owed`. Behind this change the span holds 272 synced commits, where the stair behind the
+acknowledgement's ticket is 184 and the derived limit counts 18. The terms that remain, each with the rung of
+issue 213's ladder that shows it:
+
+| Term | Rung | Size | What it waits on |
+|---|---|---|---|
+| B2. A sync that grows a log file | 3 | at the head 100 of the 108 syncs of the blob logs grow their file, each one that follows a write, and 34 of the record log's 102; 1.841 ms against 0.364 ms for a sync that overwrites | a blob log at its length ahead of a compartment's first new payload, whose condition in issue 213 (growing syncs of the blob logs at 2 percent of the span or more behind this change) the head's 100 of 340 meet; the record log at its length from `create`, in the burst's follow-up |
+| B3. More than one block a commit | 4 | a put writes 3.79 log frames and waits 0.93 ms where one 4 KiB write takes 0.355 ms; a chunk's record commit writes 41.6 frames | fewer pages a commit, in the burst's follow-up |
+| B4. The acknowledgement's sync | 5 | 88 synced commits; the spool alone takes 0.207 s | ruling 5, given with seven conditions; its ticket follows this one |
+| B5. One synced record commit a chunk | 6 | 96 where 9 are necessary; the record store alone takes 0.321 s | the stair of 18, ruling 8, not given |
+| B6. Checkpoints and first-use syncs inside the span | 4, 5 | 68 of the head's 340 syncs, where the base read 80 of 2,184 | ruling 7 |
+| B7. The processor's share | 5, 6 | 0.161 s, 20 times the limit's 7.98 ms | the engine's and the adapters' work a row, in the burst's follow-up |
+| B8. One durable write at a time runs under the provisioned rate | 2, 3 | a factor of 1.035 | `infeasible`: no rung does better at depth 1 |
+
+Every term but B8 reads `owed`, so the pair keeps its word.
