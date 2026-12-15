@@ -173,6 +173,16 @@ impl Fixture {
             (2..self.slices.len()).contains(&admits),
             "the cap admits two calls or more and fewer than the slices"
         );
+        let quotes = self
+            .slices
+            .iter()
+            .map(|slice| self.quote(slice).billionths());
+        let smallest = quotes.clone().min().expect("a slice");
+        let calls: u64 = quotes.take(self.admitted).sum();
+        assert!(
+            self.cap.billionths() - calls < smallest,
+            "what the cap leaves after the admitted calls is below the smallest call's quote"
+        );
         let first = self.needed_in(&self.slices[..1]).len();
         let reached = self.needed_in(&self.slices[..self.admitted]).len();
         assert!(first >= 1, "the first slice holds a needed item");
@@ -684,6 +694,45 @@ mod acceptance {
                 fault,
                 ModelFault::TooLong,
                 "a prompt one byte past the limit is too long"
+            );
+            let first_slice = &fixture.slices[0];
+            let lines = [vec![0], fixture.flags(first_slice)].concat();
+            let shapes: [&[u64]; 3] = [
+                &[],
+                &[INSTRUCTION.len() as u64, 0],
+                &[first.len() as u64 + 1],
+            ];
+            for (draw, offsets) in (4..).zip(shapes) {
+                let unshaped = ModelRequest {
+                    breakpoints: offsets,
+                    ..fitting
+                };
+                let id = CorrelationId::mint(AT, draw).unwrap();
+                let answer = model.call(id, &unshaped).expect("a fitting call answers");
+                assert_eq!(
+                    answer.output,
+                    lines[..first_slice.len()],
+                    "offsets out of shape leave the whole prompt as data, cut at the output limit"
+                );
+                assert_eq!(
+                    answer.cost,
+                    fixture.quote(first_slice),
+                    "an answer cut at the output limit costs its quote"
+                );
+            }
+            let mut reader = Reader {
+                plan: fixture.slices.clone().into_iter(),
+                asked: 0..0,
+                found: Arc::default(),
+            };
+            assert!(
+                matches!(reader.next(None), PeerMove::Ask(_)),
+                "the run asks its first slice"
+            );
+            let denied = RunReply::Refused(RunRefusal::Denied);
+            assert!(
+                matches!(reader.next(Some(&denied)), PeerMove::Exit),
+                "the run exits at a refusal with slices left in its plan"
             );
 
             let slices = &fixture.slices;
