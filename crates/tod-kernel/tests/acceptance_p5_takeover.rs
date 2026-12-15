@@ -3840,9 +3840,10 @@ mod acceptance {
 
             let plants = [
                 None,
-                Some((false, WaitState::Cancelled)),
-                Some((false, WaitState::Open)),
-                Some((true, WaitState::Cancelled)),
+                Some((false, Some(WaitState::Cancelled))),
+                Some((false, Some(WaitState::Open))),
+                Some((true, Some(WaitState::Cancelled))),
+                Some((true, None)),
             ];
             for change in plants {
                 let mut world = World::new();
@@ -3859,22 +3860,30 @@ mod acceptance {
                 let mut hand = world.plain(64);
                 hand.play_with(reader(vec![]));
                 let fired = Arc::new(AtomicBool::new(false));
+                let wait = world.rig.wait(job);
+                let note = call_note_id(CallKind::Tool, job, wait.created_at);
+                let note = Key::Note(note.expect("a tool note's id"));
+                let stood = [Key::Wait(job), note.clone()].map(|key| world.rig.row(&key));
                 if let Some((behind_the_context, state)) = change {
-                    let mut wait = world.rig.wait(job);
-                    let note = call_note_id(CallKind::Tool, job, wait.created_at);
-                    let note = Key::Note(note.expect("a tool note's id"));
-                    wait.state = state;
-                    if state == WaitState::Open {
-                        wait.task = beside;
-                    }
-                    let (write, flag) = (peer_put(&world.rig, Record::Wait(wait)), fired.clone());
+                    let put = match state {
+                        Some(state) => {
+                            let mut wait = wait;
+                            wait.state = state;
+                            if state == WaitState::Open {
+                                wait.task = beside;
+                            }
+                            Record::Wait(wait)
+                        }
+                        None => stood[1].record().clone(),
+                    };
+                    let (write, flag) = (peer_put(&world.rig, put), fired.clone());
                     let write = move || {
                         write();
                         flag.store(true, Ordering::SeqCst);
                     };
                     if behind_the_context {
                         let (store, again) = (Arc::downgrade(&hand.store), note.clone());
-                        hand.store.after_get(note, move || {
+                        hand.store.after_get(note.clone(), move || {
                             store.upgrade().unwrap().after_get(again, write);
                         });
                     } else {
@@ -3890,9 +3899,19 @@ mod acceptance {
                 assert_eq!(
                     fired.load(Ordering::SeqCst),
                     change.is_some(),
-                    "{change:?}: the wait's write ran inside that probe, or inside the checkpoint's \
-                     read of the job's note, behind its read of the wait"
+                    "{change:?}: the write of the wait, or of the note where the plant names no state, \
+                     ran inside that probe, or inside the checkpoint's read of the job's note, behind \
+                     its read of the wait"
                 );
+                if change == Some((true, None)) {
+                    let rows = [Key::Wait(job), note].map(|key| world.rig.row(&key));
+                    let raised = Versioned::new(stood[1].record().clone(), stood[1].version() + 1);
+                    assert_eq!(
+                        rows,
+                        [stood[0].clone(), raised],
+                        "the wait stands at its version, and the tool note with its body one version on"
+                    );
+                }
                 let want: Vec<String> = match change {
                     None => vec![format!("job {job} Live")],
                     Some(_) => vec![],
@@ -3902,7 +3921,8 @@ mod acceptance {
                     want,
                     "{change:?}: the run's checkpoint holds the probe of a wait the task holds open \
                      and that stands with its note, and of no wait that was settled or moved to \
-                     another task inside the probe or behind the checkpoint's read of it"
+                     another task inside the probe or behind the checkpoint's read of it, and of no \
+                     wait whose note was put again behind the checkpoint's read of that note"
                 );
             }
         }
