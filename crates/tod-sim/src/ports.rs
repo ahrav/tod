@@ -191,6 +191,8 @@ pub struct Call {
     pub operations: Vec<OperationPut>,
     pub waits: Vec<WaitPut>,
     pub completions: Vec<Completion>,
+    /// `handled` records correlation IDs from `Handled` events the commit puts, regardless of task association.
+    pub handled: Vec<CorrelationId>,
 }
 
 impl Call {
@@ -236,6 +238,7 @@ impl Call {
                     expect,
                 }),
                 Record::Event(held) if held.status == EventStatus::Handled => {
+                    call.handled.extend(held.correlation_id);
                     let completion = |(wait, task)| Completion {
                         event: held.id,
                         wait,
@@ -270,6 +273,7 @@ impl Call {
             operations: Vec::new(),
             waits: Vec::new(),
             completions: Vec::new(),
+            handled: Vec::new(),
         }
     }
 }
@@ -971,6 +975,7 @@ mod tests {
             operations: Vec::new(),
             waits: Vec::new(),
             completions: Vec::new(),
+            handled: Vec::new(),
         }
     }
 

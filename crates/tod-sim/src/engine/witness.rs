@@ -6,10 +6,12 @@
 //! the oracle on and off alike, and keeps the counts. The engine counts the fault words and row 11 from its
 //! grants and marks.
 
-use tod_core::ports::record_store::{CommitError, Record, RecordKind, RecordStore, Versioned};
+use tod_core::ports::record_store::{
+    CommitError, IndexEntry, PageLimit, Record, RecordKind, RecordStore, Versioned,
+};
 use tod_core::records::{
-    DestinationId, EventStatus, FencingToken, Key, OperationState, SourceId, Task, TaskId,
-    TaskState, Timestamp, WaitState, WorkerId,
+    CorrelationId, DestinationId, EventStatus, FencingToken, Key, OperationState, SourceId, Task,
+    TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::Lease;
 
@@ -42,11 +44,33 @@ pub const ACK_AGAIN: &str = "fault.ack_again";
 
 pub(crate) type Stored<'a> = &'a dyn Fn(&Key) -> Option<Versioned>;
 
+/// `pending_completion` tests whether the store holds a matching completion for `wait`: the wait is absent,
+/// and a `Pending` event with correlation ID `wait` matches the lease's task row's compartment whenever that
+/// row exists. The event is unbound or bound to the lease's task.
+pub(crate) fn pending_completion(world: &World, wait: CorrelationId, lease: &Lease) -> bool {
+    if world.stored(&Key::Wait(wait)).is_some() {
+        return false;
+    }
+    let home = world.task(lease.task).map(|task| task.compartment);
+    let entry = IndexEntry::PendingCorrelation(wait);
+    let store = world.host().record_store();
+    let rows = store.records_with(&entry, None, PageLimit::MAX);
+    let rows = rows.expect("the in-memory store answers every read");
+    rows.iter().any(|row| match row.record() {
+        Record::Event(event) => {
+            home.is_none_or(|home| event.compartment == home)
+                && event.task.is_none_or(|task| task == lease.task)
+        }
+        _ => false,
+    })
+}
+
 pub(crate) fn defines(
     verb: &Verb,
     lease: &Lease,
     call: &Call,
     stored: Stored<'_>,
+    completion_pending: bool,
 ) -> Option<FencedVerb> {
     use OperationState::{Dispatched, Intended};
     if call.method != Method::Commit {
@@ -61,7 +85,11 @@ pub(crate) fn defines(
         let row = stored(&Key::Operation(put.id));
         let expected = put.expect.holds(row.as_ref().map(Versioned::version));
         let held = match row.as_ref().map(Versioned::record) {
-            Some(Record::Operation(held)) if held.compartment != home => return None,
+            Some(Record::Operation(held))
+                if held.compartment != home || held.destination != put.destination =>
+            {
+                return None;
+            }
             Some(Record::Operation(held)) => Some((held.state, held.task)),
             _ => None,
         };
@@ -86,7 +114,7 @@ pub(crate) fn defines(
             };
             let creates = |put: &WaitPut| {
                 let state = match put.state {
-                    WaitState::Open => true,
+                    WaitState::Open => !completion_pending && !call.handled.contains(id),
                     WaitState::Completed => call.completions.iter().any(consumes),
                     WaitState::TimedOut | WaitState::Cancelled => false,
                 };
