@@ -428,15 +428,15 @@ impl Kernel {
         self.attempt(|| {
             let (mut operation, version) = self.fetch::<Operation>(Key::Operation(id))?;
             let own = admitted == Some(version);
+            let left_open = operation.state == Dispatched && !own;
             let (state, reply) = match (asked, operation.state) {
-                (Confirmed, Dispatched | Unknown) => (Confirmed, Reply::Receipt),
+                (Confirmed, Dispatched | Unknown) => (Confirmed, Reply::Receipt { left_open }),
                 (Failed, Dispatched) if own => (Failed, Reply::Refused),
                 (Failed, Dispatched) => (Unknown, Reply::RefusedNotFinal),
-                (Unknown, Dispatched) => (Unknown, Reply::NoValidAnswer),
+                (Unknown, Dispatched) => (Unknown, Reply::NoValidAnswer { left_open }),
                 _ => return Ok(Plan::Done(operation.state)),
             };
             let state = machines::operation(operation.state, state)?;
-            let left_open = operation.state == Dispatched && !own;
             let at = self.now()?;
             operation.state = state;
             if receipt.is_some() {
@@ -449,7 +449,7 @@ impl Kernel {
             };
             let put =
                 Transaction::new().put(Record::Operation(operation), Expect::Version(version));
-            let put = entries::put_outcome(put, id, place, left_open, reply, at);
+            let put = entries::put_outcome(put, id, place, reply, at);
             Ok(Plan::Commit(put, state))
         })
     }

@@ -33,8 +33,10 @@ and the class and code of each error in "Each error a verb records on an operati
   one it admits.
 - **The functions.** The kernel's private module `entries` holds the builder: `put_first`, which `bind` calls,
   and `put_outcome`, which `store_outcome` calls with a `Reply` (a receipt or one of the three errors of an
-  answer), both over the private `put`. `put_outcome` builds the entry of an attempt left open from its flag alone,
-  so no answer names that row. These names are the kernel's own and add no public name.
+  answer), both over the private `put`. `put_outcome` builds the entry of an attempt left open from the reply: a
+  receipt and an answer with no valid outcome carry whether the row read `Dispatched` without the call's own
+  first mark, a refusal stored `Unknown` always holds that entry and a refusal stored `Failed` never does. These
+  names are the kernel's own and add no public name.
 
 | The outcome asked | The row read | The call's own first mark holds the version | Stored | Entries |
 |---|---|---|---|---|

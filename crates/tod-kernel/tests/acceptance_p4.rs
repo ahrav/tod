@@ -1202,12 +1202,26 @@ mod acceptance {
                 OperationState::Unknown,
                 "{rule}"
             );
+
+            let (vanished, _) = world.fresh(&worker, &lease, "vanished");
+            worker
+                .destination
+                .on_deliver(advance_version(other.store.clone(), vanished));
+            worker.destination.fail_next(PortErrorKind::OutcomeUnknown);
+            assert_eq!(worker.kernel.dispatch(&lease, vanished), UNKNOWN);
+            let rule = "a lost answer to a first send whose mark's version moved leaves the outcome Unknown";
+            let ran = (
+                worker.destination.hooks_ran(),
+                worker.destination.faults_ran(),
+            );
+            assert_eq!(ran, (hooks + 2, faults + 3), "{rule}");
             assert_eq!(world.held_ids(), [open], "the refused sends hold no write");
             let sets = [
                 (failed, entry_set(&[REFUSED])),
                 (open, entry_set(&[RECEIPT, LEFT_OPEN])),
                 (again, entry_set(&[NOT_FINAL, LEFT_OPEN])),
                 (moved, entry_set(&[NOT_FINAL, LEFT_OPEN])),
+                (vanished, entry_set(&[NO_ANSWER, LEFT_OPEN])),
             ];
             for (id, want) in sets {
                 assert_eq!(world.entries(id), want, "the entries of {id:?}");

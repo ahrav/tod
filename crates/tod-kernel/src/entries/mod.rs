@@ -87,10 +87,10 @@ enum Recorded {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reply {
-    Receipt,
+    Receipt { left_open: bool },
     Refused,
     RefusedNotFinal,
-    NoValidAnswer,
+    NoValidAnswer { left_open: bool },
 }
 
 #[deny(
@@ -228,7 +228,6 @@ pub(crate) fn put_outcome(
     transaction: Transaction,
     operation: OperationId,
     place: Place,
-    left_open: bool,
     reply: Reply,
     at: Timestamp,
 ) -> Transaction {
@@ -246,16 +245,20 @@ pub(crate) fn put_outcome(
         )
     };
     let send = |transaction, error| entry(transaction, row(error).2, failed(error));
+    let (left_open, error) = match reply {
+        Reply::Receipt { left_open } => (left_open, None),
+        Reply::Refused => (false, Some(Recorded::Refused)),
+        Reply::RefusedNotFinal => (true, Some(Recorded::RefusedNotFinal)),
+        Reply::NoValidAnswer { left_open } => (left_open, Some(Recorded::NoValidAnswer)),
+    };
     let transaction = if left_open {
         send(transaction, Recorded::LeftOpen)
     } else {
         transaction
     };
-    match reply {
-        Reply::Receipt => entry(transaction, Role::Receipt, Outcome::Completed),
-        Reply::Refused => send(transaction, Recorded::Refused),
-        Reply::RefusedNotFinal => send(transaction, Recorded::RefusedNotFinal),
-        Reply::NoValidAnswer => send(transaction, Recorded::NoValidAnswer),
+    match error {
+        None => entry(transaction, Role::Receipt, Outcome::Completed),
+        Some(error) => send(transaction, error),
     }
 }
 
@@ -401,17 +404,17 @@ mod tests {
             compartment,
         };
         let event = EventId::mint(at, 0xe7).expect("an event id inside the range");
-        let outcome =
-            |open, answer| put_outcome(Transaction::new(), operation, place, open, answer, at);
         let mut puts = vec![put_first(Transaction::new(), place, event, at)];
-        let answers = [
-            Reply::Receipt,
+        let replies = [
+            Reply::Receipt { left_open: false },
+            Reply::Receipt { left_open: true },
             Reply::Refused,
             Reply::RefusedNotFinal,
-            Reply::NoValidAnswer,
+            Reply::NoValidAnswer { left_open: false },
+            Reply::NoValidAnswer { left_open: true },
         ];
-        puts.extend(answers.map(|answer| outcome(false, answer)));
-        puts.push(outcome(true, Reply::Receipt));
+        let outcome = |reply| put_outcome(Transaction::new(), operation, place, reply, at);
+        puts.extend(replies.map(outcome));
         let mut stored: Vec<(String, String, String)> = Vec::new();
         for put in puts.iter().flat_map(Transaction::puts) {
             let Record::TraceEntry(entry) = put.record() else {

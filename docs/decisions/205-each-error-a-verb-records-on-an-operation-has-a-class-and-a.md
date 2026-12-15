@@ -6,9 +6,10 @@ An outcome's commit that stores `Failed` or `Unknown` on an operation, or settle
 the kernel's private module `entries`, `Recorded`, holds one variant for each row, and one total function, `row`,
 answers each variant's class, code and entry role, matched with no wildcard arm under
 `clippy::wildcard_enum_match_arm` and `clippy::match_wildcard_for_single_variants`, so a new recorded error fails
-the build until it has a row. The answer of an outcome's commit is a second closed enum, `Reply` (a receipt,
-`Refused`, `RefusedNotFinal` and `NoValidAnswer`), so the row of an attempt left open comes from the commit's
-flag alone. A second function, `failed`, builds the stored outcome and holds one `expect`,
+the build until it has a row. The answer of an outcome's commit is a second closed enum, `Reply`: a receipt and
+`NoValidAnswer` each carry whether the commit also settles an attempt left open, `RefusedNotFinal` always does and
+`Refused` never does, so no reply names the row of an attempt left open and no reply pairs a refusal with the
+wrong such entry. A second function, `failed`, builds the stored outcome and holds one `expect`,
 since each code of the table is a valid code label; the unit case
 `entries::tests::each_recorded_error_has_one_row_and_a_code_of_its_own` builds every variant's outcome. This is
 unit U1 and F5 of specification #196.
