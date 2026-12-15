@@ -252,8 +252,10 @@ impl SqliteStore {
     ///
     /// `open` refuses a main file without the owner's write bit for every process, a privileged one included.
     ///
-    /// If a metadata read fails during the directory comparison, `open` returns the first error from the file
-    /// checks. If those checks pass, `open` returns `Failed` at "resolve the store directory".
+    /// If resolving the canonical path of `dir` fails for a cause other than an absent entry, `open` returns
+    /// `Failed` at "resolve the store directory" at once. If a metadata read of the directory comparison fails
+    /// for such a cause, `open` returns the first error from the file checks. If those checks pass, `open`
+    /// returns `Failed` at "resolve the store directory".
     ///
     /// `open` refuses as `Damaged` a main file whose length is no whole number of pages, with or without a log
     /// beside it, also where the engine's own recovery could rebuild the cut page from the log: the adapter

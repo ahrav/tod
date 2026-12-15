@@ -22,8 +22,10 @@ read the caller's path. Ahead of those checks, `open` behind its read of the dir
 once it has made the directory, the call reads the metadata of the canonical path and of the caller's path, links
 followed, and returns `NotRegularFile` where either names no directory, where their device and inode numbers
 differ or where the canonical path names no entry, `open` with no file changed and `create` with the empty
-directory it made left in place; where a metadata read fails for another cause, `open` runs its checks by name,
-whose refusals keep their answers, and then answers `Failed` at "resolve the store directory". A metadata read
+directory it made left in place; where the resolution of the canonical path fails for another cause, the call
+answers `Failed` at "resolve the store directory" at once, and where a metadata read of the comparison fails for
+another cause, `create` answers the same at once and `open` runs its checks by name, whose refusals keep their
+answers, and then answers the same. A metadata read
 needs the search bit of the path's ancestors alone and returns at once for an entry of any kind, a named pipe
 included, so the rule of `160-the-record-store-syncs-its-directory-at-open-and-quarantines.md` stands: for a sound
 store in a directory that the process cannot open for reading, `open` returns the handle quarantined at the
