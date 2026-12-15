@@ -5,26 +5,47 @@ use tod_core::ports::record_store::{
     Expect, IndexEntry, PageLimit, Record, TRANSACTION_BOUND, Transaction,
 };
 use tod_core::records::{
-    CorrelationId, Event, EventId, EventStatus, Key, Task, TaskId, TaskState, Wait, WaitState,
+    CorrelationId, Event, EventId, EventStatus, Key, Operation, OperationState, Task, TaskId,
+    TaskState, Wait, WaitState,
 };
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, ToolRequest, WaitRequest};
 
 use crate::leases::guarded;
-use crate::ledger::operation_id;
+use crate::ledger::{has_version_room, operation_id};
 use crate::{Kernel, KernelError, Plan, advances, unavailable, unpack};
 
 mod finish;
 mod wake;
 
-/// How far `completion_of` reads a correlation id's pending events: one page of `PageLimit::MAX`, or every
-/// page to the end.
-pub(crate) enum Reach {
+/// `OnePage` reads from the start, `Resume` advances a caller's cursor by one page, and `ToEnd`
+/// walks the index until a match or the end. A full unmatched `Resume` page leaves a continuation.
+pub(crate) enum Reach<'a> {
     OnePage,
+    Resume(&'a mut Option<EventId>),
     ToEnd,
 }
 
 /// One row of a read that asks for the first match alone.
 const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
+
+/// `plan_effect` requires four version increments within `max_version`: one for the payload put and three for
+/// the send.
+const REPLACEMENT_VERSIONS: u64 = 4;
+
+/// The step checks every intent before `plan_effect` stores the first payload. `max` is the record store's
+/// `max_version`.
+fn puts_intent(current: Option<&(Operation, Expect)>, max: u64) -> Result<bool, KernelError> {
+    match current {
+        Some((operation, _)) if operation.state != OperationState::Intended => Ok(false),
+        Some((_, Expect::Version(version)))
+            if !has_version_room(*version, REPLACEMENT_VERSIONS, max) =>
+        {
+            Err(KernelError::OutOfRange)
+        }
+        None if !has_version_room(0, REPLACEMENT_VERSIONS, max) => Err(KernelError::OutOfRange),
+        _ => Ok(true),
+    }
+}
 
 /// Callers must establish the correlation ID match before using `completes` to accept an event for `wait`.
 pub(crate) fn completes(event: &Event, wait: &Wait) -> Result<(), KernelError> {
@@ -84,7 +105,9 @@ impl Kernel {
     /// One fenced commit of the handled events, the step's waits and effect intents, and the task's next
     /// state, so an event is marked handled together with what continues it. After the fence and the task's
     /// state, the step judges its waits, its handled events, the continuation of a `Continue` mark, and then
-    /// the park's witness or the finish's wait check and stages, all before any payload is stored. A park whose
+    /// the park's witness or the finish's wait check and stages before the step stores a payload. A step that
+    /// continues or parks also checks each effect's store versions and compares the step's commit size with
+    /// `TRANSACTION_BOUND` before it stores a payload. A park whose
     /// new wait is born `Completed` lists that completion as handled. A wait this commit stores `Open` takes one
     /// further look for its completion after the commit. A continuing or parking step and `request_effect`
     /// share the checks in `plan_effect`. An effect whose stored operation is past `Intended` keeps the stored
@@ -98,7 +121,24 @@ impl Kernel {
     /// Once the store acknowledges the step's own commit, `commit_step` returns `Ok(())` even if a recheck fails.
     /// If the store returns `Unavailable` for the step's commit, `commit_step` skips the rechecks and returns that error even if the commit applied.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
-        let planned = self.attempt(|| self.plan_step(lease, &step));
+        self.commit(lease, &step, false)
+    }
+
+    /// Each planning attempt returns `WrongTask` if the step names a wait registered to a task other than the
+    /// leased task.
+    /// With `refuse_foreign_waits` enabled, the planner returns `WrongTask` when a pending event's correlation ID
+    /// resolves through storage to another task's wait.
+    pub(crate) fn commit_own_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
+        self.commit(lease, &step, true)
+    }
+
+    fn commit(
+        &self,
+        lease: &Lease,
+        step: &Step,
+        refuse_foreign_waits: bool,
+    ) -> Result<(), KernelError> {
+        let planned = self.attempt(|| self.plan_step(lease, step, refuse_foreign_waits));
         let opened = self.size_under(lease, planned)?;
         for wait in &opened {
             self.look_again(lease, wait);
@@ -122,9 +162,14 @@ impl Kernel {
     /// The plan lists the waits that `commit_step` stores as `Open`. A refusal stands while the task row holds
     /// the version `leased` read. If the task version changes, `plan_step` returns `Plan::Retry` so the next
     /// attempt revalidates the lease.
-    fn plan_step(&self, lease: &Lease, step: &Step) -> Result<Plan<Vec<Wait>>, KernelError> {
+    fn plan_step(
+        &self,
+        lease: &Lease,
+        step: &Step,
+        refuse_foreign_waits: bool,
+    ) -> Result<Plan<Vec<Wait>>, KernelError> {
         let (task, version) = self.leased(lease)?;
-        match self.plan_leased(lease, step, task, version) {
+        match self.plan_leased(lease, step, task, version, refuse_foreign_waits) {
             Err(refusal) if is_refusal(&refusal) => {
                 self.answer_under(lease.task, version, Err(refusal))
             }
@@ -133,7 +178,7 @@ impl Kernel {
     }
 
     /// The version check binds `answer` to the task state that justified it.
-    fn answer_under<T>(
+    pub(crate) fn answer_under<T>(
         &self,
         task: TaskId,
         version: u64,
@@ -153,6 +198,7 @@ impl Kernel {
         step: &Step,
         mut task: Task,
         version: u64,
+        refuse_foreign_waits: bool,
     ) -> Result<Plan<Vec<Wait>>, KernelError> {
         if task.state != TaskState::Running {
             return Err(KernelError::IllegalTransition);
@@ -171,6 +217,9 @@ impl Kernel {
             let correlation = request.correlation_id;
             match self.plan_wait(&task, request)? {
                 WaitPlan::Registered(stored) => {
+                    if refuse_foreign_waits && stored.task != task.id {
+                        return Err(KernelError::WrongTask);
+                    }
                     named.insert(correlation, (stored.task, stored.state, false));
                 }
                 WaitPlan::New(wait, completion) => {
@@ -206,9 +255,12 @@ impl Kernel {
             {
                 let state = match named.get(&correlation) {
                     Some(&(_, state, put)) if put || state != WaitState::Open => Some(state),
-                    _ => self
-                        .load::<Wait>(&Key::Wait(correlation))?
-                        .map(|(wait, _)| wait.state),
+                    _ => match self.load::<Wait>(&Key::Wait(correlation))? {
+                        Some((wait, _)) if refuse_foreign_waits && wait.task != task.id => {
+                            return Err(KernelError::WrongTask);
+                        }
+                        stored => stored.map(|(wait, _)| wait.state),
+                    },
                 };
                 if state.is_none_or(|state| state == WaitState::Open) {
                     return Err(KernelError::IllegalTransition);
@@ -272,11 +324,41 @@ impl Kernel {
             }
             counted = guards;
         } else {
+            // A `stored_operation` error takes precedence over any `puts_intent` error in the batch.
             let mut stored = Vec::new();
             for (id, request) in requests {
                 stored.push((request, self.stored_operation(&task, id)?));
             }
+            let mut intents = Vec::new();
+            let max = self.ports.record_store.max_version();
             for (request, current) in stored {
+                if puts_intent(current.as_ref(), max)? {
+                    intents.push((request, current));
+                }
+            }
+            // The bound check reserves one entry for the task before `plan_effect` stores any payload. `rest`
+            // holds the puts that follow in the commit, in its order: each intent, each handled event and the
+            // task. The size refusal applies only to a plan whose completion choices and row expectations
+            // still hold.
+            if transaction.len() + intents.len() + events.len() + 1 > TRANSACTION_BOUND {
+                let puts = intents.iter().map(|(request, current)| {
+                    let expect = current
+                        .as_ref()
+                        .map_or(Expect::Absent, |(_, expect)| *expect);
+                    (Key::Operation(operation_id(&task, request)), expect)
+                });
+                let marks = events.iter().map(|(&id, (_, event_version))| {
+                    (Key::Event(id), Expect::Version(*event_version))
+                });
+                let rest = puts
+                    .chain(marks)
+                    .chain([(Key::Task(task.id), Expect::Version(version))]);
+                if self.finds_again(&lookups)? && self.stands(&transaction)? && self.hold(rest)? {
+                    return Err(KernelError::TooLarge);
+                }
+                return Ok(Plan::Retry);
+            }
+            for (request, current) in intents {
                 if let Some((operation, expect)) = self.plan_effect(&task, request, current)? {
                     transaction = transaction.put(Record::Operation(operation), expect);
                 }
@@ -417,8 +499,8 @@ impl Kernel {
         };
         let completion = Settlement::Completion(event.id);
         match self.settle_under(Some(lease), wait.correlation_id, completion) {
-            Ok(SettleOutcome::Settled) => WaitState::Completed,
-            Ok(SettleOutcome::AlreadySettled(state)) => state,
+            Ok((SettleOutcome::Settled, _)) => WaitState::Completed,
+            Ok((SettleOutcome::AlreadySettled(state), _)) => state,
             _ => WaitState::Open,
         }
     }
@@ -427,7 +509,8 @@ impl Kernel {
     /// compartment and is unbound or bound to the wait's task, found within `reach` of that id's pending events.
     /// An event of another compartment is passed over and stays `Pending` and unbound. `wait` is stored or planned.
     /// Event IDs must strictly increase within each page, including after its first match, and across
-    /// pages; otherwise the read ends with `Unavailable`.
+    /// pages; otherwise the read ends with `Unavailable`. The search returns `Unavailable` when a correlation
+    /// page exceeds its requested row limit.
     ///
     /// Until a wait registers, correlated events keep their binding and stay pending: binding an unbound
     /// completion or handling a pending one requires its wait. A walk with no match therefore witnesses
@@ -437,22 +520,33 @@ impl Kernel {
     pub(crate) fn completion_of(
         &self,
         wait: &Wait,
-        reach: Reach,
+        mut reach: Reach<'_>,
     ) -> Result<Option<(Event, u64)>, KernelError> {
         let store = &self.ports.record_store;
         let mut candidate = None;
         self.attempt(|| {
-            let mut after = None;
+            let mut after = match &reach {
+                Reach::Resume(cursor) => **cursor,
+                _ => None,
+            };
             loop {
                 let first_page = after.is_none();
                 let page = store
                     .pending_events_by_correlation(wait.correlation_id, after, PageLimit::MAX)
                     .map_err(unavailable)?;
-                let last = matches!(reach, Reach::OnePage) || page.len() < PageLimit::MAX.get();
+                if page.len() > PageLimit::MAX.get() {
+                    return Err(KernelError::Unavailable);
+                }
+                let short = page.len() < PageLimit::MAX.get();
                 let mut found = None;
                 for row in page {
                     let (event, version) = unpack::<Event>(row)?;
                     advances(after.as_ref(), &event.id)?;
+                    if event.correlation_id != Some(wait.correlation_id)
+                        || event.status != EventStatus::Pending
+                    {
+                        return Err(KernelError::Unavailable);
+                    }
                     after = Some(event.id);
                     if found.is_none() && completes(&event, wait).is_ok() {
                         found = Some((event, version));
@@ -460,13 +554,16 @@ impl Kernel {
                 }
                 if let Some((event, version)) = found {
                     let witness = Some((event.id, version));
-                    if first_page || candidate == witness {
+                    if first_page || matches!(reach, Reach::Resume(_)) || candidate == witness {
                         return Ok(Plan::Done(Some((event, version))));
                     }
                     candidate = witness;
                     return Ok(Plan::Retry);
                 }
-                if last {
+                if let Reach::Resume(cursor) = &mut reach {
+                    **cursor = if short { None } else { after };
+                }
+                if short || !matches!(reach, Reach::ToEnd) {
                     return Ok(Plan::Done(None));
                 }
             }
@@ -497,6 +594,16 @@ impl Kernel {
         settlement: Settlement,
     ) -> Result<SettleOutcome, KernelError> {
         self.settle_under(None, correlation_id, settlement)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Returns `(outcome, true)` when this settlement committed a new event binding.
+    pub(crate) fn settle_event(
+        &self,
+        correlation_id: CorrelationId,
+        settlement: Settlement,
+    ) -> Result<(SettleOutcome, bool), KernelError> {
+        self.settle_under(None, correlation_id, settlement)
     }
 
     /// With `Some(lease)`, `settle_under` adds the lease fence as the first guard of each transaction.
@@ -506,10 +613,10 @@ impl Kernel {
         lease: Option<&Lease>,
         correlation_id: CorrelationId,
         settlement: Settlement,
-    ) -> Result<SettleOutcome, KernelError> {
+    ) -> Result<(SettleOutcome, bool), KernelError> {
         self.attempt(|| {
             let Some((mut wait, version)) = self.load::<Wait>(&Key::Wait(correlation_id))? else {
-                return Ok(Plan::Done(SettleOutcome::NotRegistered));
+                return Ok(Plan::Done((SettleOutcome::NotRegistered, false)));
             };
             let settled = SettleOutcome::AlreadySettled(wait.state);
             let mut transaction = Transaction::new();
@@ -520,6 +627,7 @@ impl Kernel {
                 );
                 transaction = transaction.fence(lease.task, lease.token);
             }
+            let mut bound = false;
             let to = match settlement {
                 Settlement::Completion(id) => {
                     let (mut event, event_version) = self.fetch::<Event>(Key::Event(id))?;
@@ -531,22 +639,23 @@ impl Kernel {
                     let unbound = event.task.is_none();
                     if event.status == EventStatus::Handled && !(open && unbound) {
                         if !open {
-                            return Ok(Plan::Done(settled));
+                            return Ok(Plan::Done((settled, false)));
                         }
                     } else {
                         event.status = EventStatus::Handled;
+                        bound = unbound;
                         event.task = Some(wait.task);
                         let expect = Expect::Version(event_version);
                         transaction = transaction.put(Record::Event(event), expect);
                         if !open {
-                            return Ok(Plan::Commit(transaction, settled));
+                            return Ok(Plan::Commit(transaction, (settled, bound)));
                         }
                     }
                     WaitState::Completed
                 }
                 Settlement::Timeout => {
                     if wait.state != WaitState::Open {
-                        return Ok(Plan::Done(settled));
+                        return Ok(Plan::Done((settled, false)));
                     }
                     if self.now()? < wait.deadline {
                         return Err(KernelError::NotDue);
@@ -566,7 +675,7 @@ impl Kernel {
                 Some((_, task_version)) => transaction.check(key, Expect::Version(task_version)),
                 None => transaction.check(key, Expect::Absent),
             };
-            Ok(Plan::Commit(transaction, SettleOutcome::Settled))
+            Ok(Plan::Commit(transaction, (SettleOutcome::Settled, bound)))
         })
     }
 

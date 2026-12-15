@@ -48,6 +48,9 @@ mod router;
 mod spend;
 mod tasks;
 mod trace;
+mod worker;
+
+pub use worker::{EndCause, PassKind, RequestKind, RunLimits, TakeIn, Turn, Worker, WorkerPass};
 
 pub use operator::{FleetStatus, SourceState, SourceStatus, StandingAlert};
 
@@ -119,7 +122,7 @@ pub enum KernelError {
     /// For sends to `owner`, `dispatch` resolves state-only answers and admission before loading the payload,
     /// then checks versions.
     OutOfRange,
-    /// The token matches, but the task has yet to receive its first lease.
+    /// The task has at most one of `lease_holder` and `lease_expires_at` set.
     NotLeased,
     Trace(TraceError),
 }
