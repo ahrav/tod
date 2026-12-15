@@ -186,10 +186,12 @@ mod tests {
     use super::{i2_a, i3_c, i3_d, i6_c, i6_h};
     use crate::ports::record_store::Record;
     use crate::records::{
-        Cause, CompartmentId, Component, ComponentName, ComponentVersion, ContentHash, Cost,
-        EventStatus, FaultClass, FaultCode, InstructionVersion, Key, ModelVersion, OperationId,
-        OperationState, Outcome, PayloadRef, RunId, ScopeId, Serves, SubjectId, Task, TaskState,
-        TraceEntry, TraceId, TraceKind, WaitState, WorkerId,
+        Authority, Budget, Cause, Claim, ClaimId, CompartmentId, Component, ComponentName,
+        ComponentVersion, ContentHash, Cost, EventStatus, FaultClass, FaultCode,
+        InstructionVersion, Key, Link, LinkId, LinkKind, ModelVersion, Note, NoteId, OperationId,
+        OperationState, Origin, Outcome, PayloadRef, RunId, Scope, ScopeId, Serves, Statement,
+        Subject, SubjectId, SubjectKind, Task, TaskState, TraceEntry, TraceId, TraceKind,
+        WaitState, WorkerId,
     };
 
     fn history() -> Vec<Fixture> {
@@ -1227,6 +1229,33 @@ mod tests {
         }
     }
 
+    fn kinds_the_fixture_leaves_out() -> [Record; 5] {
+        let minted = "a millisecond inside the id range";
+        let (scope, made) = (ScopeId::mint(at(1), 3).expect(minted), at(1));
+        let within = CompartmentId::of(scope);
+        let run = RunId::mint(made, 1).expect(minted);
+        let subject = SubjectId::mint(made, 1).expect(minted);
+        let budget = Budget::capped_at(Cost::from_billionths(0));
+        let finding = SubjectKind::new("finding").expect("a valid label");
+        let caused = LinkKind::new("caused_by").expect("a valid label");
+        let said = Statement::new("The login test fails.").expect("a short statement");
+        let link = LinkId::mint(made, 1).expect(minted);
+        let claim = ClaimId::mint(made, 1).expect(minted);
+        let note = NoteId::mint(made, 1).expect(minted);
+        let (body, from) = (ContentHash::of(b"note"), Origin::Extractor);
+        [
+            Record::Scope(Scope::new(scope, Authority::empty(), budget, within, made)),
+            Record::Subject(Subject::new(subject, finding, scope, within, made)),
+            Record::Link(Link::new(
+                link, subject, subject, caused, from, scope, within, made,
+            )),
+            Record::Claim(Claim::new(
+                claim, subject, said, run, false, scope, within, made,
+            )),
+            Record::Note(Note::new(note, body, scope, within, made)),
+        ]
+    }
+
     type Edit<'a> = dyn Fn(&mut Fixture, &mut Fixture) + 'a;
 
     fn late_outcome(change: &Edit<'_>) -> Tally {
@@ -1374,6 +1403,15 @@ mod tests {
         ];
         for (case, change) in changes {
             let tally = late_outcome(change);
+            assert_eq!(tally.violations, expected, "{case}");
+            assert_eq!(tally.premise_count("i6_c"), 1, "{case}");
+        }
+        for other in kinds_the_fixture_leaves_out() {
+            let case = format!("its entry beside a new {:?}", other.kind());
+            let tally = late_outcome(&|_, after| {
+                after.put(entry(1, 2, &[tracker]));
+                after.put(other.clone());
+            });
             assert_eq!(tally.violations, expected, "{case}");
             assert_eq!(tally.premise_count("i6_c"), 1, "{case}");
         }
