@@ -33,17 +33,21 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
+    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Spend, Task, Timestamp,
+    TraceEntry, Wait, WorkerId,
 };
 use tod_core::trace::TraceError;
 
+mod context;
 mod gate;
 mod intake;
 mod leases;
 mod ledger;
+mod model;
 mod operator;
 mod queue;
 mod router;
+mod spend;
 mod tasks;
 mod trace;
 mod worker;
@@ -117,12 +121,7 @@ pub enum KernelError {
     TooLarge,
     /// The call exhausted its plan attempts. Conflicts, changed reads, and narrowing an intake prefix count.
     Contended,
-    /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, a lease
-    /// expiry leaves no later store time, or an operation's store version leaves too few versions for
-    /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
-    /// its state-only answers and its admission, which come first. A payload replacement of an `Intended`
-    /// operation that would leave fewer than three is refused the same way. An alert whose onset passes the
-    /// time range of an id is refused by `raise_alerts` with no record committed.
+    /// A time, fencing token, spend total, or required record version exceeds its representable range.
     /// A new intent and a payload replacement each need four versions of the operation row within the store's
     /// `max_version`, counted from 0 for a new intent: one for the intent's put and three for a send. With
     /// fewer, `request_effect` and a continuing or parking step return `OutOfRange` before any payload put.
@@ -144,6 +143,7 @@ pub enum DenialKind {
     Publish,
     /// A run's request to change a scope or a judge record.
     Oversight,
+    Budget,
 }
 
 /// The stages a finishing `commit_step` judges from stored records.
@@ -168,6 +168,7 @@ impl fmt::Display for KernelError {
             Self::Denied(DenialKind::Read) => f.write_str("read denied"),
             Self::Denied(DenialKind::Publish) => f.write_str("publish denied"),
             Self::Denied(DenialKind::Oversight) => f.write_str("the change needs the owner"),
+            Self::Denied(DenialKind::Budget) => f.write_str("budget denied"),
             Self::Unproven(stage) => write!(f, "the finish fails the {stage:?} stage"),
             Self::LeaseLost => f.write_str("the lease is lost"),
             Self::LeaseHeld => f.write_str("another worker holds the lease"),
@@ -181,10 +182,12 @@ impl fmt::Display for KernelError {
             Self::WrongTask => f.write_str("the record is not bound to the call's task"),
             Self::NotCorrelated => f.write_str("the event lacks the wait's correlation id"),
             Self::PayloadMissing => f.write_str("the payload's bytes are missing"),
-            Self::TooLarge => f.write_str("the commit exceeds the transaction bound"),
+            Self::TooLarge => f.write_str(
+                "the commit exceeds the transaction bound or a record's stored body exceeds its bound",
+            ),
             Self::Contended => f.write_str("the records kept changing under the call"),
             Self::OutOfRange => {
-                f.write_str("a clock, a token or an operation's store version is out of range")
+                f.write_str("a time, token, spend amount or record version is out of range")
             }
             Self::NotLeased => f.write_str("no claim granted the lease"),
             Self::Trace(error) => write!(f, "the trace refused: {error}"),
@@ -261,7 +264,9 @@ stored!(
     SourceCursor,
     Link,
     Claim,
-    Note
+    Note,
+    Spend,
+    TraceEntry
 );
 
 /// A row of another variant under a key of `T::KIND` breaks the store's contract and ends the verb with
@@ -476,7 +481,7 @@ mod tests {
         assert_eq!(store.commits(), 0);
     }
 
-    /// A crate outside the core builds `Ports` from six trait objects through its public fields.
+    /// A crate outside the core builds `Ports` from seven trait objects through its public fields.
     fn kernel_over(ports: &InMemoryPorts, at: Timestamp) -> Kernel {
         let held = ports.ports();
         let wired = Ports {
@@ -486,6 +491,7 @@ mod tests {
             entropy: held.entropy,
             intake: held.intake,
             destination: held.destination,
+            model_access: held.model_access,
         };
         Kernel::new(
             wired,
@@ -628,5 +634,20 @@ mod tests {
             Ok(None),
             "the refused payload is absent from the task's compartment"
         );
+    }
+
+    #[test]
+    fn each_source_state_has_its_word() {
+        use crate::SourceState::{Busy, Paused, Quiet, Stale, Unreadable};
+        for state in [Quiet, Busy, Stale, Unreadable, Paused] {
+            let word = match state {
+                Quiet => "quiet",
+                Busy => "busy",
+                Stale => "stale",
+                Unreadable => "unreadable",
+                Paused => "paused",
+            };
+            assert_eq!(state.as_str(), word);
+        }
     }
 }

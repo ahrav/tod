@@ -18,8 +18,8 @@ use tod_core::records::{
     Cost, DeliveryId, DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus,
     FencingToken, Key, Link, LinkId, LinkKind, Note, NoteId, Operation, OperationId,
     OperationState, Origin, PayloadRef, Position, Receipt, RunId, Scope, ScopeId, Serves,
-    SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState,
-    Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
+    SourceCursor, SourceId, Spend, Statement, Subject, SubjectId, SubjectKind, Task, TaskId,
+    TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::trace::TraceError;
 use tod_core::verbs::{
@@ -3637,6 +3637,10 @@ fn each_kernel_error_states_its_refusal_in_its_text() {
             "the change needs the owner".to_owned(),
         ),
         (
+            KernelError::Denied(DenialKind::Budget),
+            "budget denied".to_owned(),
+        ),
+        (
             KernelError::Unproven(CheckStage::Evidence),
             "the finish fails the Evidence stage".to_owned(),
         ),
@@ -3692,7 +3696,8 @@ fn each_kernel_error_states_its_refusal_in_its_text() {
         ),
         (
             KernelError::TooLarge,
-            "the commit exceeds the transaction bound".to_owned(),
+            "the commit exceeds the transaction bound or a record's stored body exceeds its bound"
+                .to_owned(),
         ),
         (
             KernelError::Contended,
@@ -3700,7 +3705,7 @@ fn each_kernel_error_states_its_refusal_in_its_text() {
         ),
         (
             KernelError::OutOfRange,
-            "a clock, a token or an operation's store version is out of range".to_owned(),
+            "a time, token, spend amount or record version is out of range".to_owned(),
         ),
         (
             KernelError::NotLeased,
@@ -3727,6 +3732,7 @@ fn bystanders(rig: &Rig, stranger: TaskId, shared: CorrelationId, count: usize) 
     let elsewhere = SourceId::new("elsewhere").unwrap();
     let cursor = SourceCursor::new(elsewhere.clone(), STALE_AFTER_MS, scope, compartment, at);
     rig.put(Record::SourceCursor(cursor));
+    rig.put(Record::Spend(Spend::new(scope, compartment, at)));
     rig.put(Record::Task(Task::new(
         stranger,
         Serves::Goal,

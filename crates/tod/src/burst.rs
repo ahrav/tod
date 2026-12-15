@@ -550,6 +550,7 @@ mod disk {
     use tod_core::ports::clock::InMemoryClock;
     use tod_core::ports::destination::InMemoryDestination;
     use tod_core::ports::entropy::InMemoryEntropy;
+    use tod_core::ports::model_access::InMemoryModelAccess;
     use tod_core::ports::wiring::Ports;
     use tod_core::records::CompartmentId;
     use tod_intake_spool::IntakeSpool;
@@ -589,6 +590,7 @@ mod disk {
             entropy: Arc::new(InMemoryEntropy::new(SEED)),
             intake: Arc::clone(&spool) as _,
             destination: Arc::new(InMemoryDestination::new()),
+            model_access: Arc::new(InMemoryModelAccess::default()),
         };
         let origin = Instant::now();
         let push = |source: &_, arrival: &_| spool.append(source, arrival);
@@ -609,6 +611,7 @@ mod disk {
         first.extend(ENGINE_SUFFIXES.map(|suffix| spool.join(format!("{base}{suffix}"))));
         first.push(stores.join(RECORDS).join(tod_store_sqlite::FILE_NAME));
         first.push(stores.join(BLOBS).join("LAYOUT"));
+        first.push(spool.join(tod_intake_spool::LOCK_FILE));
         scratch
             .remove(&first, &[spool])
             .and_then(|()| scratch.remove_stores(&stores, &filled.compartments))
