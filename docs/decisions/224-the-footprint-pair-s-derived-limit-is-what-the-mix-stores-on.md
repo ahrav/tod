@@ -55,7 +55,9 @@ bytes with the row key that each entry carries.
 
 The bench, on a host of the hardware class: `hot_bytes` 381,243,392 bytes and `bytes_per_event` 3,812.43392 bytes
 an event, the same in each of five runs at seed 0 at `ee1c63a`. The bench's own layout is also the best measured
-one.
+one. This reading predates tickets #190 and #206; the later readings stand in "An event of the fixed mix holds
+delivered_by" (`190-an-event-of-the-fixed-mix-holds-delivered-by.md`) and "Intake stamps the intake connection on
+every event" (`206-intake-stamps-the-intake-connection-on-every-event.md`).
 
 ## The distance
 

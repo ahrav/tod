@@ -23,7 +23,8 @@ it. A budget still only tightens, and a derived limit is no budget.
   footprint pair (`bytes_per_event` and `hot_bytes`).
 - The *hardware class* is an aarch64 host with 64 processors and 123 GiB of memory and one general-purpose
   solid-state network block volume of 200 GiB with 3,000 provisioned operations a second and 125 MiB/s (131,072,000
-  bytes a second), under XFS with 4,096-byte blocks. Every derived limit of this area is taken against that class.
+  bytes a second), under XFS with 4,096-byte blocks. The derived limit of a time measure of this area, a rate or
+  a time, is taken against that class. The derived limit of a byte measure rests on no hardware.
 - A *reading* is a printed value of a bench target, or of the ladder's program for a rung or a measured form, with
   its commit, its count of runs and the hardware class. A *rung* is a row of the ladder table of the
   specification #213, and an entry cites it by its number; the table stands in that specification alone. A *term*

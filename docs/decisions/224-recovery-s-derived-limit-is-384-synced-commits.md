@@ -26,7 +26,9 @@ checkpoints and 1 for the log's directory. It writes 22,499,480 bytes to the log
 record bodies an item. No sync of the span grows the log.
 
 The 393 bytes of record bodies an item, and the 150,912 bytes below, were read at `ee1c63a`. Ticket #174 has since
-made a stored task one byte longer. The derived limit rests on no byte.
+made a stored task one byte longer. Tickets #190 and #206 have since lengthened every stored event, #206 by 7
+bytes, so the event that each parking step puts again holds more bytes than this entry counts. The derived limit
+rests on no byte.
 
 ## The limit and the stair
 
@@ -35,8 +37,9 @@ transaction is durable when it returns ("Losing a worker or a host loses no work
 per task" and "a holder that lost it cannot commit" ask that no token is granted twice, and no sentence asks that a
 claim is durable when it returns. Stepping down to it takes a fencing token that a restart cannot grant twice, so
 that a claim's commit is covered by its step's sync. That changes a record's field, the kernel's grant and the
-port's durability sentence; it is ruled under `ask:c24-fencing-token-restart` as an increment of its own, outside
-the specification's four pull requests.
+port's durability sentence; it is ruled as ruling 2 of the specification #213, given there under
+`ask:c24-fencing-token-restart` on five conditions, as an increment of its own, outside the specification's four
+pull requests.
 
 **The stair beside the limit is 768 synced commits,** admitted by the record store port's sentence that a commit is
 durable when it returns and by the kernel's token rule, as they stand. A grant is the stored token plus one, so a
@@ -51,9 +54,9 @@ longer stand before the work it guards.
 - **Derived limit:** 3,000 items/s. 384 operations at 3,000 a second take 384 / 3,000 = 0.128 s, for 384 items. The
   bytes take 1.2 ms at 131,072,000 bytes a second. Rung 5 places the in-memory driver below the 0.128 s operation
   bound as well. At the stair the same arithmetic gives 384 x 3,000 / 768 = 1,500 items/s.
-- **Best measured implementation:** the SQLite driver at 768 synced commits. The bench and rung 6 measured the
-  same implementation: their medians were 362.33 and 356.3 items/s, respectively. No form with fewer syncs was
-  run on the hardware class.
+- **Best measured implementation:** among forms with the record store on disk, the SQLite driver at 768 synced
+  commits. The bench and rung 6 measured the same implementation: their medians were 362.33 and 356.3 items/s,
+  respectively. No form with the record store on disk and fewer syncs was run on the hardware class.
 
 ## The readings
 
