@@ -51,6 +51,7 @@ mod spend;
 mod tasks;
 mod trace;
 
+pub use intake::{INTAKE_CONNECTION, intake_connection};
 pub use operator::{FleetStatus, SourceState, SourceStatus, StandingAlert};
 
 /// Each transaction has its own planning budget. Within a plan, each completion lookup has a separate

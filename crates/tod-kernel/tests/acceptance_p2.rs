@@ -34,10 +34,10 @@ mod acceptance {
         };
         use tod_core::ports::wiring::{InMemoryPorts, Ports};
         use tod_core::records::{
-            Authority, Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
-            DeliveryKey, Event, EventId, EventKind, EventStatus, IntakeFailure, Key, Locator,
-            MAX_BODY_LEN, Position, Scope, ScopeId, Serves, SourceCursor, SourceId, SubjectId,
-            Task, TaskId, Timestamp, WorkerId, encode,
+            Authority, Budget, CompartmentId, ConnectionId, ContentHash, CorrelationId, Cost,
+            DeliveredBy, DeliveryId, DeliveryKey, Event, EventId, EventKind, EventStatus,
+            IntakeFailure, Key, Locator, MAX_BODY_LEN, Position, Scope, ScopeId, Serves,
+            SourceCursor, SourceId, SubjectId, Task, TaskId, Timestamp, WorkerId, encode,
         };
         use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
         use tod_kernel::{Kernel, KernelError};
@@ -696,6 +696,10 @@ mod acceptance {
             IntakeFailure::new(at, PortError::new(PortErrorKind::Refused, detail))
         }
 
+        fn stamp() -> DeliveredBy {
+            DeliveredBy::Connection(ConnectionId::new("intake").unwrap())
+        }
+
         /// `WIDER` is the first store time with a four-byte varint.
         const WIDER: u64 = 1 << 21;
 
@@ -714,6 +718,7 @@ mod acceptance {
                 let mut event = Event::new(id, delivery, kind, payload, scope, compartment, at);
                 event.subjects = subjects.to_vec();
                 event.task = Some(TaskId::mint(at, 0).unwrap());
+                event.delivered_by = stamp();
                 encode(&Record::Event(event)).unwrap().len()
             };
             // The subject count's varint takes two bytes more than the empty list's.
@@ -741,6 +746,7 @@ mod acceptance {
             event.subjects = arrival.subjects().to_vec();
             event.task = Some(arrival.task().unwrap_or(TaskId::mint(at, 0).unwrap()));
             event.correlation_id = arrival.correlation_id();
+            event.delivered_by = stamp();
             encode(&Record::Event(event)).is_ok()
         }
 
@@ -1022,6 +1028,12 @@ mod acceptance {
                     named, committed,
                     "the outcomes name each committed event once"
                 );
+                let stamped = world
+                    .events()
+                    .into_iter()
+                    .filter(|e| e.delivered_by == stamp());
+                let every = distinct + 3 + raced.len();
+                assert_eq!(stamped.count(), every, "each event names the connection");
             });
         }
 
@@ -1516,6 +1528,7 @@ mod acceptance {
                         expected.subjects.clone_from(subjects);
                         expected.correlation_id = *correlation;
                         expected.task = *task;
+                        expected.delivered_by = stamp();
                         assert_eq!(world.event(*id), expected, "the whole event");
                     }
                     let mut stored = outcome.stored.clone();
@@ -1537,6 +1550,15 @@ mod acceptance {
                         "each source's event under the shared key holds its own bytes"
                     );
                     assert_eq!(world.events().len(), count + 1);
+                    let stamped = world
+                        .events()
+                        .into_iter()
+                        .filter(|e| e.delivered_by == stamp());
+                    assert_eq!(
+                        stamped.count(),
+                        count + 1,
+                        "each event names the connection"
+                    );
                     assert_eq!(
                         world.acked(&peer),
                         peer_acked,

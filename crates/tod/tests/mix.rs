@@ -397,9 +397,9 @@ mod mix {
             PendingSummary, Record, RecordKind, RecordStore, Transaction, Versioned,
         };
         use tod_core::records::{
-            CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
-            EventKind, Key, ScopeId, SourceCursor, SourceId, SubjectId, TaskId, TextError,
-            Timestamp,
+            CompartmentId, ConnectionId, ContentHash, CorrelationId, DeliveredBy, DeliveryId,
+            DeliveryKey, Event, EventId, EventKind, Key, ScopeId, SourceCursor, SourceId,
+            SubjectId, TaskId, TextError, Timestamp,
         };
         use tod_store_sqlite::{OpenError, Phase, SqliteStore};
 
@@ -2070,6 +2070,8 @@ mod mix {
                 );
                 record.subjects = vec![subject(event.subject)];
                 record.task = Some(task(event.task));
+                let intake = ConnectionId::new("intake").expect("a label");
+                record.delivered_by = DeliveredBy::Connection(intake);
                 record.correlation_id = event.correlated.then(|| {
                     CorrelationId::mint(time, draw(2_505 + 2 * i)).expect("a correlation id")
                 });

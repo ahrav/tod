@@ -4,8 +4,8 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::COMMIT_BOUND;
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::records::{
-    DeliveryId, DeliveryKey, Event, EventId, EventKind, IntakeFailure, Key, MAX_BODY_LEN, Position,
-    SourceCursor, SourceId, TaskId, Timestamp, encode,
+    ConnectionId, DeliveredBy, DeliveryId, DeliveryKey, Event, EventId, EventKind, IntakeFailure,
+    Key, MAX_BODY_LEN, Position, SourceCursor, SourceId, TaskId, Timestamp, encode,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
 
@@ -13,6 +13,13 @@ use crate::{Kernel, KernelError, Plan, unavailable};
 
 /// The detail of the `Refused` failure that a refused arrival leaves on its source's cursor.
 const REFUSAL: &str = "the arrival is too large to store or to bind";
+
+pub const INTAKE_CONNECTION: &str = "intake";
+
+#[must_use]
+pub fn intake_connection() -> ConnectionId {
+    ConnectionId::new(INTAKE_CONNECTION).expect("`intake` is a label of the label alphabet")
+}
 
 enum Unread {
     Failed(IntakeFailure, u64),
@@ -178,6 +185,7 @@ impl Kernel {
             event.subjects = arrival.subjects().to_vec();
             event.task = arrival.task();
             event.correlation_id = arrival.correlation_id();
+            event.delivered_by = DeliveredBy::Connection(intake_connection());
             let Some(record) = admissible(event) else {
                 if nth > 0 {
                     chunk.limit = nth;
@@ -310,7 +318,7 @@ impl Kernel {
 }
 
 // Each subject encodes as 16 bytes. Beyond the three texts, 256 bytes cover the five other IDs,
-// payload hash, timestamp, option tags, status, schema tags and length prefixes.
+// payload hash, timestamp, option tags, status, schema tags, length prefixes and the intake connection in `delivered_by`.
 const ALWAYS_FITS: usize =
     (MAX_BODY_LEN - SourceId::MAX_LEN - DeliveryKey::MAX_LEN - EventKind::MAX_LEN - 256) / 16;
 
@@ -362,6 +370,7 @@ mod tests {
         event.subjects = vec![SubjectId::mint(at, 0).unwrap(); ALWAYS_FITS];
         event.task = TaskId::mint(at, 0);
         event.correlation_id = CorrelationId::mint(at, 0);
+        event.delivered_by = DeliveredBy::Connection(ConnectionId::new("intake").unwrap());
         assert!(encode(&Record::Event(event)).is_ok());
     }
 }

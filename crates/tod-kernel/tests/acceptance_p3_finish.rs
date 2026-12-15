@@ -21,11 +21,12 @@ use tod_core::ports::record_store::{
     Versioned,
 };
 use tod_core::records::{
-    CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, DeliveryId,
-    DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, IntakeFailure,
-    Key, Link, LinkId, LinkKind, MAX_BODY_LEN, OperationId, OperationState, Origin, RunId, ScopeId,
-    Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId,
-    TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
+    CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ConnectionId, ContentHash,
+    CorrelationId, DeliveredBy, DeliveryId, DeliveryKey, EffectKind, Event, EventId, EventKind,
+    EventStatus, EvidenceRef, IntakeFailure, Key, Link, LinkId, LinkKind, MAX_BODY_LEN,
+    OperationId, OperationState, Origin, RunId, ScopeId, Serves, SourceCursor, SourceId, Statement,
+    Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
+    WorkerId, encode,
 };
 use tod_core::verbs::{
     EffectRequest, HealthState, IntakeOutcome, Lease, SettleOutcome, Settlement, Step, StepEnd,
@@ -442,6 +443,10 @@ fn finish(handled: Vec<EventId>, effects: Vec<EffectRequest>) -> Step {
 
 fn proceed(handled: Vec<EventId>, effects: Vec<EffectRequest>) -> Step {
     Step::new(handled, vec![], effects, StepEnd::Continue)
+}
+
+fn stamp() -> DeliveredBy {
+    DeliveredBy::Connection(ConnectionId::new("intake").unwrap())
 }
 
 const UNPROVEN: KernelError = KernelError::Unproven(CheckStage::ProtectedCheck);
@@ -3154,6 +3159,7 @@ mod acceptance {
                 event.subjects = subjects.to_vec();
                 event.correlation_id = correlation;
                 event.task = Some(TaskId::mint(at, 0).unwrap());
+                event.delivered_by = stamp();
                 encode(&Record::Event(event)).unwrap().len()
             };
             // The subject count's varint takes two bytes more than the empty list's.
@@ -3232,7 +3238,11 @@ mod acceptance {
                 "intake admits an arrival whose bound event fills the body"
             );
             let refused = (1..=17).find(|&past| !admits(past));
-            refused.expect("intake refuses an arrival that passes the body even unbound") - 1
+            let past =
+                refused.expect("intake refuses an arrival that passes the body even unbound") - 1;
+            let pinned = "intake admits no arrival whose bound event passes the body";
+            assert_eq!(past, 0, "{pinned}");
+            past
         }
 
         /// The largest unbound arrival that intake admits is stored, and `register_wait`, a step's new wait,
@@ -4955,6 +4965,11 @@ mod acceptance {
             fx.refused(KernelError::IllegalTransition, bare);
             assert_eq!(fx.kernel().commit_step(&lease, step), Ok(()), "{ahead:?}");
             assert_eq!(fx.rig.event_status(event), EventStatus::Handled);
+            assert_eq!(
+                fx.rig.event(event).delivered_by,
+                stamp(),
+                "the step keeps the stamp"
+            );
         }
 
         /// A step that names another task's wait is refused, and so is a registration of that wait by it. The
