@@ -237,10 +237,12 @@ impl Kernel {
         append: &[u8],
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
-        let mut charged = NOTHING;
-        self.turn(lease, run, policy, append, Some(limit), &mut charged)
+        let mut told = (NOTHING, false);
+        self.turn(lease, run, policy, append, Some(limit), &mut told)
     }
 
+    /// `charged_model_call` returns `OutcomeUnknown` in place of `Contended` once the turn has committed its
+    /// input entry.
     pub(crate) fn charged_model_call(
         &self,
         lease: &Lease,
@@ -249,9 +251,12 @@ impl Kernel {
         append: &[u8],
         limit: Option<Cost>,
     ) -> (Result<ModelOutcome, KernelError>, Cost) {
-        let mut charged = NOTHING;
-        let outcome = self.turn(lease, run, policy, append, limit, &mut charged);
-        (outcome, charged)
+        let mut told = (NOTHING, false);
+        let outcome = match self.turn(lease, run, policy, append, limit, &mut told) {
+            Err(KernelError::Contended) if told.1 => Err(KernelError::OutcomeUnknown),
+            outcome => outcome,
+        };
+        (outcome, told.0)
     }
 
     fn turn(
@@ -261,7 +266,7 @@ impl Kernel {
         policy: &ModelPolicy,
         append: &[u8],
         limit: Option<Cost>,
-        charged: &mut Cost,
+        (charged, input): &mut (Cost, bool),
     ) -> Result<ModelOutcome, KernelError> {
         let (task, mut admission) = self.turn_admission(lease, self.running(lease)?)?;
         let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
@@ -311,7 +316,7 @@ impl Kernel {
             scope,
             hold,
         };
-        match turn.send(&mut admission, history, append, len, hash) {
+        match turn.send(&mut admission, history, append, len, hash, input) {
             Ok(sent) => turn.settle(sent, &admission, charged),
             Err(error) => {
                 let _ = self.settle_spend(scope, correlation, NOTHING);
@@ -434,6 +439,7 @@ impl Turn<'_> {
         append: &[u8],
         len: u64,
         hash: ContentHash,
+        committed: &mut bool,
     ) -> Result<Reply, KernelError> {
         let (kernel, policy) = (self.kernel, self.policy);
         let put = |bytes: &[u8]| {
@@ -450,6 +456,7 @@ impl Turn<'_> {
             stored,
             &history.absent,
         )?;
+        *committed = true;
         let mut parts = history.parts;
         parts.insert(0, EvidenceRef::Blob(instructions));
         parts.push(EvidenceRef::Trace(input));

@@ -150,8 +150,9 @@ impl Rule {
         bytes: &[u8],
     ) -> Result<Result<ModelOutcome, KernelError>, RunRefusal> {
         if !self.reload(kernel, lease.task)? {
-            let limit = Cost::from_billionths(u64::MAX);
-            return Ok(kernel.model_call(lease, self.run_id, model, bytes, limit));
+            let limit = Some(Cost::from_billionths(u64::MAX));
+            let (outcome, _) = kernel.charged_model_call(lease, self.run_id, model, bytes, limit);
+            return Ok(outcome);
         }
         let limit = (budget.billionths() > 0).then(|| rest(*budget, self.charged));
         let (outcome, charge) = kernel.charged_model_call(lease, self.run_id, model, bytes, limit);

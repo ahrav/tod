@@ -1776,6 +1776,102 @@ mod acceptance {
         }
 
         #[test]
+        fn model_conflict_behind_the_input_commit_is_an_unknown_outcome() {
+            let seed = tod_seed();
+            let name = "model_conflict_behind_the_input_commit_is_an_unknown_outcome";
+            let policies = planned(&mut Stream::new(seed, name), [16; 4]);
+            let legs = [(false, true), (false, false), (true, true), (true, false)];
+            for ((waiting, behind), policy) in legs.into_iter().zip(&policies) {
+                let world = World::new();
+                world.set_cap(ROOMY);
+                let task = world.task("conflict");
+                let Hand {
+                    worker,
+                    store,
+                    runner,
+                    puts,
+                } = world.hand(64, Some(policy), |store| store);
+                let worker = worker.with_model(policy.clone(), Cost::from_billionths(ROOMY));
+                let mut hand = Hand {
+                    worker,
+                    store,
+                    runner,
+                    puts,
+                };
+                let mut steps = vec![
+                    Step::Ask(RunRequest::ModelCall(b"turn".to_vec())),
+                    Step::Hang,
+                ];
+                if waiting {
+                    let wait = script::wait_at(seed, 0, Timestamp::from_millis(START + LONG));
+                    steps.insert(0, Step::Ask(RunRequest::RegisterWait(wait)));
+                }
+                let asked = Role::once(steps);
+                hand.play(seed, move |_| asked.clone());
+                hand.start();
+                if waiting {
+                    assert_eq!(turn(hand.did(), RequestKind::RegisterWait).refused, None);
+                    assert_eq!(hand.answered(1), RunReply::Wait(WaitState::Open));
+                }
+                let rig = &world.rig;
+                let mut scope = rig.scope_record(rig.scope, None, &[rig.scope]);
+                scope.budget = Budget::capped_at(Cost::from_billionths(ROOMY - 1));
+                let mut edit = Some(peer_put(rig, Record::Scope(scope)));
+                let fired = Arc::new(AtomicBool::new(false));
+                let flag = fired.clone();
+                hand.store.record_commits(move |tx| {
+                    let lands = tx.puts().iter().any(|put| match put.record() {
+                        Record::TraceEntry(entry) => {
+                            behind && entry.kind == TraceLabel::Input.kind()
+                        }
+                        Record::Spend(row) => !behind && !row.holds.is_empty(),
+                        _ => false,
+                    });
+                    if lands && let Some(edit) = edit.take() {
+                        edit();
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                });
+                let did = turn(hand.did(), RequestKind::ModelCall);
+                let leg = format!("under an open wait {waiting}, behind the input commit {behind}");
+                assert!(
+                    fired.load(Ordering::SeqCst),
+                    "{leg}: the scope's row moved inside the call, its grant kept"
+                );
+                let (refused, reply) = if behind {
+                    (KernelError::OutcomeUnknown, RunRefusal::OutcomeUnknown)
+                } else {
+                    (KernelError::Contended, RunRefusal::Busy)
+                };
+                assert_eq!(did.refused, Some(refused), "{leg}");
+                assert_eq!(
+                    hand.answered(1 + u64::from(waiting)),
+                    RunReply::Refused(reply),
+                    "{leg}: a conflict behind the run's stored input names no free retry"
+                );
+                assert_eq!(
+                    world.rig.ports.model_access().calls().len(),
+                    0,
+                    "{leg}: nothing is sent"
+                );
+                assert_eq!(
+                    payloads(&world, task, TraceLabel::Input).len(),
+                    usize::from(behind),
+                    "{leg}: the run's input stands once behind its commit, and ahead of it no input \
+                     is stored"
+                );
+                assert_eq!(
+                    payloads(&world, task, TraceLabel::Request).len(),
+                    0,
+                    "{leg}"
+                );
+                let spend = world.spend().unwrap();
+                assert!(spend.holds.is_empty(), "{leg}: the call's hold is settled");
+                assert_eq!(spend.settled.billionths(), 0, "{leg}: at zero");
+            }
+        }
+
+        #[test]
         fn model_authority_revoked_at_final_observation() {
             let seed = tod_seed();
             let mut draws = Stream::new(seed, "model_authority_revoked_at_final_observation");
