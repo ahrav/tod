@@ -2885,6 +2885,13 @@ mod acceptance {
                     "the clean sweep sees {verb} apply a commit that puts a TraceEntry"
                 );
             }
+            let mut made = puts_of(&puts, "bind");
+            made.retain(|kinds| kinds.contains(&RecordKind::Task));
+            let order = [RecordKind::Task, RecordKind::TraceEntry, RecordKind::Event];
+            assert!(
+                !made.is_empty() && made.iter().all(|kinds| kinds[..] == order),
+                "a creating bind puts the task, its first entry and the event in that order: {made:?}"
+            );
             assert_eq!(
                 puts_of(&puts, "begin_run"),
                 [[RecordKind::TraceEntry]],
