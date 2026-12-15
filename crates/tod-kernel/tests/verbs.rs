@@ -5983,6 +5983,64 @@ fn on_a_store_capped_at_four_no_write_is_sent_whose_receipt_has_no_version() {
     assert_eq!(rig.ports.destination().sends(&tracker()), vec![operation]);
 }
 
+/// A replacement needs four versions: one for the payload update and three for the send.
+#[test]
+fn a_step_judges_a_later_replacement_by_the_store_s_bound_before_an_earlier_payload() {
+    let bound = BOUNDS[0];
+    for (park, short) in [(false, false), (false, true), (true, false), (true, true)] {
+        let rig = Rig::new();
+        let lease = rig.leased_task("start");
+        let effect = |kind: &str, body: &[u8]| {
+            EffectRequest::new(EffectKind::new(kind).unwrap(), tracker(), body.to_vec())
+        };
+        let mut intents = ["comment", "label"].map(|kind| {
+            let intent = rig.kernel.request_effect(&lease, effect(kind, b"x"));
+            (intent.unwrap(), kind)
+        });
+        // A step's plan walks its effects in the order of their operation ids.
+        intents.sort_unstable();
+        let [(first, earlier), (last, later)] = intents;
+        let room = rig.row(&Key::Operation(first)).version();
+        assert_eq!(room, 1, "the earlier row has room");
+        let version = bound - 4 + u64::from(short);
+        let (store, destination, blobs, kernel) = under_a_bound(&rig, last, bound, version);
+        let [one, two]: [&[u8]; 2] = [b"an earlier rewording", b"a later rewording"];
+        let stepped = || {
+            let (waits, then) = if park {
+                let wait = wait_on(rig.correlation(), START + 50_000);
+                (vec![wait], StepEnd::Park)
+            } else {
+                (vec![], StepEnd::Continue)
+            };
+            let effects = vec![effect(later, two), effect(earlier, one)];
+            kernel.commit_step(&lease, Step::new(vec![], waits, effects, then))
+        };
+        let case = format!("park: {park}, one version short: {short}");
+        if short {
+            let (observer, caller) = (rig.observer(), store.records());
+            assert_refused(
+                observer,
+                caller,
+                &destination,
+                KernelError::OutOfRange,
+                stepped,
+            );
+            assert_eq!(store.commit_attempts(), vec![], "{case}: no commit attempt");
+            assert_eq!(blobs.stored(), vec![], "{case}: neither payload is put");
+            continue;
+        }
+        assert_eq!(stepped(), Ok(()), "{case}");
+        assert_eq!(store.commit_attempts(), vec![Ok(())], "{case}: one commit");
+        let home = CompartmentId::of(rig.scope);
+        let puts = [one, two].map(|body| (home, body.to_vec()));
+        assert_eq!(blobs.stored(), puts, "{case}: both payloads, earlier first");
+        let hashes = [first, last].map(|id| rig.operation(id).payload_hash);
+        assert_eq!(hashes, [one, two].map(ContentHash::of), "{case}");
+        let row = rig.row(&Key::Operation(last));
+        assert_eq!(row.version(), bound - 3, "{case}: the replacement's put");
+    }
+}
+
 #[test]
 fn a_wake_context_lists_a_pending_event_of_another_compartment_and_its_id_grants_no_read() {
     let (rig, store) = Rig::over(NoScan::over);
