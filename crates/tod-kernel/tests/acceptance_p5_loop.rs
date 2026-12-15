@@ -17,14 +17,15 @@ use tod_core::ports::runner::{
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryId, EffectKind, EventId, EventStatus,
-    IntakeFailure, Key, Note, NoteId, Operation, OperationId, OperationState, Receipt, Scope,
-    ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, WaitState,
-    WorkerId,
+    Alert, AlertKind, CompartmentId, ContentHash, CorrelationId, DeliveryId, EffectKind, EventId,
+    EventStatus, FencingToken, IntakeFailure, Key, Note, NoteId, Operation, OperationId,
+    OperationState, Receipt, Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId,
+    TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{
-    EffectRequest, HealthState, LEASE_TERM_MS, Lease, SettleOutcome, Settlement, StepEnd,
+    EffectRequest, HealthState, LEASE_TERM_MS, Lease, RESTART_BOUND, SettleOutcome, Settlement,
+    StepEnd,
 };
 use tod_kernel::{
     CheckStage, DenialKind, EndCause, KernelError, PassKind, RequestKind, RunLimits, Turn, Worker,
@@ -2293,6 +2294,104 @@ mod acceptance {
                 (second.state, second.lease_holder.is_some()),
                 (TaskState::Running, true),
                 "the worker claims the second listed task past the half lease"
+            );
+        }
+
+        #[test]
+        fn seeking_passes_claim_behind_a_full_page_at_the_restart_bound() {
+            let name = "seeking_passes_claim_behind_a_full_page_at_the_restart_bound";
+            let mut stream = Stream::new(tod_seed(), name);
+            let page = 64;
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let (at, scope) = (fx.rig.at(), fx.rig.scope);
+            let other = WorkerId::mint(at, fx.rig.draw()).unwrap();
+            let expired = Timestamp::from_millis(START - stream.between(1, 1_000));
+            let task = |fx: &Fixture| {
+                let id = TaskId::mint(at, fx.rig.draw()).unwrap();
+                (
+                    id,
+                    Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), at),
+                )
+            };
+            let mut bound = Vec::new();
+            for _ in 0..page {
+                let (id, mut row) = task(&fx);
+                row.state = TaskState::Running;
+                row.lease_holder = Some(other);
+                row.lease_expires_at = Some(expired);
+                row.fencing_token = FencingToken::new(u64::from(RESTART_BOUND)).unwrap();
+                row.grants_since_step = RESTART_BOUND;
+                fx.rig.put(Record::Task(row));
+                bound.push(id);
+            }
+            let (pending, row) = task(&fx);
+            fx.rig.put(Record::Task(row));
+            let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+            assert_eq!(
+                PageLimit::MAX.get(),
+                bound.len(),
+                "one page of the largest limit"
+            );
+            assert_eq!(listed, bound, "the tasks at the bound fill the first page");
+            let rows =
+                |fx: &Fixture| -> Vec<_> { bound.iter().map(|&id| fx.rig.task(id)).collect() };
+            let before = rows(&fx);
+            let ids: Vec<NoteId> = before
+                .iter()
+                .map(|(row, _)| {
+                    let alert = Alert::RestartBound {
+                        task: row.id,
+                        onset: row.created_at,
+                        token: row.fencing_token,
+                    };
+                    alert.id().unwrap()
+                })
+                .collect();
+            let notes = |fx: &Fixture| {
+                let stands =
+                    |id: &NoteId| fx.rig.observer().get(&Key::Note(*id)).unwrap().is_some();
+                ids.iter().filter(|id| stands(id)).count()
+            };
+            let text = AlertKind::RestartBound.text().as_bytes();
+            let texts = |fx: &Fixture| {
+                locked(&fx.blobs.puts)
+                    .iter()
+                    .filter(|put| *put == text)
+                    .count()
+            };
+
+            assert_eq!(
+                fx.did(),
+                PassKind::Idle,
+                "every claim of the first page is refused"
+            );
+            assert_eq!(
+                notes(&fx),
+                bound.len(),
+                "each refused claim writes its stand's note"
+            );
+            assert_eq!(texts(&fx), bound.len(), "and puts its text");
+            assert_eq!(
+                fx.did(),
+                PassKind::Claimed,
+                "the next pass reads behind the page"
+            );
+            let claimed = fx.rig.task(pending).0;
+            assert_eq!(
+                (
+                    claimed.state,
+                    claimed.lease_holder.is_some(),
+                    claimed.grants_since_step
+                ),
+                (TaskState::Running, true, 1),
+                "the worker claims the pending task behind the tasks at the bound"
+            );
+            assert_eq!(notes(&fx), bound.len(), "the second pass writes no note");
+            assert_eq!(texts(&fx), bound.len());
+            assert_eq!(
+                rows(&fx),
+                before,
+                "each row at the bound stands as stored, no cancel"
             );
         }
 
