@@ -1083,10 +1083,8 @@ mod acceptance {
                 "every verb keeps both facts"
             );
             world.observer().advance(LEASE_TERM_MS * 2);
-            let taken = rig
-                .other_worker()
-                .claim(held)
-                .expect("a takeover past the lease");
+            let taker = rig.other_worker();
+            let taken = taker.claim(held).expect("a takeover past the lease");
             assert_eq!(rig.task(held).0.fencing_token, taken.token);
             assert_eq!(
                 world.facts(held),
@@ -1097,6 +1095,23 @@ mod acceptance {
             let waits = vec![wait_on(rig.correlation(), deadline)];
             let park = Step::new(vec![], waits, vec![], StepEnd::Park);
             assert_eq!(world.kernel().commit_step(&taken, park), Ok(()));
+            let parked = rig.task(held).0;
+            assert_eq!(
+                (parked.state, parked.woken),
+                (TaskState::Pending, false),
+                "the park answers the bit that the sweep's settlements set"
+            );
+            let again = taker
+                .claim(held)
+                .expect("the taker claims its woken task again");
+            let park = Step::new(vec![], vec![], vec![], StepEnd::Park);
+            assert_eq!(world.kernel().commit_step(&again, park), Ok(()));
+            let parked = rig.task(held).0;
+            assert_eq!(
+                (parked.state, parked.woken),
+                (TaskState::Waiting, false),
+                "the second park meets a clear bit"
+            );
             world.observer().advance(200);
             let woken = world
                 .kernel()
@@ -3340,6 +3355,7 @@ mod acceptance {
                 assert_eq!(stored, (Some(split), EventStatus::Pending, None));
             }
             let (before, commits, log) = world.state();
+            let task_row = rig.row(&Key::Task(apart.task));
             let request = wait_on(split, deadline);
             let (trigger, rule, due) = (request.trigger, request.cancel_rule, request.deadline);
             let now = observer.now().unwrap();
@@ -3375,8 +3391,13 @@ mod acceptance {
                 Versioned::new(Record::Wait(want), 1),
                 "the wait's row stands in the task's compartment"
             );
+            assert_eq!(
+                rig.row(&Key::Task(apart.task)),
+                Versioned::new(task_row.record().clone(), task_row.version() + 1),
+                "the registration puts the task's row as it read it"
+            );
             let (after, committed, called) = world.state();
-            let put = [Key::Event(homed), Key::Wait(split)];
+            let put = [Key::Event(homed), Key::Wait(split), Key::Task(apart.task)];
             let rest = |rows: Vec<Versioned>| -> Vec<Versioned> {
                 let kept = |row: &Versioned| !put.contains(&row.record().key());
                 rows.into_iter().filter(kept).collect()
@@ -3384,7 +3405,7 @@ mod acceptance {
             assert_eq!(
                 rest(after),
                 rest(before),
-                "the registration puts the wait and the home completion alone"
+                "the registration puts the wait, the home completion and the task's row alone"
             );
             assert_eq!(committed, commits + 1, "the registration is one commit");
             assert_eq!(called, log, "the registration asks no destination");
